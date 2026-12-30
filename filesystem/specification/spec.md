@@ -1101,7 +1101,7 @@ impl FsError {
 // abandoned because the caller was sent SIGKILL. Maps to EINTR.
 // FsError::Restart: a signal or the freezer ended an interruptible wait
 // before anything was done (-ERESTARTSYS), as in a /dev/hwrng read
-// (narf_filesystem::killable::interruptible). The read(2) family and
+// (narf_filesystem::killable::interruptible). The read(2) and write(2) families and
 // ioctl(2) run the call again, or return EINTR after a handler
 // without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
@@ -2607,7 +2607,8 @@ the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
 optional `swappiness=` (0 to 200, or `max` for anonymous memory alone). It asks for a quarter
 of the rest in each round (`user_proactive_reclaim`), and is
 `EAGAIN` when less could be reclaimed, once 17 rounds freed nothing
-(`FsError::TryAgain`, which never waits). The pages that reclaim looked at and took
+(`FsError::TryAgain`, which never waits). A signal or the freezer ends it, and the write is made
+again after that (`FsError::Restart`). The pages that reclaim looked at and took
 count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
 who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task that
 needed memory or lowered a limit, and `proactive` for `memory.reclaim`. Shared memory

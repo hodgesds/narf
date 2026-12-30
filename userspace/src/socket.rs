@@ -70,6 +70,8 @@ mod ktls;
 #[cfg(feature = "kernel-test")]
 mod lock_order_tests;
 mod loopback_end;
+#[cfg(feature = "kernel-test")]
+mod msg_more_tests;
 mod netlink_groups;
 mod netlink_nsid;
 mod netlink_port;

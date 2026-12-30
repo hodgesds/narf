@@ -131,26 +131,29 @@ fn charge_dentry(target: &DentryTarget) -> KernelCharge {
 /// them. Call it with no spinlock held.
 fn reclaim_dentries(id: u32, node: usize, names: usize) -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let is_listed = |dentry: &Dentry| narf_memory::memcg::is_listed_for(&dentry.memory, id, node);
     let looked_at = core::cell::Cell::new(0);
+    let start = NEXT.load(Ordering::Relaxed);
     let mut gone = 0;
     // What was used comes up a second time if there is nothing else to look at.
-    for _ in 0..2 {
-        for _ in 0..DENTRY_BUCKET_COUNT {
-            if looked_at.get() >= names {
-                return gone;
-            }
-            let bucket = NEXT.fetch_add(1, Ordering::Relaxed) % DENTRY_BUCKET_COUNT;
-            gone += evict_from_bucket(bucket, true, |dentry| {
-                if !narf_memory::memcg::is_listed_for(&dentry.memory, id, node) {
-                    return false;
-                }
-                looked_at.set(looked_at.get() + 1);
-                Arc::strong_count(dentry) == 2 && !dentry.used.swap(false, Ordering::Relaxed)
-            });
-        }
-        if looked_at.get() == 0 {
+    for turn in 0..2 * DENTRY_BUCKET_COUNT {
+        let nothing = turn == DENTRY_BUCKET_COUNT && looked_at.get() == 0;
+        if nothing || looked_at.get() >= names {
             break;
         }
+        let bucket = start.wrapping_add(turn) % DENTRY_BUCKET_COUNT;
+        NEXT.store(bucket + 1, Ordering::Relaxed);
+        // Most hold none of them, and are not copied.
+        if !is_in_bucket(bucket, is_listed) {
+            continue;
+        }
+        gone += evict_from_bucket(bucket, true, |dentry| {
+            if !is_listed(dentry) {
+                return false;
+            }
+            looked_at.set(looked_at.get() + 1);
+            Arc::strong_count(dentry) == 2 && !dentry.used.swap(false, Ordering::Relaxed)
+        });
     }
     gone
 }
@@ -1716,6 +1719,15 @@ fn evict_bucket_targets(bucket_index: usize, targets: &[usize]) -> usize {
     evict_from_bucket(bucket_index, true, |dentry| pins_target(dentry, targets))
 }
 
+/// Whether bucket `bucket_index` has a dentry that `matches` picks.
+fn is_in_bucket(bucket_index: usize, matches: impl Fn(&Dentry) -> bool) -> bool {
+    let guard = narf_rcu::pin();
+    let current = DENTRY_BUCKETS[bucket_index].load(&guard);
+    current
+        .as_ref()
+        .is_some_and(|bucket| bucket.entries.iter().any(|dentry| matches(dentry)))
+}
+
 /// Unhash the dentries of bucket `bucket_index` that `matches` picks, with
 /// `unused` only those that nothing but the cache holds. Returns how many went.
 fn evict_from_bucket(
@@ -2354,7 +2366,7 @@ mod tests {
             let fs = crate::MemFs::new("dcache-reclaim");
             let dir = crate::FsInstance::root(&fs);
             let root = Dentry::root(dir.clone());
-            // Each in a bucket of its own, so that no older one still holds another.
+            // Each in a bucket of its own.
             let mut names: Vec<(usize, String)> = Vec::new();
             for at in 0..64 {
                 let name = alloc::format!("name{at}");
@@ -2362,6 +2374,10 @@ mod tests {
                 if names.len() < 3 && names.iter().all(|(other, _)| *other != bucket) {
                     names.push((bucket, name));
                 }
+            }
+            // If one went from a bucket later, its last table would hold what else was there.
+            for (bucket, _) in &names {
+                evict_from_bucket(*bucket, true, |_| true);
             }
             let mut cached = Vec::new();
             for (_, name) in &names {

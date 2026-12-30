@@ -486,8 +486,11 @@ struct MemcgEntry {
     state: Arc<dyn ControllerState>,
     /// Id of the nearest ancestor with a memory state; 0 for the top.
     parent: narf_memory::MemcgId,
-    /// The cgroup is gone; release the id once nothing is charged to it.
+    /// The cgroup is gone.
     offline: bool,
+    /// Its pages are on the lists of the one above it: release the id once nothing is charged
+    /// to it.
+    unlisted: bool,
 }
 
 #[derive(Debug)]
@@ -568,6 +571,7 @@ fn register_memcg(state: &Arc<dyn ControllerState>, parent: Option<&Arc<dyn Cont
         state: state.clone(),
         parent: parent_id,
         offline: false,
+        unlisted: false,
     });
     memory.id.store(id, Ordering::Release);
 }
@@ -602,12 +606,16 @@ pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>, css: Option<Arc<Cs
     memory.set_protection(LOW, 0);
     // Its pages are on the lists of its parent from now on (`memcg_reparent_objcgs`).
     narf_memory::lru::memcg_offline(id);
+    // Not before: the number may be another cgroup's from then on.
+    if let Some(entry) = slots[id as usize - 1].entry.lock().as_mut() {
+        entry.unlisted = true;
+    }
     narf_memory::sock_memcg::drain(id);
     release_if_drained(id);
 }
 
-/// Release `id` if its cgroup is offline and nothing is charged to it any
-/// more. Allocation-free: the free-id list has room for every id, and the
+/// Release `id` if [`offline_memcg`] is done with its cgroup and nothing is charged
+/// to it any more. Allocation-free: the free-id list has room for every id, and the
 /// final `Arc` of the state, if this is it, is dropped after every lock is
 /// released.
 fn release_if_drained(id: narf_memory::MemcgId) {
@@ -617,7 +625,7 @@ fn release_if_drained(id: narf_memory::MemcgId) {
     let released = {
         let mut entry = slots[id as usize - 1].entry.lock();
         let drained = entry.as_ref().is_some_and(|e| {
-            e.offline
+            e.unlisted
                 && e.state
                     .as_any()
                     .downcast_ref::<MemoryState>()
@@ -1952,7 +1960,8 @@ impl MemoryState {
         let over = || {
             let over = self.current_bytes().saturating_sub(limit);
             let now = *self.max.lock();
-            let go_on = over != 0 && now == max && !signals.interrupted();
+            let stops = signals.interrupted() || signals.freezing();
+            let go_on = over != 0 && now == max && !stops;
             go_on.then(|| over.div_ceil(narf_memory::PAGE_SIZE) as usize)
         };
         let mut rounds = ReclaimRounds::new(id);
@@ -1990,7 +1999,8 @@ impl MemoryState {
         loop {
             let over = self.current_bytes().saturating_sub(mark);
             let now = *self.high.lock();
-            if over == 0 || now != high || signals.interrupted() {
+            let stops = signals.interrupted() || signals.freezing();
+            if over == 0 || now != high || stops {
                 return;
             }
             let pages = over.div_ceil(narf_memory::PAGE_SIZE) as usize;

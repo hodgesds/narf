@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The end of the data that fills no segment, with TCP_CORK, MSG_MORE and TCP_NODELAY,
-//! and in a window that the FIN does not fit in.
+//! and in a window that it does not fit in with the FIN, or that is small.
 
 use narf_scheduler::narf_time::{now_cycles, ns_to_cycles};
 
@@ -190,3 +190,21 @@ fn a_fin_takes_room_in_the_window() -> TestResult {
     })
 }
 kernel_test_in!("net/tcp/cork", a_fin_takes_room_in_the_window);
+
+/// `tcp_bound_to_half_wnd`: data goes to a peer whose window is smaller than a segment could
+/// be, without the timer that asks for a larger one.
+fn a_small_window_takes_segments_at_once() -> TestResult {
+    on_connection("tcpsmallwnd", |id, mss| {
+        check(mss > 900, "setup: the segments are small already")?;
+        let _ = __with_tcb_mut(id, |t| {
+            t.max_window = 900;
+            t.snd_wnd = 900;
+        });
+        write(id, 2_000, false);
+        check(
+            lengths() == [450, 450],
+            "want two segments in a window of 900 bytes",
+        )
+    })
+}
+kernel_test_in!("net/tcp/cork", a_small_window_takes_segments_at_once);

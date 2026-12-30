@@ -528,7 +528,9 @@ such as NetworkManager sees `IFF_LOWER_UP` follow the PHY. A carrier change
 on a down device is not announced; it shows when the device opens. The counters
 (`carrier_changes`, `IFLA_CARRIER_UP_COUNT`, `IFLA_CARRIER_DOWN_COUNT`) count changes
 alone: a software device has carrier from its registration, which is none
-(`iface::starts_with_carrier`). While `proto_down` is set a device gets no carrier.
+(`iface::starts_with_carrier`). A bridge keeps that until `br_port_state_selection`
+runs, and from then on has carrier while a port forwards. While `proto_down` is set a
+device gets no carrier.
 
 There is one message for each change, whoever makes it: `call_netdevice_notifiers`
 calls `rtnetlink_event` for every event (`rtnetlink_dev_notifier`), `register` and
@@ -1544,7 +1546,8 @@ not told. That about an IPv6 route is of the table too (`inet6_rt_notify`,
 `NLM_F_EXCL` for the first route of a prefix, `NLM_F_APPEND` for one beside others and
 `NLM_F_REPLACE` for one in place of another. A route with several next hops is one
 message, and a next hop that joins or leaves such a route is told as the route that it
-is part of (`ip6_route_mpath_notify`, `__ip6_del_rt_siblings`). One that the kernel
+is part of (`ip6_route_mpath_notify`, `__ip6_del_rt_siblings`). A request that names a
+next hop twice is `EEXIST` and changes nothing (`ip6_route_info_append`). One that the kernel
 takes away says why in `RTA_DEL_REASON`: 1 at the end of its lifetime, 2 when a router
 withdrew it. Link notifications contain the
 complete post-mutation interface snapshot (flags including `IFF_LOWER_UP`,
@@ -2043,7 +2046,7 @@ one if it is not. The `RTM_DELLINK` in the old namespace has the new number in
 
 The peer of a `veth` device takes its name, address, MTU, namespace, index and
 `IFF_UP` from `VETH_INFO_PEER`; one that names no namespace is in that of the link
-(`IFLA_LINK_NETNSID`, else the sender's). The lower device of a `macvlan` is an Ethernet
+(`IFLA_LINK_NETNSID`, else the sender's). Both ends have carrier while both are up. The lower device of a `macvlan` is an Ethernet
 device (`EINVAL` for `lo`), or the lower device of the macvlan that `IFLA_LINK`
 names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
@@ -4518,10 +4521,11 @@ window sends it, after a timeout and 200 ms at least (`tcp_check_probe_timer`).
 `setsockopt_int` sends nothing: `push_pending` after it does, for TCP_NODELAY and the
 end of TCP_CORK (`__tcp_sock_set_nodelay`, `__tcp_sock_set_cork`). The congestion
 window has room for whole segments, and always for one with nothing in flight
-(`tcp_cwnd_test`). A segment that does not fit the peer's window, with the FIN that goes
-with it, waits as a whole (`tcp_snd_wnd_test`); a larger piece, which the device cuts,
-goes up to the end of the window (`tcp_mss_split_point`, `rate::fitting`). The timer that
-asks for a window, with nothing in flight, sends one segment, cut to what fits
+(`tcp_cwnd_test`). A segment has at most half of the largest window that the peer has
+offered (`tcp_bound_to_half_wnd`). One that does not fit the peer's window, with the FIN
+that goes with it, waits as a whole (`tcp_snd_wnd_test`); a larger piece, which the device
+cuts, goes up to the end of the window (`tcp_mss_split_point`, `rate::fitting`). The timer
+that asks for a window, with nothing in flight, sends one segment, cut to what fits
 (`tcp_write_wakeup`).
 
 Congestion states are Linux's (`recovery::CaState`, reported as

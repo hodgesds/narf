@@ -44,7 +44,7 @@ pub(crate) fn parse(buf: &[u8]) -> Result<(usize, Option<u64>), FsError> {
 /// The loop of `user_proactive_reclaim`: have `round` free a quarter of the pages that are left
 /// of `pages`, which it takes for a batch if that is more, until all are free. It returns how
 /// many went. `EAGAIN` once [`RETRIES`] rounds and one more freed nothing, whatever the ones in
-/// between did.
+/// between did. For a signal or the freezer it stops, and the write is made again after it.
 pub(crate) fn reclaim_in_portions(
     pages: usize,
     mut round: impl FnMut(usize) -> Result<usize, FsError>,
@@ -53,8 +53,8 @@ pub(crate) fn reclaim_in_portions(
     let signals = SignalWatch::new();
     let mut retries = RETRIES;
     while left != 0 {
-        if signals.interrupted() {
-            return Err(FsError::Interrupted);
+        if signals.interrupted() || signals.freezing() {
+            return Err(FsError::Restart);
         }
         if retries == 0 {
             // What is in the batches of the CPUs can go too.

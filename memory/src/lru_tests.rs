@@ -32,7 +32,8 @@ impl Groups {
     pub(crate) fn new(parents: &[Option<usize>]) -> Result<Self, TestResult> {
         for (place, parent) in parents.iter().enumerate() {
             let parent = parent.map_or(0, |parent| FIRST_ID + parent as u32);
-            if !memcg_online(FIRST_ID + place as u32, parent) {
+            let id = FIRST_ID + place as u32;
+            if !is_left(id) || !memcg_online(id, parent) {
                 return Err(TestResult::Skip("no memory for the lists of a cgroup"));
             }
         }
@@ -51,6 +52,21 @@ impl Drop for Groups {
             memcg_offline(FIRST_ID + place as u32);
         }
     }
+}
+
+/// Whether nobody walks where cgroup `id` was any more. Reclaim on another CPU may come by for a
+/// moment.
+fn is_left(id: u32) -> bool {
+    (0..1_000_000).any(|_| {
+        core::hint::spin_loop();
+        !is_walked(id)
+    })
+}
+
+/// The number `id` of a cgroup that is gone is that of a new one below `parent`.
+fn reuse(id: u32, parent: u32) -> Check {
+    check(is_left(id), "a cgroup is held although no walk is there")?;
+    check(memcg_online(id, parent), "no lists for a new cgroup")
 }
 
 /// Give the page at `phys`, which nobody is charged for, to cgroup `id`, as its newest one.
@@ -407,7 +423,7 @@ fn smoke_lru_removed_cgroup_leaves_its_pages_above() -> TestResult {
             "a page of a removed cgroup did not leave the lists above",
         )?;
         // The number may be given out again.
-        check(memcg_online(below, above), "no lists for a new cgroup")?;
+        reuse(below, above)?;
         let new = Pages::of_files(1, below)?;
         check(
             files(below) == [new.at(0)] && files(above) == [theirs.at(0)],
@@ -476,7 +492,7 @@ fn smoke_lru_walk_goes_through_the_tree() -> TestResult {
 
         // A number that is given out again is another cgroup, and the newest one. It is not
         // given out as long as a walk is there.
-        check(memcg_online(id(3), id(0)), "no lists for a new cgroup")?;
+        reuse(id(3), id(0))?;
         check(
             below(0).eq([1, 2, 3].map(id)) && below(1).next().is_none(),
             "a new cgroup is where the old one with its number was",
@@ -495,9 +511,9 @@ fn smoke_lru_walk_goes_through_the_tree() -> TestResult {
             below(0).eq([2, 3].map(id)) && walk.next() == Some(id(2)),
             "a walk does not go on from a removed cgroup",
         )?;
-        check(!is_walked(id(1)), "a walk left a cgroup and still holds it")?;
+        check(is_left(id(1)), "a walk left a cgroup and still holds it")?;
         drop(walk);
-        check(memcg_online(id(1), id(6)), "no lists for a new cgroup")?;
+        reuse(id(1), id(6))?;
         check(
             below(6).eq([7, 1].map(id)),
             "a new cgroup is not below its parent",
@@ -539,7 +555,7 @@ fn smoke_lru_walk_survives_a_deep_tree() -> TestResult {
             "a walk does not find out of a removed tree",
         )?;
         check(
-            (1..=LEVELS).all(|place| !is_walked(groups.id(place))),
+            (1..=LEVELS).all(|place| is_left(groups.id(place))),
             "a removed cgroup is held after the walk left it",
         )
     })())
@@ -547,41 +563,44 @@ fn smoke_lru_walk_survives_a_deep_tree() -> TestResult {
 kernel_test_in!("memory/lru", smoke_lru_walk_survives_a_deep_tree);
 
 /// Passes that take a part of the cgroups each go on where the last one stopped. One that began
-/// before others came to the end ends there too, and a new one begins at the root.
+/// before others came to the end ends there too, and a new one begins at the root. The cgroup
+/// that a pass is at keeps its number.
 fn smoke_lru_partial_walks_take_turns() -> TestResult {
     result((|| {
         let groups = Groups::new(&[None, Some(0), Some(0), Some(0)])?;
         let ids = [0, 1, 2, 3].map(|place| groups.id(place));
-        let next = |cycle: &mut Option<u32>| next_in_turn(ids[0], 0, cycle);
-        let (mut first, mut second) = (None, None);
+        let pass = || Turns::new(ids[0], 0);
+        let (mut first, mut second) = (pass(), pass());
         check(
-            next(&mut first) == Some(ids[0])
-                && next(&mut second) == Some(ids[1])
-                && next(&mut first) == Some(ids[2]),
+            first.next() == Some(ids[0])
+                && second.next() == Some(ids[1])
+                && first.next() == Some(ids[2]),
             "two passes do not share their way",
         )?;
         check(
-            next(&mut second) == Some(ids[3]) && next(&mut second).is_none(),
+            second.next() == Some(ids[3]) && second.next().is_none(),
             "a pass does not end with the last cgroup",
         )?;
+        check(first.next().is_none(), "a pass goes on into the next round")?;
+        let mut third = pass();
         check(
-            next(&mut first).is_none(),
-            "a pass goes on into the next round",
-        )?;
-        let mut third = None;
-        check(
-            next(&mut third) == Some(ids[0]) && next(&mut third) == Some(ids[1]),
+            third.next() == Some(ids[0]) && third.next() == Some(ids[1]),
             "a new pass does not begin with the first cgroup",
         )?;
         // Where it stopped is gone.
         memcg_offline(ids[1]);
         check(
-            next(&mut None) == Some(ids[0]),
+            is_walked(ids[1]),
+            "a pass does not hold the cgroup it is at",
+        )?;
+        drop(third);
+        check(
+            pass().next() == Some(ids[0]),
             "a pass goes on from a removed cgroup",
         )?;
         for id in [ids[2], ids[3], ids[0]] {
             check(
-                next(&mut None) == Some(id),
+                pass().next() == Some(id),
                 "a pass that comes at the end meets nobody",
             )?;
         }

@@ -16,9 +16,8 @@
 //! `ifinfomsg` the index and the flags.
 //!
 //! Not here: XDP/gro offload flags, and per-peer queue counts.
-//! Carrier follows the peer's administrative state at transmit
-//! time: a frame for a down peer is dropped, as `veth_xmit` drops
-//! when the peer is not up.
+//! Both ends have carrier while both are up ([`OpenStop`]), and a
+//! frame for a peer that is down is dropped.
 
 extern crate alloc;
 
@@ -27,7 +26,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_lib::sync::{lock_with_spare, shared_arc, IrqSafeSpinLock};
 
 use crate::iface::{self, flags::LinkFlags};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
@@ -175,9 +174,60 @@ fn register_end(
     }
     iface::set_driver_info(&name, "veth", None, String::new());
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
-    // Carrier on from creation; the peer-state drop is at xmit.
-    iface::set_link_metadata(&name, true, None, None);
+    // "netif_carrier_off(dev)" for either end.
+    iface::starts_with_carrier(&name);
+    iface::set_link_metadata(&name, false, None, None);
+    if let Some(dev) = iface::lookup(&name) {
+        iface::set_open_stop_target(&dev, shared_arc(OpenStop { id }));
+    }
     Ok(name)
+}
+
+/// `veth_open` and `veth_close` of the end `id`: both ends have carrier while both are up.
+#[derive(Debug)]
+struct OpenStop {
+    id: u64,
+}
+
+impl OpenStop {
+    /// This end and its peer, while they are a pair.
+    fn names(&self) -> Option<(String, String)> {
+        let ends = ENDS.lock();
+        let end = ends.iter().find(|end| end.id == self.id)?;
+        Some((
+            String::from(end.name.as_str()),
+            String::from(end.peer.as_str()),
+        ))
+    }
+}
+
+fn is_up(name: &str) -> bool {
+    iface::with_features(name, |dev| dev.link_up).unwrap_or(false)
+}
+
+impl iface::OpenStopTarget for OpenStop {
+    /// Before the device is up, so that nobody is told of the carrier it comes up with.
+    fn open(&self, dev: &iface::NetIfaceSnapshot) -> Result<(), i32> {
+        if self.names().is_some_and(|(_, peer)| is_up(&peer)) {
+            iface::set_link_metadata(&dev.name, true, None, None);
+        }
+        Ok(())
+    }
+
+    /// The peer hears of its carrier once this end is up and what it sends arrives. It is
+    /// set without a lock over both ends: this returns only once what it set is still right.
+    fn transition(&self, _event: iface::OpenStopEvent) {
+        let mut set = None;
+        while let Some((name, peer)) = self.names() {
+            let carrier = is_up(&name) && is_up(&peer);
+            if set == Some(carrier) {
+                return;
+            }
+            iface::set_link_metadata(&name, carrier, None, None);
+            iface::set_link_metadata(&peer, carrier, None, None);
+            set = Some(carrier);
+        }
+    }
 }
 
 /// `veth_newlink`: create both ends or neither. The peer is in the namespace

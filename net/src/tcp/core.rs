@@ -382,11 +382,11 @@ pub struct Tcb {
     pub tx_bind: Option<TxBinding>,
     /// `pump_send` is running for this connection on a backpressure-aware
     /// egress. A refused segment is un-sent by taking `snd_nxt` back, which is
-    /// only sound with one pumper; a second caller sets `xmit_again` and
-    /// the owner goes round once more (Linux: the socket lock, with
-    /// `TCP_TSQ_DEFERRED` for a wake that finds it held).
+    /// only sound with one pumper; a second caller leaves what it asks for in
+    /// `xmit_again` and the owner goes round once more with that (Linux: the
+    /// socket lock, with `TCP_TSQ_DEFERRED` for a wake that finds it held).
     pub xmit_owner: bool,
-    pub xmit_again: bool,
+    pub(super) xmit_again: Option<Push>,
     /// When `pump_send` stopped for the device (queue stopped or TSQ limit);
     /// 0 when it is not waiting. Drives the lost-wake probe.
     pub tx_wait_since_cycles: u64,
@@ -1564,7 +1564,7 @@ impl Tcb {
             sndbuf_locked: false,
             tx_bind: None,
             xmit_owner: false,
-            xmit_again: false,
+            xmit_again: None,
             tx_wait_since_cycles: 0,
             tx_refused_in_row: 0,
             path_mtu: None,
@@ -6474,10 +6474,27 @@ fn send_data(
 /// options built 1512-byte IPv4 packets on a 1500-byte path: a real switch
 /// or NIC drops them, and the connection stalls into RTO.
 ///
-/// The MTU of the way to the peer bounds it too (`tcp_sync_mss`).
+/// The MTU of the way to the peer bounds it too, and the largest window that the peer
+/// ever offered (`tcp_sync_mss`).
 pub(crate) fn send_mss(t: &Tcb) -> u32 {
-    let opts = super::options::data_options_len(&t.opts, t.sack_book.pending()) as u32;
-    path_mss(t).saturating_sub(opts).max(1)
+    let len = |blocks| super::options::data_options_len(&t.opts, blocks) as u32;
+    let (fixed, opts) = (len(0), len(t.sack_book.pending()));
+    bound_to_half_window(t, path_mss(t).saturating_sub(fixed), fixed)
+        .saturating_sub(opts - fixed)
+        .max(1)
+}
+
+/// `tcp_bound_to_half_wnd`: `mss`, or half of the largest window of the peer, or all of one
+/// that is tiny. A segment waits for a window that it fits in, so a larger one would go
+/// out by the timer that asks for a window only. `options` is the length of those that
+/// every segment has.
+fn bound_to_half_window(t: &Tcb, mss: u32, options: u32) -> u32 {
+    let window = t.max_window.max(t.snd_wnd);
+    match window > u32::from(DEFAULT_PEER_MSS) {
+        true => mss.min(window / 2),
+        false if window != 0 => mss.min(window.max(68 - TCP_HDR_MIN as u32 - options)),
+        false => mss,
+    }
 }
 
 /// [`send_mss`] with the options counted in: what the peer and the path take.
@@ -7078,7 +7095,10 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         arc.lock().loss.wakeup = true;
         pump_send(arc);
         let mut t = arc.lock();
-        t.loss.wakeup = false;
+        // Another sender that is at it goes on from there.
+        if !t.xmit_owner {
+            t.loss.wakeup = false;
+        }
         recovery::probe_sent(&mut t, congested);
         return;
     }
@@ -7203,7 +7223,7 @@ fn pump_send_as(arc: &Arc<IrqSafeSpinLock<Tcb>>, push: Push) {
             let mut t = arc.lock();
             let mss = send_mss(&t);
             let probe = core::mem::take(&mut t.loss.tlp_new_data);
-            wakeup = core::mem::take(&mut t.loss.wakeup);
+            wakeup = core::mem::take(&mut t.loss.wakeup) && t.retx_queue.is_empty();
             let usable = usable_window(&t, probe, wakeup, mss);
             // TSO: if the memoized egress can segment, build one super-frame of
             // up to `max_tso_bytes` (less header headroom) per emit and let the
@@ -7415,12 +7435,12 @@ fn pump_send_queued(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     egress: &CachedEgress,
     driver: &dyn crate::txq::TxBackpressure,
-    push: Push,
+    mut push: Push,
 ) {
     {
         let mut t = arc.lock();
         if t.xmit_owner {
-            t.xmit_again = true;
+            t.xmit_again = t.xmit_again.max(Some(push));
             return;
         }
         t.xmit_owner = true;
@@ -7428,8 +7448,8 @@ fn pump_send_queued(
     loop {
         pump_send_queued_once(arc, egress, driver, push);
         let mut t = arc.lock();
-        if t.xmit_again {
-            t.xmit_again = false;
+        if let Some(asked) = t.xmit_again.take() {
+            push = asked;
             continue;
         }
         t.xmit_owner = false;
@@ -7454,7 +7474,7 @@ fn pump_send_queued_once(
             let mut t = arc.lock();
             let mss = send_mss(&t);
             let probe = core::mem::take(&mut t.loss.tlp_new_data);
-            wakeup = core::mem::take(&mut t.loss.wakeup);
+            wakeup = core::mem::take(&mut t.loss.wakeup) && t.retx_queue.is_empty();
             let usable = usable_window(&t, probe, wakeup, mss);
             let tso_max = tso_max(&egress.dev, t.is_ipv6);
             if usable == 0 {

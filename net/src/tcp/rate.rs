@@ -244,13 +244,14 @@ pub(super) fn note_short(t: &mut Tcb, len: u32, mss: u32) {
     }
 }
 
-/// How what waits to be sent is asked for (the `nonagle` of `tcp_push`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How what waits to be sent is asked for (the `nonagle` of `tcp_push`), from what sends
+/// least to what sends all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Push {
-    /// As the options of the socket say (`tp->nonagle`).
-    Pending,
     /// More follows soon (`MSG_MORE`): `TCP_NAGLE_CORK`.
     More,
+    /// As the options of the socket say (`tp->nonagle`).
+    Pending,
     /// All of it now: `TCP_NAGLE_PUSH`.
     All,
 }
@@ -465,6 +466,27 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/rate", a_segment_waits_for_a_window_that_it_fits_in);
+
+    /// `tcp_bound_to_half_wnd`: a peer with a small window gets segments of half of the
+    /// largest one that it ever offered, or of all of one that is tiny.
+    fn a_segment_is_half_a_small_window() -> TestResult {
+        let size = |largest: u32, now: u32| {
+            with_connection(|t| {
+                t.max_window = largest;
+                t.snd_wnd = now;
+                send_mss(t)
+            })
+        };
+        kt_assert_eq!(size(0, 0), Some(1000));
+        kt_assert_eq!(size(2000, 0), Some(1000));
+        kt_assert_eq!(size(1200, 500), Some(600));
+        kt_assert_eq!(size(0, 1200), Some(600));
+        kt_assert_eq!(size(536, 0), Some(536));
+        // 68 bytes with the header.
+        kt_assert_eq!(size(10, 10), Some(48));
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/rate", a_segment_is_half_a_small_window);
 
     /// The first segment is in flight, sent `ago_ns` before now.
     fn send_one(t: &mut Tcb, ago_ns: u64) {

@@ -237,7 +237,7 @@ pub(crate) struct Lruvec {
     /// `cost`, likewise.
     pub(crate) cost: IrqSafeSpinLock<[Cost; 2]>,
     /// The cgroup that partial walks through those below met last (`position` and `generation`
-    /// of `mem_cgroup_reclaim_iter`), and how often they came to the end ([`next_in_turn`]).
+    /// of `mem_cgroup_reclaim_iter`), and how often they came to the end ([`Turns`]).
     cursor: AtomicU32,
     cycle: AtomicU32,
     /// The objects in caches that are charged to the cgroup, or to one below it that is gone
@@ -643,40 +643,67 @@ impl Drop for Walk {
     }
 }
 
-/// `mem_cgroup_iter` for passes that go through a part of the cgroups at a time: the next one
-/// of `root` and those below it for a pass over `node`, where the last pass stopped. Passes at
-/// the same time share the walk. `cycle` is `None` at first; when all were met since, by this
-/// pass or by another, there is no next one.
-pub(crate) fn next_in_turn(root: u32, node: usize, cycle: &mut Option<u32>) -> Option<u32> {
-    let lists = lruvec(root, node);
-    let is_first = cycle.is_none();
-    let now = lists.cycle.load(Ordering::Acquire);
-    if *cycle.get_or_insert(now) != now {
-        return None;
-    }
-    loop {
-        let at = lists.cursor.load(Ordering::Acquire);
-        // One that is gone is no place to go on from (`invalidate_reclaim_iterators`).
-        let next = if at == root || (is_online(at) && is_within(at, root)) {
-            Walk::after(root, at).next()
-        } else {
-            Some(root)
-        };
-        let new = next.unwrap_or(Lruvec::START);
-        let (order, failed) = (Ordering::AcqRel, Ordering::Acquire);
-        let moved = lists.cursor.compare_exchange(at, new, order, failed);
-        if moved.is_err() {
-            continue;
+/// `mem_cgroup_iter` for a pass over a node that goes through a part of the cgroups, a root
+/// first and then what is below it: it goes on where the last such pass stopped, and passes at
+/// the same time share the walk. It ends when all were met since it began, by it or by others.
+pub(crate) struct Turns {
+    root: u32,
+    node: usize,
+    /// `generation` of the `mem_cgroup_reclaim_cookie`: [`Lruvec::cycle`] when it began.
+    cycle: Option<u32>,
+    /// Holds the cgroup that it met last (`css_tryget`).
+    _there: Walk,
+}
+
+impl Turns {
+    pub(crate) fn new(root: u32, node: usize) -> Self {
+        Self {
+            root,
+            node,
+            cycle: None,
+            _there: Walk::below(root),
         }
-        if next.is_none() {
-            let before = lists.cycle.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Iterator for Turns {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let root = self.root;
+        let lists = lruvec(root, self.node);
+        let is_first = self.cycle.is_none();
+        loop {
+            let now = lists.cycle.load(Ordering::Acquire);
             if is_first {
-                // Who comes at the end begins the next one, so that it meets somebody.
-                *cycle = Some(before.wrapping_add(1));
+                self.cycle = Some(now);
+            } else if self.cycle != Some(now) {
+                return None;
+            }
+            let at = lists.cursor.load(Ordering::Acquire);
+            // One that is gone is no place to go on from (`invalidate_reclaim_iterators`).
+            let (next, walk) = if at == root || (is_online(at) && is_within(at, root)) {
+                let mut walk = Walk::after(root, at);
+                (walk.next(), walk)
+            } else {
+                (Some(root), Walk::below(root))
+            };
+            let new = next.unwrap_or(Lruvec::START);
+            let (order, failed) = (Ordering::AcqRel, Ordering::Acquire);
+            let moved = lists.cursor.compare_exchange(at, new, order, failed);
+            if moved.is_err() {
                 continue;
             }
+            self._there = walk;
+            if next.is_none() {
+                lists.cycle.fetch_add(1, Ordering::AcqRel);
+                if is_first {
+                    // Who comes at the end begins the next round, so that it meets somebody.
+                    continue;
+                }
+            }
+            return next;
         }
-        return next;
     }
 }
 

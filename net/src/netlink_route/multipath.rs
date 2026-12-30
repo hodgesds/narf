@@ -12,7 +12,7 @@ use core::sync::atomic::AtomicBool;
 
 use super::{
     iface_name_for_index_in, next_hop, push_rtattr, rta_align, via_nexthop, MutationAuthority,
-    RouteEvent, EINVAL, ENODEV, EOPNOTSUPP, EPERM, ESRCH, MAX_CONFIGURED, NLM_F_APPEND,
+    RouteEvent, EEXIST, EINVAL, ENODEV, EOPNOTSUPP, EPERM, ESRCH, MAX_CONFIGURED, NLM_F_APPEND,
     NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTA_GATEWAY,
 };
 use crate::route::{refusal, Gateway, Hop, HopMatch, Scope};
@@ -216,7 +216,8 @@ pub(super) fn named4(
 }
 
 /// `ip6_route_multipath_add`: `route` with each next hop in `raw`, and the weight of that.
-/// They are to become siblings, so each needs a gateway.
+/// They are to become siblings, so each needs a gateway, and none is named twice
+/// (`ip6_route_info_append`).
 #[inline(never)]
 pub(super) fn hops6(
     authority: &MutationAuthority<'_>,
@@ -230,7 +231,7 @@ pub(super) fn hops6(
         return Err(EPERM);
     }
     let net_ns_id = authority.net_ns_id;
-    let mut entries = Vec::new();
+    let mut entries: Vec<(crate::ipv6::route::Route, u16)> = Vec::new();
     for asked in &parse(raw, msg)? {
         let gateway = asked.gateway6()?.or(route.gateway);
         if gateway.is_none() || refusal(route.kind).is_some() {
@@ -248,6 +249,12 @@ pub(super) fn hops6(
             msg,
         )?;
         next_hop::check_source6(net_ns_id, route.preferred_src, &dev, msg)?;
+        if entries
+            .iter()
+            .any(|(other, _)| other.iface == dev && other.gateway == gateway)
+        {
+            return Err(EEXIST);
+        }
         let hop = crate::AdminIpv6Route { gateway, ..*route };
         entries.push((hop.out_of(dev), asked.weight));
     }
@@ -265,19 +272,26 @@ pub(super) fn add6(
     hops: Vec<(crate::ipv6::route::Route, u16)>,
     mut nlflags: u16,
     events: &mut Vec<RouteEvent>,
+    msg: &mut Option<&'static str>,
 ) -> Result<(), i32> {
     use crate::ipv6::route::{insert_share_in, siblings_of_in, take_in};
     let table = route.table;
-    let told = nlflags & NLM_F_APPEND
-        | match nlflags & NLM_F_REPLACE {
-            0 => NLM_F_CREATE,
-            _ => NLM_F_REPLACE,
+    let replaces = nlflags & NLM_F_REPLACE != 0;
+    let told = (nlflags & NLM_F_APPEND)
+        | match replaces {
+            true => NLM_F_REPLACE,
+            false => NLM_F_CREATE,
         };
     let mut added: Vec<crate::ipv6::route::Route> = Vec::new();
     let mut result = Ok(());
     for (entry, weight) in hops {
         let (sibling, share) = (entry.clone(), route.share(weight));
         if let Err(errno) = insert_share_in(net_ns_id, table, share, sibling, nlflags, true) {
+            if replaces && !added.is_empty() {
+                *msg = Some(
+                    "ipv6: multipath route replace failed (check consistency of installed routes)",
+                );
+            }
             result = Err(errno);
             break;
         }

@@ -1138,8 +1138,7 @@ impl<'a> Pass<'a> {
             }
             return;
         }
-        let mut cycle = None;
-        while let Some(id) = lru::next_in_turn(self.memcg, node, &mut cycle) {
+        for id in lru::Turns::new(self.memcg, node) {
             self.shrink_memcg(id, node);
             if self.freed >= self.goal {
                 break;
@@ -1310,8 +1309,8 @@ const fn isolated(file: bool) -> NodeItem {
 /// what the pass asks of it.
 ///
 /// With [`ReclaimFlags::NO_UNMAP`] only pages go that nobody has mapped, and the pass neither
-/// allocates, waits nor writes, so the caller may hold locks that sleep. Without it the caller
-/// holds no lock.
+/// allocates (but for names of a cgroup, [`crate::memcg::shrink_slab`]), waits nor writes, so
+/// the caller may hold locks that sleep. Without it the caller holds no lock.
 pub(crate) fn shrink(ctx: &ReclaimCtx, swappiness: u64) -> Reclaimed {
     if ctx.target_pages == 0 {
         return Reclaimed::default();

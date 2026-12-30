@@ -544,6 +544,11 @@ fn vfs_write(ctx: &mut dyn TrapContext) {
                 ctx.set_return(SyscallReturn::ok(0));
                 return;
             }
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                drop(_position_guard);
+                handler_sys_read::restart_read(ctx);
+                return;
+            }
             Err(narf_filesystem::FsError::BrokenPipe) => {
                 if endpoint.epipe_raises_sigpipe() {
                     raise_signal_pending(task, 13); // SIGPIPE even after a prefix

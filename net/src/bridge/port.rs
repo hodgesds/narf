@@ -577,14 +577,20 @@ mod kernel_smoke {
         iface::unregister(P1);
     }
 
+    fn create(address: Option<[u8; 6]>) -> Result<(), &'static str> {
+        let req = link_ops::LinkReq {
+            ifname: Some(BRIDGE),
+            address,
+            ..link_ops::LinkReq::default()
+        };
+        let made = (BRIDGE_LINK_OPS.newlink)(&req, None);
+        made.map(drop).map_err(|_| "no bridge")
+    }
+
     /// A bridge that is up, with two ports that are.
     fn setup() -> Result<(), &'static str> {
         clean();
-        let req = link_ops::LinkReq {
-            ifname: Some(BRIDGE),
-            ..link_ops::LinkReq::default()
-        };
-        (BRIDGE_LINK_OPS.newlink)(&req, None).map_err(|_| "no bridge")?;
+        create(None)?;
         iface::register(P0, [0x02, 0, 0, 0xfe, 0, 1], send0);
         iface::register(P1, [0x02, 0, 0, 0xfe, 0, 2], send1);
         for name in [P0, P1] {
@@ -1572,14 +1578,6 @@ mod kernel_smoke {
     fn smoke_bridge_id_of_a_new_bridge() -> TestResult {
         result((|| {
             clean();
-            let create = |address| {
-                let req = link_ops::LinkReq {
-                    ifname: Some(BRIDGE),
-                    address,
-                    ..link_ops::LinkReq::default()
-                };
-                (BRIDGE_LINK_OPS.newlink)(&req, None).map_err(|_| "no bridge")
-            };
             let id = || get_bridge(super::super::IFLA_BR_BRIDGE_ID);
             create(None)?;
             if id()? != [0x80, 0, 0, 0, 0, 0, 0, 0] || get_bridge(IFLA_BR_ROOT_ID)? != id()? {
@@ -1605,6 +1603,45 @@ mod kernel_smoke {
         })())
     }
     kernel_test_in!("net/bridge", smoke_bridge_id_of_a_new_bridge);
+
+    /// `br_port_state_selection` is the first to take the carrier that a bridge registers
+    /// with, and gives it back once a port forwards. Each change counts once.
+    fn a_bridge_counts_the_changes_of_its_carrier() -> TestResult {
+        result((|| {
+            clean();
+            let counts = || {
+                let dev = iface::lookup(BRIDGE)?;
+                let changes = (dev.carrier_up_count, dev.carrier_down_count);
+                Some((dev.carrier, dev.carrier_changes, changes))
+            };
+            // `br_stp_change_bridge_id`, for the address that it is given.
+            create(Some(STATION))?;
+            if counts() != Some((false, 1, (0, 1))) {
+                return Err("a new bridge with an address has carrier");
+            }
+            let _ = bridge_dellink(BRIDGE);
+            create(None)?;
+            iface::set_link_state(BRIDGE, true);
+            if counts() != Some((true, 0, (0, 0))) {
+                return Err("a bridge that never had a port changed its carrier");
+            }
+            iface::register(P0, [0x02, 0, 0, 0xfe, 0, 1], send0);
+            add_port(BRIDGE, P0).map_err(|_| "not a port")?;
+            if counts() != Some((false, 1, (0, 1))) {
+                return Err("a bridge has carrier with its only port down");
+            }
+            iface::set_link_state(P0, true);
+            if counts() != Some((true, 2, (1, 1))) {
+                return Err("a port that forwards gives no carrier, or not once");
+            }
+            iface::set_link_state(P0, false);
+            if counts() != Some((false, 3, (1, 2))) {
+                return Err("the carrier does not go with the port, or not once");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", a_bridge_counts_the_changes_of_its_carrier);
 
     /// Run executor rounds until `done` or five seconds pass.
     fn rounds_until(mut done: impl FnMut() -> bool) -> bool {

@@ -213,7 +213,8 @@ struct Bridge {
     hello_timer: Option<u64>,
     tcn_timer: Option<u64>,
     topology_change_timer: Option<u64>,
-    /// Whether a port forwards, which is the carrier the device is to have.
+    /// The carrier the device is to have: the one it registered with, and from the first
+    /// `br_port_state_selection` on whether a port forwards.
     carrier: bool,
     group_fwd_mask: u16,
     /// `br->group_addr`: where BPDUs go, and come from.
@@ -261,7 +262,7 @@ impl Bridge {
             hello_timer: None,
             tcn_timer: None,
             topology_change_timer: None,
-            carrier: false,
+            carrier: true,
             group_fwd_mask: 0,
             group_addr: stp::GROUP_ADDR,
             options: 0,
@@ -538,9 +539,9 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
     iface::set_driver_info(&name, "bridge", None, String::new());
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
     iface::set_ndo_open_stop(&name, bridge_open_stop);
-    // Carrier off until a port is usable (`br_dev_open` +
-    // `br_port_carrier_check` in spirit).
-    iface::set_link_metadata(&name, false, None, None);
+    // Nothing in `br_dev_setup` takes its carrier; `br_port_state_selection` is the first to.
+    iface::starts_with_carrier(&name);
+    iface::set_link_metadata(&name, true, None, None);
     // `eth_hw_addr_random`, or `rtnl_create_link` with an IFLA_ADDRESS.
     let _ = iface::with_features(&name, |e| {
         e.addr_assign_type = if req.address.is_some() {
@@ -550,11 +551,14 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
         };
     });
     {
-        // `br_dev_newlink`: only IFLA_ADDRESS goes into the identifier.
-        let bridge = Bridge::new(id, &name, req.address.unwrap_or_default());
+        let bridge = Bridge::new(id, &name, [0; 6]);
         let mut g = lock_with_spare(|| BRIDGES.lock(), 1);
         g.push(bridge);
         NR_BRIDGES.store(g.len(), Ordering::Release);
+    }
+    // `br_dev_newlink`: only IFLA_ADDRESS goes into the identifier.
+    if let Some(address) = req.address {
+        stp::with(|b| b.name == name, |stp| stp.change_bridge_id(address));
     }
     sysfs::sync(&name);
     if parsed {

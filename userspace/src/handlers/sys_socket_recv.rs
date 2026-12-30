@@ -826,17 +826,25 @@ pub(super) fn tcp_send_all_with(
     mut copy: impl FnMut(usize, usize) -> Result<alloc::vec::Vec<u8>, u64>,
 ) -> SendAll {
     const CHUNK: usize = 1 << 20;
+    // `out`: the call ends before the range that the end of the last one waited for, so that
+    // end is pushed as the flags of the call ask.
+    let cut_short = |done| {
+        if !more {
+            narf_net::tcp_stack::push_pending(tcb);
+        }
+        SendAll::Done(done)
+    };
     let mut done = sock_progress_take(ctx, sock).min(len);
     while done < len {
         let want = core::cmp::min(CHUNK, len - done);
         let payload = match copy(done, want) {
             Ok(p) => p,
-            Err(_) if done > 0 => return SendAll::Done(done),
+            Err(_) if done > 0 => return cut_short(done),
             Err(e) => return SendAll::Err(crate::socket::SockError::Stack(e as i32)),
         };
         // The next range of the same call follows at once.
-        let more = more || done + want < len;
-        match narf_net::tcp_stack::send_errno_more(tcb, &payload, more) {
+        let follows = done + want < len;
+        match narf_net::tcp_stack::send_errno_more(tcb, &payload, more || follows) {
             Ok(n) => {
                 done += n;
                 if n == want {
@@ -844,7 +852,7 @@ pub(super) fn tcp_send_all_with(
                 }
             }
             Err(e) if e == narf_lib::errno::EAGAIN as i32 => {}
-            Err(_) if done > 0 => return SendAll::Done(done),
+            Err(_) if done > 0 => return cut_short(done),
             Err(e) => return SendAll::Err(crate::socket::SockError::from_stack(e)),
         }
         if done == 0 {
@@ -861,7 +869,7 @@ pub(super) fn tcp_send_all_with(
             StreamWait::Retry(deadline) => resumed_timeo = deadline,
             // `done > 0` here, so the wait only ever returns the prefix.
             StreamWait::Return | StreamWait::Fail(_) | StreamWait::Restart => {
-                return SendAll::Done(done)
+                return cut_short(done)
             }
         }
     }

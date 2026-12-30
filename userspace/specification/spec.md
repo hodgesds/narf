@@ -1703,8 +1703,8 @@ call again. A signal or the SO_RCVTIMEO timeout ends it as described for
 sends above.
 A `FileOps` read that answers `FsError::Restart` (`-ERESTARTSYS`: a
 `/dev/hwrng` read that a signal or the freezer stopped before its first
-byte) leaves `read`, `readv`, `pread64`, `preadv` and `sendfile`
-with a restart-pending frame (`splice` refuses character devices): the task freezes there if it has to, and the
+byte), or such a write (one to `memory.reclaim`), leaves `read`, `readv`, `pread64`, `preadv`,
+`sendfile`, `write`, `writev`, `pwrite64` and `pwritev` with a restart-pending frame (`splice` refuses character devices): the task freezes there if it has to, and the
 call runs again, `O_NONBLOCK` or not, unless a handler without `SA_RESTART`
 makes it `EINTR`. In an `io_submit` request it is `-EINTR` (`aio_rw_done`).
 These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
@@ -2220,7 +2220,11 @@ ordinary `munmap(2)` inspects the affected range under the mm-level VMA
 transaction and bypasses SysV owner/attachment registries when none overlap,
 so a first concurrent attach cannot race an unaccounted unmap. `munmap(2)`,
 `MAP_FIXED`, `SHM_REMAP`, and an
-`MREMAP_FIXED` destination replacement update `shm_nattch`; a
+`MREMAP_FIXED` destination replacement update `shm_nattch`. It counts VMAs, as
+`shm_open` and `shm_close` do: a segment counts its attachments, and what reads the
+number (`shmctl`, `/proc/sysvipc/shm`) adds the further VMAs that a hole, `mprotect` or
+`mlock` made of one. A range that goes sets `shm_dtime` and `shm_lpid`, also when it is
+only a part of an attachment. A
 later `shmdt(2)` removes the lowest VMA that fits its address, whatever its length, and
 those of the same `shmat` that fit and end within the segment. What `mremap` added past
 the end of the segment stays if `mprotect` made VMAs of its own of it. Fork duplicates each inherited attachment and its count,

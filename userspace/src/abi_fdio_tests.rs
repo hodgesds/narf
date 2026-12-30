@@ -47,8 +47,9 @@ fn make_pipe() -> Result<(u32, u32), &'static str> {
 // ── read / write ───────────────────────────────────────────────────
 
 /// `-ERESTARTSYS` (`FsError::Restart`: `rng_dev_read` with a signal or a
-/// freeze before its first byte, or an ioctl that waits). The call has no result of its own: the
-/// frame is left for the way out, which runs it again or makes it -EINTR.
+/// freeze before its first byte, a write that reclaims, or an ioctl that
+/// waits). The call has no result of its own: the frame is left for the way
+/// out, which runs it again or makes it -EINTR.
 fn smoke_abi_fdio_interrupted_call_is_restarted() -> TestResult {
     use alloc::boxed::Box;
     use alloc::sync::Arc;
@@ -63,7 +64,7 @@ fn smoke_abi_fdio_interrupted_call_is_restarted() -> TestResult {
             Err(FsError::Restart)
         }
         fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-            Box::pin(async { Err(FsError::InvalidData) })
+            Box::pin(async { Err(FsError::Restart) })
         }
         fn stat(&self) -> Stat {
             Stat {
@@ -107,6 +108,19 @@ fn smoke_abi_fdio_interrupted_call_is_restarted() -> TestResult {
         }
         if call(Syscall::Preadv.raw(), a3(file, iov_ptr, 1, 0)) != Some(0xDEAD) {
             return Err("an interrupted preadv must be restarted");
+        }
+        // `user_proactive_reclaim`, for a write to `memory.reclaim`.
+        if call(Syscall::Write.raw(), a2(file, ptr, 8)) != Some(0xDEAD) {
+            return Err("an interrupted write must be restarted");
+        }
+        if call(Syscall::Pwrite64.raw(), a3(file, ptr, 8, 0)) != Some(0xDEAD) {
+            return Err("an interrupted pwrite64 must be restarted");
+        }
+        if call(Syscall::Writev.raw(), a2(file, iov_ptr, 1)) != Some(0xDEAD) {
+            return Err("an interrupted writev must be restarted");
+        }
+        if call(Syscall::Pwritev.raw(), a3(file, iov_ptr, 1, 0)) != Some(0xDEAD) {
+            return Err("an interrupted pwritev must be restarted");
         }
         // DRM_IOCTL_AMDGPU_GEM_VA, which waits for the GPU.
         if call(Syscall::Ioctl.raw(), a2(file, 0xc028_6448, ptr)) != Some(0xDEAD) {

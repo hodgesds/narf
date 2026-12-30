@@ -58,7 +58,7 @@ pub(super) fn park_blocking_read(
     )
 }
 
-/// End a read that a signal or the freezer stopped before it had anything
+/// End a read or a write that a signal or the freezer stopped before it did anything
 /// ([`narf_filesystem::FsError::Restart`], Linux's `-ERESTARTSYS`): the
 /// task freezes here if it has to (`try_to_freeze` in `get_signal`), and
 /// the call runs again from its original arguments, unless a handler

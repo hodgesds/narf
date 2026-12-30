@@ -4107,7 +4107,7 @@ fn apply_mutation(
                     let nlflags = hdr.flags;
                     let hops = multipath::hops6(authority, &route, raw, oif, onlink, msg)?;
                     let net_ns_id = authority.net_ns_id;
-                    return multipath::add6(net_ns_id, &route, hops, nlflags, events);
+                    return multipath::add6(net_ns_id, &route, hops, nlflags, events, msg);
                 }
                 if refuses {
                     if !authority.net_admin {

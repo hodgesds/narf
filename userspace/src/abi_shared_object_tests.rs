@@ -153,6 +153,54 @@ kernel_test_in!(
     smoke_abi_shared_object_grown_shm_mapping_is_one_attachment
 );
 
+/// `shm_nattch` counts the mappings of a segment (`shm_open`, `shm_close`): three once
+/// `mprotect` cut one, one less for each that goes, and none after `shmdt`.
+fn smoke_abi_shared_object_nattch_counts_mappings() -> TestResult {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const IPC_STAT: u64 = 2;
+    const PROT_READ: u64 = 1;
+    with_space(|_| {
+        let id = call(Syscall::Shmget.raw(), a2(0, 5 * PAGE, IPC_CREAT | 0o600))
+            .filter(|id| *id > 0)
+            .ok_or("setup: shmget failed")? as u64;
+        // `shmid64_ds::shm_nattch`.
+        let attached = || {
+            let mut stat = [0u64; 14];
+            let args = a2(id, IPC_STAT, stat.as_mut_ptr() as u64);
+            (call(Syscall::Shmctl.raw(), args) == Some(0)).then_some(stat[11])
+        };
+        let verdict = (|| -> Result<(), &'static str> {
+            let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .ok_or("setup: shmat failed")? as u64;
+            if attached() != Some(1) {
+                return Err("a new attachment is not one mapping");
+            }
+            let middle = a2(base + 2 * PAGE, PAGE, PROT_READ);
+            if call(Syscall::MProtect.raw(), middle) != Some(0) || attached() != Some(3) {
+                return Err("the mappings that mprotect made do not count");
+            }
+            if unmap(base + 2 * PAGE, 1) != Some(0) || attached() != Some(2) {
+                return Err("a mapping that went still counts");
+            }
+            if unmap(base + 4 * PAGE, 1) != Some(0) || attached() != Some(2) {
+                return Err("a mapping that became shorter does not count once");
+            }
+            if call(Syscall::Shmdt.raw(), a0(base)) != Some(0) || attached() != Some(0) {
+                return Err("shmdt left something attached");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+        verdict
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shared_object",
+    smoke_abi_shared_object_nattch_counts_mappings
+);
+
 /// `ksys_shmdt` goes by the mappings: the one at the address, whatever its length, and then
 /// those that end no later than the segment does. What `mremap` added past the end of the
 /// segment stays if `mprotect` made mappings of its own of it, each for another `shmdt`.
@@ -174,7 +222,7 @@ fn smoke_abi_shared_object_shmdt_of_a_cut_attachment() -> TestResult {
                 .ok_or("growing an attachment failed")? as u64;
             for page in [1, 3] {
                 let args = a2(grown + page * PAGE, PAGE, PROT_READ);
-                if call(Syscall::Mprotect.raw(), args) != Some(0) {
+                if call(Syscall::MProtect.raw(), args) != Some(0) {
                     return Err("setup: mprotect failed");
                 }
             }

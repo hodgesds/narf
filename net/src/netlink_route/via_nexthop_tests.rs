@@ -878,7 +878,7 @@ fn a_message_about_an_ipv6_route_is_that_of_the_table() -> TestResult {
         };
         type Step = (u16, u16, Vec<u8>, Vec<(u16, Vec<(u32, u8)>)>);
         let all = Vec::from([(a, 1), (b, 2), (a, 3), (b, 4)]);
-        let steps: [Step; 9] = [
+        let steps: [Step; 12] = [
             (
                 RTM_NEWROUTE,
                 CREATE,
@@ -918,14 +918,28 @@ fn a_message_about_an_ipv6_route_is_that_of_the_table() -> TestResult {
                 Vec::from([(APPEND, all.clone())]),
             ),
             (RTM_DELROUTE, 0, route(&[]), Vec::from([(0, all)])),
+            // A next hop that is named twice.
+            (RTM_NEWROUTE, NLM_F_CREATE, two((a, 5), (a, 5)), Vec::new()),
+            (
+                RTM_NEWROUTE,
+                CREATE,
+                one((a, 5)),
+                Vec::from([(CREATE, Vec::from([(a, 5)]))]),
+            ),
             (
                 RTM_NEWROUTE,
                 NLM_F_CREATE,
-                two((a, 5), (a, 5)),
+                two((a, 6), (a, 5)),
                 Vec::from([
-                    (NLM_F_CREATE, Vec::from([(a, 5)])),
-                    (0, Vec::from([(a, 5)])),
+                    (NLM_F_CREATE, Vec::from([(a, 6), (a, 5)])),
+                    (0, Vec::from([(a, 6)])),
                 ]),
+            ),
+            (
+                RTM_DELROUTE,
+                0,
+                route(&[]),
+                Vec::from([(0, Vec::from([(a, 5)]))]),
             ),
         ];
         for (msg_type, flags, body, want) in steps {

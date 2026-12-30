@@ -336,7 +336,8 @@ pub(crate) fn shrink_slab(ctx: &ReclaimCtx, id: u32, node: usize, priority: u32)
     let freeable = crate::lru::objects_of(id, node);
     let deferred = &crate::lru::lruvec(id, node).deferred;
     // `super_cache_scan`: the caller may hold locks of a filesystem. And a pass in place for
-    // an allocation that failed must not allocate, as this does.
+    // an allocation that failed must not allocate, as this does. For a cgroup at its limit it
+    // may: the machine has memory.
     let in_place = ctx.memcg == 0 && ctx.flags.contains(ReclaimFlags::NO_UNMAP);
     let may_go = !in_place && !ctx.flags.contains(ReclaimFlags::NO_FS);
     crate::reclaim::shrink_objects(freeable, NAMES_BATCH, deferred, priority, |objects| {
@@ -345,13 +346,16 @@ pub(crate) fn shrink_slab(ctx: &ReclaimCtx, id: u32, node: usize, priority: u32)
 }
 
 /// `drop_slab` for the objects that are listed for the cgroups and for the root: ask for all of
-/// them until few go.
+/// them until few go, or the caller is killed.
 pub(crate) fn drop_objects() {
     let ctx = ReclaimCtx::global(0);
     let nodes = crate::frame::online_node_mask() | 1;
     for shift in 0..u64::BITS {
         let mut freed = 0;
         for node in (0..MAX_NUMA_NODES).filter(|node| (nodes >> node) & 1 != 0) {
+            if crate::slowpath::reclaimer_is_dying() {
+                return;
+            }
             for id in core::iter::once(0).chain(crate::lru::Walk::below(0)) {
                 freed += shrink_slab(&ctx, id, node, 0);
             }
@@ -555,9 +559,9 @@ impl ReclaimRounds {
 
 /// Drop some clean page cache of the cgroup that refused a page-cache page
 /// of the current task: a task that reads files at its limit reuses its own
-/// pages. Neither sleeps nor allocates. Returns the pages freed, and at least 1 if there is
-/// room for `pages` pages now (`mem_cgroup_margin` in `try_charge_memcg`): objects that went
-/// are not among the pages freed.
+/// pages, and names that nobody uses. Does not sleep. Returns the pages freed, and at least 1
+/// if there is room for `pages` pages now (`mem_cgroup_margin` in `try_charge_memcg`): objects
+/// that went are not among the pages freed.
 #[cfg(feature = "cgroup")]
 pub(crate) fn reclaim_file_at_limit(id: u32, pages: usize) -> usize {
     let ctx = ReclaimCtx {

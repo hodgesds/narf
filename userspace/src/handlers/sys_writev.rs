@@ -441,6 +441,11 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
                 return;
             }
             Err(narf_filesystem::FsError::WouldBlock) => break,
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                drop(_position_guard);
+                handler_sys_read::restart_read(ctx);
+                return;
+            }
             Err(narf_filesystem::FsError::BrokenPipe) => {
                 // Linux raises SIGPIPE only when nothing was sent
                 // (`unix_stream_sendmsg` `out_pipe`); a successful
