@@ -221,6 +221,8 @@ impl EpollRegistration {
         data: u64,
         instance: &EpollInstance,
     ) -> Arc<Self> {
+        let nests = as_epoll(file).is_some();
+        let backref = EpollBackref(Some(core::ptr::NonNull::from(instance)));
         Arc::new(Self {
             fd,
             active: AtomicBool::new(true),
@@ -230,7 +232,7 @@ impl EpollRegistration {
             ready_prev: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             ready_next: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             file: Arc::downgrade(file),
-            nests: as_epoll(file).is_some(),
+            nests,
             counted: None,
             memory: None,
             offset,
@@ -240,8 +242,20 @@ impl EpollRegistration {
                 last_mask: 0,
                 cell_backed: false,
             }),
-            instance: IrqSafeSpinLock::new(EpollBackref(Some(core::ptr::NonNull::from(instance)))),
+            // Two classes for lockdep: an event of a file takes the first before
+            // the cell of the epoll, and that cell comes before the second.
+            instance: if nests {
+                Self::lock_for_nested(backref)
+            } else {
+                IrqSafeSpinLock::new(backref)
+            },
         })
+    }
+
+    /// The lock of a registration of an epoll with an epoll, made in a place of
+    /// its own for lockdep.
+    fn lock_for_nested(backref: EpollBackref) -> IrqSafeSpinLock<EpollBackref> {
+        IrqSafeSpinLock::new(backref)
     }
 
     /// The watched file in [`WATCHES`]. The registration's weak reference
@@ -1005,8 +1019,10 @@ fn efw_fire(w: &EpollFdWake) {
     // An epoll that others watch passes the event on from here, with this lock and
     // that of its own cell held. `ep_loop_check` lets no epoll watch itself, however
     // many are in between (Linux `ep_poll_safewake`'s `spin_lock_irqsave_nested`).
-    // The ready list of that epoll goes by the same level: with the one of an epoll
-    // held, its cell is taken, whose events come here.
+    // The cell of the epoll below is held here too when a scan of its own passes on
+    // what is left (`finish_ready_cycle_with`), without the lock of a file's
+    // registration. So the registration of an epoll has a lock of another class.
+    // The ready list of the epoll reached goes one level up for it.
     let level = w.registration.instance.chain_level();
     let backref = w.registration.instance.lock_nested(level);
     if let Some(instance) = backref.0 {
@@ -1014,7 +1030,8 @@ fn efw_fire(w: &EpollFdWake) {
         // instance is destroyed (`EpollBackref`), the lock is held across the
         // call, and the instance lives in the `Arc` its file owns, so it has
         // not moved since the registration was created.
-        unsafe { instance.as_ref() }.push_ready_at(&w.registration, level);
+        unsafe { instance.as_ref() }
+            .push_ready_at(&w.registration, level + u8::from(w.registration.nests));
     }
 }
 
@@ -4591,6 +4608,47 @@ mod tests {
     kernel_test_in!(
         "userspace/epoll",
         smoke_nested_epoll_keeps_the_level_of_the_later_sample
+    );
+
+    /// An event reaches the epolls above from the file, and from a wait that leaves
+    /// something listed. Both ways take their locks in one order.
+    fn smoke_nested_epolls_hear_of_what_a_wait_leaves() -> TestResult {
+        let file = RaceFile::new(0, false, false);
+        let mut below = file.clone() as Arc<dyn FileOps>;
+        let epolls = [(); 3].map(|()| EpollInstance::new());
+        for epoll in &epolls {
+            let this = epoll.clone() as Arc<dyn FileOps>;
+            if !epoll.ctl_add(FD, &below, 0, EPOLLIN, 0x44, &this) {
+                return TestResult::Fail("CTL_ADD failed");
+            }
+            below = this;
+        }
+        let [first, second, third] = &epolls;
+
+        file.mask.store(POLL_IN, Ordering::Release);
+        file.readiness.set(POLL_IN, 0);
+        if third.ready_list_empty() || third.collect_ready(TASK, 1).len() != 1 {
+            return TestResult::Fail("the event of the file did not reach the last epoll");
+        }
+
+        // As if the epolls above had looked before the event.
+        for epoll in [second, third] {
+            let listed = epoll.lock_ready().pop_front();
+            if let Some(registration) = listed {
+                epoll.lock_ready().finish_poll(&registration, false);
+            }
+        }
+        if first.collect_ready(TASK, 1).len() != 1 || first.ready_list_empty() {
+            return TestResult::Fail("a file with data must stay listed after a wait");
+        }
+        if second.ready_list_empty() || third.ready_list_empty() {
+            return TestResult::Fail("what a wait left did not reach the epolls above");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_nested_epolls_hear_of_what_a_wait_leaves
     );
 
     /// `__ep_eventpoll_poll` asks what is listed whether it still has an event:
