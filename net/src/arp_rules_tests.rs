@@ -242,7 +242,10 @@ fn events() -> Outcome {
         arp_cache::insert_permanent(A, lasting, PEER);
         iface::set_link_metadata(A, true, None, None);
     };
-    let lose = || iface::set_link_metadata(A, false, None, None);
+    let lose = || {
+        iface::set_link_metadata(A, false, None, None);
+        iface::linkwatch_run_queue();
+    };
     learn();
     // A message on the link does not change the permanent one.
     let mut other = PEER;

@@ -9,12 +9,15 @@
 
 use core::net::{IpAddr, SocketAddr};
 
+use narf_scheduler::narf_time::monotonic_ns;
+
 use crate::iface;
 use crate::pkt::IP_PROTO_TCP;
 use crate::route::metrics::{Metric, Metrics};
 use crate::route::{Flow4, RouteBy, SocketFlow};
 
 use super::core::{lookup_tcb, send_mss, tcp_info, Tcb};
+use super::ext_headers::routed_to;
 use super::options::TCP_MIN_MSS;
 use super::pmtu;
 use super::state_machine::TcpState;
@@ -77,7 +80,7 @@ pub(super) fn between(
 /// The metrics of the route that the segments of `t` take.
 fn of_route(t: &Tcb) -> Metrics {
     let (here, peer): (IpAddr, IpAddr) = if t.is_ipv6 {
-        (t.route_src6.into(), t.remote_addr6.into())
+        (t.route_src6.into(), routed_to(t).into())
     } else {
         (t.local_addr.into(), t.remote_addr.into())
     };
@@ -177,7 +180,7 @@ pub(super) fn begin(t: &mut Tcb, link: Option<u32>) {
 fn take_congestion_control(t: &mut Tcb) -> Option<&'static str> {
     let name = t.dst.get().congestion_control()?;
     if t.cc.name() != name {
-        t.cong.reset_bbr();
+        t.cong.reset_model(monotonic_ns(), t.snd_nxt);
         t.cc = tunables::congestion_control(name);
     }
     Some(name)

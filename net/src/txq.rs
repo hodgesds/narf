@@ -1909,9 +1909,7 @@ pub fn dev_deactivate(dev: &crate::iface::NetIfaceSnapshot) {
 }
 
 /// `linkwatch_do_dev` for a carrier change: an up device (`IFF_UP`) is
-/// activated with carrier and deactivated without. NARF runs it when the
-/// driver reports the change, as Linux's urgent events are; Linux defers
-/// a carrier loss to the next `linkwatch_event` (at most a second).
+/// activated with carrier and deactivated without. `iface::linkwatch` says when.
 pub fn linkwatch_do_dev(dev: &crate::iface::NetIfaceSnapshot) {
     if !dev.link_up {
         return;
@@ -2157,17 +2155,18 @@ pub fn tsq_limit(segment: u32, rate: u64, cap: u32) -> u32 {
 }
 
 /// `tcp_update_pacing_rate`: the connection's pacing rate in bytes/s,
-/// `percent` of `cwnd / srtt` (`tcp_pacing_ss_ratio`, `tcp_pacing_ca_ratio`),
+/// `percent` of `window / srtt` (`tcp_pacing_ss_ratio`, `tcp_pacing_ca_ratio`),
+/// for `window` bytes in the segments of the congestion window,
 /// unlimited (`u64::MAX`) before the first RTT sample, and never above
 /// `max_pacing_rate` (`SO_MAX_PACING_RATE`, `sk_max_pacing_rate`).
 /// This is the rate EDT stamps are spaced by for the AIMD algorithms;
 /// BBR overrides it from its bottleneck-bandwidth model
 /// (`CongestionControl::pacing_rate`).
-pub fn pacing_rate(cwnd: u32, percent: u32, srtt_us: u64, max_pacing_rate: u64) -> u64 {
+pub fn pacing_rate(window: u64, percent: u32, srtt_us: u64, max_pacing_rate: u64) -> u64 {
     let rate = if srtt_us == 0 {
         u64::MAX
     } else {
-        (u64::from(cwnd) * u64::from(percent) / 100).saturating_mul(1_000_000) / srtt_us
+        (window.saturating_mul(percent.into()) / 100).saturating_mul(1_000_000) / srtt_us
     };
     rate.min(max_pacing_rate)
 }

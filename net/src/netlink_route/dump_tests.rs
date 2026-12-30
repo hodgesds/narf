@@ -24,18 +24,22 @@ fn next(dump: &mut Dump) -> Vec<Vec<u8>> {
     messages(&datagram.messages).map(<[u8]>::to_vec).collect()
 }
 
-/// The messages of a dump in namespace `net_ns_id`, and how many of them the
-/// first datagram had. `between` runs behind that one, with its messages.
+/// The messages of a dump in namespace `net_ns_id`, and how many of them came before
+/// `between` runs, which gets them: those of as many datagrams as have `least` messages.
 fn read(
     net_ns_id: u64,
     msg_type: u16,
     body: &[u8],
+    least: usize,
     between: impl FnOnce(&[Vec<u8>]) -> Result<(), &'static str>,
 ) -> Result<(Vec<Vec<u8>>, usize), &'static str> {
     let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_DUMP, 9, 0, body);
     let options = ReplyOptions::default();
     let mut dump = dump_of(net_ns_id, &request, options).ok_or("the request begins no dump")?;
     let mut told = next(&mut dump);
+    while told.len() < least && !dump.ended() {
+        told.append(&mut next(&mut dump));
+    }
     let first = told.len();
     if dump.ended() {
         return Err("a long listing is one datagram");
@@ -90,7 +94,7 @@ fn route_dumps_go_on_where_they_were() -> TestResult {
             }
             let mut last = 0;
             let asked = [family, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-            let (told, _) = read(NET, RTM_GETROUTE, &asked, |told| {
+            let (told, _) = read(NET, RTM_GETROUTE, &asked, 1, |told| {
                 last = *numbers(told).last().ok_or("no route is told")?;
                 let answers = [
                     request_in(NET, RTM_DELROUTE, 0, &route(last, 0)),
@@ -139,7 +143,7 @@ fn rule_dumps_go_on_where_they_were() -> TestResult {
         }
         let mut last = 0;
         let asked = [AF_INET, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let (told, _) = read(NET, RTM_GETRULE, &asked, |told| {
+        let (told, _) = read(NET, RTM_GETRULE, &asked, 1, |told| {
             last = *marks(told).last().ok_or("no rule is told")?;
             let answers = [
                 request_in(NET, RTM_NEWRULE, CREATE, &rule(5, 900)),
@@ -158,7 +162,7 @@ fn rule_dumps_go_on_where_they_were() -> TestResult {
         if request_in(NET, RTM_NEWRULE, CREATE, &rule(2000, 902)) != 0 {
             return Err("a rule was not added");
         }
-        let (told, _) = read(NET, RTM_GETRULE, &asked, |_| {
+        let (told, _) = read(NET, RTM_GETRULE, &asked, 1, |_| {
             let there = (1..=COUNT).filter(|mark| *mark != last + 3);
             for mark in there.chain([901]) {
                 if request_in(NET, RTM_DELRULE, 0, &rule(1000, mark)) != 0 {
@@ -205,10 +209,16 @@ fn link_dumps_tell_of_a_change() -> TestResult {
             };
             (ops.newlink)(&req, None).map_err(|_| "dummy newlink")?;
         }
-        let (told, first) = read(NET, RTM_GETLINK, &[0; 16], |told| {
+        // `lo`, those of [`with_devices`], and two of these: a datagram has few of them.
+        let least = 1 + DEVS.len() + 2;
+        let (told, first) = read(NET, RTM_GETLINK, &[0; 16], least, |told| {
             let names = names(told);
             let made_here = names.iter().filter(|name| name.starts_with("dmpd"));
-            for name in made_here.rev().take(2) {
+            let last: Vec<&String> = made_here.rev().take(2).collect();
+            if last.len() != 2 {
+                return Err("the messages so far do not have two devices of this test");
+            }
+            for name in last {
                 gone(name).map_err(|_| "a device was not deleted")?;
             }
             Ok(())

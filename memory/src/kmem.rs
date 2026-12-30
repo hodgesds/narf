@@ -693,6 +693,11 @@ mod charged {
             }
         }
 
+        /// The cgroup that is charged, 0 for none, and the node that it is charged for.
+        pub fn place(&self) -> (u32, usize) {
+            (self.id, self.node.into())
+        }
+
         /// The new frame at `phys` is a page table of what `self` is charged for, which another
         /// task makes: whoever is charged for `self` is charged for it, past any limit if there
         /// is no room, until the frame is freed. The locks may be held that [`charge_table`]
@@ -887,6 +892,10 @@ mod uncharged {
 
         pub fn more_anyway(&self, _bytes: u64) -> Self {
             Self::NONE
+        }
+
+        pub fn place(&self) -> (u32, usize) {
+            (0, 0)
         }
 
         pub(crate) fn charge_table(&self, _phys: PhysAddr) {}

@@ -752,7 +752,10 @@ kernel_test_in!("net/ipv6_conf", answers_to_solicitations_follow_the_sysctls);
 fn unasked_advertisements_follow_the_sysctls() -> TestResult {
     use crate::pkt_ipv6::{neighbor_advertisement, NA_FLAG_OVERRIDE};
     with_iface("v6conf-un", |name| {
-        let carrier = |on: bool| iface::set_link_metadata(name, on, None, None);
+        let carrier = |on: bool| {
+            iface::set_link_metadata(name, on, None, None);
+            iface::linkwatch_run_queue();
+        };
         iface::set_link_state(name, true);
         carrier(true);
         let _ = configure(name, global(4, 1), NODAD);

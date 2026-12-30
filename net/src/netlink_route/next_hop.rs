@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 use narf_lib::errno;
 
 use super::{
-    push_rtattr, AF_INET, AF_INET6, EINVAL, ENETUNREACH, ENODEV, RTA_GATEWAY, RTN_LOCAL,
-    RTN_UNICAST,
+    find_attr, push_rtattr, AF_INET, AF_INET6, EINVAL, ENETUNREACH, ENODEV, RTA_GATEWAY,
+    RTA_PREFSRC, RTN_LOCAL, RTN_UNICAST,
 };
 use crate::ipv4::Ipv4Addr;
 use crate::nexthop::Gateway;
@@ -38,7 +38,7 @@ pub(super) const RTA_VIA: u16 = 18;
 /// (RTA_ENCAP_TYPE).
 pub(super) fn unsupported(request: &[u8]) -> bool {
     const RTA_ENCAP_TYPE: u16 = 21;
-    super::find_attr(request, 12, RTA_ENCAP_TYPE).is_some()
+    find_attr(request, 12, RTA_ENCAP_TYPE).is_some()
 }
 
 /// `fib_gw_from_via`: the router in the value of RTA_VIA (`struct rtvia`).
@@ -114,6 +114,30 @@ pub(super) fn check_source4(
 ) -> Result<(), i32> {
     if source.is_some_and(|source| !crate::iface::is_local_addr_in(net_ns_id, source)) {
         *msg = Some("Invalid prefsrc address");
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// RTA_PREFSRC of a request about an IPv6 route (`rtm_to_fib6_config`); all 0 is none.
+pub(super) fn source6(request: &[u8]) -> Result<Option<[u8; 16]>, i32> {
+    let Some(raw) = find_attr(request, 12, RTA_PREFSRC) else {
+        return Ok(None);
+    };
+    let source: [u8; 16] = raw.try_into().map_err(|_| EINVAL)?;
+    Ok((source != [0; 16]).then_some(source))
+}
+
+/// `ip6_route_info_create_nh`: the source that a new IPv6 route out of `dev` prefers is an
+/// address of this host, and of `dev` if it counts on its link alone.
+pub(super) fn check_source6(
+    net_ns_id: u64,
+    source: Option<[u8; 16]>,
+    dev: &str,
+    msg: &mut Option<&'static str>,
+) -> Result<(), i32> {
+    if source.is_some_and(|source| !crate::ipv6::addrs::is_local_for(net_ns_id, dev, &source)) {
+        *msg = Some("Invalid source address");
         return Err(EINVAL);
     }
     Ok(())
@@ -217,7 +241,7 @@ pub(super) fn check4(
     let gateway = match gateway {
         // `fib_check_nh_v6_gw`.
         Gateway::V6(router) => {
-            return check6(net_ns_id, table, Some(router), oif, onlink, msg);
+            return check6(net_ns_id, table, Some(router), None, oif, onlink, msg);
         }
         Gateway::V4(ip) => ip,
     };
@@ -248,12 +272,14 @@ pub(super) fn check4(
     Ok(found.iface)
 }
 
-/// `fib6_nh_init`: the device of a new IPv6 route of `table`.
+/// `fib6_nh_init`: the device of a new IPv6 route of `table` that prefers `prefsrc` as a
+/// source.
 #[inline(never)]
 pub(super) fn check6(
     net_ns_id: u64,
     table: u32,
     gateway: Option<[u8; 16]>,
+    prefsrc: Option<[u8; 16]>,
     oif: Option<&str>,
     onlink: bool,
     msg: &mut Option<&'static str>,
@@ -274,7 +300,8 @@ pub(super) fn check6(
         }
         if !link_local && !onlink {
             // `ip6_route_check_nh`.
-            let found = crate::ipv6::route::gateway_device_in(net_ns_id, table, &gateway, oif);
+            let found =
+                crate::ipv6::route::gateway_device_in(net_ns_id, table, &gateway, oif, prefsrc);
             dev = Some(found.ok_or(errno::EHOSTUNREACH as i32)?);
         }
         let Some(dev) = dev.as_deref() else {

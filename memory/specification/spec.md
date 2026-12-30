@@ -842,8 +842,11 @@ pub fn register_shrinker(shrinker: Shrinker);
 /// or another shrinker's scan; a busy shrinker is left out, and what a pass would
 /// have asked it for is deferred. A pass asks each for twice the part of its pages that it
 /// looks at of a list, in batches of 8 pages; what is less waits for a later pass
-/// (`do_shrink_slab`). A pass for a cgroup asks for the objects that are charged there in the
-/// same way (`memcg::register_slab_reclaimer`). Those that hold pages of files run for
+/// (`do_shrink_slab`, `reclaim::shrink_objects`). The cached names that are listed for a cgroup
+/// and a node are asked for in the same way after the lists of that cgroup
+/// (`shrink_slab_memcg`), by number and in batches of 1024 (`memcg::register_slab_reclaimer`),
+/// and those of the root with the shrinkers; what goes there does not count as pages
+/// freed (`flush_reclaim_state`). Those that hold pages of files run for
 /// `vm.drop_caches` alone: reclaim takes such pages from the lists (`vmscan`).
 /// What could be freed without swap: pages of files on the lists, and objects.
 pub fn shrinkable_pages() -> usize;
@@ -948,9 +951,25 @@ pub fn lru::drain();
 pub fn lru::drain_all();
 /// The lists of a cgroup, made with it and never freed: the next cgroup with that number has
 /// them. When it is removed its pages become the oldest ones of the cgroup above it
-/// (`lru_reparent_memcg`).
+/// (`lru_reparent_memcg`). `parent` has to have lists.
 pub fn lru::memcg_online(id: u32, parent: u32) -> bool;
 pub fn lru::memcg_offline(id: u32);
+/// Whether reclaim, which goes through the cgroups as a tree (`css_next_descendant_pre`),
+/// still stands where the cgroup `id` was: the number is not for another one yet.
+pub fn lru::is_walked(id: u32) -> bool;
+/// The nearest cgroup from `id` up that is not removed, and the one above `id`: where a list
+/// of objects by cgroup has what is charged to `id` (`list_lru_add`).
+pub fn lru::nearest_online(id: u32) -> u32;
+pub fn lru::parent_of(id: u32) -> u32;
+/// The cgroup and the node that are charged.
+pub fn KernelCharge::place(&self) -> (u32, usize);
+/// `shrink_slab_memcg` of the cache of names: `fn(id, node, priority, may_go)`.
+pub fn memcg::register_slab_reclaimer(reclaimer: SlabReclaimer);
+/// One pass for a write of `memory.max` or `memory.high`, for all that is over it.
+pub fn memcg::reclaim_over_limit(id: u32, pages: usize) -> Option<usize>;
+/// One pass for `memory.reclaim`.
+pub fn memcg::reclaim_proactively(id: u32, pages: usize, swappiness: Option<u64>)
+    -> Option<usize>;
 /// The name by which the cache of a file finds a page again. It is given before anybody
 /// else can find the page there, and goes with the page when that is migrated.
 pub type lru::FileKey = [u64; 3];
@@ -1813,6 +1832,10 @@ impl RegionPerms {
     /// (`vma_has_recency`).
     pub const SEQ_READ: RegionPerms;
     pub const RAND_READ: RegionPerms;
+    /// Linux VM_HUGEPAGE and VM_NOHUGEPAGE (MADV_HUGEPAGE, MADV_NOHUGEPAGE), of which a
+    /// mapping has one at most. Kept for smaps, and as what tells two mappings apart.
+    pub const HUGEPAGE: RegionPerms;
+    pub const NO_HUGEPAGE: RegionPerms;
     /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
     /// gives the mapping that access (AddressSpaceError::AccessDenied). Set
     /// when the mapping is published; asked by mprotect_range under the region
@@ -3483,8 +3506,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   a copy-on-write break is force-charged.
 - Memory-cgroup reclaim runs with no lock held: in the kswapd of the node, which
   works off a node's requests side by side (`memcg::take_requests`) before it
-  completes the ticket of the refused charge, or in a task that writes a limit
-  (`memcg::ReclaimRounds`). It takes pages from the lists of the cgroup being
+  completes the ticket of the refused charge (`memcg::ReclaimRounds`), or in a task that
+  writes a limit (`memcg::reclaim_over_limit`) or `memory.reclaim`. A pass that may wait gives
+  way to other tasks once in a tick. It takes pages from the lists of the cgroup being
   reclaimed and of those below it, by the balance that `memory.reclaim` or
   `vm.swappiness` says. The memcg OOM is
   queued only after several rounds in a row, some milliseconds apart, freed

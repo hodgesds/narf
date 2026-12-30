@@ -115,7 +115,7 @@ impl SocketFile {
         let Some((ours, theirs)) = self.tcp_handshake_fields(to, listener.as_deref()) else {
             return within_host::syn_dropped(ns);
         };
-        if !tcp_stack::loopback_answer_passes(id, from, to, ours, theirs) {
+        if !tcp_stack::loopback_answer_passes(id, from, to, &ours, theirs.as_ref()) {
             return;
         }
         let offered = match &listener {

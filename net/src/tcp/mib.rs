@@ -182,6 +182,15 @@ pub enum Mib {
     /// `TCPAutoCorking`: short writes held for the next one while earlier segments
     /// were in the device.
     AutoCorking,
+    /// `TCPHystartTrainDetect`: slow starts that ended because the ACKs came for so long
+    /// without a pause (`tcp::cubic`).
+    HystartTrainDetect,
+    /// `TCPHystartTrainCwnd`: the windows of these connections, in segments.
+    HystartTrainCwnd,
+    /// `TCPHystartDelayDetect`: those that ended because the round trip became longer.
+    HystartDelayDetect,
+    /// `TCPHystartDelayCwnd`: the windows of these.
+    HystartDelayCwnd,
     /// `TCPMTUPFail`: larger segments that did not get through (`tcp::mtu_probe`).
     MtuProbeFail,
     /// `TCPMTUPSuccess`: those that did.
@@ -283,6 +292,10 @@ const NAMES: [&str; COUNT] = [
     "TCPACKSkippedChallenge",
     "TCPSpuriousRtxHostQueues",
     "TCPAutoCorking",
+    "TCPHystartTrainDetect",
+    "TCPHystartTrainCwnd",
+    "TCPHystartDelayDetect",
+    "TCPHystartDelayCwnd",
     "TCPMTUPFail",
     "TCPMTUPSuccess",
     "TCPMigrateReqSuccess",

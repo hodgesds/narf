@@ -531,6 +531,21 @@ impl PipeBufs {
         (copied, copied)
     }
 
+    /// How much of `max` bytes is in the first `buffers` buffers, and whether there is a
+    /// buffer behind the last one that has some of it.
+    pub fn front_span(&self, buffers: usize, max: usize) -> (usize, bool) {
+        let mut bytes = 0;
+        let mut taken = 0;
+        for frame in self.frames.iter().take(buffers) {
+            if bytes == max {
+                break;
+            }
+            bytes += frame.len.min(max - bytes);
+            taken += 1;
+        }
+        (bytes, taken < self.frames.len())
+    }
+
     pub fn commit(&mut self, mut count: usize) {
         assert!(count <= self.bytes);
         self.bytes -= count;

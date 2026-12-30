@@ -42,9 +42,6 @@ pub struct MemcgUsage {
     pub max: u64,
     /// Page cache charged here and below, tmpfs not counted.
     pub file: u64,
-    /// Objects charged here and below that a cache can let go of
-    /// ([`KernelItem::SlabReclaimable`]).
-    pub slab: u64,
 }
 
 /// What the memory controller provides. Cgroups go by their
@@ -293,36 +290,58 @@ impl SwapScope {
 
 // ── Reclaim ────────────────────────────────────────────────────────
 
-/// `fn(id, pages)`: have the caches of objects that are charged to cgroup `id` and below
-/// let go of `pages` pages of them. Returns the pages that went.
-pub type SlabReclaimer = fn(id: u32, pages: usize) -> usize;
+/// `shrink_slab_memcg` for the cache of names and inodes, `fn(id, node, priority, may_go)`: put
+/// the pressure of a pass at `priority` on what is listed there for cgroup `id`, 0 for the root,
+/// on `node` ([`crate::reclaim::shrink_objects`]), or without `may_go` only count what is to be
+/// asked for later. Returns how many objects went. Called with no spinlock held.
+pub type SlabReclaimer = fn(id: u32, node: usize, priority: u32, may_go: bool) -> u64;
 
 static SLAB_RECLAIMER: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the part of cgroup reclaim that the cache of names and inodes has.
+/// Install the part of reclaim that the cache of names and inodes has.
 pub fn register_slab_reclaimer(reclaimer: SlabReclaimer) {
     SLAB_RECLAIMER.store(reclaimer as usize, Ordering::Release);
 }
 
-/// `shrink_slab` for a cgroup: put the pressure of a pass at `priority` for cgroup `id` on the
-/// objects that are charged to it or to one below it. The caches do not know on which node
-/// they are, so a pass over `node` counts those of all. Returns the pages that went.
+/// `shrink_slab_memcg`, and for the root, 0, the part of `shrink_slab` that knows cgroups: put
+/// the pressure of a pass at `priority` for `ctx` on the objects that are listed for cgroup `id`
+/// on `node`, and on no others. Returns how many went.
 #[inline(never)]
-pub(crate) fn shrink_slab(id: u32, node: usize, priority: u32) -> u64 {
+pub(crate) fn shrink_slab(ctx: &ReclaimCtx, id: u32, node: usize, priority: u32) -> u64 {
     let reclaimer = SLAB_RECLAIMER.load(Ordering::Acquire);
-    let Some(usage) = ops().and_then(|ops| (ops.usage)(id)) else {
-        return 0;
-    };
-    if reclaimer == 0 {
+    if reclaimer == 0 || !crate::lru::is_online(id) {
         return 0;
     }
     // SAFETY: stored only by `register_slab_reclaimer`, from a `SlabReclaimer`; the round
     // trip through `usize` keeps the pointer.
     let reclaimer: SlabReclaimer = unsafe { core::mem::transmute(reclaimer) };
-    let deferred = &crate::lru::lruvec(id, node).deferred;
-    crate::reclaim::shrink_objects(usage.slab / crate::PAGE_SIZE, deferred, priority, |pages| {
-        reclaimer(id, pages)
-    })
+    // `super_cache_scan`: the caller may hold locks of a filesystem. And a pass in place for
+    // an allocation that failed must not allocate, as this does. For a cgroup at its limit it
+    // may: the machine has memory.
+    let in_place = ctx.memcg == 0 && ctx.flags.contains(ReclaimFlags::NO_UNMAP);
+    let may_go = !in_place && !ctx.flags.contains(ReclaimFlags::NO_FS);
+    reclaimer(id, node, priority, may_go)
+}
+
+/// `drop_slab` for the objects that are listed for the cgroups and for the root: ask for all of
+/// them until few go, or the caller is killed.
+pub(crate) fn drop_objects() {
+    let ctx = ReclaimCtx::global(0);
+    let nodes = crate::frame::online_node_mask() | 1;
+    for shift in 0..u64::BITS {
+        let mut freed = 0;
+        for node in (0..MAX_NUMA_NODES).filter(|node| (nodes >> node) & 1 != 0) {
+            if crate::slowpath::reclaimer_is_dying() {
+                return;
+            }
+            for id in core::iter::once(0).chain(crate::lru::Walk::below(0)) {
+                freed += shrink_slab(&ctx, id, node, 0);
+            }
+        }
+        if freed >> shift <= 1 {
+            break;
+        }
+    }
 }
 
 /// `event` happened to `pages` pages of cgroup `id` on `node`.
@@ -372,9 +391,10 @@ pub(crate) fn count_file_use_of(id: u32, node: usize, file_use: FileUse, pages: 
     }
 }
 
-/// Rounds in a row without progress before reclaim gives up, where giving up has
-/// consequences: an OOM kill, or an error to who asked (Linux
-/// `MAX_RECLAIM_RETRIES` is 16).
+/// How often reclaim for a cgroup that a program asked for, or needs to lower a limit, may free
+/// nothing before it gives up.
+pub const MAX_RECLAIM_RETRIES: u32 = 16;
+/// Rounds in a row without progress before reclaim that ends in an OOM kill gives up.
 const RECLAIM_RETRIES: u32 = 12;
 /// The same for reclaim that may as well free nothing.
 const BRIEF_RETRIES: u32 = 2;
@@ -411,11 +431,53 @@ fn reclaim(id: u32, pages: usize, swappiness: Option<u64>, flags: ReclaimFlags) 
     Reclaimed { freed, dirty }
 }
 
+/// One pass for a program that asked for it (`MEMCG_RECLAIM_PROACTIVE`), over cgroup `id` and
+/// those below it, for `pages` pages or a cluster if that is more, by its own `swappiness` if it
+/// gave one. Returns how many went; `None` if the cgroup is gone (`memcg_is_dying`). Does I/O,
+/// and may sleep: call it with no lock held.
+pub fn reclaim_proactively(id: u32, pages: usize, swappiness: Option<u64>) -> Option<usize> {
+    if id == 0 || !crate::lru::is_online(id) {
+        return None;
+    }
+    let pages = pages.max(crate::lru::CLUSTER);
+    Some(reclaim(id, pages, swappiness, ReclaimFlags::PROACTIVE).freed)
+}
+
+/// One pass for a task that lowered `memory.max` or `memory.high` of cgroup `id`
+/// (`memory_max_write`, `memory_high_write`), over it and those below it, for the `pages` pages
+/// that it has more than that, or a cluster if that is more. Returns how many went; `None` if
+/// the cgroup is gone (`memcg_is_dying`). Does I/O, and may sleep: call it with no lock held.
+///
+/// If it freed nothing, and met pages that files do not have yet, it waits until some are
+/// written.
+pub fn reclaim_over_limit(id: u32, pages: usize) -> Option<usize> {
+    if id == 0 || !crate::lru::is_online(id) {
+        return None;
+    }
+    let pages = pages.max(crate::lru::CLUSTER);
+    let Reclaimed { freed, dirty } = reclaim(id, pages, None, ReclaimFlags::DIRECT);
+    note_pressure(id, freed, pages);
+    if freed == 0 && dirty {
+        let node = crate::frame::local_node();
+        crate::reclaim_throttle::wait(node, crate::reclaim_throttle::Reason::Writeback);
+    }
+    Some(freed)
+}
+
+/// `vmpressure_calc_level` past `vmpressure_level_med`, 60%, with what was asked for in place
+/// of what was scanned: the sockets of cgroup `id` are told.
+fn note_pressure(id: u32, freed: usize, pages: usize) {
+    if freed.saturating_mul(100) < pages.saturating_mul(40) {
+        if let Some(ops) = ops().filter(|_| id != 0) {
+            (ops.note_sock_pressure)(id);
+        }
+    }
+}
+
 /// Reclaim from one cgroup, round by round, until it gets nowhere.
 #[derive(Debug)]
 pub struct ReclaimRounds {
     id: u32,
-    swappiness: Option<u64>,
     /// Who reclaims, and what it must not do.
     flags: ReclaimFlags,
     /// Rounds without progress that are left, and how many there were.
@@ -430,11 +492,10 @@ pub struct ReclaimRounds {
 
 impl ReclaimRounds {
     /// Reclaim from cgroup `id` and those below it, for a task that needs memory
-    /// there or lowered its limit.
-    pub fn new(id: u32, swappiness: Option<u64>) -> Self {
+    /// there.
+    pub fn new(id: u32) -> Self {
         Self {
             id,
-            swappiness,
             flags: ReclaimFlags::DIRECT,
             left: RECLAIM_RETRIES,
             retries: RECLAIM_RETRIES,
@@ -449,7 +510,7 @@ impl ReclaimRounds {
             left: BRIEF_RETRIES,
             retries: BRIEF_RETRIES,
             writeback: 0,
-            ..Self::new(id, None)
+            ..Self::new(id)
         }
     }
 
@@ -461,7 +522,8 @@ impl ReclaimRounds {
     }
 
     /// Try to free `pages` pages, a bounded number of them at a time. Returns
-    /// how many went, or `None` once several rounds in a row freed nothing.
+    /// how many went, or `None` once several rounds in a row freed nothing. Objects in the
+    /// caches of the kernel that went are not among them.
     /// Call it with no lock held; it may sleep.
     ///
     /// After a round that freed nothing wait for [`Self::pause_ms`]: the memory
@@ -475,14 +537,8 @@ impl ReclaimRounds {
         } else {
             self.flags
         };
-        let Reclaimed { freed, dirty } = reclaim(self.id, pages, self.swappiness, flags);
-        // `vmpressure_calc_level` past `vmpressure_level_med`, 60%, with what
-        // was asked for in place of what was scanned.
-        if freed * 100 < pages * 40 {
-            if let Some(ops) = ops().filter(|_| self.id != 0) {
-                (ops.note_sock_pressure)(self.id);
-            }
-        }
+        let Reclaimed { freed, dirty } = reclaim(self.id, pages, None, flags);
+        note_pressure(self.id, freed, pages);
         if freed != 0 {
             self.left = self.retries;
             self.pause = 0;
@@ -507,7 +563,9 @@ impl ReclaimRounds {
 
 /// Drop some clean page cache of the cgroup that refused a page-cache page
 /// of the current task: a task that reads files at its limit reuses its own
-/// pages. Neither sleeps nor allocates.
+/// pages, and names that nobody uses. Does not sleep. Returns the pages freed, and at least 1
+/// if there is room for `pages` pages now (`mem_cgroup_margin` in `try_charge_memcg`): objects
+/// that went are not among the pages freed.
 #[cfg(feature = "cgroup")]
 pub(crate) fn reclaim_file_at_limit(id: u32, pages: usize) -> usize {
     let ctx = ReclaimCtx {
@@ -516,13 +574,15 @@ pub(crate) fn reclaim_file_at_limit(id: u32, pages: usize) -> usize {
             .union(ReclaimFlags::NO_UNMAP),
         ..ReclaimCtx::for_memcg(id, pages.max(RECLAIM_BATCH))
     };
-    crate::vmscan::shrink(&ctx, crate::reclaim::swappiness()).freed
+    let freed = crate::vmscan::shrink(&ctx, crate::reclaim::swappiness()).freed;
+    freed.max(usize::from(has_room(id, pages)))
 }
 
 /// The current task was refused a page at the `memory.max` of its cgroup, or of one
 /// above it: take pages back there (`try_charge_memcg`). Without `may_swap` only clean
-/// pages of files go that nobody has mapped. Returns the pages freed; 0 too when none of
-/// these cgroups is full now. Call it with no spinlock held; it may sleep.
+/// pages of files go that nobody has mapped. Returns the pages freed, and at least 1 if
+/// there is room for a page now; 0 too when none of these cgroups was full at first. Call it
+/// with no spinlock held; it may sleep.
 pub(crate) fn reclaim_where_full(may_swap: bool) -> usize {
     #[cfg(feature = "cgroup")]
     {
@@ -545,7 +605,8 @@ pub(crate) fn reclaim_where_full(may_swap: bool) -> usize {
         }
         crate::slowpath::as_reclaim(enters_fs, || {
             let mut rounds = ReclaimRounds::brief(id).with_flags(flags);
-            rounds.round(RECLAIM_BATCH).unwrap_or(0)
+            let freed = rounds.round(RECLAIM_BATCH).unwrap_or(0);
+            freed.max(usize::from(has_room(id, 1)))
         })
     }
     #[cfg(not(feature = "cgroup"))]
@@ -764,7 +825,7 @@ pub fn take_requests(node: usize) -> MemcgRequests {
             pages: (request >> PAGES_SHIFT) & PAGES_MASK,
             flags,
             rounds: if flags & OOM != 0 {
-                ReclaimRounds::new(id, None)
+                ReclaimRounds::new(id)
             } else {
                 ReclaimRounds::brief(id)
             }
@@ -861,9 +922,17 @@ pub fn __run_requests_for_test() {
 /// (`mem_cgroup_margin` in `mem_cgroup_out_of_memory`).
 #[cfg(feature = "cgroup")]
 pub(crate) fn is_at_limit(id: u32) -> bool {
+    !has_room(id, 1)
+}
+
+/// `mem_cgroup_margin`: whether `pages` pages more fit below the `memory.max` of cgroup `id`.
+/// One that is gone has no limit.
+#[cfg(feature = "cgroup")]
+fn has_room(id: u32, pages: usize) -> bool {
+    let bytes = (pages as u64).saturating_mul(PAGE_SIZE);
     ops()
         .and_then(|ops| (ops.usage)(id))
-        .is_some_and(|usage| usage.current.saturating_add(PAGE_SIZE) > usage.max)
+        .is_none_or(|usage| usage.current.saturating_add(bytes) <= usage.max)
 }
 
 /// Whether more is charged to cgroup `id` than its `memory.max`.

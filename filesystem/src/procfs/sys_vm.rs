@@ -80,6 +80,14 @@ use crate::FsError;
 // All statics are const-initialised to Linux defaults.
 
 static VFS_CACHE_PRESSURE: AtomicU64 = AtomicU64::new(100);
+static VFS_CACHE_PRESSURE_DENOM: AtomicU64 = AtomicU64::new(100);
+
+/// `vfs_pressure_ratio`: as how many `objects` of the caches of names and inodes count for
+/// reclaim, by `vm.vfs_cache_pressure`.
+pub(crate) fn vfs_pressure_ratio(objects: u64) -> u64 {
+    let pressure = VFS_CACHE_PRESSURE.load(Ordering::Relaxed);
+    objects.saturating_mul(pressure) / VFS_CACHE_PRESSURE_DENOM.load(Ordering::Relaxed)
+}
 static PANIC_ON_OOM: AtomicU64 = AtomicU64::new(0);
 static OOM_DUMP_TASKS: AtomicI32 = AtomicI32::new(1);
 static OOM_KILL_ALLOCATING_TASK: AtomicI32 = AtomicI32::new(0);
@@ -229,13 +237,27 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // vfs_cache_pressure: 0-unlimited; default 100. Stub.
+    // vfs_cache_pressure, vfs_cache_pressure_denom: how many of the cached names and inodes
+    // reclaim counts ([`vfs_pressure_ratio`]).
     register_sysctl(SysctlEntry {
         path: "vm/vfs_cache_pressure",
         read: || read_u64(&VFS_CACHE_PRESSURE),
         write: Some(|s| {
-            let v = parse_u64(s)?;
+            let v = parse_u64_max(s, i32::MAX as u64)?;
             VFS_CACHE_PRESSURE.store(v, Ordering::Relaxed);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "vm/vfs_cache_pressure_denom",
+        read: || read_u64(&VFS_CACHE_PRESSURE_DENOM),
+        write: Some(|s| {
+            let v = parse_u64_max(s, i32::MAX as u64)?;
+            if v < 100 {
+                return Err(FsError::InvalidData);
+            }
+            VFS_CACHE_PRESSURE_DENOM.store(v, Ordering::Relaxed);
             Ok(())
         }),
         perms: 0o644,

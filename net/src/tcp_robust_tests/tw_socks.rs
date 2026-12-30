@@ -421,6 +421,8 @@ fn smoke_connect_reuses_time_wait() -> TestResult {
             let options = ConnectOptions {
                 local_port,
                 port_range: u32::from(picks) | (u32::from(picks) << 16),
+                // A window that the field has room for.
+                rcvbuf: Some(65_536),
                 ..Default::default()
             };
             tcp_core::connect_start_in(0, peer, 80, options)

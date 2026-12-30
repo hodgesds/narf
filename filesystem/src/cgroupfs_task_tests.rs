@@ -11,9 +11,10 @@ use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+#[cfg(feature = "cgroup-pids")]
+use super::stat_count;
 use super::{
-    attach_pid, poll_once, read_attr, root_dir, stat_count, task_exited, wait_for_notify_interval,
-    write_attr,
+    attach_pid, poll_once, read_attr, root_dir, task_exited, wait_for_notify_interval, write_attr,
 };
 use crate::cgroupfs::{
     __test_swap_freeze_hook, enter_frozen, fork_thread_inherit, leader_exited, leave_frozen,

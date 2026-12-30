@@ -7,7 +7,7 @@
 //! `IP_PKTOPTIONS` and `IPV6_2292PKTOPTIONS`: what a stream socket says of the packets that
 //! it received, as control messages in the buffer of getsockopt(2).
 
-use core::net::SocketAddr;
+use core::net::{IpAddr, SocketAddr};
 
 use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::rx_headers::RxHeaders;
@@ -48,7 +48,7 @@ fn put_all(buf: &mut [u8], records: &[Cmsg]) -> usize {
 /// listener says.
 pub(super) fn of_accepted(
     net_ns_id: u64,
-    syn: &IpFields,
+    OwnHeaders { ip: syn, extension }: &OwnHeaders,
     listener: &IpFields,
     to: SocketAddr,
     ifindex: u32,
@@ -69,11 +69,16 @@ pub(super) fn of_accepted(
             ..Arrived::on(ifindex)
         },
     };
-    let label = TxHeaders {
+    let extension = extension.as_deref().filter(|_| v6);
+    let sent = TxHeaders {
         flow_label: arrived.flow_label,
-        ..Default::default()
+        ..extension.cloned().unwrap_or_default()
     };
-    let headers = RxHeaders::of_sent(&label, &[0; 16], IPPROTO_TCP as u8, arrived.tos);
+    let peer = match to.ip() {
+        IpAddr::V6(ip) => ip.octets(),
+        IpAddr::V4(_) => [0; 16],
+    };
+    let headers = RxHeaders::of_sent(&sent, &peer, IPPROTO_TCP as u8, arrived.tos);
     let mut packets = Packets::of_syn(listener.wanted, v6, arrived, &headers);
     packets.open(v6, arrived);
     packets

@@ -166,6 +166,7 @@ mod tests {
             t.retx_queue.push_back(OutSeg {
                 seq: t.snd_una,
                 len: 1000,
+                segs: 1,
                 seglen: 1000,
                 sent_at_cycles: narf_scheduler::narf_time::now_cycles(),
                 spread_cycles: 0,

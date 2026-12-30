@@ -672,6 +672,56 @@ fn smoke_af_alg_hash_accept_clones_state() -> TestResult {
 }
 kernel_test_in!("userspace/af_alg", smoke_af_alg_hash_accept_clones_state);
 
+/// `splice_direct_to_actor`, `splice_to_socket`: a file and the buffers of a pipe are one
+/// message each, also where they go in several pieces.
+fn smoke_af_alg_hash_of_a_file() -> TestResult {
+    // sendfile reads 64 KiB at a time.
+    let data = alloc::vec![0x5au8; 64 * 1024 + 1000];
+    with_memfs("/hashed", "hashed", &[("f", &data[..])], || {
+        let _unrestricted = Unrestricted::new();
+        let digest = |message: &[u8]| {
+            capi::alloc_hash("sha256")
+                .and_then(|t| t.digest_sync(message))
+                .map_err(|_| "reference digest failed")
+        };
+        let fd = bound("hash", "sha256")?;
+        let op = accept(fd)?;
+        let file = call_open(c"/hashed/f".as_ptr() as u64, crate::fd::O_RDWR.into())
+            .filter(|&file| file >= 0)
+            .ok_or("open failed")? as u64;
+        let len = data.len() as u64;
+        if call(Syscall::Sendfile.raw(), a3(op, file, 0, len)) != Some(len as i64) {
+            return Err("sendfile to a hash failed");
+        }
+        if recv_vec(op, 32).map_err(|_| "recv failed")? != digest(&data)? {
+            return Err("the pieces of a file were not one message");
+        }
+        let mut ends = [0i32; 2];
+        if call(Syscall::Pipe.raw(), a0(ends.as_mut_ptr() as u64)) != Some(0) {
+            return Err("pipe failed");
+        }
+        let [reader, writer] = ends.map(|end| end as u64);
+        for _ in 0..3 {
+            let mut offset = 0u64;
+            let args = a5(file, &raw mut offset as u64, writer, 0, 20, 0);
+            if call(Syscall::Splice.raw(), args) != Some(20) {
+                return Err("splice from the file failed");
+            }
+        }
+        if call(Syscall::Splice.raw(), a5(reader, 0, op, 0, 60, 0)) != Some(60) {
+            return Err("splice to a hash failed");
+        }
+        if recv_vec(op, 32).map_err(|_| "recv failed")? != digest(&data[..60])? {
+            return Err("the buffers of a pipe were not one message");
+        }
+        for fd in [reader, writer, file, op, fd] {
+            close(fd);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/af_alg", smoke_af_alg_hash_of_a_file);
+
 /// A message may be longer than the send buffer, whatever the hash: an open
 /// digest holds none of its input.
 fn smoke_af_alg_hash_open_digest_memory() -> TestResult {
@@ -779,8 +829,8 @@ fn smoke_af_alg_hmac_keys() -> TestResult {
 
         // The same key through the keyring.
         crate::keyring::__test_keyring_reset();
-        let ktype = b"user\0";
-        let desc = b"af_alg:jefe\0";
+        let ktype = c"user";
+        let desc = c"af_alg:jefe";
         let payload = b"Jefe";
         let serial = call(
             Syscall::AddKey.raw(),

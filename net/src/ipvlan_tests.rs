@@ -465,6 +465,7 @@ fn smoke_ipvlan_follows_the_lower_device() -> TestResult {
         iface::try_set_mtu(&below.0, 1400).map_err(|_| "MTU")?;
         iface::try_set_mac(&below.0, OUTSIDE).map_err(|_| "address")?;
         iface::set_link_metadata(&below.0, false, None, None);
+        iface::linkwatch_run_queue();
         for dev in [of(A)?, of(B)?] {
             if dev.mtu != 1400 || dev.mac != OUTSIDE || dev.carrier {
                 return Err("a device did not follow its lower device");

@@ -1246,7 +1246,7 @@ pub fn send_udp_tstamped(
         crate::iface::lookup_in(net_ns_id, &iface_name).ok_or(Udp6SendError::NetworkUnreachable)?;
     let source = match source {
         Some(addr) if addr != [0; 16] => addr,
-        _ => crate::ipv6::addrs::source_preferring(net_ns_id, &iface_name, &destination, tx.prefs)
+        _ => crate::ipv6::route::source_in(net_ns_id, &destination, &iface_name, &flow)
             .ok_or(Udp6SendError::NoSourceAddress)?,
     };
     if payload.len() > u16::MAX as usize - 8 {
@@ -2576,7 +2576,11 @@ pub fn send_echo_request_in(
     seq: u16,
     payload: &[u8],
 ) -> Result<usize, Icmp6SendError> {
-    let source = crate::ipv6::addrs::source_for(net_ns_id, iface_name, &dst)
+    let flow = crate::ipv6::route::Flow6 {
+        proto: NEXT_HEADER_ICMPV6,
+        ..Default::default()
+    };
+    let source = crate::ipv6::route::source_in(net_ns_id, &dst, iface_name, &flow)
         .ok_or(Icmp6SendError::NoSourceAddress)?;
     let body = icmp6_sock::build_echo_request(id, seq, payload);
     send_icmp6_in(
@@ -2836,10 +2840,26 @@ fn reply_mark(net_ns_id: u64, mark: u32) -> u32 {
     }
 }
 
+/// `icmp6_send`: the source of an error to `sender` about a packet that came in on `iface`
+/// and was for another host: the best one by that device. It is `::`, which leaves the
+/// choice to the route of the error, where the route to the sender prefers a source
+/// (`icmpv6_rt_has_prefsrc`) or the device has none for it.
+pub(crate) fn error_source(net_ns_id: u64, iface: &str, sender: &[u8; 16]) -> [u8; 16] {
+    let flow = crate::ipv6::route::Flow6 {
+        proto: NEXT_HEADER_ICMPV6,
+        ..Default::default()
+    };
+    if crate::ipv6::route::preferred_source_in(net_ns_id, sender, None, &flow).is_some() {
+        return [0; 16];
+    }
+    crate::ipv6::addrs::source_for(net_ns_id, iface, sender).unwrap_or_default()
+}
+
 /// `icmpv6_route_lookup`: the device that an error from `source` about `invoking`, which came
-/// in on `iface`, leaves by to `destination`, its first hop, and its source: another one if
-/// that was not what the packet was sent to. Without a route, or for an address of the link
-/// alone, it goes back where the packet came from. `None` if a rule wants no such packets.
+/// in on `iface`, leaves by to `destination`, its first hop, and its source: with `::` the
+/// one that the route says (`ip6_route_get_saddr`). To an address of the link alone it goes
+/// back where the packet came from. `None` without a route, which is counted, if a rule wants
+/// no such packets, or if there is no source.
 fn error_way(
     net_ns_id: u64,
     iface: &str,
@@ -2847,10 +2867,11 @@ fn error_way(
     invoking: &[u8],
     by: crate::route::RouteBy,
 ) -> Option<(String, Option<[u8; 16]>, [u8; 16])> {
-    use crate::ipv6::route::{find_in, Flow6, NextHop};
-    let back = || Some((String::from(iface), None, *source));
+    use crate::ipv6::route::{find_in, source_in, Flow6, NextHop};
+    let given = Some(*source).filter(|source| *source != [0; 16]);
     if is_link_local(destination) || crate::ipv6::addrs::is_local_in(net_ns_id, destination) {
-        return back();
+        let own = || crate::ipv6::addrs::source_for(net_ns_id, iface, destination);
+        return Some((String::from(iface), None, given.or_else(own)?));
     }
     let flow = Flow6 {
         by,
@@ -2862,18 +2883,18 @@ fn error_way(
     let (out, nexthop) = match find_in(net_ns_id, destination, None, &flow) {
         Ok(NextHop::Direct(out)) => (out, *destination),
         Ok(NextHop::Gateway { iface, gateway }) => (iface, gateway),
-        Ok(NextHop::Unreachable) | Err(None) => return back(),
+        Ok(NextHop::Unreachable) | Err(None) => {
+            mib::no_route(net_ns_id);
+            return None;
+        }
         Err(Some(_)) => return None,
     };
-    let mut source = *source;
-    if out != iface && invoking.get(24..40) != Some(&source[..]) {
-        let own = crate::ipv6::addrs::source_for(net_ns_id, &out, destination);
-        source = own.unwrap_or(source);
-    }
+    let source = given.or_else(|| source_in(net_ns_id, destination, &out, &flow))?;
     Some((out, Some(nexthop), source))
 }
 
-/// [`send_icmp6_error_in`] about a packet that had the mark `mark` (`icmp6_send`).
+/// [`send_icmp6_error_in`] about a packet that had the mark `mark` (`icmp6_send`), from
+/// `src_ip`, or from the one that the route says if that is `::`.
 pub(crate) fn send_marked_error(
     net_ns_id: u64,
     iface_name: &str,
@@ -2939,13 +2960,11 @@ pub(crate) fn answer_error(
     let to = &ip.dst_ip;
     let ours = crate::ipv6::addrs::is_local_in(net_ns_id, to);
     let source = if ours || anycast::is_for(net_ns_id, iface, to) {
-        Some(ip.dst_ip)
+        ip.dst_ip
     } else {
-        crate::ipv6::addrs::source_for(net_ns_id, iface, &ip.src_ip)
+        error_source(net_ns_id, iface, &ip.src_ip)
     };
-    if let Some(source) = source {
-        let _ = send_marked_error(net_ns_id, iface, source, kind, packet, mark);
-    }
+    let _ = send_marked_error(net_ns_id, iface, source, kind, packet, mark);
 }
 
 /// The hop limit of an ICMPv6 message that no socket sends (`ip6_sk_dst_hoplimit`).
@@ -3982,7 +4001,7 @@ pub type Udp6ErrorHook = fn(&Udp6IcmpError);
 
 static UDP6_ERROR_HOOK: IrqSafeSpinLock<Option<Udp6ErrorHook>> = IrqSafeSpinLock::new(None);
 
-/// Install the userspace layer's error input. Called once at boot.
+/// Install the userspace layer's error input, with its first datagram socket.
 pub fn install_udp6_error_hook(hook: Udp6ErrorHook) {
     *UDP6_ERROR_HOOK.lock() = Some(hook);
 }
@@ -4145,7 +4164,7 @@ pub type Udp6SocketHook = fn(u64, [u8; 16], u16, [u8; 16], u16, u32) -> bool;
 static UDP6_SOCKET_HOOK: IrqSafeSpinLock<Option<Udp6SocketHook>> = IrqSafeSpinLock::new(None);
 
 /// Install the userspace layer's socket lookup, which keeps the AF_INET6
-/// port table this crate cannot see. Called once at boot.
+/// port table this crate cannot see, with its first datagram socket.
 pub fn install_udp6_socket_hook(hook: Udp6SocketHook) {
     *UDP6_SOCKET_HOOK.lock() = Some(hook);
 }

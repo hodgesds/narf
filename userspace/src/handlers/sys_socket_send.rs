@@ -25,7 +25,7 @@ pub(crate) fn sys_socket_send(ctx: &mut dyn TrapContext) {
     // progress-keeping path never copies more of a multi-megabyte user buffer
     // than it is about to queue.
     const MSG_DONTWAIT: u32 = 0x40;
-    const PLAIN_FLAGS: u32 = crate::socket::MSG_NOSIGNAL | 0x8000; // MSG_MORE
+    const PLAIN_FLAGS: u32 = crate::socket::MSG_NOSIGNAL | crate::socket::MSG_MORE;
     if addr_ptr == 0
         && buf_len > 0
         && flags & !PLAIN_FLAGS == 0
@@ -157,7 +157,8 @@ pub(super) fn tcp_blocking_send(
     resumed: Option<u64>,
 ) {
     use handler_sys_socket_recv::SendAll;
-    match handler_sys_socket_recv::tcp_send_all(ctx, sock, tcb, buf_ptr, buf_len, resumed) {
+    let more = flags & crate::socket::MSG_MORE != 0;
+    match handler_sys_socket_recv::tcp_send_all(ctx, sock, tcb, buf_ptr, buf_len, more, resumed) {
         SendAll::Done(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
         SendAll::WouldBlock => socket_send_would_block(ctx, fd, flags, sock, resumed),
         SendAll::Err(e) => {

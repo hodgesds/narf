@@ -124,6 +124,12 @@ impl TrapContext for AbiCtx {
 pub fn setup() {
     // No connection of another test holds a port of this one.
     narf_net::tcp::tw::__clear();
+    // `loopback_net_init`: a network namespace has `lo` from its start, and a boot
+    // registers that of the initial one. The kernel-test build never does, so that
+    // a test which sends to its own host would depend on another having done it.
+    if narf_net::iface::lookup_in(0, "lo").is_none() {
+        narf_net::iface::register_loopback_iface();
+    }
     TASK_SLOT.store(FAKE_TASK, Ordering::Relaxed);
     TASK_CPU.store(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
     drop(TEST_AS.replace(None));

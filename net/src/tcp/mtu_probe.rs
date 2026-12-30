@@ -18,7 +18,7 @@
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::congestion::seq_leq;
-use super::core::{known_mss, send_mss, Tcb};
+use super::core::{known_mss, path_mss, send_mss, Tcb};
 use super::mib::{self, Mib};
 use super::recovery::{self, CaState};
 
@@ -120,7 +120,7 @@ pub(super) fn next(t: &mut Tcb, plain: Cut) -> Option<Cut> {
     if low == 0
         || t.mtup.probe.is_some()
         || t.loss.ca_state != CaState::Open
-        || t.cong.cwnd < mss.saturating_mul(11)
+        || t.cong.cwnd < 11
         || t.sack_book.pending() != 0
     {
         return Some(plain);
@@ -146,7 +146,7 @@ pub(super) fn next(t: &mut Tcb, plain: Cut) -> Option<Cut> {
         return None;
     }
     let in_flight = recovery::in_flight(t);
-    if in_flight.saturating_add(2 * mss) > t.cong.cwnd {
+    if in_flight.saturating_add(2) > t.cong.cwnd {
         // "With none in flight, don't stall."
         return (in_flight == 0).then_some(plain);
     }
@@ -157,8 +157,10 @@ pub(super) fn next(t: &mut Tcb, plain: Cut) -> Option<Cut> {
     })
 }
 
-/// The segment `[start, start + len)` is the larger one, and is about to leave.
+/// The segment `[start, start + len)` is the larger one, and is about to leave. "Decrement
+/// cwnd here because we are sending effectively two packets."
 pub(super) fn sent(t: &mut Tcb, start: u32, len: u32) {
+    t.cong.cwnd = t.cong.cwnd.saturating_sub(1).max(1);
     t.mtup.probe = Some(Probe {
         size: len.saturating_add(fixed_options(t)),
         start,
@@ -174,20 +176,31 @@ pub(super) fn forget(t: &mut Tcb) {
 
 /// The segment at `start` did not leave after all.
 pub(super) fn unsent(t: &mut Tcb, start: u32) {
-    t.mtup.probe = t.mtup.probe.filter(|probe| probe.start != start);
+    if t.mtup.probe.is_some_and(|probe| probe.start == start) {
+        t.mtup.probe = None;
+        t.cong.cwnd = t.cong.cwnd.saturating_add(1);
+    }
 }
 
 /// `tcp_mtup_probe_success`: SND.UNA moved, and if the larger segment arrived the next
-/// ones have its size.
+/// ones have its size, and the congestion window is for fewer of them.
 pub(super) fn acknowledged(t: &mut Tcb) {
     let una = t.snd_una;
     let Some(probe) = t.mtup.probe.filter(|probe| seq_leq(probe.end, una)) else {
         return;
     };
+    // `net_header_len`, `struct tcphdr` and `icsk_ext_hdr_len` (`tcp_mss_to_mtu`).
+    let headers = t.ext_headers.len() + if t.is_ipv6 { 60 } else { 40 };
     t.loss.prior_ssthresh = recovery::current_ssthresh(t);
-    t.cong.ssthresh = t.loss.prior_ssthresh;
+    let bytes = u64::from(t.cong.cwnd) * u64::from(path_mss(t) + headers);
+    t.cong.cwnd = (bytes / u64::from(probe.size + headers)).max(1) as u32;
+    t.cong.cwnd_cnt = 0;
+    t.cong.ssthresh = recovery::current_ssthresh(t);
     t.loss.mtup_mss = probe.size;
     t.mtup.probe = None;
+    // `tcp_sync_mss`.
+    let mss = path_mss(t);
+    t.cong.set_mss(mss);
     mib::count(t, Mib::MtuProbeSuccess, 1);
 }
 
@@ -203,7 +216,8 @@ pub(super) fn lost(t: &mut Tcb) -> bool {
     t.mtup.high = probe.size - 1;
     t.mtup.probe = None;
     mib::count(t, Mib::MtuProbeFail, 1);
-    // The window stays as it is, in bytes too.
+    // "Restores the reduction we did in tcp_mtup_probe()".
+    t.cong.cwnd = t.cong.cwnd.saturating_add(1);
     recovery::simple_retransmit(t, u32::MAX);
     true
 }
@@ -212,10 +226,10 @@ pub(super) fn lost(t: &mut Tcb) -> bool {
 mod tests {
     use alloc::vec::Vec;
 
-    use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+    use narf_kernel_test::{kernel_test_in, kt_assert_eq, TestResult};
     use narf_lib::sysctl::tcp::{__reset_for_test, INITIAL};
 
-    use super::super::core::{__install_test_tcb, __with_tcb_mut, path_mss, remove_tcb};
+    use super::super::core::{__install_test_tcb, __with_tcb_mut, remove_tcb};
     use super::super::state_machine::TcpState;
     use super::*;
 
@@ -229,7 +243,7 @@ mod tests {
         let result = __with_tcb_mut(id, |t| {
             t.opts.peer_mss = 1460;
             t.cong.set_mss(1460);
-            t.cong.cwnd = 146_000;
+            t.cong.cwnd = 100;
             t.snd_wnd = 146_000;
             t.send_buf.push(&alloc::vec![0; 146_000]);
             f(t)
@@ -268,7 +282,8 @@ mod tests {
 
     /// `tcp_mtu_probe`: a binary search between `tcp_base_mss` and what the peer takes,
     /// until the bounds are `tcp_probe_threshold` apart, and again after
-    /// `tcp_probe_interval`.
+    /// `tcp_probe_interval`. The window is for as many bytes as before when the segments
+    /// become larger, less the segment that the search took each time.
     fn the_largest_size_is_found() -> TestResult {
         let found = with_connection(2, |t| {
             let counts = || {
@@ -280,22 +295,22 @@ mod tests {
             let before = counts();
             begin(t);
             let first = path_mss(t);
-            let window = t.cong.cwnd;
             let sizes: Vec<u32> = core::iter::from_fn(|| step(t, 1300)).take(20).collect();
             let after = counts();
             INITIAL.probe_interval.set(0);
             let again = (next(t, PLAIN), next(t, PLAIN).map(|cut| cut.room));
-            let kept = t.cong.cwnd == window;
+            let window = t.cong.cwnd;
             let counted = [after[0] - before[0], after[1] - before[1]];
-            (first, sizes, path_mss(t), kept, counted, again)
+            (first, sizes, path_mss(t), window, counted, again)
         });
-        let Some((first, sizes, last, kept, counted, again)) = found else {
+        let Some((first, sizes, last, window, counted, again)) = found else {
             return TestResult::Fail("setup: no connection");
         };
         kt_assert_eq!(first, 1024);
         kt_assert_eq!(sizes, [1242, 1351, 1296, 1323, 1309, 1302]);
         kt_assert_eq!(last, 1296);
-        kt_assert!(kept, "a larger segment changed the window");
+        // 99 * 1064 / 1282 is 82, and 81 * 1282 / 1336 is 77.
+        kt_assert_eq!(window, 77);
         kt_assert_eq!(counted, [2, 4]);
         kt_assert_eq!(again, (Some(PLAIN), Some((1460 + 1296) / 2)));
         TestResult::Pass

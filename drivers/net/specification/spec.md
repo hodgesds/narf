@@ -404,7 +404,8 @@ the sender sees success, `NET_XMIT_CN`; what waited is dropped); a queue
 starts active. The core's link watch drives them for every device with the
 contract: a carrier change the driver reports (`iface::set_link_metadata*`)
 on an up device is `linkwatch_do_dev` (`txq::dev_activate` with carrier,
-`txq::dev_deactivate` without, before NETDEV_CHANGE), `dev_close`
+`txq::dev_deactivate` without, before NETDEV_CHANGE), a loss up to a second later
+(`linkwatch_event`), `dev_close`
 deactivates after NETDEV_GOING_DOWN, `dev_open` activates if the device has
 carrier, and `set_tx_backpressure` on an up device gives the new queues the
 device's state. A driver that never reported carrier counts as having it

@@ -166,8 +166,22 @@ fn source_routes_are_followed_or_refused() -> TestResult {
         if !right {
             return Err("the address of this host is not recorded, or the next is wrong");
         }
-        if !arrives(A_IP, &route_over(LOOSE, 8, &[FAR])).is_empty() {
-            return Err("a packet at the end of its source route went on");
+        // At the end of its route a packet is for this host, where nobody has its port. The
+        // error goes the way back (`ip_options_echo`): to the last hop first, and on to who
+        // sent the packet.
+        let sent = arrives(A_IP, &route_over(LOOSE, 8, &[FAR]));
+        let [(mac, error)] = &sent[..] else {
+            return Err("a packet at the end of its source route: not one error went back");
+        };
+        let right = *mac == PEER
+            && error[9] == crate::pkt::IP_PROTO_ICMP
+            && error[12..16] == A_IP
+            && error[16..20] == FAR
+            && error[20..23] == [LOOSE, 7, 4]
+            && error[23..27] == NEAR
+            && error.get(28..30) == Some(&[3, 3][..]);
+        if !right {
+            return Err("a packet at the end of its source route went on, or its error goes wrong");
         }
         if arrives(FAR, &route_over(LOOSE, 4, &[BEHIND])).len() != 1 {
             return Err("a loose source route of others does not pass");

@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::ipv6::route::Route;
-use crate::netlink_route::{RTM_DELADDR, RTM_DELROUTE, RTM_NEWROUTE, RTN_UNICAST};
+use crate::netlink_route::{Told6, RTM_DELADDR, RTM_DELROUTE, RTM_NEWROUTE, RTN_UNICAST};
 
 /// The metric of the route to the prefix of `ifa` or to its peer: `IP6_RT_PRIO_ADDRCONF`
 /// where `rt_priority` is 0.
@@ -50,6 +50,7 @@ pub(super) fn left(net_ns_id: u64, ifa: &Ifa) {
     if let Some(route) = to_peer {
         delete_route(net_ns_id, route);
     }
+    route::forget_source_in(net_ns_id, &ifa.addr.addr);
 }
 
 /// `fib6_nh_init`: a device that is down, or that IPv6 is disabled on, gets no route.
@@ -69,7 +70,7 @@ fn prefix_route(net_ns_id: u64, iface: &str, to: &[u8; 16], len: u8) -> Option<R
 
 fn delete_route(net_ns_id: u64, route: Route) {
     route::own_prefix_route_in(net_ns_id, &route, None);
-    tell_prefix_route(net_ns_id, RTM_DELROUTE, route);
+    tell_prefix_route(net_ns_id, Told6::of(RTM_DELROUTE), route);
 }
 
 /// `addrconf_prefix_route`: the first `len` bits of `to` are on the link of `iface` until
@@ -94,8 +95,8 @@ fn add_route(
         protocol: route::RTPROT_KERNEL,
         pref: route::PREF_MEDIUM,
     };
-    if route::add_own_in(net_ns_id, new.clone()) {
-        tell_prefix_route(net_ns_id, RTM_NEWROUTE, new);
+    if let Some(flags) = route::add_own_in(net_ns_id, new.clone()) {
+        tell_prefix_route(net_ns_id, Told6::with_flags(RTM_NEWROUTE, flags), new);
     }
     if deadline_ns != 0 {
         crate::ipv6::timer::arm_gc();
@@ -162,9 +163,9 @@ pub(super) fn modified(net_ns_id: u64, ifa: &Ifa, before: &Known) {
 }
 
 /// `inet6_rt_notify` for the kernel's own route to the prefix of an address.
-fn tell_prefix_route(net_ns_id: u64, msg_type: u16, own: Route) {
+fn tell_prefix_route(net_ns_id: u64, told: Told6, own: Route) {
     let group = route::Group::of_one(crate::route::TABLE_MAIN, RTN_UNICAST, own);
-    crate::netlink_route::rtmsg_routes6(net_ns_id, msg_type, &[group]);
+    crate::netlink_route::rtmsg_routes6(net_ns_id, told, &[group]);
 }
 
 /// An address's deadline as a route's, where 0 is none.

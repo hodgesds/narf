@@ -316,6 +316,7 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     // `xfrmi_dev_setup`.
     crate::iface::flags::setup_headerless(&name, crate::netlink_route::IFF_NOARP);
     // A software tunnel has carrier whenever it is up.
+    crate::iface::starts_with_carrier(&name);
     crate::iface::set_link_metadata(&name, true, None, None);
     Ok(name)
 }

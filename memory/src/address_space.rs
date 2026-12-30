@@ -885,6 +885,13 @@ impl RegionPerms {
     /// the other internal flags.
     pub const ZERO_FILE: RegionPerms = RegionPerms(1 << 37);
 
+    /// Linux `VM_HUGEPAGE` (`MADV_HUGEPAGE`). Nothing goes by it but `smaps` and what is one
+    /// mapping. Bit 38, preserved as [`Self::DONT_FORK`] is.
+    pub const HUGEPAGE: RegionPerms = RegionPerms(1 << 38);
+
+    /// Linux `VM_NOHUGEPAGE` (`MADV_NOHUGEPAGE`), as [`Self::HUGEPAGE`]. Bit 39.
+    pub const NO_HUGEPAGE: RegionPerms = RegionPerms(1 << 39);
+
     /// The mapping shows ordinary RAM that belongs to the BPF domain (`VM_MIXEDMAP`): an
     /// arena or a ring buffer. What reads or writes it for another process, or for a
     /// core dump, goes through the kernel's alias of the frame, and needs the rights of
@@ -14786,6 +14793,8 @@ impl AddressSpace {
         let refuses =
             |perms: RegionPerms| perms.contains(RegionPerms::LOCKED) || !perms.is_anonymous();
         let _quiesced = self.quiesce_swap();
+        // `madvise_free_single_vma`: pages that are on no list yet come on theirs.
+        crate::lru::drain();
         let mut marked = 0u64;
         let (stop, walked) = {
             let huge = self.huge_regions.lock();
