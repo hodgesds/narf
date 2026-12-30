@@ -98,7 +98,8 @@ mod tests {
     /// Linux: `kobject_synth_uevent` and `uevent_store` say in the log which file was
     /// written and what was wrong with it, each at most ten times in five seconds.
     fn smoke_sysfs_uevent_refusals_are_logged() -> TestResult {
-        let root = Kobject::new_root("sys");
+        // As the mounted one, whose name is no part of a `DEVPATH`.
+        let root = Kobject::new_root("");
         let dev = get_or_create_child(&get_or_create_child(&root, "devices"), "test0");
         for (data, what) in [
             (&b"chang"[..], "unknown uevent action string"),

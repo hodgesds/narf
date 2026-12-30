@@ -2556,7 +2556,7 @@ to nobody, as with the DMA API of Linux; `SecPageTables` of `/proc/meminfo` has 
 `slab_reclaimable` has the cached names and what a filesystem makes of an inode for
 them (`FileOps::inode_is_charged` is true where the filesystem pays for the inode itself,
 as tmpfs does, whose inodes are unreclaimable, and `ENOSPC` without room). Reclaim in a cgroup lets go of the names
-charged there that nobody uses. A `fork` whose kernel stack or page tables
+charged there that nobody uses, which do not count as pages reclaimed (`flush_reclaim_state`). A `fork` whose kernel stack or page tables
 find no room below `memory.max` is `ENOMEM`; a page fault past it gets no page table,
 waits for room and is tried again. Every memory cgroup has a
 `MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each

@@ -838,7 +838,8 @@ pub fn register_shrinker(shrinker: Shrinker);
 /// have asked it for is deferred. A pass asks each for twice the part of its pages that it
 /// looks at of a list, in batches of 8 pages; what is less waits for a later pass
 /// (`do_shrink_slab`). A pass for a cgroup asks for the objects that are charged there in the
-/// same way (`memcg::register_slab_reclaimer`). Those that hold pages of files run for
+/// same way (`memcg::register_slab_reclaimer`), and what goes there does not count as pages
+/// freed (`flush_reclaim_state`). Those that hold pages of files run for
 /// `vm.drop_caches` alone: reclaim takes such pages from the lists (`vmscan`).
 /// What could be freed without swap: pages of files on the lists, and objects.
 pub fn shrinkable_pages() -> usize;
@@ -942,7 +943,7 @@ pub fn lru::drain();
 pub fn lru::drain_all();
 /// The lists of a cgroup, made with it and never freed: the next cgroup with that number has
 /// them. When it is removed its pages become the oldest ones of the cgroup above it
-/// (`lru_reparent_memcg`).
+/// (`lru_reparent_memcg`). `parent` has to have lists.
 pub fn lru::memcg_online(id: u32, parent: u32) -> bool;
 pub fn lru::memcg_offline(id: u32);
 /// The name by which the cache of a file finds a page again. It is given before anybody

@@ -386,9 +386,7 @@ fn smoke_lru_removed_cgroup_leaves_its_pages_above() -> TestResult {
             "the pages of two cgroups are on one list",
         )?;
         check(
-            pages_within(above, node, Lru::InactiveFile) == 4
-                && next_within(above, above) == Some(below)
-                && next_within(above, below).is_none(),
+            pages_within(above, node, Lru::InactiveFile) == 4 && Walk::below(above).eq([below]),
             "a cgroup does not have what is below it",
         )?;
         let taken = isolate_page(c).ok_or(TestResult::Fail("no page to take"))?;
@@ -421,6 +419,81 @@ kernel_test_in!(
     "memory/lru",
     smoke_lru_removed_cgroup_leaves_its_pages_above
 );
+
+/// A walk meets each cgroup below another once, before those below it, in the order that they
+/// were made, and goes on past one that is removed meanwhile.
+fn smoke_lru_walk_goes_through_the_tree() -> TestResult {
+    result((|| {
+        let groups = Groups::new(&[
+            None,
+            Some(0),
+            Some(0),
+            Some(1),
+            Some(3),
+            Some(1),
+            None,
+            Some(6),
+        ])?;
+        let id = |place| groups.id(place);
+        let below = |place| Walk::below(id(place));
+        check(
+            below(0).eq([1, 3, 4, 5, 2].map(id)) && below(1).eq([3, 4, 5].map(id)),
+            "a walk is not in the order of the tree",
+        )?;
+        check(
+            below(4).next().is_none() && below(6).eq([id(7)]),
+            "a walk leaves what is below its cgroup",
+        )?;
+        check(
+            [0, 1, 6]
+                .map(id)
+                .iter()
+                .all(|id| Walk::below(0).any(|met| met == *id)),
+            "a walk through all does not meet a cgroup",
+        )?;
+        check(
+            Walk::after(id(0), id(4)).eq([5, 2].map(id)),
+            "a walk does not go on from the middle",
+        )?;
+
+        // One goes while a walk is there, and what is above it too.
+        let mut walk = below(0);
+        check(
+            walk.nth(2) == Some(id(4)),
+            "the third cgroup is another one",
+        )?;
+        memcg_offline(id(4));
+        memcg_offline(id(3));
+        check(
+            walk.next() == Some(id(5)),
+            "a walk does not go on past a removed cgroup",
+        )?;
+        memcg_offline(id(5));
+        check(
+            walk.eq([id(2)]) && below(0).eq([1, 2].map(id)),
+            "a removed cgroup is still in the tree",
+        )?;
+
+        // A number that is given out again is another cgroup, and the newest one.
+        check(memcg_online(id(3), id(0)), "no lists for a new cgroup")?;
+        check(
+            below(0).eq([1, 2, 3].map(id)) && below(1).next().is_none(),
+            "a new cgroup is where the old one with its number was",
+        )?;
+        let mut walk = below(0);
+        check(
+            walk.next() == Some(id(1)),
+            "the first cgroup is another one",
+        )?;
+        memcg_offline(id(1));
+        check(memcg_online(id(1), id(6)), "no lists for a new cgroup")?;
+        check(
+            walk.next().is_none() && below(6).eq([7, 1].map(id)),
+            "a walk goes on below another cgroup",
+        )
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_walk_goes_through_the_tree);
 
 /// A folio is one entry on its list, and counts with all its pages.
 fn smoke_lru_folio_counts_with_all_pages() -> TestResult {

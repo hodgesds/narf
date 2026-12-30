@@ -423,23 +423,41 @@ fn smoke_removal_under_a_lock_does_not_wait() -> TestResult {
     /// 1 once the file is removed, with the lock held.
     static REMOVED: AtomicU32 = AtomicU32::new(0);
     static DROPPED: AtomicU32 = AtomicU32::new(0);
+    /// How far the reader came in the callback: 1 it gives way, 2 it saw that the file is
+    /// removed, 3 it had the lock, 4 it waited too long.
+    static CAME_TO: AtomicU32 = AtomicU32::new(0);
+    /// How often it gave way, and the CPU that it was on then.
+    static GAVE_WAY: AtomicU32 = AtomicU32::new(0);
+    static READER_ON: AtomicU32 = AtomicU32::new(u32::MAX);
+    static REMOVER_ON: AtomicU32 = AtomicU32::new(u32::MAX);
+    fn cpu() -> u32 {
+        narf_lib::percpu::current_cpu() as u32
+    }
     READ.reset();
     REMOVED.store(0, Ordering::Release);
+    CAME_TO.store(0, Ordering::Release);
+    GAVE_WAY.store(0, Ordering::Release);
     DROPPED.store(u32::MAX, Ordering::Release);
     let root = Kobject::new_root("drain-lock-smoke");
     let dev = Kobject::new_child(root.clone(), "dev");
     let captured = Captured(&READ);
     kobject_add_attr(&dev, "slow", move || {
         let _ = &captured;
+        CAME_TO.store(1, Ordering::Release);
         READ.step.store(1, Ordering::Release);
         let deadline = narf_time::Deadline::after_ms(2_000);
         while REMOVED.load(Ordering::Acquire) == 0 {
             if deadline.expired() {
+                CAME_TO.store(4, Ordering::Release);
                 return String::new();
             }
+            READER_ON.store(cpu(), Ordering::Release);
+            GAVE_WAY.fetch_add(1, Ordering::Release);
             give_way();
         }
+        CAME_TO.store(2, Ordering::Release);
         drop(LOCK.lock());
+        CAME_TO.store(3, Ordering::Release);
         DROPPED.store(READ.dropped.load(Ordering::Acquire), Ordering::Release);
         READ.step.store(3, Ordering::Release);
         String::new()
@@ -452,11 +470,22 @@ fn smoke_removal_under_a_lock_does_not_wait() -> TestResult {
             root.remove_child("dev");
             REMOVED.store(1, Ordering::Release);
             drop(guard);
+            REMOVER_ON.store(cpu(), Ordering::Release);
             drop(settle);
         },
     );
     if step != 3 {
-        return TestResult::Fail("the reader was waited for under the lock, or not after it");
+        let [came_to, gave_way, reader_on, remover_on] =
+            [&CAME_TO, &GAVE_WAY, &READER_ON, &REMOVER_ON]
+                .map(|value| value.load(Ordering::Acquire));
+        return TestResult::Fail(
+            alloc::format!(
+                "the reader was waited for under the lock, or not after it: at step {step}, it \
+                 came to {came_to} in the callback and gave way {gave_way} times, last on CPU \
+                 {reader_on}, and the wait after the lock was on CPU {remover_on}"
+            )
+            .leak(),
+        );
     }
     if DROPPED.load(Ordering::Acquire) != 0 {
         return TestResult::Fail("what the callback captured was dropped under it");

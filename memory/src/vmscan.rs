@@ -1145,13 +1145,15 @@ impl<'a> Pass<'a> {
             self.memcg
         };
         let mut id = start;
+        let mut walk = lru::Walk::after(self.memcg, start);
         let mut wrapped = false;
         loop {
             self.shrink_memcg(id, node);
-            let (next, ends) = match lru::next_within(self.memcg, id) {
-                Some(next) => (next, wrapped && next >= start),
+            let (next, ends) = match walk.next() {
+                Some(next) => (next, wrapped && next == start),
                 None => {
                     let again = core::mem::replace(&mut wrapped, true);
+                    walk = lru::Walk::below(self.memcg);
                     (self.memcg, again || start == self.memcg)
                 }
             };
@@ -1255,12 +1257,14 @@ impl<'a> Pass<'a> {
     }
 
     /// `shrink_slab`: the objects feel the pressure of the pass as the lists do. Those of the
-    /// cgroup that it is for and of all below it are asked for together.
+    /// cgroup that it is for and of all below it are asked for together. Returns the pages that
+    /// went and count as taken back.
     fn shrink_slab(&self, node: usize) -> u64 {
         if self.memcg == 0 {
             crate::reclaim::shrink_slab(self.ctx, node, self.priority)
         } else {
-            crate::memcg::shrink_slab(self.memcg, node, self.priority)
+            crate::memcg::shrink_slab(self.memcg, node, self.priority);
+            0
         }
     }
 
