@@ -34,6 +34,7 @@ mod dead_subvolumes;
 mod default_acl;
 mod dir_xattr;
 mod discard;
+mod exchange;
 mod extent_window;
 mod group_commit;
 mod grow_tall;
@@ -171,6 +172,26 @@ const FIXTURE_RAID6: &[&[u8]] = &[
     include_bytes!("../testdata/fixture-raid6-3.img.sparse"),
     include_bytes!("../testdata/fixture-raid6-4.img.sparse"),
 ];
+
+/// Nanoseconds that a test gives the tasks of other CPUs to start.
+const WAIT_SHORT: u64 = 60_000_000_000;
+/// The same to finish: less than the silence after which the host ends the run.
+const WAIT_LONG: u64 = 300_000_000_000;
+
+/// Wait until `done` holds, for `ns` nanoseconds at most. The runner has
+/// interrupts off, so this answers the requests of other CPUs, such as the
+/// flush of a TLB, that the tasks waited for may depend on.
+fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
+    let until = narf_time::now_cycles().saturating_add(narf_time::ns_to_cycles(ns));
+    while narf_time::now_cycles() < until {
+        if done() {
+            return true;
+        }
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
+    }
+    done()
+}
 
 /// Reconstruct the full zero-filled image from the sparse encoding.
 fn decode_sparse(sparse: &[u8]) -> Vec<u8> {
@@ -4610,10 +4631,11 @@ fn smoke_btrfs_tree_log_replay() -> TestResult {
     let Some(collision_index) = collision_index else {
         return TestResult::Fail("logged collision index missing");
     };
+    // In key order: the directory's inode number is below the file's.
     if !matches!(
         poll_once(crate::write::write_log(
             &vol,
-            &[(key, body), collision_index]
+            &[collision_index, (key, body)]
         )),
         Some(Ok(()))
     ) {
@@ -6125,6 +6147,87 @@ fn smoke_btrfs_rename_cross_dir() -> TestResult {
 }
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_rename_cross_dir);
+
+/// `RENAME_WHITEOUT` (`btrfs_rename`): in one directory and between two, onto a
+/// new name and an old one, the old name becomes the character device 0/0 of the
+/// caller, and the disk says so too. `RENAME_NOREPLACE` refuses a name that is
+/// there and leaves everything as it was.
+fn smoke_btrfs_rename_whiteout() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FileType, FsInstance};
+
+    let vol = match mount_sparse(FIXTURE_FST_SPARSE) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("fst fixture failed to mount"),
+    };
+    let device: Arc<RamBlockDevice> = vol.device.clone();
+    let root = vol.root();
+    let Some(Ok(sub)) = poll_once(root.mkdir("sub")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    for name in ["one", "two", "three"] {
+        if !matches!(poll_once(root.create(name)), Some(Ok(_))) {
+            return TestResult::Fail("create failed");
+        }
+    }
+    let owner = (1000, 1001);
+    if poll_once(root.rename_whiteout("one", &*root, "two", true, owner))
+        != Some(Err(FsError::AlreadyExists))
+        || poll_once(root.rename_to("one", &*root, "two", 1)) != Some(Err(FsError::AlreadyExists))
+    {
+        return TestResult::Fail("RENAME_NOREPLACE replaced a name");
+    }
+    let whiteouts = |root: &dyn narf_filesystem::DirOps, names: &[&str]| {
+        names.iter().all(|name| {
+            matches!(poll_once(root.lookup_async(name)), Some(Ok(node))
+                if node.stat().mode.file_type == FileType::Special
+                    && node.stat().mode.perms == 0
+                    && node.rdev() == 0
+                    && node.owners() == owner)
+        })
+    };
+    if whiteouts(&*root, &["one"]) {
+        return TestResult::Fail("a refused rename left a whiteout");
+    }
+    // Over a name, to a new name, and to another directory.
+    if poll_once(root.rename_whiteout("one", &*root, "two", false, owner)) != Some(Ok(()))
+        || poll_once(root.rename_whiteout("two", &*root, "four", true, owner)) != Some(Ok(()))
+        || poll_once(root.rename_whiteout("three", &*sub, "five", true, owner)) != Some(Ok(()))
+    {
+        return TestResult::Fail("a rename with a whiteout failed");
+    }
+    let _ = poll_once(vol.sync_to_disk());
+    let again = match poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("remount failed"),
+    };
+    for root in [root, again.root()] {
+        if !whiteouts(&*root, &["one", "two", "three"]) {
+            return TestResult::Fail("an old name is no whiteout");
+        }
+        let Some(Ok(sub)) = poll_once(root.lookup_dir_async("sub")) else {
+            return TestResult::Fail("lookup of the other directory failed");
+        };
+        for (dir, name) in [(&root, "four"), (&sub, "five")] {
+            match poll_once(dir.lookup_async(name)) {
+                Some(Ok(file)) if file.stat().mode.file_type == FileType::File => {}
+                _ => return TestResult::Fail("the file has not its new name"),
+            }
+        }
+        let count = |name: &str| match poll_once(root.enumerate_async(0, 64)) {
+            Some(Ok(list)) => list.iter().filter(|(have, _)| have == name).count(),
+            _ => 0,
+        };
+        if ["one", "two", "three", "four"]
+            .iter()
+            .any(|name| count(name) != 1)
+        {
+            return TestResult::Fail("the directory does not list each name once");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_rename_whiteout);
 
 /// Cross-directory `rename` refuses to move a directory into its own subtree
 /// (which would orphan a cycle).
@@ -14699,12 +14802,7 @@ fn smoke_btrfs_racing_writers_smp() -> TestResult {
             3,
         );
     }
-    let mut spins = 0u64;
-    while DONE.load(Ordering::Acquire) < 4 && spins < 20_000_000_000 {
-        core::hint::spin_loop();
-        spins += 1;
-    }
-    if DONE.load(Ordering::Acquire) < 4 {
+    if !wait_for(WAIT_LONG, || DONE.load(Ordering::Acquire) >= 4) {
         return TestResult::Fail("racing writers did not finish");
     }
     if FAILED.load(Ordering::Acquire) != 0 {

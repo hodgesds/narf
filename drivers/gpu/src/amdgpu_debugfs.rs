@@ -283,6 +283,8 @@ fn show_firmware_info(card: u32, out: &mut String) -> Result<(), FsError> {
 }
 
 fn refresh() {
+    // The files' callbacks run in the domain that adds them.
+    let _scope = crate::domain::enter();
     let Some(card) = info_card() else {
         return;
     };
@@ -469,7 +471,6 @@ mod tests {
             };
             let _ = dir.create_file("amdgpu_vbios", vbios_file(want.len()));
             let file = dir.dir_ops().lookup("amdgpu_vbios");
-            narf_filesystem::debugfs::DebugDir::root().remove("amdgpu-vbios-kt");
             let Some(file) = file else {
                 return TestResult::Fail("amdgpu_vbios missing");
             };
@@ -494,6 +495,8 @@ mod tests {
             }
             TestResult::Pass
         })();
+        // Not before the reads: a file that was removed answers none.
+        narf_filesystem::debugfs::DebugDir::root().remove("amdgpu-vbios-kt");
         crate::amdgpu::__test_swap_controller(prior);
         result
     }

@@ -76,7 +76,7 @@ use narf_block::BlockError;
 use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_IN, POLL_OUT,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::ccid::{self, CcidError, SlotStatus};
 use crate::xhci::Xhci;
@@ -244,7 +244,7 @@ impl core::fmt::Debug for CcidNode {
     }
 }
 
-static CCID_NODES: IrqSafeSpinLock<Vec<Arc<CcidNode>>> = IrqSafeSpinLock::new(Vec::new());
+static CCID_NODES: SharedRegistryLock<Vec<Arc<CcidNode>>> = SharedRegistryLock::new(Vec::new());
 
 /// Register a transport as the next `/dev/ccid<N>` node and create
 /// its sysfs entry. Returns the node index. This is the general
@@ -259,7 +259,7 @@ pub fn register_ccid_transport(transport: Arc<dyn CcidTransport>) -> usize {
 
 /// Append `transport`'s node to the table; returns its index.
 fn push_node(transport: Arc<dyn CcidTransport>) -> usize {
-    let node = Arc::new(CcidNode {
+    let node = narf_lib::sync::shared_arc(CcidNode {
         transport,
         shared: IrqSafeSpinLock::new(CcidShared::new()),
     });
@@ -632,58 +632,62 @@ pub fn spawn_slot_change_pump() {
     if PUMP_STARTED.swap(true, core::sync::atomic::Ordering::AcqRel) {
         return;
     }
-    narf_scheduler::spawn_stackful(async {
-        let mut armed: Vec<bool> = Vec::new();
-        let mut cycle: u32 = 0;
-        let mut buf = [0u8; 64];
-        loop {
-            if crate::xhci::is_probed() {
-                // Clone the Arc list under a short lock; never hold
-                // the registry lock across the polls below.
-                let readers = ccid::CCID_READERS.lock().clone();
-                if armed.len() < readers.len() {
-                    armed.resize(readers.len(), false);
-                }
-                for (i, reader) in readers.iter().enumerate() {
-                    let Some(intr) = reader.intr_in_ep else {
-                        continue;
-                    };
-                    // Each reader is driven over its own controller.
-                    let Some(xhci) = crate::xhci::controller_by_id(reader.controller) else {
-                        continue;
-                    };
-                    if !armed[i] {
-                        if reader.arm_slot_change(&xhci).is_ok() {
-                            armed[i] = true;
-                        }
-                        continue;
+    // It shares the readers with the ioctls of `/dev/ccid<N>`.
+    narf_scheduler::spawn_stackful_in_domain(
+        async {
+            let mut armed: Vec<bool> = Vec::new();
+            let mut cycle: u32 = 0;
+            let mut buf = [0u8; 64];
+            loop {
+                if crate::xhci::is_probed() {
+                    // Clone the Arc list under a short lock; never hold
+                    // the registry lock across the polls below.
+                    let readers = ccid::CCID_READERS.lock().clone();
+                    if armed.len() < readers.len() {
+                        armed.resize(readers.len(), false);
                     }
-                    let mps = (intr.max_packet as usize).clamp(2, buf.len());
-                    match reader.poll_slot_change(&xhci, &mut buf[..mps]) {
-                        Ok(Some(n)) => {
-                            let bytes: Vec<u8> = buf[..n].to_vec();
-                            handle_notify_report(i, &bytes);
-                        }
-                        Ok(None) => {}
-                        // A failed drain drops the staged TRB;
-                        // re-arm on the next cycle.
-                        Err(_) => armed[i] = false,
-                    }
-                }
-                cycle = cycle.wrapping_add(1);
-                if cycle % STATUS_POLL_DIVIDER == 0 {
                     for (i, reader) in readers.iter().enumerate() {
-                        if reader.intr_in_ep.is_none() {
-                            for slot in 0..reader.num_slots {
-                                let _ = refresh_slot_presence(i, slot).await;
+                        let Some(intr) = reader.intr_in_ep else {
+                            continue;
+                        };
+                        // Each reader is driven over its own controller.
+                        let Some(xhci) = crate::xhci::controller_by_id(reader.controller) else {
+                            continue;
+                        };
+                        if !armed[i] {
+                            if reader.arm_slot_change(&xhci).is_ok() {
+                                armed[i] = true;
+                            }
+                            continue;
+                        }
+                        let mps = (intr.max_packet as usize).clamp(2, buf.len());
+                        match reader.poll_slot_change(&xhci, &mut buf[..mps]) {
+                            Ok(Some(n)) => {
+                                let bytes: Vec<u8> = buf[..n].to_vec();
+                                handle_notify_report(i, &bytes);
+                            }
+                            Ok(None) => {}
+                            // A failed drain drops the staged TRB;
+                            // re-arm on the next cycle.
+                            Err(_) => armed[i] = false,
+                        }
+                    }
+                    cycle = cycle.wrapping_add(1);
+                    if cycle % STATUS_POLL_DIVIDER == 0 {
+                        for (i, reader) in readers.iter().enumerate() {
+                            if reader.intr_in_ep.is_none() {
+                                for slot in 0..reader.num_slots {
+                                    let _ = refresh_slot_presence(i, slot).await;
+                                }
                             }
                         }
                     }
                 }
+                narf_time::msleep(PUMP_MS).await;
             }
-            narf_time::msleep(PUMP_MS).await;
-        }
-    });
+        },
+        narf_lib::id::DomainId::DRIVER_3,
+    );
 }
 
 // ── Kernel-test fixtures ─────────────────────────────────────────
@@ -800,9 +804,11 @@ mod tests {
 
     impl IoctlContext for NullCtx {
         fn read(&self, _address: u64, _dest: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn write(&self, _address: u64, _src: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn nonblocking(&self) -> bool {

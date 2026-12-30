@@ -151,7 +151,7 @@ use narf_io::pool::DmaPool;
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::cpumask::CpuMask;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
@@ -904,6 +904,7 @@ impl TxOffloadProfile {
             // through the VLAN-aware header layout. The zero-copy
             // path falls back to a copy for tagged frames.
             vlan_insert: true,
+            ..narf_net::OffloadCapabilities::NONE
         }
     }
 }
@@ -3811,8 +3812,8 @@ pub(crate) fn virtnet_affinity_masks(online: &CpuMask, curr_queue_pairs: usize) 
 //
 // `pub(crate)` so the e2e re-entrancy regression test can assert the lock
 // is released while a `with_*` closure runs (`smoke_e2e_net_with_at_*`).
-pub(crate) static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Option<Arc<VirtioNetPci>>>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+pub(crate) static CONTROLLERS: SharedRegistryLock<alloc::vec::Vec<Option<Arc<VirtioNetPci>>>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Symmetric per-flow hash of an Ethernet frame → TX pair index in
 /// `0..npairs`. Returns `None` for frames that aren't IPv4/TCP-UDP (ARP,
@@ -3995,6 +3996,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     // `dev_alloc_name` picks it. The primary controller is the legacy L3
     // registry's device (the TCP stack sends through `vnet0_send_fn`); the
     // others are frame-ring devices only and reserve their name.
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name: alloc::string::String = if idx == 0 {
         let name = narf_net::iface::register_static("eth%d", mac, vnet0_send_fn);
         // `virtnet_get_drvinfo`: driver "virtio_net", VIRTNET_DRIVER_VERSION.
@@ -4133,9 +4135,11 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
         // exhausted, or single-queue) falls back to the polled cadence
         // below — correct, just without the per-queue IRQ fast-path.
         let irq = rx_irq_vectors.get(pair_idx).copied().flatten();
-        // Stackful: virtio-net RX pump.
+        // Stackful: virtio-net RX pump. What it grows, the receive ring's
+        // buffers and lists above all, system calls and interrupts grow and
+        // free as well: shared memory.
         narf_scheduler::spawn_stackful_pinned_in_domain(
-            async move {
+            narf_lib::shared_alloc::SharedAllocFuture::new(async move {
                 // Adaptive (NAPI-style) poll cadence. virtio-net MSI-X RX
                 // completions don't always wake us promptly under SLIRP/TCG
                 // (the device can leave the used-ring interrupt suppressed),
@@ -4466,7 +4470,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                         }
                     }
                 }
-            },
+            }),
             target_cpu,
             DomainId::DRIVER_0,
         );
@@ -4489,19 +4493,14 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
         // virtio-net queues label DRIVER_0 and config handling
         // only republishes net link state.
         narf_scheduler::spawn_stackful_in_domain(
-            async move {
+            narf_lib::shared_alloc::SharedAllocFuture::new(async move {
                 loop {
                     let _ = narf_interrupts::wait_for_irq(cfg_v).await;
-                    // The link state goes to the interface registry and to
-                    // netlink sockets: shared memory.
-                    let handled = narf_lib::sync::with_shared_alloc(|| {
-                        with_at(idx, |c| c.handle_config_change())
-                    });
-                    if handled.is_none() {
+                    if with_at(idx, |c| c.handle_config_change()).is_none() {
                         return;
                     }
                 }
-            },
+            }),
             DomainId::DRIVER_0,
         );
     }
@@ -4519,7 +4518,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     // slow path: an empty TX pool is ordinary backpressure.
     // Stackful: TX forwarder, declared DRIVER_0 (#4011 S4).
     narf_scheduler::spawn_stackful_in_domain(
-        async move {
+        narf_lib::shared_alloc::SharedAllocFuture::new(async move {
             while let Ok(frame) = tx_cons.recv().await {
                 let payload = frame.payload();
                 let plen = payload.len();
@@ -4552,7 +4551,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                 });
                 // `frame` (and its DmaBuffer) drops at end of scope.
             }
-        },
+        }),
         DomainId::DRIVER_0,
     );
 

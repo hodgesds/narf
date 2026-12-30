@@ -237,11 +237,16 @@ pub mod registry {
     use super::*;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
-    static REGISTRY: IrqSafeSpinLock<Vec<Arc<dyn TpmDevice>>> = IrqSafeSpinLock::new(Vec::new());
+    static REGISTRY: SharedRegistryLock<Vec<Arc<dyn TpmDevice>>> =
+        SharedRegistryLock::new(Vec::new());
 
+    /// Register a TPM. Measured boot, sysfs, the random number core and the
+    /// key services call through it, each in its own domain: `device` is
+    /// shared memory (`narf_lib::sync::shared_arc`).
     pub fn register(device: Arc<dyn TpmDevice>) {
+        narf_memory::debug_assert_shared(&*device);
         REGISTRY.lock().push(device);
     }
 

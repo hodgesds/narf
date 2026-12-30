@@ -259,6 +259,7 @@ mod tests {
             };
             SEEN.store(seen, Ordering::Release);
         }
+        let _on = crate::tests::InterruptsOn::new();
         for (gate, stackful) in GATE.iter().zip([false, true]) {
             INSIDE.store(false, Ordering::Release);
             CLOSING.store(false, Ordering::Release);

@@ -43,8 +43,8 @@
 //! The MTU and the address are set with rtnl taken before the transaction
 //! starts (`DeviceControl::configures_under_rtnl`).
 //!
-//! `resend_igmp` raises `NETDEV_RESEND_IGMP` as Linux does, but NARF's IPv4
-//! stack sends no IGMP reports, so no frame follows from it.
+//! `resend_igmp` raises `NETDEV_RESEND_IGMP` as Linux does: the groups of the bond are
+//! reported then.
 
 extern crate alloc;
 
@@ -67,8 +67,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{TcbChunks, TcbSet};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_room, lock_with_spare, snapshot_pre_reserved, IrqSafeSpinLock};
 use narf_scheduler::workqueue::{DelayedWork, Workqueue};
 
 use crate::iface::{self, DevUid, LinkDuplex, NetIfaceSnapshot};
@@ -256,20 +257,12 @@ impl BondParams {
 
 /// What the bond has put into a device's receive filter, or wants there: one
 /// promiscuity and one allmulti reference and one reference per address.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct RxMode {
     promisc: bool,
     allmulti: bool,
     /// `(address, unicast)`.
-    addrs: TcbVec<([u8; 6], bool)>,
-}
-
-impl PartialEq for RxMode {
-    fn eq(&self, other: &Self) -> bool {
-        self.promisc == other.promisc
-            && self.allmulti == other.allmulti
-            && self.addrs.as_slice() == other.addrs.as_slice()
-    }
+    addrs: TcbSet<([u8; 6], bool)>,
 }
 
 /// One enslaved device (`struct slave`).
@@ -331,7 +324,7 @@ struct BondState {
     open: bool,
     rr_tx_counter: u32,
     /// `usable_slaves`: what the hashing modes choose from.
-    usable: TcbVec<DevUid>,
+    usable: TcbChunks<DevUid>,
     igmp_retrans: u32,
     /// Monitor rounds left in which the peers are told of the active slave.
     send_peer_notif: u32,
@@ -470,13 +463,10 @@ pub fn dev_flags(name: &str, uid: DevUid) -> u32 {
 /// `(mode, miimon, active slave, slaves)` of a bond.
 pub fn bond_info(name: &str) -> Option<(u8, u32, DevUid, Vec<DevUid>)> {
     let bond = bond_by_name(name)?;
-    let s = bond.state.lock();
-    Some((
-        s.params.mode,
-        s.params.miimon,
-        s.curr_active,
-        s.slaves.iter().map(|s| s.uid).collect(),
-    ))
+    let mut slaves = Vec::new();
+    let s = lock_with_room(|| bond.state.lock(), &mut slaves, |s| s.slaves.len());
+    slaves.extend(s.slaves.iter().map(|s| s.uid));
+    Some((s.params.mode, s.params.miimon, s.curr_active, slaves))
 }
 
 /// `(link, backup, inactive, link failure count)` of a slave.
@@ -505,14 +495,12 @@ fn eth_random_addr() -> [u8; 6] {
     mac
 }
 
-/// `call_netdevice_notifiers(event, dev)`, with the `RTM_NEWLINK` that
-/// `rtnetlink_event` makes of it.
+/// `call_netdevice_notifiers(event, dev)`.
 fn netdev_event(name: &str, event: u32) {
     let Some(dev) = iface::lookup(name) else {
         return;
     };
     nn::call_netdevice_notifiers(event, &dev);
-    crate::netlink_route::rtnetlink_event(event, &dev);
 }
 
 /// `bond_newlink` / `bond_create`: `register_netdevice`, `bond_init`, then
@@ -570,7 +558,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             curr_arp_slave: DevUid::NONE,
             open: false,
             rr_tx_counter: 0,
-            usable: TcbVec::new(),
+            usable: TcbChunks::new(),
             igmp_retrans: 0,
             send_peer_notif: 0,
             rx_mode: RxMode::default(),
@@ -587,7 +575,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         mcast_work: monitor::mcast_work(),
     });
     {
-        let mut g = BONDS.lock();
+        let mut g = lock_with_spare(|| BONDS.lock(), 1);
         g.push(bond.clone());
         NR_BONDS.store(g.len(), Ordering::Release);
     }
@@ -635,7 +623,7 @@ fn bond_uninit(bond: &Arc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
         let Some(uid) = bond.state.lock().slaves.last().map(|s| s.uid) else {
             break;
         };
-        if main::bond_release_one(bond, uid, None, gone, true, false).is_err() {
+        if main::bond_release_one(bond, uid, None, gone, true).is_err() {
             break;
         }
     }
@@ -646,7 +634,11 @@ fn bond_uninit(bond: &Arc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
 
 /// The bonds of one namespace (`bond_net->dev_list`), oldest first.
 fn bonds_in(net_ns_id: u64) -> Vec<Arc<BondDev>> {
-    let mut bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
+    let mut bonds = snapshot_pre_reserved(
+        || BONDS.lock(),
+        |all| all.len(),
+        |all, bonds| bonds.extend(all.iter().cloned()),
+    );
     bonds.retain(|b| b.dev().is_some_and(|d| d.net_ns_id == net_ns_id));
     bonds
 }
@@ -734,7 +726,12 @@ fn bond_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             }
             if let Some(bond) = bond_of_uid(dev.uid) {
                 let _rtnl = rtnl_lock();
-                let _ = main::bond_release_one(&bond, dev.uid, Some(dev), None, false, true);
+                let released = main::bond_release_one(&bond, dev.uid, Some(dev), None, false);
+                // `bond_release_and_destroy`.
+                let empty = bond.state.lock().slaves.is_empty();
+                if released.is_ok() && empty && iface::flags::is_headerless(&bond.name) {
+                    bond_destroy(&bond);
+                }
             }
         }
         _ => {}

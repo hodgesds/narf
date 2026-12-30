@@ -60,9 +60,10 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -152,6 +153,7 @@ impl Controller for CpuController {
             .and_then(|p| p.as_any().downcast_ref::<CpuState>())
             .and_then(|p| p.me.upgrade());
         let state = Arc::new_cyclic(|me: &Weak<CpuState>| CpuState {
+            css: CssRef::new(),
             id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             me: me.clone(),
             parent,
@@ -175,6 +177,7 @@ impl Controller for CpuController {
 
 #[derive(Debug)]
 pub struct CpuState {
+    css: CssRef,
     id: u64,
     /// This state, for a child that is made to refer to it.
     me: Weak<CpuState>,
@@ -207,7 +210,7 @@ impl Drop for CpuState {
         // removed while members were still published: restore them to
         // the default config instead of leaving a stale weight/quota
         // keyed to a dead state, and withdraw the quota group.
-        let mut direct: Vec<u64> = self.direct.lock().iter().copied().collect();
+        let mut direct = super::ids_in(&self.direct);
         {
             // One that another level has taken over keeps what that one gave it.
             let mut leaf = LEAF_BY_KEY.lock();
@@ -272,7 +275,7 @@ struct Level {
 
 impl CpuState {
     fn register_child(&self, child: Weak<CpuState>) {
-        let mut children = self.children.lock();
+        let mut children = lock_with_spare(|| self.children.lock(), 1);
         children.retain(|c| c.strong_count() > 0);
         children.push(child);
     }
@@ -350,7 +353,7 @@ impl CpuState {
     /// Collect `(key, effective config)` for every direct member of
     /// this level, for one batched scheduler publication.
     fn collect_direct(&self, out: &mut Vec<(u64, narf_scheduler::CgroupCpuConfig)>) {
-        let direct: Vec<u64> = self.direct.lock().iter().copied().collect();
+        let direct = super::ids_in(&self.direct);
         if direct.is_empty() {
             // The way up to the root is as long as userspace made it.
             return;
@@ -365,8 +368,11 @@ impl CpuState {
     }
 
     fn live_children(&self) -> Vec<Arc<CpuState>> {
-        let children = self.children.lock();
-        children.iter().filter_map(Weak::upgrade).collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, live| live.extend(children.iter().filter_map(Weak::upgrade)),
+        )
     }
 
     /// A tunable changed at this level: republish the whole subtree's
@@ -562,7 +568,7 @@ impl ControllerState for CpuState {
     fn read(&self, file: &str) -> String {
         match file {
             "cpu.stat" => {
-                let members: Vec<u64> = self.members.lock().iter().copied().collect();
+                let members = super::ids_in(&self.members);
                 let usage = usage_usec(&members);
                 let forced_idle = members_forced_idle_usec(&members);
                 // user_usec/system_usec: the cooperative executor does
@@ -750,6 +756,10 @@ impl ControllerState for CpuState {
         if (was_leaf || self.parent.is_none()) && super::placement(pid).is_none() {
             publish(pid);
         }
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

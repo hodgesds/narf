@@ -39,8 +39,8 @@ use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::{
-    bootstrap_mount_authority, registry, resolve, DirOps, FileType, FsDqBlk, FsError, FsInstance,
-    MemFs, QuotaKind, RamFs, RamFsOptions, TmpFs, TmpFsOptions, QIF_BLIMITS,
+    bootstrap_mount_authority, registry, resolve, DirOps, FileOps, FileType, FsDqBlk, FsError,
+    FsInstance, MemFs, QuotaKind, RamFs, RamFsOptions, TmpFs, TmpFsOptions, QIF_BLIMITS,
 };
 
 // ── poll_once helper ──────────────────────────────────────────────────
@@ -612,7 +612,7 @@ fn smoke_memfs_mmap_fault_aliases_the_file_page() -> TestResult {
     if poll_once(file.write(0, b"from-write")).map(|r| r.is_ok()) != Some(true) {
         return TestResult::Fail("seed write failed");
     }
-    let phys = match file.mmap_fault(0) {
+    let phys = match fault(&*file, 0) {
         Ok(phys) => phys,
         Err(_) => return TestResult::Fail("tmpfs does not support demand-paged mmap"),
     };
@@ -640,7 +640,7 @@ fn smoke_memfs_mmap_fault_aliases_the_file_page() -> TestResult {
     }
     // Idempotent per offset: the fault handler can run twice for one page
     // on two CPUs, and a second frame would simply be dropped.
-    if file.mmap_fault(0) != Ok(phys) {
+    if fault(&*file, 0) != Ok(phys) {
         return TestResult::Fail("mmap_fault is not idempotent for one offset");
     }
     // `shmem_fault` refuses a page at or past i_size (mm/shmem.c:
@@ -648,7 +648,7 @@ fn smoke_memfs_mmap_fault_aliases_the_file_page() -> TestResult {
     // grows the file. This used to grow it — the same fault SIGBUSes on
     // Linux, so nothing correct depends on that.
     let size_before = file.stat().size;
-    if file.mmap_fault(8192).is_ok() {
+    if fault(&*file, 8192).is_ok() {
         return TestResult::Fail("a fault past end-of-file succeeded (Linux: SIGBUS)");
     }
     if file.stat().size != size_before {
@@ -659,7 +659,7 @@ fn smoke_memfs_mmap_fault_aliases_the_file_page() -> TestResult {
     if poll_once(file.truncate(3 * 4096)).map(|r| r.is_ok()) != Some(true) {
         return TestResult::Fail("growing ftruncate failed");
     }
-    let grown = match file.mmap_fault(8192) {
+    let grown = match fault(&*file, 8192) {
         Ok(phys) => phys,
         Err(_) => return TestResult::Fail("mmap_fault of a hole inside i_size failed"),
     };
@@ -677,24 +677,45 @@ kernel_test_in!(
     smoke_memfs_mmap_fault_aliases_the_file_page
 );
 
-/// A mapped page survives being truncated away, and keeps its charge.
-///
-/// Linux would `unmap_mapping_range` the inode and let further accesses
-/// take SIGBUS. NARF's truncate/punch paths do call the
-/// `unmap_mapping_range` bridge first — but the bridge is installed by
-/// the userspace layer, is a no-op in standalone filesystem tests, and
-/// cannot recall a hold raced between the revoke and the removal, so
-/// freeing the frame outright could still hand the buddy allocator a
-/// page userspace can write — the hazard `mapped_file`'s module header
-/// exists to describe.
-///
-/// So a page that has been handed to `mmap_fault` is RETIRED rather than
-/// freed: dropped from the file's contents, kept as a frame until the
-/// inode dies. It keeps its block charge, which is the part that matters
-/// for more than safety — without it, `mmap` a page, punch it, repeat
-/// would be an unbounded allocation the mount's own accounting reports as
-/// empty. See `filesystem/specification/tmpfs-shared-mappings.md`.
-fn smoke_memfs_mapped_page_is_retired_not_freed() -> TestResult {
+/// What `write(2)` or a truncate puts into a page of the file may be instructions: the
+/// next mapping that can run it makes them known to the instruction caches.
+#[cfg(target_arch = "aarch64")]
+fn smoke_memfs_store_forgets_icache_sync() -> TestResult {
+    use narf_memory::icache::{__is_synced_for_test, __sync_for_test};
+
+    let fs = MemFs::new("memfs-icache");
+    let file = match poll_once(fs.root().create("code")) {
+        Some(Ok(file)) => file,
+        _ => return TestResult::Fail("create failed"),
+    };
+    if poll_once(file.write(0, &[0xd5; 64])).map(|r| r.is_ok()) != Some(true) {
+        return TestResult::Fail("write failed");
+    }
+    let Ok(phys) = fault(&*file, 0).map(narf_memory::PhysAddr::new) else {
+        return TestResult::Fail("mmap_fault failed");
+    };
+    if __is_synced_for_test(phys) {
+        return TestResult::Fail("a page is known before it can be run");
+    }
+    __sync_for_test(phys);
+    if poll_once(file.write(4, &[0xd6; 4])).map(|r| r.is_ok()) != Some(true)
+        || __is_synced_for_test(phys)
+    {
+        return TestResult::Fail("write failed, or left the page known");
+    }
+    __sync_for_test(phys);
+    if poll_once(file.truncate(32)).map(|r| r.is_ok()) != Some(true) || __is_synced_for_test(phys) {
+        return TestResult::Fail("truncate failed, or left the page known");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("filesystem/memfs", smoke_memfs_store_forgets_icache_sync);
+
+/// A page that leaves the file while a program has it mapped is that program's until it
+/// unmaps it, and no longer the file's: the hole reads as zeros, takes no block, and gets
+/// another page when it is filled (`shmem_undo_range`, where the last `folio_put` frees).
+fn smoke_memfs_punched_page_lives_while_mapped() -> TestResult {
     const PUNCH_HOLE: u32 = 0x02;
     const KEEP_SIZE: u32 = 0x01;
     let fs = match TmpFs::from_options_with_total("size=64K,nr_inodes=8", 4096, 0, 0) {
@@ -705,106 +726,51 @@ fn smoke_memfs_mapped_page_is_retired_not_freed() -> TestResult {
         Some(Ok(file)) => file,
         _ => return TestResult::Fail("tmpfs create failed"),
     };
-    if poll_once(file.write(0, &[0xA5u8; 8192])).map(|r| r.is_ok()) != Some(true) {
-        return TestResult::Fail("seed write failed");
-    }
-    // Map the FIRST page only; the second stays unmapped so the two
-    // removal paths can be told apart.
-    if file.mmap_fault(0).is_err() {
-        return TestResult::Fail("mmap_fault failed");
-    }
-    let used = |fs: &TmpFs| match poll_once(fs.statfs()) {
-        Some(Ok(stat)) => stat.blocks - stat.blocks_free,
-        _ => u64::MAX,
-    };
-    if used(&fs) != 2 {
+    if poll_once(file.write(0, &[0xA5u8; 8192])) != Some(Ok(8192)) || used_blocks(&fs) != 2 {
         return TestResult::Fail("two written pages are not two charged blocks");
     }
-    // Punch the UNMAPPED page: its frame is freed and its charge released.
-    if poll_once(file.fallocate(PUNCH_HOLE | KEEP_SIZE, 4096, 4096)).map(|r| r.is_ok())
-        != Some(true)
-    {
-        return TestResult::Fail("hole punch of the unmapped page failed");
-    }
-    if used(&fs) != 1 {
-        return TestResult::Fail("punching an unmapped page did not release its block");
-    }
-    // Punch the MAPPED page: it leaves the file's contents — the read is a
-    // hole now — but the frame and its charge stay.
-    if poll_once(file.fallocate(PUNCH_HOLE | KEEP_SIZE, 0, 4096)).map(|r| r.is_ok()) != Some(true) {
-        return TestResult::Fail("hole punch of the mapped page failed");
-    }
-    let mut back = [0xFFu8; 8];
-    if poll_once(file.read(0, &mut back)) != Some(Ok(8)) || back != [0u8; 8] {
-        return TestResult::Fail("the punched page did not read back as a hole");
-    }
-    if used(&fs) != 1 {
-        return TestResult::Fail("a retired page lost its charge — mmap-then-punch would be free");
-    }
-    // The mount still works afterwards: retention is bounded by what was
-    // mapped, not a wedge.
-    if poll_once(fs.root().create("after")).map(|r| r.is_ok()) != Some(true) {
-        return TestResult::Fail("the filesystem was unusable after a retirement");
-    }
-    TestResult::Pass
+    let Ok(mapped) = file.mmap_fault(0) else {
+        return TestResult::Fail("mmap_fault failed");
+    };
+    let result = (|| {
+        if poll_once(file.fallocate(PUNCH_HOLE | KEEP_SIZE, 0, 8192)) != Some(Ok(())) {
+            return TestResult::Fail("hole punch failed");
+        }
+        let mut back = [0xFFu8; 8];
+        if poll_once(file.read(0, &mut back)) != Some(Ok(8)) || back != [0u8; 8] {
+            return TestResult::Fail("the punched page did not read back as a hole");
+        }
+        if used_blocks(&fs) != 0 {
+            return TestResult::Fail("a punched page is still charged");
+        }
+        // SAFETY: the reference that `mmap_fault` gave keeps the frame.
+        let byte = unsafe {
+            narf_memory::PhysAddr::new(mapped)
+                .kernel_ptr::<u8>()
+                .read_volatile()
+        };
+        if byte != 0xA5 {
+            return TestResult::Fail("a page changed under the program that has it mapped");
+        }
+        if poll_once(file.write(0, b"x")) != Some(Ok(1)) || fault(&*file, 0) == Ok(mapped) {
+            return TestResult::Fail("the file got a page back that it had let go of");
+        }
+        TestResult::Pass
+    })();
+    narf_memory::shmem::release_mapping(mapped);
+    result
 }
 kernel_test_in!(
     "filesystem/memfs",
-    smoke_memfs_mapped_page_is_retired_not_freed
+    smoke_memfs_punched_page_lives_while_mapped
 );
 
-/// A retired page keeps its block charge only until the inode dies. Then
-/// it must be returned with the rest of the file. `MemFile::drop` released
-/// `pages.len()` and never the retired pages, so every page truncated or
-/// punched while mapped leaked a block of the mount's budget (and of its
-/// owner's quota) forever. A long-lived desktop churns exactly this:
-/// mapped shared buffers resized as windows change. With a finite `size=`
-/// the leak ends in an in-range fault that cannot reserve a block.
-fn smoke_memfs_retired_page_charge_released_when_inode_dies() -> TestResult {
-    const PUNCH_HOLE: u32 = 0x02;
-    const KEEP_SIZE: u32 = 0x01;
-    let fs = match TmpFs::from_options_with_total("size=64K,nr_inodes=8", 4096, 0, 0) {
-        Ok(fs) => fs,
-        Err(_) => return TestResult::Fail("tmpfs construction failed"),
-    };
-    let used = |fs: &TmpFs| match poll_once(fs.statfs()) {
-        Some(Ok(stat)) => stat.blocks - stat.blocks_free,
-        _ => u64::MAX,
-    };
-    {
-        let file = match poll_once(fs.root().create("doomed")) {
-            Some(Ok(file)) => file,
-            _ => return TestResult::Fail("tmpfs create failed"),
-        };
-        if poll_once(file.write(0, &[0x5Au8; 8192])).map(|r| r.is_ok()) != Some(true) {
-            return TestResult::Fail("seed write failed");
-        }
-        // Map page 0, then punch it: retired, still charged.
-        if file.mmap_fault(0).is_err() {
-            return TestResult::Fail("mmap_fault failed");
-        }
-        if poll_once(file.fallocate(PUNCH_HOLE | KEEP_SIZE, 0, 4096)).map(|r| r.is_ok())
-            != Some(true)
-        {
-            return TestResult::Fail("hole punch of the mapped page failed");
-        }
-        if used(&fs) != 2 {
-            return TestResult::Fail("retired + live page are not two charged blocks");
-        }
-        if poll_once(fs.root().unlink("doomed")).map(|r| r.is_ok()) != Some(true) {
-            return TestResult::Fail("unlink failed");
-        }
-        // `file` is the last reference; it drops at the end of this scope.
-    }
-    if used(&fs) != 0 {
-        return TestResult::Fail("inode death leaked the retired page's block charge");
-    }
-    TestResult::Pass
+/// The frame that a fault at `offset` maps, for a mapping that is gone again at once.
+fn fault(file: &dyn FileOps, offset: u64) -> Result<u64, FsError> {
+    file.mmap_fault(offset).inspect(|phys| {
+        narf_memory::shmem::release_mapping(*phys);
+    })
 }
-kernel_test_in!(
-    "filesystem/memfs",
-    smoke_memfs_retired_page_charge_released_when_inode_dies
-);
 
 fn used_blocks(fs: &TmpFs) -> u64 {
     match poll_once(fs.statfs()) {
@@ -812,54 +778,6 @@ fn used_blocks(fs: &TmpFs) -> u64 {
         _ => u64::MAX,
     }
 }
-
-/// A file page that left the file while it was mapped comes back when the hole
-/// is filled again, zeroed: punching and filling over and over takes no memory
-/// beyond the file's own pages, and a mapping of the page is of the file again.
-fn smoke_memfs_refilled_hole_takes_its_mapped_page_back() -> TestResult {
-    const PUNCH_HOLE: u32 = 0x02;
-    const KEEP_SIZE: u32 = 0x01;
-    let fs = match TmpFs::from_options_with_total("size=64K,nr_inodes=8", 4096, 0, 0) {
-        Ok(fs) => fs,
-        Err(_) => return TestResult::Fail("tmpfs construction failed"),
-    };
-    let file = match poll_once(fs.root().create("refilled")) {
-        Some(Ok(file)) => file,
-        _ => return TestResult::Fail("tmpfs create failed"),
-    };
-    if poll_once(file.write(0, &[0xA5u8; 4096])) != Some(Ok(4096)) {
-        return TestResult::Fail("seed write failed");
-    }
-    let Ok(frame) = file.mmap_fault(0) else {
-        return TestResult::Fail("mmap_fault failed");
-    };
-    for round in 0..20 {
-        if poll_once(file.fallocate(PUNCH_HOLE | KEEP_SIZE, 0, 4096)) != Some(Ok(())) {
-            return TestResult::Fail("hole punch failed");
-        }
-        // By a fault, a write and a preallocation in turn.
-        let filled = match round % 3 {
-            0 => file.mmap_fault(0) == Ok(frame),
-            1 => poll_once(file.write(100, b"x")) == Some(Ok(1)),
-            _ => poll_once(file.fallocate(0, 0, 4096)) == Some(Ok(())),
-        };
-        if !filled || file.mmap_fault(0) != Ok(frame) {
-            return TestResult::Fail("the hole was not filled with the page that is mapped");
-        }
-        let mut back = [0xFFu8; 8];
-        if poll_once(file.read(0, &mut back)) != Some(Ok(8)) || back != [0u8; 8] {
-            return TestResult::Fail("the refilled page shows what it had before the punch");
-        }
-        if used_blocks(&fs) != 1 {
-            return TestResult::Fail("punching and filling one page charged more than one");
-        }
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "filesystem/memfs",
-    smoke_memfs_refilled_hole_takes_its_mapped_page_back
-);
 
 /// `shmem_fallocate` takes back what it added when it cannot finish, and leaves
 /// what the file had. Longer than the call does at a time, so that some of it
@@ -931,12 +849,12 @@ fn smoke_memfs_shmem_file_is_sparse() -> TestResult {
     }
     if poll_once(file.write(LEN - 1, b"x")) != Some(Ok(1))
         || file.stat().blocks != 4096 / 512
-        || file.mmap_fault(LEN / 2).is_err()
+        || fault(&*file, LEN / 2).is_err()
         || file.stat().blocks != 2 * 4096 / 512
     {
         return TestResult::Fail("a store and a fault did not take one page each");
     }
-    if file.mmap_fault(LEN).is_ok() {
+    if fault(&*file, LEN).is_ok() {
         return TestResult::Fail("a fault past the end got a page");
     }
     TestResult::Pass
@@ -1350,7 +1268,7 @@ fn smoke_tmpfs_show_options_matches_shmem() -> TestResult {
         Ok(fs) => fs,
         Err(_) => return TestResult::Fail("default tmpfs construction failed"),
     };
-    if plain.show_options() != ",inode64,noswap" {
+    if plain.show_options() != ",inode64" {
         return TestResult::Fail("default tmpfs printed non-default options");
     }
     let sized = match TmpFs::from_options_with_total(
@@ -1362,8 +1280,21 @@ fn smoke_tmpfs_show_options_matches_shmem() -> TestResult {
         Ok(fs) => fs,
         Err(_) => return TestResult::Fail("sized tmpfs construction failed"),
     };
-    if sized.show_options() != ",size=1024k,nr_inodes=16,mode=755,uid=5,gid=6,inode32,noswap" {
+    if sized.show_options() != ",size=1024k,nr_inodes=16,mode=755,uid=5,gid=6,inode32" {
         return TestResult::Fail("tmpfs show_options is not Linux-shaped");
+    }
+    let without = match TmpFs::from_options_with_total("noswap", 4096, 0, 0) {
+        Ok(fs) => fs,
+        Err(_) => return TestResult::Fail("tmpfs without swap was refused"),
+    };
+    if without.show_options() != ",inode64,noswap" {
+        return TestResult::Fail("noswap is not shown");
+    }
+    // "Cannot disable swap on remount", unless it is.
+    if without.reconfigure("noswap").is_err()
+        || sized.reconfigure("noswap") != Err(FsError::InvalidData)
+    {
+        return TestResult::Fail("noswap on a remount");
     }
     // The size field tracks the LIVE limit, so a remount is visible.
     if sized.reconfigure("size=2M").is_err() {
@@ -1382,7 +1313,7 @@ fn smoke_tmpfs_show_options_matches_shmem() -> TestResult {
         Err(_) => return TestResult::Fail("quota tmpfs construction failed"),
     };
     if quota.show_options()
-        != ",inode64,noswap,usrquota,usrquota_block_hardlimit=8192,grpquota_inode_hardlimit=4"
+        != ",inode64,usrquota,usrquota_block_hardlimit=8192,grpquota_inode_hardlimit=4"
     {
         return TestResult::Fail("tmpfs quota options are not rendered like Linux");
     }
@@ -2289,9 +2220,16 @@ fn smoke_tmpfs_fallocate_seek_and_hole_punch() -> TestResult {
         Some(Ok(file)) => file,
         _ => return TestResult::Fail("tmpfs file creation failed"),
     };
-    if poll_once(file.truncate(16 * 1024)).map(|result| result.is_ok()) != Some(true)
-        || poll_once(file.fallocate(KEEP_SIZE, 4096, 4096)).map(|result| result.is_ok())
-            != Some(true)
+    // A page that is only preallocated is a hole still (`folio_seek_hole_data`).
+    if poll_once(file.truncate(16 * 1024)) != Some(Ok(()))
+        || poll_once(file.fallocate(KEEP_SIZE, 4096, 4096)) != Some(Ok(()))
+        || file.stat().blocks != 4096 / 512
+        || poll_once(file.seek(0, SEEK_DATA)) != Some(Err(FsError::NoSpace))
+        || poll_once(file.seek(4096, SEEK_HOLE)) != Some(Ok(4096))
+    {
+        return TestResult::Fail("a preallocated page is data");
+    }
+    if poll_once(file.write(5000, b"x")) != Some(Ok(1))
         || poll_once(file.seek(0, SEEK_DATA)) != Some(Ok(4096))
         || poll_once(file.seek(4096, SEEK_HOLE)) != Some(Ok(8192))
     {
@@ -2592,6 +2530,68 @@ kernel_test_in!(
     "filesystem/memfs/readdir",
     smoke_memfs_readdir_offsets_follow_simple_offset
 );
+
+/// `shmem_rename2` with `RENAME_WHITEOUT`: the old name becomes the character
+/// device 0/0, of the owner asked for, with a readdir position of its own; for a
+/// file and a directory, in one directory and between two. A refused rename
+/// leaves none, nor its charge for an inode.
+fn smoke_memfs_rename_whiteout() -> TestResult {
+    use crate::{DirOps, FileType, FsError};
+    let fs = MemFs::new("rename-whiteout");
+    let root = fs.root();
+    let Some(Ok(other)) = poll_once(root.mkdir("other")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let made = ["a", "b", "c"]
+        .iter()
+        .all(|name| matches!(poll_once(root.create(name)), Some(Ok(_))));
+    if !made || !matches!(poll_once(root.mkdir("d")), Some(Ok(_))) {
+        return TestResult::Fail("create failed");
+    }
+    let owner = (1000, 1001);
+    let is_whiteout = |name: &str| {
+        root.lookup(name).is_some_and(|node| {
+            node.stat().mode.file_type == FileType::Special
+                && node.stat().mode.perms == 0
+                && node.rdev() == 0
+                && node.owners() == owner
+                && node.open_instance_checked(false).err() == Some(FsError::NoDeviceAddress)
+        })
+    };
+    let rename = |old: &str, dir: &dyn DirOps, new: &str, noreplace: bool| {
+        poll_once(root.rename_whiteout(old, dir, new, noreplace, owner))
+    };
+    if rename("a", &*root, "b", true) != Some(Err(FsError::Busy))
+        || rename("absent", &*root, "b", false) != Some(Err(FsError::NotFound))
+        || is_whiteout("a")
+        || root.lookup("absent").is_some()
+    {
+        return TestResult::Fail("a refused rename changed something");
+    }
+    for (old, dir, new) in [
+        ("a", &root, "b"),
+        ("b", &root, "e"),
+        ("c", &other, "c"),
+        ("d", &other, "d"),
+    ] {
+        if rename(old, &**dir, new, false) != Some(Ok(())) {
+            return TestResult::Fail("a rename with a whiteout failed");
+        }
+        if !is_whiteout(old) || (dir.lookup(new).is_none() && dir.lookup_dir(new).is_none()) {
+            return TestResult::Fail("a name is missing after the rename");
+        }
+    }
+    let Some(Ok(entries)) = poll_once(root.readdir_async(crate::DIR_POS_FIRST, 64)) else {
+        return TestResult::Fail("readdir_async failed");
+    };
+    // Newest first: each whiteout is younger than the name moved with it.
+    let names = entries.iter().map(|entry| entry.name.as_str());
+    if !names.eq(["d", "c", "b", "e", "a", "other"]) {
+        return TestResult::Fail("a whiteout has not a readdir position of its own");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/memfs", smoke_memfs_rename_whiteout);
 
 /// `lock_rename`'s trap: a directory cannot move below itself, nor a name onto
 /// a directory that holds it, at any depth and after other moves; and the

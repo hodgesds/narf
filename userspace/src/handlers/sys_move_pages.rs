@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+use narf_memory::migrate::{migrate_shared_frame, MigrateError};
+
 #[allow(unused_imports)]
 use super::*;
 
@@ -49,8 +51,8 @@ pub(crate) fn migrate_registry_shared_page(
 
 /// Give the registry's page `old` the fresh frame `new`, in every one of
 /// `spaces`, and free `old`. `Pinned` (`-EBUSY`) when someone else has the page
-/// too: a mapping in an address space outside `spaces`, which a fork's child
-/// is until its task exists, or a pin. `new` is freed on failure.
+/// too: a mapping in an address space outside `spaces`, a fault that is about
+/// to map it, or a pin. `new` is freed on failure.
 ///
 /// The caller holds [`narf_memory::with_shared_mapping_transaction`], under
 /// which every mapping reference changes.
@@ -62,6 +64,10 @@ pub(crate) fn move_registry_frame(
 ) -> Result<(), narf_memory::AddressSpaceError> {
     let old_phys = narf_memory::PhysAddr::new(old);
     let new_phys = new.start_address();
+    if !(vtable.begin_move)(old) {
+        narf_memory::free_frame(new);
+        return Err(narf_memory::AddressSpaceError::Pinned);
+    }
     // SAFETY: the caller's transaction covers the reference count and the
     // hand-over below, the registry owns `old`, `new` is this call's own fresh
     // frame, and the snapshot's references keep the roots live.
@@ -74,6 +80,7 @@ pub(crate) fn move_registry_frame(
         )
     };
     if let Err(error) = moved {
+        (vtable.end_move)(old);
         narf_memory::free_frame(new);
         return Err(error);
     }
@@ -234,8 +241,23 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
                         let there = mapped_phys(&as_ref, va)
                             .is_some_and(|phys| numa_node_for_phys(phys) == target as u32);
                         let mappings = registry_page_mappings(&as_ref, va);
+                        // A page that KSM merged has other mappings, all of them private.
+                        let merged = mapped_phys(&as_ref, va)
+                            .map(narf_memory::PhysAddr::new)
+                            .filter(|phys| narf_memory::ksm::is_merged(*phys));
                         if there {
                             target
+                        } else if let Some(phys) = merged {
+                            let moved = if all {
+                                migrate_shared_frame(phys, target as usize)
+                            } else {
+                                Err(MigrateError::MultiOwner)
+                            };
+                            match moved {
+                                Ok(_) => target,
+                                Err(MigrateError::MultiOwner) => -EACCES as i32,
+                                Err(_) => -EBUSY as i32,
+                            }
                         } else if !all && mappings.is_some_and(|count| count != 1) {
                             -EACCES as i32
                         } else {

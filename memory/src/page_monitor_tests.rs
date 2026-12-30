@@ -65,7 +65,8 @@ fn smoke_memory_page_walks_pass_over_empty_ranges() -> TestResult {
             base: VirtAddr::new(BASE),
             len: PAGES * PAGE,
             // As mmap makes them: only such a mapping may have fewer slots.
-            perms: RW | RegionPerms::ANON_MERGEABLE,
+            // It is more than there is memory, so it must not count.
+            perms: RW | RegionPerms::ANON_MERGEABLE | RegionPerms::NORESERVE,
             phys: crate::region_backing::RegionBacking::new(),
         };
         space.map_region(reserved).map_err(|_| "map 1 TiB")?;
@@ -98,7 +99,6 @@ fn smoke_memory_page_walks_pass_over_empty_ranges() -> TestResult {
 kernel_test_in!("memory", smoke_memory_page_walks_pass_over_empty_ranges);
 
 /// The trap path's answer to a store to a present page that is not writable.
-#[cfg(target_arch = "x86_64")]
 fn store_fault(space: &AddressSpace, at: VirtAddr) -> bool {
     // SAFETY: a live user root with the frame tables up; nobody runs in it.
     unsafe { space.cow_split_on_write(at).is_ok() && space.remap_page(at).is_ok() }
@@ -179,7 +179,6 @@ kernel_test_in!("memory", smoke_memory_soft_dirty_finds_the_written_page);
 
 /// clear_refs 1 to 3 clear the accessed bits of all, the anonymous or the
 /// file pages (`clear_refs_test_walk`).
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_clear_refs_by_kind() -> TestResult {
     const BASE: u64 = 0x0000_0080_0140_0000;
     with_space(|space| {
@@ -205,12 +204,10 @@ fn smoke_memory_clear_refs_by_kind() -> TestResult {
         Ok(())
     })
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_clear_refs_by_kind);
 
 /// `smaps_page_accumulate`: a page that two processes map counts half for each,
 /// and is shared until one of them writes.
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_size_stats_split_shared_pages() -> TestResult {
     use crate::MemSizeStats;
     const BASE: u64 = 0x0000_0080_0180_0000;
@@ -268,8 +265,54 @@ fn smoke_memory_size_stats_split_shared_pages() -> TestResult {
         result
     })
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_size_stats_split_shared_pages);
+
+/// Each page that is there and locked is told once, in as many steps as the room
+/// needs, and those outside the lock are not.
+fn smoke_memory_locked_pages_are_told() -> TestResult {
+    const BASE: u64 = 0x0000_0080_0190_0000;
+    with_space(|space| {
+        let told = |room: usize| {
+            let mut pages = alloc::vec::Vec::with_capacity(room);
+            let mut all = alloc::vec::Vec::new();
+            let mut at = Some(0);
+            while let Some(from) = at {
+                at = space.locked_pages(from, &mut pages);
+                all.append(&mut pages);
+                if all.len() > 16 {
+                    break;
+                }
+            }
+            all
+        };
+        space.map_region(lazy(BASE, 8, RW)).map_err(|_| "map")?;
+        fault_in(space, BASE, 6)?;
+        if !told(1).is_empty() {
+            return Err("a page is locked that nobody locked");
+        }
+        // Pages 2 to 7, of which 2 to 5 are there.
+        space
+            .mlock_range_onfault(va(BASE, 2), 6 * PAGE)
+            .map_err(|_| "mlock")?;
+        let views = views::<8>(space, BASE);
+        for room in [1, 3, 64] {
+            let pages = told(room);
+            let frames = pages.iter().map(|page| page.frame.raw() / PAGE);
+            if !frames.eq(views[2..6].iter().map(|view| view.frame)) {
+                return Err("not each locked page that is there is told, once");
+            }
+            if pages.iter().any(|page| page.shared) {
+                return Err("a page of one program is shared");
+            }
+        }
+        space.munlock_all().map_err(|_| "munlock")?;
+        if !told(1).is_empty() {
+            return Err("a page stays locked");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("memory", smoke_memory_locked_pages_are_told);
 
 /// `pte_to_pagemap_entry`: an empty page is 0, and the frame's number is for
 /// CAP_SYS_ADMIN.

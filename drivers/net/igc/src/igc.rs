@@ -192,6 +192,7 @@ const OFFLOADS: OffloadCapabilities = OffloadCapabilities {
     rx_checksum: true,
     max_tso_bytes: MAX_TSO as u32,
     vlan_insert: true,
+    ..OffloadCapabilities::NONE
 };
 
 pub use crate::protocol::IgcError;
@@ -2171,7 +2172,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     enable_receive_coalescing(&name);
     narf_net::iface::set_tx_backpressure(&name, controller.clone());
     controller.ifname.set(name);
-    let clock = narf_time::phc::register(Arc::new(control::PhcDevice(Arc::downgrade(&controller))));
+    let clock = narf_time::phc::register(narf_lib::sync::shared_arc(control::PhcDevice(
+        Arc::downgrade(&controller),
+    )));
     controller.phc_index.store(clock as i32, Ordering::Release);
     narf_filesystem::devfs_ptp::register();
     for q in controller.queues().iter() {
@@ -2890,7 +2893,7 @@ pub(crate) fn native_redirect(
         // `xdp_do_generic_redirect`: `xdp_ok_fwd_dev`, then the target's
         // ordinary transmit (`generic_xdp_tx`); no XDP features needed.
         XdpAction::Redirect { ifindex } => {
-            if classifier::xdp_do_generic_redirect(ifindex, bytes).is_err() {
+            if classifier::xdp_do_generic_redirect(ifindex, name, bytes).is_err() {
                 classifier::count_xdp_tx_drop();
             }
         }
@@ -2905,7 +2908,7 @@ pub(crate) fn native_redirect(
                 None
             };
             if !native {
-                classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, bytes);
+                classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, name, bytes);
                 return;
             }
             let frame = classifier::XdpFrame::linear(bytes);

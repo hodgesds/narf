@@ -353,9 +353,8 @@ impl Hpet {
     ///   2. Force 32-bit mode (`Tn_32MODE_CNF`) on 32-bit timers so
     ///      the high word of the 64-bit comparator register is
     ///      ignored.
-    ///   3. Clear periodic + FSB; select level-trigger so the
-    ///      IOAPIC can drop one delivery if the deadline races us
-    ///      and re-arm cleanly via the status latch.
+    ///   3. Clear periodic + FSB; select the trigger mode of
+    ///      `gsi` ([`gsi_is_level`]).
     ///   4. Program `Tn_INT_ROUTE_CNF` to `gsi`.
     ///   5. Write the comparator. For one-shot the spec only
     ///      defines the comparator-as-deadline semantic when the
@@ -423,7 +422,9 @@ impl Hpet {
             | TN_INT_ROUTE_CNF_MASK);
         match route {
             OneShotRoute::Ioapic(gsi) => {
-                cfg |= TN_INT_TYPE_CNF;
+                if gsi_is_level(gsi) {
+                    cfg |= TN_INT_TYPE_CNF;
+                }
                 cfg |= ((gsi as u64) << TN_INT_ROUTE_CNF_SHIFT) & TN_INT_ROUTE_CNF_MASK;
             }
             OneShotRoute::Msi { .. } => cfg |= TN_FSB_EN_CNF,
@@ -494,7 +495,7 @@ impl Hpet {
     ///
     /// HPET §2.3.9.2 sequence:
     ///   1. Set TN_TYPE_CNF (periodic) + TN_VAL_SET_CNF + route
-    ///      bits + level-triggered, INT_ENB=0.
+    ///      bits + trigger mode ([`gsi_is_level`]), INT_ENB=0.
     ///   2. Write `main_counter + period_ticks` to TIMER_COMPARATOR
     ///      (first write sets the trigger value; TN_VAL_SET_CNF
     ///      auto-clears).
@@ -510,8 +511,11 @@ impl Hpet {
         // SAFETY: caller-asserted live window + valid index.
         let mut cfg = unsafe { read_u64(block + TIMER_REG_CONFIG) };
         // Step 1: program config (still disabled until step 5).
-        cfg &= !(TN_INT_ENB_CNF | TN_FSB_EN_CNF | TN_INT_ROUTE_CNF_MASK);
-        cfg |= TN_TYPE_CNF_PERIODIC | TN_VAL_SET_CNF | TN_INT_TYPE_CNF;
+        cfg &= !(TN_INT_ENB_CNF | TN_FSB_EN_CNF | TN_INT_TYPE_CNF | TN_INT_ROUTE_CNF_MASK);
+        cfg |= TN_TYPE_CNF_PERIODIC | TN_VAL_SET_CNF;
+        if gsi_is_level(gsi) {
+            cfg |= TN_INT_TYPE_CNF;
+        }
         if cfg & TN_SIZE_CAP == 0 {
             cfg |= TN_32MODE_CNF;
         }
@@ -868,6 +872,16 @@ pub enum ArmError {
     Expired,
 }
 
+/// Whether a comparator routed to `gsi` interrupts level-triggered. The
+/// redirection entry must be programmed to match. The legacy ISA pins are
+/// edge-triggered, as Linux runs channel 0 on IRQ 0 (`hpet_enable` clears
+/// `HPET_TN_LEVEL`): the PIT's output drives the same pin 2, and as a level
+/// it would interrupt for as long as it is high, with nothing in the HPET to
+/// acknowledge. The pins from 16 up are the level-triggered PCI ones.
+pub const fn gsi_is_level(gsi: u8) -> bool {
+    gsi >= 16
+}
+
 /// Minimum distance (HPET ticks) between the main counter and a freshly
 /// written one-shot comparator for the write to count as armed — Linux
 /// `HPET_MIN_CYCLES`. Real HPET MMIO accesses take on the order of a
@@ -1006,6 +1020,19 @@ pub unsafe fn clear_status(n: u8) -> Result<(), ArmError> {
     // SAFETY: index bounded; HPET MMIO live for the lock scope.
     unsafe { h.clear_status(n) };
     Ok(())
+}
+
+/// Whether the level-mode status latch of comparator `n` is set, i.e. it is
+/// this comparator that asserts its (possibly shared) line. Not meaningful
+/// for an edge-triggered or FSB comparator.
+pub fn status_pending(n: u8) -> bool {
+    let g = HPET.lock();
+    let Some(h) = g.as_ref() else {
+        return false;
+    };
+    // SAFETY: the MMIO window is live for the lock scope; reading the status
+    // register has no side effect.
+    n < h.caps.num_comparators && unsafe { read_u64(h.base_phys + REG_INT_STS) } & (1u64 << n) != 0
 }
 
 /// True iff comparator `n` supports periodic mode. Diagnostic;

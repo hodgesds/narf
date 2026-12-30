@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! `net.ipv6.conf.{all,default,<dev>}.*` (Linux `ipv6_devconf`, `net/ipv6/addrconf.c`
-//! of v6.17).
+//! of v7.4).
 //!
 //! The values live here because the IPv6 stack in `narf-net` reads them and
 //! `narf-filesystem` publishes them. Each network namespace has its own `all` and
@@ -15,9 +15,10 @@ use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::SharedRegistryLock;
+use crate::tcb_map::TcbChunks;
 
 /// A key. Its number is its place in `IFLA_INET6_CONF` (`DEVCONF_*`), or from
 /// [`DEVCONF_MAX`] on where Linux shows it in the files alone.
@@ -41,27 +42,54 @@ pub enum Key {
     RegenMaxRetry = 13,
     MaxDesyncFactor = 14,
     MaxAddresses = 15,
+    ForceMldVersion = 16,
     AcceptRaDefrtr = 17,
     AcceptRaPinfo = 18,
     AcceptRaRtrPref = 19,
+    /// Seconds.
+    RtrProbeInterval = 20,
+    AcceptRaRtInfoMaxPlen = 21,
+    /// The device answers for proxy neighbours.
+    ProxyNdp = 22,
     OptimisticDad = 23,
+    /// Which source routes the device follows: below 0 none of those that mobile nodes use.
+    AcceptSourceRoute = 24,
+    /// How many programs route multicast packets, which nobody writes.
+    McForwarding = 25,
     DisableIpv6 = 26,
     AcceptDad = 27,
     ForceTllao = 28,
     NdiscNotify = 29,
+    /// Milliseconds, as the next.
+    Mldv1UnsolicitedReportInterval = 30,
+    Mldv2UnsolicitedReportInterval = 31,
     SuppressFragNdisc = 32,
     AcceptRaFromLocal = 33,
     UseOptimistic = 34,
     AcceptRaMtu = 35,
+    UseOifAddrsOnly = 37,
     AcceptRaMinHopLimit = 38,
     IgnoreRoutesWithLinkdown = 39,
     DropUnicastInL2Multicast = 40,
     DropUnsolicitedNa = 41,
     KeepAddrOnDown = 42,
     RtrSolicitMaxInterval = 43,
+    /// The device takes packets by segment routing, if all do.
+    Seg6Enabled = 44,
+    Seg6RequireHmac = 45,
     EnhancedDad = 46,
     AddrGenMode = 47,
+    DisablePolicy = 48,
+    AcceptRaRtInfoMinPlen = 49,
+    NdiscTclass = 50,
+    /// The device takes the source routes of low-power networks, if all do.
+    RplSegEnabled = 51,
     RaDefrtrMetric = 52,
+    /// The device takes in-situ telemetry, and what it is called there.
+    Ioam6Enabled = 53,
+    Ioam6Id = 54,
+    /// [`Key::is_unsigned`].
+    Ioam6IdWide = 55,
     NdiscEvictNocarrier = 56,
     AcceptUntrackedNa = 57,
     AcceptRaMinLft = 58,
@@ -70,12 +98,6 @@ pub enum Key {
     RaHonorPioPflag = 61,
     RegenMinAdvance = 62,
 }
-
-/// `net.ipv6.idgen_retries`: how many identifiers of RFC 7217 a device tries besides
-/// the first where other nodes have them. One for every namespace.
-pub static IDGEN_RETRIES: AtomicU32 = AtomicU32::new(3);
-/// `net.ipv6.idgen_delay`: the seconds before it asks for the next one.
-pub static IDGEN_DELAY: AtomicU32 = AtomicU32::new(1);
 
 /// `DEVCONF_MAX`: how many values `IFLA_INET6_CONF` has.
 pub const DEVCONF_MAX: usize = 60;
@@ -89,6 +111,8 @@ pub const GEN_MODE_STABLE_PRIVACY: i32 = 2;
 pub const GEN_MODE_RANDOM: i32 = 3;
 
 const ANY: (i32, i32) = (i32::MIN, i32::MAX);
+/// `proc_dointvec_jiffies`: seconds that an int has room for in jiffies (HZ 1000).
+const SECONDS: (i32, i32) = (-(i32::MAX / 1000), i32::MAX / 1000);
 const BOOL: (i32, i32) = (0, 1);
 
 /// Every key in the order of `addrconf_sysctl`: its file, what it starts at
@@ -107,15 +131,33 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
         Key::RtrSolicitInterval,
         "router_solicitation_interval",
         4,
-        ANY,
+        SECONDS,
     ),
     (
         Key::RtrSolicitMaxInterval,
         "router_solicitation_max_interval",
         3600,
+        SECONDS,
+    ),
+    (
+        Key::RtrSolicitDelay,
+        "router_solicitation_delay",
+        1,
+        SECONDS,
+    ),
+    (Key::ForceMldVersion, "force_mld_version", 0, ANY),
+    (
+        Key::Mldv1UnsolicitedReportInterval,
+        "mldv1_unsolicited_report_interval",
+        10_000,
         ANY,
     ),
-    (Key::RtrSolicitDelay, "router_solicitation_delay", 1, ANY),
+    (
+        Key::Mldv2UnsolicitedReportInterval,
+        "mldv2_unsolicited_report_interval",
+        1000,
+        ANY,
+    ),
     (Key::UseTempaddr, "use_tempaddr", 0, ANY),
     (Key::TempValidLft, "temp_valid_lft", 7 * 86_400, ANY),
     (Key::TempPreferedLft, "temp_prefered_lft", 86_400, ANY),
@@ -124,15 +166,32 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::MaxDesyncFactor, "max_desync_factor", 600, ANY),
     (Key::MaxAddresses, "max_addresses", 16, ANY),
     (Key::AcceptRaDefrtr, "accept_ra_defrtr", 1, ANY),
-    (Key::RaDefrtrMetric, "ra_defrtr_metric", 1024, (1, i32::MAX)),
+    // Up to `u32::MAX`, see [`Key::is_unsigned`].
+    (Key::RaDefrtrMetric, "ra_defrtr_metric", 1024, (1, -1)),
     (Key::AcceptRaMinHopLimit, "accept_ra_min_hop_limit", 1, ANY),
     (Key::AcceptRaMinLft, "accept_ra_min_lft", 0, ANY),
     (Key::AcceptRaPinfo, "accept_ra_pinfo", 1, ANY),
     (Key::RaHonorPioLife, "ra_honor_pio_life", 0, BOOL),
     (Key::RaHonorPioPflag, "ra_honor_pio_pflag", 0, BOOL),
     (Key::AcceptRaRtrPref, "accept_ra_rtr_pref", 1, ANY),
+    (Key::RtrProbeInterval, "router_probe_interval", 60, SECONDS),
+    (
+        Key::AcceptRaRtInfoMinPlen,
+        "accept_ra_rt_info_min_plen",
+        0,
+        ANY,
+    ),
+    (
+        Key::AcceptRaRtInfoMaxPlen,
+        "accept_ra_rt_info_max_plen",
+        0,
+        ANY,
+    ),
+    (Key::ProxyNdp, "proxy_ndp", 0, ANY),
+    (Key::AcceptSourceRoute, "accept_source_route", 0, ANY),
     (Key::OptimisticDad, "optimistic_dad", 0, ANY),
     (Key::UseOptimistic, "use_optimistic", 0, ANY),
+    (Key::McForwarding, "mc_forwarding", 0, ANY),
     (Key::DisableIpv6, "disable_ipv6", 0, ANY),
     // 0 for all, and -1 for a device that asks no neighbours.
     (Key::AcceptDad, "accept_dad", 1, ANY),
@@ -141,6 +200,7 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     (Key::SuppressFragNdisc, "suppress_frag_ndisc", 1, ANY),
     (Key::AcceptRaFromLocal, "accept_ra_from_local", 0, ANY),
     (Key::AcceptRaMtu, "accept_ra_mtu", 1, ANY),
+    (Key::UseOifAddrsOnly, "use_oif_addrs_only", 0, ANY),
     (
         Key::IgnoreRoutesWithLinkdown,
         "ignore_routes_with_linkdown",
@@ -155,8 +215,17 @@ const TABLE: &[(Key, &str, i32, (i32, i32))] = &[
     ),
     (Key::DropUnsolicitedNa, "drop_unsolicited_na", 0, ANY),
     (Key::KeepAddrOnDown, "keep_addr_on_down", 0, ANY),
+    (Key::Seg6Enabled, "seg6_enabled", 0, ANY),
+    (Key::Seg6RequireHmac, "seg6_require_hmac", 0, ANY),
     (Key::EnhancedDad, "enhanced_dad", 1, ANY),
     (Key::AddrGenMode, "addr_gen_mode", GEN_MODE_EUI64, (0, 3)),
+    (Key::DisablePolicy, "disable_policy", 0, ANY),
+    (Key::NdiscTclass, "ndisc_tclass", 0, (0, 255)),
+    (Key::RplSegEnabled, "rpl_seg_enabled", 0, BOOL),
+    (Key::Ioam6Enabled, "ioam6_enabled", 0, BOOL),
+    // `IOAM6_DEFAULT_IF_ID`, `IOAM6_DEFAULT_IF_ID_WIDE`: every bit is set.
+    (Key::Ioam6Id, "ioam6_id", 0xffff, (0, 0xffff)),
+    (Key::Ioam6IdWide, "ioam6_id_wide", -1, (0, -1)),
     (Key::NdiscEvictNocarrier, "ndisc_evict_nocarrier", 1, BOOL),
     (Key::AcceptUntrackedNa, "accept_untracked_na", 0, (0, 2)),
     (Key::ForceForwarding, "force_forwarding", 0, BOOL),
@@ -173,9 +242,23 @@ impl Key {
         self.row().1
     }
 
-    /// The values a write may set (the key's `proc_handler` bounds).
-    pub fn bounds(self) -> (i32, i32) {
-        self.row().3
+    /// Whether its files are there to be read alone.
+    pub fn is_read_only(self) -> bool {
+        self == Self::McForwarding
+    }
+
+    /// Whether its values, and its bounds, are the bits of a `u32` (`proc_douintvec`).
+    pub fn is_unsigned(self) -> bool {
+        matches!(self, Self::Ioam6IdWide | Self::RaDefrtrMetric)
+    }
+
+    /// Whether a write may set `v` (the key's `proc_handler` and its bounds).
+    pub fn takes(self, v: i32) -> bool {
+        let (least, most) = self.row().3;
+        if self.is_unsigned() {
+            return (least as u32..=most as u32).contains(&(v as u32));
+        }
+        (least..=most).contains(&v)
     }
 
     fn row(self) -> &'static (Key, &'static str, i32, (i32, i32)) {
@@ -216,9 +299,12 @@ const LINUX_ALL: Conf = {
 };
 
 /// What the settings of a namespace and of its `lo` take, for its maker to be charged.
-pub const NAMESPACE_MEMORY: usize = size_of::<NetConf>() + size_of::<DevConf>();
+pub const NAMESPACE_MEMORY: usize = size_of::<NetConf>()
+    + size_of::<DevConf>()
+    + super::neigh::NAMESPACE_MEMORY
+    + super::ipv6_net::NAMESPACE_MEMORY;
 /// The same for a device.
-pub const DEVICE_MEMORY: usize = size_of::<DevConf>();
+pub const DEVICE_MEMORY: usize = size_of::<DevConf>() + super::neigh::DEVICE_MEMORY;
 
 /// `net->ipv6.devconf_all`, `net->ipv6.devconf_dflt`.
 #[derive(Clone, Copy, Debug)]
@@ -296,7 +382,7 @@ static STATE: SharedRegistryLock<State> = SharedRegistryLock::new(State {
 });
 
 /// Every namespace has a device `lo`; those of the others go by another key here.
-fn key_of(net_ns_id: u64, iface: &str) -> Cow<'_, str> {
+pub(super) fn key_of(net_ns_id: u64, iface: &str) -> Cow<'_, str> {
     if net_ns_id != 0 && iface == "lo" {
         alloc::format!("lo::{net_ns_id}").into()
     } else {
@@ -337,14 +423,16 @@ pub fn set_default(net_ns_id: u64, key: Key, v: i32) {
 }
 
 /// Set `conf.all.<key>`, and the values of `conf.default` and of every device of the
-/// namespace with it where Linux does that. Returns the devices, by the kernel's own
+/// namespace with it where Linux does that. `force_forwarding` is no setting for new
+/// devices, and ends on every device when `forwarding` does. Returns the devices, by the kernel's own
 /// names, whose value was off and is on now, or the other way round.
 pub fn set_all(net_ns_id: u64, key: Key, v: i32) -> Vec<String> {
     note(key, v);
     let mut state = STATE.lock();
     let net = state.net_mut(net_ns_id);
     net.all.values[key as usize] = v;
-    let mut changed = Vec::new();
+    // Collected under the lock, and there may be any number of devices.
+    let mut changed = TcbChunks::new();
     // `addrconf_fixup_forwarding`, `addrconf_disable_ipv6`, `addrconf_fixup_linkdown`,
     // `addrconf_sysctl_addr_gen_mode`, `addrconf_sysctl_force_forwarding`.
     if !matches!(
@@ -355,12 +443,18 @@ pub fn set_all(net_ns_id: u64, key: Key, v: i32) -> Vec<String> {
             | Key::AddrGenMode
             | Key::ForceForwarding
     ) {
-        return changed;
+        return Vec::new();
     }
-    net.default.values[key as usize] = v;
+    if key != Key::ForceForwarding {
+        net.default.values[key as usize] = v;
+    }
     for (name, dev) in &mut state.devices {
         if dev.net_ns_id != net_ns_id {
             continue;
+        }
+        // `addrconf_forward_change`.
+        if key == Key::Forwarding && v == 0 {
+            dev.conf.values[Key::ForceForwarding as usize] = 0;
         }
         let old = core::mem::replace(&mut dev.conf.values[key as usize], v);
         let differs = if key == Key::AddrGenMode {
@@ -377,7 +471,8 @@ pub fn set_all(net_ns_id: u64, key: Key, v: i32) -> Vec<String> {
             changed.push(String::from(iface));
         }
     }
-    changed
+    drop(state);
+    changed.into_iter().collect()
 }
 
 /// `<dev>`'s value of `key`, `conf.default`'s for an unseeded device. `lo` is that of
@@ -395,7 +490,7 @@ pub fn device_in(net_ns_id: u64, iface: &str, key: Key) -> i32 {
 }
 
 /// Every value of the device by its `DEVCONF_*` number (`ipv6_store_devconf`): the
-/// times of router solicitation in milliseconds.
+/// times of router solicitation and of the probes of routers in milliseconds.
 pub fn devconf(net_ns_id: u64, iface: &str) -> [i32; DEVCONF_MAX] {
     let state = STATE.lock();
     let conf = match state.devices.get(&*key_of(net_ns_id, iface)) {
@@ -409,6 +504,7 @@ pub fn devconf(net_ns_id: u64, iface: &str) -> [i32; DEVCONF_MAX] {
         Key::RtrSolicitInterval,
         Key::RtrSolicitMaxInterval,
         Key::RtrSolicitDelay,
+        Key::RtrProbeInterval,
     ] {
         out[key as usize] = out[key as usize].saturating_mul(1000);
     }
@@ -433,6 +529,7 @@ pub fn set_device_in(net_ns_id: u64, iface: &str, key: Key, v: i32) -> i32 {
 pub fn init_device_conf(net_ns_id: u64, iface: &str, mtu: u32) {
     let mtu = i32::try_from(mtu).unwrap_or(i32::MAX);
     note(Key::Mtu, mtu);
+    super::neigh6::ND.device_came(net_ns_id, iface);
     let mut state = STATE.lock();
     if state.devices.contains_key(&*key_of(net_ns_id, iface)) {
         return;
@@ -450,6 +547,7 @@ pub fn has_device(net_ns_id: u64, iface: &str) -> bool {
 
 /// Drop `iface`'s values when it goes away.
 pub fn forget_device_conf(iface: &str) {
+    super::neigh6::ND.device_went(iface);
     STATE.lock().devices.remove(iface);
 }
 
@@ -457,6 +555,8 @@ pub fn forget_device_conf(iface: &str) {
 /// `creator`, starts with what `net.core.devconf_inherit_init_net` says, and with a
 /// device `lo`.
 pub fn init_namespace(net_ns_id: u64, creator: u64) {
+    super::ipv6_net::init_namespace(net_ns_id);
+    super::neigh6::ND.namespace_came(net_ns_id);
     let from = match super::core::DEVCONF_INHERIT_INIT_NET.load(Ordering::Relaxed) {
         1 => Some(0),
         3 => Some(creator),
@@ -477,6 +577,8 @@ pub fn init_namespace(net_ns_id: u64, creator: u64) {
 
 /// Namespace `net_ns_id` ended.
 pub fn remove_namespace(net_ns_id: u64) {
+    super::ipv6_net::remove_namespace(net_ns_id);
+    super::neigh6::ND.namespace_went(net_ns_id);
     let mut state = STATE.lock();
     state.nets.remove(&net_ns_id);
     state.devices.remove(&*key_of(net_ns_id, "lo"));
@@ -639,9 +741,14 @@ pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
     device(iface, Key::IgnoreRoutesWithLinkdown) != 0
 }
 
-/// `in6_dev->cnf.autoconf`: whether a prefix makes SLAAC addresses.
-pub fn autoconf(iface: &str) -> bool {
-    device(iface, Key::Autoconf) != 0
+/// `net.ipv6.conf.{all,<dev>}.disable_policy`: whether an address that `iface` gets now is
+/// one that packets come to without a look at the IPsec policies.
+pub fn disables_policy(net_ns_id: u64, iface: &str) -> bool {
+    // Neither has ever been on.
+    if usual("", Key::DisablePolicy).is_some() {
+        return false;
+    }
+    is_on(net_ns_id, iface, Key::DisablePolicy)
 }
 
 /// `in6_dev->cnf.use_tempaddr`: above 0, SLAAC adds RFC 8981 temporary

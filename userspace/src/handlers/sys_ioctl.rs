@@ -168,8 +168,21 @@ impl narf_filesystem::NetNs for CallerNetNs {
     }
 }
 
+/// The live network namespace that the network stack calls `id`, which is 0 for
+/// the initial one.
+#[cfg(feature = "container")]
+fn net_ns_of_stack(id: u64) -> Option<Arc<crate::namespaces::NetNamespace>> {
+    if id == 0 {
+        return Some(crate::namespaces::initial_net_ns().clone());
+    }
+    let live = crate::namespaces::ns_tree_lookup_object(id)?;
+    live.object.into_any_arc().downcast().ok()
+}
+
 pub(super) struct DeviceIoctlContext {
     nonblocking: bool,
+    /// The call came through an entry point of the i386 ABI.
+    compat: bool,
     /// The descriptor's access mode allows writing (`FMODE_WRITE`).
     writable: bool,
     /// The mount that the descriptor was opened on takes no changes.
@@ -201,6 +214,7 @@ impl DeviceIoctlContext {
     pub(super) fn new(status_flags: u32) -> Self {
         Self {
             nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
+            compat: false,
             writable: crate::fd::opened_for_writing(status_flags),
             mount_read_only: false,
             restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
@@ -319,6 +333,10 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         current_address_space().map(|space| space.identity())
     }
 
+    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        current_address_space()?.next_mapped(start, end)
+    }
+
     fn remote_mm(&self) -> Option<Arc<dyn narf_filesystem::RemoteMm>> {
         current_address_space()
             .map(|space| Arc::new(GrabbedMm(space)) as Arc<dyn narf_filesystem::RemoteMm>)
@@ -326,6 +344,9 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
 
     fn nonblocking(&self) -> bool {
         self.nonblocking
+    }
+    fn in_compat_syscall(&self) -> bool {
+        self.compat
     }
     fn writable(&self) -> bool {
         self.writable
@@ -357,6 +378,24 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             #[cfg(feature = "container")]
             ns: crate::namespaces::current_net_ns(current_task_id()),
         }))
+    }
+    #[cfg(feature = "container")]
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn narf_filesystem::NetNs>> {
+        let ns = match id {
+            0 => None,
+            id => Some(net_ns_of_stack(id)?),
+        };
+        Some(Arc::new(CallerNetNs { ns }))
+    }
+    #[cfg(not(feature = "container"))]
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn narf_filesystem::NetNs>> {
+        (id == 0).then(|| Arc::new(CallerNetNs {}) as Arc<dyn narf_filesystem::NetNs>)
+    }
+    #[cfg(feature = "container")]
+    fn install_net_ns(&self, id: u64) -> Result<i32, narf_filesystem::FsError> {
+        let ns = net_ns_of_stack(id).ok_or(narf_filesystem::FsError::NoDevice)?;
+        let held = crate::namespaces::HeldNs::Net(ns);
+        self.install_file(crate::namespaces::NsFd::new(held), true)
     }
     fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
         inode_owner_or_capable(current_task_id(), uid, gid)
@@ -721,6 +760,10 @@ fn strscpy(dst: &mut [u8], src: &[u8]) {
 /// file type so `VIRTGPU_EXECBUF_FENCE_FD_IN`, `SYNC_IOC_MERGE` and
 /// `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` reject arbitrary descriptors exactly
 /// like `sync_file_fdget()` does on Linux.
+///
+/// A file is made by a system call or by a merge in the graphics domain, its
+/// watch is a task of no driver, and whoever holds the descriptor closes it,
+/// so all of it is shared memory.
 struct DrmSyncFile {
     /// `sync_file->wq`: only a file observed through poll/epoll needs a
     /// completion watch.
@@ -754,6 +797,7 @@ fn sync_neg(errno: i64) -> Result<u64, narf_filesystem::FsError> {
 
 impl DrmSyncFile {
     fn single(fence: Arc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self {
             ready: Default::default(),
             points: alloc::vec![SyncPoint::new(fence, kind)],
@@ -764,11 +808,13 @@ impl DrmSyncFile {
 
     /// `sync_file_create(dma_fence_get_stub())`: signalled from birth.
     fn signalled_stub() -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self::single(global_stub_fence(), PointKind::Stub)
     }
 
     /// An atomic `OUT_FENCE_PTR` fence signalling at `deadline_ns`.
     fn vblank(deadline_ns: u64) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self::single(
             Arc::new(VblankFence {
                 deadline_ns,
@@ -788,6 +834,7 @@ impl DrmSyncFile {
     /// fence is itself, several become one `dma_fence_array` (context from
     /// `dma_fence_context_alloc(1)`, seqno 1, no de-duplication).
     fn from_singleton(fences: Vec<Arc<dyn narf_filesystem::DrmFence>>) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         match fences.len() {
             0 => Self::signalled_stub(),
             1 => Self::device(fences.into_iter().next().unwrap()),
@@ -811,6 +858,7 @@ impl DrmSyncFile {
     /// needs no watch: its level never changes again.
     fn completion_readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
         if self.ready.get().is_none() {
+            let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
             let pending = self.points.iter().any(|p| !p.signalled());
             let cell = pending.then(|| Arc::new(narf_lib::readiness::Readiness::new(0)));
             if self.ready.set(cell.clone()).is_ok() {
@@ -909,6 +957,7 @@ impl DrmSyncFile {
     /// unless only one survives. The new file takes `name`
     /// (`strscpy(user_name, name)`).
     fn merge(a: &Self, b: &Self, name: &[u8]) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let mut pending: Vec<&SyncPoint> = Vec::new();
         let mut timestamp = 0u64;
         for point in a.points.iter().chain(b.points.iter()) {
@@ -2648,6 +2697,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     }
 
     let mut ioctl_context = DeviceIoctlContext::new(status_flags);
+    ioctl_context.compat = ctx.in_ia32_syscall();
     ioctl_context.mount_read_only = file_want_write(file.as_deref()).is_err();
     let ioctl_result = poll_blocking(ops.ioctl_user_scoped(cmd, arg as u64, &ioctl_context))
         .unwrap_or(Err(narf_filesystem::FsError::WouldBlock));
@@ -3290,7 +3340,7 @@ mod pin_tests {
             let space = Arc::new(
                 unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
             );
-            *PIN_AS.lock() = Some(space.clone());
+            drop(PIN_AS.replace(Some(space.clone())));
             install_address_space_lookup(lookup_pin_as);
             let result = (|| {
                 let rw = map(3, 3 * 4096)?;
@@ -3306,6 +3356,7 @@ mod pin_tests {
                 }
                 let context = DeviceIoctlContext {
                     nonblocking: false,
+                    compat: false,
                     writable: true,
                     mount_read_only: false,
                     restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
@@ -3357,7 +3408,7 @@ mod pin_tests {
                 Ok(())
             })();
             restore_address_space_lookup(None);
-            *PIN_AS.lock() = None;
+            drop(PIN_AS.replace(None));
             result
         })
     }

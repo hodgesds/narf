@@ -42,6 +42,7 @@ pub fn report(how: &str, hit: GuardHit, fault: u64, pc: u64, sp: u64, fp: u64)
     -> Option<(u64, u64)>;
 // x86_64
 pub fn gdt::df_ist_top() -> u64;              // this CPU's #DF IST stack top
+pub fn percpu::install_softirq_stack();       // per CPU, memory::softirq_stack
 // aarch64
 pub fn aarch64::trap::init_percpu_stacks();  // per CPU, sets TPIDR_EL1
 pub fn aarch64::trap::irq_stack_report() -> Option<IrqStackReport>;
@@ -180,7 +181,19 @@ device resume. PAT writes require matching readback; an establishment or S3
 restore failure stops before device access, while an absent PAT uses the
 conservative disabled table. On aarch64 `boot.S` (BSP) and `smp_entry.S` (each AP) write
 `MAIR_EL1 = 0x44F004FF`, `narf_arch::aarch64::mair::MAIR_EL1_VALUE`; indices
-0..=2 are unchanged and 3/4 add Normal-NC and Device-nGnRnE.
+0..=2 are unchanged and 3/4 add Normal-NC and Device-nGnRnE. Both also set
+`TCR_EL1.AS`, so that all bits of a 16-bit ASID count, and `TCR_EL1.HA` where
+`ID_AA64MMFR1_EL1.HAFDBS` is not zero, so that the CPU sets the access flag of a page
+that it uses, and invalidate the CPU's TLB before the MMU is turned on (Linux
+`__cpu_setup`). An AP whose ASIDs have fewer bits than the
+BSP's, for which no ASID is left, whose caches need more maintenance than those of the
+CPUs that were started at boot, or which has no CnP where those use it, does not come
+online. When all APs have started, the BSP settles both (`cache::settle_system_ctr`,
+`narf_memory::aarch64::cnp::settle`). On a CPU that does not set access flags the use takes
+an access flag fault, which `try_heal_user_abort` serves with
+`AddressSpace::serve_present_leaf`, as it does the first store after `MADV_FREE`:
+both are minor faults. An abort is served for its address without the tag in the top
+byte (`untagged_addr`), and one of cache maintenance is no store (`is_write_abort`).
 Before allocator donation, BSP initialization separately registers usable,
 kernel-image and ACPI reclaimable/NVS RAM for cache-alias checks. Generic
 Reserved ranges remain ambiguous and are not treated as RAM. Early and late
@@ -363,9 +376,19 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   the interrupted instruction resumes. DR7 is clear for its duration, so no #DB
   nests on the #DB stack.
 - User demand faults and copy-on-write faults that hit the protected memory
-  reserve may yield
+  reserve, or the limit of a memory cgroup, may reclaim or yield
   only after memory has retired the page claim, released address-space and
   allocator locks, and frame has cleared the active per-CPU mempolicy slot.
+  The task first takes a batch of pages back itself
+  (`narf_memory::direct_reclaim`, Linux `__alloc_pages_direct_reclaim`) and tries
+  again; when that frees nothing, and every other time in any case, it waits, so
+  that it gives up the CPU and kswapd, which alone asks for an OOM kill, sees it.
+  It does not reclaim itself where it may not sleep, or with less than half of its
+  kernel stack left. It writes to swap only for an access from user mode, or for a
+  system call that waits with no lock held: a copy can be inside the driver of the
+  swap device. Interrupts are on meanwhile. It runs with the rights and
+  the allocation routing of the kernel (`KernelWorkScope`), since such a copy, or
+  whoever allocates, can be a driver in its own domain.
   Each waiting fault links an entry from its own kernel stack into its NUMA
   node's wait queue (Linux `reclaim_throttle` on `pgdat->reclaim_wait`), so the
   registry has no capacity; registration and notification allocate nothing,
@@ -380,11 +403,23 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   otherwise. Being out of memory is no SIGSEGV; no path busy-yields. Each entry
   says which nodes its task could use, by which kswapd tells a shortage of a
   bound node from one of the machine.
-- A kernel/current-EL fault inside guarded uaccess never enters that reclaim
-  wait. The trap may make one non-parking demand-allocation attempt; reserve
-  pressure falls through to the architecture probe fixup and becomes `EFAULT`.
-  This keeps the per-CPU probe slot, x86 SMAP AC window, and IRQ mask within one
-  uninterrupted task/CPU interval.
+- A task whose allocation of kernel memory was refused waits where it is
+  (`narf_memory::slowpath`, Linux `GFP_KERNEL`), once the kswapds run: outside of
+  trap handlers, with interrupts on, but for a system call on aarch64, no lock held that
+  keeps the CPU, a quarter of a kernel stack left, and no wait of its own
+  recorded. It reclaims itself, and a user's task swaps with half of the stack left, as a
+  fault does; otherwise kswapd does. It parks in the
+  same queues, with an end: a static timer per node wakes those whose time has come, so
+  that a wait allocates nothing. A wake from before the wait does not end it. The wake that
+  it uses up may have been for the poll it
+  is in the middle of, so it wakes its own task once more afterwards. kswapd
+  and the OOM reaper run in a `MEMALLOC` scope: they never wait for memory. The thread that
+  runs RCU callbacks does not either.
+- For a kernel/current-EL fault inside guarded uaccess the trap takes the copy's
+  recovery off the CPU first and puts it back on the CPU where the task goes on
+  (`suspend_guarded_copy`), so such a fault reclaims and waits too. Where the copy
+  may not sleep, reserve pressure falls through to the architecture probe fixup and
+  becomes `EFAULT`.
 - x86 signal-frame writes use that guarded-uaccess path directly. A present
   stack page needs no address-space preflight; demand paging, stack growth, and
   COW are attempted by the synchronous fault handler, while an invalid or
@@ -570,6 +605,9 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   in place), and the preempt/signal tail stays on the interrupted stack.
   Sync exceptions never switch. `irq_stack_report` gives depth, entries
   and the paint-scan high-water mark.
+- `init_percpu_stacks` also installs the CPU's stack for received frames
+  (`memory::softirq_stack`); on x86_64 `percpu::install_softirq_stack` does,
+  right after the hardirq stack is guarded.
 - SP_EL0 for user, SP_EL1 for kernel; SPSel=1 on entry.
 - CPU-time boundary (`scheduler/` §3.4.1): `__narf_vec_sync_el0` calls
   `narf_cputime_user_exit` before its dispatcher and

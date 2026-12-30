@@ -50,7 +50,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::NetIfaceSnapshot;
 use crate::pkt::{
@@ -174,6 +174,8 @@ struct Held {
     /// IPv4: whether the flow's IP ID stays fixed (`ip_fixedid`), decided by
     /// the second segment; `None` while only one segment is held.
     fixed_id: Option<bool>,
+    /// The jiffy of the first segment (`NAPI_GRO_CB(skb)->age`).
+    since: u64,
 }
 
 /// What became of a frame passed to [`Gro::offer`].
@@ -551,6 +553,7 @@ fn finalize(mut h: Held) -> Released {
         meta.incr_checksum_unnecessary();
     }
     meta.gro_segs = h.segs;
+    meta.gro_size = if h.segs > 1 { h.mss as u16 } else { 0 };
     Released {
         iface: h.iface,
         net_ns_id: h.net_ns_id,
@@ -684,6 +687,7 @@ impl Gro {
             mss: p.payload_len,
             ip_id: p.ip_id,
             fixed_id: None,
+            since: narf_scheduler::narf_time::timer::jiffies(),
         });
         Disposition::Held
     }
@@ -695,6 +699,18 @@ impl Gro {
         let mut out = Vec::new();
         for list in &mut self.hash {
             out.extend(list.drain(..).map(finalize));
+        }
+        out
+    }
+
+    /// `__gro_flush` with `flush_old`: the flows begun before the jiffy `now`. One begun
+    /// in it stays, to grow until the next poll.
+    pub fn flush_old(&mut self, now: u64) -> Vec<Released> {
+        let mut out = Vec::new();
+        for list in &mut self.hash {
+            // Oldest first.
+            let old = list.iter().take_while(|held| held.since != now).count();
+            out.extend(list.drain(..old).map(finalize));
         }
         out
     }
@@ -832,12 +848,29 @@ fn deliver(r: &Released) {
 /// domain; what the sockets get is shared memory, as for a frame that is not
 /// held.
 pub fn gro_flush() {
-    with_shared_alloc(|| {
-        let drained = NODES[cpu()].lock().flush();
-        for r in &drained {
-            deliver(r);
+    gro_flush_normal(false);
+}
+
+/// `gro_flush_normal(gro, flush_old)`: [`gro_flush`], or with `flush_old` only of what is
+/// held since an earlier jiffy, for a NAPI instance that will be polled again soon.
+pub(crate) fn gro_flush_normal(flush_old: bool) {
+    let _stack = crate::crossing::into_stack();
+    let drained = {
+        let mut node = NODES[cpu()].lock();
+        if flush_old {
+            node.flush_old(narf_scheduler::narf_time::timer::jiffies())
+        } else {
+            node.flush()
         }
-    });
+    };
+    for r in &drained {
+        deliver(r);
+    }
+}
+
+/// `napi->gro.bitmask`: whether GRO holds a flow of this CPU.
+pub(crate) fn gro_pending() -> bool {
+    NODES[cpu()].lock().pending()
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -1027,6 +1060,30 @@ mod gro_tests {
         TestResult::Pass
     }
     kernel_test_in!("net/gro", smoke_gro_timestamped_ipv4_coalesce);
+
+    /// `__gro_flush` with `flush_old`: what is held since this jiffy stays.
+    fn smoke_gro_flush_old_leaves_what_is_young() -> TestResult {
+        let mut gro = Gro::new();
+        for (dst, since) in [([10, 0, 0, 9], 7), ([10, 0, 0, 10], 8)] {
+            let segment = seg([10, 0, 0, 5], dst, 1000, FLAG_ACK, &[1u8; 100]);
+            if !offer_all(&mut gro, "eth0", segment).is_empty() {
+                return TestResult::Fail("a segment was not held");
+            }
+            for held in gro.hash.iter_mut().flat_map(|list| list.iter_mut()) {
+                if held.key.dst[..4] == dst {
+                    held.since = since;
+                }
+            }
+        }
+        if gro.flush_old(8).len() != 1 || !gro.pending() {
+            return TestResult::Fail("not just the older flow was flushed");
+        }
+        if gro.flush_old(9).len() != 1 || gro.pending() {
+            return TestResult::Fail("a flow of an earlier jiffy stayed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/gro", smoke_gro_flush_old_leaves_what_is_young);
 
     fn smoke_gro_malformed_tcp_data_offset_bypasses() -> TestResult {
         let src = [10, 0, 0, 5];

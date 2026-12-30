@@ -3578,6 +3578,10 @@ impl FileOps for OverlayFile {
         self.active().poll_readiness_at(offset)
     }
 
+    fn poll_readiness_for(&self, offset: u64, interest: u32) -> u32 {
+        self.active().poll_readiness_for(offset, interest)
+    }
+
     fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
         self.active().acknowledge_poll_readiness(readiness)
     }
@@ -3659,6 +3663,10 @@ impl FileOps for OverlayFile {
         self.active().mmap_is_ram()
     }
 
+    fn mmap_is_bpf_ram(&self) -> bool {
+        self.active().mmap_is_bpf_ram()
+    }
+
     fn is_shmem(&self) -> bool {
         self.active().is_shmem()
     }
@@ -3669,6 +3677,10 @@ impl FileOps for OverlayFile {
 
     fn supports_mmap_fault(&self) -> bool {
         self.active().supports_mmap_fault()
+    }
+
+    fn mmap_fault_policy(&self) -> crate::MmapFaultPolicy {
+        self.active().mmap_fault_policy()
     }
 
     fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {
@@ -3752,6 +3764,9 @@ impl FileOps for OverlayFile {
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
         self.active().mmap_backing(offset, len)
     }
+    fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<crate::MmapObject, FsError>> {
+        self.active().mmap_object(offset, len)
+    }
     fn mmap_shared_backing(
         &self,
         offset: u64,
@@ -3768,6 +3783,9 @@ impl FileOps for OverlayFile {
     }
     fn mmap_vm_flags(&self, offset: u64) -> crate::MmapVmFlags {
         self.active().mmap_vm_flags(offset)
+    }
+    fn chooses_mmap_address(&self) -> bool {
+        self.active().chooses_mmap_address()
     }
 
     fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {

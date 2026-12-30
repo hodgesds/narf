@@ -225,9 +225,8 @@ with two interfaces, three copies and a software checksum
 Batching: `recvmmsg` and `sendmmsg` loop over the single-message path
 (`sys_socket_recvmmsg.rs:55-75`, `sys_socket_sendmmsg.rs:32-41`).
 `UDP_SEGMENT` is plumbed end to end but segmented in software, one allocation,
-copy and checksum per segment (`net/src/udp_gso.rs:83-115`); it is never
-offered to a NIC because `TxMeta` and `OffloadCapabilities` have no field for
-it. There is no receive coalescing for UDP. `net/src/quic.rs` is a codec with
+copy and checksum per segment (`net/src/udp_gso.rs:83-115`), unless the device
+advertises `OffloadCapabilities::max_uso_bytes`, which no NIC driver does yet. There is no receive coalescing for UDP. `net/src/quic.rs` is a codec with
 no non-test caller.
 
 ### 3.4 Loopback

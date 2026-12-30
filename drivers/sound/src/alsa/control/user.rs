@@ -5,6 +5,7 @@
 //! Userspace-owned controls. OPERATIONS serializes changes; the separate data
 //! mutex is never held over backend I/O. Copies use the calling process context.
 use super::*;
+use narf_lib::mutex::SharedMutex;
 struct Element {
     card: u32,
     info: Vec<u8>,
@@ -39,11 +40,11 @@ impl Element {
         320 + self.values.len() + self.names.len() + self.tlv.len()
     }
 }
-static ELEMENTS: Mutex<Vec<Element>> = Mutex::new(Vec::new());
+static ELEMENTS: SharedMutex<Vec<Element>> = SharedMutex::new(Vec::new());
 // Monotonic IDs avoid aliasing queued events when a control is removed/replaced.
 static NEXT_NUMID: AtomicU64 = AtomicU64::new(65536);
 const QUOTA: usize = 8 * 1024 * 1024;
-static REMOVED_CARDS: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static REMOVED_CARDS: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
 struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -59,7 +60,7 @@ fn reap() {
         return;
     }
     elements.retain(|e| !removed.contains(&e.card));
-    LOCKS.lock().retain(|l| !removed.contains(&l.0));
+    LOCKS.lock().retain(|(card, _), _| !removed.contains(card));
     removed.clear();
 }
 pub(super) fn remove_card(card: u32) {
@@ -77,15 +78,8 @@ pub(super) async fn ids(card: u32) -> Vec<[u8; 64]> {
         .flat_map(|e| (0..e.count).map(|i| e.id(i)))
         .collect()
 }
-fn lock_info(c: &Control, num: u32) -> Option<(u32, u32, u64, u32)> {
-    LOCKS
-        .lock()
-        .iter()
-        .find(|l| l.0 == c.card && l.1 == num)
-        .copied()
-}
 fn owned_elsewhere(c: &Control, num: u32) -> bool {
-    lock_info(c, num).is_some_and(|l| l.2 != c.id)
+    lock_of(c.card, num).is_some_and(|held| held.owner != c.id)
 }
 fn remove(c: &Control, elements: &mut Vec<Element>, id: &[u8]) -> Result<(), FsError> {
     let index = elements
@@ -107,7 +101,7 @@ fn remove(c: &Control, elements: &mut Vec<Element>, id: &[u8]) -> Result<(), FsE
     for i in 0..e.count {
         let id = e.id(i);
         let num = get32(&id, 0);
-        LOCKS.lock().retain(|l| l.0 != c.card || l.1 != num);
+        LOCKS.lock().remove(&(c.card, num));
         notify(c.card, id, u32::MAX);
     }
     Ok(())
@@ -226,9 +220,8 @@ pub(super) async fn modify(
         tlv: Vec::new(),
     };
     for i in 0..count {
-        LOCKS
-            .lock()
-            .push((c.card, num as u32 + i, c.id, ctx.process_id()));
+        // The number is new, so nobody has it locked.
+        lock(c.card, num as u32 + i, c.id, ctx.process_id())?;
         notify(c.card, e.id(i), 4);
     }
     elements.push(e);
@@ -260,13 +253,13 @@ pub(super) async fn element(
                 let item = get32(b, 84);
                 b.copy_from_slice(&e.info);
                 b[..64].copy_from_slice(&id);
-                let lock = lock_info(c, num);
+                let held = lock_of(c.card, num);
                 put32(
                     b,
                     68,
-                    e.access | lock.map_or(0, |l| 512 | if l.2 == c.id { 1024 } else { 0 }),
+                    e.access | held.map_or(0, |l| 512 | if l.owner == c.id { 1024 } else { 0 }),
                 );
-                put32(b, 76, lock.map_or(0, |l| l.3));
+                put32(b, 76, held.map_or(0, |l| l.pid));
                 if get32(b, 64) == 3 {
                     let item = item.min(get32(b, 80) - 1);
                     put32(b, 84, item);
@@ -320,22 +313,10 @@ pub(super) async fn element(
                 ctx.write(arg, b)?;
             }
             0x14 => {
-                let mut locks = LOCKS.lock();
-                if locks.iter().any(|l| l.0 == c.card && l.1 == num) {
-                    return Err(FsError::Busy);
-                }
-                locks.push((c.card, num, c.id, ctx.process_id()));
+                lock(c.card, num, c.id, ctx.process_id())?;
             }
             0x15 => {
-                let mut locks = LOCKS.lock();
-                let i = locks
-                    .iter()
-                    .position(|l| l.0 == c.card && l.1 == num)
-                    .ok_or(FsError::InvalidData)?;
-                if locks[i].2 != c.id {
-                    return Err(FsError::OperationNotPermitted);
-                }
-                locks.remove(i);
+                unlock(c.card, num, c.id)?;
             }
             _ => unreachable!(),
         }

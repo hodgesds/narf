@@ -44,7 +44,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 // ── uapi (include/uapi/linux/net_tstamp.h, errqueue.h, asm-generic/socket.h)
 
@@ -153,16 +153,6 @@ pub const SKBTX_ANY_TSTAMP: u8 =
 
 const EINVAL: i32 = 22;
 const EOPNOTSUPP: i32 = 95;
-
-/// `net.core.tstamp_allow_data` (default 1): a socket without
-/// `CAP_NET_RAW` may receive the looped packet with its timestamp. NARF has
-/// no sysctl node for it yet; tests flip it here.
-static TSTAMP_ALLOW_DATA: AtomicBool = AtomicBool::new(true);
-
-/// Set `net.core.tstamp_allow_data`.
-pub fn set_tstamp_allow_data(allow: bool) {
-    TSTAMP_ALLOW_DATA.store(allow, Ordering::Relaxed);
-}
 
 // ── the socket's state ──────────────────────────────────────────────
 
@@ -304,6 +294,8 @@ pub struct SockTstamp {
     tstamp_new: AtomicBool,
     tcp: AtomicBool,
     net_raw: bool,
+    /// `sock_net(sk)`.
+    net_ns_id: AtomicU64,
     sink: Weak<dyn ErrQueue>,
 }
 
@@ -329,8 +321,14 @@ impl SockTstamp {
             tstamp_new: AtomicBool::new(false),
             tcp: AtomicBool::new(tcp),
             net_raw,
+            net_ns_id: AtomicU64::new(0),
             sink,
         }
+    }
+
+    /// The socket is in network namespace `net_ns_id`, and not in the initial one.
+    pub fn set_net_ns(&self, net_ns_id: u64) {
+        self.net_ns_id.store(net_ns_id, Ordering::Relaxed);
     }
 
     /// `READ_ONCE(sk->sk_tsflags)`.
@@ -443,7 +441,11 @@ impl SockTstamp {
 
     /// `skb_may_tx_timestamp(sk, tsonly)`.
     fn may_tx_timestamp(&self, tsonly: bool) -> bool {
-        tsonly || TSTAMP_ALLOW_DATA.load(Ordering::Relaxed) || self.net_raw
+        tsonly || self.net_raw || {
+            let net_ns_id = self.net_ns_id.load(Ordering::Relaxed);
+            let sysctls = narf_lib::sysctl::tcp::of(net_ns_id);
+            sysctls.tstamp_allow_data.is_on()
+        }
     }
 
     /// `sk_clone_lock` → `sock_copy`: an accepted child starts with its
@@ -581,11 +583,20 @@ pub fn sock_tx_flags(tsflags: u32) -> u8 {
 
 // ── a send's request ────────────────────────────────────────────────
 
-/// `tcp_get_timestamping_opt_stats(sk, ..)`: the blob a TCP socket's
+/// What the statistics of a report say of its packets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reported {
+    /// `orig_skb->skb_mstamp_ns`: when the segment was to leave, by `CLOCK_MONOTONIC`.
+    pub edt_ns: u64,
+    /// `tcp_skb_ttl_or_hop_limit(ack_skb)`: what the ACK had left, in the report about it.
+    pub ack_ttl: Option<u8>,
+}
+
+/// `tcp_get_timestamping_opt_stats(sk, orig_skb, ack_skb)`: the blob a TCP socket's
 /// `SOF_TIMESTAMPING_OPT_STATS` report carries, read when the report is
 /// made.
 #[derive(Clone)]
-pub struct StatsFn(pub Arc<dyn Fn() -> Vec<u8> + Send + Sync>);
+pub struct StatsFn(pub Arc<dyn Fn(Reported) -> Vec<u8> + Send + Sync>);
 
 impl core::fmt::Debug for StatsFn {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -604,6 +615,8 @@ pub struct TxReq {
     ack: bool,
     tskey: u32,
     stats: Option<StatsFn>,
+    /// `skb->skb_mstamp_ns` of the last transmission.
+    edt_ns: u64,
 }
 
 impl TxReq {
@@ -632,6 +645,7 @@ impl TxReq {
             ack: false,
             tskey,
             stats: None,
+            edt_ns: 0,
         })
     }
 
@@ -660,6 +674,7 @@ impl TxReq {
             ack: false,
             tskey,
             stats: None,
+            edt_ns: 0,
         })
     }
 
@@ -693,6 +708,7 @@ impl TxReq {
             ack,
             tskey,
             stats: None,
+            edt_ns: 0,
         })
     }
 
@@ -701,6 +717,11 @@ impl TxReq {
     pub fn with_stats(mut self, stats: StatsFn) -> Self {
         self.stats = Some(stats);
         self
+    }
+
+    /// `skb_set_delivery_time`: the segment is to leave at `edt_ns`.
+    pub fn leaves_at(&mut self, edt_ns: u64) {
+        self.edt_ns = edt_ns;
     }
 
     /// Two requests on one skb (`tcp_tx_timestamp` on a tail skb that
@@ -759,15 +780,20 @@ impl TxReq {
         network_offset: Option<usize>,
     ) -> (Arc<TxTstamp>, Option<u64>) {
         let hw = self.wants_hw() && dev.takes_tx_timing();
+        // A device without a link header has none to show.
+        let start = match network_offset {
+            Some(at) if !dev.dev_type.has_header && at <= frame.len() => at,
+            _ => 0,
+        };
         self.frame_tstamp_on(
-            frame,
+            &frame[start..],
             DevRef {
                 name: dev.name.clone(),
                 ifindex: dev.ifindex,
                 hatype: dev.hatype(),
             },
             protocol,
-            network_offset,
+            network_offset.map(|at| at - start),
             hw,
         )
     }
@@ -797,6 +823,10 @@ impl TxReq {
             tx_flags: self.tx_flags,
             tskey: self.tskey,
             stats: self.stats.clone(),
+            reported: Reported {
+                edt_ns: self.edt_ns,
+                ack_ttl: None,
+            },
             data,
             ifindex: dev.ifindex,
             hatype: dev.hatype,
@@ -806,7 +836,7 @@ impl TxReq {
         });
         let cookie = NEXT_TIMESTAMP.fetch_add(1, Ordering::Relaxed);
         let hw = hw && {
-            let mut pending = TX_TIMESTAMPS.lock();
+            let mut pending = lock_with_spare(|| TX_TIMESTAMPS.lock(), 1);
             if pending.len() < TX_TIMESTAMPS_MAX {
                 pending.push((cookie, clone.clone()));
                 true
@@ -926,6 +956,7 @@ pub struct TxSkbClone {
     tx_flags: u8,
     tskey: u32,
     stats: Option<StatsFn>,
+    reported: Reported,
     data: Vec<u8>,
     dev_name: String,
     ifindex: u32,
@@ -970,7 +1001,7 @@ impl TxSkbClone {
             let data = match &self.stats {
                 Some(stats) if tsflags & SOF_TIMESTAMPING_OPT_STATS != 0 && self.sk.is_tcp() => {
                     opt_stats = true;
-                    (stats.0)()
+                    (stats.0)(self.reported)
                 }
                 _ => Vec::new(),
             };
@@ -1102,6 +1133,7 @@ impl TxTstamp {
     /// (`__net_timestamp`), unless a hardware timestamp is in progress and
     /// the socket did not ask for both.
     pub fn skb_tx_timestamp(&self) {
+        let _stack = crate::crossing::into_stack();
         self.sw_done.store(true, Ordering::Release);
         skb_clone_tx_timestamp(&self.skb);
         if self.skb.tx_flags & SKBTX_SW_TSTAMP != 0 {
@@ -1167,6 +1199,7 @@ pub fn tstamp_sched(frame: &crate::Frame) {
 /// Returns whether the cookie named a request; unmatched cookies remain
 /// available to native users of the NIC timestamp API.
 pub fn complete_tx_timestamp(name: &str, event: crate::nic::Timestamp) -> bool {
+    let _stack = crate::crossing::into_stack();
     let pending = {
         let mut requests = TX_TIMESTAMPS.lock();
         requests
@@ -1199,8 +1232,9 @@ pub struct TcpTsMark {
 /// `__skb_tstamp_tx(skb, ack_skb, NULL, sk, SCM_TSTAMP_ACK)` for a mark
 /// whose key the cumulative ACK just covered. Call it without the
 /// connection's lock: the report reaches the socket, and the statistics
-/// source takes the lock itself.
-pub fn tcp_ack_tstamp(mark: &TcpTsMark) {
+/// source takes the lock itself. `ttl` is the TTL or hop limit of the ACK.
+pub fn tcp_ack_tstamp(mark: &TcpTsMark, ttl: u8) {
+    let _stack = crate::crossing::into_stack();
     if !mark.req.ack {
         return;
     }
@@ -1209,6 +1243,10 @@ pub fn tcp_ack_tstamp(mark: &TcpTsMark) {
         tx_flags: mark.req.tx_flags,
         tskey: mark.req.tskey,
         stats: mark.req.stats.clone(),
+        reported: Reported {
+            edt_ns: mark.req.edt_ns,
+            ack_ttl: Some(ttl),
+        },
         data: mark.payload.clone(),
         dev_name: String::new(),
         ifindex: 0,
@@ -1687,6 +1725,8 @@ static MII_COUNT: AtomicU32 = AtomicU32::new(0);
 /// `default_timestamp` is `phydev->default_timestamp`: the PHY is the
 /// device's timestamp source (`phy_is_default_hwtstamp`).
 pub fn register_mii_timestamper(dev: &str, ts: Arc<dyn MiiTimestamper>, default_timestamp: bool) {
+    let _stack = crate::crossing::into_stack();
+    narf_memory::debug_assert_shared(&*ts);
     let mut all = MII_TIMESTAMPERS.lock();
     all.retain(|e| e.dev != dev);
     all.push(MiiEntry {
@@ -1736,6 +1776,7 @@ fn skb_clone_tx_timestamp(skb: &Arc<TxSkbClone>) {
 /// with the hardware timestamp; the socket's error queue gets the whole
 /// clone (`__skb_complete_tx_timestamp` for `SCM_TSTAMP_SND`).
 pub fn skb_complete_tx_timestamp(clone: PhyTxSkb, hwtstamp_ns: u64) {
+    let _stack = crate::crossing::into_stack();
     let skb = &clone.skb;
     if !skb.sk.may_tx_timestamp(false) {
         return;
@@ -1790,6 +1831,7 @@ pub fn skb_complete_rx_timestamp(
     mut meta: crate::RxMeta,
     hwtstamp_ns: u64,
 ) {
+    let _stack = crate::crossing::into_stack();
     meta.timestamp_ns = Some(hwtstamp_ns);
     let reinject = *RX_REINJECT.lock();
     if let Some(f) = reinject {

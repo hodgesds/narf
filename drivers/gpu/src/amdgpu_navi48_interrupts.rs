@@ -46,7 +46,7 @@ pub(crate) fn lose() {
         }
     } else {
         let generation = GENERATION.load(core::sync::atomic::Ordering::Acquire);
-        narf_scheduler::spawn(async move {
+        crate::domain::spawn(async move {
             let mut slot = SERVICE.lock().await;
             if GENERATION.load(core::sync::atomic::Ordering::Acquire) == generation {
                 if let Some(service) = slot.as_mut() {

@@ -71,9 +71,10 @@ use core::any::Any;
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -250,6 +251,7 @@ impl Controller for CpuSetController {
             .and_then(|p| p.as_any().downcast_ref::<CpuSetState>())
             .and_then(|p| p.me.upgrade());
         let state = Arc::new_cyclic(|me: &Weak<CpuSetState>| CpuSetState {
+            css: CssRef::new(),
             is_root,
             me: me.clone(),
             parent,
@@ -266,7 +268,7 @@ impl Controller for CpuSetController {
             live: core::sync::atomic::AtomicBool::new(false),
         });
         if let Some(parent_state) = state.parent_state() {
-            let mut children = parent_state.children.lock();
+            let mut children = lock_with_spare(|| parent_state.children.lock(), 1);
             children.retain(|child| child.strong_count() > 0);
             children.push(Arc::downgrade(&state));
         }
@@ -276,6 +278,7 @@ impl Controller for CpuSetController {
 
 #[derive(Debug)]
 pub struct CpuSetState {
+    css: CssRef,
     /// The hierarchy root: its parent set is "every online CPU", resolved
     /// when read (Linux's top_cpuset tracks hot-plug), so a root created
     /// before the APs came up does not stay narrowed to the boot CPU.
@@ -443,9 +446,14 @@ impl CpuSetState {
     }
 
     fn children_states(&self) -> Vec<Arc<CpuSetState>> {
-        let mut children = self.children.lock();
-        children.retain(|child| child.strong_count() > 0);
-        children.iter().filter_map(Weak::upgrade).collect()
+        self.children
+            .lock()
+            .retain(|child| child.strong_count() > 0);
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, live| live.extend(children.iter().filter_map(Weak::upgrade)),
+        )
     }
 
     /// Every level below this one, each before those below it. No lock is held
@@ -902,8 +910,13 @@ impl ControllerState for CpuSetState {
                     return Err(FsError::InvalidData);
                 }
                 self.validate_partition(text)?;
+                let before = self.partition_kind();
                 *self.partition.lock() = crate::tcb_map::ArenaString::copy_from_str(text);
                 self.apply_change(true);
+                // `notify_partition_change`.
+                if before != text {
+                    self.css.notify("cpuset.cpus.partition");
+                }
                 Ok(())
             }
             _ => Err(FsError::ReadOnly),
@@ -969,6 +982,10 @@ impl ControllerState for CpuSetState {
                 push_mems(pid, narf_scheduler::ALL_NUMA_NODES);
             }
         }
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

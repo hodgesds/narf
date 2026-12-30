@@ -43,7 +43,7 @@ use narf_driver_runtime::DomainId;
 use narf_filesystem::fs_registry::mount_wait;
 use narf_filesystem::FsError;
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::mount_opts::PolicyOptions;
 use crate::volume::Ext2Volume;
@@ -67,7 +67,7 @@ struct Entry {
     registered: Registration,
 }
 
-static MOUNTED: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static MOUNTED: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 fn device_key(dev: &Arc<dyn BlockDeviceSync>) -> usize {
     Arc::as_ptr(dev) as *const () as usize
@@ -102,7 +102,9 @@ fn share(
     read_only: bool,
     policy: PolicyOptions,
 ) -> Result<Arc<Volume>, FsError> {
-    if existing.is_read_only() != read_only {
+    // The superblock of one type is not found for the other, and the device is
+    // held for it (`setup_bdev_super`, EBUSY).
+    if existing.is_read_only() != read_only || existing.is_ext2_type() != policy.ext2_type {
         return Err(FsError::Busy);
     }
     // The shared superblock is the one the new mount will write through,

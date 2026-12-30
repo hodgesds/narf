@@ -296,6 +296,7 @@ impl XfrmState {
             }
             // The tunnel SAs IPComp makes (`ipcomp_tunnel_create`).
             IPPROTO_IPIP | IPPROTO_IPV6 => super::ipcomp::tunnel_init_state(&cfg)?,
+            IPPROTO_DSTOPTS | IPPROTO_ROUTING => super::mobility::init_state(&cfg)?,
             _ => return Err(EPROTONOSUPPORT),
         }
         // `xfrm_init_replay`.
@@ -744,16 +745,15 @@ impl Sad {
         true
     }
 
-    /// Take out the SAs for which `gone` holds.
-    pub(super) fn drain(
-        &mut self,
-        gone: impl FnMut(&Arc<XfrmState>) -> bool,
-    ) -> Vec<Arc<XfrmState>> {
-        let out = self.states.drain(gone);
-        for kind in out.iter().filter_map(|x| tunnel_kind(x.proto)) {
-            self.tunnels[kind] -= 1;
-        }
-        out
+    /// Move the SAs for which `gone` holds to `out`, where there is room.
+    fn drain(&mut self, gone: impl Fn(&Arc<XfrmState>) -> bool, out: &mut Vec<Arc<XfrmState>>) {
+        let tunnels = &mut self.tunnels;
+        self.states.drain(gone, |x| {
+            if let Some(kind) = tunnel_kind(x.proto) {
+                tunnels[kind] -= 1;
+            }
+            out.push(x);
+        });
     }
 }
 
@@ -1150,13 +1150,24 @@ impl NetXfrm {
         removed
     }
 
+    /// Take the SAs for which `gone` holds out of the SAD. Room for them is
+    /// allocated with the lock free.
+    pub(super) fn states_drain(
+        &self,
+        gone: impl Fn(&Arc<XfrmState>) -> bool,
+    ) -> Vec<Arc<XfrmState>> {
+        let mut taken = Vec::new();
+        let room = |sad: &Sad| sad.states.len();
+        let mut sad = narf_lib::sync::lock_with_room(|| self.sad.lock(), &mut taken, room);
+        sad.drain(gone, &mut taken);
+        drop(sad);
+        taken
+    }
+
     /// `xfrm_state_flush`: every SA whose protocol matches `proto`, but
     /// not the tunnel SAs IPComp SAs use (they go with the last of those).
     pub fn state_flush(&self, proto: u8) -> usize {
-        let gone = self
-            .sad
-            .lock()
-            .drain(|x| !x.kern() && proto_match(x.proto, proto));
+        let gone = self.states_drain(|x| !x.kern() && proto_match(x.proto, proto));
         for x in &gone {
             x.kill();
         }
@@ -1179,10 +1190,11 @@ impl NetXfrm {
     /// A snapshot of the SAD, newest first (`net->xfrm.state_all`: dumps, the
     /// tick).
     pub fn states(&self) -> Vec<Arc<XfrmState>> {
-        let mut all: Vec<(u64, Arc<XfrmState>)> = {
-            let sad = self.sad.lock();
-            sad.states.iter().map(|(at, x)| (at, x.clone())).collect()
-        };
+        let mut all: Vec<(u64, Arc<XfrmState>)> = narf_lib::sync::snapshot_pre_reserved(
+            || self.sad.lock(),
+            |sad| sad.states.len(),
+            |sad, all| all.extend(sad.states.iter().map(|(at, x)| (at, x.clone()))),
+        );
         all.sort_unstable_by_key(|(at, _)| core::cmp::Reverse(*at));
         all.into_iter().map(|(_, x)| x).collect()
     }
@@ -1200,21 +1212,22 @@ impl NetXfrm {
     /// (`xfrm_state_lookup_spi_proto`); `-ENOENT` when there is none. Each free SPI is as likely as another; the SAD is
     /// read once, however full the range is.
     pub fn alloc_spi(&self, x: &Arc<XfrmState>, min: u32, max: u32) -> Result<(), i32> {
-        let mut sad = self.sad.lock();
+        // The SPIs of the range that `x` cannot have, in order. 0 is none.
+        let mut used: Vec<u32> = Vec::new();
+        let room = |sad: &Sad| sad.states.len() + 1;
+        let mut sad = narf_lib::sync::lock_with_room(|| self.sad.lock(), &mut used, room);
         if x.km_state() == KM_DEAD {
             return Err(ENOENT);
         }
         if x.spi() != 0 {
             return Ok(());
         }
-        // The SPIs of the range that `x` cannot have, in order. 0 is none.
-        let mut used: Vec<u32> = sad
-            .states
-            .iter()
-            .map(|(_, y)| y)
-            .filter(|y| (min..=max).contains(&y.spi()) && y.proto == x.proto)
-            .map(|y| y.spi())
-            .collect();
+        let others = sad.states.iter().map(|(_, y)| y);
+        used.extend(
+            others
+                .filter(|y| (min..=max).contains(&y.spi()) && y.proto == x.proto)
+                .map(|y| y.spi()),
+        );
         if min == 0 {
             used.push(0);
         }

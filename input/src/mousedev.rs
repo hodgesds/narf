@@ -19,7 +19,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::abs::{ABS_PRESSURE, ABS_TOOL_WIDTH, ABS_X, ABS_Y};
 use crate::btn;
@@ -328,7 +329,7 @@ struct Inner {
     /// `mousedev->open`: the files open on it, and `mice` as one more.
     /// Nothing is followed while there are none.
     opens: u32,
-    clients: Vec<Client>,
+    clients: TcbChunks<Client>,
     motion: Motion,
     buttons: u8,
     /// When the finger on a touchpad came down.
@@ -347,7 +348,7 @@ impl Inner {
     fn new() -> Self {
         Self {
             opens: 0,
-            clients: Vec::new(),
+            clients: TcbChunks::new(),
             motion: Motion::default(),
             buttons: 0,
             touch: None,
@@ -481,7 +482,7 @@ impl Inner {
 pub struct Mousedev {
     minor: Minor,
     /// Taken after the device's own lock and before that of `mice`.
-    inner: IrqSafeSpinLock<Inner>,
+    inner: SharedRegistryLock<Inner>,
 }
 
 impl core::fmt::Debug for Mousedev {
@@ -498,9 +499,9 @@ impl Mousedev {
         if !is_match(caps) {
             return None;
         }
-        Some(Arc::new(Self {
+        Some(shared_arc(Self {
             minor: MINORS.take()?,
-            inner: IrqSafeSpinLock::new(Inner::new()),
+            inner: SharedRegistryLock::new(Inner::new()),
         }))
     }
 
@@ -585,7 +586,7 @@ struct Member {
 
 /// `mousedev_mix` and `mousedev_mix_list`.
 struct Mix {
-    clients: Vec<Client>,
+    clients: TcbChunks<Client>,
     /// Those held on any device, as long as none lets go of the same one.
     buttons: u8,
     members: Vec<Member>,
@@ -596,8 +597,8 @@ struct Mix {
 static MIX_OPENS: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// The innermost lock here.
-static MIX: IrqSafeSpinLock<Mix> = IrqSafeSpinLock::new(Mix {
-    clients: Vec::new(),
+static MIX: SharedRegistryLock<Mix> = SharedRegistryLock::new(Mix {
+    clients: TcbChunks::new(),
     buttons: 0,
     members: Vec::new(),
 });
@@ -696,7 +697,7 @@ impl MouseReader {
     /// `mousedev_open`. `None` if the device is gone, or does not point.
     pub fn open(node: Arc<DeviceNode>) -> Option<Self> {
         let mouse = Arc::clone(node.mouse()?);
-        let readiness = Arc::new(Readiness::new(WRITABLE));
+        let readiness = shared_arc(Readiness::new(WRITABLE));
         let client = Client::new(Arc::clone(&readiness));
         let id = client.id;
         {
@@ -719,7 +720,7 @@ impl MouseReader {
 
     /// The same for `mice`, which opens every device there is.
     pub fn open_mice() -> Self {
-        let readiness = Arc::new(Readiness::new(WRITABLE));
+        let readiness = shared_arc(Readiness::new(WRITABLE));
         let client = Client::new(Arc::clone(&readiness));
         let id = client.id;
         let _opens = MIX_OPENS.lock();
@@ -752,8 +753,8 @@ impl MouseReader {
     }
 
     /// The client's place in whichever list it is in.
-    fn with<R>(&self, f: impl FnOnce(&mut Vec<Client>, Option<usize>) -> R) -> R {
-        let find = |clients: &[Client]| clients.iter().position(|c| c.id == self.id);
+    fn with<R>(&self, f: impl FnOnce(&mut TcbChunks<Client>, Option<usize>) -> R) -> R {
+        let find = |clients: &TcbChunks<Client>| clients.iter().position(|c| c.id == self.id);
         match &self.device {
             Some((_, mouse)) => {
                 let mut inner = mouse.inner.lock();

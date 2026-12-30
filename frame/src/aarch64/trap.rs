@@ -506,6 +506,28 @@ const fn abort_is_translation_fault(fsc: u64) -> bool {
     (fsc & 0b11_1100) == FSC_TRANSLATION_FAULT_TOP
 }
 
+/// Whether an abort's fault status says that the page is there, but nobody has used it since
+/// its access flag was cleared (top four bits `0b0010`; Linux `fault_info`, "access flag
+/// fault"). A CPU with `TCR_EL1.HA` sets the flag itself and never says so.
+const fn abort_is_access_flag_fault(fsc: u64) -> bool {
+    const FSC_ACCESS_FLAG_FAULT_TOP: u64 = 0b00_1000;
+    (fsc & 0b11_1100) == FSC_ACCESS_FLAG_FAULT_TOP
+}
+
+/// Whether an abort was a store (`is_write_abort`): WnR, which an instruction that maintains
+/// a cache reports too, though it writes nothing. CM (bit 8) tells that one.
+const fn abort_is_write(iss: u64) -> bool {
+    const ISS_WNR: u64 = 1 << 6;
+    const ISS_CM: u64 = 1 << 8;
+    iss & (ISS_WNR | ISS_CM) == ISS_WNR
+}
+
+/// `untagged_addr`: a user address without its top byte, in which a program may keep a tag
+/// (`TCR_EL1.TBI0`). A kernel address stays as it is.
+const fn untagged_addr(far: u64) -> u64 {
+    far & (((far << 8) as i64) >> 8) as u64
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_aarch64_sync_dispatch(frame: &mut TrapFrame) {
     dispatch_sync(frame);
@@ -765,10 +787,10 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // surface (demand paging, COW, BPF extable) and before
         // `probe::consume`, whose single-shot latch a contained fault
         // must not consume. The classifier (tag-check DFSC only; FRAME
-        // and BPF refused) and the armed-entry match (owner task, open
-        // domain, PC inside the module image) are the gate — builtins,
-        // BPF and non-enforcement faults fall through unchanged to the
-        // panic surface. The frame has no SP slot (`RESTORE_ALL_GPRS`
+        // refused) and the armed-entry match (owner task, open domain, PC
+        // inside the armed range) are the gate — builtins and
+        // non-enforcement faults fall through unchanged to the panic
+        // surface. The frame has no SP slot (`RESTORE_ALL_GPRS`
         // ends on the interrupted stack), so the recovery SP rides in
         // the `x9` slot and the recovery label adopts it as SP; the
         // vector-saved SCTLR/GCR restore puts TCF back to the mode the
@@ -837,7 +859,7 @@ fn in_user_half(a: u64) -> bool {
 
 /// Attempt to heal an abort whose faulting address is `far`, using the active
 /// user address space: demand-page a fresh translation-fault page, grow the
-/// stack into a `STACK_GUARD` region, or COW-split a write permission fault.
+/// stack down to it, note the first use of a page, or COW-split a write permission fault.
 /// Returns `true` iff the fault was fully recovered and the faulting
 /// instruction can be re-executed via `eret`.
 ///
@@ -854,18 +876,21 @@ fn in_user_half(a: u64) -> bool {
 /// for the software events of a fault.
 fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) -> HealOutcome {
     // ISS field for a Data Abort (Arm ARM DDI0487 D5.4):
-    //   bit  6  (WnR)  : 0 = read, 1 = write
+    //   bit  6  (WnR)  : 0 = read, 1 = write, or cache maintenance (bit 8, CM)
     //   bits [5:0] DFSC: fault status code. Top 4 bits 0b0011 indicate a
     //                    permission fault (level in the low 2 bits); 0b0001
-    //                    indicates a translation fault (no PTE at that level).
+    //                    indicates a translation fault (no PTE at that level),
+    //                    0b0010 an access flag fault.
     let iss = esr & 0x01FF_FFFF;
-    const ISS_WNR: u64 = 1 << 6;
     const DFSC_MASK: u64 = 0x3F;
     const DFSC_PERMISSION_FAULT_TOP: u64 = 0b00_1100;
-    let is_write = (iss & ISS_WNR) != 0;
+    let is_write = abort_is_write(iss);
     let dfsc = iss & DFSC_MASK;
     let is_perm_fault = (dfsc & 0b11_1100) == DFSC_PERMISSION_FAULT_TOP;
     let is_translation_fault = abort_is_translation_fault(dfsc);
+    let is_access_flag_fault = abort_is_access_flag_fault(dfsc);
+    // The mappings know addresses without a tag (`do_page_fault`).
+    let far = untagged_addr(far);
 
     // The kernel took the abort, on a user page that a copy touched. What the
     // address space needs to serve it (page tables, regions, a file's pages) is
@@ -874,9 +899,8 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
     let _routing = (!from_el0).then(narf_arch::NeutralRouting::enter);
 
     // Stack auto-extension + demand paging on translation fault (no PTE
-    // installed). mmap's deferred-back path surfaces here; if the vaddr lands
-    // in or just below a STACK_GUARD region the trap routes into
-    // try_grow_stack.
+    // installed). mmap's deferred-back path surfaces here; if the next mapping
+    // above the vaddr is a stack, it grows down to it.
     let mut bus = false;
     if is_translation_fault {
         if narf_userspace::handlers::handle_numa_hint_fault(far) {
@@ -887,7 +911,7 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
             let r = serve_fault(frame, far, || {
-                crate::bare::reclaim_wait::demand_page(&as_arc, v, from_el0)
+                crate::bare::reclaim_wait::demand_page(&as_arc, v, from_el0, is_write)
             });
             if r.is_ok() {
                 return HealOutcome::Healed;
@@ -923,6 +947,18 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
             }
         }
     }
+    // The leaf is there. An access that is not allowed faults again, with the access flag set,
+    // and is told apart then.
+    if is_access_flag_fault || (is_write && is_perm_fault) {
+        if let Some(as_arc) = narf_userspace::active_user_as() {
+            let v = narf_memory::VirtAddr::new(far);
+            if as_arc.serve_present_leaf(v, is_write) || is_access_flag_fault {
+                // Served without I/O: a minor fault.
+                note_fault_event(frame, far, account_minor_fault);
+                return HealOutcome::Healed;
+            }
+        }
+    }
     if is_write && is_perm_fault {
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
@@ -936,10 +972,15 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
                 // SAFETY: same identity-map argument; the region was just
                 // touched by the split.
                 let remapped = unsafe { as_arc.remap_page(v) };
-                // A page of a shared file can leave the mapping between this fault
-                // and the remap, or the mapping can go: the retried access faults
-                // again and finds that out.
-                if remapped == Err(narf_memory::AddressSpaceError::Unmapped) {
+                // Reclaim can take the page between this fault and the remap. Its
+                // leaf is then a swap entry: the retried access faults again and
+                // pages it back in. A page of a shared file can leave the mapping,
+                // or the mapping can go, which the retried access finds out.
+                if matches!(
+                    remapped,
+                    Err(narf_memory::AddressSpaceError::InSwap
+                        | narf_memory::AddressSpaceError::Unmapped)
+                ) {
                     return HealOutcome::Healed;
                 }
                 if remapped.is_ok() {
@@ -1168,8 +1209,10 @@ pub fn irq_stack_report() -> Option<IrqStackReport> {
 }
 
 /// Give this CPU its overflow and IRQ stacks and publish them in
-/// `TPIDR_EL1`, which `vec.S` reads before it may store anything.
-/// Both are guarded `KernelStack`s and live for the life of the
+/// `TPIDR_EL1`, which `vec.S` reads before it may store anything,
+/// and the stack that it receives frames on
+/// (`narf_memory::softirq_stack`).
+/// All are guarded `KernelStack`s and live for the life of the
 /// CPU. Must run on each CPU before it runs anything on a guarded
 /// stack and before IRQs are unmasked on it; until it runs,
 /// `TPIDR_EL1` is zero and IRQ dispatch stays on the interrupted
@@ -1232,6 +1275,13 @@ pub fn init_percpu_stacks() {
                 Writer,
                 "  kstack: no IRQ stack for this CPU, IRQ dispatch stays on the task stack: {e:?}"
             );
+        }
+    }
+    use narf_memory::softirq_stack::{install, SOFTIRQ_STACK_BYTES};
+    match narf_memory::kstack::KernelStack::alloc(SOFTIRQ_STACK_BYTES) {
+        Ok(stack) => install(stack),
+        Err(e) => {
+            let _ = writeln!(Writer, "  kstack: no softirq stack for this CPU: {e:?}");
         }
     }
     // Publish last: before this write TPIDR_EL1 is zero and every
@@ -2572,9 +2622,33 @@ fn smoke_aarch64_instruction_abort_is_demand_healable() -> TestResult {
     if abort_is_translation_fault(0b00_1000) || abort_is_translation_fault(0b00_0000) {
         return TestResult::Fail("a non-translation fault status was misclassified");
     }
+    // An access flag fault finds the page there, at any level, and is none of the others.
+    let told = |class: u64| (0..4u64).all(|level| abort_is_access_flag_fault((class << 2) | level));
+    if !told(0b0010) || told(0b0000) || told(0b0001) || told(0b0011) {
+        return TestResult::Fail("an access flag fault is not told from the others");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
     "aarch64",
     smoke_aarch64_instruction_abort_is_demand_healable
 );
+
+/// The page of a fault is looked up without the tag that a program keeps in the top byte of
+/// its pointers, and cleaning a cache line (`DC CVAU`) is no store.
+fn smoke_aarch64_abort_address_and_direction() -> TestResult {
+    const USER: u64 = 0x0000_7fff_1234_5678;
+    const KERNEL: u64 = 0xffff_8000_1234_5678;
+    if untagged_addr((0xab << 56) | USER) != USER || untagged_addr(USER) != USER {
+        return TestResult::Fail("the tag of a user address is left in it");
+    }
+    if untagged_addr(KERNEL) != KERNEL {
+        return TestResult::Fail("a kernel address was changed");
+    }
+    // WnR alone, neither, and both with CM.
+    if !abort_is_write(1 << 6) || abort_is_write(0) || abort_is_write((1 << 6) | (1 << 8)) {
+        return TestResult::Fail("a store is not told from a load or from cache maintenance");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aarch64", smoke_aarch64_abort_address_and_direction);

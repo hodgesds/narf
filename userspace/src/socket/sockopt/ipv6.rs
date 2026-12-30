@@ -14,19 +14,33 @@ impl SocketFile {
         let on = val != 0;
         let short = value.len() < 4;
         let ns = self.net_ns_id();
+        if name == super::IPV6_FLOWLABEL_MGR {
+            return Some(match self.flow_label_set(value) {
+                Ok(_) => OK,
+                Err(errno) => errno_err(i64::from(errno)),
+            });
+        }
         if name == super::IPV6_MTU_DISCOVER && !short && (0..=IPV6_PMTUDISC_OMIT).contains(&val) {
             if let Some(id) = self.kernel_tcb_id() {
                 narf_net::tcp::core::set_pmtudisc6(id, val as u32);
             }
         }
-        if name == IPV6_ADDRFORM {
-            if short || val != i32::from(AF_INET) {
-                return Some(EINVAL_R);
-            }
+        // LINUX-GAP: np->opt of a stream socket — its segments have no extension
+        // headers, and the options that set them are refused.
+        let sticky = self.kind != SOCK_STREAM;
+        if sticky
+            && matches!(
+                name,
+                IPV6_HOPOPTS | IPV6_RTHDRDSTOPTS | IPV6_RTHDR | IPV6_DSTOPTS
+            )
+        {
             return Some(
-                self.ipv6_addrform()
+                self.set_sticky_header(name, value)
                     .map_or_else(SocketOpResult::Err, |()| OK),
             );
+        }
+        if let Some(done) = self.ipv6_set_groups(name, value) {
+            return Some(done);
         }
         let mut o = self.options.lock();
         let r = match name {
@@ -72,8 +86,8 @@ impl SocketFile {
                 if short || !(0..=255).contains(&val) {
                     return Some(EINVAL_R);
                 }
-                // LINUX-GAP: IPV6_MINHOPCOUNT — stored and reported; received
-                // packets are not filtered by hop limit.
+                // TCP segments with a lower hop limit are dropped
+                // (`narf_net::tcp::ip_fields`).
                 o.ext.ipv6_minhopcount = val;
                 OK
             }
@@ -92,10 +106,10 @@ impl SocketFile {
                 OK
             }
             IPV6_AUTOFLOWLABEL => {
-                // LINUX-GAP: IPV6_AUTOFLOWLABEL — stored and reported; NARF
-                // sends flow label 0.
                 o.ext.ipv6_autoflowlabel = Some(on);
-                OK
+                drop(o);
+                self.give_label6();
+                return Some(OK);
             }
             super::IPV6_DONTFRAG => {
                 o.ipv6_dontfrag = on;
@@ -113,7 +127,9 @@ impl SocketFile {
                     return Some(EINVAL_R);
                 }
                 o.ext.ipv6_router_alert_isolate = on;
-                OK
+                drop(o);
+                self.router_alert_follows();
+                return Some(OK);
             }
             super::IPV6_MTU_DISCOVER => {
                 if short || !(0..=IPV6_PMTUDISC_OMIT).contains(&val) {
@@ -135,8 +151,7 @@ impl SocketFile {
                 }
                 match addr_preferences(o.ext.ipv6_srcprefs, val as u32) {
                     Some(p) => {
-                        // LINUX-GAP: ip6_sock_set_addr_preferences — stored and
-                        // reported; source selection does not consult it.
+                        // The next choice of a source looks at it.
                         o.ext.ipv6_srcprefs = p;
                         OK
                     }
@@ -199,9 +214,7 @@ impl SocketFile {
                 if short {
                     return Some(EINVAL_R);
                 }
-                // LINUX-GAP: do_ipv6_setsockopt rxopt bits — stored and
-                // reported; only IPV6_PKTINFO / IPV6_HOPLIMIT / IPV6_TCLASS
-                // cmsgs are generated on receive.
+                // `np->rxopt`: `push_ip6_cmsgs` makes the messages of a receive.
                 match name {
                     super::IPV6_RECVPKTINFO => o.ipv6_recvpktinfo = on,
                     super::IPV6_RECVHOPLIMIT => o.ipv6_recvhoplimit = on,
@@ -228,8 +241,6 @@ impl SocketFile {
                 if self.kind == SOCK_STREAM {
                     v = (v & !3) | (o.ext.ipv6_tclass & 3);
                 }
-                // LINUX-GAP: IPV6_TCLASS — stored and reported; the IPv6
-                // output path sends traffic class 0.
                 o.ext.ipv6_tclass = v;
                 OK
             }
@@ -263,37 +274,10 @@ impl SocketFile {
                 if bound != 0 && bound != ifindex {
                     return Some(EINVAL_R);
                 }
-                // LINUX-GAP: sticky IPV6_PKTINFO — stored; the IPv6 output
-                // path does not use it for source/interface selection.
+                // The device is that of what is sent (`SocketFile::oif6`); the
+                // address counts for nothing, as in Linux.
                 o.ext.ipv6_sticky_pktinfo = (read_in6_at(value, 0), ifindex);
                 OK
-            }
-            IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP => {
-                if value.len() < 20 {
-                    return Some(EINVAL_R);
-                }
-                if self.is_tcp() {
-                    return Some(errno_err(errno::EPROTO));
-                }
-                drop(o);
-                return Some(self.ipv6_mc_join_leave(
-                    name == IPV6_ADD_MEMBERSHIP,
-                    read_in6_at(value, 0),
-                    read_u32_at(value, 16),
-                ));
-            }
-            MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP => {
-                if value.len() < GROUP_REQ_LEN {
-                    return Some(EINVAL_R);
-                }
-                let ifindex = read_u32_at(value, 0);
-                let family = u16::from_ne_bytes([value[8], value[9]]);
-                if family != AF_INET6 {
-                    return Some(SocketOpResult::Err(SockError::AddrNotAvail));
-                }
-                let group = read_in6_at(value, 16);
-                drop(o);
-                return Some(self.ipv6_mc_join_leave(name == MCAST_JOIN_GROUP, group, ifindex));
             }
             IPV6_ROUTER_ALERT => {
                 if short {
@@ -303,10 +287,12 @@ impl SocketFile {
                 if self.kind != SOCK_RAW || self.protocol != IPPROTO_RAW {
                     return Some(ENOPROTOOPT_R);
                 }
-                // LINUX-GAP: ip6_ra_control — recorded; router-alert packets
-                // are not queued to the socket.
-                o.ext.ipv6_router_alert = on;
-                OK
+                drop(o);
+                if let Err(e) = self.router_alert(val) {
+                    return Some(SocketOpResult::Err(e));
+                }
+                self.options.lock().ext.ipv6_router_alert = on;
+                return Some(OK);
             }
             IPV6_IPSEC_POLICY | IPV6_XFRM_POLICY => {
                 if !capable(crate::handlers::CAP_NET_ADMIN) {
@@ -326,98 +312,40 @@ impl SocketFile {
         Some(r)
     }
 
-    /// `__ipv6_sock_mc_join` / `ipv6_sock_mc_drop`. A join is `EADDRINUSE` for a
-    /// group the socket has, `ENOMEM` without option memory, then `ENODEV`.
-    fn ipv6_mc_join_leave(&self, join: bool, group: [u8; 16], ifindex: u32) -> SocketOpResult {
-        if !is_multicast_v6(&group) {
-            return EINVAL_R;
-        }
-        let ns = self.net_ns_id();
-        let matches =
-            |m: &Ip6McMembership| (ifindex == 0 || m.ifindex == ifindex) && m.group == group;
-        if join {
-            // `ip6_mc_find_dev`; what it finds counts after the checks of the
-            // socket's list, as in Linux.
-            let dev = if ifindex == 0 {
-                route_dev_v6(ns)
-            } else if ifindex_exists(ns, ifindex) {
-                Some(ifindex)
-            } else {
-                None
-            };
-            let mut o = self.options.lock();
-            if o.ext.ipv6_mc_list.iter().any(matches) {
-                return SocketOpResult::Err(SockError::AddrInUse);
-            }
-            if !self.optmem_has_room(&o, optmem::IPV6_MC_SOCKLIST) {
-                return SocketOpResult::Err(SockError::NoMemory);
-            }
-            let Some(dev) = dev else {
-                return SocketOpResult::Err(SockError::NoDevice);
-            };
-            o.ext.ipv6_mc_list.insert(
-                0,
-                Ip6McMembership {
-                    group,
-                    ifindex: dev,
-                },
-            );
-            drop(o);
-            mc_inc_v6(ns, dev, group);
-            return OK;
-        }
-        let mut o = self.options.lock();
-        let list = &mut o.ext.ipv6_mc_list;
-        match list.iter().position(matches) {
-            Some(i) => {
-                let m = list.remove(i);
-                drop(o);
-                mc_dec_v6(ns, m.ifindex, m.group);
-                OK
-            }
-            None => SocketOpResult::Err(SockError::AddrNotAvail),
-        }
-    }
-
     pub(super) fn ipv6_get(&self, name: u32, buf: &mut [u8]) -> Option<SocketOpResult> {
+        if name == super::IPV6_FLOWLABEL_MGR {
+            return Some(match self.flow_label_get(buf) {
+                Ok(n) => SocketOpResult::OptValue { n },
+                Err(errno) => errno_err(i64::from(errno)),
+            });
+        }
         let o = self.options.lock();
         let v = match name {
-            IPV6_ADDRFORM => {
-                if !matches!(self.protocol, IPPROTO_UDP | IPPROTO_TCP | 0)
-                    || !matches!(self.kind, SOCK_STREAM | SOCK_DGRAM)
-                {
-                    return Some(ENOPROTOOPT_R);
-                }
-                drop(o);
-                if !self.is_established() {
-                    return Some(SocketOpResult::Err(SockError::NotConnected));
-                }
-                i32::from(AF_INET6)
-            }
             IPV6_PATHMTU => {
                 // `struct ip6_mtuinfo { sockaddr_in6; u32 mtu }`.
                 if buf.len() < 32 {
                     return Some(EINVAL_R);
                 }
-                let mtu = if o.ipv6_mtu_set { o.ipv6_mtu } else { 1500 };
                 drop(o);
-                if !self.is_established() {
-                    return Some(SocketOpResult::Err(SockError::NotConnected));
-                }
-                // LINUX-GAP: IPV6_PATHMTU — NARF keeps no per-destination
-                // PMTU cache; the address is left zero and the MTU is the
-                // socket's IPV6_MTU or the link default.
+                let mtu = match self.dst_mtu() {
+                    Ok(mtu) => mtu,
+                    Err(e) => return Some(SocketOpResult::Err(e)),
+                };
+                // The address stays zero.
                 let mut info = [0u8; 32];
-                info[0..2].copy_from_slice(&AF_INET6.to_ne_bytes());
                 info[28..32].copy_from_slice(&mtu.to_ne_bytes());
                 return Some(put_bytes(buf, &info));
+            }
+            IPV6_HOPOPTS | IPV6_RTHDRDSTOPTS | IPV6_RTHDR | IPV6_DSTOPTS => {
+                let headers = o.ext.ipv6_headers.clone().unwrap_or_default();
+                return Some(put_bytes(buf, sticky_header(&headers, name)));
             }
             IPV6_2292PKTOPTIONS => {
                 if self.kind != SOCK_STREAM {
                     return Some(ENOPROTOOPT_R);
                 }
-                // LINUX-GAP: IPV6_2292PKTOPTIONS — no cmsgs are synthesised.
-                return Some(SocketOpResult::OptValue { n: 0 });
+                drop(o);
+                return Some(self.ipv6_pktoptions(buf));
             }
             super::IPV6_UNICAST_HOPS => {
                 if o.ipv6_unicast_hops < 0 {
@@ -470,9 +398,12 @@ impl SocketFile {
             }
             IPV6_MINHOPCOUNT => o.ext.ipv6_minhopcount,
             super::IPV6_DONTFRAG => o.ipv6_dontfrag as i32,
-            // `ip6_autoflowlabel`: net.ipv6.auto_flowlabels defaults to
-            // IP6_AUTO_FLOW_LABEL_OPTOUT, i.e. on.
-            IPV6_AUTOFLOWLABEL => o.ext.ipv6_autoflowlabel.unwrap_or(true) as i32,
+            // `ip6_autoflowlabel`.
+            IPV6_AUTOFLOWLABEL => {
+                let ns = self.net_ns_id();
+                let host = || narf_net::ipv6::flowlabel::is_automatic(ns);
+                i32::from(o.ext.ipv6_autoflowlabel.unwrap_or_else(host))
+            }
             IPV6_RECVFRAGSIZE => o.ext.ipv6_recvfragsize as i32,
             IPV6_ROUTER_ALERT => o.ext.ipv6_router_alert as i32,
             IPV6_ROUTER_ALERT_ISOLATE => o.ext.ipv6_router_alert_isolate as i32,
@@ -481,5 +412,15 @@ impl SocketFile {
         };
         // `len = min_t(unsigned int, sizeof(int), len)`: no one-byte form.
         Some(put_int(buf, v))
+    }
+}
+
+/// `ipv6_getsockopt_sticky`: the extension header of `headers` that option `name` sets.
+fn sticky_header(headers: &TxHeaders, name: u32) -> &[u8] {
+    match name {
+        IPV6_HOPOPTS => &headers.hop,
+        IPV6_RTHDRDSTOPTS => &headers.dst0,
+        IPV6_RTHDR => &headers.routing,
+        _ => &headers.dst1,
     }
 }

@@ -117,6 +117,11 @@ impl GpuBacking for Arc<Memory> {
     fn write32(&self, offset: u64, value: u32) {
         self.hw.word(offset as u32, value);
     }
+    fn zero_range(&self, offset: u64, bytes: u64) {
+        let range = offset..offset + bytes;
+        let mut memory = self.hw.memory.lock();
+        memory.retain(|&at, _| !range.contains(&u64::from(at)));
+    }
 }
 #[derive(Clone)]
 struct Allocator(Arc<Hw>);
@@ -195,6 +200,7 @@ impl Wire {
 }
 impl IoctlContext for Wire {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
         let end = at
             .checked_add(destination.len())
@@ -203,6 +209,7 @@ impl IoctlContext for Wire {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
         let end = at.checked_add(source.len()).ok_or(FsError::BadAddress)?;
         self.bytes
@@ -1369,10 +1376,10 @@ fn smoke_oa_descriptor_authority_blocking_config_and_reopen() -> TestResult {
     let session = session_of(&backend);
     AUTHORITY.store(false, Ordering::Release);
     let file = File {
-        session: session.clone(),
-        backend: backend.clone(),
+        session: crate::domain::owned(session.clone()),
+        backend: crate::domain::owned(backend.clone()),
         gate,
-        syncobjs: None,
+        syncobjs: crate::domain::owned(None),
     };
     assert_eq!(file.poll_readiness(), POLL_ERR | POLL_HUP);
     let mut out = [0u8; 256];
@@ -1680,10 +1687,10 @@ fn smoke_oa_mmap_source_checks_then_private_pfn_backing() -> TestResult {
     }
     // Privilege precedes the size and VMA checks.
     let denied = File {
-        session: session_of(&backend),
-        backend: backend.clone(),
+        session: crate::domain::owned(session_of(&backend)),
+        backend: crate::domain::owned(backend.clone()),
         gate: DENY,
-        syncobjs: None,
+        syncobjs: crate::domain::owned(None),
     };
     assert_eq!(
         denied.validate_mmap(0, 4096, READ | 2, 1),

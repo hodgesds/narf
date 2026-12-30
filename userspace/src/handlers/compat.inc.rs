@@ -1000,10 +1000,18 @@ fn fs_structs_by_table() -> alloc::collections::BTreeMap<usize, alloc::collectio
     // A task outside the task table has the fs_struct of its own id.
     let mut others: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     for shard in &CWD_TABLE {
-        others.extend(shard.map.lock().iter().flat_map(|map| map.keys().copied()));
+        others.append(&mut narf_lib::sync::snapshot_pre_reserved(
+            || shard.map.lock(),
+            |map| map.as_ref().map_or(0, |map| map.len()),
+            |map, keys| keys.extend(map.iter().flat_map(|map| map.keys().copied())),
+        ));
     }
     for shard in &ROOT_DIR_TABLE {
-        others.extend(shard.map.lock().iter().flat_map(|map| map.keys().copied()));
+        others.append(&mut narf_lib::sync::snapshot_pre_reserved(
+            || shard.map.lock(),
+            |map| map.as_ref().map_or(0, |map| map.len()),
+            |map, keys| keys.extend(map.iter().flat_map(|map| map.keys().copied())),
+        ));
     }
     for key in others {
         if !used.contains(&key) {
@@ -4459,6 +4467,10 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
         self.inner.poll_readiness_at(offset)
     }
 
+    fn poll_readiness_for(&self, offset: u64, interest: u32) -> u32 {
+        self.inner.poll_readiness_for(offset, interest)
+    }
+
     fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
         self.inner.acknowledge_poll_readiness(readiness)
     }
@@ -4499,10 +4511,7 @@ impl narf_filesystem::FileOps for CurrentTtyFile {
     // a blocking read had no readiness source to park on and failed EAGAIN
     // (sudo / su password prompts).
 
-    fn with_readiness(
-        &self,
-        f: &mut dyn FnMut(&narf_lib::readiness::Readiness),
-    ) -> bool {
+    fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         self.inner.with_readiness(f)
     }
 
@@ -4634,7 +4643,7 @@ pub fn __test_open_dir_fd(task: u64, path: &str) -> Option<u32> {
 // POSIX `brk(2)` shape: arg0 carries the requested new break, or 0
 // to query. The per-task break starts at a fixed default well above
 // the mmap cursor (`MMAP_CURSOR` starts at 0x4080..) and below the
-// user stack (`DEFAULT_USER_STACK_BASE = 0x7FFF_FFFC_0000`). Growing
+// user stack (`DEFAULT_USER_STACK_BASE`). Growing
 // the heap allocates frames + maps them R+W. Shrinking walks the
 // per-grow Region list and calls `unmap_region` on every Region whose
 // base falls in [new_break_aligned, cur_aligned) — the PTE walk inside
@@ -5421,12 +5430,19 @@ fn do_execve_resolved(
     // loaded `UserProcess` carries the caller's EXISTING pid — minting a fresh
     // one here (the pre-fix `load_user_process_with` behaviour) leaked one
     // pid-pool entry per exec, marching the pool toward PID_MAX exhaustion.
+    // From the point of no return on the memory of the old program does not count,
+    // although it is there until the new one is complete.
+    let pid = task_to_pid_raw(task).unwrap_or(task);
+    let old_program = core::cell::OnceCell::new();
+    let no_return = || {
+        old_program.get_or_init(|| crate::exec_old::OldProgram::give_up(pid));
+    };
     // SAFETY: load_user_process_with_root's contract — identity-mapped low
     // 4 GiB, frame allocator initialised. Both hold by the time any user
     // task is running.
     // SAFETY: Valid memory or trusted environment
-    let new_proc = match unsafe {
-        crate::process::load_user_process_with_root_file(
+    let loaded = unsafe {
+        crate::process::load_user_process_past(
             &exec_src,
             &argv_refs,
             &envp_refs,
@@ -5445,8 +5461,16 @@ fn do_execve_resolved(
             // After a `#!` line it names the interpreter actually being
             // mapped.
             Some(cur_name.as_str()),
+            &no_return,
         )
-    } {
+    };
+    // `bprm_execve`: "If past the point of no return ensure the code never returns to
+    // the userspace process. Use an existing fatal signal if present otherwise
+    // terminate the process with SIGSEGV."
+    if loaded.is_err() && old_program.get().is_some() && !task_fatal_signal_pending(task) {
+        force_fatal_sigsegv(task);
+    }
+    let new_proc = match loaded {
         Ok(p) => p,
         // Linux: a dynamic binary whose PT_INTERP interpreter can't be
         // opened fails the execve with ENOENT. The loader hard-fails
@@ -5465,6 +5489,11 @@ fn do_execve_resolved(
         // `security_mmap_addr` refused one of the image's segments.
         Err(crate::process::ProcessLoadError::Load(crate::LoadBytesError::BelowMmapMinAddr)) => {
             ctx.set_return(errno_ret(EPERM));
+            return;
+        }
+        // `copy_strings`, for want of a page of the stack.
+        Err(crate::process::ProcessLoadError::ArgumentsRefused) => {
+            ctx.set_return(errno_ret(E2BIG));
             return;
         }
         // The file may well be a program: a shell must not go on to read it as
@@ -5493,9 +5522,9 @@ fn do_execve_resolved(
     // The binary's `FileOps`: the mappings the new image needs, and
     // `/proc/<pid>/exe`, hold references of their own.
     drop(exec_file);
-    let pid = task_to_pid_raw(task).unwrap_or(task);
     let image = alloc::boxed::Box::new(ExecImage {
         process: new_proc,
+        old_program: old_program.into_inner(),
         cred: exec_cred,
         cred_guard,
         fs_exec,
@@ -5522,6 +5551,8 @@ fn do_execve_resolved(
 /// [`exec_commit`] needs from the lookup and loading half of execve.
 pub(crate) struct ExecImage {
     process: crate::UserProcess,
+    /// The memory that the old program has given up already.
+    old_program: Option<crate::exec_old::OldProgram>,
     cred: ExecCred,
     /// Held since before `cred` was worked out. If the image runs on the group
     /// leader's task, that one releases it.
@@ -5610,6 +5641,7 @@ pub(crate) fn exec_commit(
 ) {
     let ExecImage {
         process: new_proc,
+        old_program,
         cred: exec_cred,
         cred_guard,
         fs_exec,
@@ -5623,6 +5655,9 @@ pub(crate) fn exec_commit(
     } = image.unbox();
     // The other threads are gone.
     drop(fs_exec);
+    if let Some(old_program) = old_program {
+        old_program.finish(task_to_pid_raw(task).unwrap_or(task));
+    }
     // `begin_new_exec`: syscall user dispatch does not outlive the program.
     crate::sud::release_task(task);
     // `flush_thread` → `flush_ptrace_hw_breakpoint`: nor do its hardware
@@ -6936,6 +6971,7 @@ pub(crate) fn validate_user_range(ptr: u64, len: usize) -> Result<(), u64> {
 /// # Safety
 /// - The caller's address space must match the AS that mapped `src_uptr`.
 /// - Must not be called from IRQ context.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_from_user(dst: &mut [u8], src_uptr: u64) -> Result<(), u64> {
     // SAFETY: the slice retains an exclusive writable destination for the copy.
     unsafe { copy_raw_from_user(dst.as_mut_ptr(), src_uptr, dst.len()) }
@@ -6948,12 +6984,14 @@ pub(crate) unsafe fn copy_from_user(dst: &mut [u8], src_uptr: u64) -> Result<(),
 /// # Safety
 /// `dst` must retain `len` exclusively writable bytes, disjoint from the source.
 /// The active address space must be that of the source; IRQ context is forbidden.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_raw_from_user(
     dst: *mut u8,
     src_uptr: u64,
     len: usize,
 ) -> Result<(), u64> {
     validate_user_range(src_uptr, len)?;
+    narf_lib::context::might_fault();
     let src = src_uptr as *const u8;
     // SAFETY: dst retains writable kernel RAM; src is range-validated; the
     // guarded copy opens the SMAP bracket itself and catches any
@@ -7013,6 +7051,7 @@ pub(crate) unsafe fn copy_raw_from_user(
 /// # Safety
 /// - The caller's address space must match the AS that mapped `uptr`.
 /// - Must not be called from IRQ context.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn cmpxchg_user_u32(uptr: u64, old: u32, new: u32) -> Result<u32, u64> {
     validate_user_range(uptr, 4)?;
     if uptr % 4 != 0 {
@@ -7021,6 +7060,7 @@ pub(crate) unsafe fn cmpxchg_user_u32(uptr: u64, old: u32, new: u32) -> Result<u
         // rather than a slow split access, so refuse rather than trap.
         return Err(EINVAL as u64);
     }
+    narf_lib::context::might_fault();
     let ptr = uptr as *mut u32;
     #[cfg(target_arch = "x86_64")]
     // SAFETY: range- and alignment-validated user pointer; the guarded
@@ -7076,6 +7116,7 @@ pub(crate) fn try_zeroed_staging(len: usize) -> Result<alloc::vec::Vec<u8>, i64>
 ///
 /// # Safety
 /// Same as `copy_from_user`.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_from_user_vec(
     src_uptr: u64,
     len: usize,
@@ -7101,6 +7142,7 @@ pub(crate) unsafe fn copy_from_user_vec(
 ///
 /// # Safety
 /// Same as `copy_from_user`.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_to_user(dst_uptr: u64, src: &[u8]) -> Result<(), u64> {
     // SAFETY: the borrowed source remains live for the complete guarded copy.
     unsafe { copy_raw_to_user(dst_uptr, src.as_ptr(), src.len()) }
@@ -7112,12 +7154,14 @@ pub(crate) unsafe fn copy_to_user(dst_uptr: u64, src: &[u8]) -> Result<(), u64> 
 /// `src` must retain at least `len` readable bytes for the duration of the
 /// copy. Destination must obey copy_to_user's user-access contract. No Rust
 /// reference may alias externally mutable source bytes during the copy.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_raw_to_user(
     dst_uptr: u64,
     src: *const u8,
     len: usize,
 ) -> Result<(), u64> {
     validate_user_range(dst_uptr, len)?;
+    narf_lib::context::might_fault();
     let dst = dst_uptr as *mut u8;
     // SAFETY: src is a live kernel slice; dst is range-validated; the
     // guarded copy opens the SMAP bracket itself and catches any
@@ -7337,13 +7381,6 @@ static TASK_MOUNT_NS: narf_lib::sync::IrqSafeSpinLock<
 static TASK_MOUNT_NS_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-fn task_mount_ns_init() {
-    let mut g = TASK_MOUNT_NS.lock();
-    if g.is_none() {
-        *g = Some(alloc::collections::BTreeMap::new());
-    }
-}
-
 /// Look up the calling task's mount namespace. None means the task
 /// shares the global registry (the default).
 pub fn current_mount_namespace() -> Option<alloc::sync::Arc<narf_filesystem::MountNamespace>> {
@@ -7408,7 +7445,9 @@ pub(crate) fn clear_current_mount_namespace_for_test() {
 /// left installed.
 #[doc(hidden)]
 pub fn __test_mount_namespaces_reset() {
-    *TASK_MOUNT_NS.lock() = Some(alloc::collections::BTreeMap::new());
+    // Dropped after the table's lock is released.
+    let old = TASK_MOUNT_NS.lock().take();
+    drop(old);
     TASK_MOUNT_NS_COUNT.store(0, core::sync::atomic::Ordering::Release);
 }
 
@@ -8147,14 +8186,17 @@ pub fn install_initial_mount_namespace(task: u64) {
 /// any existing entry. Used by `setns` and the fork-inheritance
 /// path.
 pub fn install_mount_namespace(task: u64, ns: alloc::sync::Arc<narf_filesystem::MountNamespace>) {
-    task_mount_ns_init();
     let mut g = TASK_MOUNT_NS.lock();
-    if let Some(m) = g.as_mut() {
-        if m.insert(task, alloc::sync::Arc::clone(&ns)).is_none() {
-            TASK_MOUNT_NS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
-        }
+    let old = g
+        .get_or_insert_with(alloc::collections::BTreeMap::new)
+        .insert(task, alloc::sync::Arc::clone(&ns));
+    if old.is_none() {
+        TASK_MOUNT_NS_COUNT.fetch_add(1, core::sync::atomic::Ordering::Release);
     }
     drop(g);
+    // With its last reference a namespace lets go of its mounts, which take locks of
+    // their own.
+    drop(old);
     // Only now is the task found to be in it.
     ns.store().set_entered();
 }
@@ -8163,12 +8205,12 @@ fn remove_mount_namespace(task: u64) {
     if TASK_MOUNT_NS_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    if TASK_MOUNT_NS
+    // Dropped after the table's lock is released, as in `install_mount_namespace`.
+    let old = TASK_MOUNT_NS
         .lock()
         .as_mut()
-        .and_then(|namespaces| namespaces.remove(&task))
-        .is_some()
-    {
+        .and_then(|namespaces| namespaces.remove(&task));
+    if old.is_some() {
         TASK_MOUNT_NS_COUNT.fetch_sub(1, core::sync::atomic::Ordering::Release);
     }
 }
@@ -10075,9 +10117,17 @@ struct QueueEntry {
     /// The user had no room for the siginfo. This stands for it until there is
     /// one to take with the signal.
     lost: bool,
+    /// `sigqueue_cachep`: the memory cgroup of the task that sent it, past its limit if
+    /// need be, since the signal is sent with locks held (`GFP_ATOMIC`).
+    _memory: narf_memory::KernelCharge,
 }
 
-type SigqueueMap = BTreeMap<(u64, u32), alloc::collections::VecDeque<QueueEntry>>;
+/// What a memory cgroup is charged for a queued signal.
+fn queued_signal_memory() -> narf_memory::KernelCharge {
+    narf_memory::KernelCharge::current_anyway(size_of::<QueueEntry>() as u64)
+}
+
+type SigqueueMap = BTreeMap<(u64, u32), narf_lib::tcb_map::TcbQueue<QueueEntry>>;
 
 /// What became of a signal that was sent (`__send_signal_locked`).
 enum Sent {
@@ -10295,6 +10345,7 @@ impl PendingQueue {
                     info,
                     _charge: charge,
                     lost: false,
+                    _memory: queued_signal_memory(),
                 });
             } else if !standard && !from_kernel && info.code != SI_USER {
                 return Sent::Full;
@@ -10304,6 +10355,7 @@ impl PendingQueue {
                     info: QueuedSiginfo::generic(SI_USER, 0, 0),
                     _charge: None,
                     lost: true,
+                    _memory: queued_signal_memory(),
                 });
             }
         }
@@ -10315,7 +10367,7 @@ impl PendingQueue {
         }
     }
 
-    fn queue_of(&mut self, signum: u32) -> &mut alloc::collections::VecDeque<QueueEntry> {
+    fn queue_of(&mut self, signum: u32) -> &mut narf_lib::tcb_map::TcbQueue<QueueEntry> {
         let map = self.infos.get_or_insert_with(BTreeMap::new);
         map.entry((self.key, signum)).or_default()
     }
@@ -13225,7 +13277,7 @@ pub fn proc_task_info(
                     let (numa_policy, numa_nodemask) = if detail.is_some() {
                         // `show_numa_map`: the mapping's policy in the process
                         // shown, else that task's.
-                        let policy = vma_policy_in(as_arc.identity(), base)
+                        let policy = told_vma_policy(as_arc.identity(), base)
                             .unwrap_or_else(|| task_policy(tid));
                         (
                             policy.mode,
@@ -13293,6 +13345,19 @@ pub fn proc_task_info(
                         numa_node_pages: detail
                             .map_or([0; narf_memory::frame::MAX_NUMA_NODES], |d| d.node_pages),
                         resident_pages: detail.map_or(0, |d| d.resident_pages),
+                        shmem_swapped: match owner {
+                            _ if detail.is_none() => 0,
+                            Some(o) => crate::mapped_file::shmem_swap_usage(
+                                as_arc,
+                                &r,
+                                &*o.ops,
+                                o.file_offset.saturating_add(base - o.base),
+                            ),
+                            None if r.perms.contains(RegionPerms::SYSV_SHM) => {
+                                shm_usage(as_arc.identity(), base, r.len >> 12).1
+                            }
+                            None => 0,
+                        },
                         kernel_page_kb: r.kernel_page_kb,
                     });
                 };
@@ -14360,17 +14425,18 @@ pub(crate) fn pgrp_task_snapshot(pgrp: u64) -> alloc::vec::Vec<u64> {
     if pgrp == 0 {
         return alloc::vec::Vec::new();
     }
-    let mut targets: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    {
-        let g = PGID_TABLE.lock();
-        if let Some(m) = g.as_ref() {
-            for (&task, &pg) in m.iter() {
-                if pg == pgrp {
-                    targets.push(task);
-                }
-            }
-        }
-    }
+    // As many as a program makes.
+    let mut targets: alloc::vec::Vec<u64> = narf_lib::sync::snapshot_pre_reserved(
+        || PGID_TABLE.lock(),
+        |table| {
+            let groups = table.iter().flat_map(|rows| rows.values());
+            groups.filter(|of| **of == pgrp).count()
+        },
+        |table, targets| {
+            let rows = table.iter().flatten();
+            targets.extend(rows.filter(|(_, of)| **of == pgrp).map(|(task, _)| *task));
+        },
+    );
     // The leader (pid == pgrp) defaults to pgid == pid when unmapped;
     // include it unless it was explicitly moved to another group.
     if !targets.contains(&pgrp) && read_pgid(pgrp) == pgrp {
@@ -17855,8 +17921,7 @@ fn signal_delivery_with(
     // stop to take part in. Avoid locking the task's sharded B-tree until a
     // writer has published a non-empty pending bitmap.
     if SIGNAL_PENDING_TASKS.load(Ordering::Acquire) == 0
-        && crate::jobctl::flags(task) & (crate::jobctl::PENDING_MASK | crate::jobctl::TRAP_FREEZE)
-            == 0
+        && crate::jobctl::flags(task) & crate::jobctl::WORK_MASK == 0
         && !crate::jobctl::notify_pending(task)
     {
         return false;
@@ -17916,6 +17981,7 @@ fn signal_delivery_loop(
         // with a thread that an exec ends.
         if crate::group_exec::condemned(task) {
             crate::task_events::signal_delivered(9, || [0; 128], || None);
+            crate::jobctl::leave_frozen(task, true);
             exit_condemned_thread(ctx);
             return true;
         }
@@ -17925,7 +17991,10 @@ fn signal_delivery_loop(
         // A fatal signal ends a stop and is taken before one (`get_signal`
         // tests `fatal_signal_pending` first). Stopping first made a SIGSTOPped
         // task that was blocked in a syscall immortal.
-        if !task_fatal_signal_pending(task) {
+        if task_fatal_signal_pending(task) {
+            // The way out of the freezer, whatever the cgroup says.
+            crate::jobctl::leave_frozen(task, true);
+        } else {
             let state = crate::jobctl::flags(task);
             if state & crate::jobctl::STOP_PENDING != 0 {
                 // `do_signal_stop(0)`: a stop of the process that another
@@ -17962,6 +18031,12 @@ fn signal_delivery_loop(
                     StopTaken::Stays => return true,
                     StopTaken::Not => {}
                 }
+            }
+            if crate::jobctl::flags(task) & crate::jobctl::COUNTS_AS_FROZEN != 0 {
+                // It slept and goes on, unless its cgroup is to be frozen: then
+                // there is a freezer trap to take first.
+                crate::jobctl::leave_frozen(task, false);
+                continue;
             }
         }
         // Private and group-shared pending together (`dequeue_signal` reads
@@ -18096,9 +18171,12 @@ fn stop_current(ctx: &mut dyn TrapContext, task: u64, signum: u32) -> StopTaken 
             if last {
                 notify_cldstop(task, None, CLD_STOPPED);
             }
+            // Counted out by the loop that comes back to this.
+            crate::jobctl::enter_frozen(task);
             if crate::user_task::stop_sleep(ctx, crate::jobctl::STOPPED) {
                 StopTaken::Stopped
             } else {
+                crate::jobctl::leave_frozen(task, true);
                 StopTaken::Stays
             }
         }
@@ -18112,10 +18190,12 @@ fn freeze_current(ctx: &mut dyn TrapContext, task: u64) -> StopTaken {
     if !crate::jobctl::enter_freezer(task) {
         return StopTaken::Not;
     }
+    crate::jobctl::enter_frozen(task);
     if crate::user_task::stop_sleep(ctx, crate::jobctl::CGROUP_FROZEN) {
         crate::jobctl::leave_freezer(task);
         StopTaken::Stopped
     } else {
+        crate::jobctl::leave_frozen(task, true);
         StopTaken::Stays
     }
 }
@@ -19277,7 +19357,8 @@ pub(crate) fn ptrace_signal_siginfo(signum: u32, queued: Option<QueuedSiginfo>) 
 /// is, is not there.
 pub(crate) fn peek_queued_siginfo(key: u64, index: u64) -> Option<[u8; 128]> {
     let queue = PendingQueue::lock(key);
-    let mut queued: alloc::vec::Vec<(u64, u32, QueuedSiginfo)> = queue
+    // By place, whoever queued them.
+    let mut queued: narf_lib::tcb_map::TcbMap<u64, (u32, QueuedSiginfo)> = queue
         .infos
         .as_ref()?
         .range((key, 1)..=(key, 64))
@@ -19285,13 +19366,12 @@ pub(crate) fn peek_queued_siginfo(key: u64, index: u64) -> Option<[u8; 128]> {
             entries
                 .iter()
                 .filter(|entry| !entry.lost)
-                .map(move |entry| (entry.place, signum, entry.info))
+                .map(move |entry| (entry.place, (signum, entry.info)))
         })
         .collect();
-    queued.extend(crate::posix_timer::queued_siginfos(&queue));
+    crate::posix_timer::queued_siginfos(&queue, &mut queued);
     drop(queue);
-    queued.sort_unstable_by_key(|&(place, ..)| place);
-    let (_, signum, info) = *queued.get(usize::try_from(index).ok()?)?;
+    let &(signum, info) = queued.values().nth(usize::try_from(index).ok()?)?;
     Some(ptrace_signal_siginfo(signum, Some(info)))
 }
 
@@ -19364,6 +19444,16 @@ pub(crate) fn force_sigtrap(task: u64, code: i32, errno: i32, addr: u64) {
         raw[16..24].copy_from_slice(&addr.to_ne_bytes());
     }
     force_sig_raw(task, SIGTRAP, &raw, false);
+}
+
+/// `force_fatal_sig(SIGSEGV)` for the running thread `task`: it dies of it on its way
+/// back to user mode, whatever handler it has.
+fn force_fatal_sigsegv(task: u64) {
+    const SI_KERNEL: i32 = 0x80;
+    let mut raw = [0u8; 48];
+    raw[0..4].copy_from_slice(&(SIGSEGV as i32).to_ne_bytes());
+    raw[8..12].copy_from_slice(&SI_KERNEL.to_ne_bytes());
+    force_sig_raw(task, SIGSEGV, &raw, true);
 }
 
 /// `force_sig_info_to_task(info, task, handler)` for the running thread
@@ -20193,11 +20283,38 @@ struct ScmSendAncillary {
 /// are resolved in the sender's table and explicit `SCM_CREDENTIALS` are
 /// authenticated before any payload is published.
 fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAncillary, i64> {
+    if ctrl_len == 0 {
+        return parse_send_ancillary(&[]);
+    }
+    if ctrl_ptr == 0 {
+        return Err(EFAULT);
+    }
+    if ctrl_len > MAX_USER_COPY {
+        return Err(EINVAL);
+    }
+    // `____sys_sendmsg` reports a failed `sock_kmalloc` as ENOBUFS.
+    let mut ctrl = MessageBuffer::<64>::try_new(ctrl_len).map_err(|_| ENOBUFS)?;
+    // SAFETY: ctrl sized to ctrl_len; copy_from_user range-validates + SMAP.
+    if unsafe { copy_from_user(&mut ctrl, ctrl_ptr) }.is_err() {
+        return Err(EFAULT);
+    }
+    parse_send_ancillary(&ctrl)
+}
+
+/// Those of the control messages `ctrl` that are about IP, or the errno of a bad one.
+pub(crate) fn ip_messages(ctrl: &[u8]) -> Result<crate::socket::SendIpCmsg, i64> {
+    parse_send_ancillary(ctrl).map(|said| said.ip)
+}
+
+/// What the control messages `ctrl` say.
+#[inline(never)]
+fn parse_send_ancillary(ctrl: &[u8]) -> Result<ScmSendAncillary, i64> {
     const SOL_SOCKET: i32 = 1;
     const SCM_RIGHTS: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
     const SCM_TXTIME: i32 = 61;
     const SO_PRIORITY: i32 = 12;
+    const SO_MARK: i32 = 36;
     const CAP_NET_ADMIN: u32 = 12;
     const CAP_NET_RAW: u32 = 13;
     const SCM_MAX_FD: usize = 253;
@@ -20214,21 +20331,7 @@ fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAnc
         priority: None,
         tls: None,
     };
-    if ctrl_len == 0 {
-        return Ok(out);
-    }
-    if ctrl_ptr == 0 {
-        return Err(EFAULT);
-    }
-    if ctrl_len > MAX_USER_COPY {
-        return Err(EINVAL);
-    }
-    // `____sys_sendmsg` reports a failed `sock_kmalloc` as ENOBUFS.
-    let mut ctrl = MessageBuffer::<64>::try_new(ctrl_len).map_err(|_| ENOBUFS)?;
-    // SAFETY: ctrl sized to ctrl_len; copy_from_user range-validates + SMAP.
-    if unsafe { copy_from_user(&mut ctrl, ctrl_ptr) }.is_err() {
-        return Err(EFAULT);
-    }
+    let ctrl_len = ctrl.len();
     let task = current_task_id();
     // Walk cmsg records (8-byte aligned).
     let mut off = 0usize;
@@ -20324,6 +20427,20 @@ fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAnc
                     }
                     out.priority = Some(prio);
                 }
+                SO_MARK => {
+                    // `__sock_cmsg_send`: CAP_NET_RAW or CAP_NET_ADMIN before the
+                    // length, `CMSG_LEN(sizeof(u32))`.
+                    if !crate::handlers::capable(CAP_NET_RAW)
+                        && !crate::handlers::capable(CAP_NET_ADMIN)
+                    {
+                        return Err(EPERM);
+                    }
+                    if cmsg_len != 20 {
+                        return Err(EINVAL);
+                    }
+                    let mark = u32::from_ne_bytes(ctrl[off + 16..off + 20].try_into().unwrap());
+                    out.ip.mark = Some(mark);
+                }
                 _ => return Err(EINVAL),
             }
         } else if level == SOL_UDP {
@@ -20351,43 +20468,8 @@ fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAnc
                     },
                 );
             }
-        } else if level == 0 {
-            let data = &ctrl[off + 16..end];
-            out.ip.header = out.ip.header.and_then(|header| header.with(ctype, data));
-            // SOL_IP / IP_PKTINFO: struct in_pktinfo { int ipi_ifindex;
-            // in_addr ipi_spec_dst; in_addr ipi_addr; } = 12 bytes.
-            // `ip_cmsg_send`: a nonzero `ipi_ifindex` is the output device
-            // (`ipc->oif`) and `ipi_spec_dst` the source; a zero spec_dst
-            // means "no override".
-            if ctype == 8 && cmsg_len >= 16 + 12 {
-                let ifindex = u32::from_ne_bytes(ctrl[off + 16..off + 20].try_into().unwrap());
-                let mut addr = [0u8; 16];
-                addr[..4].copy_from_slice(&ctrl[off + 20..off + 24]);
-                if addr[..4] != [0, 0, 0, 0] || ifindex != 0 {
-                    out.ip.pktinfo = Some(crate::socket::SendPktInfo {
-                        v6: false,
-                        addr,
-                        ifindex,
-                    });
-                }
-            }
-        } else if level == 41 && ctype == 50 {
-            // SOL_IPV6 / IPV6_PKTINFO: struct in6_pktinfo { in6_addr ipi6_addr;
-            // int ipi6_ifindex; } = 20 bytes. `ip6_datagram_send_ctl`: a
-            // nonzero `ipi6_ifindex` is the output device
-            // (`fl6->flowi6_oif`) and `ipi6_addr` the source.
-            if cmsg_len >= 16 + 20 {
-                let mut addr = [0u8; 16];
-                addr.copy_from_slice(&ctrl[off + 16..off + 32]);
-                let ifindex = u32::from_ne_bytes(ctrl[off + 32..off + 36].try_into().unwrap());
-                // One without either still counts for a send to an IPv4
-                // address, whose source has to be a v4-mapped one.
-                out.ip.pktinfo = Some(crate::socket::SendPktInfo {
-                    v6: true,
-                    addr,
-                    ifindex,
-                });
-            }
+        } else {
+            out.ip.push(level, ctype, &ctrl[off + 16..end]);
         }
         // Advance to the next cmsg (CMSG_ALIGN to 8 bytes).
         off += (cmsg_len + 7) & !7;
@@ -20461,11 +20543,6 @@ fn install_ipv6_ancillary(
     sock: &crate::socket::SocketFile,
     ancillary: Option<crate::socket::Inet6RecvAncillary>,
 ) -> bool {
-    const SOL_IPV6: i32 = 41;
-    const IPV6_PKTINFO: i32 = 50;
-    const IPV6_HOPLIMIT: i32 = 52;
-    const IPV6_TCLASS: i32 = 67;
-    const IPV6_ORIGDSTADDR: i32 = 74;
     let asked = sock.inet6_cmsg_options();
     let mut records = alloc::vec::Vec::new();
     if let Some(ancillary) = ancillary {
@@ -20475,50 +20552,12 @@ fn install_ipv6_ancillary(
             ancillary.ifindex,
             ancillary.pkt_len,
         ));
+        records.extend(sock.recv_drops_cmsg(ancillary.dropcount));
         push_udp_gro_cmsg(&mut records, sock.udp_gro_enabled(), ancillary.gso_size);
-        // `ip6_datagram_recv_common_ctl` emits PKTINFO first.
-        if asked.pktinfo {
-            let mut payload = [0u8; 20];
-            payload[..16].copy_from_slice(&ancillary.destination);
-            payload[16..20].copy_from_slice(&ancillary.ifindex.to_ne_bytes());
-            records.push((SOL_IPV6, IPV6_PKTINFO, payload.to_vec()));
-        }
-        // What came over IPv4 has the records of IPv4 next
-        // (`ip_cmsg_recv_offset`), and none of those that follow.
+        crate::socket::push_ip6_cmsgs(&mut records, &ancillary, asked);
+        // What came over IPv4 has the records of IPv4 next (`ip_cmsg_recv_offset`).
         if let Some(rx) = ancillary.inet4 {
             push_ip_cmsgs(&mut records, &rx, sock.inet4_cmsg_options());
-            return put_cmsgs(msg_ptr, &records);
-        }
-        // `ip6_datagram_recv_specific_ctl`.
-        if asked.hoplimit {
-            records.push((
-                SOL_IPV6,
-                IPV6_HOPLIMIT,
-                ancillary.hop_limit.to_ne_bytes().to_vec(),
-            ));
-        }
-        if asked.tclass {
-            records.push((
-                SOL_IPV6,
-                IPV6_TCLASS,
-                i32::from(ancillary.traffic_class).to_ne_bytes().to_vec(),
-            ));
-        }
-        if asked.origdstaddr {
-            let destination = ancillary.destination;
-            // `__ipv6_addr_needs_scope_id`.
-            let on_device = match destination {
-                [0xfe, scope, ..] => scope & 0xc0 == 0x80,
-                [0xff, scope, ..] => matches!(scope & 0xf, 1 | 2),
-                _ => false,
-            };
-            let scope_id = if on_device { ancillary.ifindex } else { 0 };
-            let mut sin6 = alloc::vec![0u8; 28];
-            sin6[..2].copy_from_slice(&crate::socket::AF_INET6.to_ne_bytes());
-            sin6[2..4].copy_from_slice(&ancillary.dport.to_be_bytes());
-            sin6[8..24].copy_from_slice(&destination);
-            sin6[24..].copy_from_slice(&scope_id.to_ne_bytes());
-            records.push((SOL_IPV6, IPV6_ORIGDSTADDR, sin6));
         }
     }
     put_cmsgs(msg_ptr, &records)
@@ -20567,11 +20606,12 @@ fn put_cmsgs(msg_ptr: u64, records: &[(i32, i32, alloc::vec::Vec<u8>)]) -> bool 
 
 /// IPv4 receive control messages, `ip_cmsg_recv_offset`
 /// (net/ipv4/ip_sockglue.c), in its order: IP_PKTINFO (struct in_pktinfo),
-/// IP_TTL (int), IP_TOS (one byte), IP_ORIGDSTADDR (sockaddr_in). Linux
-/// writes IP_RECVOPTS/IP_RETOPTS only for a packet with IP options, PASSSEC
-/// only with an LSM peer label, IP_CHECKSUM only for CHECKSUM_COMPLETE and
-/// IP_RECVFRAGSIZE only for a reassembled packet; none of those arise here,
-/// so — as on Linux for such a packet — they produce nothing.
+/// IP_TTL (int), IP_TOS (one byte), IP_RECVOPTS and IP_RETOPTS (the options of
+/// the packet and those of an answer, for a packet that has some),
+/// IP_ORIGDSTADDR (sockaddr_in). Linux writes PASSSEC only with an LSM peer label
+/// and IP_CHECKSUM only for CHECKSUM_COMPLETE; none of those arise here, so — as
+/// on Linux for such a packet — they produce nothing. IP_RECVFRAGSIZE (int) is
+/// last, for a reassembled packet.
 fn install_ipv4_ancillary(
     msg_ptr: u64,
     sock: &crate::socket::SocketFile,
@@ -20580,6 +20620,7 @@ fn install_ipv4_ancillary(
     udp_gro: bool,
 ) -> bool {
     let mut records = alloc::vec::Vec::new();
+    let mut unanswerable = false;
     if let Some(rx) = rx {
         // `sock_recv_cmsgs` → `__sock_recv_timestamp`.
         records.extend(sock.recv_tstamp_cmsgs(
@@ -20588,14 +20629,18 @@ fn install_ipv4_ancillary(
             rx.ifindex,
             rx.pkt_len,
         ));
+        records.extend(sock.recv_drops_cmsg(rx.dropcount));
         push_udp_gro_cmsg(&mut records, udp_gro, rx.gso_size);
         push_ip_cmsgs(&mut records, &rx, opts);
+        // `ip_cmsg_recv_retopts`: MSG_CTRUNC for options that no answer can have.
+        unanswerable = opts.retopts && rx.options.to_answer(opts.net_ns_id).is_none();
     }
-    put_cmsgs(msg_ptr, &records)
+    put_cmsgs(msg_ptr, &records) || unanswerable
 }
 
 /// `ip_cmsg_recv_offset`'s records for `rx` the socket asked for, in its
-/// order: IP_PKTINFO, IP_TTL, IP_TOS, IP_ORIGDSTADDR.
+/// order: IP_PKTINFO, IP_TTL, IP_TOS, IP_RECVOPTS, IP_RETOPTS, IP_ORIGDSTADDR,
+/// IP_RECVFRAGSIZE.
 fn push_ip_cmsgs(
     records: &mut alloc::vec::Vec<(i32, i32, alloc::vec::Vec<u8>)>,
     rx: &crate::socket::Inet4RxInfo,
@@ -20604,8 +20649,11 @@ fn push_ip_cmsgs(
     const SOL_IP: i32 = 0;
     const IP_TOS: i32 = 1;
     const IP_TTL: i32 = 2;
+    const IP_RECVOPTS: i32 = 6;
+    const IP_RETOPTS: i32 = 7;
     const IP_PKTINFO: i32 = 8;
     const IP_ORIGDSTADDR: i32 = 20;
+    const IP_RECVFRAGSIZE: i32 = 25;
     {
         if opts.pktinfo {
             let mut info = alloc::vec::Vec::with_capacity(12);
@@ -20620,12 +20668,25 @@ fn push_ip_cmsgs(
         if opts.recvtos {
             records.push((SOL_IP, IP_TOS, alloc::vec![rx.tos]));
         }
+        if !rx.options.raw().is_empty() {
+            if opts.recvopts {
+                records.push((SOL_IP, IP_RECVOPTS, rx.options.raw().to_vec()));
+            }
+            let answer = opts.retopts.then(|| rx.options.to_answer(opts.net_ns_id));
+            if let Some(answer) = answer.flatten() {
+                records.push((SOL_IP, IP_RETOPTS, answer));
+            }
+        }
         if opts.origdstaddr {
             let mut sin = alloc::vec![0u8; 16];
             sin[0..2].copy_from_slice(&2u16.to_ne_bytes());
             sin[2..4].copy_from_slice(&rx.dport.to_be_bytes());
             sin[4..8].copy_from_slice(&rx.dst.to_be_bytes());
             records.push((SOL_IP, IP_ORIGDSTADDR, sin));
+        }
+        if opts.fragsize && rx.frag_max != 0 {
+            let size = (rx.frag_max as i32).to_ne_bytes().to_vec();
+            records.push((SOL_IP, IP_RECVFRAGSIZE, size));
         }
     }
 }
@@ -21414,7 +21475,6 @@ pub fn install_core_syscalls(table: &mut SyscallTable) {
     table.install_raw(Syscall::Mount, "mount", RawFnHandler(sys_mount));
     table.install_raw(Syscall::Umount2, "umount2", RawFnHandler(sys_umount2));
     table.install_raw(Syscall::Quotactl, "quotactl", RawFnHandler(sys_quotactl));
-    // x86_64 only: the variants have no aarch64 wire number.
     table.install_raw(Syscall::Swapon, "swapon", RawFnHandler(sys_swapon));
     table.install_raw(Syscall::Swapoff, "swapoff", RawFnHandler(sys_swapoff));
     table.install_raw(Syscall::Statfs, "statfs", RawFnHandler(sys_statfs));

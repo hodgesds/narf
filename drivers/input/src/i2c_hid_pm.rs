@@ -71,7 +71,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_drivers_i2c::I2cBus;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_power::device_pm::DeviceSuspendError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture};
 
@@ -210,7 +210,7 @@ impl I2cHidPmDevice {
 
 /// Bound devices, in bind order. Populated by the pump at probe
 /// time; read (cloned, lock dropped) by the PM hooks.
-static PM_DEVICES: IrqSafeSpinLock<Vec<I2cHidPmDevice>> = IrqSafeSpinLock::new(Vec::new());
+static PM_DEVICES: SharedRegistryLock<Vec<I2cHidPmDevice>> = SharedRegistryLock::new(Vec::new());
 
 /// Device keys whose wake vector is currently armed, with the
 /// vector each arm took: one `enable_irq_wake` without a matching
@@ -222,8 +222,8 @@ static PM_DEVICES: IrqSafeSpinLock<Vec<I2cHidPmDevice>> = IrqSafeSpinLock::new(V
 /// never armed. The vector is stored with the key (not re-read
 /// from the snapshot) so a re-record between arm and disarm
 /// still disarms exactly what was armed.
-static WAKE_ARMED: IrqSafeSpinLock<Vec<((alloc::string::String, u8), u8)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static WAKE_ARMED: SharedRegistryLock<Vec<((alloc::string::String, u8), u8)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Wakeup events recorded on input, per device key — this
 /// driver's own wakeup-source record (Linux `struct wakeup_source`'s
@@ -233,8 +233,8 @@ static WAKE_ARMED: IrqSafeSpinLock<Vec<((alloc::string::String, u8), u8)>> =
 /// PM snapshot. Only counts while the device has a configured
 /// source (`may_wakeup`): Linux's `pm_wakeup_event` is a no-op
 /// without one.
-static WAKEUP_EVENTS: IrqSafeSpinLock<Vec<((alloc::string::String, u8), u64)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static WAKEUP_EVENTS: SharedRegistryLock<Vec<((alloc::string::String, u8), u64)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Resume generation, bumped once per device resume (issue
 /// #2805). The PM hooks rebuild a throwaway driver from the
@@ -459,7 +459,10 @@ pub fn register_pm() {
     if HOOK_REGISTERED.swap(true, Ordering::AcqRel) {
         return;
     }
-    narf_power::system_pm::register_async_system_pm("i2c-hid", Arc::new(I2cHidSystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "i2c-hid",
+        narf_lib::sync::shared_arc(I2cHidSystemPm),
+    );
 }
 
 /// Test hook: drop every recorded device (and the hook flag, so a
@@ -606,6 +609,10 @@ fn disarm_wake_key(key: &(alloc::string::String, u8)) {
 struct I2cHidSystemPm;
 
 impl AsyncSystemPm for I2cHidSystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn prepare_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
         Box::pin(async move {
             // Attempt every device even if one fails, so a single

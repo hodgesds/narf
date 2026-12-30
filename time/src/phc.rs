@@ -20,8 +20,9 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 use narf_lib::tcb_arena::{TcbArc, TcbDeque, TcbVec};
+use narf_lib::tcb_map::TcbChunks;
 
 /// Linux `struct ptp_clock_time` (the `reserved` word is not kept).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -443,7 +444,7 @@ impl EventQueue {
 #[derive(Debug)]
 struct ClockState {
     pins: IrqSafeSpinLock<TcbVec<PinDesc>>,
-    queues: IrqSafeSpinLock<TcbVec<Weak<EventQueue>>>,
+    queues: IrqSafeSpinLock<TcbChunks<Weak<EventQueue>>>,
     /// `ptp->dialed_frequency`: the `freq` of the last successful
     /// `ADJ_FREQUENCY` (scaled ppm), 0 at registration.
     dialed_frequency: AtomicI64,
@@ -452,10 +453,14 @@ struct ClockState {
 type Entry = (Arc<dyn HardwareClock>, TcbArc<ClockState>);
 static CLOCKS: IrqSafeSpinLock<TcbVec<Option<Entry>>> = IrqSafeSpinLock::new(TcbVec::new());
 
+/// Add a clock and return its index. Every domain reads clocks and drops what
+/// [`get`] and [`open`] return, so it is shared memory
+/// (`narf_lib::sync::shared_arc`).
 pub fn register(clock: Arc<dyn HardwareClock>) -> u32 {
+    narf_memory::debug_assert_shared(&*clock);
     let state = TcbArc::new(ClockState {
         pins: IrqSafeSpinLock::new(clock.pin_config().into_iter().collect()),
-        queues: IrqSafeSpinLock::new(TcbVec::new()),
+        queues: IrqSafeSpinLock::new(TcbChunks::new()),
         dialed_frequency: AtomicI64::new(0),
     });
     let mut clocks = CLOCKS.lock();
@@ -556,7 +561,7 @@ pub fn clock_event(index: u32, event: ClockEvent) -> bool {
         },
         ClockEvent::Pps => return true,
     };
-    let queues: Vec<_> = h
+    let queues: TcbChunks<_> = h
         .state
         .queues
         .lock()
@@ -619,7 +624,8 @@ impl ClockHandle {
     /// Linux `ptp_open`: a fresh event queue, every channel selected.
     /// Dropping the queue unsubscribes it.
     pub fn subscribe(&self) -> Arc<EventQueue> {
-        let q = Arc::new(EventQueue::new());
+        // The driver's interrupt puts the events in.
+        let q = shared_arc(EventQueue::new());
         let mut queues = self.state.queues.lock();
         queues.retain(|w| w.strong_count() > 0);
         queues.push(Arc::downgrade(&q));

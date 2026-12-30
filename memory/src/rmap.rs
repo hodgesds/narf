@@ -10,7 +10,7 @@
 //! way to answer "who maps this frame?". That question is the prerequisite for
 //! page MIGRATION (compaction relocates a frame and must rewrite every
 //! referencing PTE), a per-cgroup reclaim LRU (frame → owning address space →
-//! cgroup), and swap-based anonymous reclaim beyond the CLOCK aging.
+//! cgroup).
 //!
 //! Storage mirrors the COW refcount shards: a phys-frame-keyed map, sharded
 //! 64-way by frame number so unrelated frames on other CPUs don't contend.
@@ -29,16 +29,49 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
+use crate::vmstat::{count_event, counts_when_mapped, kind_of, mod_node_of, shmem_stays};
+use crate::vmstat::{NodeItem, PageKind, VmEvent};
 use crate::{PhysAddr, VirtAddr};
 
 /// One mapping of a physical frame: the address space (page-table root) and the
 /// virtual address at which the frame is mapped there.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, Debug)]
 pub struct Owner {
     /// Architecture page-table root (`pml4` phys) naming the address space.
     pub root: PhysAddr,
-    /// Page-aligned virtual address the frame is mapped at in `root`.
+    /// Page-aligned virtual address the frame is mapped at in `root`. In the table its
+    /// bit 0 says that the mapping is locked in memory ([`Self::is_locked`]).
     pub va: VirtAddr,
+}
+
+/// The same mapping, locked or not.
+impl PartialEq for Owner {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root && self.plain().va == other.plain().va
+    }
+}
+impl Eq for Owner {}
+
+impl Owner {
+    /// Of a locked mapping, as mlock(2) makes it.
+    const LOCKED: u64 = 1;
+
+    fn is_locked(&self) -> bool {
+        self.va.as_u64() & Self::LOCKED != 0
+    }
+
+    fn with_lock(self, locked: bool) -> Self {
+        let va = self.va.as_u64() & !Self::LOCKED;
+        Self {
+            root: self.root,
+            va: VirtAddr::new(va | u64::from(locked)),
+        }
+    }
+
+    /// With the address alone, for others than the table.
+    fn plain(self) -> Self {
+        self.with_lock(false)
+    }
 }
 
 // Same 64-way sharding transform as the COW refcount table: a frame always maps
@@ -68,7 +101,11 @@ enum Owners {
 /// map paths must leave `reserved` vector slots unused after promotion.
 struct OwnerList {
     owners: Owners,
-    reserved: usize,
+    reserved: u32,
+    /// The frame counts as [`NodeItem::ShmemMapped`].
+    counted: bool,
+    /// The page counts as taken from reclaim because it is locked.
+    culled: bool,
 }
 
 impl OwnerList {
@@ -76,6 +113,20 @@ impl OwnerList {
         Self {
             owners: Owners::One(owner),
             reserved: 0,
+            counted: false,
+            culled: false,
+        }
+    }
+
+    /// Who maps the frame `key` has changed: bring the count of mapped pages up to date.
+    fn count_mapped(&mut self, key: u64) {
+        let phys = PhysAddr::new(key);
+        let counts = self.len() != 0 && (self.counted || counts_when_mapped(phys));
+        if counts != self.counted {
+            self.counted = counts;
+            let change = if counts { 1 } else { -1 };
+            mod_node_of(phys, NodeItem::ShmemMapped, change);
+            crate::memcg::count_file_use(phys, crate::memcg::FileUse::Mapped, change);
         }
     }
 
@@ -99,21 +150,22 @@ impl OwnerList {
         if self.contains(owner) {
             return;
         }
+        let promised = self.reserved as usize;
         match &mut self.owners {
-            Owners::Empty if self.reserved == 0 => self.owners = Owners::One(owner),
+            Owners::Empty if promised == 0 => self.owners = Owners::One(owner),
             Owners::Empty => {
                 // A normal publisher raced a promised first owner. Preserve
                 // the reservation by promoting with capacity for both; normal
                 // `add` is explicitly allowed to allocate.
                 let mut owners = TcbVec::new();
-                owners.reserve(self.reserved.saturating_add(1));
+                owners.reserve(promised + 1);
                 owners.push(owner);
                 self.owners = Owners::Many(owners);
             }
             Owners::One(existing) => {
                 let first = *existing;
                 let mut owners = TcbVec::new();
-                owners.reserve(self.reserved.saturating_add(2));
+                owners.reserve(promised + 2);
                 // Capacity promised to a failure-atomic alias is not available
                 // to this ordinary add.
                 owners.push(first);
@@ -121,29 +173,35 @@ impl OwnerList {
                 self.owners = Owners::Many(owners);
             }
             Owners::Many(owners) => {
-                owners.reserve(self.reserved.saturating_add(1));
+                owners.reserve(promised + 1);
                 owners.push(owner);
             }
         }
     }
 
     fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
-        let promised = self.reserved.checked_add(additional).ok_or(())?;
+        let promised = self.promise(additional)?;
         match &mut self.owners {
             Owners::Empty => return Err(()),
             Owners::One(owner) => {
                 let first = *owner;
                 let mut owners = TcbVec::new();
-                owners.reserve(promised.saturating_add(1));
+                owners.reserve(promised as usize + 1);
                 owners.push(first);
                 self.owners = Owners::Many(owners);
             }
             Owners::Many(owners) => {
-                owners.reserve(promised);
+                owners.reserve(promised as usize);
             }
         }
         self.reserved = promised;
         Ok(())
+    }
+
+    /// How many slots are promised with `additional` more.
+    fn promise(&self, additional: usize) -> Result<u32, ()> {
+        let additional = u32::try_from(additional).map_err(|_| ())?;
+        self.reserved.checked_add(additional).ok_or(())
     }
 
     fn add_reserved(&mut self, owner: Owner) {
@@ -175,7 +233,74 @@ impl OwnerList {
         }
     }
 
-    fn remove(&mut self, owner: Owner) {
+    /// `__mlock_folio` and `__munlock_folio`: the first mapping of the frame `key` that is
+    /// locked came, or the last one went, if that is not as `before`.
+    fn count_lock(&mut self, key: u64, before: bool) {
+        let locked = self.is_locked();
+        if locked != before {
+            count_event(
+                if locked {
+                    VmEvent::UnevictablePgmlocked
+                } else {
+                    VmEvent::UnevictablePgmunlocked
+                },
+                1,
+            );
+        }
+        self.count_evictable(key);
+    }
+
+    /// The part of it that says whether reclaim may take the page. It leaves one of shared
+    /// memory without swap alone, locked or not, so that does not cease to be evictable, or
+    /// become it. While a page moves to another frame, what that holds is not known, and it
+    /// waits.
+    fn count_evictable(&mut self, key: u64) {
+        let could_go = || match kind_of(PhysAddr::new(key)) {
+            Some(PageKind::Anon | PageKind::File) => true,
+            Some(PageKind::Shmem) => !shmem_stays(PhysAddr::new(key)),
+            None => false,
+        };
+        let culled = self.is_locked() && (self.culled || could_go());
+        if culled != self.culled {
+            self.culled = culled;
+            crate::lru::set_unevictable(PhysAddr::new(key), culled);
+            count_event(
+                if culled {
+                    VmEvent::UnevictablePgculled
+                } else {
+                    VmEvent::UnevictablePgrescued
+                },
+                1,
+            );
+        }
+    }
+
+    /// `PG_mlocked`: one of the mappings is locked.
+    fn is_locked(&self) -> bool {
+        match &self.owners {
+            Owners::Empty => false,
+            Owners::One(owner) => owner.is_locked(),
+            Owners::Many(owners) => owners.iter().any(Owner::is_locked),
+        }
+    }
+
+    /// Whether `owner` of the frame `key` is locked, from now on.
+    fn set_locked(&mut self, key: u64, owner: Owner, locked: bool) {
+        let before = self.is_locked();
+        let found = match &mut self.owners {
+            Owners::Empty => None,
+            Owners::One(existing) => Some(existing).filter(|existing| **existing == owner),
+            Owners::Many(owners) => owners.iter_mut().find(|existing| **existing == owner),
+        };
+        if let Some(existing) = found {
+            *existing = existing.with_lock(locked);
+        }
+        self.count_lock(key, before);
+    }
+
+    /// Drop `owner` of the frame `key`.
+    fn remove(&mut self, key: u64, owner: Owner) {
+        let before = self.is_locked();
         match &mut self.owners {
             Owners::Empty => {}
             Owners::One(existing) => {
@@ -185,8 +310,12 @@ impl OwnerList {
             }
             Owners::Many(owners) => owners.retain(|existing| *existing != owner),
         }
+        if before {
+            self.count_lock(key, before);
+        }
     }
 
+    /// A locked mapping stays locked where it moves.
     fn move_owner(&mut self, old: Owner, new: Owner) -> bool {
         match &mut self.owners {
             Owners::Empty => false,
@@ -194,7 +323,7 @@ impl OwnerList {
                 if *existing != old {
                     return false;
                 }
-                *existing = new;
+                *existing = new.with_lock(existing.is_locked());
                 true
             }
             Owners::Many(owners) => {
@@ -202,9 +331,12 @@ impl OwnerList {
                     return false;
                 };
                 if old != new && owners.contains(&new) {
-                    owners.swap_remove(old_index);
+                    let locked = owners.swap_remove(old_index).is_locked();
+                    for owner in owners.iter_mut().filter(|owner| **owner == new) {
+                        *owner = owner.with_lock(locked || owner.is_locked());
+                    }
                 } else {
-                    owners[old_index] = new;
+                    owners[old_index] = new.with_lock(owners[old_index].is_locked());
                 }
                 true
             }
@@ -214,8 +346,8 @@ impl OwnerList {
     fn snapshot(&self) -> Vec<Owner> {
         match &self.owners {
             Owners::Empty => Vec::new(),
-            Owners::One(owner) => Vec::from([*owner]),
-            Owners::Many(owners) => owners.iter().copied().collect(),
+            Owners::One(owner) => Vec::from([owner.plain()]),
+            Owners::Many(owners) => owners.iter().copied().map(Owner::plain).collect(),
         }
     }
 }
@@ -487,12 +619,15 @@ fn add_owner_in_map(map: &mut RmapTable, key: u64, owner: Owner) {
         // empty row belongs to its in-flight publisher instead.
         let was_shell = list.len() == 0 && list.reserved == 0;
         list.add(owner);
+        list.count_mapped(key);
         if was_shell {
             debug_assert!(map.retained_empty != 0);
             map.retained_empty -= 1;
         }
     } else {
-        map.insert(key, OwnerList::new(owner));
+        let mut list = OwnerList::new(owner);
+        list.count_mapped(key);
+        map.insert(key, list);
     }
 }
 
@@ -570,6 +705,7 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
             return list.try_reserve(additional);
         }
         let was_shell = list.reserved == 0;
+        let promised = list.promise(additional)?;
         if additional == 1 && was_shell {
             // The first owner is stored inline. Mark the existing hash row as
             // promised without allocating a one-element Vec merely to reserve
@@ -583,8 +719,7 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
             Owners::Many(owners) => owners,
             _ => TcbVec::new(),
         };
-        let promised = list.reserved.checked_add(additional).ok_or(())?;
-        if owners.try_reserve_exact(promised).is_err() {
+        if owners.try_reserve_exact(promised as usize).is_err() {
             list.owners = Owners::Many(owners);
             return Err(());
         }
@@ -606,10 +741,13 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
             OwnerList {
                 owners: Owners::Empty,
                 reserved: 1,
+                counted: false,
+                culled: false,
             },
         );
         return Ok(());
     }
+    let reserved = u32::try_from(additional).map_err(|_| ())?;
     let mut owners = TcbVec::new();
     owners.try_reserve_exact(additional).map_err(|_| ())?;
     map.try_prepare_insert()?;
@@ -617,7 +755,9 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
         key,
         OwnerList {
             owners: Owners::Many(owners),
-            reserved: additional,
+            reserved,
+            counted: false,
+            culled: false,
         },
     );
     Ok(())
@@ -707,6 +847,7 @@ pub(crate) fn add_reserved(phys: PhysAddr, root: PhysAddr, va: VirtAddr) {
         .and_then(|map| map.get_mut(key))
         .expect("reserved rmap frame disappeared before commit");
     list.add_reserved(owner);
+    list.count_mapped(key);
 }
 
 /// Batched counterpart to [`add_reserved`]: commit many previously reserved
@@ -741,6 +882,7 @@ pub(crate) fn add_reserved_multi(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
                 .get_mut(key)
                 .expect("reserved rmap frame disappeared before batch commit");
             list.add_reserved(Owner { root, va });
+            list.count_mapped(key);
         }
     }
 }
@@ -758,10 +900,10 @@ pub(crate) fn release_reserved_owner_slots(phys: PhysAddr, count: usize) {
         .and_then(|map| map.get_mut(key))
         .expect("reserved rmap frame disappeared before rollback");
     assert!(
-        list.reserved >= count,
+        list.reserved as usize >= count,
         "rmap rollback released more slots than it reserved"
     );
-    list.reserved -= count;
+    list.reserved -= count as u32;
     if list.len() == 0 && list.reserved == 0 {
         // The prepared row became an ordinary empty key: count it as a
         // bounded reuse shell, or retire it like a last-owner removal.
@@ -858,7 +1000,8 @@ pub(crate) fn remove_batch(entries: &[(PhysAddr, PhysAddr, VirtAddr)]) {
                 }
                 if let Some(list) = map.get_mut(key) {
                     let was_nonempty = list.len() != 0;
-                    list.remove(Owner { root, va });
+                    list.remove(key, Owner { root, va });
+                    list.count_mapped(key);
                     if was_nonempty && list.len() == 0 && list.reserved == 0 {
                         became_empty = true;
                         if map.retained_empty < RETAINED_EMPTY_KEYS_PER_SHARD {
@@ -913,7 +1056,8 @@ fn remove_owner(key: u64, owner: Owner) -> Option<usize> {
     g.as_mut().and_then(|map| {
         let became_empty = if let Some(list) = map.get_mut(key) {
             let was_nonempty = list.len() != 0;
-            list.remove(owner);
+            list.remove(key, owner);
+            list.count_mapped(key);
             was_nonempty && list.len() == 0 && list.reserved == 0
         } else {
             false
@@ -966,6 +1110,32 @@ pub fn move_owner(phys: PhysAddr, root: PhysAddr, old_va: VirtAddr, new_va: Virt
     list.move_owner(old, new)
 }
 
+/// `mlock_vma_folio` and `munlock_vma_folio`: whether the mapping of `phys` at `va` under
+/// `root` is locked in memory. Nothing if there is no such mapping. Its end unlocks it
+/// too. Allocation-free.
+pub(crate) fn set_locked(phys: PhysAddr, root: PhysAddr, va: VirtAddr, locked: bool) {
+    let key = phys.raw();
+    if key == 0 {
+        return;
+    }
+    let mut g = RMAP[shard(key)].map.lock();
+    if let Some(list) = g.as_mut().and_then(|map| map.get_mut(key)) {
+        list.set_locked(key, Owner { root, va }, locked);
+    }
+}
+
+/// What `phys` holds is known only now, as after a move of the page to another frame:
+/// count it as mapped if it is and if that kind of page does, and as taken from reclaim if
+/// it is locked.
+pub(crate) fn count_mapped(phys: PhysAddr) {
+    let key = phys.raw();
+    let mut g = RMAP[shard(key)].map.lock();
+    if let Some(list) = g.as_mut().and_then(|map| map.get_mut(key)) {
+        list.count_mapped(key);
+        list.count_evictable(key);
+    }
+}
+
 /// Number of distinct mappings recorded for `phys` (`0` if untracked). Should
 /// track `cow::count(phys)` once every map path is wired.
 pub fn owner_count(phys: PhysAddr) -> usize {
@@ -994,8 +1164,8 @@ pub fn sole_owner(phys: PhysAddr) -> Option<Owner> {
     }
     let guard = RMAP[shard(key)].map.lock();
     match guard.as_ref().and_then(|m| m.get(key)).map(|l| &l.owners) {
-        Some(Owners::One(owner)) => Some(*owner),
-        Some(Owners::Many(owners)) if owners.len() == 1 => Some(owners[0]),
+        Some(Owners::One(owner)) => Some(owner.plain()),
+        Some(Owners::Many(owners)) if owners.len() == 1 => Some(owners[0].plain()),
         _ => None,
     }
 }
@@ -1090,7 +1260,7 @@ pub(crate) fn __reserved_for_test(phys: PhysAddr) -> usize {
         .lock()
         .as_ref()
         .and_then(|map| map.get(phys.raw()))
-        .map_or(0, |list| list.reserved)
+        .map_or(0, |list| list.reserved as usize)
 }
 
 /// Test-only: clear all rmap shards so a test's entries never leak into another

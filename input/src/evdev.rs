@@ -35,7 +35,9 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::{shared_clone, SharedAllocScope};
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_map::TcbChunks;
 use narf_time::timer::{jiffies, msecs_to_jiffies, timer_reduce, TimerList, TimerRef};
 
 use crate::ff::FfDevice;
@@ -339,6 +341,7 @@ pub mod key {
     pub const KEY_STOPCD: u16 = 166;
     pub const KEY_BRIGHTNESSDOWN: u16 = 224;
     pub const KEY_BRIGHTNESSUP: u16 = 225;
+    pub const KEY_CAMERA: u16 = 212;
     pub const KEY_SEARCH: u16 = 217;
 }
 
@@ -1295,7 +1298,7 @@ struct DeviceNodeInner {
     /// following, inherited by the first client to open (boot-time
     /// key/lid priming).
     backlog: alloc::collections::VecDeque<EvdevEvent>,
-    clients: Vec<ClientRing>,
+    clients: TcbChunks<ClientRing>,
     /// The client holding `EVIOCGRAB` (`evdev->grab`), by slot.
     grab: Option<usize>,
     /// Input-core device state for the `EVIOCG*` state ioctls.
@@ -1318,7 +1321,7 @@ impl DeviceNodeInner {
     fn new(caps: &mut DeviceCaps) -> Self {
         Self {
             backlog: alloc::collections::VecDeque::with_capacity(RING_CAP),
-            clients: Vec::new(),
+            clients: TcbChunks::new(),
             grab: None,
             state: DeviceState::new(caps),
             keymap: core::mem::take(&mut caps.keymap),
@@ -1420,7 +1423,9 @@ pub struct DeviceNode {
     /// `EVIOCSKEYCODE` and `EVIOCSABS` have changed since.
     pub caps: DeviceCaps,
     alive: AtomicBool,
-    inner: IrqSafeSpinLock<DeviceNodeInner>,
+    /// Written in the driver's protection domain, an interrupt or a worker of
+    /// another, and read in that of each client.
+    inner: SharedRegistryLock<DeviceNodeInner>,
     /// Count of push calls (diagnostic).
     pub push_count: AtomicU32,
     /// Count of dropped events (diagnostic).
@@ -1574,7 +1579,7 @@ impl DeviceNode {
             id,
             caps,
             alive: AtomicBool::new(true),
-            inner: IrqSafeSpinLock::new(inner),
+            inner: SharedRegistryLock::new(inner),
             push_count: AtomicU32::new(0),
             drop_count: AtomicU32::new(0),
             readers: AtomicU32::new(0),
@@ -2113,7 +2118,7 @@ impl DeviceNode {
     /// Allocate a client ring for a new Reader and return its
     /// index. The first live client inherits the backlog.
     fn alloc_client(&self) -> (usize, Arc<Readiness>) {
-        let readiness = Arc::new(Readiness::new(WRITABLE));
+        let readiness = shared_arc(Readiness::new(WRITABLE));
         let mut g = self.inner.lock();
         let backlog = if g.clients.iter().all(|c| !c.alive) {
             core::mem::replace(
@@ -2562,7 +2567,7 @@ impl Drop for Reader {
     fn drop(&mut self) {
         // For in-kernel readers and drivers without effect memory. Where the
         // driver has to be told, whoever drops the reader calls
-        // [`FfDevice::disown`] before and [`FfDevice::flush_closed`] after.
+        // [`FfDevice::disown`] and then [`FfDevice::flush_closed`] before.
         if let Some(ff) = self.node.ff() {
             ff.abandon(self.client_id);
         }
@@ -2600,7 +2605,7 @@ impl core::future::Future for WaitEventFuture<'_> {
 /// Analogous to Linux `input_dev` list in `input.c` + the `input_handle`
 /// list per device (`input.c:input_register_handler`).
 pub struct Router {
-    inner: IrqSafeSpinLock<RouterInner>,
+    inner: SharedRegistryLock<RouterInner>,
     device_change: IrqSafeSpinLock<Option<DeviceChangeHook>>,
     /// What [`Self::set_leds`] said last.
     leds: AtomicU16,
@@ -2630,7 +2635,7 @@ impl Default for Router {
 impl Router {
     pub const fn new() -> Self {
         Self {
-            inner: IrqSafeSpinLock::new(RouterInner {
+            inner: SharedRegistryLock::new(RouterInner {
                 devices: Vec::new(),
                 next_id: 1,
             }),
@@ -2661,11 +2666,21 @@ impl Router {
     }
 
     /// [`Router::register_device`] for a device that takes output.
+    ///
+    /// Whatever protection domain the driver is in, the device, its published
+    /// names and its nodes are shared memory. `outputs` are called from any
+    /// domain, so the driver builds them shared.
     pub fn register_device_with(
         &self,
         caps: DeviceCaps,
         outputs: DeviceOutputs,
     ) -> (DeviceId, Arc<DeviceNode>) {
+        if let Some(event) = &outputs.event {
+            narf_memory::debug_assert_shared(&**event);
+        }
+        let caps = shared_clone(&caps);
+        // For what the observer publishes, too.
+        let _shared = SharedAllocScope::enter();
         let (id, node) = {
             let mut g = self.inner.lock();
             let id = DeviceId(g.next_id);

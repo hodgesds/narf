@@ -681,8 +681,20 @@ _start:
     orr  x0, x0, #(1 << 8)      /* IRGN0 */
     orr  x0, x0, #(1 << 24)     /* IRGN1 */
     orr  x0, x0, #(2 << 30)     /* TG1=4KB */
-    mov  x1, #0x62              /* IPS=40-bit, TBI0=1, TBI1=1 */
+    mov  x1, #0x72              /* IPS=40-bit, AS=16-bit ASID, TBI0=1, TBI1=1 */
     orr  x0, x0, x1, lsl #32
+    /* AS: without it the CPU takes 8 bits of an ASID, and
+     * `memory::asid_alloc` gives out as many as ID_AA64MMFR0_EL1.ASIDBits says.
+     * It is ignored where those are 8 (Linux `__cpu_setup` always sets it). */
+    /* HA: a CPU that can set the access flag of a page itself does so
+     * (ID_AA64MMFR1_EL1.HAFDBS), as Linux `__cpu_setup` has it. On the others the
+     * first use of a page whose flag was cleared faults
+     * (`AddressSpace::serve_present_leaf`). */
+    mrs  x1, id_aa64mmfr1_el1
+    ubfx x1, x1, #0, #4
+    cbz  x1, 77f
+    orr  x0, x0, #(1 << 39)
+77:
     msr  tcr_el1, x0
     isb
 
@@ -696,6 +708,11 @@ _start:
     
     ic   ialluis
     dsb  sy
+    isb
+
+    /* Whatever ran before may have left translations (Linux `__cpu_setup`). */
+    tlbi vmalle1
+    dsb  nsh
     isb
 
     /* Enable MMU */

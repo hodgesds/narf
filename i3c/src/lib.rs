@@ -479,4 +479,34 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("i3c", smoke_i3c_enter_daa_returns_devices);
+
+    /// A master whose driver registers it from its own domain is found, used
+    /// and dropped by a system call.
+    fn smoke_i3c_master_of_a_driver() -> TestResult {
+        use narf_lib::id::DomainId;
+        use narf_scheduler::domain_scope::BuiltinDomainScope;
+        let known = registry::list().len();
+        {
+            let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+            registry::register(narf_lib::sync::shared_arc(MockI3c {
+                transfers: IrqSafeSpinLock::new(Vec::new()),
+                last_ccc: IrqSafeSpinLock::new(None),
+            }));
+        }
+        let _task = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        let Some(bus) = registry::list().pop() else {
+            return TestResult::Fail("the master is not there");
+        };
+        let devices = narf_scheduler::block_on_spin(bus.enter_daa());
+        if !registry::unregister(&bus) || registry::list().len() != known {
+            return TestResult::Fail("the master was not withdrawn");
+        }
+        // This drops the last reference.
+        if narf_memory::is_shared(&*bus) && devices.is_ok_and(|devices| devices.len() == 1) {
+            TestResult::Pass
+        } else {
+            TestResult::Fail("a system call cannot use the driver's master")
+        }
+    }
+    kernel_test_in!("i3c", smoke_i3c_master_of_a_driver);
 }

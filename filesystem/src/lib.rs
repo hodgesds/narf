@@ -130,6 +130,8 @@ pub mod ioctl_domain;
 pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
+pub mod net_owner;
+mod node_stat;
 pub mod ntty;
 pub mod overlay_access;
 pub mod overlay_redirect;
@@ -141,6 +143,7 @@ pub mod pipe_buffer;
 /// Sleepable pipe ownership and lockless readiness snapshots.
 pub mod pipe_queue;
 pub mod posix_acl;
+mod proactive_reclaim;
 pub mod procfs;
 pub mod propagation;
 mod pstore;
@@ -153,6 +156,7 @@ pub mod rw_refusal;
 pub mod scsi_generic;
 pub mod scsi_ioctl;
 pub mod securityfs;
+pub mod show_mem;
 pub mod simple_xattr;
 pub mod super_active;
 pub mod super_magic;
@@ -217,8 +221,8 @@ pub use fileattr::{FileAttr, FS_COMMON_FL};
 pub use fs_registry::{
     lookup_fstype, register_block_fstype, register_block_fstype_alias_ctx,
     register_block_fstype_ctx, register_fs_type, register_fstype, registered_fstypes,
-    try_register_fs_type, unregister_fs_type_if, FileSystemType, FsBuilder, FsInit, MountOwner,
-    MountRequest,
+    try_register_fs_type, unregister_fs_type_if, FileSystemType, FsBuilder, FsInit, MadeIn,
+    MountOwner, MountRequest,
 };
 pub use fuse::{
     FuseInHeader, FuseInitFlag, FuseInitIn, FuseInitOut, FuseOpcode, FuseOutHeader,
@@ -266,6 +270,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
+use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use narf_block::BlockError;
@@ -1007,6 +1012,9 @@ pub enum FsError {
     /// Maps to Linux `EFBIG`, distinct from a range the caller got wrong
     /// (`EINVAL`).
     FileTooLarge,
+    /// A message is longer than the device can pass on in one piece. Maps to
+    /// Linux `EMSGSIZE`.
+    MessageTooLong,
     /// A caller-supplied list or record is longer than the interface accepts.
     /// Maps to Linux `E2BIG` (7 on every architecture,
     /// `include/uapi/asm-generic/errno-base.h`).
@@ -1220,6 +1228,9 @@ pub enum FsError {
     /// Somebody ended the connection from outside it (`fuse_conn_abort_write`).
     /// Linux returns `-ECONNABORTED`. Maps to `ECONNABORTED`.
     ConnectionAborted,
+    /// The other end reset the connection that a socket reads or writes
+    /// (`tcp_reset`). Maps to `ECONNRESET`.
+    ConnectionReset,
     /// An address the device cannot take: a slave that refuses the bond's
     /// (`bond_enslave`). Linux returns `-EADDRNOTAVAIL`. Maps to
     /// `EADDRNOTAVAIL`.
@@ -1310,6 +1321,52 @@ impl core::fmt::Debug for MmapBacking {
     }
 }
 
+/// The object of a device that a `MAP_SHARED` mapping shows, which gives out its
+/// pages one fault at a time and can take them back ([`FileOps::mmap_object`]):
+/// a driver's `vma->vm_ops` with a `fault`.
+pub struct MmapObject {
+    /// The object as a file of its own, in which it lies at the offsets that it
+    /// has in the mapped file. [`FileOps::mmap_fault_async`] of it serves the
+    /// faults, and its [`FileOps::mmap_backing_identity`] is what
+    /// [`mmap_relocation::unmap`] takes. The mapping holds it.
+    pub file: Arc<dyn FileOps>,
+    /// As [`MmapBacking::memory_type`], for all the frames the object may ever
+    /// have.
+    pub memory_type: narf_memory::MemoryType,
+    /// As [`FileOps::mmap_vm_flags`], but `no_split`, which is not supported.
+    pub vm_flags: MmapVmFlags,
+}
+
+impl core::fmt::Debug for MmapObject {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MmapObject")
+            .field("memory_type", &self.memory_type)
+            .field("vm_flags", &self.vm_flags)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the page faults of a file's mappings may do beyond the one page
+/// ([`FileOps::mmap_fault_policy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MmapFaultPolicy {
+    /// How many pages one fault brings in, a power of two: those of the aligned
+    /// window around it that the mapping and the file have.
+    pub around: u64,
+    /// Whether a process may be killed to get memory for the page. If not, a
+    /// fault that finds none waits for reclaim and is tried again.
+    pub kill: bool,
+}
+
+impl Default for MmapFaultPolicy {
+    fn default() -> Self {
+        Self {
+            around: 1,
+            kill: true,
+        }
+    }
+}
+
 /// A driver `f_op->mmap` that clears `VM_MAYWRITE | VM_MAYEXEC` on a
 /// `MAP_PRIVATE` VMA and `remap_pfn_range`s its own pages into it
 /// (`VM_PFNMAP | VM_DONTEXPAND`), as `xe_oa_mmap` does for the OA buffer.
@@ -1351,6 +1408,10 @@ pub struct MmapVmFlags {
     /// `can_madv_lru_vma`, `EINVAL`), and no growth by `mremap`
     /// (`mm/mremap.c::check_prep_vma`, as [`Self::dont_expand`]).
     pub pfn_map: bool,
+    /// Not a flag of `vm_flags`: [`FileOps::chooses_mmap_address`] of the file, for any
+    /// kind of mapping. `mremap` does not move it together with others (`EFAULT`,
+    /// `mm/mremap.c::vma_multi_allowed`).
+    pub own_address: bool,
 }
 
 impl MmapVmFlags {
@@ -1444,23 +1505,42 @@ pub trait UserIo {
 /// [`MessageOps::write_message`].
 pub type MessageFetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), FsError> + 'a;
 
+/// Whether the waiter `id` of [`FileOps::arm_readiness_persistent`] is a
+/// subscription of `O_ASYNC`. A file that keeps a list for signals alone
+/// (`struct fasync_struct`) tells those from poll and epoll waiters by it.
+#[must_use]
+pub const fn is_fasync_waiter_id(id: u64) -> bool {
+    // Task waiters have small ids, and epoll bit 63.
+    id >> 62 == 1
+}
+
+/// Puts the part of a message that begins at an offset into the caller's
+/// buffer, for [`MessageOps::read_message`].
+pub type MessageCopy<'a> = dyn FnMut(usize, &[u8]) -> Result<(), FsError> + 'a;
+
 /// `read(2)` and `write(2)` of a device that passes whole messages, one in each
 /// call, like `/dev/fuse`. The syscall layer cuts nothing up on the way and
 /// fills no buffer for a message longer than the next one.
 pub trait MessageOps {
     /// Give the next message of at most `max` bytes, the length of the caller's
-    /// buffer, to `copy`, which puts it there, and return its length.
+    /// buffer, to `copy`, whole or in parts, and return its length.
     /// `WouldBlock` has a blocking caller wait for `POLL_IN` or `POLL_HUP`.
-    fn read_message(
-        &self,
-        max: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
-    ) -> Result<usize, FsError>;
+    fn read_message(&self, max: usize, copy: &mut MessageCopy<'_>) -> Result<usize, FsError>;
 
     /// Take a message of `len` bytes whole, or refuse it. `fetch` copies the
     /// part of it that begins at its first argument. A device looks at the front
     /// before it finds room for the rest.
     fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError>;
+
+    /// [`Self::write_message`] for a `writev(2)`, whose buffers have the lengths
+    /// `parts`. Few devices care how the caller laid the message out.
+    fn write_message_parts(
+        &self,
+        parts: &[usize],
+        fetch: &mut MessageFetch<'_>,
+    ) -> Result<usize, FsError> {
+        self.write_message(parts.iter().sum(), fetch)
+    }
 }
 
 /// Fault-contained userspace access for device ioctls, including nested
@@ -1479,6 +1559,11 @@ pub trait IoctlContext: Sync {
         Err(FsError::Unsupported)
     }
     fn nonblocking(&self) -> bool;
+    /// Linux `in_compat_syscall()`: the caller has the layouts of the 32-bit
+    /// ABI, for a driver that tells them apart by the number of the request.
+    fn in_compat_syscall(&self) -> bool {
+        false
+    }
     /// Linux `file->f_mode & FMODE_WRITE` for the descriptor the ioctl
     /// arrived on (e.g. `ptp_ioctl` refuses EXTTS / PEROUT / PPS / pin
     /// changes on a read-only fd with -EACCES). Fail-closed default.
@@ -1532,6 +1617,17 @@ pub trait IoctlContext: Sync {
     fn net_ns(&self) -> Option<Arc<dyn NetNs>> {
         None
     }
+    /// The network namespace that the network layer calls `id`. `None` when
+    /// there is none.
+    fn net_ns_by_id(&self, _id: u64) -> Option<Arc<dyn NetNs>> {
+        None
+    }
+    /// Linux `open_related_ns(&net->ns, get_net_ns)`: a new descriptor, with
+    /// `O_CLOEXEC`, of the network namespace that the network layer calls
+    /// `id`. Who may have it is the driver's question.
+    fn install_net_ns(&self, _id: u64) -> Result<i32, FsError> {
+        Err(FsError::OperationNotSupported)
+    }
     /// Linux `inode_owner_or_capable(idmap, inode)` for an inode owned by
     /// `uid`/`gid`: the caller's fsuid owns it, or it holds `CAP_FOWNER`
     /// over it. Fail-closed default.
@@ -1573,6 +1669,12 @@ pub trait IoctlContext: Sync {
     /// address space, so a driver can tell whether the caller may re-collect
     /// a range another process registered. `None` without one.
     fn address_space_identity(&self) -> Option<u64> {
+        None
+    }
+    /// The first address in `[start, end)` where the calling process has
+    /// anything mapped (Linux `drm_gpusvm_find_vma_start`). The default has no
+    /// address space.
+    fn next_mapped(&self, _start: u64, _end: u64) -> Option<u64> {
         None
     }
     /// Linux `mmgrab(current->mm)` for a driver that mirrors the calling
@@ -2161,6 +2263,18 @@ pub struct WriteOptions {
 pub const SYNC_IO_MAX: usize = 64;
 
 pub trait FileOps: Send + Sync {
+    /// Whether what it says goes by the PID namespace of its proc filesystem
+    /// ([`procfs::view`]).
+    fn shows_processes(&self) -> bool {
+        false
+    }
+
+    /// Whether the filesystem has charged a memory cgroup for the inode by itself. If not,
+    /// who looks the file up pays for this object while a name of it is cached.
+    fn inode_is_charged(&self) -> bool {
+        false
+    }
+
     /// This file without the ID mapping of the mount it was reached through
     /// ([`idmap`]); `None` where there is none.
     fn unmapped(&self) -> Option<Arc<dyn FileOps>> {
@@ -2469,11 +2583,11 @@ pub trait FileOps: Send + Sync {
         (0, 0)
     }
 
-    /// Whether the calling task gets what the mode gives the owner although it
-    /// is not the owner (`net_ctl_permissions`: CAP_NET_ADMIN over the
-    /// namespace that a `net.*` sysctl belongs to).
-    fn grants_owner_mode(&self) -> bool {
-        false
+    /// Whether the calling task may read and write the file, where it has a check
+    /// of its own (`inode_operations::permission`) in place of its owners, mode and
+    /// ACL, which no CAP_DAC_OVERRIDE passes over: a sysctl (`proc_sys_permission`).
+    fn permission(&self, _read: bool, _write: bool) -> Option<bool> {
+        None
     }
 
     /// Update `st_uid` / `st_gid`. Default returns Unsupported;
@@ -2785,6 +2899,13 @@ pub trait FileOps: Send + Sync {
         self.poll_readiness()
     }
 
+    /// [`Self::poll_readiness_at`] for a caller that waits for `interest`
+    /// (Linux `poll_requested_events`), errors and hangups always among them. A
+    /// file whose answer depends on what is asked for overrides it.
+    fn poll_readiness_for(&self, offset: u64, _interest: u32) -> u32 {
+        self.poll_readiness_at(offset)
+    }
+
     /// The durable per-descriptor readiness cell backing blocking `poll`/
     /// `epoll` waits, if this file has one.
     ///
@@ -2929,6 +3050,14 @@ pub trait FileOps: Send + Sync {
     /// [`Self::with_readiness`]; composite / behind-a-lock files override.
     fn disarm_readiness(&self, task_id: u64) -> bool {
         self.with_readiness(&mut |cell| cell.disarm(task_id))
+    }
+
+    /// Whether `O_ASYNC` makes the process that sets it the one that gets the
+    /// signal, if the file has no owner yet. The `fasync` of some devices does
+    /// (`__f_setown` without `force`); for any other file `F_SETOWN` has to come
+    /// first.
+    fn fasync_sets_owner(&self) -> bool {
+        false
     }
 
     /// Acknowledge readiness after `poll` or an event multiplexer has actually
@@ -3173,6 +3302,16 @@ pub trait FileOps: Send + Sync {
         self.mmap_backing(offset, len)
     }
 
+    /// `Some` for a `MAP_SHARED` `mmap` of `len` bytes at `offset` that shows an
+    /// object which gives out its pages with the faults: the driver's `f_op->mmap`
+    /// setting a `vm_ops->fault`. The syscall layer asks this before
+    /// [`Self::mmap_shared_backing`], and an error is the one of the `mmap`. The
+    /// default leaves the mapping to that. A wrapper of another file asks that
+    /// file.
+    fn mmap_object(&self, _offset: u64, _len: usize) -> Option<Result<MmapObject, FsError>> {
+        None
+    }
+
     /// `Some` selects a read-only private PFN mapping for a `MAP_PRIVATE`
     /// request that passed [`Self::validate_mmap`]: the frames and lifetime
     /// of [`Self::mmap_backing`] are aliased read-only (never copied through
@@ -3193,9 +3332,17 @@ pub trait FileOps: Send + Sync {
     /// `mmap`, and the mapping keeps the answer across moves. A private PFN
     /// mapping takes `dont_copy` from [`PrivatePfnMap::dont_copy`] and is
     /// always `VM_DONTEXPAND | VM_DONTDUMP`, as `remap_pfn_range` makes it.
-    /// The default sets nothing.
+    /// A file that gives out its pages with the faults ([`Self::supports_mmap_fault`])
+    /// and has no [`Self::mmap_object`] is asked too. The default sets nothing.
     fn mmap_vm_flags(&self, _offset: u64) -> MmapVmFlags {
         MmapVmFlags::default()
+    }
+
+    /// Whether Linux's `f_op->get_unmapped_area` for the file is one of its own: not that
+    /// of tmpfs or hugetlbfs, and not `thp_get_unmapped_area`. BPF maps, ramfs and the DRM
+    /// devices with `DRM_GEM_FOPS` have one.
+    fn chooses_mmap_address(&self) -> bool {
+        false
     }
 
     /// Called after shared device PTEs and their lifetime owner are published,
@@ -3206,6 +3353,12 @@ pub trait FileOps: Send + Sync {
     /// retired via narf_memory::free_frame. Such backing supports independent
     /// user-page pins; device/PFN mappings must retain the false default.
     fn mmap_is_ram(&self) -> bool {
+        false
+    }
+
+    /// True only when mmap_frames/mmap_fault return ordinary allocator RAM that belongs to
+    /// the BPF domain: the mapping can be read for another process, but not pinned.
+    fn mmap_is_bpf_ram(&self) -> bool {
         false
     }
 
@@ -3368,6 +3521,11 @@ pub trait FileOps: Send + Sync {
     /// VMA.
     fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {
         Box::pin(async move { self.mmap_fault(offset) })
+    }
+
+    /// What a fault that [`Self::mmap_fault_async`] serves may do beyond its page.
+    fn mmap_fault_policy(&self) -> MmapFaultPolicy {
+        MmapFaultPolicy::default()
     }
 
     /// Legacy immediate form of [`FileOps::mmap_fault_async`].
@@ -4030,6 +4188,17 @@ pub enum ModeCheck {
 /// in-memory map; Stage 4 backing-store directories will need an
 /// async variant — `lookup_async` will land alongside virtiofs.
 pub trait DirOps: Send + Sync {
+    /// Whether what it has goes by the PID namespace of its proc filesystem
+    /// ([`procfs::view`]).
+    fn shows_processes(&self) -> bool {
+        false
+    }
+
+    /// [`FileOps::inode_is_charged`] for a directory.
+    fn inode_is_charged(&self) -> bool {
+        false
+    }
+
     /// Whether the filesystem lets the calling task use it at all, whatever
     /// the mode and the capabilities say (`fuse_allow_current_process`; only
     /// FUSE has such a rule). The VFS asks ahead of every other permission
@@ -4765,6 +4934,24 @@ pub trait DirOps: Send + Sync {
         Box::pin(async move { Err(FsError::Unsupported) })
     }
 
+    /// [`Self::rename_to`] with `RENAME_WHITEOUT`: in the same step `old_name`
+    /// becomes a character device 0/0 (`WHITEOUT_DEV`) with mode 0 of the
+    /// user and group `owner`. Nobody finds the name missing in between, and
+    /// where it cannot be made nothing is renamed. With `noreplace` an
+    /// existing `new_name` is refused, as with `RENAME_NOREPLACE`.
+    ///
+    /// The default answers `Unsupported` (`EINVAL`).
+    fn rename_whiteout<'a>(
+        &'a self,
+        _old_name: &'a str,
+        _new_dir: &'a dyn DirOps,
+        _new_name: &'a str,
+        _noreplace: bool,
+        _owner: (u32, u32),
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move { Err(FsError::Unsupported) })
+    }
+
     /// Hard-link the entry `old_name` under `new_name` within this
     /// directory, aliasing the same backing node. Same-parent only —
     /// the same restriction `rename` carries, for the same reason (a
@@ -4839,6 +5026,11 @@ pub trait DirOps: Send + Sync {
     /// tmpfs/memfs overrides to `true`.
     fn supports_tmpfile(&self) -> bool {
         false
+    }
+
+    /// This directory, if it is one of devtmpfs, for a rename to it.
+    fn devtmpfs_dir(&self) -> Option<Arc<devfs::DynamicDirectory>> {
+        None
     }
 
     /// Whether [`DirOps::rename_to`] here takes `RENAME_EXCHANGE`. An overlay
@@ -4940,16 +5132,26 @@ pub trait DirOps: Send + Sync {
 
 /// [`FsInstance::inode_identity`] of the filesystems whose nodes are global, so
 /// that every mount shows the same ones. No object has such an address.
-/// LINUX-GAP: proc is one superblock for each PID namespace, and sysfs one for
-/// each network namespace.
+/// LINUX-GAP: proc is one superblock for each PID namespace.
 pub mod shared_inodes {
     pub const DEVTMPFS: usize = 1;
+    /// Of the initial network namespace. Every other one's has inodes of its own.
     pub const SYSFS: usize = 2;
     pub const PROC: usize = 3;
     pub const CGROUP2: usize = 4;
     pub const DEBUGFS: usize = 5;
     pub const SECURITYFS: usize = 6;
     pub const MQUEUE: usize = 7;
+    pub const TRACEFS: usize = 8;
+}
+
+/// What the filesystems of types with one superblock say
+/// ([`FsInstance::superblock_identity`]) whose mounts are objects of their own here.
+pub(crate) mod single_superblock {
+    pub const EFIVARFS: (usize, u64) = (0, 1);
+    pub const PSTORE: (usize, u64) = (0, 2);
+    pub const CONFIGFS: (usize, u64) = (0, 3);
+    pub const FUSECTL: (usize, u64) = (0, 4);
 }
 
 /// One mounted filesystem.
@@ -5004,6 +5206,14 @@ pub trait FsInstance: Send + Sync + 'static {
     /// that `self` keeps from being used again, or one of those numbers.
     fn inode_identity(&self) -> usize {
         self.backing_identity()
+    }
+
+    /// What tells the superblock from others (`sget_fc`): filesystem objects that say
+    /// the same are one on Linux. Differs from [`Self::inode_identity`] for a type with
+    /// several superblocks that show the same inodes, or with one that is several
+    /// objects here.
+    fn superblock_identity(&self) -> (usize, u64) {
+        (self.inode_identity(), 0)
     }
 
     /// Whether every mount of this filesystem is read-only regardless of the
@@ -8496,6 +8706,8 @@ pub struct Mount {
     /// This mount's active reference on its superblock (`s_active`): the
     /// last one to go syncs the filesystem (see [`super_active`]).
     active: Arc<super_active::SuperActive>,
+    /// `mnt_cache` is SLAB_ACCOUNT.
+    _memory: narf_memory::KernelCharge,
 }
 
 /// Every `MNT_*` bit that has ever been set on any mount, OR-ed together.
@@ -8738,7 +8950,7 @@ pub mod sb_flags {
     pub fn update(fs: &Arc<dyn crate::FsInstance>, flags: u64, mask: u64) {
         let fs = &superblock(fs);
         let k = key(fs);
-        let mut table = TABLE.lock();
+        let mut table = narf_lib::sync::lock_with_spare(|| TABLE.lock(), 1);
         table.retain(|(w, _)| w.strong_count() > 0);
         let next = match table.iter_mut().find(|(w, _)| w.as_ptr() as *const () == k) {
             Some((_, current)) => {
@@ -8810,16 +9022,29 @@ impl Mount {
     /// Linux's `__mnt_is_readonly` (`mnt_flags & MNT_READONLY ||
     /// sb_rdonly(mnt->mnt_sb)`).
     pub fn effective_flags(&self) -> u64 {
-        let flags = self.flags();
-        if sb_flags::of(&self.fs) & sb_flags::RDONLY != 0 {
-            flags | mnt_flags::READONLY
-        } else {
-            flags
-        }
+        flags_with_superblock(self.flags(), &self.fs)
+    }
+}
+
+/// `flags`, those of a mount of `fs`, and [`mnt_flags::READONLY`] when its
+/// superblock is read-only.
+fn flags_with_superblock(flags: u64, fs: &Arc<dyn FsInstance>) -> u64 {
+    if sb_flags::of(fs) & sb_flags::RDONLY != 0 {
+        flags | mnt_flags::READONLY
+    } else {
+        flags
     }
 }
 
 impl Mount {
+    const BYTES: u64 = core::mem::size_of::<Self>() as u64;
+
+    /// The charge of a new one. Mounts are copied with the table locked, so whoever has them
+    /// made has room for them made before ([`narf_memory::kmem::charge_first`]).
+    fn charge() -> narf_memory::KernelCharge {
+        narf_memory::KernelCharge::current_anyway(Self::BYTES)
+    }
+
     /// This mount attached again at `path`, as `pivot_root` reattaches the
     /// old root's tree: same filesystem, root dentry, `MNT_*` flags, peer
     /// group and source, under a new mount id. It is on what is at `path`, so
@@ -8849,6 +9074,7 @@ impl Mount {
             // is a new attachment over the same filesystem.
             module_pins: self.module_pins.clone(),
             active: Arc::clone(&self.active),
+            _memory: Self::charge(),
         }
     }
 
@@ -8975,21 +9201,19 @@ impl MountLink {
         self.active.sb_flags() & sb_flags::RDONLY == 0
     }
 
-    fn from_mount(mount: &Mount) -> Self {
-        Self {
-            id: mount.id,
-            fs: Arc::clone(&mount.fs),
-            root: mount.root.clone(),
-            mountpoint: mount.mountpoint.clone(),
-            parent: mount.parent,
-            active: Arc::clone(&mount.active),
-            path: mount.path.clone(),
-            flags: mount.flags(),
-            root_is_file: mount
-                .fs
-                .root_file()
-                .is_some_and(|file| file.stat().mode.file_type != FileType::Dir),
+    /// The mount that `pick` picks from the routing table of `registry`, picked
+    /// again if it goes away before it is referenced (`legitimize_mnt`).
+    fn look_up(
+        registry: &VfsRegistry,
+        pick: impl Fn(&[MountLookup]) -> Option<&MountLookup>,
+    ) -> Option<Self> {
+        for _ in 0..LOOKUP_TRIES {
+            let mount = registry.with_lookup(|mounts| pick(mounts).map(MountLookup::pin))?;
+            if let Some(link) = mount.link() {
+                return Some(link);
+            }
         }
+        None
     }
 }
 
@@ -9037,6 +9261,13 @@ pub type MountInfoRow = (
     propagation::PropagationInfo,
 );
 
+/// Tries of a lookup whose mount goes away under it. A detach can retire the
+/// mount after a reader has found it in the old routing table and before its
+/// weak references are upgraded. That is Linux's `legitimize_mnt` failure case:
+/// look in the table that is there by then, which may show a mount that was
+/// under it.
+const LOOKUP_TRIES: usize = 3;
+
 fn mountinfo_rows(mounts: &[Mount]) -> Vec<MountInfoRow> {
     mountinfo_rows_of(&mounts.iter().collect::<Vec<_>>(), "/")
 }
@@ -9076,13 +9307,6 @@ fn mountinfo_rows_of(mounts: &[&Mount], root: &str) -> Vec<MountInfoRow> {
         .collect()
 }
 
-/// The flags of the mount that covers `abs`, by the same rule
-/// `single_mount_lookup_resolution` uses — so the answer always describes the
-/// mount a path operation on `abs` would actually reach.
-fn mount_flags_for(mounts: &[Mount], abs: &str) -> Option<u64> {
-    covering_mount(mounts, abs).map(Mount::effective_flags)
-}
-
 /// The mount a path walk on `abs` reaches: the LATEST attachment at `abs` or
 /// at one of its ancestors.
 ///
@@ -9092,8 +9316,7 @@ fn mount_flags_for(mounts: &[Mount], abs: &str) -> Option<u64> {
 /// on top of an earlier one: deeper, it was mounted inside it; at the same
 /// path, it is stacked on it; shallower, it was mounted over a directory
 /// above it and covers it, together with everything else attached below
-/// that directory before it. Shared by `mount_flags_for` /
-/// `mount_group_id_for`.
+/// that directory before it.
 fn covering_mount<'a>(mounts: &'a [Mount], abs: &str) -> Option<&'a Mount> {
     covering_index(mounts, abs).map(|index| &mounts[index])
 }
@@ -9103,10 +9326,6 @@ fn covering_index(mounts: &[Mount], abs: &str) -> Option<usize> {
     mounts
         .iter()
         .rposition(|mount| mount_covers_path(&mount.path, abs))
-}
-
-fn mount_group_id_for(mounts: &[Mount], abs: &str) -> Option<u64> {
-    covering_mount(mounts, abs).map(|mount| mount.group_id())
 }
 
 #[inline]
@@ -9135,31 +9354,41 @@ fn mount_covers_path(mount_path: &str, abs: &str) -> bool {
 /// bound file's type. A mount that was there before the one that `dir`
 /// is on is covered by that. `dir` may carry a trailing slash; `/` names
 /// the root.
-fn child_mount_entries(mounts: &[Mount], dir: &str) -> Vec<(String, FileType)> {
+fn child_mount_entries(registry: &VfsRegistry, dir: &str) -> Vec<(String, FileType)> {
     let base = dir.trim_end_matches('/');
+    let children = registry.collect_mounts(|mounts, children| {
+        let dir = if base.is_empty() { "/" } else { base };
+        let on = mounts
+            .iter()
+            .rposition(|mount| mount_covers_path(&mount.path, dir))
+            .unwrap_or(0);
+        for mount in &mounts[on..] {
+            let Some(rest) = mount.path.strip_prefix(base) else {
+                continue;
+            };
+            // `rest` is "" for the mount at `dir` itself and "/name" for a
+            // child (of "/" too, where `base` is "" and strips nothing).
+            let name = match rest.strip_prefix('/') {
+                Some(name) if !name.is_empty() && !name.contains('/') => name,
+                _ => continue,
+            };
+            children.extend(mount.fs.upgrade().map(|fs| (String::from(name), fs)));
+        }
+    });
     // Sorted by name, and a later (topmost) attachment overwrites an
     // earlier one at the same path.
-    let mut by_name: alloc::collections::BTreeMap<String, FileType> =
-        alloc::collections::BTreeMap::new();
-    let on = covering_index(mounts, if base.is_empty() { "/" } else { base }).unwrap_or(0);
-    for mount in &mounts[on..] {
-        let Some(rest) = mount.path.strip_prefix(base) else {
-            continue;
-        };
-        // `rest` is "" for the mount at `dir` itself and "/name" for a
-        // child (of "/" too, where `base` is "" and strips nothing).
-        let name = match rest.strip_prefix('/') {
-            Some(name) if !name.is_empty() && !name.contains('/') => name,
-            _ => continue,
-        };
-        let ftype = mount
-            .fs
-            .root_file()
-            .map(|file| file.stat().mode.file_type)
-            .unwrap_or(FileType::Dir);
-        by_name.insert(String::from(name), ftype);
-    }
-    by_name.into_iter().collect()
+    let by_name: alloc::collections::BTreeMap<String, Arc<dyn FsInstance>> =
+        children.into_iter().collect();
+    by_name
+        .into_iter()
+        .map(|(name, fs)| {
+            let ftype = fs
+                .root_file()
+                .map(|file| file.stat().mode.file_type)
+                .unwrap_or(FileType::Dir);
+            (name, ftype)
+        })
+        .collect()
 }
 
 /// `do_move_mount`: detach the topmost mount at `source` together with every
@@ -9217,6 +9446,9 @@ enum Placement {
     /// propagated copy — goes on top. It is appended, and covers whatever was
     /// mounted at or below its mountpoint before it (see [`covering_mount`]).
     OnTop,
+    /// `do_add_mount`: `mount(2)` of a filesystem goes on top, but not on the root
+    /// of a mount of the same superblock ([`is_same_on_top`]).
+    New,
     /// The kernel's own assembly of the initial tree slots a filesystem in
     /// BENEATH the mounts it already made below the mountpoint: the root at
     /// `/` after /dev, /proc and /sys, the installed root at /mnt after its
@@ -9230,7 +9462,7 @@ enum Placement {
 /// [`Placement::Beneath`] is after the mounts already at that path (it is
 /// still stacked on them) and before the first later one below it.
 fn attach_index(mounts: &[Mount], path: &str, placement: Placement) -> usize {
-    if placement == Placement::OnTop {
+    if placement != Placement::Beneath {
         return mounts.len();
     }
     let stacked = mounts
@@ -9241,6 +9473,17 @@ fn attach_index(mounts: &[Mount], path: &str, placement: Placement) -> usize {
         .iter()
         .position(|m| path_is_proper_descendant(&m.path, path))
         .map_or(mounts.len(), |offset| stacked + offset)
+}
+
+/// Whether the mount on top at `path` shows the superblock of `fs`, "the same
+/// filesystem on the same mount point". A mount that the kernel made before init
+/// (one without a [`Mount::devname`]) does not count: an init that mounts /sys itself
+/// finds nothing there on Linux.
+fn is_same_on_top(mounts: &[Mount], path: &str, fs: &dyn FsInstance) -> bool {
+    let superblock = fs.superblock_identity();
+    covering_mount(mounts, path).is_some_and(|top| {
+        top.path == path && top.devname.is_some() && top.fs.superblock_identity() == superblock
+    })
 }
 
 #[inline]
@@ -9392,13 +9635,17 @@ impl WeakMountView {
 /// The authoritative [`Mount`] keeps the propagation state and the unmount
 /// capability, and shares its flags for a [`MountView`]. Keeping the read copy
 /// this small also makes it impossible for a reader to mutate mount
-/// topology without taking [`VfsRegistry::inner`].
+/// topology without taking [`VfsRegistry::table`].
 #[derive(Clone)]
 struct MountLookup {
     path: ArenaString,
     fs: Weak<dyn FsInstance>,
     root: Weak<Dentry>,
+    mountpoint: Option<Weak<Dentry>>,
+    parent: Option<u64>,
     id: u64,
+    /// [`Mount::group_id`].
+    group: u64,
     devname: Option<Arc<str>>,
     active: Weak<super_active::SuperActive>,
     flags: Arc<core::sync::atomic::AtomicU64>,
@@ -9406,6 +9653,88 @@ struct MountLookup {
 
 struct MountLookupTable {
     mounts: TcbVec<MountLookup>,
+}
+
+/// What a [`MountLookup`] says, with a reference on what it points to: `None`
+/// where that is gone. Made in the read section, and used and dropped outside
+/// of it, as one of these may be the last reference by then.
+struct PinnedMount {
+    path: String,
+    fs: Option<Arc<dyn FsInstance>>,
+    root: Option<Arc<Dentry>>,
+    /// The outer `None` is a mountpoint that is gone, with its mount.
+    mountpoint: Option<Option<Arc<Dentry>>>,
+    parent: Option<u64>,
+    id: u64,
+    active: Option<Arc<super_active::SuperActive>>,
+    flags: u64,
+}
+
+impl PinnedMount {
+    /// `None` when the mount went away.
+    fn link(self) -> Option<MountLink> {
+        let fs = self.fs?;
+        let root_is_file = fs
+            .root_file()
+            .is_some_and(|file| file.stat().mode.file_type != FileType::Dir);
+        Some(MountLink {
+            id: self.id,
+            fs,
+            root: self.root?,
+            mountpoint: self.mountpoint?,
+            parent: self.parent,
+            active: self.active?,
+            path: self.path,
+            flags: self.flags,
+            root_is_file,
+        })
+    }
+}
+
+impl MountLookup {
+    fn pin(&self) -> PinnedMount {
+        PinnedMount {
+            path: String::from(self.path.as_str()),
+            fs: self.fs.upgrade(),
+            root: self.root.upgrade(),
+            mountpoint: match &self.mountpoint {
+                Some(mountpoint) => mountpoint.upgrade().map(Some),
+                None => Some(None),
+            },
+            parent: self.parent,
+            id: self.id,
+            active: self.active.upgrade(),
+            flags: self.flags(),
+        }
+    }
+
+    /// [`Mount::flags`].
+    fn flags(&self) -> u64 {
+        self.flags.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether `dentry` is the recorded mountpoint. Pointer identity (the
+    /// `Arc::ptr_eq` rule for a borrowed dentry): two dentries for the same path
+    /// spelling are different directories after a rename or a re-create.
+    fn is_at(&self, dentry: &Dentry) -> bool {
+        self.mountpoint
+            .as_ref()
+            .is_some_and(|mountpoint| core::ptr::eq(mountpoint.as_ptr(), dentry))
+    }
+}
+
+/// The mountpoint dentries a reader of the routing table looked at. Each may be
+/// the last reference once its mount is detached, so they are let go of with
+/// this, which is made before the read section and outlives it.
+#[derive(Default)]
+struct MountpointPins(core::cell::RefCell<Vec<Arc<Dentry>>>);
+
+impl MountpointPins {
+    fn of(&self, mount: &MountLookup) -> Option<Arc<Dentry>> {
+        let mountpoint = mount.mountpoint.as_ref()?.upgrade()?;
+        self.0.borrow_mut().push(Arc::clone(&mountpoint));
+        Some(mountpoint)
+    }
 }
 
 struct MountResolution {
@@ -9426,7 +9755,10 @@ impl MountLookupTable {
                     path: ArenaString::copy_from_str(&mount.path),
                     fs: Arc::downgrade(&mount.fs),
                     root: Arc::downgrade(&mount.root),
+                    mountpoint: mount.mountpoint.as_ref().map(Arc::downgrade),
+                    parent: mount.parent,
                     id: mount.id,
+                    group: mount.group_id(),
                     devname: mount.devname.clone(),
                     active: Arc::downgrade(&mount.active),
                     flags: Arc::clone(&mount.flags),
@@ -9481,18 +9813,22 @@ fn single_mount_lookup_resolution(mounts: &[MountLookup], abs: &str) -> Option<M
 
 /// Global VFS mount registry. Writers serialize through the authoritative
 /// table and publish an immutable routing snapshot. Pathname readers use QSBR
-/// and never acquire the writer's IRQ-safe lock.
+/// and never take the writer's lock.
 #[derive(Debug)]
 pub struct VfsRegistry {
-    inner: IrqSafeSpinLock<TcbVec<Mount>>,
+    /// The mounts in attachment order, behind a lock that sleeps, like the
+    /// `namespace_sem` of Linux: `fs.mount-max` lets a namespace have 100000,
+    /// and what changes or lists them allocates by their number. Taken with
+    /// [`Self::table`], after [`propagation::topology`] where both are.
+    inner: SharedMutex<TcbVec<Mount>>,
     lookup: RcuAtomic<MountLookupTable>,
     mountinfo_generation: core::sync::atomic::AtomicU64,
     /// Old roots [`VfsRegistry::attach_old_root`] reattached, while their
     /// attachment is still mounted. Always taken after `inner`.
-    pivots: IrqSafeSpinLock<TcbVec<PivotedRoot>>,
+    pivots: SharedMutex<TcbVec<PivotedRoot>>,
     /// Where the root of the namespace is ([`VfsRegistry::namespace_root`]),
-    /// empty for `/`. Always taken after `inner`.
-    root: IrqSafeSpinLock<ArenaString>,
+    /// `None` for `/`. Always taken after `inner`.
+    root: IrqSafeSpinLock<Option<Arc<str>>>,
     /// Whether a task has been in the namespace ([`VfsRegistry::entered`]).
     entered: core::sync::atomic::AtomicBool,
     /// The id of the user namespace that the mount namespace belongs to
@@ -9524,11 +9860,11 @@ struct PivotedRoot {
 }
 
 static REGISTRY: VfsRegistry = VfsRegistry {
-    inner: IrqSafeSpinLock::new(TcbVec::new()),
+    inner: SharedMutex::new(TcbVec::new()),
     lookup: RcuAtomic::null(),
     mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
-    pivots: IrqSafeSpinLock::new(TcbVec::new()),
-    root: IrqSafeSpinLock::new(ArenaString::new()),
+    pivots: SharedMutex::new(TcbVec::new()),
+    root: IrqSafeSpinLock::new(None),
     entered: core::sync::atomic::AtomicBool::new(true),
     user_ns: 0,
     ns: NS_INIT_ID_MNT,
@@ -9851,6 +10187,12 @@ pub trait NsOwner: Send + Sync + core::fmt::Debug {
     fn ns_id(&self) -> u64 {
         0
     }
+
+    /// The host's user and group id of root in it; the host's root for an id that
+    /// has no mapping (`net_ns_get_ownership`).
+    fn root_ids(&self) -> (u32, u32) {
+        (0, 0)
+    }
 }
 
 impl NsObject for MountNamespace {
@@ -9914,6 +10256,8 @@ pub struct MountNamespace {
     /// The mounts copied from another namespace: theirs, and the copy's id.
     copied: TcbMap<u64, u64>,
     store: MountStore,
+    /// `alloc_mnt_ns` allocates with GFP_KERNEL_ACCOUNT.
+    _memory: narf_memory::KernelCharge,
 }
 
 /// Every private mount namespace still alive, weakly. `sync(2)` and the
@@ -9926,7 +10270,7 @@ static PRIVATE_MOUNT_NS: IrqSafeSpinLock<TcbVec<alloc::sync::Weak<MountNamespace
     IrqSafeSpinLock::new(TcbVec::new());
 
 fn note_private_mount_ns(ns: &Arc<MountNamespace>) {
-    let mut g = PRIVATE_MOUNT_NS.lock();
+    let mut g = narf_lib::sync::lock_with_spare(|| PRIVATE_MOUNT_NS.lock(), 1);
     g.retain(|w| w.strong_count() > 0);
     g.push(Arc::downgrade(ns));
 }
@@ -9939,18 +10283,14 @@ fn note_private_mount_ns(ns: &Arc<MountNamespace>) {
 /// before file-rooted ones, so when a superblock is reachable both ways the
 /// kept entry is the one whose root directory can answer `syncfs`.
 ///
-/// The `Arc`s are cloned out under each table's lock and the locks dropped
-/// before returning, so the caller may block on the filesystems.
+/// The `Arc`s are cloned out in a read section of each table, so the caller may
+/// block on the filesystems.
 pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
-    let mut all: Vec<Arc<dyn FsInstance>> =
-        REGISTRY.inner.lock().iter().map(|m| m.fs.clone()).collect();
-    let private: Vec<Arc<MountNamespace>> = {
-        let mut g = PRIVATE_MOUNT_NS.lock();
-        g.retain(|w| w.strong_count() > 0);
-        g.iter().filter_map(|w| w.upgrade()).collect()
-    };
-    for ns in private {
-        all.extend(ns.store().inner.lock().iter().map(|m| m.fs.clone()));
+    let filesystems = |mount: &MountLookup| mount.fs.upgrade();
+    let mut all: Vec<Arc<dyn FsInstance>> = REGISTRY.each_mount(filesystems);
+    PRIVATE_MOUNT_NS.lock().retain(|w| w.strong_count() > 0);
+    for ns in private_mount_namespaces() {
+        all.append(&mut ns.store().each_mount(filesystems));
     }
     // A lazily detached superblock with files still open is in no table.
     all.extend(super_active::active_filesystems());
@@ -9972,12 +10312,8 @@ pub fn filesystems_on_block_device(name: &str) -> Vec<Arc<dyn FsInstance>> {
 pub fn mount_sources() -> Vec<String> {
     let mut sources = Vec::new();
     let mut collect = |registry: &VfsRegistry| {
-        let mounts: Vec<_> = registry
-            .inner
-            .lock()
-            .iter()
-            .map(|mount| (mount.fs.clone(), mount.devname.clone()))
-            .collect();
+        let mounts =
+            registry.each_mount(|mount| Some((mount.fs.upgrade()?, mount.devname.clone())));
         for (fs, devname) in mounts {
             if let Some(source) = fs
                 .show_devname()
@@ -9990,12 +10326,7 @@ pub fn mount_sources() -> Vec<String> {
         }
     };
     collect(&REGISTRY);
-    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
-        .lock()
-        .iter()
-        .filter_map(|ns| ns.upgrade())
-        .collect();
-    for ns in private {
+    for ns in private_mount_namespaces() {
         collect(ns.store());
     }
     sources
@@ -10008,12 +10339,19 @@ pub fn mount_flags_of(id: u64) -> Option<u64> {
     if let Some(flags) = REGISTRY.flags_of(id) {
         return Some(flags);
     }
-    let private: Vec<Arc<MountNamespace>> = PRIVATE_MOUNT_NS
-        .lock()
+    private_mount_namespaces()
         .iter()
-        .filter_map(|ns| ns.upgrade())
-        .collect();
-    private.iter().find_map(|ns| ns.store().flags_of(id))
+        .find_map(|ns| ns.store().flags_of(id))
+}
+
+/// The mount namespaces besides the initial one. The caller holds no lock when
+/// it lets go of them: one may be the last reference.
+fn private_mount_namespaces() -> Vec<Arc<MountNamespace>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || PRIVATE_MOUNT_NS.lock(),
+        |namespaces| namespaces.len(),
+        |namespaces, live| live.extend(namespaces.iter().filter_map(|ns| ns.upgrade())),
+    )
 }
 
 /// The dedupe rule of [`all_mounted_filesystems`], separated for tests.
@@ -10083,6 +10421,7 @@ pub fn initial_mount_ns() -> Arc<MountNamespace> {
         owner: None,
         copied: TcbMap::new(),
         store: MountStore::Registry,
+        _memory: narf_memory::KernelCharge::NONE,
     });
     ns_tree_add(
         NS_INIT_ID_MNT,
@@ -10105,6 +10444,11 @@ impl MountNamespace {
             MountStore::Owned(v) => v,
             MountStore::Registry => &REGISTRY,
         }
+    }
+
+    /// What a copy of the table takes: whoever has one made has room for it made before.
+    pub fn copy_bytes(&self) -> u64 {
+        self.store().table().len() as u64 * Mount::BYTES
     }
 
     /// `copy_mnt_ns`: a namespace owned by `owner` holding a copy of each of
@@ -10170,6 +10514,7 @@ impl MountNamespace {
                 module_pins: m.module_pins.clone(),
                 // `clone_mnt` takes an `s_active` reference of its own.
                 active: Arc::clone(&m.active),
+                _memory: Mount::charge(),
             })
             .collect();
         let id = alloc_mount_ns_id();
@@ -10181,17 +10526,20 @@ impl MountNamespace {
             owner,
             copied: new_ids,
             store: MountStore::Owned(Box::new(VfsRegistry {
-                inner: IrqSafeSpinLock::new(copied),
+                inner: SharedMutex::new(copied),
                 lookup,
                 mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
                 // The copies have new mount ids, so no earlier pivot's
                 // attachment exists in this table.
-                pivots: IrqSafeSpinLock::new(TcbVec::new()),
-                root: IrqSafeSpinLock::new(ArenaString::new()),
+                pivots: SharedMutex::new(TcbVec::new()),
+                root: IrqSafeSpinLock::new(None),
                 entered: core::sync::atomic::AtomicBool::new(false),
                 user_ns: owner_id,
                 ns: id,
             })),
+            _memory: narf_memory::KernelCharge::current_anyway(
+                (core::mem::size_of::<Self>() + core::mem::size_of::<VfsRegistry>()) as u64,
+            ),
         });
         ns_tree_add(
             id,
@@ -10212,8 +10560,8 @@ impl MountNamespace {
     ) -> Arc<Self> {
         // `copy_mnt_ns` copies under namespace_sem: a mount being attached
         // reaches the copy, one way or the other.
-        let _topology = propagation::TOPOLOGY.lock();
-        let mounts = store.inner.lock();
+        let _topology = propagation::topology();
+        let mounts = store.table();
         let ns = Self::from_mounts(&mounts, source_owner, owner);
         let root = store.root.lock().clone();
         *ns.store().root.lock() = root;
@@ -10423,8 +10771,7 @@ impl MountNamespace {
 
     /// List the mount paths in this namespace.
     pub fn list(&self) -> Vec<String> {
-        let q = self.store().inner.lock();
-        q.iter().map(|m| m.path.clone()).collect()
+        self.store().list()
     }
 
     /// List `(mount_path, fs_name)` for every mount. Used by
@@ -10432,33 +10779,27 @@ impl MountNamespace {
     /// surface the per-mount FsInstance name without exposing the
     /// internal `Mount` shape.
     pub fn list_with_names(&self) -> Vec<(String, String)> {
-        let q = self.store().inner.lock();
-        q.iter()
-            .map(|m| (m.path.clone(), String::from(m.fs.name())))
-            .collect()
+        self.store().list_with_names()
     }
 
     /// The `MNT_*` flags of the mount covering `abs`, by the same rule
     /// resolution uses (`covering_mount`), or `None` when no mount covers
     /// it.
     pub fn flags_at(&self, abs: &str) -> Option<u64> {
-        let q = self.store().inner.lock();
-        mount_flags_for(&q, abs)
+        self.store().flags_at(abs)
     }
 
     /// The propagation peer-group id of the mount covering `abs` (`0` =
     /// private), or `None` when no mount covers it. Used by tests and by the
     /// mountinfo/statmount surfaces.
     pub fn group_id_at(&self, abs: &str) -> Option<u64> {
-        let q = self.store().inner.lock();
-        mount_group_id_for(&q, abs)
+        self.store().group_id_at(abs)
     }
 
     /// `(path, group_id)` of the mount covering `abs` in this namespace, by the
     /// rule resolution uses (`covering_mount`).
     pub fn covering_mount_info(&self, abs: &str) -> Option<(String, u64)> {
-        let q = self.store().inner.lock();
-        covering_mount(&q, abs).map(|m| (m.path.clone(), m.group_id()))
+        self.store().covering_mount_info(abs)
     }
 
     /// Immediate child mounts of directory `dir` in this namespace —
@@ -10466,16 +10807,14 @@ impl MountNamespace {
     /// after the covering filesystem's own entries so mount points
     /// appear in `readdir` the way Linux's dentries show them.
     pub fn child_mounts(&self, dir: &str) -> Vec<(String, FileType)> {
-        let q = self.store().inner.lock();
-        child_mount_entries(&q, dir)
+        self.store().child_mounts(dir)
     }
 
     /// The stored `MNT_*` flags (no superblock contribution) of the topmost
     /// mount at exactly `path` — what a read-modify-write of the
     /// attachment's own flags must start from.
     pub fn mount_flags_exact(&self, path: &str) -> Option<u64> {
-        let q = self.store().inner.lock();
-        q.iter().rev().find(|m| m.path == path).map(Mount::flags)
+        self.store().mount_flags_exact(path)
     }
 
     /// [`VfsRegistry::change_flags_at`] in this namespace's table.
@@ -10498,7 +10837,7 @@ impl MountNamespace {
 
     /// Mount identity and hierarchy in attachment order.
     pub fn list_mountinfo(&self) -> Vec<MountInfoRow> {
-        mountinfo_rows(&self.store().inner.lock())
+        self.store().list_mountinfo()
     }
 
     /// [`VfsRegistry::list_mountinfo_from`] in this namespace's table.
@@ -10561,7 +10900,7 @@ impl MountNamespace {
         devname: Option<&str>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
         self.store()
-            .attach_arc(authority, path, fs, flags, devname, Placement::OnTop)
+            .mount_arc_on_top(authority, path, fs, flags, devname)
     }
 
     /// Bind an arbitrary directory into this private namespace.
@@ -10946,6 +11285,9 @@ impl FsInstance for BindMount {
     fn inode_identity(&self) -> usize {
         self.source.inode_identity()
     }
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.source.superblock_identity()
+    }
     fn fs_type(&self) -> &str {
         self.source.fs_type()
     }
@@ -11095,6 +11437,9 @@ impl FsInstance for FileMount {
     }
     fn inode_identity(&self) -> usize {
         self.source.inode_identity()
+    }
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.source.superblock_identity()
     }
     fn root_file(&self) -> Option<Arc<dyn FileOps>> {
         Some(self.file.clone())
@@ -11428,15 +11773,60 @@ fn attach_placeholder(
 }
 
 /// The path that [`VfsRegistry::root`] stands for.
-fn namespace_root_path(root: &str) -> &str {
-    if root.is_empty() {
-        "/"
-    } else {
-        root
-    }
+fn namespace_root_path(root: &Option<Arc<str>>) -> &str {
+    root.as_deref().unwrap_or("/")
 }
 
 impl VfsRegistry {
+    /// The mounts of the table, in attachment order, for whoever changes them or
+    /// lists what the routing snapshot has not. It sleeps while another does.
+    #[track_caller]
+    fn table(&self) -> SharedMutexGuard<'_, TcbVec<Mount>> {
+        sync_wait::lock_sleeping(&self.inner)
+    }
+
+    /// [`Self::attach_old_root`]'s record, with [`Self::table`] taken before it
+    /// where both are.
+    #[track_caller]
+    fn pivots(&self) -> SharedMutexGuard<'_, TcbVec<PivotedRoot>> {
+        sync_wait::lock_sleeping(&self.pivots)
+    }
+
+    /// What `read` makes of the current routing snapshot, in a read section:
+    /// it does not wait, and lets go of nothing but memory.
+    fn with_lookup<R>(&self, read: impl FnOnce(&[MountLookup]) -> R) -> R {
+        let guard = narf_rcu::pin();
+        let table = self.lookup.load(&guard);
+        let mounts = table
+            .as_ref()
+            .map_or(&[][..], |table| table.mounts.as_slice());
+        read(mounts)
+    }
+
+    /// The list that `fill` makes of the routing snapshot, of one item for each
+    /// mount and one more at the most. The room for them is allocated outside of
+    /// the read section, which keeps the task on its CPU.
+    fn collect_mounts<T>(
+        &self,
+        fill: impl Fn(&[MountLookup], &mut alloc::vec::Vec<T>),
+    ) -> alloc::vec::Vec<T> {
+        let mut items = alloc::vec::Vec::new();
+        loop {
+            let short = self.with_lookup(|mounts| {
+                let most = mounts.len() + 1;
+                if most > items.capacity() {
+                    return Some(most);
+                }
+                fill(mounts, &mut items);
+                None
+            });
+            match short {
+                Some(most) => items.reserve(most),
+                None => return items,
+            }
+        }
+    }
+
     /// Publish a pathname-routing snapshot while the authoritative table is
     /// locked. This is the role of Linux's namespace writer lock plus
     /// `mount_lock` sequence publication: readers see one topology generation.
@@ -11503,12 +11893,7 @@ impl VfsRegistry {
         if abs.is_empty() || abs.as_bytes()[0] != b'/' {
             return None;
         }
-        // A detach can retire the authoritative mount after an RCU reader has
-        // sampled the old routing table but before its weak references are
-        // legitimized. That is Linux's `legitimize_mnt` failure case: leave
-        // RCU and retry against the newly published topology, which may reveal
-        // a mount that was underneath an overmount.
-        for _ in 0..3 {
+        for _ in 0..LOOKUP_TRIES {
             let guard = narf_rcu::pin();
             let table = self.lookup.load(&guard);
             let table = table.as_ref()?;
@@ -11532,7 +11917,7 @@ impl VfsRegistry {
     }
 
     fn lookup_single_mount(&self, abs: &str) -> Option<MountResolution> {
-        for _ in 0..3 {
+        for _ in 0..LOOKUP_TRIES {
             let guard = narf_rcu::pin();
             let table = self.lookup.load(&guard);
             if let Some(resolution) = single_mount_lookup_resolution(&table.as_ref()?.mounts, abs) {
@@ -11543,7 +11928,7 @@ impl VfsRegistry {
     }
 
     fn lookup_exact_mount(&self, path: &str) -> Option<(Arc<dyn FsInstance>, Arc<Dentry>)> {
-        for _ in 0..3 {
+        for _ in 0..LOOKUP_TRIES {
             let guard = narf_rcu::pin();
             let lookup = self.lookup.load(&guard);
             let mount = lookup
@@ -11653,7 +12038,8 @@ impl VfsRegistry {
 
     /// Attach `fs` at `path` on top of whatever is mounted there or below
     /// it, as `mount(2)` does (`do_add_mount` -> `graft_tree`): the mounts
-    /// made below `path` before it are covered until it goes.
+    /// made below `path` before it are covered until it goes. With a `devname`, that
+    /// is `mount(2)`'s source, `Busy` where the same superblock is on top already.
     pub fn mount_arc_on_top(
         &self,
         authority: &Cap<MountPoint, Grant>,
@@ -11662,7 +12048,12 @@ impl VfsRegistry {
         flags: u64,
         devname: Option<&str>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
-        self.attach_arc(authority, path, fs, flags, devname, Placement::OnTop)
+        let placement = if devname.is_some() {
+            Placement::New
+        } else {
+            Placement::OnTop
+        };
+        self.attach_arc(authority, path, fs, flags, devname, placement)
     }
 
     fn attach_arc(
@@ -11792,8 +12183,12 @@ impl VfsRegistry {
     /// owned Strings so the lock is released before the caller walks
     /// the result.
     pub fn list(&self) -> alloc::vec::Vec<alloc::string::String> {
-        let q = self.inner.lock();
-        q.iter().map(|m| m.path.clone()).collect()
+        self.each_mount(|mount| Some(String::from(mount.path.as_str())))
+    }
+
+    /// What `row` makes of each mount, in the table's order.
+    fn each_mount<T>(&self, row: impl Fn(&MountLookup) -> Option<T>) -> alloc::vec::Vec<T> {
+        self.collect_mounts(|mounts, rows| rows.extend(mounts.iter().filter_map(&row)))
     }
 
     /// List `(mount_path, fs_name)` for every mount. Used by
@@ -11803,50 +12198,66 @@ impl VfsRegistry {
     pub fn list_with_names(
         &self,
     ) -> alloc::vec::Vec<(alloc::string::String, alloc::string::String)> {
-        let q = self.inner.lock();
-        q.iter()
-            .map(|m| (m.path.clone(), alloc::string::String::from(m.fs.name())))
+        self.each_mount(|mount| Some((String::from(mount.path.as_str()), mount.fs.upgrade()?)))
+            .into_iter()
+            .map(|(path, fs)| (path, String::from(fs.name())))
             .collect()
     }
 
     /// The `MNT_*` flags of the mount covering `abs` in this namespace.
     pub fn flags_at(&self, abs: &str) -> Option<u64> {
-        let q = self.inner.lock();
-        mount_flags_for(&q, abs)
+        self.effective_flags(|mounts| covering_mount_lookup(mounts, abs))
     }
 
     /// [`Self::flags_at`] for the attachment with mount id `id`, if it is still
     /// mounted.
     pub fn flags_of(&self, id: u64) -> Option<u64> {
-        let q = self.inner.lock();
-        q.iter().find(|m| m.id == id).map(Mount::effective_flags)
+        self.effective_flags(|mounts| mounts.iter().find(|mount| mount.id == id))
+    }
+
+    /// [`Mount::effective_flags`] of the mount that `pick` picks.
+    fn effective_flags(
+        &self,
+        pick: impl Fn(&[MountLookup]) -> Option<&MountLookup>,
+    ) -> Option<u64> {
+        for _ in 0..LOOKUP_TRIES {
+            let (flags, fs) = self.with_lookup(|mounts| {
+                pick(mounts).map(|mount| (mount.flags(), mount.fs.upgrade()))
+            })?;
+            if let Some(fs) = fs {
+                return Some(flags_with_superblock(flags, &fs));
+            }
+        }
+        None
     }
 
     /// The propagation peer-group id of the mount covering `abs` (`0` =
     /// private) in this namespace, or `None` when no mount covers it.
     pub fn group_id_at(&self, abs: &str) -> Option<u64> {
-        let q = self.inner.lock();
-        mount_group_id_for(&q, abs)
+        self.with_lookup(|mounts| covering_mount_lookup(mounts, abs).map(|mount| mount.group))
     }
 
     /// `(path, group_id)` of the mount covering `abs` — see
     /// [`MountNamespace::covering_mount_info`].
     pub fn covering_mount_info(&self, abs: &str) -> Option<(String, u64)> {
-        let q = self.inner.lock();
-        covering_mount(&q, abs).map(|m| (m.path.clone(), m.group_id()))
+        self.with_lookup(|mounts| {
+            covering_mount_lookup(mounts, abs)
+                .map(|mount| (String::from(mount.path.as_str()), mount.group))
+        })
     }
 
     /// Immediate child mounts of directory `dir` in this registry —
     /// see [`MountNamespace::child_mounts`].
     pub fn child_mounts(&self, dir: &str) -> Vec<(String, FileType)> {
-        let q = self.inner.lock();
-        child_mount_entries(&q, dir)
+        child_mount_entries(self, dir)
     }
 
     /// See [`MountNamespace::mount_flags_exact`].
     pub fn mount_flags_exact(&self, path: &str) -> Option<u64> {
-        let q = self.inner.lock();
-        q.iter().rev().find(|m| m.path == path).map(Mount::flags)
+        self.with_lookup(|mounts| {
+            let mount = mounts.iter().rfind(|mount| mount.path == path)?;
+            Some(mount.flags())
+        })
     }
 
     /// Replace the `MNT_*` flags of the mount at exactly `path`. `false` when
@@ -11868,7 +12279,7 @@ impl VfsRegistry {
         recursive: bool,
         change: &dyn Fn(u64) -> u64,
     ) -> Result<(), FsError> {
-        let mounts = self.inner.lock();
+        let mounts = self.table();
         let top = (mounts.iter())
             .rposition(|mount| mount.path == path)
             .ok_or(FsError::NotFound)?;
@@ -11904,7 +12315,7 @@ impl VfsRegistry {
 
     /// Mount identity and hierarchy in attachment order.
     pub fn list_mountinfo(&self) -> alloc::vec::Vec<MountInfoRow> {
-        mountinfo_rows(&self.inner.lock())
+        mountinfo_rows(&self.table())
     }
 
     /// [`Self::list_mountinfo`] as a reader whose root is `root` sees it:
@@ -11934,8 +12345,8 @@ impl VfsRegistry {
     /// Mount ids stay unique and the order stays attachment order, which is
     /// what `listmount`'s cursor relies on.
     pub fn list_mountinfo_from(&self, root: &str) -> alloc::vec::Vec<MountInfoRow> {
-        let q = self.inner.lock();
-        let pivots = self.pivots.lock();
+        let q = self.table();
+        let pivots = self.pivots();
         let under = |path: &str, base: &str| path == base || path_is_proper_descendant(path, base);
         let mut hidden = alloc::collections::BTreeSet::new();
         for pivot in pivots.iter() {
@@ -12044,8 +12455,8 @@ impl VfsRegistry {
             Some(fs) => self.mountpoint_for_attach(put_old, fs.as_ref()),
             None => (None, None),
         };
-        let topology = propagation::TOPOLOGY.lock();
-        let mut q = self.inner.lock();
+        let topology = propagation::topology();
+        let mut q = self.table();
         let new_top = q.iter().rposition(|m| m.path == new_root);
         let in_new_root = |index: usize, mount: &Mount| {
             new_top.is_some_and(|top| {
@@ -12076,6 +12487,7 @@ impl VfsRegistry {
                 // hold on its owning module(s).
                 module_pins: covering_mount(&q[..], old_root).and_then(|m| m.module_pins.clone()),
                 active,
+                _memory: Mount::charge(),
             },
             None => {
                 let top = q
@@ -12159,14 +12571,11 @@ impl VfsRegistry {
         }
         q.push(root_copy);
         q.extend(below);
-        {
-            let mut root = self.root.lock();
-            if namespace_root_path(&root) == old_root {
-                *root = ArenaString::copy_from_str(new_root);
-            }
+        if self.is_namespace_root(old_root) {
+            self.set_namespace_root(Some(new_root));
         }
         {
-            let mut pivots = self.pivots.lock();
+            let mut pivots = self.pivots();
             // A record matters while either view of its mounts exists.
             pivots.retain(|pivot| {
                 q.iter()
@@ -12202,8 +12611,8 @@ impl VfsRegistry {
     /// original entry, outside the caller's root, stands for the detached
     /// tree, as [`Self::attach_old_root`] describes.
     pub fn pivoted_location(&self, path: &str) -> Option<String> {
-        let q = self.inner.lock();
-        let pivots = self.pivots.lock();
+        let q = self.table();
+        let pivots = self.pivots();
         let under = |path: &str, base: &str| path == base || path_is_proper_descendant(path, base);
         pivots
             .iter()
@@ -12250,7 +12659,7 @@ impl VfsRegistry {
         }
         // Retried as `lookup_covering_mount` retries: a detach may retire
         // the mount between the table load and the upgrade.
-        for _ in 0..3 {
+        for _ in 0..LOOKUP_TRIES {
             let guard = narf_rcu::pin();
             let table = self.lookup.load(&guard);
             let mount = covering_mount_lookup(&table.as_ref()?.mounts, abs)?;
@@ -12275,15 +12684,9 @@ impl VfsRegistry {
     /// no mount in this table recorded `dentry` as its mountpoint —
     /// including mounts whose mountpoint did not resolve at attach time.
     fn mount_link_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
-        let q = self.inner.lock();
-        q.iter()
-            .rev()
-            .find(|m| {
-                m.mountpoint
-                    .as_ref()
-                    .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
-            })
-            .map(MountLink::from_mount)
+        MountLink::look_up(self, |mounts| {
+            mounts.iter().rev().find(|mount| mount.is_at(dentry))
+        })
     }
 
     /// The attachment with mount id `id` in this table, if it is still
@@ -12291,8 +12694,7 @@ impl VfsRegistry {
     /// climbs through this: a mount's `parent` names the covering mount's
     /// id at attach time.
     fn mount_link_by_id(&self, id: u64) -> Option<MountLink> {
-        let q = self.inner.lock();
-        q.iter().find(|m| m.id == id).map(MountLink::from_mount)
+        MountLink::look_up(self, |mounts| mounts.iter().find(|mount| mount.id == id))
     }
 
     /// Public form of [`Self::mount_link_at_dentry`] for the pinned walk
@@ -12318,60 +12720,48 @@ impl VfsRegistry {
     /// the identity the path routing uses. Render outside the registry lock
     /// when an attachment in the walked subtree might need this fallback.
     pub fn mount_to_follow_down(&self, dentry: &Dentry, covering: &MountLink) -> Option<MountLink> {
-        let at_dentry = |m: &Mount| {
-            m.mountpoint
-                .as_ref()
-                .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
-        };
         // A pivot copy shares dentries with its original tree. Linux's
         // __lookup_mnt keys the direct hit on both the mount and the dentry.
-        let direct = |mounts: &[Mount]| {
-            mounts
-                .iter()
-                .rev()
-                .find(|m| m.parent == Some(covering.id) && at_dentry(m))
-                .map(MountLink::from_mount)
-        };
-        let path_candidate = |m: &Mount| {
-            m.id != covering.id
-                && (at_dentry(m) || !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached()))
-        };
+        let is_direct = |m: &MountLookup| m.parent == Some(covering.id) && m.is_at(dentry);
+        if let Some(link) =
+            MountLink::look_up(self, |mounts| mounts.iter().rev().find(|m| is_direct(m)))
         {
-            let q = self.inner.lock();
-            if let Some(link) = direct(&q) {
-                return Some(link);
-            }
-            if !q
-                .iter()
-                .any(|m| path_candidate(m) && mount_covers_path(&covering.path, &m.path))
-            {
-                return None;
-            }
-        }
-        let host = render_in_mount(dentry, covering)?;
-        let q = self.inner.lock();
-        // A mount could have been stacked while rendering the path.
-        if let Some(link) = direct(&q) {
             return Some(link);
         }
-        // An attachment made before its covering mount (or copied without
-        // its parent) can match by path only if still visible. There is
-        // just one visible mount at this path: test its parent once.
-        let orphan = covering_mount(&q, &host)
-            .filter(|m| {
-                m.path == host
-                    && m.parent
-                        .is_none_or(|parent| q.iter().all(|entry| entry.id != parent))
-            })
-            .map(|m| m.id);
-        q.iter()
-            .rev()
-            .find(|m| {
+        let pins = MountpointPins::default();
+        let path_candidate = |m: &MountLookup| {
+            m.id != covering.id && (m.is_at(dentry) || !pins.of(m).is_some_and(|mp| mp.is_cached()))
+        };
+        let may_be_there = self.with_lookup(|mounts| {
+            mounts
+                .iter()
+                .any(|m| mount_covers_path(&covering.path, &m.path) && path_candidate(m))
+        });
+        if !may_be_there {
+            return None;
+        }
+        let host = render_in_mount(dentry, covering)?;
+        MountLink::look_up(self, |mounts| {
+            // A mount could have been stacked while rendering the path.
+            if let Some(mount) = mounts.iter().rev().find(|m| is_direct(m)) {
+                return Some(mount);
+            }
+            // An attachment made before its covering mount (or copied without
+            // its parent) can match by path only if still visible. There is
+            // just one visible mount at this path: test its parent once.
+            let orphan = covering_mount_lookup(mounts, &host)
+                .filter(|m| {
+                    m.path == host
+                        && m.parent
+                            .is_none_or(|parent| mounts.iter().all(|entry| entry.id != parent))
+                })
+                .map(|m| m.id);
+            mounts.iter().rev().find(|m| {
                 m.path == host
                     && (m.parent == Some(covering.id) || Some(m.id) == orphan)
                     && path_candidate(m)
             })
-            .map(MountLink::from_mount)
+        })
     }
 
     /// Public form of [`Self::mount_link_by_id`] for the pinned walk
@@ -12407,17 +12797,17 @@ impl VfsRegistry {
         let fold_case = parent
             .directory()
             .is_some_and(|directory| directory.dcache_case_insensitive());
-        {
-            let q = self.inner.lock();
-            if !q.iter().any(|m| {
+        let may_be_there = self.with_lookup(|mounts| {
+            mounts.iter().any(|m| {
                 m.id != covering.id
                     && path_is_proper_descendant(&m.path, &covering.path)
                     && m.path.rsplit('/').next().is_some_and(|leaf| {
                         leaf == name || (fold_case && leaf.eq_ignore_ascii_case(name))
                     })
-            }) {
-                return None;
-            }
+            })
+        });
+        if !may_be_there {
+            return None;
         }
         let parent_host = render_in_mount(parent, covering)?;
         let child_host = if parent_host == "/" {
@@ -12425,52 +12815,49 @@ impl VfsRegistry {
         } else {
             alloc::format!("{parent_host}/{name}")
         };
-        let q = self.inner.lock();
-        if fold_case {
-            // The mount path carries one spelling; a walk may use
-            // another. The recorded mountpoint under this parent,
-            // matched with the directory's folding rule, is the
-            // identity that survives the spelling difference.
-            if let Some(m) = q.iter().rev().find(|m| {
-                m.parent == Some(covering.id)
-                    && m.mountpoint.as_ref().is_some_and(|mp| {
-                        mp.parent().is_some_and(|mp_parent| {
-                            mp_parent.is_some_and(|mp_parent| {
-                                core::ptr::eq(Arc::as_ptr(&mp_parent), parent)
-                            })
-                        }) && mp
-                            .name()
-                            .is_some_and(|mp_name| mp_name.eq_ignore_ascii_case(name))
-                    })
-            }) {
-                return Some(MountLink::from_mount(m));
-            }
-        }
-        let candidates = || {
-            q.iter()
-                .rev()
-                .filter(|m| m.path == child_host && m.id != covering.id)
-        };
-        if let Some(m) = candidates().find(|m| m.parent == Some(covering.id)) {
-            return Some(MountLink::from_mount(m));
-        }
-        if let Some(m) = candidates().find(|m| {
-            m.mountpoint.as_ref().is_some_and(|mp| {
+        let pins = MountpointPins::default();
+        // Whether the recorded mountpoint is under this parent, by a name that
+        // `is_name` takes.
+        let is_under = |m: &MountLookup, is_name: &dyn Fn(&str) -> bool| {
+            pins.of(m).is_some_and(|mp| {
                 mp.parent().is_some_and(|mp_parent| {
                     mp_parent
                         .is_some_and(|mp_parent| core::ptr::eq(Arc::as_ptr(&mp_parent), parent))
-                }) && mp.name().is_some_and(|mp_name| mp_name == name)
+                }) && mp.name().is_some_and(|mp_name| is_name(&mp_name))
             })
-        }) {
-            return Some(MountLink::from_mount(m));
-        }
-        candidates()
-            .find(|m| {
-                m.parent
-                    .is_none_or(|parent_id| q.iter().all(|candidate| candidate.id != parent_id))
-                    && covering_mount(&q, &child_host).is_some_and(|top| top.id == m.id)
-            })
-            .map(MountLink::from_mount)
+        };
+        MountLink::look_up(self, |mounts| {
+            if fold_case {
+                // The mount path carries one spelling; a walk may use
+                // another. The recorded mountpoint under this parent,
+                // matched with the directory's folding rule, is the
+                // identity that survives the spelling difference.
+                let folded = mounts.iter().rev().find(|m| {
+                    m.parent == Some(covering.id)
+                        && is_under(m, &|mp_name: &str| mp_name.eq_ignore_ascii_case(name))
+                });
+                if folded.is_some() {
+                    return folded;
+                }
+            }
+            let candidates = || {
+                mounts
+                    .iter()
+                    .rev()
+                    .filter(|m| m.path == child_host && m.id != covering.id)
+            };
+            candidates()
+                .find(|m| m.parent == Some(covering.id))
+                .or_else(|| candidates().find(|m| is_under(m, &|mp_name: &str| mp_name == name)))
+                .or_else(|| {
+                    candidates().find(|m| {
+                        m.parent.is_none_or(|parent_id| {
+                            mounts.iter().all(|candidate| candidate.id != parent_id)
+                        }) && covering_mount_lookup(mounts, &child_host)
+                            .is_some_and(|top| top.id == m.id)
+                    })
+                })
+        })
     }
 
     /// Whether a visible mount sits strictly below child `name` of
@@ -12489,21 +12876,20 @@ impl VfsRegistry {
         } else {
             alloc::format!("{parent_host}/{name}")
         };
-        let q = self.inner.lock();
-        q.iter().any(|mount| {
+        let is_reached = |mounts: &[MountLookup], mount: &MountLookup| {
             if !path_is_proper_descendant(&mount.path, &child_host) {
                 return false;
             }
-            if covering_mount(&q, &mount.path).is_none_or(|top| top.id != mount.id) {
+            if covering_mount_lookup(mounts, &mount.path).is_none_or(|top| top.id != mount.id) {
                 return false;
             }
             // Walk the recorded parent chain to `covering`.
             let mut current = mount;
-            for _ in 0..=q.len() {
+            for _ in 0..=mounts.len() {
                 match current.parent {
                     Some(parent_id) if parent_id == covering.id => return true,
                     Some(parent_id) => {
-                        match q.iter().find(|candidate| candidate.id == parent_id) {
+                        match mounts.iter().find(|candidate| candidate.id == parent_id) {
                             Some(parent_mount) => current = parent_mount,
                             // A parent this table does not hold: a
                             // copy whose covering derivation is by
@@ -12516,7 +12902,8 @@ impl VfsRegistry {
                 }
             }
             false
-        })
+        };
+        self.with_lookup(|mounts| mounts.iter().any(|mount| is_reached(mounts, mount)))
     }
 
     /// The path of the root of the mount namespace with this table, where
@@ -12525,7 +12912,9 @@ impl VfsRegistry {
     /// ([`Self::leave_outside`]) or a pivot moved it ([`Self::attach_old_root`]).
     /// The mount there is the topmost one with exactly that path.
     pub fn namespace_root(&self) -> String {
-        String::from(namespace_root_path(&self.root.lock()))
+        // Copied with the lock free: a path can be a page long.
+        let root = self.root.lock().clone();
+        String::from(namespace_root_path(&root))
     }
 
     /// Whether [`Self::namespace_root`] is `path`.
@@ -12533,36 +12922,45 @@ impl VfsRegistry {
         namespace_root_path(&self.root.lock()) == path
     }
 
+    /// Make `root` the [`Self::namespace_root`], or `/` for `None`.
+    fn set_namespace_root(&self, root: Option<&str>) {
+        // Any domain resolves paths of the namespace.
+        let root: Option<Arc<str>> = narf_lib::sync::with_shared_alloc(|| root.map(Arc::from));
+        let old = core::mem::replace(&mut *self.root.lock(), root);
+        drop(old);
+    }
+
     /// The root of the mount namespace with this table: the topmost mount at
     /// [`Self::namespace_root`]. `None` if nothing is mounted there.
     pub fn namespace_root_mount(&self) -> Option<MountLink> {
-        let mounts = self.inner.lock();
-        let root = self.root.lock();
+        let root = self.root.lock().clone();
         let path = namespace_root_path(&root);
-        let top = mounts.iter().rfind(|mount| mount.path == path)?;
-        Some(MountLink::from_mount(top))
+        MountLink::look_up(self, |mounts| {
+            mounts.iter().rfind(|mount| mount.path == path)
+        })
     }
 
     /// The root that no `..` in the path `path` leads out of: the deepest at or
     /// above where it begins of the root of the namespace and those that were it
     /// ([`mnt_flags::PIVOTED`]). `/` if it begins in none of them.
     pub fn root_above(&self, path: &str) -> String {
-        let mounts = self.inner.lock();
-        let root = self.root.lock();
-        let deepest = (mounts.iter())
-            .filter(|mount| mount.flags() & mnt_flags::PIVOTED != 0)
-            .map(|mount| mount.path.as_str())
-            .chain([namespace_root_path(&root)])
-            .filter(|at| mount_covers_path(at, path))
-            .max_by_key(|at| at.len());
-        String::from(deepest.unwrap_or("/"))
+        let root = self.root.lock().clone();
+        self.with_lookup(|mounts| {
+            let deepest = (mounts.iter())
+                .filter(|mount| mount.flags() & mnt_flags::PIVOTED != 0)
+                .map(|mount| mount.path.as_str())
+                .chain([namespace_root_path(&root)])
+                .filter(|at| mount_covers_path(at, path))
+                .max_by_key(|at| at.len());
+            String::from(deepest.unwrap_or("/"))
+        })
     }
 
     /// Put the root of the namespace back at `/` after a kernel test that
     /// pivoted in the initial one.
     #[doc(hidden)]
     pub fn __test_reset_namespace_root(&self) {
-        self.root.lock().clear();
+        self.set_namespace_root(None);
     }
 
     /// The visible mount covering host path `path`, other than
@@ -12574,11 +12972,12 @@ impl VfsRegistry {
             // records its parent.
             return None;
         }
-        let q = self.inner.lock();
-        q.iter()
-            .rev()
-            .find(|m| m.id != exclude_id && mount_covers_path(&m.path, path))
-            .map(MountLink::from_mount)
+        MountLink::look_up(self, |mounts| {
+            mounts
+                .iter()
+                .rev()
+                .find(|m| m.id != exclude_id && mount_covers_path(&m.path, path))
+        })
     }
 
     /// ID of the visible mount covering `abs`.
@@ -12600,20 +12999,15 @@ impl VfsRegistry {
     /// The views of the mount that covers `dir` and, with `tree`, of every
     /// mount below that path.
     pub fn mount_views(&self, dir: &str, tree: Option<&str>) -> Vec<MountView> {
-        let guard = narf_rcu::pin();
-        let Some(table) = self.lookup.load(&guard).as_ref() else {
-            return Vec::new();
-        };
-        let below = table.mounts.iter().filter(|mount| {
-            tree.is_some_and(|tree| {
-                mount.path.len() > tree.len() && mount_covers_path(tree, &mount.path)
-            })
-        });
-        covering_mount_lookup(&table.mounts, dir)
-            .into_iter()
-            .chain(below)
-            .filter_map(MountView::of)
-            .collect()
+        self.collect_mounts(|mounts, views| {
+            let below = mounts.iter().filter(|mount| {
+                tree.is_some_and(|tree| {
+                    mount.path.len() > tree.len() && mount_covers_path(tree, &mount.path)
+                })
+            });
+            let covering = covering_mount_lookup(mounts, dir);
+            views.extend(covering.into_iter().chain(below).filter_map(MountView::of));
+        })
     }
 
     /// Record that a task is in the namespace with this table.
@@ -12630,7 +13024,9 @@ impl VfsRegistry {
 
     /// The ids of every mount in the table.
     pub fn mount_ids(&self) -> alloc::collections::BTreeSet<u64> {
-        self.inner.lock().iter().map(|mount| mount.id).collect()
+        self.each_mount(|mount| Some(mount.id))
+            .into_iter()
+            .collect()
     }
 
     /// The ids the mount `id` has had in this table: its own, and those of the
@@ -12638,7 +13034,7 @@ impl VfsRegistry {
     /// before the pivot still names.
     pub fn mount_aliases(&self, id: u64) -> Vec<u64> {
         let mut aliases = alloc::vec![id];
-        for pivot in self.pivots.lock().iter().rev() {
+        for pivot in self.pivots().iter().rev() {
             // The attachment stands for the old root's mount, if it had one.
             let made = pivot.copies.iter().rev().zip(pivot.originals.iter().rev());
             for (copy, original) in made {
@@ -12827,12 +13223,12 @@ impl VfsRegistry {
 
     /// Number of mounts.
     pub fn len(&self) -> usize {
-        self.inner.lock().len()
+        self.with_lookup(<[MountLookup]>::len)
     }
 
     /// `true` iff no FS is mounted.
     pub fn is_empty(&self) -> bool {
-        self.inner.lock().is_empty()
+        self.with_lookup(<[MountLookup]>::is_empty)
     }
 }
 
@@ -12858,14 +13254,49 @@ struct InitramfsEntry {
     /// File contents, also borrowed from the archive.
     data: &'static [u8],
     /// File mode from the CPIO header (low bits = perms, high bits
-    /// = file type per POSIX). Stage 3 only inspects the
-    /// "is-it-a-regular-file" bit (0o100000).
+    /// = file type per POSIX). See [`Self::file_type`].
     mode: u32,
     /// mtime as `(seconds since epoch)` from the CPIO header. Stage
     /// 3 stuffs this directly into `Stat::mtime_cycles` — the units
     /// disagree but the spec already calls mtime_cycles a stub for
     /// Stage 3 and Stage 4 introduces a real wall-clock conversion.
     mtime: u64,
+    /// Device number of a block or character device.
+    rdev: u64,
+    /// The pipe of a FIFO, shared by all its openers.
+    fifo: Option<Arc<fifo::FifoShared>>,
+}
+
+impl InitramfsEntry {
+    fn file_type(&self) -> FileType {
+        initramfs_file_type(self.mode)
+    }
+
+    /// The file of this entry, whose canonical path is `path`.
+    fn file(&self, path: &str) -> Arc<dyn FileOps> {
+        Arc::new(InitramfsFile {
+            data: self.data,
+            mode: self.mode,
+            mtime: self.mtime,
+            ino: initramfs_ino(path),
+            rdev: self.rdev,
+            fifo: self.fifo.clone(),
+        })
+    }
+}
+
+/// What an archive entry of `mode` is (`do_name` and `do_symlink` in Linux
+/// `init/initramfs.c`). The data of a symlink is its target.
+fn initramfs_file_type(mode: u32) -> FileType {
+    match mode & 0o170000 {
+        0o040000 => FileType::Dir,
+        0o120000 => FileType::Symlink,
+        0o020000 => FileType::Special,
+        0o060000 => FileType::Block,
+        0o010000 => FileType::Fifo,
+        0o140000 => FileType::Socket,
+        _ => FileType::File,
+    }
 }
 
 impl fmt::Debug for InitramfsEntry {
@@ -12947,6 +13378,7 @@ impl Initramfs {
             let mode = parse_hex8(&hdr[14..22])?;
             let mtime = parse_hex8(&hdr[46..54])? as u64;
             let filesize = parse_hex8(&hdr[54..62])? as usize;
+            let rdev = devfs::linux_makedev(parse_hex8(&hdr[78..86])?, parse_hex8(&hdr[86..94])?);
             let namesize = parse_hex8(&hdr[94..102])? as usize;
 
             off += 110;
@@ -12976,15 +13408,29 @@ impl Initramfs {
             }
             let data = &archive[off..off + filesize];
 
+            // `do_header` passes over a symlink whose target is longer than
+            // PATH_MAX, and data on anything but a file or a symlink.
+            let kind = initramfs_file_type(mode);
+            let malformed = match kind {
+                FileType::File => false,
+                FileType::Symlink => filesize > 4096,
+                _ => filesize != 0,
+            };
+
             // Skip "." root entries — useful when produced by
             // `find . | cpio -o -H newc`. Not an error; just no
             // observable file to expose.
-            if name_str != "." {
+            if name_str != "." && !malformed {
                 entries.push(InitramfsEntry {
                     name: name_str,
                     data,
                     mode,
                     mtime,
+                    rdev: match kind {
+                        FileType::Special | FileType::Block => rdev,
+                        _ => 0,
+                    },
+                    fifo: (kind == FileType::Fifo).then(fifo::FifoShared::for_inode),
                 });
             }
 
@@ -13061,7 +13507,7 @@ fn canonicalize_cpio_name(raw: &str) -> &str {
 /// Walk every entry under `prefix` and report the immediate-child
 /// names (one path component below `prefix`), deduplicated. For
 /// each unique child, mark it as Dir if any deeper entry begins
-/// with `prefix/child/`, else File.
+/// with `prefix/child/`, else as the type of its own entry.
 ///
 /// Used by both [`InitramfsRoot::iter`] and the nested
 /// `InitramfsDir` wrapper. Without this, `ls /` was returning the
@@ -13074,8 +13520,7 @@ fn collect_immediate_children<'a>(
 ) -> Vec<(String, FileType)> {
     use alloc::collections::BTreeMap;
     use alloc::string::ToString;
-    // (child, has_subentries)
-    let mut seen: BTreeMap<&'a str, bool> = BTreeMap::new();
+    let mut seen: BTreeMap<&'a str, FileType> = BTreeMap::new();
     for e in entries.iter() {
         let canon = canonicalize_cpio_name(e.name);
         let rest = if prefix.is_empty() {
@@ -13095,27 +13540,18 @@ fn collect_immediate_children<'a>(
             Some(slash) => (&rest[..slash], &rest[slash + 1..]),
             None => (rest, ""),
         };
-        let has_children = !tail.is_empty() || (rest == first && (e.mode & 0o170000 == 0o040000));
-        match seen.get_mut(first) {
-            Some(flag) => {
-                *flag |= has_children;
-            }
-            None => {
-                seen.insert(first, has_children);
-            }
+        let kind = if tail.is_empty() {
+            e.file_type()
+        } else {
+            FileType::Dir
+        };
+        let known = seen.entry(first).or_insert(kind);
+        if kind == FileType::Dir {
+            *known = kind;
         }
     }
     seen.into_iter()
-        .map(|(name, is_dir)| {
-            (
-                name.to_string(),
-                if is_dir {
-                    FileType::Dir
-                } else {
-                    FileType::File
-                },
-            )
-        })
+        .map(|(name, kind)| (name.to_string(), kind))
         .collect()
 }
 
@@ -13159,12 +13595,7 @@ impl DirOps for InitramfsDir {
         let target = self.child_prefix(name);
         for e in self.entries.iter() {
             if canonicalize_cpio_name(e.name) == target {
-                return Some(Arc::new(InitramfsFile {
-                    data: e.data,
-                    mode: e.mode,
-                    mtime: e.mtime,
-                    ino: initramfs_ino(&target),
-                }));
+                return Some(e.file(&target));
             }
         }
         // Synthesize virtual directory for implicit subdirectories —
@@ -13182,6 +13613,8 @@ impl DirOps for InitramfsDir {
                 mode: 0o040_755,
                 mtime: 0,
                 ino: initramfs_ino(&target),
+                rdev: 0,
+                fifo: None,
             }));
         }
         None
@@ -13259,12 +13692,7 @@ impl DirOps for InitramfsRoot {
         // archive-generation flexible.
         for e in self.entries().iter() {
             if canonicalize_cpio_name(e.name) == name {
-                return Some(Arc::new(InitramfsFile {
-                    data: e.data,
-                    mode: e.mode,
-                    mtime: e.mtime,
-                    ino: initramfs_ino(name),
-                }));
+                return Some(e.file(name));
             }
         }
         // Synthesize a virtual directory entry for implicit directories —
@@ -13286,6 +13714,8 @@ impl DirOps for InitramfsRoot {
                 mode: 0o040_755,
                 mtime: 0,
                 ino: initramfs_ino(name),
+                rdev: 0,
+                fifo: None,
             }));
         }
         None
@@ -13349,6 +13779,8 @@ struct InitramfsFile {
     mtime: u64,
     /// `st_ino`, from the entry's canonical path — see [`initramfs_ino`].
     ino: u64,
+    rdev: u64,
+    fifo: Option<Arc<fifo::FifoShared>>,
 }
 
 /// The initramfs superblock's `st_dev` (Linux unpacks initramfs into rootfs,
@@ -13432,6 +13864,27 @@ impl FileOps for InitramfsFile {
         }
     }
 
+    fn rdev(&self) -> u64 {
+        self.rdev
+    }
+
+    fn is_stream(&self) -> bool {
+        self.fifo.is_some()
+    }
+
+    fn fifo_shared(&self) -> Option<Arc<fifo::FifoShared>> {
+        self.fifo.clone()
+    }
+
+    /// `do_dentry_open` of a device whose number no driver has claimed, and of
+    /// a socket (`no_open`), is ENXIO.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        match initramfs_file_type(self.mode) {
+            FileType::Special | FileType::Block | FileType::Socket => Err(FsError::NoDeviceAddress),
+            _ => Ok(None),
+        }
+    }
+
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             let off = offset as usize;
@@ -13453,11 +13906,7 @@ impl FileOps for InitramfsFile {
             size: self.data.len() as u64,
             blocks: (self.data.len() as u64).div_ceil(512),
             mode: Mode {
-                file_type: if self.mode & 0o170000 == 0o040000 {
-                    FileType::Dir
-                } else {
-                    FileType::File
-                },
+                file_type: initramfs_file_type(self.mode),
                 perms: (self.mode & 0o777) as u16,
             },
             mtime_cycles: self.mtime,
@@ -13516,8 +13965,8 @@ pub fn register_initcalls() {
     //         the real SysFs and pre-populates block/net/kernel subtrees.
     narf_init::register(Stage::Fs, "procfs-mount", || {
         let auth = bootstrap_mount_authority();
-        let _ = registry().mount(&auth, "/proc", procfs::ProcFs);
-        let _ = registry().mount(&auth, "/sys", sysfs::SysFs::new());
+        let _ = registry().mount(&auth, "/proc", procfs::view::ProcFsOf::new(None));
+        let _ = registry().mount_arc(&auth, "/sys", sysfs::SysFs::for_mount(0));
         sysfs::populate_all();
         // Populate the system-wide `/proc/sys/{fs,kernel,vm,net}/*` sysctl
         // keys and the `/proc/{stat,vmstat,…}` aggregate views. Without

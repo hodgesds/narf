@@ -13,27 +13,34 @@
 //!   `sock_bindtoindex_locked`, `__sock_set_rcvbuf`.
 //! - `net/ipv4/ip_sockglue.c` — `do_ip_setsockopt`, `do_ip_getsockopt`,
 //!   `ip_mcast_join_leave`, `ip_ra_control`.
-//! - `net/ipv4/igmp.c` — `ip_mc_find_dev`, `__ip_mc_join_group`,
-//!   `ip_mc_leave_group`, `ip_mc_sf_allow`.
+//! - `net/ipv4/igmp.c` — `ip_mc_find_dev`; the rest in `mcast4`.
 //! - `net/ipv6/ipv6_sockglue.c` — `do_ipv6_setsockopt`,
 //!   `do_ipv6_getsockopt`, `ipv6_mcast_join_leave`, `ip6_ra_control`.
-//! - `net/ipv6/mcast.c` — `__ipv6_sock_mc_join`, `ipv6_sock_mc_drop`,
-//!   `inet6_mc_check`.
+//! - `net/ipv6/mcast.c`, `net/ipv6/anycast.c` — in `mcast6`.
 //! - `include/net/ipv6.h` — `ip6_sock_set_addr_preferences`.
 //!
-//! Lock order: a socket's `options` → [`IP_MC_GROUPS`] / [`IP6_MC_GROUPS`].
-//! Nothing takes a socket lock while holding a group table.
+//! The lock of a socket's `options` is not held while a device is asked.
 
 use super::*;
 use narf_filesystem::procfs::sys_net::{RMEM_MAX, SOCK_MIN_RCVBUF, SOCK_MIN_SNDBUF, WMEM_MAX};
+use narf_net::ipv6::tx_headers::TxHeaders;
 
 const SOL_RAW: u32 = 255;
 const ICMP_FILTER: u32 = 1;
 
 mod ip;
 mod ipv6;
+mod mcast4;
+mod mcast6;
 mod sol_socket;
 pub(crate) mod udp;
+
+pub use mcast4::IpMcMembership;
+pub(super) use mcast4::{host_joined_v4, ip_mc_sf_allow};
+pub use mcast6::Ip6McMembership;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use mcast6::FILTER_HEADER;
+pub(super) use mcast6::{host_joined_v6, inet6_mc_check};
 
 // ── SOL_SOCKET (include/uapi/asm-generic/socket.h) ──────────────────────
 pub const SO_DEBUG: u32 = 1;
@@ -60,6 +67,9 @@ pub const SO_BUSY_POLL: u32 = 46;
 pub const SO_MAX_PACING_RATE: u32 = 47;
 pub const SO_BPF_EXTENSIONS: u32 = 48;
 pub const SO_INCOMING_CPU: u32 = 49;
+pub const SO_ATTACH_REUSEPORT_CBPF: u32 = 51;
+pub const SO_ATTACH_REUSEPORT_EBPF: u32 = 52;
+pub const SO_DETACH_REUSEPORT_BPF: u32 = 68;
 pub const SO_CNX_ADVICE: u32 = 53;
 pub const SO_MEMINFO: u32 = 55;
 pub const SO_INCOMING_NAPI_ID: u32 = 56;
@@ -123,7 +133,6 @@ const IP_PMTUDISC_OMIT: i32 = 5;
 const IPPROTO_IGMP: u32 = 2;
 
 // ── SOL_IPV6 (include/uapi/linux/in6.h) ─────────────────────────────────
-pub const IPV6_ADDRFORM: u32 = 1;
 pub const IPV6_2292PKTINFO: u32 = 2;
 pub const IPV6_2292HOPOPTS: u32 = 3;
 pub const IPV6_2292DSTOPTS: u32 = 4;
@@ -144,8 +153,12 @@ pub const IPV6_FLOWINFO_SEND: u32 = 33;
 pub const IPV6_IPSEC_POLICY: u32 = 34;
 pub const IPV6_XFRM_POLICY: u32 = 35;
 pub const IPV6_RECVHOPOPTS: u32 = 53;
+pub const IPV6_HOPOPTS: u32 = 54;
+pub const IPV6_RTHDRDSTOPTS: u32 = 55;
 pub const IPV6_RECVRTHDR: u32 = 56;
+pub const IPV6_RTHDR: u32 = 57;
 pub const IPV6_RECVDSTOPTS: u32 = 58;
+pub const IPV6_DSTOPTS: u32 = 59;
 pub const IPV6_RECVPATHMTU: u32 = 60;
 pub const IPV6_PATHMTU: u32 = 61;
 pub const IPV6_RECVTCLASS: u32 = 66;
@@ -188,8 +201,6 @@ const SOCK_HZ: i64 = 100;
 const USEC_PER_SEC: i64 = 1_000_000;
 /// `MAX_SCHEDULE_TIMEOUT / HZ - 1`: a larger tv_sec means "forever".
 const TIMEO_MAX_SEC: i64 = i64::MAX / SOCK_HZ - 1;
-/// `sysctl_igmp_max_memberships` default.
-const IGMP_MAX_MEMBERSHIPS: usize = 20;
 /// `sizeof(struct group_req)` on LP64: u32 + pad + sockaddr_storage.
 const GROUP_REQ_LEN: usize = 136;
 /// `SOCK_BUF_LOCK_MASK` (`SOCK_SNDBUF_LOCK | SOCK_RCVBUF_LOCK`).
@@ -201,25 +212,10 @@ const SOCK_RCVBUF_LOCK: i32 = 2;
 const SKF_AD_MAX: i32 = 64;
 /// `SK_MEMINFO_VARS` (`include/uapi/linux/sock_diag.h`).
 const SK_MEMINFO_VARS: usize = 9;
-/// `SOCK_TXREHASH_DEFAULT` and the `net.core.txrehash` default
-/// (`SOCK_TXREHASH_ENABLED`).
+/// `SOCK_TXREHASH_DEFAULT`: what `net.core.txrehash` says.
 const SOCK_TXREHASH_DEFAULT: u8 = 255;
-const SYSCTL_TXREHASH: u8 = 1;
-
-/// One `struct ip_mc_socklist` entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IpMcMembership {
-    pub group: u32,
-    pub ifindex: u32,
-    pub addr: u32,
-}
-
-/// One `struct ipv6_mc_socklist` entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ip6McMembership {
-    pub group: [u8; 16],
-    pub ifindex: u32,
-}
+/// `SOCK_TXREHASH_ENABLED`, of a socket that `net.core.txrehash` is not asked for.
+const SOCK_TXREHASH_ENABLED: u8 = 1;
 
 /// Option state beyond what `SockOptions` already models. Defaults are
 /// Linux's (`sock_init_data_uid`, `inet_create`, `inet6_create`).
@@ -282,7 +278,8 @@ pub struct SockOptExt {
     pub ip_mc_index: u32,
     pub ip_mc_addr: u32,
     pub ip_uc_index: u32,
-    pub ip_options: Vec<u8>,
+    /// `inet->inet_opt`.
+    pub ip_options: Option<Arc<narf_net::ip_options::IpOptions>>,
     pub ip_mc_list: Vec<IpMcMembership>,
     // SOL_IPV6
     pub ipv6_mc_loop: bool,
@@ -302,18 +299,35 @@ pub struct SockOptExt {
     pub ipv6_recvtclass: bool,
     pub ipv6_flowinfo: bool,
     pub ipv6_recvpathmtu: bool,
+    /// `np->rxpmtu`.
+    pub ipv6_rxpmtu: Option<super::pmtu::Ip6MtuInfo>,
     pub ipv6_recvorigdstaddr: bool,
     pub ipv6_recvfragsize: bool,
     pub ipv6_flowinfo_send: bool,
     /// `None` until IPV6_AUTOFLOWLABEL is set (`AUTOFLOWLABEL_SET`).
     pub ipv6_autoflowlabel: Option<bool>,
+    /// `np->repflow`: connections that the socket accepts have the flow label of their
+    /// SYN. `net.ipv6.flowlabel_reflect` says what a new socket starts with.
+    pub ipv6_repflow: bool,
+    /// `np->ipv6_fl_list` (`IPV6_FLOWLABEL_MGR`).
+    pub ipv6_flow_labels: narf_net::ipv6::flowlabel::Held,
+    /// `np->flow_label`: what `connect` named with `IPV6_FLOWINFO_SEND`, 0 for none.
+    pub ipv6_flow_label: u32,
     pub ipv6_minhopcount: i32,
     pub ipv6_router_alert: bool,
+    /// `HDRINCL` and `raw6_sk(sk)->offset` (below 0 without a checksum) of a raw socket,
+    /// if they were set ([`super::raw6_options`]).
+    pub ipv6_hdrincl: Option<bool>,
+    pub ipv6_checksum: Option<i32>,
     pub ipv6_router_alert_isolate: bool,
     pub ipv6_recverr_rfc4884: bool,
     pub ipv6_srcprefs: u32,
     pub ipv6_sticky_pktinfo: ([u8; 16], u32),
+    /// `np->opt`: the extension headers of every packet (`IPV6_HOPOPTS` and so on).
+    pub ipv6_headers: Option<Arc<TxHeaders>>,
     pub ipv6_mc_list: Vec<Ip6McMembership>,
+    /// `np->ipv6_ac_list`: anycast addresses, each with its device.
+    pub ipv6_ac_list: Vec<([u8; 16], u32)>,
     // SOL_UDP
     /// `up->gso_size` (`UDP_SEGMENT`): the default GSO size of every send.
     pub udp_gso_size: u16,
@@ -329,6 +343,8 @@ pub struct SockOptExt {
     pub udp_cork_buf: Vec<u8>,
     /// Destination captured by the first corked send.
     pub udp_cork_addr: Option<SockAddr>,
+    /// The flags of the first part that waits which count for the whole: MSG_CONFIRM.
+    pub udp_cork_flags: u32,
     /// Re-entry guard while flushing a corked datagram.
     pub udp_cork_flushing: bool,
 }
@@ -357,7 +373,7 @@ impl Default for SockOptExt {
             busy_poll_budget: 0,
             max_pacing_rate: u64::MAX,
             incoming_cpu: -1,
-            txrehash: SYSCTL_TXREHASH,
+            txrehash: SOCK_TXREHASH_ENABLED,
             buf_lock: 0,
             reserve_mem: 0,
             passsec: false,
@@ -390,7 +406,7 @@ impl Default for SockOptExt {
             ip_mc_index: 0,
             ip_mc_addr: 0,
             ip_uc_index: 0,
-            ip_options: Vec::new(),
+            ip_options: None,
             ip_mc_list: Vec::new(),
             ipv6_mc_loop: true,
             ipv6_mc_all: true,
@@ -409,17 +425,25 @@ impl Default for SockOptExt {
             ipv6_recvtclass: false,
             ipv6_flowinfo: false,
             ipv6_recvpathmtu: false,
+            ipv6_rxpmtu: None,
             ipv6_recvorigdstaddr: false,
             ipv6_recvfragsize: false,
             ipv6_flowinfo_send: false,
             ipv6_autoflowlabel: None,
+            ipv6_repflow: false,
+            ipv6_flow_labels: narf_net::ipv6::flowlabel::Held::default(),
+            ipv6_flow_label: 0,
             ipv6_minhopcount: 0,
             ipv6_router_alert: false,
+            ipv6_hdrincl: None,
+            ipv6_checksum: None,
             ipv6_router_alert_isolate: false,
             ipv6_recverr_rfc4884: false,
             ipv6_srcprefs: 0,
             ipv6_sticky_pktinfo: ([0; 16], 0),
+            ipv6_headers: None,
             ipv6_mc_list: Vec::new(),
+            ipv6_ac_list: Vec::new(),
             udp_gso_size: 0,
             udp_gro: false,
             udp_no_check6_tx: false,
@@ -427,105 +451,20 @@ impl Default for SockOptExt {
             udp_cork: false,
             udp_cork_buf: Vec::new(),
             udp_cork_addr: None,
+            udp_cork_flags: 0,
             udp_cork_flushing: false,
         }
     }
 }
 
-// ── Host multicast membership (`in_device->mc_list` / `inet6_dev->mc_list`) ──
-
-/// Per-(netns, ifindex, group) join count: the device-level membership
-/// `____ip_mc_inc_group` / `ip_mc_dec_group` maintain, for as long as the device is
-/// there ([`mc_netdev_event`]). A group is "joined on the device" while any socket
-/// holds a membership there.
-type McGroupTable<G> = IrqSafeSpinLock<BTreeMap<(u64, u32, G), u32>>;
-static IP_MC_GROUPS: McGroupTable<u32> = IrqSafeSpinLock::new(BTreeMap::new());
-static IP6_MC_GROUPS: McGroupTable<[u8; 16]> = IrqSafeSpinLock::new(BTreeMap::new());
-
-// Snapshot the device join counts under their lock, then combine them with
-// the implicit memberships that host_joined_v4/v6 use on each interface.
-fn multicast_groups<G: Ord + Copy>(
-    ns: u64,
-    joined: &McGroupTable<G>,
-    implicit: &[G],
-) -> Vec<(u32, String, G, u32)> {
-    let mut groups: BTreeMap<(u32, G), u32> = joined
-        .lock()
-        .iter()
-        .filter(|((owner, _, _), _)| *owner == ns)
-        .map(|(&(_, index, group), &users)| ((index, group), users))
-        .collect();
-    let mut devices: BTreeMap<u32, Arc<str>> = narf_net::iface::snapshot_all_in(ns)
-        .into_iter()
-        .map(|iface| (iface.ifindex, iface.ifname))
-        .collect();
-    if let Some(lo) = ifindex_ifname(ns, LOOPBACK_IFINDEX) {
-        devices.insert(LOOPBACK_IFINDEX, lo);
+impl SockOptExt {
+    /// `inet_csk_clone_lock`, `tcp_v6_syn_recv_sock`: the groups of a listener are not
+    /// those of the connections that it accepts.
+    pub(super) fn forget_groups(&mut self) {
+        self.ip_mc_list.clear();
+        self.ipv6_mc_list.clear();
+        self.ipv6_ac_list.clear();
     }
-    for &index in devices.keys() {
-        for &group in implicit {
-            *groups.entry((index, group)).or_default() += 1;
-        }
-    }
-    groups
-        .into_iter()
-        .filter_map(|((index, group), users)| {
-            Some((index, String::from(&**devices.get(&index)?), group, users))
-        })
-        .collect()
-}
-
-pub fn igmp_snapshot_in(ns: u64) -> Vec<narf_filesystem::procfs::net::IgmpSnapshot> {
-    multicast_groups(ns, &IP_MC_GROUPS, &[IGMP_ALL_HOSTS])
-        .into_iter()
-        .map(
-            |(ifindex, iface, group, users)| narf_filesystem::procfs::net::IgmpSnapshot {
-                ifindex,
-                iface,
-                group: group.to_be_bytes(),
-                users,
-                timer: 0,
-                reporter: 0,
-            },
-        )
-        .collect()
-}
-
-/// `igmp6_mc_seq_show`: the groups of the sockets on each device, and those that it is in
-/// by itself.
-pub fn igmp6_snapshot_in(ns: u64) -> Vec<narf_filesystem::procfs::net::Igmp6Snapshot> {
-    use narf_net::ipv6::mcast;
-    let mut devices: Vec<(u32, String)> = narf_net::iface::snapshot_all_in(ns)
-        .into_iter()
-        .map(|dev| (dev.ifindex, dev.name))
-        .filter(|(ifindex, _)| *ifindex != LOOPBACK_IFINDEX)
-        .collect();
-    devices.push((LOOPBACK_IFINDEX, String::from("lo")));
-    devices.sort_unstable();
-    let mut out = Vec::new();
-    for (ifindex, name) in devices {
-        let mut groups = mcast::own_groups(ns, &name);
-        let last = (ns, ifindex, [0xff; 16]);
-        for ((.., group), users) in IP6_MC_GROUPS.lock().range((ns, ifindex, [0; 16])..=last) {
-            *groups.entry(*group).or_default() += users;
-        }
-        let Some(iface) = ifindex_ifname(ns, ifindex) else {
-            continue;
-        };
-        let shown =
-            groups.into_iter().map(
-                |(group, users)| narf_filesystem::procfs::net::Igmp6Snapshot {
-                    ifindex,
-                    iface: String::from(&*iface),
-                    group,
-                    users,
-                    flags: mcast::flags(&group),
-                    timer: 0,
-                },
-            );
-        out.extend(shown);
-    }
-    out
 }
 
 /// Source of `sock_gen_cookie` values.
@@ -533,92 +472,12 @@ static NEXT_SOCK_COOKIE: AtomicU64 = AtomicU64::new(1);
 
 /// Loopback's fixed ifindex.
 pub(super) const LOOPBACK_IFINDEX: u32 = 1;
-/// 224.0.0.1 (all-hosts): every IPv4 device joins it at bring-up
-/// (`ip_mc_up` → `ip_mc_inc_group(IGMP_ALL_HOSTS)`).
-const IGMP_ALL_HOSTS: u32 = 0xE000_0001;
-
 pub(super) fn is_multicast_v4(addr: u32) -> bool {
     addr >> 28 == 0xE
 }
 
 pub(super) fn is_multicast_v6(addr: &[u8; 16]) -> bool {
     addr[0] == 0xff
-}
-
-/// Is `group` joined on device `ifindex` in `ns` (`ip_check_mc_rcv`'s
-/// membership half)?
-pub(super) fn host_joined_v4(ns: u64, ifindex: u32, group: u32) -> bool {
-    group == IGMP_ALL_HOSTS || IP_MC_GROUPS.lock().contains_key(&(ns, ifindex, group))
-}
-
-/// `ipv6_chk_mcast_addr`: the all-nodes groups are joined on every device, and others by
-/// what it is.
-pub(super) fn host_joined_v6(ns: u64, ifindex: u32, group: &[u8; 16]) -> bool {
-    let all_nodes = group[2..15] == [0; 13] && group[15] == 1 && matches!(group[1], 1 | 2);
-    all_nodes
-        || IP6_MC_GROUPS.lock().contains_key(&(ns, ifindex, *group))
-        || ifindex_name(ns, ifindex)
-            .is_some_and(|name| narf_net::ipv6::mcast::own_groups(ns, &name).contains_key(group))
-}
-
-/// `ip_mc_destroy_dev` / `ipv6_mc_destroy_dev`: a device that ends or moves to
-/// another network namespace has no groups any more, and another one may have its
-/// number next.
-fn mc_netdev_event(event: u32, info: &narf_net::netdev_notifier::NetdevNotifierInfo<'_>) -> i32 {
-    if event == narf_net::netdev_notifier::NETDEV_UNREGISTER {
-        let gone = (info.dev.net_ns_id, info.dev.ifindex);
-        let stays = |ns: u64, ifindex: u32| (ns, ifindex) != gone;
-        IP_MC_GROUPS.lock().retain(|key, _| stays(key.0, key.1));
-        IP6_MC_GROUPS.lock().retain(|key, _| stays(key.0, key.1));
-    }
-    narf_net::netdev_notifier::NOTIFY_DONE
-}
-
-/// `register_netdevice_notifier(&ip_netdev_notifier)` (`devinet_init`) for the
-/// groups, done with the first one that is joined.
-fn mc_ensure_notifier() {
-    static NOTIFIER: narf_net::netdev_notifier::NotifierBlock =
-        narf_net::netdev_notifier::NotifierBlock {
-            notifier_call: mc_netdev_event,
-            priority: 0,
-        };
-    static REGISTERED: AtomicBool = AtomicBool::new(false);
-    if !REGISTERED.swap(true, Ordering::AcqRel) {
-        let _ = narf_net::netdev_notifier::register_netdevice_notifier(&NOTIFIER);
-    }
-}
-
-fn mc_inc_v4(ns: u64, ifindex: u32, group: u32) {
-    mc_ensure_notifier();
-    *IP_MC_GROUPS.lock().entry((ns, ifindex, group)).or_insert(0) += 1;
-}
-
-fn mc_dec_v4(ns: u64, ifindex: u32, group: u32) {
-    let mut g = IP_MC_GROUPS.lock();
-    if let Some(n) = g.get_mut(&(ns, ifindex, group)) {
-        *n -= 1;
-        if *n == 0 {
-            g.remove(&(ns, ifindex, group));
-        }
-    }
-}
-
-fn mc_inc_v6(ns: u64, ifindex: u32, group: [u8; 16]) {
-    mc_ensure_notifier();
-    *IP6_MC_GROUPS
-        .lock()
-        .entry((ns, ifindex, group))
-        .or_insert(0) += 1;
-}
-
-fn mc_dec_v6(ns: u64, ifindex: u32, group: [u8; 16]) {
-    let mut g = IP6_MC_GROUPS.lock();
-    if let Some(n) = g.get_mut(&(ns, ifindex, group)) {
-        *n -= 1;
-        if *n == 0 {
-            g.remove(&(ns, ifindex, group));
-        }
-    }
 }
 
 // ── Device lookups by a number of the socket's network namespace ──
@@ -860,22 +719,8 @@ impl SocketFile {
     /// `ip_mc_drop_socket` / `ipv6_sock_mc_close`: leave every group on
     /// close.
     pub(super) fn release_multicast(&self) {
-        let ns = self.net_ns_id();
-        let mut guard = self.options.lock();
-        for m in core::mem::take(&mut guard.ext.ip_mc_list) {
-            mc_dec_v4(ns, m.ifindex, m.group);
-        }
-        drop(guard);
-        self.leave_groups_v6();
-    }
-
-    /// `__ipv6_sock_mc_close`.
-    pub(super) fn leave_groups_v6(&self) {
-        let ns = self.net_ns_id();
-        let left = core::mem::take(&mut self.options.lock().ext.ipv6_mc_list);
-        for m in left {
-            mc_dec_v6(ns, m.ifindex, m.group);
-        }
+        self.release_groups4();
+        self.release_groups6();
     }
 
     /// Options this module owns. `None` hands the option back to the
@@ -892,9 +737,19 @@ impl SocketFile {
             SOL_RAW if self.domain == AF_INET && self.kind == SOCK_RAW => {
                 Some(self.icmp_filter_set(name, value))
             }
+            SOL_RAW if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
+                Some(self.raw6_set(level, name, value))
+            }
+            IPPROTO_IPV6
+                if self.domain == AF_INET6
+                    && self.kind == SOCK_RAW
+                    && raw6_options::is_one(name) =>
+            {
+                Some(self.raw6_set(level, name, value))
+            }
             IPPROTO_IP if self.ip_level_applies() => self.ip_set(name, value),
-            IPPROTO_IP if self.family() == AF_INET6 => Some(ENOPROTOOPT_R),
-            IPPROTO_IPV6 if self.family() == AF_INET6 => self.ipv6_set(name, value),
+            IPPROTO_IP if self.domain == AF_INET6 => Some(ENOPROTOOPT_R),
+            IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_set(name, value),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
                 self.icmp6_set(name, value)
             }
@@ -920,8 +775,15 @@ impl SocketFile {
             SOL_RAW if self.domain == AF_INET && self.kind == SOCK_RAW => {
                 Some(self.icmp_filter_get(name, buf))
             }
+            SOL_RAW | IPPROTO_IPV6
+                if self.domain == AF_INET6
+                    && self.kind == SOCK_RAW
+                    && (level == SOL_RAW || raw6_options::is_one(name)) =>
+            {
+                Some(self.raw6_get(name, buf))
+            }
             IPPROTO_IP if self.ip_level_applies() => self.ip_get(name, buf),
-            IPPROTO_IPV6 if self.family() == AF_INET6 => self.ipv6_get(name, buf),
+            IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_get(name, buf),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
                 self.icmp6_get(name, buf)
             }
@@ -1020,18 +882,6 @@ impl SocketFile {
             .filter(|a| a.body.len() >= 2)
             .map_or(0, |a| u32::from(u16::from_be_bytes([a.body[0], a.body[1]])))
     }
-
-    fn is_established(&self) -> bool {
-        matches!(
-            &*self.state.lock(),
-            SocketState::InetConnected { .. }
-                | SocketState::Inet6Connected { .. }
-                | SocketState::InetWired { .. }
-                | SocketState::Inet6Wired { .. }
-                | SocketState::InetDgram { peer: Some(_), .. }
-                | SocketState::Inet6Dgram { peer: Some(_), .. }
-        )
-    }
 }
 
 /// `ip6_sock_set_addr_preferences`: `None` for a conflicting request.
@@ -1065,27 +915,6 @@ fn addr_preferences(current: u32, val: u32) -> Option<u32> {
 }
 
 // ── Multicast delivery ──
-
-/// `ip_mc_sf_allow` without source filters: a socket takes a datagram for
-/// `group` arriving on `dif` when it joined that group on that device, or,
-/// having not, while IP_MULTICAST_ALL is set.
-pub(super) fn ip_mc_sf_allow(sock: &SocketFile, group: u32, dif: u32) -> bool {
-    if !is_multicast_v4(group) {
-        return true;
-    }
-    let o = sock.options.lock();
-    o.ext
-        .ip_mc_list
-        .iter()
-        .any(|m| m.group == group && m.ifindex == dif)
-        || o.ext.ip_mc_all
-}
-
-/// `inet6_mc_check` without source filters (ifindex is not compared).
-pub(super) fn inet6_mc_check(sock: &SocketFile, group: &[u8; 16]) -> bool {
-    let o = sock.options.lock();
-    o.ext.ipv6_mc_list.iter().any(|m| m.group == *group) || o.ext.ipv6_mc_all
-}
 
 /// Where a multicast datagram from an AF_INET socket leaves:
 /// `IP_MULTICAST_IF`, else the bound device, else the route. `None` is
@@ -1129,45 +958,4 @@ pub(super) fn mc_source_v4(ns: u64, ifindex: u32) -> u32 {
         .into_iter()
         .find(|i| narf_net::iface::ifindex_of(&i.name) == Some(ifindex))
         .map_or(0, |i| u32::from_be_bytes(i.ipv4))
-}
-
-#[cfg(any(test, feature = "kernel-test"))]
-mod tests {
-    use super::*;
-    use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_net::iface;
-
-    /// `ip_mc_destroy_dev` and `ipv6_mc_destroy_dev`: the next device of a number
-    /// has none of the groups of the one before.
-    fn smoke_groups_end_with_their_device() -> TestResult {
-        const CARD: &str = "mcgone0";
-        const GROUP: u32 = 0xEF01_0203;
-        const GROUP6: [u8; 16] = [0xff, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 0x34];
-        iface::register(CARD, [0x02, 0, 0, 0, 0x6d, 0x63], |_, _| Ok(()));
-        let Some(ifindex) = iface::ifindex_of(CARD) else {
-            return TestResult::Fail("no device");
-        };
-        mc_inc_v4(0, ifindex, GROUP);
-        mc_inc_v6(0, ifindex, GROUP6);
-        mc_inc_v4(0, LOOPBACK_IFINDEX, GROUP);
-        let joined = || {
-            (
-                host_joined_v4(0, ifindex, GROUP),
-                host_joined_v6(0, ifindex, &GROUP6),
-                host_joined_v4(0, LOOPBACK_IFINDEX, GROUP),
-            )
-        };
-        let before = joined();
-        iface::unregister(CARD);
-        let after = joined();
-        // What a socket does when it leaves a group whose device is gone.
-        mc_dec_v4(0, ifindex, GROUP);
-        mc_dec_v6(0, ifindex, GROUP6);
-        mc_dec_v4(0, LOOPBACK_IFINDEX, GROUP);
-        if before != (true, true, true) || after != (false, false, true) {
-            return TestResult::Fail("the groups are not those of the device");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("net/socket", smoke_groups_end_with_their_device);
 }

@@ -31,7 +31,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::pump::PumpCore;
 
@@ -492,7 +492,7 @@ struct Session {
     closing: bool,
 }
 
-static SESSIONS: IrqSafeSpinLock<Vec<Session>> = IrqSafeSpinLock::new(Vec::new());
+static SESSIONS: SharedRegistryLock<Vec<Session>> = SharedRegistryLock::new(Vec::new());
 /// Live session count, so the pump skips the lock when idle.
 static SESSION_COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -533,6 +533,7 @@ pub fn add_connection(
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let pattern = if device.is_empty() { "bnep%d" } else { device };
+    let _setup = narf_net::iface::DriverSetup::begin();
     let ifname = narf_net::iface::try_register_with_context(0, pattern, local, id, bnep_xmit, 0)
         .map_err(BnepError::Netdev)?;
     narf_net::iface::set_driver_info(&ifname, "bnep", None, String::new());

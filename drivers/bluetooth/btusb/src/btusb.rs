@@ -80,7 +80,7 @@ use narf_bluetooth::event::{CommandComplete, CommandStatus, EventCode};
 use narf_bluetooth::hci::{Command, Event};
 use narf_bluetooth::opcode as op;
 use narf_bluetooth::transport::{HciTransport, TransportError};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::xhci::{EndpointConfig, EndpointKind, Xhci};
 
@@ -498,7 +498,8 @@ impl fmt::Debug for BtUsbDevice {
 /// Registry of bound USB Bluetooth controllers. Entries are removed
 /// by the detach hook ([`detach_btusb_slot`], issue #890); a slot
 /// id reused by a replug gets a fresh entry.
-static BTUSB_DEVICES: IrqSafeSpinLock<Vec<Arc<BtUsbDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static BTUSB_DEVICES: SharedRegistryLock<Vec<Arc<BtUsbDevice>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Snapshot the registry. Used by tests + future data-plane.
 pub fn devices() -> Vec<Arc<BtUsbDevice>> {
@@ -1811,6 +1812,21 @@ pub async fn try_bind_btusb_already_addressed(
         if ret.len() >= 9 && ret[0] == 0 {
             info.le_features.copy_from_slice(&ret[1..9]);
         }
+        // What an LE controller does at the same time (§7.8.27).
+        if let Ok(ret) = send_command_and_await_complete(
+            xhci_dev,
+            slot_id,
+            eps.interface,
+            event_dci,
+            op::HCI_LE_READ_SUPPORTED_STATES,
+            &[],
+        )
+        .await
+        {
+            if ret.len() >= 9 && ret[0] == 0 {
+                info.le_states.copy_from_slice(&ret[1..9]);
+            }
+        }
     }
 
     // Register a sync-context transport for Stage-1+ callers (L2CAP
@@ -1865,7 +1881,7 @@ pub async fn try_bind_btusb_already_addressed(
     // second dongle must not replace the first's entry.
     narf_power::device_pm::register_device_pm_ops(
         &alloc::format!("btusb-hci{}", hci_index),
-        Arc::new(BtUsbPm { hci_index }),
+        narf_lib::sync::shared_arc(BtUsbPm { hci_index }),
     );
 
     {
@@ -2214,7 +2230,7 @@ mod tests {
         const EV_INDEX_REMOVED: u16 = 0x0005;
 
         static CAPTURED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
-        fn capture_sink(event: &[u8]) {
+        fn capture_sink(event: &[u8], _audience: narf_filesystem::bluetooth::MgmtAudience) {
             CAPTURED.lock().push(event.to_vec());
         }
 

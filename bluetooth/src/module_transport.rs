@@ -9,7 +9,7 @@ use crate::controller;
 use crate::hci::{Command, Event};
 use crate::transport::{HciTransport, TransportError};
 use alloc::{sync::Arc, vec::Vec};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_modules::kabi_hci::{self, ModuleHciIo};
 
 const COMMAND: u32 = 1;
@@ -41,7 +41,8 @@ struct ModuleTransport {
     state: IrqSafeSpinLock<State>,
 }
 
-static TRANSPORTS: IrqSafeSpinLock<Vec<Arc<ModuleTransport>>> = IrqSafeSpinLock::new(Vec::new());
+static TRANSPORTS: SharedRegistryLock<Vec<Arc<ModuleTransport>>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn error(rc: i32) -> TransportError {
     match rc {
@@ -159,7 +160,7 @@ impl HciTransport for ModuleTransport {
 }
 
 fn register(owner: u64, token: u64, io: ModuleHciIo) -> i32 {
-    let transport = Arc::new(ModuleTransport {
+    let transport = narf_lib::sync::shared_arc(ModuleTransport {
         owner,
         token,
         io,

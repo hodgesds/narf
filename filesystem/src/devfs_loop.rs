@@ -69,7 +69,7 @@ use core::task::Poll;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, OpenedFile, Stat};
 
@@ -258,16 +258,17 @@ impl LoopState {
     }
 
     /// `loop_update_limits`: take on `block_size`, or the default for `None`.
-    fn set_block_size(&mut self, block_size: Option<u32>) {
+    /// The backing file has `size` bytes.
+    fn set_block_size(&mut self, block_size: Option<u32>, size: u64) {
         self.block_size = block_size.unwrap_or_else(|| self.default_block_size());
         self.update_dio();
-        self.refresh_capacity();
+        self.refresh_capacity(size);
     }
 
-    /// The bytes of `file` that the device shows (`lo_calculate_size`): from
-    /// `offset` to the size limit or end of file.
-    fn span(&self, file: &dyn FileOps) -> u64 {
-        let available = file.stat().size.saturating_sub(self.offset);
+    /// The bytes that the device shows of a file of `size` bytes
+    /// (`lo_calculate_size`): from `offset` to the size limit or end of file.
+    fn span(&self, size: u64) -> u64 {
+        let available = size.saturating_sub(self.offset);
         if self.size_limit == 0 {
             available
         } else {
@@ -276,15 +277,10 @@ impl LoopState {
     }
 
     /// Recompute `capacity_bytes` from the backing file's current
-    /// size (Linux `loop_set_size`), rounded down to a whole block.
-    fn refresh_capacity(&mut self) {
-        let Some(backing) = &self.backing else {
-            self.capacity_bytes = 0;
-            return;
-        };
-        let span = self.span(&*backing.file);
+    /// `size` (Linux `loop_set_size`), rounded down to a whole block.
+    fn refresh_capacity(&mut self, size: u64) {
         let block = u64::from(self.block_size.max(1));
-        self.capacity_bytes = span / block * block;
+        self.capacity_bytes = self.span(size) / block * block;
     }
 }
 
@@ -329,14 +325,14 @@ fn ensure_preallocated() {
         if devices.iter().any(|d| d.number == number) {
             continue;
         }
-        devices.push(Arc::new(LoopDevice::new(number)));
+        devices.push(narf_lib::sync::shared_arc(LoopDevice::new(number)));
     }
     devices.sort_by_key(|d| d.number);
 }
 
 impl LoopDevice {
     fn new(number: u32) -> Self {
-        let name: &'static str = Box::leak(format!("loop{number}").into_boxed_str());
+        let name = narf_lib::shared_alloc::shared_static_str(&format!("loop{number}"));
         Self {
             number,
             name,
@@ -347,6 +343,22 @@ impl LoopDevice {
 
     fn is_bound(&self) -> bool {
         self.state.lock().backing.is_some()
+    }
+
+    /// The state of a bound device, locked, and the size of its backing file.
+    /// The file is asked with the state unlocked: it may be another loop
+    /// device, whose state is locked for the answer, or belong to a filesystem
+    /// with locks of its own. Asked again if another file took its place.
+    fn lock_with_size(&self) -> Result<(IrqSafeSpinLockGuard<'_, LoopState>, u64), FsError> {
+        loop {
+            let backing = self.state.lock().backing.clone();
+            let backing = backing.ok_or(FsError::NoDeviceAddress)?;
+            let size = backing.file.stat().size;
+            let state = self.state.lock();
+            if is_backing(&state, &backing) {
+                return Ok((state, size));
+            }
+        }
     }
 
     /// `LO_FLAGS_AUTOCLEAR`: the last close unbinds the device (`lo_release`).
@@ -372,7 +384,7 @@ fn add_device(number: u32) -> Result<Arc<LoopDevice>, FsError> {
     if devices.iter().any(|d| d.number == number) {
         return Err(FsError::AlreadyExists);
     }
-    let device = Arc::new(LoopDevice::new(number));
+    let device = narf_lib::sync::shared_arc(LoopDevice::new(number));
     devices.push(device.clone());
     devices.sort_by_key(|d| d.number);
     Ok(device)
@@ -422,14 +434,30 @@ pub fn lookup_loop_file(name: &str) -> Option<Arc<dyn FileOps>> {
 /// registry; the enumeration dedupes by name.
 pub fn enumerate_loop_devices() -> Vec<(String, FileType)> {
     ensure_preallocated();
-    DEVICES
-        .lock()
+    loop_devices()
         .iter()
         .map(|d| (d.name.to_string(), FileType::Block))
         .collect()
 }
 
+/// Every loop device there is, bound or not.
+fn loop_devices() -> Vec<Arc<LoopDevice>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || DEVICES.lock(),
+        |devices| devices.len(),
+        |devices, listed| listed.extend(devices.iter().cloned()),
+    )
+}
+
 // ── binding lifecycle ───────────────────────────────────────────────
+
+/// Whether the device with `state` is still bound to `backing`.
+fn is_backing(state: &LoopState, backing: &Arc<Backing>) -> bool {
+    state
+        .backing
+        .as_ref()
+        .is_some_and(|now| Arc::ptr_eq(now, backing))
+}
 
 /// The status fields a bind or `LOOP_SET_STATUS64` carries.
 // NOTE: no derived `Default` — `[u8; 64]` has no `Default` impl on
@@ -555,7 +583,8 @@ fn bind(
         validate_block_size(block_size)?;
     }
     let writable = file.writable;
-    let backing = Backing::new(file, info.file_name);
+    let backing = narf_lib::sync::shared_arc(Backing::new(file, info.file_name));
+    let size = backing.file.stat().size;
     {
         let _stacking = STACKING.lock();
         validate_stack(device, backing.lower)?;
@@ -563,7 +592,7 @@ fn bind(
         if state.backing.is_some() {
             return Err(FsError::Busy);
         }
-        state.backing = Some(Arc::new(backing));
+        state.backing = Some(backing);
         state.offset = info.offset;
         state.size_limit = info.size_limit;
         state.flags = info.flags;
@@ -571,7 +600,7 @@ fn bind(
             state.flags |= LO_FLAGS_READ_ONLY;
         }
         // Not that of an earlier binding.
-        state.set_block_size(block_size);
+        state.set_block_size(block_size, size);
     }
     publish(device);
     Ok(())
@@ -585,10 +614,7 @@ fn set_block_size(device: &Arc<LoopDevice>, block_size: u64) -> Result<(), FsErr
         return Err(FsError::Busy);
     }
     {
-        let mut state = device.state.lock();
-        if state.backing.is_none() {
-            return Err(FsError::NoDeviceAddress);
-        }
+        let (mut state, size) = device.lock_with_size()?;
         let block_size = match block_size {
             0 => state.default_block_size(),
             size => u32::try_from(size).map_err(|_| FsError::InvalidData)?,
@@ -597,7 +623,7 @@ fn set_block_size(device: &Arc<LoopDevice>, block_size: u64) -> Result<(), FsErr
             return Ok(());
         }
         validate_block_size(block_size)?;
-        state.set_block_size(Some(block_size));
+        state.set_block_size(Some(block_size), size);
     }
     if !crate::sysfs::partition_nodes(device.name).is_empty() {
         scan_partitions(device);
@@ -657,8 +683,13 @@ fn change_backing(device: &Arc<LoopDevice>, file: OpenedFile) -> Result<(), FsEr
         }
     }
     validate_backing(&*file.file)?;
-    let backing = Backing::new(file, [0; 64]);
-    let (old, partscan) = {
+    let backing = narf_lib::sync::shared_arc(Backing::new(file, [0; 64]));
+    let size = backing.file.stat().size;
+    let (old, partscan) = loop {
+        // Sizes are asked for with no loop lock held: see `lock_with_size`.
+        let before = device.state.lock().backing.clone();
+        let before = before.ok_or(FsError::NoDeviceAddress)?;
+        let size_before = before.file.stat().size;
         let _stacking = STACKING.lock();
         validate_stack(device, backing.lower)?;
         let mut state = device.state.lock();
@@ -669,17 +700,17 @@ fn change_backing(device: &Arc<LoopDevice>, file: OpenedFile) -> Result<(), FsEr
         if !state.read_only() {
             return Err(FsError::InvalidData);
         }
-        let sectors = |file: &dyn FileOps| state.span(file) >> 9;
-        if let Some(old) = &state.backing {
-            if sectors(&*old.file) != sectors(&*backing.file) {
-                return Err(FsError::InvalidData);
-            }
-            let file_name = *old.file_name.lock();
-            *backing.file_name.lock() = file_name;
+        if !is_backing(&state, &before) {
+            continue;
         }
-        let old = state.backing.replace(Arc::new(backing));
+        if state.span(size_before) >> 9 != state.span(size) >> 9 {
+            return Err(FsError::InvalidData);
+        }
+        let file_name = *before.file_name.lock();
+        *backing.file_name.lock() = file_name;
+        let old = state.backing.replace(backing);
         state.update_dio();
-        (old, state.flags & LO_FLAGS_PARTSCAN != 0)
+        break (old, state.flags & LO_FLAGS_PARTSCAN != 0);
     };
     if let Some(old) = old {
         let _ = crate::wait_sync(old.file.fsync(false));
@@ -791,9 +822,12 @@ fn on_another_stack<T: Send + 'static>(
         return Err(NoStack);
     }
     request.times += 1;
-    let answer: Arc<IrqSafeSpinLock<Answer<T>>> = Arc::new(IrqSafeSpinLock::new((None, None)));
+    let answer: Arc<IrqSafeSpinLock<Answer<T>>> =
+        narf_lib::sync::shared_arc(IrqSafeSpinLock::new((None, None)));
     let worker = answer.clone();
-    let task = async move {
+    // What it allocates starts no I/O, which could come back to this device
+    // (`PF_MEMALLOC_NOIO` in `loop_process_work`).
+    let task = narf_memory::context::noio(async move {
         let result = request.run(work);
         let waiter = {
             let mut answer = worker.lock();
@@ -803,7 +837,7 @@ fn on_another_stack<T: Send + 'static>(
         if let Some(waiter) = waiter {
             waiter.wake();
         }
-    };
+    });
     let spawned = narf_scheduler::try_spawn_stackful_with_spec(
         task,
         narf_scheduler::TaskSpec::kernel_any(),
@@ -1104,11 +1138,10 @@ fn encode_info(device: &LoopDevice) -> Result<[u8; LOOP_INFO64_SIZE], FsError> {
 /// recomputed and a newly requested partscan runs.
 fn set_status(device: &Arc<LoopDevice>, info: LoopInfo) -> Result<(), FsError> {
     let rescan = {
-        let mut state = device.state.lock();
-        let Some(backing) = &state.backing else {
-            return Err(FsError::NoDeviceAddress);
-        };
-        *backing.file_name.lock() = info.file_name;
+        let (mut state, size) = device.lock_with_size()?;
+        if let Some(backing) = &state.backing {
+            *backing.file_name.lock() = info.file_name;
+        }
         let was_partscan = state.flags & LO_FLAGS_PARTSCAN != 0;
         state.offset = info.offset;
         state.size_limit = info.size_limit;
@@ -1116,7 +1149,7 @@ fn set_status(device: &Arc<LoopDevice>, info: LoopInfo) -> Result<(), FsError> {
             | (state.flags & !(SET_STATUS_SETTABLE & SET_STATUS_CLEARABLE));
         // For the new offset.
         state.update_dio();
-        state.refresh_capacity();
+        state.refresh_capacity(size);
         info.flags & LO_FLAGS_PARTSCAN != 0 && !was_partscan
     };
     if rescan {
@@ -1205,11 +1238,8 @@ fn loop_ioctl(
             Ok(0)
         }
         LOOP_SET_CAPACITY => {
-            let mut state = device.state.lock();
-            if state.backing.is_none() {
-                return Err(FsError::NoDeviceAddress);
-            }
-            state.refresh_capacity();
+            let (mut state, size) = device.lock_with_size()?;
+            state.refresh_capacity(size);
             Ok(0)
         }
         LOOP_SET_DIRECT_IO => {
@@ -1247,7 +1277,7 @@ fn control_ioctl(cmd: u32, arg: u64) -> Result<u64, FsError> {
         LOOP_CTL_GET_FREE => {
             ensure_preallocated();
             // Lowest unbound existing device first.
-            let existing: Vec<Arc<LoopDevice>> = DEVICES.lock().iter().cloned().collect();
+            let existing = loop_devices();
             if let Some(device) = existing.iter().find(|d| !d.is_bound()) {
                 return Ok(u64::from(device.number));
             }

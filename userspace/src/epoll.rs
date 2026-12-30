@@ -254,23 +254,19 @@ impl EpollRegistration {
     /// polled rather than listed, without acting on it.
     fn deliverable(self: &Arc<Self>) -> bool {
         let item = self.snapshot();
-        if (item.events & EPOLLONESHOT) != 0
-            && (item.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE)) == 0
-        {
-            return false;
-        }
-        let Some(file) = item.file.upgrade() else {
-            return false;
-        };
-        let cur = file.poll_readiness_at(item.offset);
-        let want = item.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
-        let ready = cur & (want | EPOLLERR | EPOLLHUP);
+        let ready = item.wanted_events();
         if ready == 0 {
             return false;
         }
         // An edge-triggered registration delivers only bits it has not
         // reported yet.
         (item.events & EPOLLET) == 0 || (ready & !item.last_mask) != 0
+    }
+
+    /// Linux `ep_item_poll`: whether the file has an event that this
+    /// registration asks for, reported before or not.
+    fn has_event(self: &Arc<Self>) -> bool {
+        self.snapshot().wanted_events() != 0
     }
 
     /// Cut the per-fd wake off from the instance. Waits out a wake that is
@@ -404,7 +400,22 @@ struct EpollReady {
     /// so deadline discovery is O(number of timed/fallback sources), not O(all
     /// interests).
     deadline_poll: BTreeMap<i32, (Arc<EpollRegistration>, u64)>,
+    /// The number of the newest [`ReadySample`].
+    samples: u64,
 }
+
+/// Whether something was listed when `ready` was last held. The numbers follow
+/// the order in which `ready` was held, so of two samples the one with the
+/// larger number is the later one.
+#[derive(Clone, Copy, Debug)]
+struct ReadySample {
+    number: u64,
+    listed: bool,
+}
+
+/// What an epoll with an event to deliver reports to those that watch it: Linux
+/// `__ep_eventpoll_poll`'s `EPOLLIN | EPOLLRDNORM`.
+const EPOLL_READABLE: u32 = narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
 
 type ReadyCandidate = (Arc<EpollRegistration>, bool);
 
@@ -564,6 +575,31 @@ impl EpollReady {
         }
     }
 
+    /// The first registration of the list, which stays there.
+    fn front(&self) -> Option<Arc<EpollRegistration>> {
+        let node = self.head.load(Ordering::Relaxed).cast_const();
+        if node.is_null() {
+            return None;
+        }
+        // SAFETY: `node` came from `Arc::into_raw`, and the membership in this
+        // locked queue owns a reference to it.
+        unsafe { Arc::increment_strong_count(node) };
+        // SAFETY: the reference taken just now.
+        Some(unsafe { Arc::from_raw(node) })
+    }
+
+    /// Take `registration` off the list to ask its file for events. `false` if
+    /// it is not there any more. [`Self::finish_poll_at`] ends it.
+    fn begin_poll(&mut self, registration: &Arc<EpollRegistration>) -> bool {
+        if registration.ready_state.load(Ordering::Relaxed) != READY_QUEUED {
+            return false;
+        }
+        let node = Arc::as_ptr(registration).cast_mut();
+        // SAFETY: as in `unlink`.
+        drop(unsafe { self.unlink_node(node, READY_POLLING) });
+        true
+    }
+
     fn unlink(&mut self, registration: &Arc<EpollRegistration>) {
         if registration.ready_state.load(Ordering::Relaxed) != READY_QUEUED {
             return;
@@ -622,6 +658,16 @@ impl EpollReady {
         let empty = self.head.load(Ordering::Relaxed).is_null();
         debug_assert_eq!(empty, self.len == 0);
         empty
+    }
+
+    /// What the list holds now, to publish once `ready` is released
+    /// ([`EpollInstance::publish_level`]).
+    fn sample(&mut self) -> ReadySample {
+        self.samples += 1;
+        ReadySample {
+            number: self.samples,
+            listed: !self.is_empty(),
+        }
     }
 }
 
@@ -918,10 +964,26 @@ impl Drop for EpollWaiters {
 /// nests event loops (an inner `wl_event_loop`'s epoll fd is an event source
 /// in the outer loop), so a Wayland compositor blocks on its very first
 /// `epoll_wait` with no wakeup, ever. Polling outside the lock fixes it.
+impl EpollSnapshot {
+    /// The events that the file has and the registration asks for. None once
+    /// `EPOLLONESHOT` has disarmed it.
+    fn wanted_events(&self) -> u32 {
+        if !EpollRegistration::events_enabled(self.events) {
+            return 0;
+        }
+        let Some(file) = self.file.upgrade() else {
+            return 0;
+        };
+        let want = self.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
+        let want = want | EPOLLERR | EPOLLHUP;
+        file.poll_readiness_for(self.offset, want) & want
+    }
+}
+
 fn poll_item_readiness(item: &EpollSnapshot) -> u32 {
     item.file
         .upgrade()
-        .map(|o| o.poll_readiness_at(item.offset))
+        .map(|o| o.poll_readiness_for(item.offset, item.events | EPOLLERR | EPOLLHUP))
         .unwrap_or(0)
 }
 
@@ -940,13 +1002,19 @@ struct EpollFdWake {
 }
 
 fn efw_fire(w: &EpollFdWake) {
-    let backref = w.registration.instance.lock();
+    // An epoll that others watch passes the event on from here, with this lock and
+    // that of its own cell held. `ep_loop_check` lets no epoll watch itself, however
+    // many are in between (Linux `ep_poll_safewake`'s `spin_lock_irqsave_nested`).
+    // The ready list of that epoll goes by the same level: with the one of an epoll
+    // held, its cell is taken, whose events come here.
+    let level = w.registration.instance.chain_level();
+    let backref = w.registration.instance.lock_nested(level);
     if let Some(instance) = backref.0 {
         // SAFETY: the back-pointer is cleared under this lock before the
         // instance is destroyed (`EpollBackref`), the lock is held across the
         // call, and the instance lives in the `Arc` its file owns, so it has
         // not moved since the registration was created.
-        unsafe { instance.as_ref() }.push_ready(&w.registration);
+        unsafe { instance.as_ref() }.push_ready_at(&w.registration, level);
     }
 }
 
@@ -1108,32 +1176,101 @@ enum CtlModOutcome {
 
 impl EpollInstance {
     fn lock_ready(&self) -> ReadyGuard<'_> {
+        self.lock_ready_at(0)
+    }
+
+    /// [`Self::lock_ready`] for an epoll that `level` others pass an event on to.
+    fn lock_ready_at(&self, level: u8) -> ReadyGuard<'_> {
         ReadyGuard {
             summary: &self.ready_summary,
-            ready: self.ready.lock(),
+            ready: self.ready.lock_nested(level),
         }
     }
 
-    fn list_ready(&self, registration: &Arc<EpollRegistration>) -> bool {
-        self.lock_ready().list(registration)
+    /// List `registration`. `None` if it has left the interest set.
+    fn list_ready_at(
+        &self,
+        registration: &Arc<EpollRegistration>,
+        level: u8,
+    ) -> Option<ReadySample> {
+        let mut ready = self.lock_ready_at(level);
+        ready.list(registration).then(|| ready.sample())
+    }
+
+    /// Publish in this epoll's own cell whether it was readable when `sample`
+    /// was taken, for an epoll or a `poll(2)` that watches it.
+    ///
+    /// Called with `ready` released, so an event can be listed and published
+    /// between a sample and its publication. The number of the sample keeps the
+    /// order: the cell has the level of the latest one, and an epoll that finds
+    /// itself empty does not hide the event from those that watch it.
+    fn publish_level(&self, sample: ReadySample, readable: bool, event: bool) {
+        let (add, clear) = if readable {
+            (EPOLL_READABLE, 0)
+        } else {
+            (0, EPOLL_READABLE)
+        };
+        let event = if event { EPOLL_READABLE } else { 0 };
+        self.self_readiness
+            .publish_sample(sample.number, add, clear, event);
+    }
+
+    /// Linux `__ep_eventpoll_poll`: whether a listed registration has an event.
+    /// One whose event is gone, as the data was read since, leaves the list
+    /// here; the next event lists it again.
+    fn listed_has_event(&self) -> bool {
+        let mut left = self.lock_ready().len;
+        while left != 0 {
+            left -= 1;
+            let first = self.lock_ready().front();
+            let Some(registration) = first else {
+                return false;
+            };
+            // The usual case, which leaves the list alone.
+            if registration.has_event() {
+                return true;
+            }
+            if !self.lock_ready().begin_poll(&registration) {
+                continue;
+            }
+            // Asked again off the list: an event of before that may have found
+            // the registration listed and done nothing. One from here on marks
+            // it, and `finish_poll_at` lists it.
+            let has_event = registration.has_event();
+            self.lock_ready()
+                .finish_poll_at(&registration, has_event, true);
+            if has_event {
+                // `ep_done_scan`: who looked meanwhile found it gone.
+                self.wake_one_waiter();
+                return true;
+            }
+        }
+        // Whatever came in since has an event, or the next look finds out.
+        !self.ready_list_empty()
     }
 
     fn ready_list_empty(&self) -> bool {
         self.lock_ready().is_empty()
     }
 
-    /// List `fd` as ready (its per-fd waker fired) and wake the parked poller.
-    /// No-op if `fd` left the interest set.
+    /// [`Self::push_ready_at`] of an event that no other epoll passed on.
     fn push_ready(&self, registration: &Arc<EpollRegistration>) {
+        self.push_ready_at(registration, 0);
+    }
+
+    /// List `fd` as ready (its per-fd waker fired) and wake the parked poller.
+    /// No-op if `fd` left the interest set. `level`: how many epolls have passed the
+    /// event on, with their cells locked.
+    fn push_ready_at(&self, registration: &Arc<EpollRegistration>, level: u8) {
         // `ep_poll_callback`: "If the event mask does not contain any poll(2)
         // event, we consider the descriptor to be disabled" — a disarmed
         // EPOLLONESHOT item is neither queued nor allowed to take a wake.
         if !registration.enabled.load(Ordering::Acquire) {
             return;
         }
-        if !self.list_ready(registration) {
+        let Some(sample) = self.list_ready_at(registration, level) else {
             return;
-        }
+        };
         // Pair with the barrier after waiter publication: either this side
         // observes `has_parked_waiters`, or the waiter-side readiness recheck
         // observes the listing above. This is Linux's waitqueue_active() memory
@@ -1154,8 +1291,12 @@ impl EpollInstance {
             .has_nested_parent
             .load(core::sync::atomic::Ordering::Acquire)
         {
-            self.self_readiness
-                .set_event(narf_filesystem::POLL_IN, 0, narf_filesystem::POLL_IN);
+            self.self_readiness.publish_sample_chained(
+                sample.number,
+                EPOLL_READABLE,
+                0,
+                EPOLL_READABLE,
+            );
         }
     }
 
@@ -1221,6 +1362,7 @@ impl EpollInstance {
                 prefer_always_poll: false,
                 always_poll: BTreeMap::new(),
                 deadline_poll: BTreeMap::new(),
+                samples: 0,
             }),
             ready_summary: ReadySummary::new(),
             waiters: IrqSafeTicketSpinLock::new(EpollWaiters {
@@ -1411,16 +1553,21 @@ impl EpollInstance {
     /// those that were not there, because another epoll is about to watch this
     /// one. The caller holds [`NESTING`].
     fn track(&self, files: &mut BTreeSet<usize>) {
-        let watched: Vec<Watch> = {
-            let g = self.inner.lock();
+        {
+            let _interest = self.inner.lock();
             if self.tracked.swap(true, Ordering::AcqRel) {
                 return;
             }
-            g.interest
-                .values()
-                .map(|item| self.watch_key(&item.registration))
-                .collect()
-        };
+        }
+        // What registers from here on enters itself, and is found entered.
+        let watched = narf_lib::sync::snapshot_pre_reserved(
+            || self.inner.lock(),
+            |g| g.interest.len(),
+            |g, watched: &mut Vec<Watch>| {
+                let items = g.interest.values();
+                watched.extend(items.map(|item| self.watch_key(&item.registration)));
+            },
+        );
         // From here on the set changes only with NESTING held.
         for (done, watch) in watched.into_iter().enumerate() {
             resched_after(done);
@@ -1438,16 +1585,17 @@ impl EpollInstance {
 
     /// The files this epoll watches; for one that is an epoll, a reference.
     fn watched_files(&self) -> Vec<(usize, Option<Weak<dyn FileOps>>)> {
-        self.inner
-            .lock()
-            .interest
-            .values()
-            .map(|item| {
-                let registration = &item.registration;
-                let nested = registration.nests.then(|| registration.file.clone());
-                (registration.file_key(), nested)
-            })
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.inner.lock(),
+            |g| g.interest.len(),
+            |g, files| {
+                files.extend(g.interest.values().map(|item| {
+                    let registration = &item.registration;
+                    let nested = registration.nests.then(|| registration.file.clone());
+                    (registration.file_key(), nested)
+                }));
+            },
+        )
     }
 
     /// Retire one exact registration. Pairing the active-state transition with
@@ -1502,7 +1650,7 @@ impl EpollInstance {
             file.arm_readiness_persistent(sub_id, interest, &fd_waker)
         };
         let forwards_deadline = as_epoll(file).is_some();
-        let (ready_now, seeded) = {
+        let (sample, seeded) = {
             let mut state = registration.state.lock();
             if !registration.active.load(Ordering::Acquire)
                 || registration.sub_id.load(Ordering::Relaxed) != sub_id
@@ -1536,7 +1684,7 @@ impl EpollInstance {
             } else {
                 ready.remove_deadline_poll(registration);
             }
-            (!ready.is_empty(), seeded)
+            (ready.sample(), seeded)
         };
         if seeded {
             // CTL_ADD/MOD can make a watched source immediately ready while an
@@ -1551,14 +1699,12 @@ impl EpollInstance {
         // rising edge here fires any already-armed parent waker (a re-ADD after
         // the set drained), which is correct; a no-op if already level-high.
         // Only when nested (see `push_ready`).
-        if ready_now
+        if sample.listed
             && self
                 .has_nested_parent
                 .load(core::sync::atomic::Ordering::Acquire)
         {
-            let event = if seeded { narf_filesystem::POLL_IN } else { 0 };
-            self.self_readiness
-                .set_event(narf_filesystem::POLL_IN, 0, event);
+            self.publish_level(sample, true, seeded);
         }
     }
 
@@ -1805,9 +1951,9 @@ impl EpollInstance {
         task_id: u64,
         maxevents: usize,
     ) -> SmallBuf<(u32, u64), COLLECT_STACK_CAP> {
-        // A nested instance keeps its level in step with the list under
-        // `ready` (`finish_ready_cycle_with`, `poll_readiness`), so only an
-        // instance nobody watches takes the lock-free answers below.
+        // A nested instance keeps its level in step with the list by samples
+        // taken under `ready` (`finish_ready_cycle_with`, `poll_readiness`), so
+        // only an instance nobody watches takes the lock-free answers below.
         let lock_free = !self.has_nested_parent.load(Ordering::Acquire);
         // Linux `ep_events_available`, read before any lock: with nothing
         // listed and nothing to rescan there is nothing to scan. A caller
@@ -1856,21 +2002,15 @@ impl EpollInstance {
     fn finish_ready_cycle_with(&self, ready_remains: bool) {
         if ready_remains {
             self.wake_one_waiter();
-            if self
-                .has_nested_parent
-                .load(core::sync::atomic::Ordering::Acquire)
-            {
-                self.self_readiness.set_event(
-                    narf_filesystem::POLL_IN,
-                    0,
-                    narf_filesystem::POLL_IN,
-                );
-            }
-        } else if self
+        }
+        if self
             .has_nested_parent
             .load(core::sync::atomic::Ordering::Acquire)
         {
-            self.self_readiness.set(0, narf_filesystem::POLL_IN);
+            // The list as it is now: an event may have been listed since the
+            // scan that found `ready_remains`.
+            let sample = self.lock_ready().sample();
+            self.publish_level(sample, sample.listed, ready_remains);
         }
     }
 
@@ -1990,10 +2130,13 @@ impl EpollInstance {
             // Query current readiness — polled outside the fd-table lock so a
             // nested-epoll child can't deadlock on it (see poll_fd_readiness).
             let sub_id = registration.sub_id.load(Ordering::Acquire);
+            let events = registration.state.lock().events;
+            let interest = events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
+            let interest = interest | EPOLLERR | EPOLLHUP;
             let file = registration.file.upgrade();
             let cur_mask = file
                 .as_ref()
-                .map(|file| file.poll_readiness_at(registration.offset))
+                .map(|file| file.poll_readiness_for(registration.offset, interest))
                 .unwrap_or(0);
 
             let mut keep_ready = false;
@@ -2158,7 +2301,7 @@ impl FileOps for EpollInstance {
     }
 
     /// epoll-readiness for nested epoll / `poll(2)` over an epoll fd.
-    /// Returns POLL_IN iff `epoll_wait` would deliver at least one event
+    /// Returns [`EPOLL_READABLE`] iff `epoll_wait` would deliver at least one event
     /// — the filters MUST mirror `collect_ready`, or a `poll` that
     /// reports the epoll fd readable pairs with an `epoll_wait` that
     /// returns 0 events and the caller's event loop spins forever
@@ -2169,17 +2312,18 @@ impl FileOps for EpollInstance {
         let Some(_nest) = NestGuard::enter() else {
             return 0;
         };
-        // Durable providers publish directly into the authoritative ready list,
-        // matching Linux's O(1) ep_events_available() query. Only legacy/time-
-        // driven fallback sources need an unlocked provider poll.
-        if !self.ready_list_empty() {
+        // Durable providers list their registration with each event. The list
+        // may still hold one whose event is gone, so ask until one has an event.
+        // Legacy and time-driven sources are asked below.
+        if self.listed_has_event() {
             if self
                 .has_nested_parent
                 .load(core::sync::atomic::Ordering::Acquire)
             {
-                self.self_readiness.set(narf_filesystem::POLL_IN, 0);
+                let sample = self.lock_ready().sample();
+                self.publish_level(sample, true, false);
             }
-            return narf_filesystem::POLL_IN;
+            return EPOLL_READABLE;
         }
         for registration in self.park_recheck().always_poll {
             let item = registration.snapshot();
@@ -2206,9 +2350,10 @@ impl FileOps for EpollInstance {
                 .has_nested_parent
                 .load(core::sync::atomic::Ordering::Acquire)
             {
-                self.self_readiness.set(narf_filesystem::POLL_IN, 0);
+                let sample = self.lock_ready().sample();
+                self.publish_level(sample, true, false);
             }
-            return narf_filesystem::POLL_IN;
+            return EPOLL_READABLE;
         }
         // Reconcile our OWN cell level, now that we have computed the
         // authoritative answer and it is "not readable".
@@ -2241,17 +2386,15 @@ impl FileOps for EpollInstance {
             .has_nested_parent
             .load(core::sync::atomic::Ordering::Acquire)
         {
-            // Serialize the final empty observation with push_ready's list
-            // operation. Clearing is a falling edge and invokes no callbacks;
-            // a provider callback waiting on `ready` lists first and raises the
-            // cell after this lock is released.
-            let ready = self.lock_ready();
-            if !ready.is_empty() {
-                drop(ready);
-                self.self_readiness.set(narf_filesystem::POLL_IN, 0);
-                return narf_filesystem::POLL_IN;
+            // The final observation is ordered against push_ready's list
+            // operation by the number of the sample. An event listed after an
+            // empty one has a newer number, so its level stays, whichever of
+            // the two is published first.
+            let sample = self.lock_ready().sample();
+            self.publish_level(sample, sample.listed, false);
+            if sample.listed {
+                return EPOLL_READABLE;
             }
-            self.self_readiness.set(0, narf_filesystem::POLL_IN);
         }
         0
     }
@@ -2334,13 +2477,14 @@ impl FileOps for EpollInstance {
     /// `ep_show_fdinfo`: one `tfd:` line per registered descriptor.
     fn show_fdinfo(&self, out: &mut alloc::string::String) {
         use core::fmt::Write as _;
-        let registrations: Vec<Arc<EpollRegistration>> = self
-            .inner
-            .lock()
-            .interest
-            .values()
-            .map(|item| Arc::clone(&item.registration))
-            .collect();
+        let registrations = narf_lib::sync::snapshot_pre_reserved(
+            || self.inner.lock(),
+            |g| g.interest.len(),
+            |g, registrations: &mut Vec<Arc<EpollRegistration>>| {
+                let items = g.interest.values();
+                registrations.extend(items.map(|item| Arc::clone(&item.registration)));
+            },
+        );
         for registration in registrations {
             let Some(file) = registration.file.upgrade() else {
                 continue;
@@ -2742,12 +2886,17 @@ impl Drop for NestGuard {
 fn create_epoll(ctx: &mut dyn TrapContext, cloexec: bool) {
     let install_flags = if cloexec { crate::fd::FD_CLOEXEC } else { 0 };
 
+    let task = current_task_id();
+    // `anon_inode_getfile`.
+    if !fd::room_to_open(task, 1) {
+        ctx.set_return(to_ret(ENOMEM));
+        return;
+    }
     // The fd entry's ops Arc is the ONLY owner handle: every later
     // epoll_ctl/epoll_wait recovers the instance from the fd table
     // (`epoll_ops` + `as_epoll`), and closing the last fd drops it.
     let ops = EpollInstance::new() as Arc<dyn FileOps>;
 
-    let task = current_task_id();
     let new_fd = fd::install(
         task,
         crate::fd::FdEntry {
@@ -2769,9 +2918,6 @@ fn create_epoll(ctx: &mut dyn TrapContext, cloexec: bool) {
         // this arm unreachable "because NARF's fd table grows without
         // bound" — no longer true since RLIMIT_NOFILE enforcement, and
         // `smoke_abi_ioerrno_epoll_create_reports_emfile` covers it.
-        //
-        // LINUX-GAP: `ep_alloc` failing separately is -ENOMEM; NARF has no
-        // distinct allocation-failure path here, so that half stands.
         None => ctx.set_return(to_ret(EMFILE)),
     }
 }
@@ -3806,7 +3952,7 @@ mod tests {
                 .insert(FD, (Arc::clone(&registration), 1));
         }
         if in_ready {
-            ep.list_ready(&registration);
+            ep.list_ready_at(&registration, 0);
         }
         (ep, file)
     }
@@ -4035,7 +4181,7 @@ mod tests {
                 registration: Arc::clone(&registration),
             },
         );
-        ep.list_ready(&registration);
+        ep.list_ready_at(&registration, 0);
 
         if !ep.collect_ready(TASK, 1).is_empty() {
             return TestResult::Fail("an observation from before MOD must not be delivered");
@@ -4411,6 +4557,77 @@ mod tests {
     kernel_test_in!(
         "userspace/epoll",
         smoke_nested_epoll_arm_sees_existing_ready_child
+    );
+
+    /// A scan that found the list empty publishes that after `ready` is
+    /// released, so an event can be listed and published before it. The epoll
+    /// must stay readable for the one that watches it.
+    fn smoke_nested_epoll_keeps_the_level_of_the_later_sample() -> TestResult {
+        let (child, _file) = one_fd(EPOLLIN, 0, 0, true, false);
+        let child_ops = child.clone() as Arc<dyn FileOps>;
+        let parent = EpollInstance::new();
+        let parent_ops = parent.clone() as Arc<dyn FileOps>;
+        if !parent.ctl_add(FD + 1, &child_ops, 0, EPOLLIN, 0x44, &parent_ops) {
+            return TestResult::Fail("parent CTL_ADD failed");
+        }
+
+        let empty = child.lock_ready().sample();
+        if empty.listed || child.self_readiness.mask() != 0 {
+            return TestResult::Fail("an epoll without an event must not be readable");
+        }
+        let registration = Arc::clone(&child.inner.lock().interest[&FD].registration);
+        child.push_ready(&registration);
+        child.publish_level(empty, empty.listed, false);
+        if child.self_readiness.mask() & POLL_IN == 0 {
+            return TestResult::Fail("an older empty sample hid the event");
+        }
+
+        let _ = child.collect_ready(TASK, 1);
+        if child.poll_readiness() != 0 || child.self_readiness.mask() != 0 {
+            return TestResult::Fail("a later empty sample must take the level back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_nested_epoll_keeps_the_level_of_the_later_sample
+    );
+
+    /// `__ep_eventpoll_poll` asks what is listed whether it still has an event:
+    /// data that was read since does not make the epoll readable.
+    fn smoke_epoll_is_not_readable_for_an_event_that_is_gone() -> TestResult {
+        let (ep, file) = one_fd(EPOLLIN, POLL_IN, 0, true, true);
+        let registration = Arc::clone(&ep.inner.lock().interest[&FD].registration);
+        if ep.poll_readiness() != EPOLL_READABLE || ep.ready_list_empty() {
+            return TestResult::Fail("a listed file with data must make the epoll readable");
+        }
+        file.mask.store(0, Ordering::Relaxed);
+        if ep.poll_readiness() != 0 || !ep.ready_list_empty() {
+            return TestResult::Fail("a file whose data was read made the epoll readable");
+        }
+        file.mask.store(POLL_IN, Ordering::Relaxed);
+        ep.push_ready(&registration);
+        if ep.poll_readiness() != EPOLL_READABLE || ep.collect_ready(TASK, 1).len() != 1 {
+            return TestResult::Fail("the next event did not list the file again");
+        }
+
+        // An event while the file is asked, off the list, is not lost.
+        let first = ep.lock_ready().front();
+        if !first.is_some_and(|first| Arc::ptr_eq(&first, &registration))
+            || !ep.lock_ready().begin_poll(&registration)
+        {
+            return TestResult::Fail("a level-triggered file with data must stay listed");
+        }
+        ep.push_ready(&registration);
+        ep.lock_ready().finish_poll_at(&registration, false, true);
+        if ep.ready_list_empty() {
+            return TestResult::Fail("an event during the look at the file was lost");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_is_not_readable_for_an_event_that_is_gone
     );
 
     fn smoke_nested_epoll_forwards_fallback_deadline() -> TestResult {
@@ -4796,7 +5013,7 @@ mod tests {
         }
 
         // Model ep_poll_callback firing while the collector polls `detached`.
-        if !ep.list_ready(&registration) {
+        if ep.list_ready_at(&registration, 0).is_none() {
             return TestResult::Fail("racing callback must requeue an active registration");
         }
         {

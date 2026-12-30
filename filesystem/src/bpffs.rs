@@ -60,7 +60,7 @@
 
 extern crate alloc;
 
-use crate::tcb_map::{ArenaString, TcbMap};
+use crate::tcb_map::{list_locked, ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -288,6 +288,23 @@ impl BpfDir {
         }
     }
 
+    /// Up to `max` names from the `cursor`-th on.
+    fn list(&self, cursor: usize, max: usize) -> Result<Vec<(String, FileType)>, FsError> {
+        list_locked(
+            &self.entries,
+            |entries| entries.len().saturating_sub(cursor).min(max),
+            |entries, out| {
+                out.extend(entries.iter().skip(cursor).take(max).map(|(name, entry)| {
+                    let ft = match entry {
+                        BpfEntry::Pin(_) => FileType::File,
+                        BpfEntry::Dir(_) => FileType::Dir,
+                    };
+                    (String::from(name.as_str()), ft)
+                }));
+            },
+        )
+    }
+
     /// Whether `name` exists in this directory at all, of any kind.
     ///
     /// Exists so `BPF_OBJ_GET` can tell "no such path" (`ENOENT`) from "that
@@ -375,18 +392,7 @@ impl DirOps for BpfDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        let g = self.entries.lock();
-        g.iter()
-            .skip(cursor)
-            .take(max)
-            .map(|(name, entry)| {
-                let ft = match entry {
-                    BpfEntry::Pin(_) => FileType::File,
-                    BpfEntry::Dir(_) => FileType::Dir,
-                };
-                (String::from(name.as_str()), ft)
-            })
-            .collect()
+        self.list(cursor, max).unwrap_or_default()
     }
 
     fn enumerate_async<'a>(
@@ -394,7 +400,7 @@ impl DirOps for BpfDir {
         cursor: usize,
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
-        Box::pin(async move { Ok(self.enumerate(cursor, max)) })
+        Box::pin(async move { self.list(cursor, max) })
     }
 
     /// Remove a pin. **This is the reference-dropping half of pinning**: the
@@ -410,7 +416,10 @@ impl DirOps for BpfDir {
                 // already maps it, so match that rather than invent a shape.
                 Some(BpfEntry::Dir(_)) => Err(FsError::InvalidPath),
                 Some(BpfEntry::Pin(_)) => {
-                    g.remove(name);
+                    let gone = g.remove(name);
+                    drop(g);
+                    // Without the lock: a program or a map may go with it.
+                    drop(gone);
                     Ok(())
                 }
             }
@@ -452,7 +461,8 @@ impl DirOps for BpfDir {
                 None => Err(FsError::NotFound),
                 Some(BpfEntry::Pin(_)) => Err(FsError::InvalidPath),
                 Some(BpfEntry::Dir(d)) => {
-                    if !d.is_empty() {
+                    // Parent before child.
+                    if !d.entries.lock_nested(1).is_empty() {
                         return Err(FsError::Busy);
                     }
                     g.remove(name);

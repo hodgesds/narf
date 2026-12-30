@@ -17,6 +17,7 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
+use core::panic::Location;
 #[cfg(all(not(test), target_os = "none"))]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -194,6 +195,11 @@ impl<T> SpinLock<T> {
 
     pub fn into_inner(self) -> T {
         self.data.into_inner()
+    }
+
+    /// The value of a lock that nobody else can reach, without taking it.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
     }
 }
 
@@ -420,6 +426,11 @@ impl<T> IrqSafeSpinLock<T> {
     pub fn into_inner(self) -> T {
         self.inner.into_inner()
     }
+
+    /// The value of a lock that nobody else can reach, without taking it.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.inner.get_mut()
+    }
 }
 
 impl<T: ?Sized> IrqSafeSpinLock<T> {
@@ -461,6 +472,34 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
         // SAFETY: Valid memory or trusted environment
         let saved = unsafe { irq_save_disable() };
         lockdep::acquire(&self.inner.map, nest);
+        self.wait(saved)
+    }
+
+    /// [`Self::lock`] with others made at the same place held, however many:
+    /// [`crate::lockdep`] counts them as one lock. The caller says with this that
+    /// all who hold several of them at a time either take them in one order or
+    /// take something else first that keeps the others out. Interrupts are masked
+    /// already, and for longer than any of the locks is held: the guard of the
+    /// first one, which is often dropped first, must not let them come on again.
+    /// [`lock_all`] sees to that for the locks of a table.
+    #[inline]
+    #[track_caller]
+    pub fn lock_in_set(&self) -> IrqSafeSpinLockGuard<'_, T> {
+        self.lock_in_set_at(Location::caller())
+    }
+
+    #[inline]
+    fn lock_in_set_at(&self, at: &'static Location<'static>) -> IrqSafeSpinLockGuard<'_, T> {
+        // SAFETY: as in `lock_nested`.
+        let saved = unsafe { irq_save_disable() };
+        debug_assert!(!saved.enabled(), "a set of locks with interrupts on");
+        lockdep::acquire_in_set(&self.inner.map, at);
+        self.wait(saved)
+    }
+
+    /// Take the lock with interrupts masked and the checker asked.
+    #[inline(always)]
+    fn wait(&self, saved: IrqSavedState) -> IrqSafeSpinLockGuard<'_, T> {
         // Spin count drives a throttled `run_lock_spin_hook` (every 256 pause
         // iterations): we hold IRQs masked here, so without draining we can't
         // service a peer's TLB-shootdown IPI — see LOCK_SPIN_HOOK. 256 pauses
@@ -521,7 +560,27 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
     #[inline]
     #[track_caller]
     pub fn lock_chained(&self) -> IrqSafeSpinLockGuard<'_, T> {
-        self.lock_nested(lockdep::chained(&self.inner.map))
+        self.lock_nested(self.chain_level())
+    }
+
+    /// The level at which [`Self::lock_chained`] takes the lock, for
+    /// `lock_nested` of the other locks that each member of the chain has.
+    #[inline]
+    pub fn chain_level(&self) -> u8 {
+        lockdep::chained(&self.inner.map)
+    }
+
+    /// Put `value` in and return the one that was there, for the caller to drop
+    /// with the lock released. `*lock.lock() = value` drops the old value with
+    /// the lock held and interrupts masked, along with whatever locks that drop
+    /// takes.
+    #[inline]
+    #[track_caller]
+    pub fn replace(&self, value: T) -> T
+    where
+        T: Sized,
+    {
+        core::mem::replace(&mut *self.lock(), value)
     }
 
     /// Non-blocking acquire. Disables IRQs, attempts the lock exactly
@@ -561,6 +620,50 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
             unsafe { irq_restore(saved) };
             None
         }
+    }
+}
+
+/// Every lock of a table, held at the same time. See [`lock_all`].
+#[must_use = "the locks are let go when this is dropped"]
+pub struct AllLocked<'a, T, const N: usize> {
+    guards: [IrqSafeSpinLockGuard<'a, T>; N],
+    /// Last, so that interrupts come on again when no lock is held any more.
+    _masked: IrqsMasked,
+}
+
+/// Take all of `locks`, which are of one table and in the order of the table. No
+/// two callers can wait for each other, since all of them take the locks in that
+/// one order. Whoever holds a single lock of the table must not wait for another
+/// one of it, as ever.
+#[inline]
+#[track_caller]
+pub fn lock_all<T, const N: usize>(locks: [&IrqSafeSpinLock<T>; N]) -> AllLocked<'_, T, N> {
+    let at = Location::caller();
+    let masked = IrqsMasked::mask();
+    AllLocked {
+        guards: locks.map(|lock| lock.lock_in_set_at(at)),
+        _masked: masked,
+    }
+}
+
+impl<'a, T, const N: usize> Deref for AllLocked<'a, T, N> {
+    type Target = [IrqSafeSpinLockGuard<'a, T>; N];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guards
+    }
+}
+
+impl<T, const N: usize> DerefMut for AllLocked<'_, T, N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guards
+    }
+}
+
+impl<T, const N: usize> fmt::Debug for AllLocked<'_, T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AllLocked").finish_non_exhaustive()
     }
 }
 
@@ -1228,42 +1331,195 @@ pub fn tcb_vec_reserve_outside_lock<T>(
     lock: &IrqSafeSpinLock<crate::tcb_arena::TcbVec<T>>,
     additional: usize,
 ) {
-    for _ in 0..4 {
-        let (len, capacity) = {
-            let guard = lock.lock();
-            (guard.len(), guard.capacity())
-        };
-        let want = len.saturating_add(additional);
-        if capacity >= want {
-            return;
-        }
-        let mut spare = crate::tcb_arena::TcbVec::new();
-        if spare
-            .try_reserve_exact(want.max(capacity.saturating_mul(2)).max(4))
-            .is_err()
-        {
-            return;
-        }
-        let old = {
-            let mut guard = lock.lock();
-            if guard.capacity() >= guard.len().saturating_add(additional) {
-                return;
-            }
-            if spare.capacity() < guard.len().saturating_add(additional) {
-                // A peer grew the Vec past the spare while it was
-                // reserved; retry with the new length.
-                continue;
-            }
-            // One hold for the move and the swap: a registry that is
-            // empty between two of them loses what a peer looks up or
-            // adds meanwhile. The spare has room, so nothing grows here.
-            spare.append(&mut guard);
-            core::mem::replace(&mut *guard, spare)
-        };
-        // The emptied old storage is freed with no lock held.
-        drop(old);
-        return;
+    drop(lock_with_spare(|| lock.lock(), additional));
+}
+
+/// A table whose rows lie in one piece, for [`lock_with_spare`].
+pub trait Roomy: Sized {
+    /// How many rows it has.
+    fn rows(&self) -> usize;
+    /// How many more fit without an allocation.
+    fn spare(&self) -> usize;
+    /// An empty one with room for `rows`, `None` where there is no memory.
+    fn with_room(rows: usize) -> Option<Self>;
+    /// Move all rows to `roomier`, which is empty and has room for them.
+    fn move_rows(&mut self, roomier: &mut Self);
+}
+
+impl<T> Roomy for alloc::vec::Vec<T> {
+    fn rows(&self) -> usize {
+        self.len()
     }
+    fn spare(&self) -> usize {
+        self.capacity() - self.len()
+    }
+    fn with_room(rows: usize) -> Option<Self> {
+        let mut roomy = Self::new();
+        roomy.try_reserve_exact(rows).ok()?;
+        Some(roomy)
+    }
+    fn move_rows(&mut self, roomier: &mut Self) {
+        roomier.append(self);
+    }
+}
+
+impl<T> Roomy for alloc::collections::VecDeque<T> {
+    fn rows(&self) -> usize {
+        self.len()
+    }
+    fn spare(&self) -> usize {
+        self.capacity() - self.len()
+    }
+    fn with_room(rows: usize) -> Option<Self> {
+        let mut roomy = Self::new();
+        roomy.try_reserve_exact(rows).ok()?;
+        Some(roomy)
+    }
+    fn move_rows(&mut self, roomier: &mut Self) {
+        roomier.append(self);
+    }
+}
+
+impl<T> Roomy for crate::tcb_arena::TcbVec<T> {
+    fn rows(&self) -> usize {
+        self.len()
+    }
+    fn spare(&self) -> usize {
+        self.capacity() - self.len()
+    }
+    fn with_room(rows: usize) -> Option<Self> {
+        let mut roomy = Self::new();
+        roomy.try_reserve_exact(rows).ok()?;
+        Some(roomy)
+    }
+    fn move_rows(&mut self, roomier: &mut Self) {
+        roomier.append(self);
+    }
+}
+
+impl<T> Roomy for crate::tcb_arena::TcbDeque<T> {
+    fn rows(&self) -> usize {
+        self.len()
+    }
+    fn spare(&self) -> usize {
+        self.capacity() - self.len()
+    }
+    fn with_room(rows: usize) -> Option<Self> {
+        let mut roomy = Self::new();
+        roomy.try_reserve(rows).ok()?;
+        Some(roomy)
+    }
+    fn move_rows(&mut self, roomier: &mut Self) {
+        while let Some(row) = self.pop_front() {
+            roomier.push_back(row);
+        }
+    }
+}
+
+/// `None` is an empty table.
+impl<T: Roomy> Roomy for Option<T> {
+    fn rows(&self) -> usize {
+        self.as_ref().map_or(0, T::rows)
+    }
+    fn spare(&self) -> usize {
+        self.as_ref().map_or(0, T::spare)
+    }
+    fn with_room(rows: usize) -> Option<Self> {
+        T::with_room(rows).map(Some)
+    }
+    fn move_rows(&mut self, roomier: &mut Self) {
+        if let (Some(table), Some(roomier)) = (self, roomier) {
+            table.move_rows(roomier);
+        }
+    }
+}
+
+/// The guard that `lock` takes on a table, once `more` rows fit in it without
+/// an allocation. The table grows with the lock free: a program decides how
+/// many objects there are, and under a spinlock there may be no memory in one
+/// piece for the table of them. Whoever cannot wait for memory (a packet that
+/// came in) uses `try_reserve` and does without.
+///
+/// Where there is no memory at all the guard comes without the room, and the
+/// caller's insertion says so in its way.
+pub fn lock_with_spare<G>(lock: impl Fn() -> G, more: usize) -> G
+where
+    G: core::ops::DerefMut,
+    G::Target: Roomy,
+{
+    lock_with_spare_in(lock, |table| table, more)
+}
+
+/// [`lock_with_spare`] for the table that `field` picks of what the lock
+/// guards. Where that table does not exist yet, `field` picks an empty one.
+pub fn lock_with_spare_in<G, T>(
+    lock: impl Fn() -> G,
+    field: impl Fn(&mut G::Target) -> &mut T,
+    more: usize,
+) -> G
+where
+    G: core::ops::DerefMut,
+    T: Roomy,
+{
+    loop {
+        let mut guard = lock();
+        let table = field(&mut guard);
+        if table.spare() >= more {
+            return guard;
+        }
+        let rows = table.rows();
+        drop(guard);
+        // Twice the size, as a table grows that is pushed to. It is for whoever
+        // takes the lock, in any protection domain.
+        let room = rows.saturating_add(more).max(rows.saturating_mul(2)).max(4);
+        let Some(mut roomier) = with_shared_alloc(|| T::with_room(room)) else {
+            return lock();
+        };
+        let mut guard = lock();
+        let table = field(&mut guard);
+        if table.spare() < more && table.rows() <= roomier.spare() {
+            table.move_rows(&mut roomier);
+            core::mem::swap(table, &mut roomier);
+        }
+        drop(guard);
+        // What is left over is freed with the lock free, too.
+        drop(roomier);
+    }
+}
+
+/// What `map` makes of each element of the table under `lock`, in order, into
+/// storage reserved outside the lock: the locked section never allocates, as
+/// long as `map` does not. A list of any length can be read this way. Under
+/// the lock an allocation may not wait or map memory, and in a driver domain
+/// the largest that is kept ready for that is 32 KiB.
+pub fn collect_pre_reserved<L, T, U>(
+    lock: &IrqSafeSpinLock<L>,
+    table: impl Fn(&L) -> &[T],
+    map: impl Fn(&T) -> U,
+) -> alloc::vec::Vec<U> {
+    loop {
+        let len = table(&lock.lock()).len();
+        let mut out = alloc::vec::Vec::new();
+        if out.try_reserve_exact(len).is_err() {
+            // Fall back to the allocating copy rather than fail a
+            // snapshot the old code served.
+            return table(&lock.lock()).iter().map(&map).collect();
+        }
+        let guard = lock.lock();
+        let elements = table(&guard);
+        if elements.len() > out.capacity() {
+            continue;
+        }
+        out.extend(elements.iter().map(&map));
+        return out;
+    }
+}
+
+/// [`vec_snapshot_pre_reserved`] for a TCB-arena registry.
+pub fn tcb_vec_snapshot_pre_reserved<T: Clone>(
+    lock: &IrqSafeSpinLock<crate::tcb_arena::TcbVec<T>>,
+) -> alloc::vec::Vec<T> {
+    collect_pre_reserved(lock, |elements| elements.as_slice(), T::clone)
 }
 
 /// [`vec_reserve_outside_lock`] for a [`SharedRegistryLock`]: the
@@ -1329,6 +1585,40 @@ pub fn vec_snapshot_pre_reserved_shared<T: Clone>(
         }
         out.extend(guard.iter().cloned());
         return out;
+    }
+}
+
+/// List something about what the spinlock guards that `lock` takes, in a
+/// buffer allocated with the lock free: `most` says how many items `fill` adds
+/// at the most. An allocation under a spinlock cannot be long, and a list that
+/// grows with what programs make (tasks, open files, mappings) may be.
+pub fn snapshot_pre_reserved<G: core::ops::Deref, U>(
+    lock: impl Fn() -> G,
+    most: impl Fn(&G::Target) -> usize,
+    fill: impl Fn(&G::Target, &mut alloc::vec::Vec<U>),
+) -> alloc::vec::Vec<U> {
+    let mut out = alloc::vec::Vec::new();
+    let guard = lock_with_room(lock, &mut out, most);
+    fill(&guard, &mut out);
+    out
+}
+
+/// The guard that `lock` takes, once `out` has room for `most` more of what it
+/// protects. The room is allocated with the lock free, so what fills `out` with
+/// the guard held allocates nothing.
+pub fn lock_with_room<G: core::ops::Deref, U>(
+    lock: impl Fn() -> G,
+    out: &mut alloc::vec::Vec<U>,
+    most: impl Fn(&G::Target) -> usize,
+) -> G {
+    loop {
+        let guard = lock();
+        let most = most(&guard);
+        if most <= out.capacity() - out.len() {
+            return guard;
+        }
+        drop(guard);
+        out.reserve(most);
     }
 }
 
@@ -1790,12 +2080,20 @@ impl<T: ?Sized> IrqSafeTicketSpinLock<T> {
     #[inline]
     #[track_caller]
     pub fn lock(&self) -> IrqSafeTicketSpinLockGuard<'_, T> {
+        self.lock_nested(0)
+    }
+
+    /// [`Self::lock`] with another lock made at the same place held, or with one held
+    /// that is taken with such a lock held. See [`SpinLock::lock_nested`].
+    #[inline]
+    #[track_caller]
+    pub fn lock_nested(&self, nest: u8) -> IrqSafeTicketSpinLockGuard<'_, T> {
         // SAFETY: save+disable inline asm is the canonical local IRQ-
         // disable sequence on each arch; no platform state is touched
         // beyond the IF / DAIF.I bit of the running CPU.
         // SAFETY: Valid memory or trusted environment
         let saved = unsafe { irq_save_disable() };
-        lockdep::acquire(&self.inner.map, 0);
+        lockdep::acquire(&self.inner.map, nest);
         let ticket = self.inner.take_ticket();
         // Spin count drives a throttled `run_lock_spin_hook` (every 256 pause
         // iterations): we hold IRQs masked here, so without draining we can't
@@ -2122,6 +2420,20 @@ mod tests {
     extern crate std;
 
     #[test]
+    fn replace_drops_the_old_value_unlocked() {
+        static LOCK: IrqSafeSpinLock<Option<LocksOnDrop>> = IrqSafeSpinLock::new(None);
+        struct LocksOnDrop;
+        impl Drop for LocksOnDrop {
+            fn drop(&mut self) {
+                assert!(LOCK.try_lock().is_some(), "dropped with the lock held");
+            }
+        }
+        assert!(LOCK.replace(Some(LocksOnDrop)).is_none());
+        drop(LOCK.replace(None));
+        assert!(LOCK.lock().is_none());
+    }
+
+    #[test]
     fn spinlock_basic() {
         let l = SpinLock::new(42u32);
         {
@@ -2413,7 +2725,8 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..12 {
-                    let more = lock.lock().capacity() + 1;
+                    // Twice what it has, so that every round moves it.
+                    let more = lock.lock().capacity() * 2;
                     super::tcb_vec_reserve_outside_lock(&lock, more);
                 }
                 done.store(true, Ordering::Release);

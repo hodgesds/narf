@@ -585,6 +585,7 @@ pub fn register_netdev(nic: &Arc<AqNic>) -> AqResult {
         return Err(NicError::Invalid);
     }
     let mac = nic.lock().ndev.dev_addr;
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name = crate::publish::publish_netdev_with_context(
         mac,
         cookie as u64,
@@ -1569,6 +1570,7 @@ pub fn aq_ndev_offloads(features: u64) -> narf_net::OffloadCapabilities {
             0
         },
         vlan_insert: features & netif_f::HW_VLAN_CTAG_TX != 0,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 

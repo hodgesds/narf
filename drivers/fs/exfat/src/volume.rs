@@ -34,7 +34,7 @@
 //!   §7.1 Allocation Bitmap, §7.2 Up-case Table.
 //!   <https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification>
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -48,6 +48,7 @@ use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance};
 use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use super::boot::{ExfatBootSector, BOOT_SIGNATURE, FIRST_CLUSTER};
 use super::dir::{
@@ -198,7 +199,7 @@ pub struct ExfatVolume<B: BlockDevice> {
     next_removed_ino: AtomicU32,
     /// Files whose times are not written yet, each kept until they are
     /// (`mark_inode_dirty`).
-    dirty_times: IrqSafeSpinLock<VecDeque<Arc<FileId>>>,
+    dirty_times: IrqSafeSpinLock<TcbQueue<Arc<FileId>>>,
     /// The directories that went to another directory since the mount, by first
     /// cluster, each with the `ancestors` of the directory that it is in now.
     /// The list in a node is that of its lookup. Changed under `write_lock`.
@@ -273,11 +274,11 @@ pub(crate) struct Stream {
 #[derive(Debug)]
 struct RemovedFiles {
     /// Those that something still has a node of.
-    open: IrqSafeSpinLock<Vec<Weak<FileId>>>,
+    open: IrqSafeSpinLock<TcbChunks<Weak<FileId>>>,
     /// How many of them have not given up their clusters.
     open_count: AtomicUsize,
     /// The clusters of each of the others that has any, to be freed.
-    streams: IrqSafeSpinLock<Vec<Stream>>,
+    streams: IrqSafeSpinLock<TcbChunks<Stream>>,
     /// The flusher's side of the volume. It frees what waits here, and writes
     /// the times that wait.
     late_inodes: LateInodes,
@@ -286,9 +287,9 @@ struct RemovedFiles {
 impl RemovedFiles {
     fn new(late_inodes: LateInodes) -> Self {
         Self {
-            open: IrqSafeSpinLock::new(Vec::new()),
+            open: IrqSafeSpinLock::new(TcbChunks::new()),
             open_count: AtomicUsize::new(0),
-            streams: IrqSafeSpinLock::new(Vec::new()),
+            streams: IrqSafeSpinLock::new(TcbChunks::new()),
             late_inodes,
         }
     }
@@ -596,7 +597,7 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
                 file_ids: IrqSafeSpinLock::new(BTreeMap::new()),
                 removed,
                 next_removed_ino: AtomicU32::new(u32::MAX),
-                dirty_times: IrqSafeSpinLock::new(VecDeque::new()),
+                dirty_times: IrqSafeSpinLock::new(TcbQueue::new()),
                 moved_dirs: IrqSafeSpinLock::new(BTreeMap::new()),
                 writable_epoch: AtomicU64::new(0),
             }
@@ -1003,7 +1004,8 @@ impl<B: BlockDevice + 'static> ExfatVolume<B> {
 
     /// The directory at `cluster` is now in the one whose `ancestors` are `dir`.
     pub(crate) fn note_moved_dir(&self, cluster: u32, dir: &[u32]) {
-        self.moved_dirs.lock().insert(cluster, dir.to_vec());
+        let dir = dir.to_vec();
+        self.moved_dirs.lock().insert(cluster, dir);
     }
 
     /// What was at `cluster` is removed. Another directory may come to be there.
@@ -1892,7 +1894,7 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for ExfatVolume<B> {
     }
 
     fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             let mut result = Ok(());
             // Those that come while this runs are for the next time, and others
             // get their turn between two.
@@ -1907,7 +1909,7 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for ExfatVolume<B> {
             let _guard = self.write_lock.lock().await;
             self.free_removed_locked().await;
             result
-        })
+        }))
     }
 }
 
@@ -1939,10 +1941,11 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
     /// to free it, and the sync that comes next is the last chance to write.
     /// A node that is used after all, by an overlay, finds its file empty.
     fn kill_sb(&self) {
-        let open: Vec<_> = {
-            let open = self.removed.open.lock();
-            open.iter().filter_map(Weak::upgrade).collect()
-        };
+        let open = narf_lib::sync::snapshot_pre_reserved(
+            || self.removed.open.lock(),
+            |open| open.len(),
+            |open, live| live.extend(open.iter().filter_map(Weak::upgrade)),
+        );
         for id in open {
             id.give_up_clusters();
         }
@@ -1958,7 +1961,7 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
         options: &'a str,
     ) -> FsFuture<'a, ()> {
         use narf_filesystem::sb_flags::RDONLY;
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             if sb_mask & sb_flags & RDONLY != 0 && !self.is_read_only() {
                 self.wait_removed().await;
                 let _guard = self.write_lock.lock().await;
@@ -1973,14 +1976,14 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
                 return Ok(());
             }
             self.reconfigure(options)
-        })
+        }))
     }
 
     /// `exfat_statfs`: cluster-sized blocks, the heap's clusters, the free
     /// ones by the Allocation Bitmap, no inode table, and
     /// `EXFAT_MAX_FILE_LEN * NLS_MAX_CHARSET_SIZE`-byte names.
     fn statfs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsStat> {
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             const EXFAT_MAX_FILE_LEN: u32 = 255;
             const NLS_MAX_CHARSET_SIZE: u32 = 6;
             self.wait_removed().await;
@@ -1999,7 +2002,7 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
                 name_len: EXFAT_MAX_FILE_LEN * NLS_MAX_CHARSET_SIZE,
                 fragment_size: self.bytes_per_cluster,
             })
-        })
+        }))
     }
 }
 

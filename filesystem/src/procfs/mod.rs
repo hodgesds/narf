@@ -90,6 +90,7 @@ pub mod keys;
 pub mod mem;
 pub use mem::{install_proc_mem_hook, ProcMemAccess, ProcMemOpenFn};
 pub mod net;
+pub mod net_values;
 pub mod pid_ext;
 pub mod pressure;
 pub mod stubs;
@@ -104,6 +105,7 @@ mod task_mmu;
 mod task_ops;
 pub use task_ops::{install_proc_task_ops, ProcPriority, ProcTaskOps};
 pub mod timer_list;
+mod vmstat;
 
 // ── Inode identity ───────────────────────────────────────────────
 //
@@ -465,6 +467,8 @@ pub struct ProcVma {
     /// Resident 4 KiB page equivalents by node.
     pub numa_node_pages: [u64; 16],
     pub resident_pages: u64,
+    /// Pages of the shared memory that it maps that are in swap (`shmem_swap_usage`).
+    pub shmem_swapped: u64,
     /// Hardware translation leaf size.
     pub kernel_page_kb: u64,
     /// The driver's `vm_flags` for the VMA (`FileOps::mmap_vm_flags`, a
@@ -643,12 +647,20 @@ pub(crate) fn current_tid() -> u64 {
     f()
 }
 
+/// `task_tgid_nr_ns(current, ns)` for `/proc/self` and `/proc/thread-self`: `None`,
+/// which is ENOENT, if the PID namespace of the filesystem does not have the caller.
+fn own_pid() -> Option<u64> {
+    let installed = CURRENT_PID_HOOK.load(Ordering::Acquire) != 0;
+    Some(current_pid()).filter(|pid| *pid != 0 || !installed)
+}
+
 /// The outer ProcessId `/proc/self` (and the `<tgid>` half of
 /// `/proc/thread-self`) resolves to: the caller's reader-view tgid
 /// translated back through the reader's namespace, falling back to the
-/// caller's outer pid.
-fn self_outer_pid() -> u64 {
-    pid_resolve(current_pid()).unwrap_or_else(current_outer_pid)
+/// caller's outer pid. `None` as [`own_pid`].
+fn self_outer_pid() -> Option<u64> {
+    let own = own_pid()?;
+    Some(pid_resolve(own).unwrap_or_else(current_outer_pid))
 }
 
 /// Resolve a `/proc/<N>` path number (reader-namespace) to the outer ProcessId,
@@ -1757,11 +1769,6 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
         (0, 0)
     }
 
-    /// See [`FileOps::grants_owner_mode`].
-    fn grants_owner_mode(&self) -> bool {
-        false
-    }
-
     /// The file's permission bits, as reported by `stat(2)` and therefore as
     /// the DAC check on `open(2)` sees them.
     ///
@@ -1829,6 +1836,7 @@ pub(crate) static REGISTRY: IrqSafeSpinLock<Option<TcbMap<ArenaString, ProcNode>
 ///
 /// Linux ref: `proc_create_data` in `fs/proc/generic.c:566`.
 pub fn register_proc(path: &str, file: Arc<dyn ProcFile>) {
+    narf_memory::debug_assert_shared(&*file);
     let path = path.trim_matches('/');
     if path.is_empty() {
         return;
@@ -1959,6 +1967,9 @@ pub(crate) fn lookup_registry(components: &[&str]) -> Option<ProcNodeSnapshot> {
 struct ProcSelfSymlink;
 
 impl FileOps for ProcSelfSymlink {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         // `self_inum` (fs/proc/self.c): one `proc_alloc_inum` number.
         proc_static_ino(PROC_ROOT_INO, "self")
@@ -1967,9 +1978,9 @@ impl FileOps for ProcSelfSymlink {
         proc_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let pid = current_pid();
+        let pid = own_pid();
         Box::pin(async move {
-            let target = pid.to_string();
+            let target = pid.ok_or(FsError::NotFound)?.to_string();
             slice_read(target.as_bytes(), offset, buf)
         })
     }
@@ -2021,6 +2032,9 @@ fn snapshot_dir(m: &TcbMap<ArenaString, ProcNode>) -> Vec<(String, ProcNodeKind)
 struct ProcThreadSelf;
 
 impl FileOps for ProcThreadSelf {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         // `thread_self_inum` (fs/proc/thread_self.c).
         proc_static_ino(PROC_ROOT_INO, "thread-self")
@@ -2029,9 +2043,10 @@ impl FileOps for ProcThreadSelf {
         proc_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let pid = current_pid();
+        let pid = own_pid();
         let tid = current_tid();
         Box::pin(async move {
+            let pid = pid.ok_or(FsError::NotFound)?;
             // readlink returns e.g. "7/task/9" — relative, no leading slash,
             // same shape as /proc/self which readlinks to "7".
             // fs/proc/thread_self.c: sprintf(name, "%u/task/%u", tgid, pid).
@@ -2076,6 +2091,82 @@ pub(crate) struct ProcDynFile {
     pub(crate) file: Arc<dyn ProcFile>,
     /// The registry entry's inode (see `registry_ino`).
     pub(crate) ino: u64,
+    /// For a file below `/proc/sys`, what its table belongs to.
+    pub(crate) sysctl: Option<SysctlRoot>,
+}
+
+/// The `struct ctl_table_root` of a sysctl.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SysctlRoot {
+    /// `sysctl_table_root` and what is no table of a network namespace.
+    Common,
+    /// `net_sysctl_root`, of the network namespace that the lookup was from.
+    Net(u64),
+}
+
+/// The bits of a mode for reading and for writing.
+const MAY_READ: u16 = 0o4;
+const MAY_WRITE: u16 = 0o2;
+
+impl SysctlRoot {
+    /// What the caller finds at `path`, below `/proc`.
+    fn of(path: &[&str]) -> Option<Self> {
+        match path {
+            // `net` itself is there without a network namespace.
+            ["sys", "net", _, ..] => Some(net::callers_net_ns_id().map_or(Self::Common, Self::Net)),
+            ["sys", ..] => Some(Self::Common),
+            _ => None,
+        }
+    }
+
+    /// `sysctl_perm`: whether the caller may do what `wanted` has the bits of with the
+    /// sysctl `file`. CAP_NET_ADMIN over a network namespace is as good for its sysctls
+    /// as being the host's root (`net_ctl_permissions`).
+    fn permits(self, file: &dyn ProcFile, wanted: u16) -> bool {
+        let administers = match self {
+            Self::Net(net_ns) => crate::net_owner::caller_administers(net_ns),
+            Self::Common => false,
+        };
+        let bits = if administers {
+            file.perms() >> 6
+        } else {
+            sys::callers_bits(file.perms())
+        };
+        bits & wanted == wanted
+    }
+
+    /// `net_ctl_set_ownership`: whose the inode is.
+    fn owners(self) -> (u32, u32) {
+        match self {
+            Self::Common => (0, 0),
+            Self::Net(net_ns) => crate::net_owner::root_of(net_ns),
+        }
+    }
+}
+
+impl ProcDynFile {
+    /// What `proc_sys_call_handler` asks of every read and write of a sysctl,
+    /// whoever has the file by now: that its namespace is still there
+    /// (`grab_header`), and `sysctl_perm`.
+    fn may_call(&self, wanted: u16) -> Result<(), FsError> {
+        match self.sysctl {
+            Some(SysctlRoot::Net(net_ns)) if !crate::net_owner::lasts(net_ns) => {
+                Err(FsError::NotFound)
+            }
+            Some(sysctl) if !sysctl.permits(self.file.as_ref(), wanted) => {
+                Err(FsError::OperationNotPermitted)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn setattr_error(&self) -> FsError {
+        if self.sysctl.is_some() {
+            FsError::OperationNotPermitted
+        } else {
+            FsError::Unsupported
+        }
+    }
 }
 
 impl core::fmt::Debug for ProcDynFile {
@@ -2087,6 +2178,9 @@ impl core::fmt::Debug for ProcDynFile {
 }
 
 impl FileOps for ProcDynFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2097,18 +2191,34 @@ impl FileOps for ProcDynFile {
         self.file.open(self.ino, write)
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { self.file.read_at(offset, buf) })
+        Box::pin(async move {
+            self.may_call(MAY_READ)?;
+            self.file.read_at(offset, buf)
+        })
     }
     fn owners(&self) -> (u32, u32) {
-        self.file.owners()
+        match self.sysctl {
+            Some(SysctlRoot::Net(net_ns)) => crate::net_owner::root_of(net_ns),
+            _ => self.file.owners(),
+        }
     }
-    fn grants_owner_mode(&self) -> bool {
-        self.file.grants_owner_mode()
+    /// `proc_sys_permission`.
+    fn permission(&self, read: bool, write: bool) -> Option<bool> {
+        let wanted = u16::from(read) * MAY_READ + u16::from(write) * MAY_WRITE;
+        let sysctl = self.sysctl?;
+        Some(sysctl.permits(self.file.as_ref(), wanted))
+    }
+    /// `proc_sys_setattr`.
+    fn set_owners<'a>(&'a self, _uid: u32, _gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move { Err(self.setattr_error()) })
+    }
+    fn set_perms<'a>(&'a self, _perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move { Err(self.setattr_error()) })
     }
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let writable = self.file.writable();
-        let result = if writable {
-            self.file.write_at(offset, buf)
+        let result = if self.file.writable() {
+            self.may_call(MAY_WRITE)
+                .and_then(|()| self.file.write_at(offset, buf))
         } else {
             Err(FsError::ReadOnly)
         };
@@ -2157,6 +2267,9 @@ impl core::fmt::Debug for ProcStaticFile {
 }
 
 impl FileOps for ProcStaticFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         proc_static_ino(PROC_ROOT_INO, self.name)
     }
@@ -2521,6 +2634,9 @@ impl core::fmt::Debug for ProcPidFile {
 }
 
 impl FileOps for ProcPidFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.task, self.ino)
     }
@@ -2727,6 +2843,8 @@ pub(crate) struct ProcDirMarker {
     pub(crate) attrs: crate::InodeAttrs,
     /// Resolve task credentials at stat time, including after setuid/setgid.
     pub(crate) owner_pid: Option<u64>,
+    /// Whose the directory is where it is no task's.
+    pub(crate) owners: (u32, u32),
     pub(crate) perms: u16,
 }
 
@@ -2736,6 +2854,7 @@ impl ProcDirMarker {
             ino,
             attrs: proc_attrs(),
             owner_pid: None,
+            owners: (0, 0),
             perms: Mode::DIR_RO.perms,
         }
     }
@@ -2754,7 +2873,7 @@ impl ProcDirMarker {
 
 impl FileOps for ProcDirMarker {
     fn owners(&self) -> (u32, u32) {
-        self.owner_pid.map_or((0, 0), task_file_owners)
+        self.owner_pid.map_or(self.owners, task_file_owners)
     }
     fn ino(&self) -> u64 {
         self.ino
@@ -2812,6 +2931,9 @@ impl ProcPidDir {
 }
 
 impl DirOps for ProcPidDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.task, self.ino())
     }
@@ -2921,6 +3043,9 @@ const NS_NAMES: &[(&str, u8)] = &[
 ];
 
 impl DirOps for ProcNsDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.task, self.ino)
     }
@@ -3014,6 +3139,9 @@ struct ProcAttrDir {
 }
 
 impl DirOps for ProcAttrDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.pid, self.ino)
     }
@@ -3187,6 +3315,9 @@ impl FileOps for ProcTimensOffsets {
 pub(crate) struct ProcRoot;
 
 impl DirOps for ProcRoot {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         PROC_ROOT_INO
     }
@@ -3265,6 +3396,7 @@ impl DirOps for ProcRoot {
                         ProcNodeSnapshot::File(f) => Arc::new(ProcDynFile {
                             file: f,
                             ino: registry_ino(&[name]),
+                            sysctl: None,
                         }) as Arc<dyn FileOps>,
                         ProcNodeSnapshot::Dir(_) => {
                             Arc::new(ProcDirMarker::new(registry_ino(&[name]))) as Arc<dyn FileOps>
@@ -3302,7 +3434,7 @@ impl DirOps for ProcRoot {
         }
         if name == "self" {
             // /proc/self resolves to the calling task's in-namespace pid translated to outer pid.
-            return Some(Arc::new(ProcPidDir::of_process(self_outer_pid())));
+            return Some(Arc::new(ProcPidDir::of_process(self_outer_pid()?)));
         }
         if name == "thread-self" {
             // /proc/thread-self → <tgid>/task/<tid> of the CALLING thread
@@ -3310,7 +3442,7 @@ impl DirOps for ProcRoot {
             // view ProcTaskDir lists, so a sibling thread lands on its own
             // entry rather than the leader's.
             let dir = pid_ext::ProcTaskDir {
-                pid: self_outer_pid(),
+                pid: self_outer_pid()?,
             };
             return dir.lookup_dir(&current_tid().to_string());
         }
@@ -3550,9 +3682,16 @@ fn in_callers_net(file: &dyn ProcFile) -> bool {
 }
 
 impl DirOps for ProcDynamicDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         let comps: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
         registry_ino(&comps)
+    }
+    fn dir_owners(&self) -> (u32, u32) {
+        let comps: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
+        SysctlRoot::of(&comps).map_or((0, 0), SysctlRoot::owners)
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
@@ -3569,9 +3708,13 @@ impl DirOps for ProcDynamicDir {
             Some(ProcNodeSnapshot::File(file)) if !in_callers_net(file.as_ref()) => None,
             Some(ProcNodeSnapshot::File(file)) => {
                 let file = file.net_view(None).unwrap_or(file);
-                Some(Arc::new(ProcDynFile { file, ino }))
+                let sysctl = SysctlRoot::of(&path);
+                Some(Arc::new(ProcDynFile { file, ino, sysctl }))
             }
-            Some(ProcNodeSnapshot::Dir(_)) => Some(Arc::new(ProcDirMarker::new(ino))),
+            Some(ProcNodeSnapshot::Dir(_)) => Some(Arc::new(ProcDirMarker {
+                owners: SysctlRoot::of(&path).map_or((0, 0), SysctlRoot::owners),
+                ..ProcDirMarker::new(ino)
+            })),
             None => None,
         }
     }
@@ -3642,6 +3785,9 @@ struct ProcPidNetDir {
 }
 
 impl DirOps for ProcPidNetDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.outer_id, self.ino)
     }
@@ -3666,6 +3812,7 @@ impl DirOps for ProcPidNetDir {
         Some(Arc::new(ProcDynFile {
             file,
             ino: registry_ino(&path),
+            sysctl: None,
         }))
     }
     fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
@@ -3720,6 +3867,8 @@ pub fn poll_once<F: core::future::Future>(fut: F) -> Option<F::Output> {
 #[derive(Debug)]
 pub struct ProcFs;
 
+pub mod view;
+
 impl FsInstance for ProcFs {
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(ProcRoot)
@@ -3731,6 +3880,10 @@ impl FsInstance for ProcFs {
     }
     fn inode_identity(&self) -> usize {
         crate::shared_inodes::PROC
+    }
+    /// `proc_get_tree`: every mount makes one.
+    fn superblock_identity(&self) -> (usize, u64) {
+        (self.backing_identity(), 0)
     }
 }
 
@@ -3887,9 +4040,9 @@ fn page_cache_stats() -> PageCacheStats {
 
 /// Where every allocator-managed page is, in kB: Linux's `/proc/meminfo`
 /// split, with NARF lines for what Linux has no field for. The disjoint
-/// parts (`Reserved`, `Cached`, `AnonPages`, `Slab`, `KernelStack`,
-/// `NarfStackCache`, `PageTables`, `NarfUnaccounted`) sum to
-/// `MemTotal - MemFree`;
+/// parts (`Reserved`, `Cached`, `AnonPages`, `Slab`, `NarfHeapVmalloc`,
+/// `KernelStack`, `NarfStackCache`, `PageTables`, `SecPageTables`, `nr_zspages`
+/// of `/proc/vmstat`, `NarfUnaccounted`) sum to `MemTotal - MemFree`;
 /// `NarfUnaccounted` is the remainder no counter claims yet, so a growing
 /// value names a missing counter instead of hiding it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3897,17 +4050,22 @@ pub struct MemBreakdown {
     pub total_kb: u64,
     pub free_kb: u64,
     pub reserved_kb: u64,
+    /// The page cache, with the shared memory in it.
     pub cached_kb: u64,
-    /// User pages charged to memory cgroups that are not page cache.
     pub anon_kb: u64,
     /// Kernel heap. Kernel stacks are vmapped frames, not heap (`KernelStack`).
     pub slab_kb: u64,
+    /// Blocks of the kernel heap in scattered pages.
+    pub heap_vmalloc_kb: u64,
     pub kernel_stack_kb: u64,
     pub stack_cache_kb: u64,
     pub page_tables_kb: u64,
+    pub sec_page_tables_kb: u64,
     /// hugetlb pool pages taken from the buddy (boot-carved ones are in
     /// `reserved_kb`).
     pub hugetlb_kb: u64,
+    /// Pages that hold compressed pages.
+    pub zspages_kb: u64,
     pub unaccounted_kb: u64,
     /// Heap and page-cache pages the registered shrinkers can release.
     pub shrinkable_kb: u64,
@@ -3920,10 +4078,13 @@ impl MemBreakdown {
         self.cached_kb
             + self.anon_kb
             + self.slab_kb
+            + self.heap_vmalloc_kb
             + self.kernel_stack_kb
             + self.stack_cache_kb
             + self.page_tables_kb
+            + self.sec_page_tables_kb
             + self.hugetlb_kb
+            + self.zspages_kb
     }
 }
 
@@ -3933,26 +4094,26 @@ pub fn mem_breakdown() -> MemBreakdown {
     let stats = narf_memory::frame::stats();
     let total_kb = stats.total as u64 * 4;
     let free_kb = stats.free as u64 * 4;
-    let heap_kb = narf_memory::slab::frames_held() as u64 * 4;
-    let (stack_live, stack_cached) = narf_scheduler::stackful::kernel_stack_bytes();
-    let kernel_stack_kb = stack_live as u64 / 1024;
-    let stack_cache_kb = stack_cached as u64 / 1024;
-    let cached_kb = page_cache_stats().pages as u64 * 4;
-    let user_charged_kb = narf_memory::frame::user_charged_bytes() / 1024;
+    let used = crate::node_stat::NodeUse::of(None);
+    let (_, stack_cached) = narf_scheduler::stackful::kernel_stack_bytes();
     let mut m = MemBreakdown {
         total_kb,
         free_kb,
         reserved_kb: stats.reserved as u64 * 4,
-        cached_kb,
-        anon_kb: user_charged_kb.saturating_sub(cached_kb),
-        slab_kb: heap_kb,
-        kernel_stack_kb,
-        stack_cache_kb,
-        page_tables_kb: narf_memory::frame::page_table_frames() as u64 * 4,
+        cached_kb: used.cached() * 4,
+        anon_kb: (used.anon + used.swap_cache_only) * 4,
+        slab_kb: used.slab * 4,
+        heap_vmalloc_kb: narf_memory::slab::large_detail().vmalloc_frames as u64 * 4,
+        kernel_stack_kb: used.kernel_stack * 4,
+        stack_cache_kb: stack_cached as u64 / 1024,
+        page_tables_kb: used.page_tables * 4,
+        sec_page_tables_kb: used.sec_page_tables * 4,
         hugetlb_kb: narf_memory::hugetlb::buddy_backed_frames() * 4,
+        zspages_kb: narf_memory::vmstat::node_pages(None, narf_memory::vmstat::NodeItem::ZsPages)
+            * 4,
         unaccounted_kb: 0,
         shrinkable_kb: narf_memory::reclaim::shrinkable_pages() as u64 * 4,
-        user_charged_kb,
+        user_charged_kb: narf_memory::frame::user_charged_bytes() / 1024,
     };
     // `MemTotal` counts boot-reserved frames (kernel image, firmware and
     // excluded ranges) that the buddy never manages; they are a part of
@@ -3967,44 +4128,86 @@ pub fn mem_breakdown() -> MemBreakdown {
 pub(crate) fn gen_meminfo() -> String {
     use core::fmt::Write as _;
     let m = mem_breakdown();
+    let used = crate::node_stat::NodeUse::of(None);
     let cache = page_cache_stats();
     let mut s = String::new();
     let _ = writeln!(s, "MemTotal:     {:>10} kB", m.total_kb);
     let _ = writeln!(s, "MemFree:      {:>10} kB", m.free_kb);
-    // Without page-cache + slab accounting separated out we can't
-    // distinguish "available" from "free"; report the same value
-    // so the standard `free` math (`available = MemAvailable`)
-    // still produces a meaningful number.
-    let _ = writeln!(s, "MemAvailable: {:>10} kB", m.free_kb);
+    let available = crate::node_stat::available_pages() * 4;
+    let _ = writeln!(s, "MemAvailable: {available:>10} kB");
     let _ = writeln!(s, "Buffers:      {:>10} kB", 0);
     let _ = writeln!(s, "Cached:       {:>10} kB", m.cached_kb);
-    let _ = writeln!(s, "SwapCached:   {:>10} kB", 0);
+    let _ = writeln!(s, "SwapCached:   {:>10} kB", used.swap_cached * 4);
+    let lists = used.lists;
+    let (anon, file) = (lists.inactive_anon * 4, lists.inactive_file * 4);
+    let (active_anon, active_file) = (lists.active_anon * 4, lists.active_file * 4);
+    for (name, kb) in [
+        ("Active:", active_anon + active_file),
+        ("Inactive:", anon + file),
+        ("Active(anon):", active_anon),
+        ("Inactive(anon):", anon),
+        ("Active(file):", active_file),
+        ("Inactive(file):", file),
+        ("Unevictable:", lists.unevictable * 4),
+        ("Mlocked:", lists.mlocked * 4),
+    ] {
+        let _ = writeln!(s, "{name:<15} {kb:>8} kB");
+    }
     // Linux prints both lines even without swap, and systemd-oomd requires
     // them.
     let (swap_total, swap_free) = crate::swapfile::totals();
     let _ = writeln!(s, "SwapTotal:    {:>10} kB", swap_total * 4);
     let _ = writeln!(s, "SwapFree:     {:>10} kB", swap_free * 4);
-    // The filesystem page cache's dirty and in-flight pages
-    // (`NR_FILE_DIRTY`, `NR_WRITEBACK`).
-    let dirty = crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::FileDirty);
-    let under_writeback =
-        crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::Writeback);
-    let _ = writeln!(s, "Dirty:        {:>10} kB", dirty * 4);
-    let _ = writeln!(s, "Writeback:    {:>10} kB", under_writeback * 4);
-    let _ = writeln!(s, "AnonPages:    {:>10} kB", m.anon_kb);
+    let _ = writeln!(s, "Dirty:        {:>10} kB", used.dirty * 4);
+    let _ = writeln!(s, "Writeback:    {:>10} kB", used.writeback * 4);
+    let _ = writeln!(s, "AnonPages:    {:>10} kB", used.anon * 4);
+    let _ = writeln!(s, "Mapped:       {:>10} kB", used.mapped * 4);
+    let _ = writeln!(s, "Shmem:        {:>10} kB", used.shmem * 4);
+    let reclaimable_kb = (used.slab_reclaimable * 4).min(m.slab_kb);
+    let _ = writeln!(s, "KReclaimable: {reclaimable_kb:>10} kB");
     let _ = writeln!(s, "Slab:         {:>10} kB", m.slab_kb);
-    let _ = writeln!(s, "SReclaimable: {:>10} kB", 0);
-    let _ = writeln!(s, "SUnreclaim:   {:>10} kB", m.slab_kb);
+    let _ = writeln!(s, "SReclaimable: {reclaimable_kb:>10} kB");
+    let _ = writeln!(s, "SUnreclaim:   {:>10} kB", m.slab_kb - reclaimable_kb);
     let _ = writeln!(s, "KernelStack:  {:>10} kB", m.kernel_stack_kb);
     let _ = writeln!(s, "PageTables:   {:>10} kB", m.page_tables_kb);
+    let _ = writeln!(s, "SecPageTables:{:>10} kB", m.sec_page_tables_kb);
+    for name in ["NFS_Unstable:", "Bounce:", "WritebackTmp:"] {
+        let _ = writeln!(s, "{name:<15} {:>8} kB", 0);
+    }
     // `vm_commit_limit()` and `vm_memory_committed()`.
     let commit_limit = narf_memory::commit::commit_limit() * 4;
     let committed = narf_memory::commit::memory_committed() * 4;
     let _ = writeln!(s, "CommitLimit:  {commit_limit:>10} kB");
     let _ = writeln!(s, "Committed_AS: {committed:>10} kB");
-    let _ = writeln!(s, "Reserved:     {:>10} kB", m.reserved_kb);
+    // What each CPU has of its own is part of the kernel image (`Percpu`).
+    for (name, kb) in [
+        ("VmallocTotal:", narf_memory::vmalloc::total_bytes() / 1024),
+        ("VmallocUsed:", used.vmalloc * 4),
+        ("VmallocChunk:", 0),
+        ("Percpu:", 0),
+        ("AnonHugePages:", 0),
+        ("ShmemHugePages:", 0),
+        ("ShmemPmdMapped:", 0),
+        ("FileHugePages:", 0),
+        ("FilePmdMapped:", 0),
+        ("Balloon:", used.balloon * 4),
+        ("GPUActive:", 0),
+        ("GPUReclaim:", 0),
+    ] {
+        let _ = writeln!(s, "{name:<15} {kb:>8} kB");
+    }
     hugetlb_report_meminfo(&mut s);
+    // `arch_report_meminfo`, which aarch64 does not have. There is no line for pages lost
+    // to memory errors, as without `CONFIG_MEMORY_FAILURE`.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let names = ["DirectMap4k:", "DirectMap2M:", "DirectMap1G:"];
+        for (name, kb) in names.into_iter().zip(narf_memory::paging::direct_map_kib()) {
+            let _ = writeln!(s, "{name:<15} {kb:>8} kB");
+        }
+    }
     // NARF-specific (tools skip lines they do not know).
+    let _ = writeln!(s, "Reserved:     {:>10} kB", m.reserved_kb);
     // The mapped-file cache's own heap, inside `Slab` above, and its
     // unmapped pages still waiting for writeback.
     let _ = writeln!(s, "NarfCacheRecords: {:>6} kB", cache.record_bytes / 1024);
@@ -4013,6 +4216,8 @@ pub(crate) fn gen_meminfo() -> String {
         "NarfCacheUnwritten: {:>4} kB",
         cache.unwritten_unmapped * 4
     );
+    // Blocks of the kernel heap in scattered pages, which `Slab` does not count.
+    let _ = writeln!(s, "NarfHeapVmalloc: {:>7} kB", m.heap_vmalloc_kb);
     // Zeroed, still-mapped kernel stacks parked for reuse.
     let _ = writeln!(s, "NarfStackCache: {:>8} kB", m.stack_cache_kb);
     // User memory charged to memory cgroups (`AnonPages` + charged cache).
@@ -5229,9 +5434,8 @@ fn smoke_register_proc_then_read() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs", smoke_register_proc_then_read);
 
-/// Linux exposes all three slab totals in `/proc/meminfo`. Keep the fields
-/// present and internally consistent even though NARF conservatively reports
-/// all heap-owned pages as unreclaimable for now.
+/// Linux exposes all three slab totals in `/proc/meminfo`, and the two parts add up.
+/// `MemAvailable` is there and no more than there is.
 fn smoke_meminfo_has_linux_slab_fields() -> TestResult {
     let text = gen_meminfo();
     let value = |name: &str| {
@@ -5244,13 +5448,49 @@ fn smoke_meminfo_has_linux_slab_fields() -> TestResult {
     let slab = value("Slab:");
     let reclaimable = value("SReclaimable:");
     let unreclaimable = value("SUnreclaim:");
-    if slab.is_some() && reclaimable == Some(0) && slab == unreclaimable {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("meminfo slab fields are missing or inconsistent")
+    if slab.is_none_or(|kb| kb == 0)
+        || slab != (reclaimable.zip(unreclaimable)).map(|(back, kept)| back + kept)
+    {
+        return TestResult::Fail("meminfo slab fields are missing or inconsistent");
     }
+    let (Some(available), Some(total), Some(_)) =
+        (value("MemAvailable:"), value("MemTotal:"), value("Shmem:"))
+    else {
+        return TestResult::Fail("meminfo lacks MemAvailable or Shmem");
+    };
+    if available == 0 || available > total {
+        return TestResult::Fail("MemAvailable is out of range");
+    }
+    TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs", smoke_meminfo_has_linux_slab_fields);
+
+/// The direct map has all memory that the allocator does, in one of the three sizes.
+#[cfg(target_arch = "x86_64")]
+fn smoke_meminfo_direct_map_has_all_memory() -> TestResult {
+    let text = gen_meminfo();
+    let lines = text.lines().filter_map(|line| {
+        let (size, rest) = line.strip_prefix("DirectMap")?.split_once(':')?;
+        let kb = rest.trim().strip_suffix(" kB")?.trim();
+        Some((size, kb.parse::<u64>().ok()?))
+    });
+    let sizes: Vec<(&str, u64)> = lines.collect();
+    let names = sizes.iter().map(|(size, _)| *size);
+    if !names.eq(["4k", "2M", "1G"]) {
+        return TestResult::Fail("meminfo lacks a DirectMap line");
+    }
+    if sizes[0].1 % 2048 != 0 || sizes[1].1 % 2048 != 0 || sizes[2].1 % (1 << 20) != 0 {
+        return TestResult::Fail("a part of a table counts");
+    }
+    let all: u64 = sizes.iter().map(|(_, kb)| kb).sum();
+    let managed = narf_memory::frame::stats().total as u64 * 4;
+    if all < managed {
+        return TestResult::Fail("memory is missing from the direct map");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("filesystem/procfs", smoke_meminfo_direct_map_has_all_memory);
 
 /// meminfo SwapTotal/SwapFree parse with total >= free (wired to
 /// bounded swap areas, #3697; both zero when none are bounded).
@@ -5305,7 +5545,9 @@ fn smoke_meminfo_breakdown_accounts_every_page() -> TestResult {
     }
     drop(heap);
     let after = mem_breakdown();
-    if (delta(before.slab_kb, mid.slab_kb) - 4096).abs() > SLACK_KB {
+    // Where the frame allocator had no block of four pages, they are scattered.
+    let heap = |m: &MemBreakdown| m.slab_kb + m.heap_vmalloc_kb;
+    if (delta(heap(&before), heap(&mid)) - 4096).abs() > SLACK_KB {
         return TestResult::Fail("4 MiB of heap did not show in Slab");
     }
     if (delta(before.page_tables_kb, mid.page_tables_kb) - tables_kb).abs() > SLACK_KB {
@@ -5315,7 +5557,7 @@ fn smoke_meminfo_breakdown_accounts_every_page() -> TestResult {
         return TestResult::Fail("the workload's pages fell into NarfUnaccounted");
     }
     if delta(before.page_tables_kb, after.page_tables_kb).abs() > SLACK_KB
-        || delta(before.slab_kb, after.slab_kb) > SLACK_KB
+        || delta(heap(&before), heap(&after)) > SLACK_KB
     {
         return TestResult::Fail("freeing did not return the pages");
     }
@@ -6275,6 +6517,7 @@ fn smoke_smaps_vm_flags_of_a_pfn_mapping() -> TestResult {
             no_split: true,
             io: true,
             pfn_map: true,
+            own_address: false,
         },
         advice: 0b0101, // VM_SEQ_READ | VM_HUGEPAGE
         ..ProcVma::default()

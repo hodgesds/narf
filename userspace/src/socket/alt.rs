@@ -33,7 +33,7 @@
 //! one whose datapath cannot work is refused by name.
 
 use super::*;
-use narf_net::alt_proto::{self, AltInfo, AltKind, VsockOptions};
+use narf_net::alt_proto::{self, AltAddr, AltInfo, AltKind, VsockOptions};
 use narf_net::local_ports::LocalPorts;
 
 /// `VMADDR_CID_ANY` / `VMADDR_PORT_ANY` (vm_sockets.h).
@@ -64,8 +64,8 @@ pub(super) const LEVELS: u32 = narf_filesystem::POLL_IN
 /// Live `SocketFile`s by alt-protocol endpoint id, so a send /
 /// connect / shutdown / close can wake the peer socket's readiness
 /// cell (the registry itself knows endpoints, not files).
-static ALT_SOCKETS: IrqSafeSpinLock<Vec<(u32, Weak<SocketFile>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static ALT_SOCKETS: IrqSafeSpinLock<TcbChunks<(u32, Weak<SocketFile>)>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 /// Register a freshly created (or accepted) alt-protocol socket.
 pub(super) fn register_alt_socket(id: u32, sock: &Arc<SocketFile>) {
@@ -279,20 +279,6 @@ impl SocketFile {
         SocketOpResult::OptValue { n: len }
     }
 
-    /// Whether `dest`, a key of [`Self::alt_dest`], can be reached: it is an
-    /// address of this socket's own network namespace, or a CID that is
-    /// looped back.
-    fn alt_dest_is_local(&self, dest: u32) -> bool {
-        match self.domain {
-            AF_VSOCK => matches!(dest, VMADDR_CID_LOCAL | VMADDR_CID_HOST),
-            AF_INET => {
-                dest == 0 || narf_net::iface::is_local_addr_in(self.net_ns_id(), dest.to_be_bytes())
-            }
-            // `alt_dest` refuses every other IPv6 address itself.
-            _ => true,
-        }
-    }
-
     /// A connection of the registry that is no SCTP or DCCP one: MPTCP or
     /// AF_VSOCK.
     fn is_alt_stream(&self) -> bool {
@@ -345,23 +331,10 @@ impl SocketFile {
     }
 
     /// Render an endpoint (addr, port) in this socket's family.
-    fn alt_sockaddr(&self, addr: u32, port: u32) -> SockAddr {
-        match self.domain {
-            AF_VSOCK => make_sockaddr_vm(addr, port),
-            AF_INET6 => {
-                // The registry keys inet endpoints by IPv4 address;
-                // the IPv6 surface maps ::1 onto the loopback key
-                // and :: onto the wildcard (see `alt_dest`).
-                let ip = if addr == 0x7f00_0001 {
-                    let mut ip = [0u8; 16];
-                    ip[15] = 1;
-                    ip
-                } else {
-                    [0u8; 16]
-                };
-                make_sockaddr_in6(ip, port as u16)
-            }
-            _ => make_sockaddr_in(addr, port as u16),
+    fn alt_sockaddr(&self, addr: AltAddr, port: u32) -> SockAddr {
+        match addr {
+            AltAddr::Short(cid) if self.domain == AF_VSOCK => make_sockaddr_vm(cid, port),
+            _ => self.alt_inet_name(addr, port),
         }
     }
 
@@ -383,72 +356,50 @@ impl SocketFile {
         Some(self.alt_sockaddr(addr, port))
     }
 
-    /// Parse a bind/connect/sendto destination into the registry's
-    /// (addr, port) key, applying the family rules Linux applies
-    /// before the protocol's own checks.
-    fn alt_dest(&self, addr: &SockAddr, bind: bool) -> Result<(u32, u32), SockError> {
-        if self.domain == AF_VSOCK {
-            let (cid, port) = parse_sockaddr_vm(addr)?;
-            if bind {
-                // `__vsock_bind`: EINVAL for a socket that has a name comes
-                // before what is wrong with the new one.
-                let info = self.alt_id().and_then(alt_proto::alt_info);
-                if info.is_some_and(|i| i.bound || i.peer.is_some()) {
-                    return Err(SockError::InvalidArg);
-                }
-                // `vsock_bind`: only the local CID (or ANY) may be
-                // bound; anything else is not a local address.
-                if cid != VMADDR_ANY && cid != VMADDR_CID_LOCAL {
-                    return Err(SockError::AddrNotAvail);
-                }
-                // `__vsock_bind_connectible`, `vmci_transport_dgram_bind`:
-                // ports up to LAST_RESERVED_PORT are reserved.
-                // The host's authority decides.
-                if port <= alt_proto::VSOCK_LAST_RESERVED_PORT
-                    && !crate::handlers::capable(CAP_NET_BIND_SERVICE)
-                {
-                    return Err(SockError::Access);
-                }
-                let cid = if cid == VMADDR_ANY { 0 } else { cid };
-                let port = if port == VMADDR_ANY { 0 } else { port };
-                return Ok((cid, port));
-            }
-            if cid == VMADDR_ANY || port == VMADDR_ANY {
-                return Err(SockError::InvalidArg);
-            }
-            return Ok((cid, port));
+    /// The CID and port of a bind (`vsock_bind`), of an endpoint with `info`.
+    fn vsock_bind_addr(
+        &self,
+        addr: &SockAddr,
+        info: Option<&AltInfo>,
+    ) -> Result<(AltAddr, u32), SockError> {
+        let (cid, port) = parse_sockaddr_vm(addr)?;
+        // `__vsock_bind`: EINVAL for a socket that has a name comes
+        // before what is wrong with the new one.
+        if info.is_some_and(|i| i.bound || i.peer.is_some()) {
+            return Err(SockError::InvalidArg);
         }
-        if self.domain == AF_INET6 {
-            let (ip, port) = inet6_sockaddr(addr)?;
-            // `__inet6_bind` looks at the port before the address.
-            if bind && self.port_denied(port) {
-                return Err(SockError::Access);
-            }
-            let key = if ip == [0u8; 16] {
-                0
-            } else if ip[..15] == [0u8; 15] && ip[15] == 1 {
-                0x7f00_0001
-            } else if bind {
-                return Err(SockError::AddrNotAvail);
-            } else {
-                return Err(SockError::NetUnreach);
-            };
-            return Ok((key, port as u32));
+        // `vsock_bind`: only the local CID (or ANY) may be
+        // bound; anything else is not a local address.
+        if cid != VMADDR_ANY && cid != VMADDR_CID_LOCAL {
+            return Err(SockError::AddrNotAvail);
         }
-        // AF_INET (SCTP/DCCP/MPTCP).
-        if addr.family != AF_INET {
-            return Err(SockError::AfNoSupport);
+        // `__vsock_bind_connectible`, `vmci_transport_dgram_bind`:
+        // ports up to LAST_RESERVED_PORT are reserved.
+        // The host's authority decides.
+        if port <= alt_proto::VSOCK_LAST_RESERVED_PORT
+            && !crate::handlers::capable(CAP_NET_BIND_SERVICE)
+        {
+            return Err(SockError::Access);
         }
-        let (ip, port) = parse_sockaddr_in(addr).ok_or(SockError::InvalidArg)?;
-        if bind {
-            if self.port_denied(port) {
-                return Err(SockError::Access);
-            }
-            if !inet4_bindable(self.net_ns_id(), ip, false) {
-                return Err(SockError::AddrNotAvail);
-            }
+        let cid = if cid == VMADDR_ANY { 0 } else { cid };
+        let port = if port == VMADDR_ANY { 0 } else { port };
+        Ok((cid.into(), port))
+    }
+
+    /// Where a connect or a send to `addr` goes, from an endpoint with `info`:
+    /// `ENETUNREACH` for a peer that is not local (see the module docs).
+    fn alt_dest(&self, addr: &SockAddr, info: &AltInfo) -> Result<(AltAddr, u32), SockError> {
+        if self.domain != AF_VSOCK {
+            return self.alt_peer_at(addr, info.addr);
         }
-        Ok((ip, port as u32))
+        let (cid, port) = parse_sockaddr_vm(addr)?;
+        if cid == VMADDR_ANY || port == VMADDR_ANY {
+            return Err(SockError::InvalidArg);
+        }
+        if !matches!(cid, VMADDR_CID_LOCAL | VMADDR_CID_HOST) && info.peer.is_none() {
+            return Err(SockError::NetUnreach);
+        }
+        Ok((cid.into(), port))
     }
 
     /// Whether this endpoint is message-oriented (datagram /
@@ -474,12 +425,19 @@ impl SocketFile {
         let info = alt_proto::alt_info(id);
         match op {
             SocketOp::Bind { addr } => {
-                let (dest, port) = match self.alt_dest(&addr, true) {
+                let own = match self.domain {
+                    AF_VSOCK => self.vsock_bind_addr(&addr, info.as_ref()),
+                    _ => self.alt_bind_addr(&addr, info.as_ref()),
+                };
+                let (own, port) = match own {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                match alt_proto::alt_bind(id, self.alt_net_ns(), dest, port, &self.alt_ports()) {
-                    Ok(_) => SocketOpResult::Ok(0),
+                match alt_proto::alt_bind(id, self.alt_net_ns(), own, port, &self.alt_ports()) {
+                    Ok(_) => {
+                        self.alt_bound_to(own);
+                        SocketOpResult::Ok(0)
+                    }
                     Err(e) => SocketOpResult::Err(alt_err(e)),
                 }
             }
@@ -498,13 +456,14 @@ impl SocketFile {
                 // (`vsock_listen` / `inet_listen`).
                 if !info.bound {
                     let ports = self.alt_ports();
-                    if let Err(e) = alt_proto::alt_bind(id, self.alt_net_ns(), 0, 0, &ports) {
+                    if let Err(e) = alt_proto::alt_bind(id, self.alt_net_ns(), info.addr, 0, &ports)
+                    {
                         return SocketOpResult::Err(alt_err(e));
                     }
                 }
                 match alt_proto::alt_listen(
                     id,
-                    narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize),
+                    narf_lib::sysctl::tcp::of(self.alt_net_ns()).clamp_backlog(backlog as usize),
                 ) {
                     Ok(()) => {
                         wake_alt_socket(id);
@@ -562,28 +521,26 @@ impl SocketFile {
                         Err(e) => SocketOpResult::Err(alt_err(e)),
                     };
                 }
-                let (dest, port) = match self.alt_dest(&addr, false) {
+                let Some(info) = info else {
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                };
+                // `__inet_stream_connect`, `__sctp_connect`: EISCONN comes before
+                // what is wrong with the address.
+                if self.domain != AF_VSOCK && info.peer.is_some() {
+                    return SocketOpResult::Err(SockError::AlreadyConnected);
+                }
+                let (dest, port) = match self.alt_dest(&addr, &info) {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                if self.domain != AF_VSOCK && port == 0 {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
-                // Only local peers can be reached (see the module docs).
-                if !self.alt_dest_is_local(dest) && info.is_some_and(|i| i.peer.is_none()) {
-                    return SocketOpResult::Err(SockError::NetUnreach);
-                }
                 let ports = self.alt_ports();
                 match alt_proto::alt_connect(id, self.alt_net_ns(), dest, port, &ports) {
                     Ok(()) => {
                         // The listener (stream) or bound peer
                         // (datagram) changed level too.
-                        if let Some(listener) = alt_proto::alt_lookup(
-                            info.map(|i| i.kind).unwrap_or(AltKind::VsockStream),
-                            self.alt_net_ns(),
-                            dest,
-                            port,
-                        ) {
+                        if let Some(listener) =
+                            alt_proto::alt_lookup(info.kind, self.alt_net_ns(), dest, port)
+                        {
                             wake_alt_socket(listener);
                         }
                         wake_alt_pair(id);
@@ -603,13 +560,10 @@ impl SocketFile {
                     if !self.alt_is_message(&info) {
                         return SocketOpResult::Err(SockError::NotConnected);
                     }
-                    let (dest, port) = match self.alt_dest(&addr, false) {
+                    let (dest, port) = match self.alt_dest(&addr, &info) {
                         Ok(v) => v,
                         Err(e) => return SocketOpResult::Err(e),
                     };
-                    if !self.alt_dest_is_local(dest) {
-                        return SocketOpResult::Err(SockError::NetUnreach);
-                    }
                     let net = self.alt_net_ns();
                     let r = alt_proto::alt_sendto(id, net, dest, port, buf, &self.alt_ports());
                     if r.is_ok() {

@@ -710,6 +710,22 @@ impl DirOps for IdmappedDir {
         self.inner.rename_to(old_name, new_dir, new_name, flags)
     }
 
+    fn rename_whiteout<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+        noreplace: bool,
+        (uid, gid): (u32, u32),
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let owner = self.map.owners_from(uid, gid)?;
+            self.inner
+                .rename_whiteout(old_name, new_dir, new_name, noreplace, owner)
+                .await
+        })
+    }
+
     fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         self.inner.link(old_name, new_name)
     }
@@ -1201,6 +1217,10 @@ impl FileOps for IdmappedFile {
         self.inner.poll_readiness_at(offset)
     }
 
+    fn poll_readiness_for(&self, offset: u64, interest: u32) -> u32 {
+        self.inner.poll_readiness_for(offset, interest)
+    }
+
     fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         self.inner.with_readiness(f)
     }
@@ -1244,6 +1264,10 @@ impl FileOps for IdmappedFile {
 
     fn disarm_readiness(&self, task_id: u64) -> bool {
         self.inner.disarm_readiness(task_id)
+    }
+
+    fn fasync_sets_owner(&self) -> bool {
+        self.inner.fasync_sets_owner()
     }
 
     fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
@@ -1341,12 +1365,24 @@ impl FileOps for IdmappedFile {
         self.inner.mmap_vm_flags(offset)
     }
 
+    fn chooses_mmap_address(&self) -> bool {
+        self.inner.chooses_mmap_address()
+    }
+
+    fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<crate::MmapObject, FsError>> {
+        self.inner.mmap_object(offset, len)
+    }
+
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         self.inner.mmap_published(lifetime)
     }
 
     fn mmap_is_ram(&self) -> bool {
         self.inner.mmap_is_ram()
+    }
+
+    fn mmap_is_bpf_ram(&self) -> bool {
+        self.inner.mmap_is_bpf_ram()
     }
 
     fn is_shmem(&self) -> bool {
@@ -1395,6 +1431,10 @@ impl FileOps for IdmappedFile {
 
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<alloc::sync::Arc<dyn MmapLifetime>> {
         self.inner.mmap_lifetime(offset, len)
+    }
+
+    fn mmap_fault_policy(&self) -> crate::MmapFaultPolicy {
+        self.inner.mmap_fault_policy()
     }
 
     fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {
@@ -1672,6 +1712,10 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.nonblocking()
     }
 
+    fn in_compat_syscall(&self) -> bool {
+        self.inner.in_compat_syscall()
+    }
+
     fn writable(&self) -> bool {
         self.inner.writable()
     }
@@ -1708,6 +1752,14 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.net_ns()
     }
 
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn crate::NetNs>> {
+        self.inner.net_ns_by_id(id)
+    }
+
+    fn install_net_ns(&self, id: u64) -> Result<i32, FsError> {
+        self.inner.install_net_ns(id)
+    }
+
     fn pin_user_pages(
         &self,
         address: u64,
@@ -1728,6 +1780,10 @@ impl IoctlContext for IdmappedContext<'_> {
 
     fn address_space_identity(&self) -> Option<u64> {
         self.inner.address_space_identity()
+    }
+
+    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        self.inner.next_mapped(start, end)
     }
 
     fn remote_mm(&self) -> Option<Arc<dyn RemoteMm>> {
@@ -1811,6 +1867,10 @@ impl FsInstance for IdmappedFs {
 
     fn inode_identity(&self) -> usize {
         self.inner.inode_identity()
+    }
+
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.inner.superblock_identity()
     }
 
     fn always_read_only(&self) -> bool {

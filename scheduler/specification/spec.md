@@ -164,6 +164,12 @@ pub fn spawn_stackful_with_spec(
 /// bar is in `scheduler/src/domain_scope.rs`: no escaping
 /// allocations, no foreign tagged heap, no cross-domain/shutdown
 /// callbacks; registration state is built before the spawn.
+/// The future is dropped in `domain` too, by the executor and by the
+/// RCU callback that frees a stackful task: what it captured, and what
+/// a cancelled task still holds, is that domain's memory.
+/// `DomainTask::new(f, domain)` is the wrapper itself. Code of another
+/// domain awaits it for a future of `domain`; the output comes back by
+/// value, and a stackful task may sleep in such a poll.
 pub fn spawn_in_domain<F: Future<Output=()> + Send + 'static>(
     f: F, domain: DomainId,
 ) -> TaskId;
@@ -193,6 +199,21 @@ pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> Result<TaskId, F>;
+/// The kernel stack of a thread to be made, charged with the objects that the
+/// scheduler has for it to the memory cgroup of the task that calls `new`, until
+/// the thread is gone. `None`: ENOMEM. The room for what `userspace/` keeps of a
+/// task is made here too, since that is charged with locks held.
+pub struct stackful::UserStack { .. }
+impl stackful::UserStack { pub fn new() -> Option<Self>; }
+/// `spawn_user` on a stack that is there already; `None` makes one that nobody
+/// is charged for.
+pub fn spawn_user_on(
+    id: TaskId,
+    f: impl Future<Output = ()> + Send + 'static,
+    spec: TaskSpec,
+    addr_space: Arc<AddressSpace>,
+    stack: Option<stackful::UserStack>,
+) -> TaskId;
 pub fn spawn_user(
     id: TaskId,
     f: impl Future<Output=()> + Send + 'static,
@@ -830,6 +851,7 @@ pub fn device_lock::give_way() -> bool;
 pub fn device_lock::wait_for_holder();
 pub struct device_lock::HolderMark;
 pub struct sleep_pumps::NestedBlock;             // from block_nested()
+pub fn stackful::waits_on_its_stack() -> bool;   // a StackWait is recorded
 
 pub mod lock_order {                             // for narf_lib::lockdep
     pub fn before(map: &LockMap, nest: u8);
@@ -865,7 +887,16 @@ pub mod lock_order {                             // for narf_lib::lockdep
 - `lock_order` keeps the list of sleeping locks that a stack holds, for the check
   of the order in which they are taken (`lib/specification/spec.md` §3.1.1).
   `SleepingLock` and `rtnl_lock` use it. It is empty in a kernel that does not
-  check.
+  check. `lock_order::RECLAIM_CLASS` puts reclaim into that order as a class of its
+  own (Linux `fs_reclaim`), for `narf_memory::slowpath`.
+- `current_is_realtime()` says of the running task whether it has a real-time or a
+  deadline policy (Linux `rt_or_dl_task(current)`), without a lock: `narf_memory` asks
+  under its own.
+- The memalloc scopes on a CPU are those of the stack that runs. A task takes its own
+  along when it gives up the CPU and when the timer takes it, and a round of tasks
+  that is polled on top of a wait begins without those of the waiter. Pumps and timer
+  callbacks that run on top of a wait allocate in a `NO_WAIT` scope: they do not wait
+  for memory in the middle of another's wait.
 - `block_on_any` gives way to the CPU's other tasks between polls where the
   caller can, and otherwise runs the pumps and timers as `block_on_spin` does.
   Its future must poll its device or be completed by an interrupt or a timer.
@@ -2432,6 +2463,8 @@ pool with the workers it drops.
 
 ```rust
 pub fn unwind::walk_kernel(ip: u64, fp: u64, visit: impl FnMut(u64) -> bool);
+/// The return addresses of the caller and of who called it (`dump_stack`).
+pub fn unwind::walk_callers(visit: impl FnMut(u64) -> bool);
 pub fn unwind::read_kernel_text(address: u64, buffer: &mut [u8]) -> usize;
 ```
 
@@ -2575,9 +2608,11 @@ contract.
   address space has a user; a kernel task, an address space with no user left,
   or return to the caller restores the incoming root before proceeding. A CPU
   never has a user root loaded that `tlb_shootdown` does not record for it, and
-  never runs a kernel task on a user root. Lifetime-scoped x86 PCIDs and aarch64 ASIDs
-  make nonzero-tag user switches non-flushing; a tag is not reused until the
-  memory subsystem completes a system-wide invalidation. A poll-time address-space
+  never runs a kernel task on a user root. Lifetime-scoped x86 PCIDs and the ASIDs of an
+  aarch64 generation make nonzero-tag user switches non-flushing; a PCID is not reused
+  until the memory subsystem completes a system-wide invalidation, and an ASID not before
+  a rollover, after which each CPU invalidates its TLB. An incoming process root is
+  restored with an ASID that is its own at that time. A poll-time address-space
   replacement is reconciled before either root owner is dropped and forces a
   restore rather than carrying stale same-MM identity into the next dispatch.
 - **A task resumes on the address space it last ran on, whatever path switches
@@ -2727,6 +2762,11 @@ contract.
   enters a domain scope per poll (`DomainTask`, asynchronous work, device-file
   futures, sleepable BPF) keeps the windows of its inside in
   `domain_scope::CarriedWindows`.
+- **A release waits where it may.** `domain_scope::finish_release(work, domain)`
+  runs `work` in `domain`, for a `Drop` that has to wait for a device or a
+  callback. A task with a stack of its own that keeps neither its CPU nor a
+  lock waits for the end. For anybody else a task of `domain` does it, and
+  `false` says so.
 - **A waiter runs foreign work as the kernel, or not at all.** Sleep pumps,
   due soft timers and nested executor rounds run from a wait
   (`sleep_pumps::run`, `responsive_spin_until`, `block_on`,
@@ -2736,6 +2776,10 @@ contract.
   CPUs (`lib::sync::service_masked_spin`), since the work could want the
   waiter's lock. A masked interrupt flag alone does not count as a lock:
   aarch64 system calls and early boot run that way.
+  Only a kernel test's model of a device (`sleep_pumps::register_device_model`)
+  goes on there too, as the hardware would. It takes no lock of a driver.
+  `responsive_spin_until` runs it at least once a millisecond, however long a
+  look at the condition takes.
 - The synchronous-wake and `sched_yield` direct-transfer paths restore the
   callee's saved
   architecture domain state, reported domain byte, shared-allocation

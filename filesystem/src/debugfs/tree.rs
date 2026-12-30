@@ -29,7 +29,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::task::Poll;
-use narf_lib::sync::{shared_arc, shared_box, IrqSafeSpinLock};
+use narf_lib::sync::{
+    lock_with_spare, shared_arc, shared_box, snapshot_pre_reserved, IrqSafeSpinLock,
+};
 use narf_lib::tcb_arena::TcbVec;
 use narf_scheduler::callback_gate::CallbackGate;
 use narf_scheduler::domain_scope::NestedDomainScope;
@@ -74,6 +76,8 @@ enum Body {
 pub struct DebugFile {
     mode: u16,
     size: u64,
+    /// See [`DebugFile::at_open`].
+    at_open: bool,
     body: Body,
 }
 
@@ -98,6 +102,7 @@ impl DebugFile {
         Self {
             mode,
             size: 0,
+            at_open: false,
             body: Body::Text {
                 show: Some(Show::Sync(shared_box(move || {
                     show.text(|show| {
@@ -120,6 +125,7 @@ impl DebugFile {
         Self {
             mode,
             size: 0,
+            at_open: false,
             body: Body::Text {
                 show: Some(Show::Async(shared_box(move || {
                     show.text_async(|show| show())
@@ -137,6 +143,7 @@ impl DebugFile {
         Self {
             mode,
             size: 0,
+            at_open: false,
             body: Body::Text {
                 show: None,
                 store: Some(published::store(store)),
@@ -153,11 +160,19 @@ impl DebugFile {
         Self {
             mode,
             size,
+            at_open: false,
             body: Body::Binary {
                 read: published::read(read),
                 write: None,
             },
         }
+    }
+
+    /// A file of [`Self::show`] whose text is made when it is opened, and stays what it
+    /// was then for that open (an `.open` that keeps the text in `private_data`).
+    pub fn at_open(mut self) -> Self {
+        self.at_open = true;
+        self
     }
 
     /// Give a text file a write handler.
@@ -187,6 +202,7 @@ struct FileNode {
     ino: u64,
     mode: u16,
     size: u64,
+    at_open: bool,
     /// Who is in a callback of `body` (`debugfs_fsdata::active_users`).
     gate: CallbackGate,
     body: Body,
@@ -299,7 +315,7 @@ impl DirNode {
         if !valid_name(name) {
             return Err(FsError::InvalidPath);
         }
-        let mut entries = self.entries.lock();
+        let mut entries = lock_with_spare(|| self.entries.lock(), 1);
         if entries.iter().any(|(n, _)| n.as_str() == name) {
             return Err(FsError::AlreadyExists);
         }
@@ -406,12 +422,11 @@ impl DebugDir {
 
     /// The names of this directory's entries, in creation order.
     pub fn names(&self) -> Vec<String> {
-        self.0
-            .entries
-            .lock()
-            .iter()
-            .map(|(n, _)| String::from(n.as_str()))
-            .collect()
+        snapshot_pre_reserved(
+            || self.0.entries.lock(),
+            |entries| entries.len(),
+            |entries, names| names.extend(entries.iter().map(|(n, _)| String::from(n.as_str()))),
+        )
     }
 
     /// `debugfs_create_file(name, file.mode, self, ...)`; `AlreadyExists`
@@ -424,6 +439,7 @@ impl DebugDir {
             ino: super::alloc_ino(),
             mode: file.mode & 0o7777,
             size: file.size,
+            at_open: file.at_open,
             gate: CallbackGate::new(),
             body: file.body,
         });
@@ -547,12 +563,12 @@ pub(super) struct TreeDir(pub(super) Arc<DirNode>);
 impl TreeDir {
     pub(super) fn list(&self) -> Vec<(String, FileType)> {
         self.0.run_refresh();
-        self.0
-            .entries
-            .lock()
-            .iter()
-            .map(|(n, node)| (String::from(n.as_str()), node.file_type()))
-            .collect()
+        let shown = |(n, node): &(ArenaString, Node)| (String::from(n.as_str()), node.file_type());
+        snapshot_pre_reserved(
+            || self.0.entries.lock(),
+            |entries| entries.len(),
+            |entries, listed| listed.extend(entries.iter().map(shown)),
+        )
     }
 }
 
@@ -608,7 +624,7 @@ struct OpenFile {
 
 impl OpenFile {
     async fn rendered(&self, offset: u64) -> Result<Arc<String>, FsError> {
-        let cached = if offset == 0 {
+        let cached = if offset == 0 && !self.node.at_open {
             None
         } else {
             self.text.lock().clone()
@@ -646,6 +662,21 @@ impl FileOps for OpenFile {
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::attrs()
+    }
+    /// The text of a file of [`DebugFile::at_open`] is made here.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        let show = match &self.node.body {
+            Body::Text {
+                show: Some(Show::Sync(show)),
+                ..
+            } if self.node.at_open => show,
+            _ => return Ok(None),
+        };
+        let text = Arc::new(self.node.run(show)?);
+        Ok(Some(Arc::new(OpenFile {
+            node: self.node.clone(),
+            text: IrqSafeSpinLock::new(Some(text)),
+        })))
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         if let Body::Binary { read, .. } = &self.node.body {

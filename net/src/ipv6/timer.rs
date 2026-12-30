@@ -6,16 +6,18 @@
 //!
 //! Linux gives each neighbour (`neigh_timer_handler`), each tentative address
 //! (`addrconf_dad_work`), each device that looks for a router
-//! (`addrconf_rs_timer`) and each reassembly (`ip6_frag_expire`) a timer, one
-//! more to the address lifetimes (`addrconf_verify_work`), and collects idle
-//! neighbours and expired routes periodically (`neigh_periodic_work`,
-//! `fib6_run_gc`). Here one work runs at the earliest deadline of all the
-//! former, and another does the collecting. Each runs only while something
-//! waits for it: whoever adds such state arms the work, and the work arms
-//! itself again while any is left.
+//! (`addrconf_rs_timer`), each multicast group (`mld_mca_work`, `igmp_timer_expire`) and each
+//! reassembly (`ip6_frag_expire`) a timer (the end of the reachable time of an IPv4 neighbour
+//! is here too), one more to the address lifetimes
+//! (`addrconf_verify_work`), and collects idle neighbours and expired routes
+//! periodically (`neigh_periodic_work`, `fib6_run_gc`). Here one work runs at
+//! the earliest deadline of all the former, and another does the collecting.
+//! Each runs only while something waits for it: whoever adds such state arms the
+//! work, and the work arms itself again while any is left.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use narf_lib::sysctl::{ipv6_net as sysctl, neigh6};
 use narf_scheduler::narf_time::{monotonic_ns, timer::ns_to_jiffies};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
@@ -25,9 +27,17 @@ const TICK_NS: u64 = 1_000_000_000;
 /// The longest the work sleeps with something left to wait for.
 const LONGEST_NS: u64 = 3_600 * 1_000_000_000;
 
-/// How often idle neighbours and expired routes are collected:
-/// `nd_tbl.gc_interval` and `ip6_rt_gc_interval`, 30 seconds.
-const GC_INTERVAL_NS: u64 = 30_000_000_000;
+/// How often idle neighbours and expired routes are collected: every
+/// `net.ipv6.route.gc_interval` of the namespace that wants it most often, and at least
+/// every half `net.ipv6.neigh.default.base_reachable_time`, which is 15 seconds.
+fn gc_interval_ns() -> u64 {
+    // `round_jiffies`: whole seconds.
+    let half = neigh6::ND.least_default(neigh6::Var::BaseReachableTime) / 2000;
+    let seconds = sysctl::least(sysctl::NetKey::RouteGcInterval)
+        .min(i64::from(half))
+        .clamp(1, 30);
+    u64::try_from(seconds).unwrap_or(1) * TICK_NS
+}
 
 static DEADLINE_WORK: DelayedWork = DelayedWork::new(WorkFn::Sync(deadline_fn), false);
 /// Deferrable: collecting does not wake an idle CPU.
@@ -90,7 +100,7 @@ pub(crate) fn arm_gc() {
         workqueue::queue_delayed_work(
             workqueue::system_power_efficient_wq(),
             &GC_WORK,
-            ns_to_jiffies(GC_INTERVAL_NS),
+            ns_to_jiffies(gc_interval_ns()),
         )
     };
 }
@@ -99,6 +109,7 @@ fn deadline_fn(_: WorkRef) {
     // First, so that whoever arms the work from here on is not overlooked.
     DUE_NS.store(u64::MAX, Ordering::Release);
     let now = monotonic_ns();
+    crate::netlink_route::neigh_event::tell_waiting();
     let (probes, failed, next_neighbour) = super::ndp::timer_pass(now);
     for (net_ns_id, iface, ip) in &failed {
         crate::ipv6_stack::neighbor_failed(*net_ns_id, iface, *ip);
@@ -113,8 +124,14 @@ fn deadline_fn(_: WorkRef) {
     }
     let next = [
         next_neighbour,
+        crate::arp_cache::timer_pass(now),
         next_probe,
+        super::pneigh::timer_pass(now),
+        crate::arp_proxy::timer_pass(now),
+        crate::bridge::gc_pass(now),
+        crate::igmp::timer_pass(now),
         super::conf::timer_pass(now),
+        super::mcast::timer_pass(now),
         super::addrs::age_tick(now),
         crate::ipv6_stack::expire_reassemblies(now),
     ];
@@ -124,6 +141,7 @@ fn deadline_fn(_: WorkRef) {
 }
 
 fn gc_fn(_: WorkRef) {
+    let _stack = crate::crossing::into_stack();
     let now = monotonic_ns();
     let neighbours_left = super::ndp::gc_pass(now);
     let routes_left = super::route::age_tick(now);

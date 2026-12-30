@@ -2,108 +2,33 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Page-reclaim subsystem — Stage-1 LRU tracking + foreground reclaim.
+//! When memory is short: the marks that say so, the requests to kswapd, and what gives
+//! memory back.
 //!
-//! # Why this exists
-//!
-//! Up through the buddy + slab landing, NARF had exactly one path off
-//! the "we're out of memory" cliff: the owning task drops a buffer and
-//! `free_frame` returns the page to the buddy. There is no mechanism
-//! for *the kernel* to reclaim a page that is still nominally owned
-//! (and merely cold) when another path needs the memory. The only
-//! response to pressure is OOM.
-//!
-//! This module installs the tracking + foreground-reclaim scaffolding
-//! a real reclaimer needs:
-//!
-//!   1. Owners *register* pages they're willing to give back under
-//!      pressure, supplying a per-page **reclaim handler** the
-//!      subsystem can invoke when it wants the page back. The handler
-//!      is what knows how to write back dirty contents, decrement a
-//!      refcount, drop a cache entry, etc. — this module never
-//!      mutates the page contents itself.
-//!   2. Per-page metadata carries an `accessed` bit (intended to be
-//!      sampled from the architectural PTE-A bit by a periodic sweep)
-//!      and a `dirty` bit (PTE-D). Stage-1 doesn't ship the PTE walk;
-//!      callers / a future periodic pump push the bits in via
-//!      `mark_accessed` / `mark_dirty`.
-//!   3. Pages live on one of two LRU lists — `active` and `inactive`.
-//!      A periodic *sweep* (`reclaim_sweep`) demotes
-//!      not-recently-accessed `active` pages to `inactive` and clears
-//!      the accessed bit; `mark_accessed` promotes back. The sweep
-//!      also ages each page so callers can prioritise truly cold
-//!      content first.
-//!   4. `reclaim_target_pages(n)` walks the front of each node's
-//!      `inactive` shard list (oldest first) and calls each page's
-//!      `reclaim_fn`; `reclaim_target_pages_node` scopes that to one
-//!      NUMA node's shard, spilling only when it cannot satisfy the
-//!      target. Pages that
-//!      report `Freed` are dropped from tracking, the rest stay
-//!      tracked with their handler's outcome recorded.
+//! Pages of programs and of files come from the lists of [`crate::lru`], by way of
+//! [`crate::vmscan`]. What the caches of the kernel hold in the heap comes from the shrinkers
+//! that are registered here. [`try_to_free_ctx`] asks both, each for its part.
 //!
 //! # Allocation context
 //!
 //! Global allocation may happen while an arbitrary subsystem lock is held, so
-//! it never invokes reclaim callbacks or sleeps. Allocation failures publish a
+//! it never sleeps, and with a spinlock held it invokes no reclaim callback.
+//! Without one it has clean pages of files dropped before it fails
+//! ([`crate::direct_reclaim`]). Allocation failures publish a
 //! bounded, per-node request through `request_reclaim`; the scheduler-owned
 //! kswapd task consumes it and drives the reclaim APIs below. Existing explicit
 //! callers remain outside `GlobalAlloc` and must independently uphold their
-//! lock and execution-context contract; migrating cgroup charging is separate
-//! follow-up work.
-//!
-//! # Why active/inactive instead of CLOCK or LRFU
-//!
-//! Two-list active/inactive is the EELRU shape (Smaragdakis, Kaplan,
-//! Wilson, SIGMETRICS 1999): pages graduate to `active` only after
-//! a *second* reference, which gives strong scan resistance against
-//! one-shot workloads (a streaming `read()` of a huge file does not
-//! evict the working set). The trade-off — accuracy under
-//! mixed-frequency workloads — is exactly what LRFU (Kim et al.,
-//! IEEE Trans. Computers 2001) is designed to address, but LRFU
-//! needs a tunable λ and continuous CRF math that doesn't fit a
-//! cold-path stage-1 implementation. CLOCK-Pro (Jiang + Zhang,
-//! USENIX 2005) is similar in shape but uses a circular structure
-//! with three hands; for our purposes that's strictly more
-//! implementation surface for the same approximation quality.
-//!
-//! Lists are per-NUMA-node shards (`VecDeque<PageHandle>` each);
-//! handles encode node+generation+slot index, so routing and slot
-//! lookup are O(1) and stale handles cannot alias reused slots.
-//! Promotion/demotion list removal is still O(n) within a shard;
-//! intrusive list pointers are the next shape if shard sizes grow
-//! (tracker #3822 remainder).
-//!
-//! # Clean-room provenance
-//!
-//! Algorithm references (cited; no Linux/BSD source consulted):
-//!
-//!   - Tanenbaum, A. S. & Bos, H. (2014). *Modern Operating Systems*
-//!     (4th ed.), §3.4 — LRU page replacement, working-set model.
-//!     Pearson.
-//!   - Kim, J. M., Choi, J., Lee, D., Noh, S. H., Min, S. L., Cho,
-//!     Y. & Kim, C. S. (2001). "LRFU: A Spectrum of Policies that
-//!     Subsumes the Least Recently Used and Least Frequently Used
-//!     Policies." *IEEE Trans. Computers*, 50(12), 1352–1361.
-//!   - Smaragdakis, Y., Kaplan, S. F. & Wilson, P. R. (1999). "EELRU:
-//!     Simple and Effective Adaptive Page Replacement."
-//!     *SIGMETRICS* '99, 122–133.
-//!   - Jiang, S. & Zhang, X. (2005). "CLOCK-Pro: An Effective
-//!     Improvement of the CLOCK Replacement." *USENIX ATC* '05.
-//!
-//! # TODO (for the agent merging `lib.rs`)
-//!
-//! `lib.rs` must add `pub mod reclaim;` — this file is otherwise
-//! unreachable. See the header note here for the one-line addition.
+//! lock and execution-context contract.
 
 extern crate alloc as alloc_crate;
 
 use alloc_crate::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use crate::buddy::{Zone, NUM_ZONES};
+use crate::vmstat::{count_event, VmEvent};
 use crate::{PhysAddr, VirtAddr};
 
 // ── Free-memory watermarks (Linux-shaped, per zone) ─────────────
@@ -387,6 +312,13 @@ pub fn watermark_high_zone(zone: Zone) -> u64 {
     WMARK_HIGH[zone.index()].load(Ordering::Relaxed)
 }
 
+/// Test-only hook: install a raw `low` mark for `zone` and return the displaced
+/// one, which the caller must put back. `min` and `high` stay.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __test_swap_watermark_low(zone: Zone, pages: u64) -> u64 {
+    WMARK_LOW[zone.index()].swap(pages, Ordering::Relaxed)
+}
+
 /// Test-only hook: install a raw `min` mark for `zone` and return the displaced
 /// one, which the caller must put back. `low` and `high` stay.
 #[cfg(feature = "kernel-test")]
@@ -527,6 +459,34 @@ pub fn __test_restore_watermark_lows(saved: [u64; NUM_ZONES]) {
 /// at/above their shares).
 pub fn reclaim_goal_node(node: usize) -> usize {
     reclaim_goal_node_zone(node, Zone::Dma32) + reclaim_goal_node_zone(node, Zone::Normal)
+}
+
+/// [`under_low_watermark_node`] for `zone` and those below it.
+pub fn under_low_watermark_up_to(node: usize, zone: Zone) -> bool {
+    under_low_watermark_node_zone(node, Zone::Dma32)
+        || (zone == Zone::Normal && under_low_watermark_node_zone(node, zone))
+}
+
+/// [`reclaim_goal_node`] for `zone` and those below it.
+pub fn reclaim_goal_up_to(node: usize, zone: Zone) -> usize {
+    match zone {
+        Zone::Dma32 => reclaim_goal_node_zone(node, zone),
+        Zone::Normal => reclaim_goal_node(node),
+    }
+}
+
+/// The first sleep of kswapd is so short (`HZ/10` in `kswapd_try_to_sleep`).
+const KSWAPD_SHORT_SLEEP_NS: u64 = 100_000_000;
+
+/// `kswapd_try_to_sleep` counts sleeps of a kswapd that were none: with `settled`, its
+/// node was at the high mark when it went to sleep, or there was nothing left to take, and
+/// then one from which it was woken after `slept_ns`, too soon.
+pub fn count_kswapd_sleep(settled: bool, slept_ns: u64) {
+    if !settled {
+        count_event(VmEvent::KswapdHighWmarkHitQuickly, 1);
+    } else if slept_ns < KSWAPD_SHORT_SLEEP_NS {
+        count_event(VmEvent::KswapdLowWmarkHitQuickly, 1);
+    }
 }
 
 /// Pages NUMA `node`'s kswapd should reclaim to lift `zone` back to
@@ -680,6 +640,9 @@ pub fn __set_lowmem_reserve_pages_for_test(pages: u64) {
 
 /// Upper clamp on swappiness — Linux's `vm.swappiness` ceiling.
 const SWAPPINESS_MAX: u64 = 200;
+/// A swappiness for one pass alone (`swappiness=max`): nothing but anonymous memory
+/// goes, however little of it there is.
+pub const SWAPPINESS_ANON_ONLY: u64 = SWAPPINESS_MAX + 1;
 /// Default swappiness, matching Linux's `vm.swappiness` default.
 const SWAPPINESS_DEFAULT: u64 = 60;
 static SWAPPINESS: AtomicU64 = AtomicU64::new(SWAPPINESS_DEFAULT);
@@ -696,291 +659,6 @@ pub fn set_swappiness(value: u64) {
 /// anonymous vs. file-cache reclaim per pass.
 pub fn swappiness() -> u64 {
     SWAPPINESS.load(Ordering::Relaxed)
-}
-
-/// Pure balance math (no global state): split a reclaim `target` into
-/// `(anon_share, file_share)` for the given `swappiness`. `anon_share =
-/// target * swappiness / 200`, `file_share = target - anon_share`, so the
-/// two always sum to `target` and a swappiness of 0 asks for no anon reclaim
-/// up front (kswapd's SPILL fallback still swaps anon if the file cache is
-/// exhausted). Split out so it can be unit-tested without touching kswapd.
-pub fn split_reclaim_target(target: usize, swappiness: u64) -> (usize, usize) {
-    let sw = swappiness.min(SWAPPINESS_MAX) as usize;
-    let anon_share = target.saturating_mul(sw) / (SWAPPINESS_MAX as usize);
-    let file_share = target - anon_share;
-    (anon_share, file_share)
-}
-
-// ── Parallel kswapd workers per node (slice D, #3822) ─────────────
-//
-// Daniel's direction (2026-12-14): multiple kswapd workers per NUMA
-// node, count configurable, work partitioned by hashing address
-// ranges across workers so scans are disjoint by construction.
-// Linux runs one kswapd per pgdat and gets reclaim parallelism from
-// direct reclaim in allocating tasks; NARF deliberately keeps
-// allocation-failure reclaim out of the allocator (it only publishes
-// a request), so the parallelism has to live in kswapd itself —
-// this is deliberately beyond the Linux shape.
-//
-// Partitioning: an address maps to one of KSWAPD_HASH_BUCKETS buckets
-// via Fibonacci hashing of its page frame number; buckets are dealt
-// to workers in contiguous ranges. More buckets than workers (256
-// vs ≤16) keeps ranges balanced to ±1 bucket and makes a live
-// resize a bucket-range remap, not a rehash: addresses never change
-// bucket, only bucket→worker ownership changes, and ownership is
-// snapshotted per goal generation (below) so in-flight work always
-// finishes under the assignment it started with. The next
-// generation is published only after the previous one drains
-// (leader barrier in frame), so two assignments never scan at once.
-
-/// Hard cap on kswapd workers per node. Bounds parked task stacks
-/// and bucket-range granularity; explicit configuration clamps here.
-pub const KSWAPD_THREADS_MAX: usize = 16;
-/// Default cap when the count is automatic: min(node CPUs, this).
-/// Explicit configuration may go up to [`KSWAPD_THREADS_MAX`].
-pub const KSWAPD_THREADS_DEFAULT_CAP: usize = 8;
-/// Hash buckets dealt across a node's workers. A power of two well
-/// above the worker cap: balance ±1 bucket, resize = range remap.
-pub const KSWAPD_HASH_BUCKETS: usize = 256;
-
-/// Build-time default from the TOML `[mm] kswapd_threads_per_node`
-/// config (cargo-narf exports it as this env var; see
-/// build/cargo-narf configs) or a direct build env override.
-/// `0`/absent/unparseable = automatic (node CPUs, capped).
-const KSWAPD_THREADS_BUILD: usize = parse_usize_const(option_env!("NARF_KSWAPD_THREADS_PER_NODE"));
-
-const fn parse_usize_const(raw: Option<&str>) -> usize {
-    let Some(raw) = raw else { return 0 };
-    let bytes = raw.as_bytes();
-    let mut value = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if !b.is_ascii_digit() {
-            return 0;
-        }
-        value = value.saturating_mul(10).saturating_add((b - b'0') as usize);
-        i += 1;
-    }
-    value
-}
-
-/// Configured workers per node: 0 = automatic. Boot cmdline
-/// `kswapd_threads=<n>` overrides the build default at spawn;
-/// `vm.kswapd_threads_per_node` overrides both at runtime.
-static KSWAPD_THREADS: AtomicUsize = AtomicUsize::new(KSWAPD_THREADS_BUILD);
-/// Bumped on every runtime resize; workers re-read the effective
-/// count at each goal generation, so a resize takes effect on the
-/// next pass without disturbing in-flight claims.
-static KSWAPD_THREADS_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Resize hook installed by frame: spawn any newly-needed workers
-/// and wake the node's pool. Called after the knob changes.
-static KSWAPD_RESIZE_HOOK: AtomicUsize = AtomicUsize::new(0);
-
-/// Parse a kswapd thread-count knob value (cmdline/sysctl/TOML
-/// share this): decimal, `0` = automatic. `None` on garbage.
-pub fn parse_kswapd_threads(raw: &str) -> Option<usize> {
-    let raw = raw.trim();
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<usize>().ok()
-}
-
-/// Clamp an explicit count to [1, KSWAPD_THREADS_MAX]; 0 stays 0
-/// (automatic). Clamping is disclosed: sysctl reads back the
-/// clamped value.
-pub fn clamp_kswapd_threads(value: usize) -> usize {
-    if value == 0 {
-        0
-    } else {
-        value.clamp(1, KSWAPD_THREADS_MAX)
-    }
-}
-
-/// Effective workers for a node with `node_cpus` online CPUs:
-/// explicit config clamped, else min(node CPUs, default cap),
-/// at least 1.
-pub fn kswapd_threads_effective(node_cpus: usize) -> usize {
-    let configured = KSWAPD_THREADS.load(Ordering::Relaxed);
-    if configured != 0 {
-        return clamp_kswapd_threads(configured);
-    }
-    node_cpus.clamp(1, KSWAPD_THREADS_DEFAULT_CAP)
-}
-
-/// The raw configured value (0 = automatic), for sysctl readback.
-pub fn kswapd_threads_configured() -> usize {
-    KSWAPD_THREADS.load(Ordering::Relaxed)
-}
-
-/// Runtime resize (`vm.kswapd_threads_per_node`): store the clamped
-/// value, bump the epoch, and run frame's hook to spawn/wake
-/// workers. Shrinking never kills a worker: excess workers finish
-/// their claimed chunk, then park and stop claiming until a later
-/// resize or generation includes them again.
-pub fn set_kswapd_threads_per_node(value: usize) {
-    KSWAPD_THREADS.store(clamp_kswapd_threads(value), Ordering::Release);
-    KSWAPD_THREADS_EPOCH.fetch_add(1, Ordering::AcqRel);
-    let hook = KSWAPD_RESIZE_HOOK.load(Ordering::Acquire);
-    if hook != 0 {
-        // SAFETY: stored by set_kswapd_resize_hook from a live fn().
-        let hook: fn() = unsafe { core::mem::transmute::<usize, fn()>(hook) };
-        hook();
-    }
-}
-
-/// Install frame's spawn/wake hook for runtime resizes.
-pub fn set_kswapd_resize_hook(hook: fn()) {
-    KSWAPD_RESIZE_HOOK.store(hook as usize, Ordering::Release);
-}
-
-/// Current resize epoch (diagnostics/fixtures).
-pub fn kswapd_threads_epoch() -> u64 {
-    KSWAPD_THREADS_EPOCH.load(Ordering::Acquire)
-}
-
-/// Hash bucket for an address: Fibonacci (multiplicative) hashing
-/// of the page frame number, top bits taken. Multiplicative mixing
-/// breaks stride aliasing — contiguous or power-of-two-strided
-/// ranges (the common anon/file layout) spread across buckets
-/// instead of piling onto one worker the way `pfn % workers` would.
-pub fn kswapd_hash_bucket(addr: u64) -> usize {
-    let pfn = addr >> 12;
-    let mixed = pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (mixed >> (64 - KSWAPD_HASH_BUCKETS.trailing_zeros())) as usize
-}
-
-/// Worker owning `bucket` when `workers` workers split the bucket
-/// space into contiguous ranges (balanced to ±1 bucket).
-pub fn kswapd_bucket_owner(bucket: usize, workers: usize) -> usize {
-    let workers = workers.clamp(1, KSWAPD_THREADS_MAX);
-    (bucket.min(KSWAPD_HASH_BUCKETS - 1) * workers) / KSWAPD_HASH_BUCKETS
-}
-
-/// True when `worker` (of `workers`) owns `addr`'s bucket — the
-/// disjointness predicate every partitioned scan filters by.
-pub fn kswapd_worker_owns_addr(addr: u64, worker: usize, workers: usize) -> bool {
-    kswapd_bucket_owner(kswapd_hash_bucket(addr), workers) == worker
-}
-
-/// Exact partition of `total` across workers: shares differ by at
-/// most 1 and always sum to `total` (goal accounting stays exact
-/// even before dynamic claiming).
-pub fn kswapd_partition_target(total: usize, worker: usize, workers: usize) -> usize {
-    let workers = workers.clamp(1, KSWAPD_THREADS_MAX);
-    if worker >= workers {
-        return 0;
-    }
-    total / workers + usize::from(worker < total % workers)
-}
-
-// Per-node goal accounting for one reclaim generation. The leader
-// (worker 0) publishes the pass goal; every worker dynamically
-// claims chunks so a fast worker takes more and a slow/parked one
-// never strands its static share. Claims are exact: the sum of
-// granted chunks never exceeds the published goal, and the leader
-// barrier (remaining == 0 && active == 0) is the only point where
-// OOM/ticket completion may run.
-struct NodeGoal {
-    remaining: AtomicUsize,
-    active: AtomicUsize,
-    freed: AtomicUsize,
-    workers: AtomicUsize,
-    generation: AtomicU64,
-}
-impl NodeGoal {
-    const NEW: Self = Self {
-        remaining: AtomicUsize::new(0),
-        active: AtomicUsize::new(0),
-        freed: AtomicUsize::new(0),
-        workers: AtomicUsize::new(1),
-        generation: AtomicU64::new(0),
-    };
-}
-static KSWAPD_GOALS: [NodeGoal; crate::frame::MAX_NUMA_NODES] =
-    [const { NodeGoal::NEW }; crate::frame::MAX_NUMA_NODES];
-
-/// Publish a new goal generation for `node`; returns its
-/// generation id. Caller (leader) must have drained the previous
-/// generation first.
-pub fn kswapd_publish_goal(node: usize, goal_pages: usize, workers: usize) -> u64 {
-    let Some(g) = KSWAPD_GOALS.get(node) else {
-        return 0;
-    };
-    g.workers
-        .store(workers.clamp(1, KSWAPD_THREADS_MAX), Ordering::Release);
-    g.freed.store(0, Ordering::Release);
-    g.active.store(0, Ordering::Release);
-    g.remaining.store(goal_pages, Ordering::Release);
-    g.generation.fetch_add(1, Ordering::AcqRel) + 1
-}
-
-/// Worker-count snapshot of the current generation — helpers
-/// partition by this, not the live knob, so a mid-generation
-/// resize cannot make two assignments scan at once.
-pub fn kswapd_goal_workers(node: usize) -> usize {
-    KSWAPD_GOALS
-        .get(node)
-        .map_or(1, |g| g.workers.load(Ordering::Acquire))
-}
-
-/// Claim up to `want` pages of `node`'s current goal. Granted
-/// chunks across all workers sum to at most the published goal.
-pub fn kswapd_claim_goal(node: usize, want: usize) -> usize {
-    let Some(g) = KSWAPD_GOALS.get(node) else {
-        return 0;
-    };
-    let mut remaining = g.remaining.load(Ordering::Acquire);
-    loop {
-        if remaining == 0 || want == 0 {
-            return 0;
-        }
-        let grant = want.min(remaining);
-        match g.remaining.compare_exchange_weak(
-            remaining,
-            remaining - grant,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                g.active.fetch_add(1, Ordering::AcqRel);
-                return grant;
-            }
-            Err(actual) => remaining = actual,
-        }
-    }
-}
-
-/// Finish a claimed chunk, reporting pages actually freed.
-/// Callers must finish only chunks `kswapd_claim_goal` granted
-/// (a zero grant claimed nothing); the active count saturates
-/// at zero so a stray finish can never wrap it and wedge the
-/// drained barrier shut for the rest of the generation.
-pub fn kswapd_finish_claim(node: usize, freed: usize) {
-    if let Some(g) = KSWAPD_GOALS.get(node) {
-        g.freed.fetch_add(freed, Ordering::AcqRel);
-        let _ = g
-            .active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                Some(active.saturating_sub(1))
-            });
-    }
-}
-
-/// True when the current generation is fully claimed and every
-/// claim has finished — the leader barrier.
-pub fn kswapd_goal_drained(node: usize) -> bool {
-    KSWAPD_GOALS.get(node).is_some_and(|g| {
-        g.remaining.load(Ordering::Acquire) == 0 && g.active.load(Ordering::Acquire) == 0
-    })
-}
-
-/// Pages freed by all workers in the current generation.
-pub fn kswapd_goal_freed(node: usize) -> usize {
-    KSWAPD_GOALS
-        .get(node)
-        .map_or(0, |g| g.freed.load(Ordering::Acquire))
 }
 
 /// `true` when free memory in ANY zone has fallen below that zone's
@@ -1173,10 +851,11 @@ fn publish_reclaim_work(
     }
     // Inferred atomicity (a lock happens to be held) does not strip an
     // explicit authorization: publishing is atomic-safe and the waiter
-    // waits outside the lock. IRQ context and an explicit atomic scope do.
+    // waits outside the lock. IRQ context and an explicit atomic scope do, and one of a
+    // filesystem or of I/O, whose reclaim was not a full one (`out_of_memory`).
     let authorize_oom = authorize_oom
         && !narf_lib::context::in_irq()
-        && !crate::context::explicit_alloc_flags().contains(crate::context::AllocFlags::ATOMIC);
+        && crate::context::explicit_alloc_flags().may_enter_fs();
     let oom_requires_waiter = oom_requires_waiter && authorize_oom;
     let request = RECLAIM_REQUESTS.get(node)?;
     let oom = if authorize_oom { RECLAIM_OOM_BIT } else { 0 };
@@ -1223,19 +902,65 @@ fn publish_reclaim_work(
     })
 }
 
+/// `kswapd_highest_zoneidx` of each node: one more than the number of the highest zone that
+/// memory was wanted from since its kswapd last looked; 0 for none.
+static WANTED_ZONE: [AtomicU8; crate::frame::MAX_NUMA_NODES] =
+    [const { AtomicU8::new(0) }; crate::frame::MAX_NUMA_NODES];
+
+/// Memory of `zone` or below is wanted from the kswapd of `node`, which is about to be woken.
+pub(crate) fn want_zone(node: usize, zone: Zone) {
+    if let Some(wanted) = WANTED_ZONE.get(node) {
+        wanted.fetch_max(zone.index() as u8 + 1, Ordering::Relaxed);
+    }
+}
+
+/// The highest zone that memory of `node` was wanted from since the last call. If nobody has
+/// asked it is that of the time `before` (`kswapd_highest_zoneidx`).
+pub fn take_wanted_zone(node: usize, before: Zone) -> Zone {
+    let wanted = WANTED_ZONE.get(node);
+    match wanted.map_or(0, |wanted| wanted.swap(0, Ordering::Relaxed)) {
+        0 => before,
+        1 => Zone::Dma32,
+        _ => Zone::Normal,
+    }
+}
+
+/// The highest zone up to `zone` that is below its high mark on `node`, or `zone` if none is:
+/// pages of a zone above that one do not help.
+pub fn highest_short_zone(node: usize, zone: Zone) -> Zone {
+    let short = |zone| reclaim_goal_node_zone(node, zone) != 0;
+    if zone == Zone::Normal && !short(Zone::Normal) && short(Zone::Dma32) {
+        Zone::Dma32
+    } else {
+        zone
+    }
+}
+
+/// [`request_reclaim`] for memory of `zone` or below.
+pub(crate) fn request_reclaim_in(node: usize, zone: Zone, pages: usize) {
+    want_zone(node, zone);
+    let _ = publish_reclaim_request(node, pages, false, false);
+}
+
 /// Ask the background reclaimer for up to `pages` base pages on `node`.
 ///
 /// Requests are allocation-free, non-blocking, and coalesced by maximum rather
 /// than addition so a burst of failures cannot manufacture an unbounded debt.
 /// A zero-sized or out-of-range request is ignored.
 pub fn request_reclaim(node: usize, pages: usize) {
-    let _ = publish_reclaim_request(node, pages, false, false);
+    request_reclaim_in(node, crate::frame::default_zone(), pages);
 }
 
 /// Publish background work for a genuinely failed allocation and authorize OOM
 /// policy if its reclaim pass makes no progress. Target and authorization are
 /// one atomic update, including when an ordinary request is already pending.
 pub fn request_reclaim_with_oom(node: usize, pages: usize) {
+    request_reclaim_with_oom_in(node, crate::frame::default_zone(), pages);
+}
+
+/// [`request_reclaim_with_oom`] for memory of `zone` or below.
+pub(crate) fn request_reclaim_with_oom_in(node: usize, zone: Zone, pages: usize) {
+    want_zone(node, zone);
     let _ = publish_reclaim_request(node, pages, true, false);
 }
 
@@ -1248,6 +973,17 @@ pub(crate) fn request_reclaim_ticket(
     pages: usize,
     authorize_oom: bool,
 ) -> Option<ReclaimTicket> {
+    request_reclaim_ticket_in(node, crate::frame::default_zone(), pages, authorize_oom)
+}
+
+/// [`request_reclaim_ticket`] for memory of `zone` or below.
+pub(crate) fn request_reclaim_ticket_in(
+    node: usize,
+    zone: Zone,
+    pages: usize,
+    authorize_oom: bool,
+) -> Option<ReclaimTicket> {
+    want_zone(node, zone);
     publish_reclaim_request(node, pages, authorize_oom, authorize_oom)
 }
 
@@ -1256,13 +992,18 @@ pub(crate) fn request_reclaim_ticket(
 /// `false` when it asked for none, when the caller cannot wait, or when it is to
 /// give up: after a fatal signal, or at a memory cgroup's limit after
 /// `MAX_RECLAIM_RETRIES`. For free memory it waits however long it takes, as an
-/// allocation of a single page does in Linux. Call it with no lock held.
+/// allocation of a single page does in Linux. Before it waits for kswapd the task
+/// reclaims itself ([`crate::direct_reclaim`]). Call it with no lock held.
 pub fn wait_to_retry(error: crate::FrameAllocError, waits: u32) -> bool {
+    wait_for_room(error, waits, true)
+}
+
+fn wait_for_room(error: crate::FrameAllocError, waits: u32, may_swap: bool) -> bool {
     let crate::FrameAllocError::ReservePressure(ticket) = error else {
         return false;
     };
     // The hook looks at the rest of what keeps a task from sleeping.
-    !crate::context::may_hold_spinlock() && wait_for_cycle(ticket, waits)
+    crate::context::alloc_flags().may_wait() && wait_for_cycle(ticket, waits, may_swap)
 }
 
 /// How often a system call waited for a page that something else then has to take
@@ -1276,7 +1017,10 @@ pub struct PageWaits {
 
 impl PageWaits {
     /// `probe`: whether there is a page now. If not, wait for reclaim
-    /// ([`wait_to_retry`]). `false`: give up. Call it with no lock held.
+    /// ([`wait_to_retry`]). `false`: give up. Call it with no spinlock held.
+    ///
+    /// The task drops caches itself, but leaves swapping to kswapd: the file can be
+    /// what a loop device keeps its data in, and the swap area be on that device.
     pub fn again(&mut self, probe: Result<(), crate::FrameAllocError>) -> bool {
         const MAX_TRIES: u32 = 16;
         match probe {
@@ -1287,15 +1031,17 @@ impl PageWaits {
             Err(error) => {
                 self.tries = 0;
                 self.waits = self.waits.saturating_add(1);
-                wait_to_retry(error, self.waits - 1)
+                wait_for_room(error, self.waits - 1, false)
             }
         }
     }
 }
 
-/// `fn(ticket, waits) -> again`: wait for the cycle of `ticket` to complete, after
-/// `waits` such waits. `false` when the caller cannot wait, or is to give up.
-pub type LimitWaitHook = fn(ReclaimTicket, u32) -> bool;
+/// `fn(ticket, waits, may_swap) -> again`: reclaim for the allocation that was refused
+/// with `ticket`, or wait for its cycle to complete, after `waits` such calls. `false`
+/// when the caller cannot wait, or is to give up. `may_swap` is
+/// [`crate::direct_reclaim::Caller::may_swap`].
+pub type LimitWaitHook = fn(ReclaimTicket, u32, bool) -> bool;
 
 static LIMIT_WAIT_HOOK: AtomicUsize = AtomicUsize::new(0);
 
@@ -1305,16 +1051,16 @@ pub fn set_limit_wait_hook(hook: LimitWaitHook) {
     LIMIT_WAIT_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// Wait with the installed hook for the cycle of `ticket`, after `waits` such
+/// Reclaim or wait with the installed hook for `ticket`, after `waits` such
 /// waits. Whether to try again.
-fn wait_for_cycle(ticket: ReclaimTicket, waits: u32) -> bool {
+fn wait_for_cycle(ticket: ReclaimTicket, waits: u32, may_swap: bool) -> bool {
     let hook = LIMIT_WAIT_HOOK.load(Ordering::Acquire);
     if hook == 0 {
         return false;
     }
     // SAFETY: only `set_limit_wait_hook` stores, a `LimitWaitHook`.
     let hook: LimitWaitHook = unsafe { core::mem::transmute(hook) };
-    hook(ticket, waits)
+    hook(ticket, waits, may_swap)
 }
 
 /// Bring in a user page for the kernel itself, outside a page fault. While a
@@ -1332,7 +1078,7 @@ pub(crate) fn retry_at_limit(
             Err(crate::AddressSpaceError::ReclaimPressure(ticket)) => ticket,
             _ => return result,
         };
-        if !wait_for_cycle(ticket, waits) {
+        if !wait_for_cycle(ticket, waits, true) {
             return result;
         }
         waits += 1;
@@ -1348,6 +1094,7 @@ pub fn alloc_waiting(
     mut attempt: impl FnMut() -> Result<crate::PhysFrame, crate::FrameAllocError>,
 ) -> Result<crate::PhysFrame, crate::FrameAllocError> {
     let mut waits = 0;
+    make_room_first(RoomFor::Task);
     loop {
         match attempt() {
             Err(error) if wait_to_retry(error, waits) => waits += 1,
@@ -1363,12 +1110,13 @@ pub fn alloc_waiting(
 /// Call it with no spinlock held.
 pub fn alloc_user_frame_waiting() -> Result<crate::PhysFrame, crate::FrameAllocError> {
     let mut waits = 0;
+    make_room_first(RoomFor::Task);
     loop {
         let result = crate::frame::alloc_user_frame();
         let Err(crate::FrameAllocError::ReservePressure(ticket)) = result else {
             return result;
         };
-        if !wait_for_cycle(ticket, waits) {
+        if !wait_for_cycle(ticket, waits, true) {
             return result;
         }
         waits += 1;
@@ -1570,6 +1318,60 @@ mod reclaim_request_tests {
     }
 
     kernel_test_in!("memory/reclaim", smoke_wake_kswapd_pends_under_lock);
+
+    /// A kswapd that failed often enough is not woken at the low mark any more, only by a
+    /// request, until its node has enough memory again.
+    fn smoke_kswapd_gives_up_until_there_is_memory() -> TestResult {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        /// It has no memory.
+        const NODE: usize = crate::frame::MAX_NUMA_NODES - 1;
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        fn count(node: usize) {
+            WAKES.fetch_add(usize::from(node == NODE), Ordering::AcqRel);
+        }
+        fn nothing(_node: usize) {}
+        let woken = |wake: fn()| {
+            super::drain_pending_kswapd_wakes();
+            let before = WAKES.load(Ordering::Acquire);
+            wake();
+            super::drain_pending_kswapd_wakes();
+            WAKES.load(Ordering::Acquire) != before
+        };
+        let at_low_mark = || super::wake_kswapd_at_low_mark(NODE, crate::Zone::Normal);
+        super::set_kswapd_wake_hook(count);
+        for _ in 1..super::KSWAPD_TRIES {
+            super::count_kswapd_failure(NODE, crate::Zone::Normal);
+        }
+        let tries = woken(at_low_mark);
+        super::count_kswapd_failure(NODE, crate::Zone::Normal);
+        // Something was freed, but not enough.
+        super::try_clear_hopeless(NODE, crate::Zone::Normal);
+        let gave_up = super::kswapd_is_hopeless(NODE) && !woken(at_low_mark);
+        let asked = woken(|| request_reclaim(NODE, 1));
+        super::__test_note_free_above_high(NODE);
+        let again = !super::kswapd_is_hopeless(NODE) && woken(at_low_mark);
+        super::set_kswapd_wake_hook(nothing);
+        let _ = take_reclaim_request(NODE);
+        let _ = super::take_wanted_zone(NODE, crate::Zone::Normal);
+        if !tries {
+            return TestResult::Fail("kswapd gives up too soon");
+        }
+        if !gave_up {
+            return TestResult::Fail("a hopeless kswapd is woken at the low mark");
+        }
+        if !asked {
+            return TestResult::Fail("a hopeless kswapd does not hear a request");
+        }
+        if !again {
+            return TestResult::Fail("kswapd stays hopeless with enough memory");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_kswapd_gives_up_until_there_is_memory
+    );
 }
 
 // ── Overcommit policy (vm.overcommit_memory analogue) ──────────────────
@@ -1627,94 +1429,16 @@ narf_kernel_test::kernel_test_in!(
     smoke_overcommit_boot_default_matches_linux
 );
 
-// ── Reclaim of the local node before another is used (vm.zone_reclaim_mode) ──
-
-/// `RECLAIM_ZONE`: reclaim there at all.
-const RECLAIM_ZONE: u32 = 1 << 0;
-/// `RECLAIM_WRITE`: write dirty pages out.
-const RECLAIM_WRITE: u32 = 1 << 1;
-/// `RECLAIM_UNMAP`: unmap pages and swap them out.
-const RECLAIM_UNMAP: u32 = 1 << 2;
-
-static ZONE_RECLAIM_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// `vm.zone_reclaim_mode`; 0 is off, as at boot.
-#[inline]
-pub fn zone_reclaim_mode() -> u32 {
-    ZONE_RECLAIM_MODE.load(Ordering::Relaxed)
-}
-
-/// Set `vm.zone_reclaim_mode`. Linux takes any number and looks at the three bits
-/// it knows.
-pub fn set_zone_reclaim_mode(mode: u32) {
-    ZONE_RECLAIM_MODE.store(mode, Ordering::Relaxed);
-}
-
-/// `vm.min_unmapped_ratio`: how many hundredths of a node its unmapped cache must
-/// exceed before `zone_reclaim_mode` reclaims there.
-static MIN_UNMAPPED_RATIO: AtomicU64 = AtomicU64::new(1);
-
-/// The live `vm.min_unmapped_ratio`.
-pub fn min_unmapped_ratio() -> u64 {
-    MIN_UNMAPPED_RATIO.load(Ordering::Relaxed)
-}
-
-/// Set `vm.min_unmapped_ratio`, at most 100.
-pub fn set_min_unmapped_ratio(percent: u64) {
-    MIN_UNMAPPED_RATIO.store(percent.min(100), Ordering::Relaxed);
-}
-
-/// The nodes that [`node_reclaim`] works on (`PGDAT_RECLAIM_LOCKED`), as a mask.
-static NODES_IN_RECLAIM: AtomicU64 = AtomicU64::new(0);
-
-/// `node_reclaim`: with `vm.zone_reclaim_mode` set, make room on `node`, which
-/// `zone` ran low on, before the allocation goes to another node. For a caller that
-/// holds no lock; does nothing for others. Takes clean cache at once, and leaves
-/// what it must write or unmap to the flusher and to kswapd. Returns the pages freed.
-#[cold]
-#[inline(never)]
-pub fn node_reclaim(node: usize, zone: Zone) -> usize {
-    /// `SWAP_CLUSTER_MAX`.
-    const PAGES: usize = 32;
-    let mode = zone_reclaim_mode() & (RECLAIM_ZONE | RECLAIM_WRITE | RECLAIM_UNMAP);
-    // Nothing to do but for the node of a task that may wait (`NODE_RECLAIM_NOSCAN`).
-    if mode == 0
-        || node >= crate::frame::MAX_NUMA_NODES
-        || !under_low_watermark_node_zone(node, zone)
-        || narf_lib::context::in_irq()
-        || crate::context::may_hold_spinlock()
-        || !crate::context::alloc_flags().may_reclaim()
-    {
-        return 0;
-    }
-    let ctx = ReclaimCtx {
-        flags: ReclaimFlags::DIRECT,
-        ..ReclaimCtx::for_node(node, PAGES)
-    };
-    let bit = 1u64 << node;
-    if NODES_IN_RECLAIM.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
-        return 0;
-    }
-    let least = crate::frame::node_total(node) as u64 * min_unmapped_ratio() / 100;
-    // Below that: `NODE_RECLAIM_FULL`.
-    let freed = if shrinkable_pages_ctx(&ctx) as u64 > least {
-        // `memalloc_noreclaim_save`: what this allocates does not reclaim.
-        let _scope = crate::context::MemallocScope::reclaim();
-        shrink_all_ctx(&ctx)
-    } else {
-        0
-    };
-    NODES_IN_RECLAIM.fetch_and(!bit, Ordering::AcqRel);
-    if freed < PAGES {
-        if mode & RECLAIM_WRITE != 0 {
-            wake_flushers();
-        }
-        if mode & RECLAIM_UNMAP != 0 {
-            request_reclaim(node, PAGES);
-        }
-    }
-    freed
-}
+mod node;
+pub(crate) use node::{
+    has_room, heap_grows, is_above_low, make_room_for_heap, make_room_near, node_reclaim_enabled,
+    reclaim_alone, Reach,
+};
+pub use node::{
+    make_room_first, make_room_outside, min_slab_ratio, min_unmapped_ratio, node_reclaim_unmaps,
+    set_make_room_hook, set_min_slab_ratio, set_min_unmapped_ratio, set_node_files_hook,
+    set_node_reclaim_distance, set_zone_reclaim_mode, zone_reclaim_mode, NodeFiles, RoomFor,
+};
 
 /// Nodes whose kswapd wake is pending: bit `node` set means a wake was
 /// requested but the hook has not run for it yet. `wake_kswapd` only sets
@@ -1739,6 +1463,23 @@ pub fn set_kswapd_wake_hook(hook: fn(usize)) {
         drain_pending_kswapd_wakes,
     );
     drain_pending_kswapd_wakes();
+}
+
+static KSWAPD_RUN_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what starts the `kswapd<node>` kthread of a node that has none.
+pub fn set_kswapd_run_hook(hook: fn(usize)) {
+    KSWAPD_RUN_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// `kswapd_run`: `node` has memory now, and with that a kswapd. No lock may be held.
+pub(crate) fn run_kswapd(node: usize) {
+    let hook = KSWAPD_RUN_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: only `set_kswapd_run_hook` stores there, a `fn(usize)`.
+        let hook: fn(usize) = unsafe { core::mem::transmute(hook) };
+        hook(node);
+    }
 }
 
 /// Run the wake hook for every pending node. Called with no lock held: by a
@@ -1790,6 +1531,54 @@ pub fn wake_kswapd(node: usize) {
     }
 }
 
+/// `kswapd_failures` of each node: how often its kswapd tried to bring it to its high mark
+/// and freed nothing, since it last was there.
+static KSWAPD_FAILURES: [AtomicU32; crate::frame::MAX_NUMA_NODES] =
+    [const { AtomicU32::new(0) }; crate::frame::MAX_NUMA_NODES];
+
+/// `MAX_RECLAIM_RETRIES`: after so many failures it is left to those who need memory.
+const KSWAPD_TRIES: u32 = 16;
+
+/// `pgdat_balanced`: a zone of `node` up to `highest` is at its high mark.
+fn is_balanced(node: usize, highest: Zone) -> bool {
+    [Zone::Dma32, Zone::Normal].into_iter().any(|zone| {
+        zone.index() <= highest.index()
+            && watermark_high_node_zone(node, zone) != 0
+            && reclaim_goal_node_zone(node, zone) == 0
+    })
+}
+
+/// The kswapd of `node` tried to bring the zones up to `highest` to their high marks, and
+/// freed nothing. That is no failure if one of them is there.
+pub fn count_kswapd_failure(node: usize, highest: Zone) {
+    if !is_balanced(node, highest) {
+        KSWAPD_FAILURES[node].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `kswapd_test_hopeless`: whether the kswapd of `node` runs only for those who ask it to.
+pub fn kswapd_is_hopeless(node: usize) -> bool {
+    KSWAPD_FAILURES[node].load(Ordering::Relaxed) >= KSWAPD_TRIES
+}
+
+/// `kswapd_try_clear_hopeless`: something was freed in the zones of `node` up to `highest`.
+/// If there is enough now, its kswapd starts anew.
+pub(crate) fn try_clear_hopeless(node: usize, highest: Zone) {
+    let failures = &KSWAPD_FAILURES[node];
+    if failures.load(Ordering::Relaxed) != 0 && is_balanced(node, highest) {
+        failures.store(0, Ordering::Relaxed);
+    }
+}
+
+/// `wakeup_kswapd` for an allocation that finds `zone` of `node` below its low mark. A
+/// kswapd that is hopeless sleeps on: whoever is refused memory asks it with a request.
+pub(crate) fn wake_kswapd_at_low_mark(node: usize, zone: Zone) {
+    want_zone(node, zone);
+    if !kswapd_is_hopeless(node) {
+        wake_kswapd(node);
+    }
+}
+
 /// Nodes whose free memory crossed back above the high watermark
 /// on a free since the last drain. The free path only sets a bit
 /// and raises deferred work — it may hold a zone lock, so it must
@@ -1804,6 +1593,8 @@ static FREE_ABOVE_HIGH_NODES: AtomicU64 = AtomicU64::new(0);
 /// free made unnecessary. Atomic-only; safe under any lock.
 pub(crate) fn note_free_above_high(node: usize) {
     if node < crate::frame::MAX_NUMA_NODES {
+        // `kswapd_clear_hopeless`, as when pages come back to a zone in `__free_frozen_pages`.
+        KSWAPD_FAILURES[node].store(0, Ordering::Relaxed);
         FREE_ABOVE_HIGH_NODES.fetch_or(1u64 << node, Ordering::Release);
         narf_lib::deferred_wake::raise_work(narf_lib::deferred_wake::Work::AllocWaiters);
     }
@@ -1850,6 +1641,7 @@ pub fn wake_all_kswapd() {
         let node = mask.trailing_zeros() as usize;
         mask &= mask - 1;
         if node < crate::frame::MAX_NUMA_NODES {
+            want_zone(node, crate::frame::default_zone());
             wake_kswapd(node);
         }
     }
@@ -2081,17 +1873,26 @@ impl ReclaimFlags {
     pub const GLOBAL: ReclaimFlags = ReclaimFlags(1 << 0);
     /// Background pass from a per-node kswapd.
     pub const KSWAPD: ReclaimFlags = ReclaimFlags(1 << 1);
-    /// Foreground/direct reclaim by the allocating context.
-    /// [`node_reclaim`] alone: GlobalAlloc still only publishes a request
-    /// and never reclaims inline (see `GLOBAL_ALLOC_RUNS_SHRINKERS`).
+    /// Reclaim by the task that needs the memory: [`crate::direct_reclaim`],
+    /// `node_reclaim`, and what lowers the limit of a memory cgroup.
     pub const DIRECT: ReclaimFlags = ReclaimFlags(1 << 2);
     /// `drop_caches`: shed everything reclaimable, not a target.
     pub const DROP_CACHES: ReclaimFlags = ReclaimFlags(1 << 3);
-    /// Nothing may be swapped out: only pages that need no swap space go.
+    /// Nothing may be swapped out: only pages that need no swap space go. With
+    /// [`Self::DIRECT`] the pass writes nothing at all itself.
     pub const NO_SWAP: ReclaimFlags = ReclaimFlags(1 << 4);
     /// The last try before the pass's caller gives up: pages in active use go
     /// too, and every place that may hold a page is looked at.
     pub const LAST_TRY: ReclaimFlags = ReclaimFlags(1 << 5);
+    /// A program asked for it, nobody is short of memory (`memory.reclaim`).
+    pub const PROACTIVE: ReclaimFlags = ReclaimFlags(1 << 6);
+    /// Pages that a program has mapped stay, and nobody is asked to unmap them
+    /// (`may_unmap` of a `scan_control`).
+    pub const NO_UNMAP: ReclaimFlags = ReclaimFlags(1 << 7);
+    /// The one who needs the memory holds something of a filesystem: a cache that would
+    /// enter one to give memory back stays as it is (no `__GFP_FS` in a `scan_control`,
+    /// which `super_cache_scan` asks for).
+    pub const NO_FS: ReclaimFlags = ReclaimFlags(1 << 8);
 
     /// Empty flag set.
     #[inline]
@@ -2126,6 +1927,8 @@ impl ReclaimFlags {
 pub struct ReclaimCtx {
     /// NUMA node being reclaimed for; `None` = global (any node).
     pub node: Option<usize>,
+    /// The highest zone whose pages are of use to who needs the memory (`reclaim_idx`).
+    pub zone: Zone,
     /// Memory cgroup being reclaimed for, with those below it;
     /// 0 = global.
     pub memcg: u64,
@@ -2140,6 +1943,7 @@ impl ReclaimCtx {
     pub const fn global(target_pages: usize) -> Self {
         Self {
             node: None,
+            zone: Zone::Normal,
             memcg: 0,
             target_pages,
             flags: ReclaimFlags::GLOBAL,
@@ -2150,6 +1954,7 @@ impl ReclaimCtx {
     pub const fn for_node(node: usize, target_pages: usize) -> Self {
         Self {
             node: Some(node),
+            zone: Zone::Normal,
             memcg: 0,
             target_pages,
             flags: ReclaimFlags::KSWAPD,
@@ -2160,10 +1965,18 @@ impl ReclaimCtx {
     pub const fn for_memcg(memcg: u32, target_pages: usize) -> Self {
         Self {
             node: None,
+            zone: Zone::Normal,
             memcg: memcg as u64,
             target_pages,
             flags: ReclaimFlags::empty(),
         }
+    }
+
+    /// The same, for memory that has to be in `zone` or below.
+    #[must_use]
+    pub const fn up_to_zone(mut self, zone: Zone) -> Self {
+        self.zone = zone;
+        self
     }
 
     /// Same scope, different target (swappiness shares, spill).
@@ -2185,20 +1998,6 @@ impl ReclaimCtx {
     }
 }
 
-/// Once around an address space in several scans, from where the last reclaim
-/// scan ended.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct AnonWalk {
-    /// Where the walk began, and where it goes on; `None` before the first scan.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    pub(crate) at: Option<(u64, u64)>,
-    /// It passed the top of the address space and comes from below.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    pub(crate) wrapped: bool,
-    /// It is back where it began: everything was looked at.
-    pub done: bool,
-}
-
 /// Which pages of an address space a scan for reclaim candidates takes, and how
 /// many it looks at, all under one hold of the region lock.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2211,6 +2010,9 @@ pub struct AnonScan {
     pub used: bool,
     /// Pages to look at.
     pub max_pages: usize,
+    /// The flags of the pass that the scan is for, by which its pages count
+    /// ([`crate::vmstat::ReclaimTally`]).
+    pub by: ReclaimFlags,
 }
 
 impl AnonScan {
@@ -2220,10 +2022,19 @@ impl AnonScan {
         node: None,
         used: false,
         max_pages: usize::MAX,
+        by: ReclaimFlags::empty(),
     };
 
+    /// The counter for the pages that the scan looks at.
+    pub(crate) fn tally(&self) -> crate::vmstat::ReclaimTally {
+        let ctx = ReclaimCtx {
+            flags: self.by,
+            ..ReclaimCtx::for_memcg(self.memcg, 0)
+        };
+        crate::vmstat::ReclaimTally::new(&ctx, false)
+    }
+
     /// Whether to look at the page in frame `phys` at all.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn covers(&self, phys: PhysAddr) -> bool {
         self.node.is_none_or(|node| {
             // SAFETY: the kernel provides the topology hook, and `phys` is a page's.
@@ -2232,38 +2043,46 @@ impl AnonScan {
         })
     }
 
-    /// Whether to take a page whose accessed bit was as given; `None` is a page
-    /// without a leaf.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    /// Whether to take a page whose accessed bit was as given; `None` is a page without a
+    /// leaf.
     pub(crate) fn takes(&self, accessed: Option<bool>) -> bool {
-        match accessed {
-            Some(accessed) => self.used || !accessed,
-            None => false,
-        }
+        accessed.is_some_and(|accessed| self.used || !accessed)
     }
 }
 
 // ── Shrinker registry (Linux `struct shrinker`) ────────────────────
 //
-// The per-page frame LRU below (`register_page` / `reclaim_target_pages`)
-// reclaims frames whose owner handed the subsystem a PhysAddr. But most
-// NARF caches hold reclaimable state on the *heap* (e.g. the filesystem
-// page cache's `Arc<[u8; PAGE_SIZE]>` entries, dentry/inode caches), not
-// as registered frames. A shrinker is the general Linux mechanism for
-// those: a subsystem registers a `{count, scan}` pair; under pressure the
-// reclaimer asks each how much it holds and tells it to shed a slice,
-// applying pressure *proportional* to each shrinker's size so a big cache
-// gives back more than a small one.
+// The lists of pages (`crate::lru`) have what programs and files have in memory. Most
+// caches of the kernel hold reclaimable state on the *heap*, like dentries and inodes.
+// A shrinker is the general Linux mechanism for
+// those: a subsystem registers a `{count, scan}` pair; a pass of reclaim
+// asks each how much it holds and tells it to shed as large a part of that
+// as the pass looks at of the lists.
 //
 // Callbacks are plain `fn` pointers (no captured state): a subsystem
 // registers module-level functions that act on its own global cache
 // registry. This keeps the registry `'static` and lock-simple.
+
+/// What the pages of a [`Shrinker`] are.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Holds {
+    /// Cached pages of files. Reclaim finds them on their lists ([`crate::lru`]), so only
+    /// [`drop_caches`] asks for them here.
+    File,
+    /// Memory of the kernel heap (`SLAB_RECLAIM_ACCOUNT`), which
+    /// `vm.min_slab_ratio` is about. It counts as reclaimable slab.
+    Heap,
+    /// Neither.
+    Other,
+}
 
 /// A registered reclaimable cache.
 #[derive(Copy, Clone, Debug)]
 pub struct Shrinker {
     /// Stable identifier for diagnostics (`"page-cache"`, `"dentry"`, …).
     pub name: &'static str,
+    /// What the pages are.
+    pub holds: Holds,
     /// Upper bound on the number of reclaimable base pages the cache
     /// holds within `ctx`'s scope. Node-blind caches report their
     /// global total for every ctx (the scan token prevents the
@@ -2328,18 +2147,34 @@ pub fn register_shrinker(s: Shrinker) {
     }
 }
 
-/// Total reclaimable base pages across all registered shrinkers,
-/// global scope.
+/// The base pages that could be freed without swap: those of files on the lists
+/// ([`crate::vmscan`]), and what the shrinkers have of objects. Global scope.
 pub fn shrinkable_pages() -> usize {
-    shrinkable_pages_ctx(&ReclaimCtx::global(0))
+    let ctx = ReclaimCtx {
+        flags: ReclaimFlags::GLOBAL.union(ReclaimFlags::NO_SWAP),
+        ..ReclaimCtx::global(0)
+    };
+    shrinkable_pages_ctx(&ctx).saturating_add(crate::vmscan::reclaimable_pages(&ctx))
 }
 
-/// Total reclaimable base pages across all registered shrinkers
+/// Total reclaimable base pages across all registered shrinkers but those of files' pages,
 /// within `ctx`'s scope.
 pub fn shrinkable_pages_ctx(ctx: &ReclaimCtx) -> usize {
     let snap = *SHRINKERS.lock();
     snap.iter()
         .flatten()
+        .filter(|s| s.holds != Holds::File)
+        .map(|s| (s.count)(ctx))
+        .fold(0usize, |a, c| a.saturating_add(c))
+}
+
+/// Reclaimable base pages of the shrinkers whose pages are `holds`, within `ctx`'s
+/// scope. Allocation-free.
+pub fn shrinkable_pages_of(ctx: &ReclaimCtx, holds: Holds) -> usize {
+    let snap = *SHRINKERS.lock();
+    snap.iter()
+        .flatten()
+        .filter(|s| s.holds == holds)
         .map(|s| (s.count)(ctx))
         .fold(0usize, |a, c| a.saturating_add(c))
 }
@@ -2350,62 +2185,116 @@ pub fn shrinkable_objects() -> usize {
     shrinkable_pages()
 }
 
-/// Drive all shrinkers to free at most `target_pages` base pages, distributing the
-/// pressure in proportion to each shrinker's current size (Linux's
-/// proportional-pressure model). Returns the total number of base pages
-/// actually freed, which can fall short of but never exceeds `target_pages`.
-///
-/// Allocation-free: the registry array is copied out under the lock
-/// (it is `Copy`), then the lock is dropped before invoking any `scan`
-/// — a shrinker's `scan` may take its own locks, and must never run
-/// while the registry lock is held. This is why the whole path avoids
-/// `Vec`: `shrink_all` is callable while memory is scarce. The
-/// callback contract is strict: every `scan(n)` must itself cap physical
-/// release and its report at `n`; the defensive clamp below prevents a broken
-/// callback from corrupting the caller's accounting, but cannot undo excess
-/// physical release.
+/// Free up to about `target_pages` of what [`shrinkable_pages`] counts, but for the pages
+/// that programs have mapped: [`try_to_free`] by its older name.
 pub fn shrink_all(target_pages: usize) -> usize {
-    shrink_all_ctx(&ReclaimCtx::global(target_pages))
+    try_to_free(target_pages)
 }
 
-/// [`shrink_all`] with an explicit scope: kswapd passes its node,
-/// drop_caches passes global. Shrinkers already being scanned by a
-/// concurrent pass are skipped via their scan token; proportional
-/// shares are computed over the shrinkers this pass actually
-/// claimed, so a busy shrinker does not eat this pass's budget
-/// (the busy pass is already shedding it).
-pub fn shrink_all_ctx(ctx: &ReclaimCtx) -> usize {
-    if ctx.target_pages == 0 {
-        return 0;
-    }
-    let snap = *SHRINKERS.lock();
-    shrink_snapshot(&snap, ctx)
-}
+/// `SHRINK_BATCH`, 128 objects, which fill about so many pages.
+const SHRINK_BATCH: u64 = 8;
 
-/// Worker-partitioned [`shrink_all_ctx`]: this worker scans only
-/// shrinker slots it owns (`slot % workers == worker`), so parallel
-/// kswapd workers never scan the same cache concurrently.
-/// Proportional shares are computed over the owned subset. Composes
-/// with the per-shrinker scan tokens: slot ownership partitions
-/// kswapd workers, and the token still guards against non-kswapd
-/// callers (drop_caches, another node's pass) scanning a slot this
-/// worker holds.
-pub fn shrink_all_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
-    if ctx.target_pages == 0 || worker >= workers.max(1) {
+/// `nr_deferred`: by node and slot, the pages that passes had to ask a shrinker for, and that
+/// were too few for a call or not to be had.
+static DEFERRED: [[AtomicU64; MAX_SHRINKERS]; crate::frame::MAX_NUMA_NODES] =
+    [const { [const { AtomicU64::new(0) }; MAX_SHRINKERS] }; crate::frame::MAX_NUMA_NODES];
+
+/// `do_shrink_slab`: a cache has `freeable` pages, and a pass is at `priority`. It asks for
+/// twice the part that it looks at of a list, and for its part of what `deferred` has from
+/// before, in batches. `scan` gives back up to so many pages and says how many. Returns how
+/// many that were.
+pub(crate) fn shrink_objects(
+    freeable: u64,
+    deferred: &AtomicU64,
+    priority: u32,
+    mut scan: impl FnMut(usize) -> usize,
+) -> u64 {
+    if freeable == 0 {
         return 0;
     }
-    let workers = workers.clamp(1, KSWAPD_THREADS_MAX);
-    let mut snap = *SHRINKERS.lock();
-    for (slot, entry) in snap.iter_mut().enumerate() {
-        if slot % workers != worker {
-            *entry = None;
+    let before = deferred.swap(0, Ordering::Relaxed);
+    // `delta = (freeable >> priority) * 4 / DEFAULT_SEEKS`
+    let more = (freeable >> priority).saturating_mul(2);
+    let most = freeable.saturating_mul(2);
+    let mut left = (before >> priority).saturating_add(more).min(most);
+    let mut scanned = 0;
+    let mut freed = 0;
+    while left >= SHRINK_BATCH || left >= freeable {
+        let part = left.min(SHRINK_BATCH);
+        let gone = (scan(part as usize) as u64).min(part);
+        left -= part;
+        scanned += part;
+        freed += gone;
+        if gone == 0 {
+            // `SHRINK_STOP`: it is busy, or has only what is in use.
+            break;
         }
     }
-    shrink_snapshot(&snap, ctx)
+    count_event(VmEvent::SlabsScanned, scanned);
+    let rest = before.saturating_add(more).saturating_sub(scanned);
+    deferred.fetch_add(rest.min(most), Ordering::Relaxed);
+    freed
 }
 
-/// `echo 2 > /proc/sys/vm/drop_caches` (`mm/vmscan.c::drop_slab`): run every
-/// registered shrinker until a pass frees nothing, then return every empty
+/// `shrink_slab` for all cgroups: put the pressure of a pass at `priority` for `ctx` on each
+/// shrinker but those of files' pages, as far as it has something of `node`. Returns the base
+/// pages that went.
+///
+/// One that a pass on another CPU asks just now is left out, and what it would have been asked
+/// for is deferred. Nothing is allocated, and no lock is held when a shrinker runs.
+#[inline(never)]
+pub(crate) fn shrink_slab(ctx: &ReclaimCtx, node: usize, priority: u32) -> u64 {
+    let ctx = ReclaimCtx {
+        node: Some(node),
+        ..*ctx
+    };
+    let mut freed = 0;
+    for (slot, deferred) in DEFERRED[node].iter().enumerate() {
+        let shrinker = SHRINKERS.lock()[slot];
+        let Some(shrinker) = shrinker.filter(|shrinker| shrinker.holds != Holds::File) else {
+            continue;
+        };
+        let freeable = (shrinker.count)(&ctx) as u64;
+        // One that is unregistered meanwhile is asked once more: its functions stay.
+        if !claim_scan_token(slot) {
+            let later = (freeable >> priority).saturating_mul(2);
+            deferred.fetch_add(later, Ordering::Relaxed);
+            continue;
+        }
+        freed += shrink_objects(freeable, deferred, priority, |pages| {
+            (shrinker.scan)(&ctx.with_target(pages), pages)
+        });
+        release_scan_token(slot);
+    }
+    freed
+}
+
+/// A write of `what` to `vm.drop_caches` (`drop_caches_sysctl_handler`): with 1 the
+/// clean pages of files go, with 2 what the caches of the kernel can give back
+/// ([`drop_slab`]), and with 3 both. The kernel log says who did it, until somebody
+/// writes 4. Returns the base pages released.
+///
+/// Sleepable task context with no locks held: the caches take their own.
+pub fn drop_caches(what: u64) -> usize {
+    static QUIET: AtomicBool = AtomicBool::new(false);
+    let mut freed = 0;
+    if what & 1 != 0 {
+        freed += drop_all_that(|holds| holds == Holds::File);
+        count_event(VmEvent::DropPagecache, 1);
+    }
+    if what & 2 != 0 {
+        freed += drop_slab();
+        count_event(VmEvent::DropSlab, 1);
+    }
+    if !QUIET.load(Ordering::Relaxed) {
+        crate::commit::log(crate::commit::Message::DroppedCaches { what });
+    }
+    QUIET.fetch_or(what & 4 != 0, Ordering::Relaxed);
+    freed
+}
+
+/// `mm/vmscan.c::drop_slab`: run every registered shrinker, but those of files'
+/// pages, until a pass frees nothing, then return every empty
 /// heap frame to the buddy ([`crate::slab::shrink`]) — the objects those
 /// shrinkers freed only leave `Slab` once their frames do. Returns the base
 /// pages released. Global scope: drop_caches sheds every node.
@@ -2413,6 +2302,11 @@ pub fn shrink_all_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usi
 /// Sleepable task context with no locks held: the shrinkers take their own
 /// locks and the slab release calls the buddy.
 pub fn drop_slab() -> usize {
+    drop_all_that(|holds| holds != Holds::File).saturating_add(crate::slab::shrink())
+}
+
+/// Run the shrinkers whose pages are `wanted` until a pass frees nothing.
+fn drop_all_that(wanted: fn(Holds) -> bool) -> usize {
     // Linux repeats `drop_slab_node` while a pass frees more than a trickle;
     // a fixed cap keeps a cache that refills as fast as it is shrunk from
     // pinning the writer.
@@ -2423,24 +2317,37 @@ pub fn drop_slab() -> usize {
             flags: ReclaimFlags::GLOBAL.union(ReclaimFlags::DROP_CACHES),
             ..ReclaimCtx::global(0)
         };
-        let reclaimable = shrinkable_pages_ctx(&probe);
+        let mut snap = *SHRINKERS.lock();
+        let mut reclaimable = 0usize;
+        for entry in &mut snap {
+            *entry = entry.filter(|shrinker| wanted(shrinker.holds));
+            if let Some(shrinker) = entry {
+                reclaimable = reclaimable.saturating_add((shrinker.count)(&probe));
+            }
+        }
         if reclaimable == 0 {
             break;
         }
-        let n = shrink_all_ctx(&probe.with_target(reclaimable));
+        let n = shrink_snapshot(&snap, &probe.with_target(reclaimable));
         freed = freed.saturating_add(n);
         if n == 0 {
             break;
         }
     }
-    freed.saturating_add(crate::slab::shrink())
+    freed
 }
 
+/// Have the shrinkers in `snap` free at most the target of `ctx`, each by how much it has.
+/// Returns the base pages that went. One that another pass asks just now is left out, and has
+/// no part. Every `scan(n)` must itself stop at `n` pages: the sum here is kept within the
+/// target, but what went too much is gone.
 fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -> usize {
     let target_pages = ctx.target_pages;
     if target_pages == 0 {
         return 0;
     }
+    // What a shrinker allocates does not reclaim again.
+    let _scope = crate::context::MemallocScope::reclaim();
     // Count every shrinker WITHOUT its scan token: `count` is a
     // read-only size probe, and holding the token across it (and
     // across every earlier shrinker's scan, as claiming all tokens
@@ -2493,6 +2400,10 @@ fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -
         debug_assert!(scanned <= share, "shrinker exceeded its page budget");
         freed += scanned.min(share);
         release_scan_token(slot);
+        // Those of files count their pages themselves.
+        if shrinker.holds != Holds::File {
+            count_event(VmEvent::SlabsScanned, share as u64);
+        }
     }
     freed
 }
@@ -2505,10 +2416,18 @@ pub fn __unregister_shrinker_for_test(name: &str) -> bool {
     for slot in g.iter_mut() {
         if matches!(slot, Some(s) if s.name == name) {
             *slot = None;
+            forget_deferred();
             return true;
         }
     }
     false
+}
+
+/// Test-only: a slot is about to have another shrinker.
+fn forget_deferred() {
+    for deferred in DEFERRED.iter().flatten() {
+        deferred.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Test-only: register a scoped mock at the front of the scan order without
@@ -2534,6 +2453,7 @@ pub fn __register_shrinker_first_for_test(s: Shrinker) -> bool {
         g[index] = g[index - 1];
     }
     g[0] = Some(s);
+    forget_deferred();
     true
 }
 
@@ -2550,86 +2470,56 @@ pub fn __reset_shrinkers_for_test() {
     }
 }
 
-/// Test-only: clear the per-page frame LRU (slots + both lists + stats) so a
-/// test's registered pages never leak into another test. Mirrors
-/// [`__reset_shrinkers_for_test`]; both exist because the reclaim unit tests
-/// share the global shard/`SHRINKERS` statics and the in-kernel test runner
-/// executes them sequentially without forking.
-#[doc(hidden)]
-pub fn __reset_lru_for_test() {
-    for node in 0..MAX_LRU_SHARDS {
-        let mut state = shard(node).lock();
-        state.slots.clear();
-        state.active.clear();
-        state.inactive.clear();
-        state.inflight = 0;
-        state.reclaim_count = 0;
-        state.reclaim_attempts = 0;
-        state.sweep_count = 0;
-    }
-}
-
 /// Whether `GlobalAlloc::alloc` may run shrinkers (or any other reclaim
-/// callback) inline. It does not: a failed global allocation only publishes
-/// a background request (`heap::alloc_once_or_request`).
+/// callback) while its caller holds a spinlock. It does not: such an allocation
+/// that fails only publishes a background request. Without one it asks the caches
+/// of files for clean pages first ([`crate::direct_reclaim`]).
 ///
 /// This is a cross-crate invariant, not a tuning knob. Caches that allocate
 /// while holding the very lock their shrinker takes — the filesystem page
-/// cache (`narf_filesystem::page_cache`) — `const`-assert it is `false`, so
-/// changing the allocator to reclaim inline must flip this flag, which in
-/// turn refuses to compile those caches until their lock discipline is
-/// revisited. The behaviour itself is pinned by
-/// `heap::allocation_failure_tests::smoke_global_alloc_failure_has_no_inline_reclaim_or_retry`,
+/// cache (`narf_filesystem::page_cache`) — `const`-assert it is `false`. Such a
+/// lock has to be a spinlock of `narf_lib`, since those are counted. The
+/// behaviour itself is pinned by
+/// `heap::allocation_failure_tests::smoke_heap_reclaims_nothing_under_a_spinlock`,
 /// which checks this flag against what the allocator actually did.
-pub const GLOBAL_ALLOC_RUNS_SHRINKERS: bool = false;
+pub const GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK: bool = false;
 
-/// Free up to `target` reclaimable pages for a policy-aware caller under
-/// pressure. Returns the number freed.
-///
-/// ALLOCATION-FREE: kswapd and legacy explicit charge paths can enter while
-/// memory is scarce. `GlobalAlloc::alloc` never calls this function because it
-/// may run while a shrinker-owned lock is held. Both arms are allocation-free:
-///   1. the per-page frame LRU (`reclaim_target_pages`) — reclaims the
-///      oldest cold tracked frames first (proper aging), and
-///   2. the shrinker path (`shrink_all`) for the remaining deficit —
-///      count/scan reclaimers such as the page cache.
-///
-/// The frame LRU runs first so per-page aging decides eviction order
-/// before the coarser shrinkers run; with no frames registered it simply
-/// returns 0 and the shrinkers carry the whole target.
+/// Free up to about `target` pages, wherever they are, but swap nothing out and unmap
+/// nothing. Returns the number freed. Allocation-free.
 pub fn try_to_free(target: usize) -> usize {
-    try_to_free_ctx(&ReclaimCtx::global(target))
+    let flags = ReclaimFlags::GLOBAL
+        .union(ReclaimFlags::NO_SWAP)
+        .union(ReclaimFlags::NO_UNMAP);
+    try_to_free_ctx(&ReclaimCtx {
+        flags,
+        ..ReclaimCtx::global(target)
+    })
 }
 
-/// [`try_to_free`] with an explicit scope. Both arms are
-/// ctx-scoped: a node-scoped pass drains its own LRU shard first
-/// (spilling to other shards only when home cannot satisfy the
-/// target, per [`reclaim_target_pages_node`]), and the shrinker
-/// arm is scan-token serialized. A global pass walks every shard.
+/// Free up to about the target of `ctx` of what it covers: pages on the lists
+/// ([`crate::vmscan`]), and objects in the caches of the kernel. What may be swapped out or
+/// unmapped, and so what the caller may hold, its flags say.
 pub fn try_to_free_ctx(ctx: &ReclaimCtx) -> usize {
-    // Direct reclaim runs under the memalloc scope (Linux `PF_MEMALLOC`
-    // during shrink): its allocations may draw the reserve and must not
-    // re-enter reclaim, request OOM, or wake kswapd.
-    let _scope = crate::context::MemallocScope::reclaim();
-    let target = ctx.target_pages;
-    if target == 0 {
-        return 0;
-    }
-    let freed = match ctx.node {
-        Some(node) => reclaim_target_pages_node(node, target),
-        None => reclaim_target_pages(target),
-    };
-    if freed >= target {
-        return freed;
-    }
-    let freed = freed + shrink_all_ctx(&ctx.with_target(target - freed));
-    if freed < target {
-        // The clean caches did not cover the target, so what is left of the
-        // page cache is dirty or under writeback: have it written, and a
-        // later pass can free it.
+    free_by(ctx, swappiness())
+}
+
+/// [`try_to_free_ctx`] by another `swappiness` than the global one.
+pub(crate) fn free_by(ctx: &ReclaimCtx, swappiness: u64) -> usize {
+    let went = crate::vmscan::shrink(ctx, swappiness);
+    if went.dirty && went.freed < ctx.target_pages {
+        // What is left is dirty: have it written, and a later pass can free it.
         wake_flushers();
     }
-    freed
+    went.freed
+}
+
+/// The free pages of `node`, and the high marks of its zones together, as
+/// `prepare_scan_control` wants them.
+pub(crate) fn free_and_high_pages(node: usize) -> (u64, u64) {
+    (
+        crate::frame::node_free(node) as u64,
+        watermark_high_node(node),
+    )
 }
 
 /// Whether the free pages of the nodes in `constraint` and what could be freed,
@@ -2640,17 +2530,22 @@ pub fn could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool {
     let zone = crate::frame::default_zone();
     // With `LAST_TRY`: a cache whose lock is taken just now must not read as empty.
     let ctx = ReclaimCtx::global(0).last_try();
+    // `zone_reclaimable_pages`, and what the caches of the kernel have.
+    let pages_of = |ctx: &ReclaimCtx| {
+        shrinkable_pages_ctx(ctx).saturating_add(crate::vmscan::reclaimable_pages(ctx))
+    };
     let reclaimable = match constraint.nodes() {
-        None => shrinkable_pages_ctx(&ctx),
+        None => pages_of(&ctx),
         Some(nodes) => (0..crate::frame::MAX_NUMA_NODES)
             .filter(|node| (nodes >> node) & 1 != 0)
             .map(|node| {
                 let node = Some(node);
-                shrinkable_pages_ctx(&ReclaimCtx { node, ..ctx })
+                pages_of(&ReclaimCtx { node, ..ctx })
             })
             .fold(0usize, usize::saturating_add),
     };
-    let reclaimable = reclaimable.saturating_add(unwritten);
+    // Those are on the lists too, unless they are off them just now.
+    let reclaimable = reclaimable.max(unwritten);
     let (free, min) = match constraint.nodes() {
         None => (crate::frame::zone_free(zone), watermark_min_zone(zone)),
         Some(nodes) => (0..crate::frame::MAX_NUMA_NODES)
@@ -2674,13 +2569,9 @@ pub fn could_reclaim_enough(constraint: Constraint, unwritten: usize) -> bool {
 /// For kswapd: it does I/O and may allocate.
 pub fn reclaim_last_try(constraint: Constraint, target: usize) -> usize {
     let mut ctx = ReclaimCtx::global(target).last_try();
-    if !crate::swap::has_free_slots() {
-        // Pages userspace gave up with MADV_FREE still go.
-        ctx.flags = ctx.flags.union(ReclaimFlags::NO_SWAP);
-    }
+    ctx.flags = ctx.flags.union(ReclaimFlags::KSWAPD);
     let Some(nodes) = constraint.nodes() else {
-        let freed = try_to_free_ctx(&ctx);
-        return freed + reclaim_anon_pages_ctx(&ctx.with_target(target.saturating_sub(freed)));
+        return try_to_free_ctx(&ctx);
     };
     // Not every cache knows the node of what it holds, so what counts of them is
     // what the node has more than before.
@@ -2689,236 +2580,57 @@ pub fn reclaim_last_try(constraint: Constraint, target: usize) -> usize {
         .map(|node| {
             let before = crate::frame::node_free(node);
             ctx.node = Some(node);
-            let cache = try_to_free_ctx(&ctx);
-            let cache = cache.min(crate::frame::node_free(node).saturating_sub(before));
-            cache + reclaim_anon_pages_ctx(&ctx.with_target(target.saturating_sub(cache)))
+            let freed = try_to_free_ctx(&ctx);
+            freed.min(crate::frame::node_free(node).saturating_sub(before))
         })
         .sum()
-}
-
-/// Worker-partitioned [`try_to_free_ctx`]: frame-LRU candidates are
-/// filtered to this worker's hash buckets and shrinkers to its
-/// owned slots, so `workers` kswapd threads reclaim disjoint sets
-/// in parallel. `ctx` is the node's kswapd scope (a global ctx
-/// partitions node 0's shard). Only worker 0 wakes flushers (one
-/// wake per pass, not one per worker).
-pub fn try_to_free_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
-    let _scope = crate::context::MemallocScope::reclaim();
-    let target = ctx.target_pages;
-    if target == 0 || worker >= workers.max(1) {
-        return 0;
-    }
-    let node = ctx.node.unwrap_or(0);
-    let freed = reclaim_target_pages_worker(node, target, worker, workers);
-    if freed >= target {
-        return freed;
-    }
-    let freed = freed + shrink_all_worker(&ctx.with_target(target - freed), worker, workers);
-    if freed < target && worker == 0 {
-        wake_flushers();
-    }
-    freed
 }
 
 // ── Flusher wake (dirty page cache) ────────────────────────────────
 //
 // Reclaim frees only clean cache pages. Linux `shrink_inactive_list` calls
 // `wakeup_flusher_threads(WB_REASON_VMSCAN)` when the pages it isolated were
-// dirty and not yet queued for I/O; here the page-cache shrinker does not
-// offer dirty pages at all, so reclaim coming up short is that signal. The
+// dirty and not yet queued for I/O, and so does [`crate::vmscan`]. The
 // writeback machinery lives above this crate (`narf_filesystem::writeback`)
 // and registers the wake.
 
-static FLUSHER_WAKE_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// One for the caches of the filesystems, and one for that of the mapped files whose
+/// filesystem has none.
+static FLUSHER_WAKE_HOOKS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
-/// Install the hook that starts writeback of dirty page-cache pages on every
-/// backing device. It runs on the reclaim path: it must not allocate, wait,
-/// or take a lock reclaim's caller may hold.
+/// Install a hook that starts writeback of dirty page-cache pages on every
+/// backing device that it knows. It runs on the reclaim path: it must not allocate,
+/// wait, or take a lock reclaim's caller may hold. One that is there already is not
+/// installed again.
 pub fn set_flusher_wake_hook(hook: fn()) {
-    FLUSHER_WAKE_HOOK.store(hook as usize, Ordering::Release);
+    let hook = hook as usize;
+    for slot in &FLUSHER_WAKE_HOOKS {
+        match slot.compare_exchange(0, hook, Ordering::AcqRel, Ordering::Acquire) {
+            Err(other) if other != hook => {}
+            _ => return,
+        }
+    }
 }
 
-/// Start writeback of dirty page-cache pages, if a hook is installed. Called
-/// by [`try_to_free`] when it could not free its target.
+/// Start writeback of dirty page-cache pages, where a hook is installed. Called
+/// when a pass met dirty pages alone, or could not free its target for them.
 pub fn wake_flushers() {
-    let p = FLUSHER_WAKE_HOOK.load(Ordering::Acquire);
-    if p != 0 {
-        // SAFETY: `p` was stored by `set_flusher_wake_hook` from a live
-        // `fn()`, and `fn()` and `usize` are the same width here.
-        let hook: fn() = unsafe { core::mem::transmute::<usize, fn()>(p) };
-        hook();
-    }
-}
-
-// ── Pluggable anonymous-memory reclaim (swap) ──────────────────────
-//
-// `try_to_free` (frame LRU + shrinkers) reclaims in-kernel caches. Anonymous
-// USER pages can only be reclaimed by swapping them out, which requires
-// enumerating resident user address spaces and issuing swap I/O — knowledge
-// this crate lacks (it has no task/scheduler dependency). Mirroring the
-// `oom::OomKiller` seam, an upper layer implements `AnonReclaimer` and
-// registers it; kswapd calls `reclaim_anon_pages` under watermark pressure.
-//
-// Unlike `try_to_free`, this runs in kthread (kswapd) context and MAY
-// allocate (it builds candidate lists), so it must NEVER be called from the
-// allocation-failure path.
-
-/// Pluggable anonymous-memory reclaimer. Implemented by a layer that can
-/// enumerate resident user address spaces (the task/scheduler layer) and
-/// installed with [`register_anon_reclaimer`]. An out-of-tree crate can
-/// supply a different swap policy the same way. See
-/// [`AddressSpace::collect_anon_reclaim_candidates`](crate::address_space::AddressSpace::collect_anon_reclaim_candidates)
-/// and [`plan_reclaim_ranges`] for the pieces an implementation composes.
-pub trait AnonReclaimer: Send + Sync {
-    /// Swap out cold anonymous pages toward `ctx.target_pages`,
-    /// scoped to `ctx.node`/`ctx.memcg` where the policy can; return
-    /// the number of physical pages actually released. Runs in
-    /// kswapd (kthread) context and may allocate; must never be
-    /// called from the allocation-failure path.
-    fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize;
-
-    /// Worker-partitioned anon reclaim: swap out only ranges whose
-    /// address hash bucket this worker owns, toward
-    /// `ctx.target_pages`. Default keeps the whole scan on worker 0
-    /// (correct, unparallel) until a policy implements the bucket
-    /// filter; the in-tree policy does.
-    fn reclaim_anon_worker(&self, ctx: &ReclaimCtx, worker: usize, _workers: usize) -> usize {
-        if worker == 0 {
-            self.reclaim_anon(ctx)
-        } else {
-            0
+    for slot in &FLUSHER_WAKE_HOOKS {
+        let hook = slot.load(Ordering::Acquire);
+        if hook != 0 {
+            // SAFETY: `set_flusher_wake_hook` stored it from a live `fn()`, and
+            // `fn()` and `usize` are the same width here.
+            let hook: fn() = unsafe { core::mem::transmute::<usize, fn()>(hook) };
+            hook();
         }
     }
-}
-
-static ANON_RECLAIMER: IrqSafeSpinLock<Option<&'static dyn AnonReclaimer>> =
-    IrqSafeSpinLock::new(None);
-
-/// Install the anonymous-reclaim policy. Intended to be called once at boot;
-/// last registration wins.
-pub fn register_anon_reclaimer(reclaimer: &'static dyn AnonReclaimer) {
-    *ANON_RECLAIMER.lock() = Some(reclaimer);
-}
-
-/// True once an anon reclaimer is installed.
-pub fn anon_reclaimer_armed() -> bool {
-    ANON_RECLAIMER.lock().is_some()
-}
-
-/// Ask the installed policy to swap out up to `target_pages` cold anonymous
-/// pages; returns the number of physical pages released, or 0 if no policy is
-/// installed. kswapd calls this after `try_to_free` when still under the
-/// watermark. Safe to call in kthread context (may allocate).
-pub fn reclaim_anon_pages(target_pages: usize) -> usize {
-    reclaim_anon_pages_ctx(&ReclaimCtx::global(target_pages))
-}
-
-/// [`reclaim_anon_pages`] with an explicit scope; kswapd passes
-/// its node, and the policy takes pages that lie there alone.
-pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
-    let _scope = crate::context::MemallocScope::reclaim();
-    if ctx.target_pages == 0 {
-        return 0;
-    }
-    // `&'static dyn AnonReclaimer` is Copy, so drop the registry lock before
-    // calling into the (possibly allocating) policy.
-    let reclaimer = match *ANON_RECLAIMER.lock() {
-        Some(r) => r,
-        None => return 0,
-    };
-    reclaimer.reclaim_anon(ctx)
-}
-
-/// Worker-partitioned [`reclaim_anon_pages_ctx`] for parallel
-/// kswapd: `ctx` carries the node scope and this chunk's target.
-pub fn reclaim_anon_pages_worker(ctx: &ReclaimCtx, worker: usize, workers: usize) -> usize {
-    let _scope = crate::context::MemallocScope::reclaim();
-    if ctx.target_pages == 0 || worker >= workers.max(1) {
-        return 0;
-    }
-    let reclaimer = match *ANON_RECLAIMER.lock() {
-        Some(r) => r,
-        None => return 0,
-    };
-    reclaimer.reclaim_anon_worker(ctx, worker, workers)
-}
-
-/// Test-only: clear the installed anon reclaimer so a test's mock never leaks
-/// into another test or the live kernel.
-#[doc(hidden)]
-pub fn __reset_anon_reclaimer_for_test() {
-    *ANON_RECLAIMER.lock() = None;
-}
-
-/// `AnonReclaimer` seam tests. Always compiled so they register + run under
-/// `cargo narf test test`. A mock reclaimer verifies target forwarding, the
-/// released-page return, and the unregistered no-op; the registry is cleared
-/// after so the mock never leaks into the live kernel.
-mod anon_reclaimer_tests {
-    use super::{
-        __reset_anon_reclaimer_for_test, anon_reclaimer_armed, reclaim_anon_pages,
-        reclaim_anon_pages_ctx, register_anon_reclaimer, AnonReclaimer, ReclaimCtx,
-    };
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use narf_kernel_test::{kernel_test_in, TestResult};
-
-    static SEEN_TARGET: AtomicUsize = AtomicUsize::new(0);
-    static SEEN_NODE: AtomicUsize = AtomicUsize::new(usize::MAX);
-
-    /// Reports it released `min(target, 7)` pages and records the target it saw.
-    struct MockAnon;
-    impl AnonReclaimer for MockAnon {
-        fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
-            SEEN_TARGET.store(ctx.target_pages, Ordering::Relaxed);
-            SEEN_NODE.store(ctx.node.unwrap_or(usize::MAX), Ordering::Relaxed);
-            ctx.target_pages.min(7)
-        }
-    }
-    static MOCK: MockAnon = MockAnon;
-
-    fn smoke_reclaim_anon_dispatch() -> TestResult {
-        __reset_anon_reclaimer_for_test();
-        let result = (|| {
-            // Unregistered: dispatch is a no-op regardless of target.
-            if anon_reclaimer_armed() || reclaim_anon_pages(100) != 0 {
-                return TestResult::Fail("unregistered anon reclaim should free nothing");
-            }
-            register_anon_reclaimer(&MOCK);
-            if !anon_reclaimer_armed() {
-                return TestResult::Fail("register_anon_reclaimer did not arm the seam");
-            }
-            // Zero target short-circuits before dispatch.
-            SEEN_TARGET.store(usize::MAX, Ordering::Relaxed);
-            if reclaim_anon_pages(0) != 0 || SEEN_TARGET.load(Ordering::Relaxed) != usize::MAX {
-                return TestResult::Fail("zero-target must short-circuit before dispatch");
-            }
-            // Non-zero: target is forwarded and the released count is returned.
-            if reclaim_anon_pages(100) != 7 || SEEN_TARGET.load(Ordering::Relaxed) != 100 {
-                return TestResult::Fail("dispatch did not forward target / return released");
-            }
-            if reclaim_anon_pages(3) != 3 {
-                return TestResult::Fail("dispatch did not return min(target, released)");
-            }
-            // Node scope is forwarded through the ctx (kswapd path).
-            if reclaim_anon_pages_ctx(&ReclaimCtx::for_node(3, 100)) != 7
-                || SEEN_NODE.load(Ordering::Relaxed) != 3
-            {
-                return TestResult::Fail("ctx node not forwarded to anon reclaimer");
-            }
-            TestResult::Pass
-        })();
-        __reset_anon_reclaimer_for_test();
-        result
-    }
-    kernel_test_in!("memory/reclaim", smoke_reclaim_anon_dispatch);
 }
 
 /// Swappiness-knob tests. Always compiled so they register + run under
 /// `cargo narf test test`. Exercise the default, the [0, 200] clamp, a
-/// set/get round-trip, and the pure `split_reclaim_target` balance math;
-/// the live value is restored afterwards so the boot default is unperturbed.
+/// set/get round-trip; the live value is restored afterwards so the boot default is unperturbed.
 mod swappiness_tests {
-    use super::{set_swappiness, split_reclaim_target, swappiness, SWAPPINESS_DEFAULT};
+    use super::{set_swappiness, swappiness, SWAPPINESS_DEFAULT};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_reclaim_swappiness_default_and_roundtrip() -> TestResult {
@@ -2956,38 +2668,6 @@ mod swappiness_tests {
         "memory/reclaim",
         smoke_reclaim_swappiness_default_and_roundtrip
     );
-
-    fn smoke_reclaim_swappiness_split_math() -> TestResult {
-        // The two shares always sum to the target.
-        for &(target, sw) in &[(1000usize, 60u64), (1000, 0), (1000, 200), (37, 90)] {
-            let (anon, file) = split_reclaim_target(target, sw);
-            if anon + file != target {
-                return TestResult::Fail("anon_share + file_share must equal target");
-            }
-        }
-        // swappiness=0 asks for no anon up front; all pressure on file cache.
-        let (anon0, file0) = split_reclaim_target(1000, 0);
-        if anon0 != 0 || file0 != 1000 {
-            return TestResult::Fail("swappiness=0 should put the whole target on file cache");
-        }
-        // swappiness=200 asks for the whole target as anon.
-        let (anon200, file200) = split_reclaim_target(1000, 200);
-        if anon200 != 1000 || file200 != 0 {
-            return TestResult::Fail("swappiness=200 should put the whole target on anon");
-        }
-        // Default 60: anon = 1000*60/200 = 300, file = 700.
-        let (anon60, file60) = split_reclaim_target(1000, 60);
-        if anon60 != 300 || file60 != 700 {
-            return TestResult::Fail("swappiness=60 should split 300 anon / 700 file");
-        }
-        // Above-ceiling swappiness is clamped by the split too.
-        let (anon_big, _) = split_reclaim_target(1000, 10_000);
-        if anon_big != 1000 {
-            return TestResult::Fail("split must clamp swappiness to 200");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("memory/reclaim", smoke_reclaim_swappiness_split_math);
 }
 
 /// Watermark-math tests. Always compiled (not `#[cfg(test)]`) so they
@@ -3190,9 +2870,10 @@ mod range_planner_tests {
 mod shrinker_tests {
     use super::{
         __register_shrinker_first_for_test, __reset_shrinkers_for_test,
-        __unregister_shrinker_for_test, claim_scan_token, register_shrinker, release_scan_token,
-        shrink_snapshot, ReclaimCtx, Shrinker, MAX_SHRINKERS,
+        __unregister_shrinker_for_test, claim_scan_token, drop_caches, register_shrinker,
+        release_scan_token, shrink_snapshot, Holds, ReclaimCtx, Shrinker, MAX_SHRINKERS,
     };
+    use crate::vmstat::{events, VmEvent};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -3220,10 +2901,71 @@ mod shrinker_tests {
         freed
     }
 
+    /// A sleep of kswapd counts if its node was not at the high mark, or it was woken too
+    /// soon.
+    fn smoke_kswapd_counts_sleeps_that_were_none() -> TestResult {
+        let counted = || {
+            [
+                VmEvent::KswapdLowWmarkHitQuickly,
+                VmEvent::KswapdHighWmarkHitQuickly,
+            ]
+            .map(events)
+        };
+        for (settled, slept_ns, low, high) in [
+            (true, 0, 1, 0),
+            (true, super::KSWAPD_SHORT_SLEEP_NS, 0, 0),
+            (false, 0, 0, 1),
+            (false, u64::MAX, 0, 1),
+        ] {
+            let before = counted();
+            super::count_kswapd_sleep(settled, slept_ns);
+            if counted() != [before[0] + low, before[1] + high] {
+                return TestResult::Fail("kswapd_*_wmark_hit_quickly count other sleeps");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/reclaim", smoke_kswapd_counts_sleeps_that_were_none);
+
+    /// 1 written to `vm.drop_caches` drops the pages of files, and 2 what the caches of
+    /// the kernel have.
+    fn smoke_drop_caches_by_kind() -> TestResult {
+        for (what, holds, other, event) in [
+            (1, Holds::File, Holds::Heap, VmEvent::DropPagecache),
+            (2, Holds::Heap, Holds::File, VmEvent::DropSlab),
+        ] {
+            let before = events(event);
+            let mut left = [0usize; 2];
+            for (left, holds) in left.iter_mut().zip([holds, other]) {
+                MOCK_AVAIL.store(50, Ordering::Relaxed);
+                if !__register_shrinker_first_for_test(Shrinker {
+                    name: "drop-caches-test",
+                    holds,
+                    count: mock_count,
+                    scan: mock_scan,
+                }) {
+                    return TestResult::Fail("test shrinker registry was full");
+                }
+                drop_caches(what);
+                __unregister_shrinker_for_test("drop-caches-test");
+                *left = MOCK_AVAIL.load(Ordering::Relaxed);
+            }
+            if left != [0, 50] {
+                return TestResult::Fail("vm.drop_caches does not tell the caches apart");
+            }
+            if events(event) != before + 2 {
+                return TestResult::Fail("a write to vm.drop_caches is not counted");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/reclaim", smoke_drop_caches_by_kind);
+
     fn smoke_reclaim_shrinker_page_budget() -> TestResult {
         MOCK_AVAIL.store(100, Ordering::Relaxed);
         let mock = Shrinker {
             name: "memory-mock-test",
+            holds: Holds::Other,
             count: mock_count,
             scan: mock_scan,
         };
@@ -3248,6 +2990,53 @@ mod shrinker_tests {
     }
     kernel_test_in!("memory/reclaim", smoke_reclaim_shrinker_page_budget);
 
+    /// A cache gives twice the part that a pass looks at of a list, and what is less than a
+    /// batch is asked for with the next pass. The last ones ask for all of it, however little
+    /// that is, and one that gives nothing is not asked again in the same pass.
+    fn smoke_reclaim_shrinker_pressure_by_priority() -> TestResult {
+        use super::{shrink_objects, AtomicU64, SHRINK_BATCH};
+
+        let deferred = AtomicU64::new(0);
+        let pass = |freeable, priority, gives: bool| {
+            let mut calls = 0;
+            let freed = shrink_objects(freeable, &deferred, priority, |pages| {
+                calls += 1;
+                if gives {
+                    pages
+                } else {
+                    0
+                }
+            });
+            (freed, calls, deferred.load(Ordering::Relaxed))
+        };
+        const LARGE: u64 = 64 << 12;
+        if pass(LARGE, 12, true) != (128, 128 / SHRINK_BATCH, 0) {
+            return TestResult::Fail("a large cache is not asked for its part");
+        }
+        // 2 pages of 4096 are less than a batch.
+        for asked in [2, 4, 6] {
+            if pass(1 << 12, 12, true) != (0, 0, asked) {
+                return TestResult::Fail("a part that is too small is not kept for later");
+            }
+        }
+        if pass(1 << 12, 9, true) != (16, 2, 6) {
+            return TestResult::Fail("a pass that looks at more does not ask for more");
+        }
+        deferred.store(0, Ordering::Relaxed);
+        if pass(3, 1, true) != (0, 0, 2) || pass(3, 0, true) != (6, 1, 2) {
+            return TestResult::Fail("the last pass does not ask a small cache for all it has");
+        }
+        deferred.store(0, Ordering::Relaxed);
+        if pass(LARGE, 12, false) != (0, 1, 128 - SHRINK_BATCH) {
+            return TestResult::Fail("a cache that gives nothing is asked again and again");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_reclaim_shrinker_pressure_by_priority
+    );
+
     fn production_count(_ctx: &ReclaimCtx) -> usize {
         1
     }
@@ -3261,11 +3050,13 @@ mod shrinker_tests {
         const TEST: &str = "memory-registry-test";
         register_shrinker(Shrinker {
             name: LIVE,
+            holds: Holds::Other,
             count: production_count,
             scan: production_scan,
         });
         if !__register_shrinker_first_for_test(Shrinker {
             name: TEST,
+            holds: Holds::Other,
             count: mock_count,
             scan: mock_scan,
         }) {
@@ -3314,11 +3105,13 @@ mod shrinker_tests {
         let mut snap = [None; MAX_SHRINKERS];
         snap[0] = Some(Shrinker {
             name: "memory-mock-test",
+            holds: Holds::Other,
             count: mock_count,
             scan: mock_scan,
         });
         snap[1] = Some(Shrinker {
             name: "memory-second-test",
+            holds: Holds::Other,
             count: second_count,
             scan: second_scan,
         });
@@ -3351,1729 +3144,6 @@ mod shrinker_tests {
         "memory/reclaim",
         smoke_reclaim_shrinker_scan_token_and_proportional
     );
-}
-
-/// Frame-LRU ↔ `try_to_free` integration tests. Always compiled so they
-/// register + run under `cargo narf test test`. (The crate's `#[cfg(test)] mod
-/// tests` cannot link on the host — it references kernel-only symbols such
-/// as `__text_start` — so those host-only tests never execute anywhere;
-/// this module gives the direct-reclaim path real in-kernel coverage.)
-/// Exercises the allocation-free `reclaim_target_pages` batch path through
-/// the `try_to_free` entry point, including the multi-batch loop. Resets only
-/// its private fake LRU pages; live shrinkers remain registered and untouched.
-mod frame_lru_tests {
-    use super::{
-        __reset_lru_for_test, lru_stats, lru_stats_node, mark_accessed, reclaim_goal_node,
-        reclaim_target_pages, reclaim_target_pages_node, register_page, try_to_free,
-        unregister_page, PageEntry, PageHandle, PhysAddr, ReclaimFn, ReclaimOutcome,
-    };
-    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use narf_kernel_test::{kernel_test_in, TestResult};
-
-    fn handler_always_freed(_phys: PhysAddr) -> ReclaimOutcome {
-        ReclaimOutcome::Freed
-    }
-
-    fn mk_entry(phys_raw: u64, reclaim_fn: ReclaimFn) -> PageEntry {
-        PageEntry::new(PhysAddr::new(phys_raw), reclaim_fn).with_node(0)
-    }
-
-    fn smoke_try_to_free_drains_frame_lru() -> TestResult {
-        __reset_lru_for_test();
-        // More pages than one BATCH (8) so try_to_free must loop the
-        // allocation-free batch path across a batch boundary.
-        for i in 0..10 {
-            let _ = register_page(mk_entry(0x30_0000 + i * 0x1000, handler_always_freed));
-        }
-        let result = (|| {
-            if lru_stats().inactive != 10 {
-                return TestResult::Fail("setup: expected 10 inactive pages");
-            }
-            // With no shrinkers registered the whole target comes from the
-            // frame LRU. Ask for 2 — get exactly 2; the shrinker arm isn't
-            // reached because the LRU already satisfies the target.
-            if try_to_free(2) != 2 {
-                return TestResult::Fail("try_to_free did not free 2 from the frame LRU");
-            }
-            if lru_stats().total != 8 {
-                return TestResult::Fail("try_to_free left the wrong tracked count");
-            }
-            // Ask for exactly the remaining pages, spanning the 8-page batch
-            // boundary without applying pressure to unrelated live shrinkers.
-            if try_to_free(8) != 8 {
-                return TestResult::Fail("try_to_free did not drain across batches");
-            }
-            if lru_stats().total != 0 {
-                return TestResult::Fail("frame LRU not fully drained");
-            }
-            // Zero target is a no-op.
-            if try_to_free(0) != 0 {
-                return TestResult::Fail("try_to_free(0) should be a no-op");
-            }
-            TestResult::Pass
-        })();
-        __reset_lru_for_test();
-        result
-    }
-    kernel_test_in!("memory/reclaim", smoke_try_to_free_drains_frame_lru);
-
-    /// Registration growth is preallocated outside the shard lock:
-    /// after registering past the initial capacity, both lists and
-    /// the slot buffer hold room for every tracked page, so list
-    /// transfers never reallocate under the lock.
-    fn smoke_lru_register_preallocates_growth() -> TestResult {
-        __reset_lru_for_test();
-        let mut handles = [PageHandle::NONE; 40];
-        for (i, handle) in handles.iter_mut().enumerate() {
-            *handle = register_page(mk_entry(
-                0x40_0000 + i as u64 * 0x1000,
-                handler_always_freed,
-            ));
-        }
-        let room = {
-            let state = super::shard(0).lock();
-            state.slots.capacity() >= state.slots.len()
-                && state.active.capacity() >= state.slots.len()
-                && state.inactive.capacity() >= state.slots.len()
-        };
-        for handle in handles {
-            super::mark_accessed(handle);
-        }
-        let stats = lru_stats_node(0);
-        __reset_lru_for_test();
-        if !room {
-            return TestResult::Fail("LRU buffers do not cover the tracked pages");
-        }
-        if stats.active != 40 || stats.total != 40 {
-            return TestResult::Fail("LRU promotion lost pages");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("memory/reclaim", smoke_lru_register_preallocates_growth);
-
-    /// A hotplug recompute re-derives the band from the live zone
-    /// totals and keeps an operator `min` override instead of
-    /// silently returning to auto-sizing.
-    fn smoke_hotplug_watermark_recompute_keeps_override() -> TestResult {
-        use super::{
-            init_watermarks_from_allocator, lowmem_reserve_pages,
-            recompute_watermarks_after_hotplug, set_min_free_pages, watermark_high, watermark_low,
-            watermark_min, WMARK_TOTAL_PAGES,
-        };
-        let saved_reserve = lowmem_reserve_pages();
-        set_min_free_pages(2048);
-        recompute_watermarks_after_hotplug();
-        let totals_live = WMARK_TOTAL_PAGES[super::Zone::Dma32.index()].load(Ordering::Relaxed)
-            == crate::frame::zone_total(super::Zone::Dma32) as u64
-            && WMARK_TOTAL_PAGES[super::Zone::Normal.index()].load(Ordering::Relaxed)
-                == crate::frame::zone_total(super::Zone::Normal) as u64;
-        let band = (watermark_min(), watermark_low(), watermark_high());
-        // Restore the boot band and reserve for later tests.
-        init_watermarks_from_allocator();
-        super::__set_lowmem_reserve_pages_for_test(saved_reserve);
-        if !totals_live {
-            return TestResult::Fail("hotplug recompute did not adopt live zone totals");
-        }
-        if band.0 < 2048 || band.1 <= band.0 || band.2 <= band.1 {
-            return TestResult::Fail("hotplug recompute dropped the min override");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "memory/reclaim",
-        smoke_hotplug_watermark_recompute_keeps_override
-    );
-
-    // ── Oldest-first orientation + callback-window routing ────
-    //
-    // Registration order A, B, C must reclaim A first (front of
-    // inactive), not C. The pre-fix pop_back evicted newest first.
-    static ORDER: [AtomicU64; 4] = [
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-        AtomicU64::new(0),
-    ];
-    static ORDER_LEN: AtomicUsize = AtomicUsize::new(0);
-
-    fn handler_record_order(phys: PhysAddr) -> ReclaimOutcome {
-        let i = ORDER_LEN.fetch_add(1, Ordering::Relaxed);
-        if i < ORDER.len() {
-            ORDER[i].store(phys.raw(), Ordering::Relaxed);
-        }
-        ReclaimOutcome::Freed
-    }
-
-    fn smoke_reclaim_oldest_first_abc() -> TestResult {
-        __reset_lru_for_test();
-        ORDER_LEN.store(0, Ordering::Relaxed);
-        let _a = register_page(mk_entry(0xA0_0000, handler_record_order));
-        let _b = register_page(mk_entry(0xB0_0000, handler_record_order));
-        let _c = register_page(mk_entry(0xC0_0000, handler_record_order));
-        let result = (|| {
-            if reclaim_target_pages(1) != 1 {
-                return TestResult::Fail("reclaim 1 should free 1");
-            }
-            if ORDER[0].load(Ordering::Relaxed) != 0xA0_0000 {
-                return TestResult::Fail("oldest (A) must be reclaimed first");
-            }
-            if reclaim_target_pages(2) != 2 {
-                return TestResult::Fail("reclaim 2 should free B and C");
-            }
-            if ORDER[1].load(Ordering::Relaxed) != 0xB0_0000
-                || ORDER[2].load(Ordering::Relaxed) != 0xC0_0000
-            {
-                return TestResult::Fail("reclaim order must be A, B, C");
-            }
-            if lru_stats().total != 0 {
-                return TestResult::Fail("all pages should be gone");
-            }
-            TestResult::Pass
-        })();
-        __reset_lru_for_test();
-        result
-    }
-    kernel_test_in!("memory/reclaim", smoke_reclaim_oldest_first_abc);
-
-    // Re-entrant handlers: the handler receives only `phys`, so the
-    // fixture stashes its own handle in a static before reclaiming.
-    static REENTRANT_HANDLE: AtomicU64 = AtomicU64::new(0);
-    static REENTRANT_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-    fn reentrant_handle() -> PageHandle {
-        PageHandle(REENTRANT_HANDLE.load(Ordering::Relaxed))
-    }
-
-    fn handler_accessed_then_dirty(_phys: PhysAddr) -> ReclaimOutcome {
-        REENTRANT_CALLS.fetch_add(1, Ordering::Relaxed);
-        mark_accessed(reentrant_handle());
-        ReclaimOutcome::Dirty
-    }
-
-    fn handler_accessed_then_freed(_phys: PhysAddr) -> ReclaimOutcome {
-        REENTRANT_CALLS.fetch_add(1, Ordering::Relaxed);
-        mark_accessed(reentrant_handle());
-        ReclaimOutcome::Freed
-    }
-
-    fn handler_unregister_then_dirty(_phys: PhysAddr) -> ReclaimOutcome {
-        REENTRANT_CALLS.fetch_add(1, Ordering::Relaxed);
-        unregister_page(reentrant_handle());
-        ReclaimOutcome::Dirty
-    }
-
-    fn smoke_reclaim_reentrant_mark_accessed() -> TestResult {
-        __reset_lru_for_test();
-        REENTRANT_CALLS.store(0, Ordering::Relaxed);
-        let h = register_page(mk_entry(0xD0_0000, handler_accessed_then_dirty));
-        REENTRANT_HANDLE.store(h.raw(), Ordering::Relaxed);
-        let result = (|| {
-            // Dirty survivor accessed during callback: promoted to
-            // active exactly once, not on both lists.
-            if reclaim_target_pages(1) != 0 {
-                return TestResult::Fail("dirty page must not count as freed");
-            }
-            let st = lru_stats();
-            if st.active != 1 || st.inactive != 0 || st.total != 1 {
-                return TestResult::Fail("accessed survivor must be active-only, once");
-            }
-            // And it must not be re-selected from inactive.
-            if reclaim_target_pages(1) != 0 || REENTRANT_CALLS.load(Ordering::Relaxed) != 1 {
-                return TestResult::Fail("promoted page must not be re-reclaimed");
-            }
-            unregister_page(h);
-            if lru_stats().total != 0 {
-                return TestResult::Fail("unregister after promotion must drop it");
-            }
-            // Accessed-then-Freed: no phantom left on active.
-            let h2 = register_page(mk_entry(0xD0_1000, handler_accessed_then_freed));
-            REENTRANT_HANDLE.store(h2.raw(), Ordering::Relaxed);
-            if reclaim_target_pages(1) != 1 {
-                return TestResult::Fail("freed page should count");
-            }
-            let st = lru_stats();
-            if st.active != 0 || st.inactive != 0 || st.total != 0 {
-                return TestResult::Fail("freed page left a phantom handle");
-            }
-            TestResult::Pass
-        })();
-        __reset_lru_for_test();
-        result
-    }
-    kernel_test_in!("memory/reclaim", smoke_reclaim_reentrant_mark_accessed);
-
-    fn smoke_reclaim_reentrant_unregister() -> TestResult {
-        __reset_lru_for_test();
-        REENTRANT_CALLS.store(0, Ordering::Relaxed);
-        let h = register_page(mk_entry(0xE0_0000, handler_unregister_then_dirty));
-        REENTRANT_HANDLE.store(h.raw(), Ordering::Relaxed);
-        let _other = register_page(mk_entry(0xE0_1000, handler_always_freed));
-        let result = (|| {
-            // Oldest is the re-entrant page: Dirty + unregister
-            // during callback drops the slot, never re-queues.
-            if reclaim_target_pages(1) != 0 {
-                return TestResult::Fail("dirty+unregistered must not count as freed");
-            }
-            let st = lru_stats();
-            if st.total != 1 || st.inactive != 1 || st.active != 0 {
-                return TestResult::Fail("unregistered survivor left phantom/duplicate");
-            }
-            // Next reclaim frees the other page; handler runs once.
-            if reclaim_target_pages(1) != 1 {
-                return TestResult::Fail("remaining page should free");
-            }
-            if REENTRANT_CALLS.load(Ordering::Relaxed) != 1 || lru_stats().total != 0 {
-                return TestResult::Fail("double reclaim_fn or leftover page");
-            }
-            TestResult::Pass
-        })();
-        __reset_lru_for_test();
-        result
-    }
-    kernel_test_in!("memory/reclaim", smoke_reclaim_reentrant_unregister);
-
-    fn mk_entry_node(phys_raw: u64, node: usize, reclaim_fn: ReclaimFn) -> PageEntry {
-        PageEntry::new(PhysAddr::new(phys_raw), reclaim_fn).with_node(node)
-    }
-
-    // Node-scoped reclaim drains its own shard first and touches
-    // another node only when home cannot satisfy the target.
-    fn smoke_reclaim_node_shard_isolation_and_spill() -> TestResult {
-        __reset_lru_for_test();
-        let _n0a = register_page(mk_entry_node(0x10_0000, 0, handler_always_freed));
-        let _n0b = register_page(mk_entry_node(0x10_1000, 0, handler_always_freed));
-        let _n1a = register_page(mk_entry_node(0x11_0000, 1, handler_always_freed));
-        let result = (|| {
-            if lru_stats_node(0).total != 2 || lru_stats_node(1).total != 1 {
-                return TestResult::Fail("attribution did not shard by node");
-            }
-            // Node 1 target 1: frees its own, node 0 untouched.
-            if reclaim_target_pages_node(1, 1) != 1 {
-                return TestResult::Fail("node1 reclaim should free 1");
-            }
-            if lru_stats_node(0).total != 2 || lru_stats_node(1).total != 0 {
-                return TestResult::Fail("node1 reclaim touched node0 shard");
-            }
-            // Node 1 again: home empty, spills to node 0.
-            if reclaim_target_pages_node(1, 1) != 1 || lru_stats_node(0).total != 1 {
-                return TestResult::Fail("empty home shard must spill");
-            }
-            // Per-node watermark goal: an empty/unknown node has no
-            // RAM share, so its goal is 0; node 0's goal is finite
-            // and reclaiming toward it never over-frees the shard.
-            if reclaim_goal_node(usize::MAX / 2) != 0 {
-                return TestResult::Fail("unknown node goal must be 0");
-            }
-            let goal = reclaim_goal_node(0);
-            let freed = reclaim_target_pages_node(0, goal.max(1));
-            if freed > 1 || lru_stats().total != 1 - freed {
-                return TestResult::Fail("goal-scoped reclaim over-freed");
-            }
-            TestResult::Pass
-        })();
-        __reset_lru_for_test();
-        result
-    }
-    kernel_test_in!(
-        "memory/reclaim",
-        smoke_reclaim_node_shard_isolation_and_spill
-    );
-
-    static NESTED_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static NESTED_FREED_OTHER: AtomicUsize = AtomicUsize::new(0);
-    static NESTED_FREED_SELF: AtomicUsize = AtomicUsize::new(0);
-
-    // While node 0's page is in-flight, reclaim node 1 (progress on
-    // another shard, no global lock) and re-enter node 0 (must not
-    // re-select the in-flight page: no double reclaim_fn).
-    fn handler_nested_cross_node(_phys: PhysAddr) -> ReclaimOutcome {
-        NESTED_CALLS.fetch_add(1, Ordering::Relaxed);
-        NESTED_FREED_OTHER.store(reclaim_target_pages_node(1, 1), Ordering::Relaxed);
-        NESTED_FREED_SELF.store(reclaim_target_pages_node(0, 1), Ordering::Relaxed);
-        ReclaimOutcome::Freed
-    }
-
-    fn smoke_reclaim_shards_concurrent_progress_no_double() -> TestResult {
-        __reset_lru_for_test();
-        NESTED_CALLS.store(0, Ordering::Relaxed);
-        let _n0 = register_page(mk_entry_node(0x12_0000, 0, handler_nested_cross_node));
-        let _n1 = register_page(mk_entry_node(0x12_1000, 1, handler_always_freed));
-        let result = (|| {
-            if reclaim_target_pages_node(0, 1) != 1 {
-                return TestResult::Fail("outer node0 reclaim should free 1");
-            }
-            if NESTED_FREED_OTHER.load(Ordering::Relaxed) != 1 {
-                return TestResult::Fail("nested node1 reclaim made no progress");
-            }
-            if NESTED_FREED_SELF.load(Ordering::Relaxed) != 0 {
-                return TestResult::Fail("in-flight page re-selected (double reclaim)");
-            }
-            if NESTED_CALLS.load(Ordering::Relaxed) != 1 || lru_stats().total != 0 {
-                return TestResult::Fail("handler ran twice or pages leaked");
-            }
-            TestResult::Pass
-        })();
-        __reset_lru_for_test();
-        result
-    }
-    kernel_test_in!(
-        "memory/reclaim",
-        smoke_reclaim_shards_concurrent_progress_no_double
-    );
-}
-
-/// Reclaim handler outcome. The owner reports back what happened
-/// when we asked it to give the page up.
-///
-/// We treat these the same way EELRU §4 describes the
-/// "non-resident referenced" / "resident referenced" cases: the
-/// subsystem trusts the owner's report and updates list membership
-/// (or refuses to retry for a while) accordingly.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ReclaimOutcome {
-    /// Page was successfully reclaimed: handler dropped its
-    /// reference and the underlying frame is now free (or has been
-    /// promised to be freed before the next sweep). The subsystem
-    /// drops the page from tracking.
-    Freed,
-    /// Page is dirty — handler needs to write it back first. The
-    /// subsystem leaves the page on `inactive` but flagged DIRTY so
-    /// a future writeback pass can drain it.
-    Dirty,
-    /// Page is wired / pinned right now (DMA in flight, page-table
-    /// page, kernel-stack page, etc.). The subsystem leaves it on
-    /// the list — a pin is presumed transient and a later sweep
-    /// will retry.
-    Locked,
-    /// Owner can't free the page directly but is willing to have
-    /// the kernel hand it to the installed `Pager` for paging-out.
-    /// Wave C of the pluggable-policy pass: the reclaim loop calls
-    /// `pager::page_out_via_installed(phys, flags)`; on `Ok` the
-    /// page is considered handed off. See `crate::pager` for the
-    /// trait contract.
-    ///
-    /// The loop does **not** free the frame or maintain a
-    /// `(owner, phys) → SwapSlot` side-table: without reverse
-    /// mappings it cannot retire the owner's translations or tell
-    /// the owner where the bytes went, so freeing would be a
-    /// use-after-free. A slot minted by a real pager is therefore
-    /// discarded immediately rather than leaked, and the page
-    /// stays tracked for a later sweep.
-    ///
-    /// The **live**, batched swap path now lives in `crate::swap` plus
-    /// `AddressSpace::swap_out_reclaim_plan`: it writes a selected run in one
-    /// backend call, transfers Region/PTE ownership, invalidates once, and
-    /// faults consecutive leaves back through `swap_in_batch`. This per-phys
-    /// seam still lacks reverse mappings; callers with rmap/VMA context feed
-    /// `plan_reclaim_ranges` and the AddressSpace executor.
-    DeferToPager,
-}
-
-/// Signature of a page-reclaim handler. Receives the page's
-/// physical address; returns what happened. The handler is called
-/// from a context that holds **no** reclaim-subsystem locks (we
-/// drop the list lock before invoking), so the handler is free to
-/// acquire its own locks, allocate from the slab, etc. — but it
-/// must not call back into this module synchronously or it will
-/// deadlock against the outer `reclaim_target_pages` loop on the
-/// stats counters.
-///
-/// The handler is `fn`, not `Fn`, so handlers live in `.rodata`
-/// and the page-entry struct stays `Copy`. Owners that need per-
-/// page state encode it in the page itself (e.g. a header at the
-/// start of the page) or in a side-table keyed by `phys`.
-pub type ReclaimFn = fn(phys: PhysAddr) -> ReclaimOutcome;
-
-/// Bit flags on a tracked page. Designed to be sampled from the
-/// PTE A/D bits by an arch-specific sweep, but Stage-1 leaves the
-/// PTE walk to the caller and accepts pushed bits.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct PageFlags(u8);
-
-impl PageFlags {
-    /// Page was accessed since the last sweep. PTE-A on x86_64,
-    /// PTE-AF on aarch64. Promotion signal.
-    pub const ACCESSED: PageFlags = PageFlags(1 << 0);
-    /// Page was written since the last sweep. PTE-D. Pages with
-    /// DIRTY set must go through writeback before they can be
-    /// `Freed` by their handler.
-    pub const DIRTY: PageFlags = PageFlags(1 << 1);
-    /// Page is currently pinned. The reclaimer will skip locked
-    /// pages on the inactive scan.
-    pub const LOCKED: PageFlags = PageFlags(1 << 2);
-    /// Page is on the `active` list (vs `inactive`). Kept in flags
-    /// rather than computed so a handler reading flags out-of-band
-    /// can tell at a glance.
-    pub const ON_ACTIVE: PageFlags = PageFlags(1 << 3);
-    /// Internal: isolated for an in-flight `reclaim_fn` callback,
-    /// on neither list. `mark_accessed`/`unregister_page` during
-    /// the callback record intent; the outcome router applies it.
-    pub const RECLAIMING: PageFlags = PageFlags(1 << 4);
-    /// Internal: `unregister_page` ran during the callback; slot
-    /// is dropped at outcome time, handle never re-queued.
-    pub const PENDING_UNREGISTER: PageFlags = PageFlags(1 << 5);
-
-    /// Empty flag set.
-    #[inline]
-    pub const fn empty() -> Self {
-        Self(0)
-    }
-    /// Raw bits, for diagnostics.
-    #[inline]
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-    /// Are any of `other`'s bits set in `self`?
-    #[inline]
-    pub const fn contains(self, other: PageFlags) -> bool {
-        (self.0 & other.0) == other.0
-    }
-    /// Bitwise-or, returning a new flag set.
-    #[inline]
-    pub const fn union(self, other: PageFlags) -> PageFlags {
-        PageFlags(self.0 | other.0)
-    }
-    /// Clear the bits in `other` from `self`.
-    #[inline]
-    pub const fn without(self, other: PageFlags) -> PageFlags {
-        PageFlags(self.0 & !other.0)
-    }
-}
-
-impl core::ops::BitOr for PageFlags {
-    type Output = PageFlags;
-    #[inline]
-    fn bitor(self, rhs: PageFlags) -> PageFlags {
-        self.union(rhs)
-    }
-}
-
-/// One tracked page. Constructed via [`PageEntry::new`] (node
-/// derived from the physical address) and handed to
-/// `register_page`. Once registered, callers manipulate it via the
-/// returned `PageHandle`.
-#[derive(Copy, Clone, Debug)]
-pub struct PageEntry {
-    /// Physical address of the page (4 KiB-aligned).
-    pub phys: PhysAddr,
-    /// Reclaim handler. See `ReclaimFn`.
-    pub reclaim_fn: ReclaimFn,
-    /// Current flags. Boot value is typically `empty()` (cold) or
-    /// `ACCESSED` (newly faulted in).
-    pub flags: PageFlags,
-    /// Aging counter. Decremented by `reclaim_sweep` on pages that
-    /// didn't see an access this sweep; reset to `INITIAL_AGE` on
-    /// access.
-    pub age: u8,
-    /// NUMA node this page belongs to — attribution at registration
-    /// time, selecting the LRU shard. `register_page` clamps an
-    /// out-of-range node to the phys-derived node.
-    pub node: usize,
-    /// Memcg this page is charged to; 0 = root. Attribution only
-    /// until memcg-scoped reclaim lands (tracker #3822 remainder);
-    /// recorded now so the shard layout doesn't change again.
-    pub memcg: u64,
-}
-
-impl PageEntry {
-    /// Cold entry for `phys`, attributed to the node that owns the
-    /// frame (`frame::node_for_phys`) and the root memcg.
-    pub fn new(phys: PhysAddr, reclaim_fn: ReclaimFn) -> Self {
-        Self {
-            phys,
-            reclaim_fn,
-            flags: PageFlags::empty(),
-            age: INITIAL_AGE,
-            node: crate::frame::node_for_phys(phys.raw()),
-            memcg: 0,
-        }
-    }
-
-    /// Override node attribution (e.g. a cache that knows its pages
-    /// were allocated on a specific node).
-    pub fn with_node(mut self, node: usize) -> Self {
-        self.node = node;
-        self
-    }
-
-    /// Override memcg attribution.
-    pub fn with_memcg(mut self, memcg: u64) -> Self {
-        self.memcg = memcg;
-        self
-    }
-}
-
-/// Default age assigned when a page joins the LRU or is observed
-/// to be `ACCESSED`. The sweep decrements toward zero.
-pub const INITIAL_AGE: u8 = 7;
-
-/// Demotion threshold — pages with `age == 0` are demoted from
-/// `active` to `inactive` on the next sweep.
-pub const DEMOTE_AT_AGE: u8 = 0;
-
-/// Number of LRU shards: one per NUMA node (Linux lruvec-per-node,
-/// minus the memcg dimension until charging lands).
-pub const MAX_LRU_SHARDS: usize = crate::frame::MAX_NUMA_NODES;
-
-// Handle encoding reserves 4 node bits.
-const _: () = assert!(MAX_LRU_SHARDS <= 16);
-
-/// Opaque handle that identifies a registered page.
-///
-/// Encoding: `[node:4][generation:28][slot index:32]`. The node
-/// bits route `mark_accessed` / `unregister_page` straight to the
-/// owning shard lock — no global lookup — and the generation
-/// invalidates stale handles when a slot is reused, so a handle
-/// that races reclaim can never alias a different page.
-/// `PageHandle::NONE` (generation 0) never refers to a page.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-#[repr(transparent)]
-pub struct PageHandle(u64);
-
-const HANDLE_INDEX_BITS: u32 = 32;
-const HANDLE_GEN_BITS: u32 = 28;
-const HANDLE_GEN_SHIFT: u32 = HANDLE_INDEX_BITS;
-const HANDLE_NODE_SHIFT: u32 = HANDLE_INDEX_BITS + HANDLE_GEN_BITS;
-const HANDLE_GEN_MASK: u64 = (1u64 << HANDLE_GEN_BITS) - 1;
-
-impl PageHandle {
-    /// Sentinel handle that never refers to a registered page.
-    pub const NONE: PageHandle = PageHandle(0);
-
-    /// Raw representation. For diagnostics only; do not rely on
-    /// the encoding.
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-
-    /// Shard (NUMA node) this handle routes to, if well-formed.
-    #[inline]
-    pub const fn node(self) -> Option<usize> {
-        if self.0 == 0 {
-            return None;
-        }
-        let node = (self.0 >> HANDLE_NODE_SHIFT) as usize;
-        if node < MAX_LRU_SHARDS {
-            Some(node)
-        } else {
-            None
-        }
-    }
-
-    const fn encode(node: usize, generation: u32, index: usize) -> Self {
-        PageHandle(
-            ((node as u64) << HANDLE_NODE_SHIFT)
-                | (((generation as u64) & HANDLE_GEN_MASK) << HANDLE_GEN_SHIFT)
-                | (index as u64 & 0xffff_ffff),
-        )
-    }
-
-    const fn index(self) -> usize {
-        (self.0 & 0xffff_ffff) as usize
-    }
-
-    const fn generation(self) -> u32 {
-        ((self.0 >> HANDLE_GEN_SHIFT) & HANDLE_GEN_MASK) as u32
-    }
-}
-
-/// Internal slot record. `entry: None` is a free slot; the
-/// generation is retained so reuse bumps it and stale handles
-/// stop matching. Slots are addressed O(1) by the handle's index.
-#[derive(Copy, Clone, Debug)]
-struct Slot {
-    generation: u32,
-    entry: Option<PageEntry>,
-}
-
-/// One node's LRU shard. Per-node kswapds reclaim from their own
-/// shard under its lock only; a global pass walks shards one at a
-/// time and never holds two shard locks at once.
-#[derive(Debug)]
-struct ReclaimState {
-    slots: TcbVec<Slot>,
-    /// Hot list: newest at the back, oldest at the front.
-    active: TcbDeque<PageHandle>,
-    /// Cold list: reclaim candidates. Front = oldest =
-    /// `reclaim_target_pages*` consumes from here; registrations
-    /// and reclaim survivors join the back (newest cold).
-    inactive: TcbDeque<PageHandle>,
-    /// Pages isolated for an in-flight reclaim callback (on
-    /// neither list).
-    inflight: usize,
-    reclaim_count: u64,
-    reclaim_attempts: u64,
-    sweep_count: u64,
-}
-
-impl ReclaimState {
-    const fn new() -> Self {
-        Self {
-            slots: TcbVec::new(),
-            active: TcbDeque::new(),
-            inactive: TcbDeque::new(),
-            inflight: 0,
-            reclaim_count: 0,
-            reclaim_attempts: 0,
-            sweep_count: 0,
-        }
-    }
-
-    /// O(1) slot lookup by handle index + generation.
-    fn find(&self, handle: PageHandle) -> Option<usize> {
-        let idx = handle.index();
-        let slot = self.slots.get(idx)?;
-        if slot.generation == handle.generation() && slot.entry.is_some() {
-            Some(idx)
-        } else {
-            None
-        }
-    }
-
-    fn entry_mut(&mut self, handle: PageHandle) -> Option<&mut PageEntry> {
-        let idx = self.find(handle)?;
-        self.slots[idx].entry.as_mut()
-    }
-
-    fn stats(&self) -> LruStats {
-        LruStats {
-            active: self.active.len(),
-            inactive: self.inactive.len(),
-            total: self.active.len() + self.inactive.len() + self.inflight,
-            reclaim_count: self.reclaim_count,
-            reclaim_attempts: self.reclaim_attempts,
-            sweep_count: self.sweep_count,
-        }
-    }
-}
-
-/// The per-node LRU shards.
-static SHARDS: [IrqSafeSpinLock<ReclaimState>; MAX_LRU_SHARDS] =
-    [const { IrqSafeSpinLock::new(ReclaimState::new()) }; MAX_LRU_SHARDS];
-
-fn shard(node: usize) -> &'static IrqSafeSpinLock<ReclaimState> {
-    &SHARDS[node.min(MAX_LRU_SHARDS - 1)]
-}
-
-/// Statistics snapshot returned by `lru_stats` / `lru_stats_node`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct LruStats {
-    /// Pages on the `active` list(s) right now.
-    pub active: usize,
-    /// Pages on the `inactive` list(s) right now.
-    pub inactive: usize,
-    /// Total tracked pages (active + inactive + in-flight).
-    pub total: usize,
-    /// Successful reclaims since boot (handler returned `Freed`).
-    pub reclaim_count: u64,
-    /// `reclaim_fn` invocations since boot.
-    pub reclaim_attempts: u64,
-    /// Sweeps run since boot.
-    pub sweep_count: u64,
-}
-
-impl ReclaimState {
-    /// Room for one more registration without allocating under the
-    /// shard lock: a free slot (or slot-buffer room) plus list room.
-    /// Both lists are kept at least as capacious as the slot count,
-    /// so every later transfer between them (`mark_accessed`, the
-    /// sweep, the reclaim outcome router) also pushes into claimed
-    /// room and never reallocates under the lock.
-    fn register_room(&self) -> bool {
-        let slots = self.slots.len() + 1;
-        (self.slots.iter().any(|s| s.entry.is_none()) || self.slots.capacity() >= slots)
-            && self.active.capacity() >= slots
-            && self.inactive.capacity() >= slots
-    }
-
-    fn growth_target(&self) -> usize {
-        let slots = self.slots.len() + 1;
-        (self.slots.capacity() * 2)
-            .max(self.active.capacity() * 2)
-            .max(self.inactive.capacity() * 2)
-            .max(slots)
-            .max(8)
-    }
-
-    /// Swap in spare buffers allocated outside the shard lock.
-    fn install_spares(
-        &mut self,
-        mut slots: TcbVec<Slot>,
-        mut active: TcbDeque<PageHandle>,
-        mut inactive: TcbDeque<PageHandle>,
-    ) {
-        if slots.capacity() > self.slots.capacity() {
-            slots.extend(self.slots.iter().copied());
-            self.slots = slots;
-        }
-        if active.capacity() > self.active.capacity() {
-            active.extend(self.active.iter().copied());
-            self.active = active;
-        }
-        if inactive.capacity() > self.inactive.capacity() {
-            inactive.extend(self.inactive.iter().copied());
-            self.inactive = inactive;
-        }
-    }
-}
-
-/// Register `entry` on its node's shard, at the back of `inactive`
-/// (newest cold; reclaim consumes oldest first). Returns the
-/// handle the caller stashes for `mark_accessed` /
-/// `unregister_page`.
-///
-/// Growth never allocates under the shard lock: when the shard is
-/// full, spare buffers are allocated with the lock dropped and
-/// swapped in, then registration retries into claimed room (see
-/// [`ReclaimState::register_room`]). Callers may therefore register
-/// while holding locks reclaim must not nest under, as long as the
-/// spare allocation itself is legal in their context.
-pub fn register_page(entry: PageEntry) -> PageHandle {
-    let node = if entry.node < MAX_LRU_SHARDS {
-        entry.node
-    } else {
-        crate::frame::node_for_phys(entry.phys.raw()).min(MAX_LRU_SHARDS - 1)
-    };
-    let entry = PageEntry {
-        node,
-        flags: entry
-            .flags
-            .without(PageFlags::ON_ACTIVE)
-            .without(PageFlags::RECLAIMING)
-            .without(PageFlags::PENDING_UNREGISTER),
-        ..entry
-    };
-    // The room check and the insert share one lock hold, so a
-    // racing registration cannot take the last room between them;
-    // only the spare allocation happens outside the lock.
-    loop {
-        let target = {
-            let mut state = shard(node).lock();
-            if state.register_room() {
-                // Reuse a free slot (generation bump invalidates
-                // stale handles) or take the claimed slot-buffer
-                // room. Neither push can reallocate.
-                let idx = match state.slots.iter().position(|s| s.entry.is_none()) {
-                    Some(idx) => {
-                        let generation = state.slots[idx].generation.wrapping_add(1).max(1);
-                        // Generation 0 is NONE; never issue it.
-                        let generation = if generation as u64 & HANDLE_GEN_MASK == 0 {
-                            1
-                        } else {
-                            generation
-                        };
-                        state.slots[idx] = Slot {
-                            generation,
-                            entry: Some(entry),
-                        };
-                        idx
-                    }
-                    None => {
-                        state.slots.push(Slot {
-                            generation: 1,
-                            entry: Some(entry),
-                        });
-                        state.slots.len() - 1
-                    }
-                };
-                let handle = PageHandle::encode(node, state.slots[idx].generation, idx);
-                state.inactive.push_back(handle);
-                return handle;
-            }
-            state.growth_target()
-        };
-        let mut slots = TcbVec::new();
-        slots.reserve(target);
-        let active = TcbDeque::with_capacity(target);
-        let inactive = TcbDeque::with_capacity(target);
-        shard(node).lock().install_spares(slots, active, inactive);
-    }
-}
-
-/// Drop `handle` from its shard. Idempotent; stale handles (slot
-/// reused, generation mismatch) are no-ops. During an in-flight
-/// reclaim callback this records `PENDING_UNREGISTER` and the
-/// outcome router drops the slot — never a phantom re-queue.
-pub fn unregister_page(handle: PageHandle) {
-    let Some(node) = handle.node() else {
-        return;
-    };
-    let mut state = shard(node).lock();
-    let Some(idx) = state.find(handle) else {
-        return;
-    };
-    let entry = state.slots[idx].entry.as_mut().expect("find checked");
-    if entry.flags.contains(PageFlags::RECLAIMING) {
-        entry.flags = entry.flags.union(PageFlags::PENDING_UNREGISTER);
-        return;
-    }
-    let on_active = entry.flags.contains(PageFlags::ON_ACTIVE);
-    state.slots[idx].entry = None;
-    let list = if on_active {
-        &mut state.active
-    } else {
-        &mut state.inactive
-    };
-    if let Some(pos) = list.iter().position(|h| *h == handle) {
-        list.remove(pos);
-    }
-}
-
-/// Mark a page as recently accessed: sets `ACCESSED`, resets age,
-/// promotes `inactive` → back of `active` (or refreshes recency
-/// on `active`). During an in-flight reclaim callback, records
-/// the access only; the outcome router promotes a survivor.
-pub fn mark_accessed(handle: PageHandle) {
-    let Some(node) = handle.node() else {
-        return;
-    };
-    let mut state = shard(node).lock();
-    let Some(entry) = state.entry_mut(handle) else {
-        return;
-    };
-    entry.flags = entry.flags.union(PageFlags::ACCESSED);
-    entry.age = INITIAL_AGE;
-    if entry.flags.contains(PageFlags::RECLAIMING) {
-        return;
-    }
-    let was_on_active = entry.flags.contains(PageFlags::ON_ACTIVE);
-    if !was_on_active {
-        if let Some(pos) = state.inactive.iter().position(|h| *h == handle) {
-            state.inactive.remove(pos);
-        }
-        if let Some(entry) = state.entry_mut(handle) {
-            entry.flags = entry.flags.union(PageFlags::ON_ACTIVE);
-        }
-        state.active.push_back(handle);
-    } else if let Some(pos) = state.active.iter().position(|h| *h == handle) {
-        state.active.remove(pos);
-        state.active.push_back(handle);
-    }
-}
-
-/// Mark a page as dirty (PTE-D observed set).
-pub fn mark_dirty(handle: PageHandle) {
-    if let Some(node) = handle.node() {
-        let mut state = shard(node).lock();
-        if let Some(entry) = state.entry_mut(handle) {
-            entry.flags = entry.flags.union(PageFlags::DIRTY);
-        }
-    }
-}
-
-/// Mark a page as locked (currently pinned). Locked pages are
-/// skipped by reclaim (handler not invoked).
-pub fn mark_locked(handle: PageHandle, locked: bool) {
-    if let Some(node) = handle.node() {
-        let mut state = shard(node).lock();
-        if let Some(entry) = state.entry_mut(handle) {
-            entry.flags = if locked {
-                entry.flags.union(PageFlags::LOCKED)
-            } else {
-                entry.flags.without(PageFlags::LOCKED)
-            };
-        }
-    }
-}
-
-/// One aging sweep over every shard. Allocation-free: each list
-/// is rotated in place (pop front, push back / migrate), exactly
-/// `len` steps, with O(1) slot lookup — no snapshot `Vec`s under
-/// the lock and no O(n²) find. Shards are swept one lock at a
-/// time. Returns pages moved between lists.
-pub fn reclaim_sweep() -> usize {
-    let mut moved = 0usize;
-    for node in 0..MAX_LRU_SHARDS {
-        moved += sweep_shard(node);
-    }
-    moved
-}
-
-/// Sweep one node's shard (see [`reclaim_sweep`]).
-pub fn reclaim_sweep_node(node: usize) -> usize {
-    if node >= MAX_LRU_SHARDS {
-        return 0;
-    }
-    sweep_shard(node)
-}
-
-fn sweep_shard(node: usize) -> usize {
-    let mut state = shard(node).lock();
-    state.sweep_count = state.sweep_count.wrapping_add(1);
-    let mut moved = 0usize;
-
-    // Active: clear ACCESSED/refresh age, else age; demote at 0.
-    for _ in 0..state.active.len() {
-        let Some(handle) = state.active.pop_front() else {
-            break;
-        };
-        let Some(entry) = state.entry_mut(handle) else {
-            continue; // phantom: drop
-        };
-        if entry.flags.contains(PageFlags::RECLAIMING) {
-            continue; // in-flight: outcome router owns it
-        }
-        if entry.flags.contains(PageFlags::ACCESSED) {
-            entry.flags = entry.flags.without(PageFlags::ACCESSED);
-            entry.age = INITIAL_AGE;
-        } else if entry.age > 0 {
-            entry.age -= 1;
-        }
-        if entry.age == DEMOTE_AT_AGE && !entry.flags.contains(PageFlags::ACCESSED) {
-            entry.flags = entry.flags.without(PageFlags::ON_ACTIVE);
-            state.inactive.push_back(handle);
-            moved += 1;
-        } else {
-            state.active.push_back(handle);
-        }
-    }
-
-    // Inactive: ACCESSED promotes, else age in place.
-    for _ in 0..state.inactive.len() {
-        let Some(handle) = state.inactive.pop_front() else {
-            break;
-        };
-        let Some(entry) = state.entry_mut(handle) else {
-            continue;
-        };
-        if entry.flags.contains(PageFlags::RECLAIMING) {
-            continue;
-        }
-        if entry.flags.contains(PageFlags::ACCESSED) {
-            entry.flags = entry
-                .flags
-                .without(PageFlags::ACCESSED)
-                .union(PageFlags::ON_ACTIVE);
-            entry.age = INITIAL_AGE;
-            state.active.push_back(handle);
-            moved += 1;
-        } else {
-            if entry.age > 0 {
-                entry.age -= 1;
-            }
-            state.inactive.push_back(handle);
-        }
-    }
-    moved
-}
-
-/// Reclaim up to `n` pages from any shard, oldest-first within
-/// each shard, in bounded per-shard quanta so one node's cold
-/// list cannot monopolize a global pass. Allocation-free.
-pub fn reclaim_target_pages(n: usize) -> usize {
-    const QUANTUM: usize = 8;
-    let mut freed = 0usize;
-    while freed < n {
-        let mut progress = false;
-        for node in 0..MAX_LRU_SHARDS {
-            if freed >= n {
-                break;
-            }
-            let got = reclaim_from_shard(node, QUANTUM.min(n - freed), None);
-            if got > 0 {
-                progress = true;
-                freed += got;
-            }
-        }
-        if !progress {
-            break;
-        }
-    }
-    freed
-}
-
-/// Worker-partitioned frame-LRU reclaim for NUMA `node`: the home
-/// shard first (spilling to other shards only once it cannot
-/// satisfy the target, like [`reclaim_target_pages_node`]), but
-/// only candidates whose physical-address hash bucket this worker
-/// owns are isolated, so parallel workers' candidate sets are
-/// disjoint by construction (and the shard lock still pops each
-/// handle at most once). Non-owned candidates stay queued for
-/// their owner.
-pub fn reclaim_target_pages_worker(node: usize, n: usize, worker: usize, workers: usize) -> usize {
-    if n == 0 || node >= MAX_LRU_SHARDS || worker >= workers.max(1) {
-        return 0;
-    }
-    let partition = Some((worker, workers.clamp(1, KSWAPD_THREADS_MAX)));
-    let mut freed = reclaim_from_shard(node, n, partition);
-    if freed >= n {
-        return freed;
-    }
-    for other in 0..MAX_LRU_SHARDS {
-        if freed >= n {
-            break;
-        }
-        if other == node {
-            continue;
-        }
-        freed += reclaim_from_shard(other, n - freed, partition);
-    }
-    freed
-}
-
-/// Reclaim up to `n` pages for NUMA `node`: its own shard first,
-/// oldest-first; other shards are touched only once the home
-/// shard cannot satisfy the target (spill in node order; SLIT
-/// distance ordering is tracker remainder). This is the scoped
-/// work a per-node kswapd runs. Allocation-free; concurrent
-/// passes on different shards progress independently (separate
-/// locks, no lock held across `reclaim_fn`).
-pub fn reclaim_target_pages_node(node: usize, n: usize) -> usize {
-    if n == 0 || node >= MAX_LRU_SHARDS {
-        return 0;
-    }
-    let mut freed = reclaim_from_shard(node, n, None);
-    if freed >= n {
-        return freed;
-    }
-    for other in 0..MAX_LRU_SHARDS {
-        if freed >= n {
-            break;
-        }
-        if other == node {
-            continue;
-        }
-        freed += reclaim_from_shard(other, n - freed, None);
-    }
-    freed
-}
-
-/// Batched reclaim from one shard. Candidates are isolated under
-/// the shard lock (`RECLAIMING`, `ACCESSED` cleared so outcome-
-/// time `ACCESSED` means accessed-during-callback), handlers run
-/// with no lock held, and the outcome router is the only place a
-/// handle re-enters a list: accessed survivor → `active`, plain
-/// survivor → back of `inactive`, `Freed`/pending-unregister →
-/// slot dropped, never re-queued. With a worker `partition`,
-/// candidates outside the worker's hash buckets are skipped in
-/// place (never isolated), so parallel workers stay disjoint.
-fn reclaim_from_shard(node: usize, n: usize, partition: Option<(usize, usize)>) -> usize {
-    if n == 0 {
-        return 0;
-    }
-    const BATCH: usize = 8;
-    type Candidate = (PageHandle, PhysAddr, PageFlags, ReclaimFn, bool);
-    let mut freed = 0usize;
-    while freed < n {
-        let take = BATCH.min(n - freed);
-        let mut cand: [Option<Candidate>; BATCH] = [None; BATCH];
-        let mut cand_len = 0usize;
-        {
-            let mut state = shard(node).lock();
-            // Scan from the front (oldest) for candidates; with a
-            // partition, skip other workers' buckets in place
-            // (before isolating, so non-owned entries are untouched).
-            let mut scanned = 0usize;
-            while cand_len < take && scanned < state.inactive.len() {
-                let pos = scanned;
-                let handle = *state.inactive.get(pos).expect("scanned in range");
-                let Some(idx) = state.find(handle) else {
-                    state.inactive.remove(pos);
-                    continue; // phantom: drop, keep filling
-                };
-                let entry = state.slots[idx].entry.expect("find checked");
-                if entry.flags.contains(PageFlags::RECLAIMING) {
-                    // Another reclaimer isolated it; it should not
-                    // be on a list at all. Drop the stale entry
-                    // rather than double-invoking its handler.
-                    state.inactive.remove(pos);
-                    continue;
-                }
-                if let Some((worker, workers)) = partition {
-                    if !kswapd_worker_owns_addr(entry.phys.as_u64(), worker, workers) {
-                        scanned += 1;
-                        continue;
-                    }
-                }
-                // Isolate: mark in-flight and clear ACCESSED so an
-                // ACCESSED bit at outcome time unambiguously means
-                // "accessed during the callback".
-                let entry_mut = state.slots[idx].entry.as_mut().expect("find checked");
-                entry_mut.flags = entry_mut
-                    .flags
-                    .union(PageFlags::RECLAIMING)
-                    .without(PageFlags::ACCESSED)
-                    .without(PageFlags::ON_ACTIVE);
-                let entry = *entry_mut;
-                state.inactive.remove(pos);
-                let locked = entry.flags.contains(PageFlags::LOCKED);
-                cand[cand_len] = Some((handle, entry.phys, entry.flags, entry.reclaim_fn, locked));
-                cand_len += 1;
-                state.inflight += 1;
-            }
-        }
-        if cand_len == 0 {
-            break;
-        }
-
-        let mut outc: [Option<(PageHandle, ReclaimOutcome)>; BATCH] = [None; BATCH];
-        for (slot, out) in cand.iter().zip(outc.iter_mut()) {
-            let Some((handle, phys, flags, reclaim_fn, locked)) = *slot else {
-                continue;
-            };
-            let outcome = if locked {
-                ReclaimOutcome::Locked
-            } else {
-                reclaim_fn(phys)
-            };
-            if outcome == ReclaimOutcome::DeferToPager {
-                // No rmap side-table exists for this seam, so the
-                // frame cannot be freed and the owner cannot be
-                // handed the slot. Discard a minted slot instead of
-                // leaking the pager's backing copy; the page stays
-                // tracked and a later sweep retries. Live eviction
-                // with ownership transfer is the `crate::swap`
-                // AddressSpace executor, not this per-phys seam.
-                if let Ok(slot) = crate::pager::page_out_via_installed(phys, flags) {
-                    crate::pager::discard_via_installed(slot);
-                }
-            }
-            *out = Some((handle, outcome));
-        }
-
-        let mut batch_freed = 0usize;
-        {
-            let mut state = shard(node).lock();
-            for out in outc.iter() {
-                let Some((handle, outcome)) = *out else {
-                    continue;
-                };
-                state.reclaim_attempts = state.reclaim_attempts.wrapping_add(1);
-                state.inflight = state.inflight.saturating_sub(1);
-                let Some(idx) = state.find(handle) else {
-                    continue; // slot gone: never re-queue a phantom
-                };
-                let flags = state.slots[idx].entry.expect("find checked").flags;
-                let pending_unregister = flags.contains(PageFlags::PENDING_UNREGISTER);
-                let accessed_during = flags.contains(PageFlags::ACCESSED);
-                if outcome == ReclaimOutcome::Freed {
-                    state.reclaim_count = state.reclaim_count.wrapping_add(1);
-                    batch_freed += 1;
-                }
-                if pending_unregister || outcome == ReclaimOutcome::Freed {
-                    state.slots[idx].entry = None;
-                    if let Some(pos) = state.active.iter().position(|h| *h == handle) {
-                        state.active.remove(pos);
-                    }
-                    if let Some(pos) = state.inactive.iter().position(|h| *h == handle) {
-                        state.inactive.remove(pos);
-                    }
-                    continue;
-                }
-                let mut flags = flags
-                    .without(PageFlags::RECLAIMING)
-                    .without(PageFlags::PENDING_UNREGISTER);
-                flags = match outcome {
-                    ReclaimOutcome::Dirty => flags.union(PageFlags::DIRTY),
-                    ReclaimOutcome::Locked => flags.union(PageFlags::LOCKED),
-                    _ => flags,
-                };
-                let entry = state.slots[idx].entry.as_mut().expect("find checked");
-                if accessed_during {
-                    entry.flags = flags
-                        .without(PageFlags::ACCESSED)
-                        .union(PageFlags::ON_ACTIVE);
-                    state.active.push_back(handle);
-                } else {
-                    entry.flags = flags.without(PageFlags::ON_ACTIVE);
-                    state.inactive.push_back(handle);
-                }
-            }
-        }
-        freed += batch_freed;
-        if batch_freed == 0 {
-            break; // survivors only: rotating them frees nothing
-        }
-    }
-    freed
-}
-
-/// Aggregate LRU statistics across all shards (one lock at a time).
-pub fn lru_stats() -> LruStats {
-    let mut total = LruStats::default();
-    for node in 0..MAX_LRU_SHARDS {
-        let s = shard(node).lock().stats();
-        total.active += s.active;
-        total.inactive += s.inactive;
-        total.total += s.total;
-        total.reclaim_count += s.reclaim_count;
-        total.reclaim_attempts += s.reclaim_attempts;
-        total.sweep_count += s.sweep_count;
-    }
-    total
-}
-
-/// LRU statistics for one node's shard.
-pub fn lru_stats_node(node: usize) -> LruStats {
-    if node >= MAX_LRU_SHARDS {
-        return LruStats::default();
-    }
-    shard(node).lock().stats()
-}
-
-/// Periodic-sweep entry point for sleep-pump registration.
-pub fn reclaim_sweep_pump() {
-    let _scope = crate::context::MemallocScope::reclaim();
-    let _ = reclaim_sweep();
-}
-
-// Test-only helper: wipe global state so each test starts clean.
-// Real boot path doesn't need this (state starts empty); tests
-// need it because they run in-process and share the static.
-#[cfg(test)]
-fn reset_for_test() {
-    __reset_lru_for_test();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use narf_kernel_test::{kernel_test_in, TestResult};
-
-    // The unit tests share the global shard statics, so we must
-    // serialise them. Kernel-tests run sequentially (the runner
-    // doesn't fork or parallelise), so a `reset_for_test()` at
-    // the top of each test is sufficient.
-
-    // ── Test handlers ────────────────────────────────────────
-
-    fn handler_always_freed(_phys: PhysAddr) -> ReclaimOutcome {
-        ReclaimOutcome::Freed
-    }
-    fn handler_always_dirty(_phys: PhysAddr) -> ReclaimOutcome {
-        ReclaimOutcome::Dirty
-    }
-    fn handler_always_locked(_phys: PhysAddr) -> ReclaimOutcome {
-        ReclaimOutcome::Locked
-    }
-
-    fn mk_entry(phys_raw: u64, reclaim_fn: ReclaimFn) -> PageEntry {
-        PageEntry::new(PhysAddr::new(phys_raw), reclaim_fn).with_node(0)
-    }
-
-    // ── 1. register / unregister round-trip ──────────────────
-
-    fn smoke_reclaim_register_unregister_roundtrip() -> TestResult {
-        reset_for_test();
-        let stats_before = lru_stats();
-        if stats_before.total != 0 {
-            return TestResult::Fail("state not clean before test");
-        }
-
-        let h = register_page(mk_entry(0x1000, handler_always_freed));
-        let stats_after = lru_stats();
-        if stats_after.total != 1 || stats_after.inactive != 1 || stats_after.active != 0 {
-            return TestResult::Fail("register_page did not land page on inactive");
-        }
-        if h == PageHandle::NONE {
-            return TestResult::Fail("register_page returned NONE handle");
-        }
-
-        unregister_page(h);
-        let stats_final = lru_stats();
-        if stats_final.total != 0 || stats_final.inactive != 0 {
-            return TestResult::Fail("unregister_page didn't drop the page");
-        }
-
-        // Idempotent re-call of unregister is safe.
-        unregister_page(h);
-
-        reset_for_test();
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "memory/reclaim",
-        smoke_reclaim_register_unregister_roundtrip
-    );
-
-    // ── 2. mark_accessed moves inactive → active ─────────────
-
-    fn smoke_reclaim_mark_accessed_promotes() -> TestResult {
-        reset_for_test();
-        let h = register_page(mk_entry(0x2000, handler_always_freed));
-        let before = lru_stats();
-        if before.inactive != 1 || before.active != 0 {
-            return TestResult::Fail("setup: page not on inactive");
-        }
-
-        mark_accessed(h);
-        let after = lru_stats();
-        if after.active != 1 || after.inactive != 0 {
-            return TestResult::Fail("mark_accessed did not promote to active");
-        }
-
-        reset_for_test();
-        TestResult::Pass
-    }
-    kernel_test_in!("memory/reclaim", smoke_reclaim_mark_accessed_promotes);
-
-    // ── 3. sweep ages pages + demotes idle active ────────────
-
-    fn smoke_reclaim_sweep_ages_and_demotes() -> TestResult {
-        reset_for_test();
-        let h = register_page(mk_entry(0x3000, handler_always_freed));
-        mark_accessed(h);
-        // Page now on active with age = INITIAL_AGE and ACCESSED set.
-
-        // First sweep clears the ACCESSED bit + refreshes age (so
-        // age stays high after first sweep).
-        let _ = reclaim_sweep();
-        let s1 = lru_stats();
-        if s1.active != 1 || s1.inactive != 0 {
-            return TestResult::Fail("page demoted too early — first sweep");
-        }
-
-        // Subsequent sweeps without re-access decrement age once
-        // ACCESSED is clear; after INITIAL_AGE further sweeps the
-        // page should be on inactive.
-        for _ in 0..(INITIAL_AGE as usize + 1) {
-            let _ = reclaim_sweep();
-        }
-        let s2 = lru_stats();
-        if s2.inactive != 1 || s2.active != 0 {
-            return TestResult::Fail("idle page never demoted to inactive");
-        }
-        if s2.sweep_count == 0 {
-            return TestResult::Fail("sweep_count not incremented");
-        }
-
-        unregister_page(h);
-        reset_for_test();
-        TestResult::Pass
-    }
-    kernel_test_in!("memory/reclaim", smoke_reclaim_sweep_ages_and_demotes);
-
-    // ── 4. reclaim_target_pages frees up to n clean pages ────
-
-    fn smoke_reclaim_target_pages_frees_n() -> TestResult {
-        reset_for_test();
-        // Register 5 always-freed pages — they all land on inactive.
-        for i in 0..5 {
-            let _ = register_page(mk_entry(0x10_0000 + i * 0x1000, handler_always_freed));
-        }
-        if lru_stats().inactive != 5 {
-            return TestResult::Fail("setup: expected 5 inactive pages");
-        }
-
-        // Ask for 3 — should get exactly 3.
-        let freed = reclaim_target_pages(3);
-        if freed != 3 {
-            return TestResult::Fail("reclaim_target_pages did not return n");
-        }
-        let after = lru_stats();
-        if after.total != 2 || after.inactive != 2 {
-            return TestResult::Fail("freed pages still tracked");
-        }
-        if after.reclaim_count != 3 {
-            return TestResult::Fail("reclaim_count not incremented correctly");
-        }
-
-        // Ask for many more than remain — should cap at remaining.
-        let freed2 = reclaim_target_pages(100);
-        if freed2 != 2 {
-            return TestResult::Fail("reclaim did not cap at available");
-        }
-        if lru_stats().total != 0 {
-            return TestResult::Fail("not all pages cleared");
-        }
-
-        // Zero is a no-op.
-        if reclaim_target_pages(0) != 0 {
-            return TestResult::Fail("reclaim(0) should be a no-op");
-        }
-
-        reset_for_test();
-        TestResult::Pass
-    }
-    kernel_test_in!("memory/reclaim", smoke_reclaim_target_pages_frees_n);
-
-    // ── 5. Dirty + Locked outcomes leave pages tracked ───────
-
-    fn smoke_reclaim_dirty_locked_outcomes() -> TestResult {
-        reset_for_test();
-        let h_dirty = register_page(mk_entry(0x20_0000, handler_always_dirty));
-        let h_locked = register_page(mk_entry(0x20_1000, handler_always_locked));
-        let h_freed = register_page(mk_entry(0x20_2000, handler_always_freed));
-
-        let freed = reclaim_target_pages(3);
-        if freed != 1 {
-            return TestResult::Fail("expected exactly 1 page actually freed");
-        }
-        let stats = lru_stats();
-        // The two non-Freed pages should still be tracked.
-        if stats.total != 2 {
-            return TestResult::Fail("dirty/locked pages were dropped");
-        }
-        // reclaim_attempts should reflect all three calls.
-        if stats.reclaim_attempts < 3 {
-            return TestResult::Fail("reclaim_attempts undercounted");
-        }
-        if stats.reclaim_count != 1 {
-            return TestResult::Fail("reclaim_count over/undercounted");
-        }
-
-        // Confirm the dirty page is flagged DIRTY now. We can't
-        // peek at internal slots from outside, so the indirect
-        // assertion is: the page is still on `inactive`.
-        if stats.inactive != 2 {
-            return TestResult::Fail("retained pages not on inactive");
-        }
-
-        unregister_page(h_dirty);
-        unregister_page(h_locked);
-        // h_freed was already dropped, unregister is a no-op.
-        unregister_page(h_freed);
-
-        reset_for_test();
-        TestResult::Pass
-    }
-    kernel_test_in!("memory/reclaim", smoke_reclaim_dirty_locked_outcomes);
-
-    // ── 6. Stats counters move monotonically ─────────────────
-
-    fn smoke_reclaim_stats_counters_track_activity() -> TestResult {
-        reset_for_test();
-        let s0 = lru_stats();
-        if s0.reclaim_count != 0 || s0.reclaim_attempts != 0 || s0.sweep_count != 0 {
-            return TestResult::Fail("counters not zero after reset");
-        }
-
-        // Run a sweep — sweep_count ticks even with no pages.
-        let _ = reclaim_sweep();
-        let _ = reclaim_sweep();
-        let s1 = lru_stats();
-        if s1.sweep_count != 2 {
-            return TestResult::Fail("sweep_count did not advance");
-        }
-
-        // Register one freed-able page, reclaim it, both counters
-        // should bump.
-        let _ = register_page(mk_entry(0x30_0000, handler_always_freed));
-        let freed = reclaim_target_pages(1);
-        if freed != 1 {
-            return TestResult::Fail("reclaim of single page failed");
-        }
-        let s2 = lru_stats();
-        if s2.reclaim_attempts != 1 {
-            return TestResult::Fail("reclaim_attempts did not bump");
-        }
-        if s2.reclaim_count != 1 {
-            return TestResult::Fail("reclaim_count did not bump");
-        }
-
-        // pump variant runs cleanly + still ticks sweep_count.
-        reclaim_sweep_pump();
-        let s3 = lru_stats();
-        if s3.sweep_count != s2.sweep_count + 1 {
-            return TestResult::Fail("reclaim_sweep_pump did not delegate");
-        }
-
-        reset_for_test();
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "memory/reclaim",
-        smoke_reclaim_stats_counters_track_activity
-    );
-
-    // ── 7. Bonus: mark_accessed on an inactive page during scan ─
-
-    fn smoke_reclaim_promote_back_via_sweep() -> TestResult {
-        reset_for_test();
-        let h = register_page(mk_entry(0x40_0000, handler_always_freed));
-        // Page is on inactive. Mark accessed manually (simulating
-        // the PTE-A push path) — that promotes immediately. To
-        // exercise the sweep's promotion logic instead, we'd want
-        // to set the ACCESSED bit without going through
-        // mark_accessed. Since the API doesn't expose that, the
-        // best we can do here is verify the round-trip in the
-        // other direction: a page on inactive that gets
-        // mark_accessed lands on active, then a long idle run
-        // demotes it again.
-        mark_accessed(h);
-        if lru_stats().active != 1 {
-            return TestResult::Fail("mark_accessed didn't promote");
-        }
-
-        // Idle for many sweeps — should land back on inactive.
-        for _ in 0..(INITIAL_AGE as usize + 2) {
-            let _ = reclaim_sweep();
-        }
-        if lru_stats().inactive != 1 {
-            return TestResult::Fail("page didn't return to inactive after idle");
-        }
-
-        // Now reclaim works again.
-        let freed = reclaim_target_pages(1);
-        if freed != 1 {
-            return TestResult::Fail("inactive page not reclaimed");
-        }
-
-        reset_for_test();
-        TestResult::Pass
-    }
-    kernel_test_in!("memory/reclaim", smoke_reclaim_promote_back_via_sweep);
-}
-
-/// Parallel-kswapd partition/knob/goal fixtures (slice D, #3822).
-mod parallel_kswapd_tests {
-    use super::{
-        clamp_kswapd_threads, kswapd_bucket_owner, kswapd_claim_goal, kswapd_finish_claim,
-        kswapd_goal_drained, kswapd_goal_freed, kswapd_hash_bucket, kswapd_partition_target,
-        kswapd_publish_goal, kswapd_threads_configured, kswapd_threads_effective,
-        kswapd_worker_owns_addr, parse_kswapd_threads, set_kswapd_threads_per_node,
-        KSWAPD_HASH_BUCKETS, KSWAPD_THREADS_DEFAULT_CAP, KSWAPD_THREADS_MAX,
-    };
-    use narf_kernel_test::{kernel_test_in, TestResult};
-
-    fn smoke_kswapd_partition_disjoint_coverage() -> TestResult {
-        // Every bucket has exactly one owner for every worker count,
-        // ranges balanced to +-1 bucket.
-        for workers in 1..=KSWAPD_THREADS_MAX {
-            let mut counts = [0usize; KSWAPD_THREADS_MAX];
-            for bucket in 0..KSWAPD_HASH_BUCKETS {
-                let owner = kswapd_bucket_owner(bucket, workers);
-                if owner >= workers {
-                    return TestResult::Fail("bucket owner out of range");
-                }
-                counts[owner] += 1;
-            }
-            let (min, max) = (
-                *counts[..workers].iter().min().unwrap(),
-                *counts[..workers].iter().max().unwrap(),
-            );
-            if max - min > 1 || counts[..workers].iter().sum::<usize>() != KSWAPD_HASH_BUCKETS {
-                return TestResult::Fail("bucket ranges unbalanced or incomplete");
-            }
-            // Address-level: exactly one owner per address, including
-            // power-of-two strides that would alias under pfn%workers.
-            for i in 0..4096u64 {
-                for addr in [i << 12, (i << 21) + 0x1000, i.wrapping_mul(0x10_0000)] {
-                    let owners = (0..workers)
-                        .filter(|w| kswapd_worker_owns_addr(addr, *w, workers))
-                        .count();
-                    if owners != 1 {
-                        return TestResult::Fail("address must have exactly one owner");
-                    }
-                }
-            }
-        }
-        // Stride spread: 256 pages at 2MiB stride must not pile
-        // onto a few buckets (the `pfn % workers` failure mode).
-        // A uniform hash of 256 pages into 256 buckets hits only
-        // ~162 distinct buckets in expectation, so distinct-count
-        // alone cannot demand near-256; the pile-up bound is the
-        // real invariant (actual: 149 distinct, max load 2).
-        let mut loads = [0usize; KSWAPD_HASH_BUCKETS];
-        for i in 0..256u64 {
-            loads[kswapd_hash_bucket(i << 21)] += 1;
-        }
-        if loads.iter().filter(|load| **load > 0).count() < KSWAPD_HASH_BUCKETS / 2
-            || loads.iter().max().copied().unwrap_or(0) > 4
-        {
-            return TestResult::Fail("fibonacci hash must spread strided pages");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("memory/reclaim", smoke_kswapd_partition_disjoint_coverage);
-
-    fn smoke_kswapd_knob_parse_clamp_effective() -> TestResult {
-        if parse_kswapd_threads("4") != Some(4)
-            || parse_kswapd_threads("0") != Some(0)
-            || parse_kswapd_threads(" 8 ") != Some(8)
-            || parse_kswapd_threads("").is_some()
-            || parse_kswapd_threads("-1").is_some()
-            || parse_kswapd_threads("4x").is_some()
-        {
-            return TestResult::Fail("knob parse");
-        }
-        if clamp_kswapd_threads(0) != 0
-            || clamp_kswapd_threads(1) != 1
-            || clamp_kswapd_threads(999) != KSWAPD_THREADS_MAX
-        {
-            return TestResult::Fail("knob clamp");
-        }
-        let saved = kswapd_threads_configured();
-        let result = (|| {
-            set_kswapd_threads_per_node(0);
-            if kswapd_threads_effective(1) != 1
-                || kswapd_threads_effective(4) != 4
-                || kswapd_threads_effective(64) != KSWAPD_THREADS_DEFAULT_CAP
-                || kswapd_threads_effective(0) != 1
-            {
-                return TestResult::Fail("automatic effective count");
-            }
-            set_kswapd_threads_per_node(999);
-            if kswapd_threads_configured() != KSWAPD_THREADS_MAX
-                || kswapd_threads_effective(2) != KSWAPD_THREADS_MAX
-            {
-                return TestResult::Fail("explicit clamp readback");
-            }
-            set_kswapd_threads_per_node(3);
-            if kswapd_threads_effective(64) != 3 {
-                return TestResult::Fail("explicit effective count");
-            }
-            TestResult::Pass
-        })();
-        set_kswapd_threads_per_node(saved);
-        result
-    }
-    kernel_test_in!("memory/reclaim", smoke_kswapd_knob_parse_clamp_effective);
-
-    fn smoke_kswapd_goal_claims_exact() -> TestResult {
-        // Partition shares sum exactly for awkward totals.
-        for total in [0usize, 1, 7, 100, 4097] {
-            for workers in 1..=KSWAPD_THREADS_MAX {
-                let sum: usize = (0..workers)
-                    .map(|w| kswapd_partition_target(total, w, workers))
-                    .sum();
-                if sum != total {
-                    return TestResult::Fail("partition shares must sum to total");
-                }
-            }
-        }
-        // Dynamic claims: simulated workers drain a goal exactly,
-        // never overshoot, barrier only after all finishes. The
-        // goal exceeds the initial claims' total want (1548), so
-        // every initial claim is granted in full and the dynamic
-        // loop below really runs; finishing a zero grant would
-        // finish a claim that was never made.
-        let node = crate::frame::MAX_NUMA_NODES - 1;
-        kswapd_publish_goal(node, 2000, 8);
-        let mut granted = 0usize;
-        let mut claims = [0usize; 8];
-        for (i, claim) in claims.iter_mut().enumerate() {
-            *claim = kswapd_claim_goal(node, 64 + i * 37);
-            if *claim != 64 + i * 37 {
-                return TestResult::Fail("initial claim not granted in full");
-            }
-            granted += *claim;
-        }
-        while granted < 2000 {
-            let g = kswapd_claim_goal(node, 128);
-            if g == 0 {
-                return TestResult::Fail("goal stranded before drain");
-            }
-            granted += g;
-            kswapd_finish_claim(node, g);
-        }
-        if granted != 2000 || kswapd_claim_goal(node, 1) != 0 {
-            return TestResult::Fail("claims must grant exactly the goal");
-        }
-        if kswapd_goal_drained(node) {
-            return TestResult::Fail("barrier before finishes");
-        }
-        for claim in claims {
-            kswapd_finish_claim(node, claim);
-        }
-        if !kswapd_goal_drained(node) || kswapd_goal_freed(node) != 2000 {
-            return TestResult::Fail("drained goal accounting");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("memory/reclaim", smoke_kswapd_goal_claims_exact);
 }
 
 /// Per-node kswapd scoping core: a node outside the online mask has no
@@ -5319,8 +3389,3 @@ pub mod scoped_reclaim {
         }
     }
 }
-
-fn smoke_lru_shard_can_grow_under_its_lock() -> narf_kernel_test::TestResult {
-    crate::tcb_arena::grows_under(|| shard(0).lock())
-}
-narf_kernel_test::kernel_test_in!("memory/tcb_arena", smoke_lru_shard_can_grow_under_its_lock);

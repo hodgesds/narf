@@ -59,6 +59,7 @@ use crate::tcp::core::{
     self, accept, close, handle_segment, listen, lookup_tcb, recv, send, shutdown, tick_retransmit,
 };
 use crate::tcp::state_machine::{Shutdown, TcpState};
+use crate::tcp::tw;
 use crate::udp_sock::{
     deliver as udp_deliver, udp_bind, udp_close, udp_recv, SocketAddrV4, UdpOptions,
 };
@@ -90,6 +91,9 @@ fn drain_captured() -> Vec<Vec<u8>> {
 // interfere with each other. Mirrors the per-test `__reset_*` calls
 // scattered through tests.rs.
 
+/// The MAC of the device that [`full_reset`] makes.
+const NIC_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x05];
+
 fn full_reset(iface_name: &'static str, local_ip: [u8; 4], gateway: [u8; 4]) {
     core::__reset_for_test();
     route::__reset_for_test();
@@ -111,14 +115,12 @@ fn full_reset(iface_name: &'static str, local_ip: [u8; 4], gateway: [u8; 4]) {
     // rate-limit this test's first redirect (the aarch64-only
     // `smoke_ipv4_forward_sends_redirect_and_still_forwards` failure).
     crate::ip_forward::__reset_redirect_log_for_test();
+    // So can a sender have had enough of errors in the case before.
+    crate::icmp_limit::__reset_for_test();
     TX_CAPTURE.lock().clear();
 
     // Register the synthetic NIC — `SendFn` captures frames.
-    iface::register(
-        iface_name,
-        [0x02, 0x00, 0x00, 0x00, 0x00, 0x05],
-        capture_send,
-    );
+    iface::register(iface_name, NIC_MAC, capture_send);
     // A device registers down (Linux `register_netdevice`); bring it up
     // as `ip link set dev <iface> up` would — a down egress forwards nothing.
     iface::set_link_state(iface_name, true);
@@ -219,7 +221,7 @@ fn build_tcp_frame(spec: TcpFrameSpec<'_>) -> Vec<u8> {
     frame
 }
 
-/// Build a minimal Ethernet + IPv4 + UDP frame.
+/// Build a minimal Ethernet + IPv4 + UDP frame, for [`NIC_MAC`].
 fn build_udp_frame(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
@@ -231,7 +233,7 @@ fn build_udp_frame(
     let ip_total = IPV4_HDR_LEN + udp_len;
     let total = ETH_HDR_LEN + ip_total;
     let mut frame = vec![0u8; total];
-    write_eth_header(&mut frame, [0xFF; 6], [0x02; 6], ETHERTYPE_IPV4);
+    write_eth_header(&mut frame, NIC_MAC, [0x02; 6], ETHERTYPE_IPV4);
     write_ipv4_header(
         &mut frame[ETH_HDR_LEN..],
         ip_total as u16,
@@ -467,7 +469,12 @@ fn smoke_e2e_udp_send_recv_loopback() -> TestResult {
         [127, 0, 0, 1], // src IP
         SERVER_IP,
         &seg,
-        crate::udp_sock::RxIpMeta { ttl: 64, tos: 0 },
+        crate::udp_sock::RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
 
     let mut buf = vec![0u8; 64];
@@ -655,7 +662,7 @@ fn smoke_e2e_routing_and_arp_resolution() -> TestResult {
             return TestResult::Fail("route_lookup(8.8.8.8) returned None — default route missing")
         }
     };
-    if route.nexthop.0 != GW {
+    if route.nexthop.v4() != Some(GW) {
         return TestResult::Fail("nexthop is not the configured gateway");
     }
 
@@ -1057,31 +1064,20 @@ fn smoke_e2e_tcp_time_wait_after_close() -> TestResult {
     let _ = drain_captured();
 
     // ── Verify TIME_WAIT ──
-    {
-        let arc = match lookup_tcb(server_id) {
-            Some(a) => a,
-            None => return TestResult::Fail("server TCB gone before TIME_WAIT check"),
-        };
-        let t = arc.lock();
-        if t.state != TcpState::TimeWait {
-            return TestResult::Fail("server not in TIME_WAIT after FIN exchange");
-        }
+    match tw::__of(server_id) {
+        Some((TcpState::TimeWait, ..)) => {}
+        _ => return TestResult::Fail("server not in TIME_WAIT after FIN exchange"),
     }
 
-    // ── Drive 2*MSL expiry: set time_wait_deadline_cycles = 1 ──
-    {
-        let arc = lookup_tcb(server_id).unwrap();
-        let mut t = arc.lock();
-        t.time_wait_deadline_cycles = 1; // already expired
-    }
-    {
-        let arc = lookup_tcb(server_id).unwrap();
-        tick_retransmit(&arc);
+    // ── 2*MSL pass ──
+    if tw::__age(server_id, 60_000) {
+        return TestResult::Fail("TIME_WAIT goes on after 2*MSL");
     }
 
-    // TCB should be removed from the table.
+    // The socket has what is left of the TCB until it is closed.
+    let _ = close(server_id);
     if lookup_tcb(server_id).is_some() {
-        return TestResult::Fail("TCB still present after 2*MSL expiry");
+        return TestResult::Fail("TCB still present after its socket was closed");
     }
 
     let _ = close(listen_id);
@@ -1129,7 +1125,12 @@ fn smoke_e2e_udp_reuseport_load_balance() -> TestResult {
             [10, 0, 0, 1],
             [0, 0, 0, 0],
             &seg,
-            crate::udp_sock::RxIpMeta { ttl: 64, tos: 0 },
+            crate::udp_sock::RxIpMeta {
+                ttl: 64,
+                tos: 0,
+                options: Default::default(),
+                sum: Default::default(),
+            },
         );
     }
 
@@ -1832,7 +1833,7 @@ kernel_test_in!("net/e2e", smoke_wave47_arp_request_routes_via_for_dst);
 // pings kept answering. The procfs-side smoke only proved write-then-read,
 // which is true of any unenforced knob. These cases assert at the datapath
 // instead — a reply frame is or is not emitted — so they fail if the checks
-// in `handle_echo_request` are removed.
+// in `icmp_reply` are removed.
 //
 // Linux refs: `icmp_echo()` and `icmp_rcv()` in net/ipv4/icmp.c.
 
@@ -1855,11 +1856,11 @@ fn icmp_echo_request_body(id: u16, seq: u16) -> Vec<u8> {
     b
 }
 
-/// Build an Ethernet + IPv4 + ICMP frame carrying `icmp_body`.
+/// Build an Ethernet + IPv4 + ICMP frame carrying `icmp_body`, for [`NIC_MAC`].
 fn build_icmp_frame(src_ip: [u8; 4], dst_ip: [u8; 4], icmp_body: &[u8]) -> Vec<u8> {
     let ip_total = IPV4_HDR_LEN + icmp_body.len();
     let mut frame = vec![0u8; ETH_HDR_LEN + ip_total];
-    write_eth_header(&mut frame, [0xFF; 6], [0x02; 6], ETHERTYPE_IPV4);
+    write_eth_header(&mut frame, NIC_MAC, [0x02; 6], ETHERTYPE_IPV4);
     write_ipv4_header(
         &mut frame[ETH_HDR_LEN..],
         ip_total as u16,
@@ -1909,14 +1910,15 @@ kernel_test_in!("net/icmp", smoke_icmp_echo_answered_by_default);
 
 // net.ipv4.icmp_echo_ignore_all = 1 → no reply.
 fn smoke_icmp_echo_ignore_all_suppresses_reply() -> TestResult {
+    use narf_lib::sysctl::ipv4_net::{self, NetKey};
     full_reset(ICMP_IFACE, ICMP_LOCAL_IP, ICMP_GW);
     narf_lib::sysctl::ipv4::__reset_for_test();
 
-    narf_lib::sysctl::ipv4::ICMP_ECHO_IGNORE_ALL.store(1, Ordering::Relaxed);
+    ipv4_net::set(0, NetKey::IcmpEchoIgnoreAll, 1);
     let answered_when_ignoring = echo_request_answered(ICMP_LOCAL_IP, 2);
 
     // And the knob is not a one-way latch: clearing it restores replies.
-    narf_lib::sysctl::ipv4::ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
+    ipv4_net::set(0, NetKey::IcmpEchoIgnoreAll, 0);
     let answered_after_clear = echo_request_answered(ICMP_LOCAL_IP, 3);
 
     narf_lib::sysctl::ipv4::__reset_for_test();
@@ -1935,6 +1937,7 @@ kernel_test_in!("net/icmp", smoke_icmp_echo_ignore_all_suppresses_reply);
 // broadcast must go unanswered on a freshly-booted stack — this is the
 // Smurf-amplification guard. Setting it to 0 opts back in.
 fn smoke_icmp_echo_ignore_broadcasts_suppresses_directed_broadcast() -> TestResult {
+    use narf_lib::sysctl::ipv4_net::{self, NetKey};
     full_reset(ICMP_IFACE, ICMP_LOCAL_IP, ICMP_GW);
     narf_lib::sysctl::ipv4::__reset_for_test();
 
@@ -1945,7 +1948,7 @@ fn smoke_icmp_echo_ignore_broadcasts_suppresses_directed_broadcast() -> TestResu
     // Unicast is unaffected by this knob.
     let unicast_default = echo_request_answered(ICMP_LOCAL_IP, 7);
 
-    narf_lib::sysctl::ipv4::ICMP_ECHO_IGNORE_BROADCASTS.store(0, Ordering::Relaxed);
+    ipv4_net::set(0, NetKey::IcmpEchoIgnoreBroadcasts, 0);
     let bcast_opted_in = echo_request_answered(ICMP_BCAST, 8);
 
     narf_lib::sysctl::ipv4::__reset_for_test();
@@ -2041,6 +2044,11 @@ fn smoke_rx_tcp_and_ip_bad_checksum_dropped() -> TestResult {
 
     // Bad TCP checksum: dropped before the listener sees it.
     let tcp_errs = TCP_CSUM_ERRORS.load(Relaxed);
+    let snmp = || {
+        use narf_lib::sysctl::{tcp::INITIAL, tcp_mib::TcpMib};
+        [TcpMib::InSegs, TcpMib::InCsumErrors, TcpMib::InErrs].map(|c| INITIAL.mib.get(c))
+    };
+    let [segs, csum_errs, errs] = snmp();
     let mut bad_tcp = csum_syn(PORT);
     bad_tcp[tcp_off + 16] ^= 0x5a;
     crate::tcp_stack::rx_handler(CSUM_IFACE, &mut bad_tcp);
@@ -2049,6 +2057,9 @@ fn smoke_rx_tcp_and_ip_bad_checksum_dropped() -> TestResult {
     }
     if TCP_CSUM_ERRORS.load(Relaxed) != tcp_errs + 1 {
         return TestResult::Fail("a bad TCP checksum was not counted");
+    }
+    if snmp() != [segs + 1, csum_errs + 1, errs + 1] {
+        return TestResult::Fail("a bad TCP checksum is not in /proc/net/snmp");
     }
 
     // Bad IPv4 header checksum: dropped before any L4 processing.
@@ -2119,8 +2130,6 @@ fn smoke_rx_gro_path_still_drops_bad_checksum() -> TestResult {
 kernel_test_in!("net/e2e", smoke_rx_gro_path_still_drops_bad_checksum);
 
 fn smoke_rx_udp_bad_checksum_dropped() -> TestResult {
-    use crate::tcp_stack::rx_csum::UDP_CSUM_ERRORS;
-    use ::core::sync::atomic::Ordering::Relaxed;
     const PORT: u16 = 17801;
     full_reset(CSUM_IFACE, CSUM_LOCAL_IP, CSUM_LOCAL_IP);
     // The frames come from the interface's own address.
@@ -2162,7 +2171,7 @@ fn smoke_rx_udp_bad_checksum_dropped() -> TestResult {
         Err(e) => return TestResult::Fail(e),
     }
     // A wrong nonzero checksum: dropped and counted.
-    let errs = UDP_CSUM_ERRORS.load(Relaxed);
+    let before = crate::udp_rx::mib_in(0);
     let mut bad = with_checksum();
     let last = bad.len() - 1;
     bad[last] ^= 0x5a;
@@ -2171,8 +2180,19 @@ fn smoke_rx_udp_bad_checksum_dropped() -> TestResult {
         Ok(true) => return TestResult::Fail("a UDP datagram with a bad checksum was delivered"),
         Err(e) => return TestResult::Fail(e),
     }
-    if UDP_CSUM_ERRORS.load(Relaxed) != errs + 1 {
-        return TestResult::Fail("a bad UDP checksum was not counted");
+    // One that says it is longer than it is: InErrors alone.
+    let mut short = with_checksum();
+    let len = (short.len() - udp_off + 1) as u16;
+    short[udp_off + 4..udp_off + 6].copy_from_slice(&len.to_be_bytes());
+    match deliver(&mut short) {
+        Ok(false) => {}
+        Ok(true) => return TestResult::Fail("a UDP datagram that is cut short was delivered"),
+        Err(e) => return TestResult::Fail(e),
+    }
+    let after = crate::udp_rx::mib_in(0);
+    if after.in_csum_errors != before.in_csum_errors + 1 || after.in_errors != before.in_errors + 2
+    {
+        return TestResult::Fail("InCsumErrors and InErrors of UDP do not count what is refused");
     }
     TestResult::Pass
 }
@@ -2238,11 +2258,20 @@ fn smoke_ipv4_broadcast_still_delivered_locally() -> TestResult {
         Ok(v) => v,
         Err(e) => return TestResult::Fail(e),
     };
-    let multicast = match udp_frame_delivered([224, 0, 0, 251], 17705) {
-        Ok(v) => v,
-        Err(e) => return TestResult::Fail(e),
+    // A group is for this host only while the device is in it.
+    const GROUP: [u8; 4] = [224, 0, 0, 251];
+    let not_joined = udp_frame_delivered(GROUP, 17705);
+    let _ = crate::igmp::join(0, RT_IFACE, &GROUP, crate::igmp::Mode::Exclude);
+    let joined = udp_frame_delivered(GROUP, 17706);
+    let _ = crate::igmp::leave(0, RT_IFACE, &GROUP);
+    let (not_joined, multicast) = match (not_joined, joined) {
+        (Ok(not_joined), Ok(joined)) => (not_joined, joined),
+        (Err(e), _) | (_, Err(e)) => return TestResult::Fail(e),
     };
 
+    if not_joined {
+        return TestResult::Fail("a datagram for a group that the device is not in was delivered");
+    }
     if !limited {
         return TestResult::Fail("255.255.255.255 datagram dropped");
     }
@@ -2277,7 +2306,7 @@ fn smoke_ipv4_dhcp_reply_survives_routing_decision() -> TestResult {
 kernel_test_in!("net/e2e", smoke_ipv4_dhcp_reply_survives_routing_decision);
 
 // ICMP echo for an address we do not own must go unanswered. Before the
-// routing decision existed, `handle_echo_request` replied to any echo request
+// routing decision existed, the stack replied to any echo request
 // that reached it, sourcing the reply from the interface's own address.
 fn smoke_icmp_echo_foreign_destination_not_answered() -> TestResult {
     full_reset(ICMP_IFACE, ICMP_LOCAL_IP, ICMP_GW);
@@ -2423,6 +2452,83 @@ kernel_test_in!(
     "net/e2e",
     smoke_ipv4_forward_enabled_routes_and_decrements_ttl
 );
+
+/// `ip_finish_output_gso`: a packet that GRO made of three segments leaves as
+/// three, none longer than those that came, or whole by a device that cuts it.
+fn smoke_ipv4_forward_cuts_what_gro_merged() -> TestResult {
+    full_reset(RT_IFACE, RT_LOCAL_IP, RT_GW);
+    make_router();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    narf_lib::sysctl::ipv4::set_all_forwarding(true);
+
+    let payload: Vec<u8> = (0..2500u32).map(|n| (n / 7) as u8).collect();
+    let mut merged = build_tcp_frame(TcpFrameSpec {
+        src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x63],
+        dst_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x05],
+        src_ip: FWD_SRC_IP,
+        dst_ip: RT_FOREIGN_IP,
+        src_port: 40001,
+        dst_port: 17801,
+        seq: 1000,
+        ack: 1,
+        flags: 0x18,
+        window: 1024,
+        payload: &payload,
+    });
+    let meta = crate::RxMeta {
+        csum_l4: true,
+        gro_segs: 3,
+        ..crate::RxMeta::default()
+    };
+    let mut again = merged.clone();
+    drain_captured();
+    crate::tcp_stack::rx_handler_meta(None, RT_IFACE, &mut merged, &meta, None, false);
+    let out = captured_forwarded();
+    let cuts = crate::OffloadCapabilities {
+        tx_checksum: true,
+        max_tso_bytes: 65_549,
+        ..Default::default()
+    };
+    crate::iface::set_offloads(RT_IFACE, cuts);
+    crate::tcp_stack::rx_handler_meta(None, RT_IFACE, &mut again, &meta, None, false);
+    let whole = captured_forwarded();
+    crate::iface::set_offloads(RT_IFACE, Default::default());
+
+    narf_lib::sysctl::ipv4::__reset_for_test();
+
+    if out.len() != 3 {
+        return TestResult::Fail("the merged packet did not leave as three");
+    }
+    let mut sent = Vec::new();
+    for packet in &out {
+        let (ip, tcp) = packet.split_at(IPV4_HDR_LEN);
+        let seq = 1000 + sent.len() as u32;
+        if ip_checksum(ip) != 0
+            || ipv4_pseudo_checksum(FWD_SRC_IP, RT_FOREIGN_IP, tcp) != 0
+            || tcp[4..8] != seq.to_be_bytes()
+        {
+            return TestResult::Fail("a segment's checksums or sequence number");
+        }
+        sent.extend_from_slice(&tcp[TCP_HDR_MIN..]);
+    }
+    if sent != payload {
+        return TestResult::Fail("the segments are not the payload");
+    }
+    let [whole] = whole.as_slice() else {
+        return TestResult::Fail("a device that cuts packets did not get one");
+    };
+    let (ip, tcp) = whole.split_at(IPV4_HDR_LEN);
+    let len = tcp.len() as u16;
+    let seed = crate::pkt_tcp::ipv4_tcp_pseudo_seed(FWD_SRC_IP, RT_FOREIGN_IP, len);
+    if ip_checksum(ip) != 0
+        || tcp[16..18] != seed.to_be_bytes()
+        || tcp[TCP_HDR_MIN..] != payload[..]
+    {
+        return TestResult::Fail("the long packet is not as its device expects it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/e2e", smoke_ipv4_forward_cuts_what_gro_merged);
 
 // A packet out of hops is answered with Time Exceeded rather than routed on.
 // This is both what makes traceroute work through the box and the bound that
@@ -2972,6 +3078,46 @@ kernel_test_in!(
     smoke_ipv4_redirect_offlink_suppressed_and_rate_limited
 );
 
+// With `shared_media` a sender without a gateway in between is told of a next hop that is
+// in another subnet of the device; without it, only of one in its own.
+fn smoke_ipv4_redirect_to_another_subnet_on_shared_media() -> TestResult {
+    use narf_lib::sysctl::ipv4_conf::{self as conf, Key, Target};
+    const OTHER_IP: [u8; 4] = [10, 0, 8, 15];
+    const OTHER_GW: [u8; 4] = [10, 0, 8, 2];
+    full_reset(RT_IFACE, RT_LOCAL_IP, RT_GW);
+    iface::add_addr(RT_IFACE, OTHER_IP, 24);
+    iface::set_gateway(RT_IFACE, OTHER_GW);
+    seed_transit_src();
+    narf_lib::sysctl::ipv4::set_all_forwarding(true);
+
+    let told = || {
+        crate::ip_forward::__reset_redirect_log_for_test();
+        inject_onlink(RT_FOREIGN_IP);
+        let sent = captured_ipv4();
+        sent.iter()
+            .any(|p| p[9] == IP_PROTO_ICMP && p[IPV4_HDR_LEN] == 5)
+    };
+    let shared = told();
+    let _ = conf::write(0, Target::All, Key::SharedMedia, 0);
+    let one_is_enough = told();
+    conf::set_device(RT_IFACE, Key::SharedMedia, 0);
+    let apart = told();
+
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    iface::del_addr(RT_IFACE, OTHER_IP, 24);
+    if !shared || !one_is_enough {
+        return TestResult::Fail("no redirect to a next hop on the shared medium");
+    }
+    if apart {
+        return TestResult::Fail("redirect to another subnet without shared_media");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/e2e",
+    smoke_ipv4_redirect_to_another_subnet_on_shared_media
+);
+
 // ── Off-link output resolves the gateway, not the destination ──────────────
 //
 // Linux `ip_neigh_for_gw()` (include/net/route.h) resolves the route's gateway
@@ -3218,7 +3364,7 @@ fn smoke_arp_reply_leaves_the_ingress_device() -> TestResult {
     {
         return TestResult::Fail("DAD probe reply is not from B's MAC to the prober");
     }
-    if arp_cache::lookup(B, [0; 4]).is_some() {
+    if arp_cache::lookup(B, [0u8; 4]).is_some() {
         return TestResult::Fail("a DAD probe taught the ARP cache a 0.0.0.0 neighbour");
     }
     TestResult::Pass
@@ -3653,7 +3799,7 @@ fn smoke_tcp_option_sysctls_suppress_syn_options() -> TestResult {
 
     // tcp_window_scaling = 0
     narf_lib::sysctl::ipv4::__reset_for_test();
-    narf_lib::sysctl::ipv4::TCP_WINDOW_SCALING.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.window_scaling.set(0);
     let no_ws = match syn_options_emitted(21002) {
         Some(p) => p,
         None => return TestResult::Fail("no SYN captured with tcp_window_scaling=0"),
@@ -3661,7 +3807,7 @@ fn smoke_tcp_option_sysctls_suppress_syn_options() -> TestResult {
 
     // tcp_sack = 0
     narf_lib::sysctl::ipv4::__reset_for_test();
-    narf_lib::sysctl::ipv4::TCP_SACK.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.sack.set(0);
     let no_sack = match syn_options_emitted(21003) {
         Some(p) => p,
         None => return TestResult::Fail("no SYN captured with tcp_sack=0"),
@@ -3669,7 +3815,7 @@ fn smoke_tcp_option_sysctls_suppress_syn_options() -> TestResult {
 
     // tcp_timestamps = 0
     narf_lib::sysctl::ipv4::__reset_for_test();
-    narf_lib::sysctl::ipv4::TCP_TIMESTAMPS.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.timestamps.set(0);
     let no_ts = match syn_options_emitted(21004) {
         Some(p) => p,
         None => return TestResult::Fail("no SYN captured with tcp_timestamps=0"),
@@ -3715,13 +3861,13 @@ fn smoke_tcp_option_sysctls_refuse_peer_offer() -> TestResult {
 
     narf_lib::sysctl::ipv4::__reset_for_test();
     let mut on = OptionsState::new();
-    on.negotiate(&offered, 7);
+    on.negotiate(&offered, 7, &narf_lib::sysctl::tcp::INITIAL);
 
-    narf_lib::sysctl::ipv4::TCP_WINDOW_SCALING.store(0, Ordering::Relaxed);
-    narf_lib::sysctl::ipv4::TCP_SACK.store(0, Ordering::Relaxed);
-    narf_lib::sysctl::ipv4::TCP_TIMESTAMPS.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.window_scaling.set(0);
+    narf_lib::sysctl::tcp::INITIAL.sack.set(0);
+    narf_lib::sysctl::tcp::INITIAL.timestamps.set(0);
     let mut off = OptionsState::new();
-    off.negotiate(&offered, 7);
+    off.negotiate(&offered, 7, &narf_lib::sysctl::tcp::INITIAL);
 
     narf_lib::sysctl::ipv4::__reset_for_test();
 
@@ -3759,7 +3905,7 @@ fn smoke_tcp_synack_echoes_only_offered_options() -> TestResult {
         ..Default::default()
     };
     let mut state = OptionsState::new();
-    state.negotiate(&bare, 7);
+    state.negotiate(&bare, 7, &narf_lib::sysctl::tcp::INITIAL);
     let policy = SynOptionPolicy::for_synack(&state);
 
     let opts = crate::tcp::options::encode_syn_options(1460, 7, 0x1111, 0, policy);
@@ -3851,7 +3997,7 @@ fn smoke_somaxconn_clamps_listen_backlog() -> TestResult {
     let untouched = backlog_of(small);
 
     // Lowering the knob lowers the ceiling.
-    narf_lib::sysctl::ipv4::SOMAXCONN.store(2, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.somaxconn.set(2);
     let tight = match core::listen(RT_LOCAL_IP, 22103, 9999) {
         Ok(id) => id,
         Err(_) => return TestResult::Fail("listen failed"),
@@ -3885,7 +4031,7 @@ fn default_via(iface: &str, gateway: [u8; 4], metric: u32) {
             addr: Ipv4Addr([0; 4]),
             prefix_len: 0,
         },
-        gateway: Some(Ipv4Addr(gateway)),
+        gateway: Some(gateway.into()),
         iface: alloc::string::String::from(iface),
         src_hint: None,
         metric,
@@ -4310,13 +4456,14 @@ fn smoke_ipv4_metric_keeps_neighbour_on_selected_device() -> TestResult {
     }
     narf_lib::sysctl::ipv4::set_device_forwarding(A, true);
     let transit = build_udp_frame([10, 49, 0, 99], DST, 41000, 52000, b"metric");
+    let tell = crate::ip_forward::Tell::to_sender(0, DST);
     for (metric, mac, gateway) in [(200, MAC_B, GW_B), (50, MAC_A, GW_A)] {
         default_via(A, GW, metric);
         crate::ip_forward::try_forward(0, A, &transit[ETH_HDR_LEN..]);
         if !sent(mac, gateway, IP_PROTO_UDP) {
             return TestResult::Fail("forwarded IPv4 missed the metric-selected gateway");
         }
-        crate::ip_forward::send_icmp_error_nonblocking(0, Ipv4Addr(DST), None, vec![0; 8]);
+        crate::ip_forward::send_icmp_error(&tell, vec![0; 8]);
         if !sent(mac, gateway, IP_PROTO_ICMP) {
             return TestResult::Fail("ICMP output missed the metric-selected gateway");
         }
@@ -4325,7 +4472,7 @@ fn smoke_ipv4_metric_keeps_neighbour_on_selected_device() -> TestResult {
     crate::netfilter::__reset_all_for_test();
     crate::netfilter::filter::init_all_default_hooks();
     let hooked = crate::netlink_nft_tests::drop_all(0, crate::netfilter::NFPROTO_IPV4, 3);
-    crate::ip_forward::send_icmp_error_nonblocking(0, Ipv4Addr(DST), None, vec![0; 8]);
+    crate::ip_forward::send_icmp_error(&tell, vec![0; 8]);
     let dropped = !sent(MAC_A, GW_A, IP_PROTO_ICMP);
     crate::netfilter::__reset_all_for_test();
     if !hooked || !dropped {

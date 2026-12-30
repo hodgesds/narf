@@ -16,6 +16,10 @@
 //! on how many devices or headers it goes through, and a frame a caller sends
 //! is normally still delivered when the call returns.
 //!
+//! Nor does it depend on how deep in its own stack that call is: a round runs
+//! on the CPU's stack for it ([`narf_memory::softirq_stack`], Linux
+//! `do_softirq_own_stack`).
+//!
 //! One round receives at most [`DEV_WEIGHT`] waiting frames. What is left is
 //! received by a task on that CPU (Linux: ksoftirqd), which shares the CPU
 //! with the other tasks there.
@@ -31,6 +35,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::rps::NETDEV_MAX_BACKLOG;
+use crate::tun_pi::WriteCharge;
+use crate::xfrm::espintcp::Outgoing;
 
 /// `dev_weight` (`net.core.dev_weight`): the waiting frames one round takes.
 const DEV_WEIGHT: usize = 64;
@@ -54,6 +60,12 @@ pub(crate) enum Entry {
         queue: Option<u16>,
         pkt_type: u8,
     },
+    /// The Ethernet frame that a file with `IFF_NAPI` wrote to its tun device,
+    /// which is counted ([`crate::tun_pi::napi_receive`]).
+    Napi {
+        offload: crate::gso::Offload,
+        queue: Option<u16>,
+    },
     /// An IPv6 packet, without a link header.
     Ipv6,
     /// An IP packet an SA decapsulated on an xfrm interface that left the
@@ -68,12 +80,23 @@ struct Waiting {
     dev: DevUid,
     entry: Entry,
     frame: Vec<u8>,
+    /// What the frame takes of its sender's buffer until it is received.
+    charge: Option<WriteCharge>,
+}
+
+/// What waits in a backlog.
+#[derive(Debug)]
+enum Work {
+    Frame(Waiting),
+    /// An ESP packet for a TCP connection: Linux has a queue of its own for it
+    /// (`xfrm_trans_queue_net`), which a tasklet empties, on the same stack.
+    EspInTcp(Outgoing),
 }
 
 /// `softnet_data->input_pkt_queue` of one CPU.
 #[derive(Debug)]
 struct Backlog {
-    queue: TcbDeque<Waiting>,
+    queue: TcbDeque<Work>,
     /// `NAPI_STATE_SCHED`: a call or a task receives this queue. Only that
     /// owner clears it, under the lock and with the queue empty, so a frame
     /// queued while it is set is always received.
@@ -93,49 +116,187 @@ static BACKLOG: [IrqSafeSpinLock<Backlog>; MAX_CPUS] = [const {
 ///
 /// The security path of a packet around `frame` does not carry over
 /// (`skb_scrub_packet`).
-pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry) -> bool {
+pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, frame: Vec<u8>, entry: Entry) -> bool {
+    netif_rx_charged(dev, frame, entry, None)
+}
+
+/// [`netif_rx`] of a frame that takes `charge` of its sender's buffer until the
+/// stack is done with it.
+pub(crate) fn netif_rx_charged(
+    dev: &NetIfaceSnapshot,
+    frame: Vec<u8>,
+    entry: Entry,
+    charge: Option<WriteCharge>,
+) -> bool {
+    let _stack = crate::crossing::into_stack();
     // `local_bh_disable`: the task that receives the CPU's backlog keeps the
     // CPU until the round is over.
     let _bh = narf_scheduler::preempt_disable();
     let cpu = current_cpu().min(MAX_CPUS - 1);
-    {
-        let mut backlog = BACKLOG[cpu].lock();
-        if backlog.draining {
-            if backlog.queue.len() > NETDEV_MAX_BACKLOG {
-                drop(backlog);
-                iface::note_rx_drop(&dev.name, 1);
-                return false;
-            }
-            backlog.queue.push_back(Waiting {
-                net_ns_id: dev.net_ns_id,
-                dev: dev.uid,
-                entry,
-                frame,
-            });
-            return true;
+    let mut owned = Some((frame, charge));
+    let waits = wait_in_backlog(cpu, || {
+        let (frame, charge) = owned.take()?;
+        narf_memory::debug_assert_shared(frame.as_slice());
+        Some(Work::Frame(Waiting {
+            net_ns_id: dev.net_ns_id,
+            dev: dev.uid,
+            entry,
+            frame,
+            charge,
+        }))
+    });
+    match waits {
+        Turn::Waits => return true,
+        Turn::Dropped => {
+            iface::note_rx_drop(&dev.name, 1);
+            return false;
         }
-        backlog.draining = true;
+        Turn::Round => {}
     }
-    deliver(dev, &mut frame, entry);
-    if !process_backlog(cpu) {
+    let first = || {
+        if let Some((mut frame, charge)) = owned.take() {
+            deliver(dev, &mut frame, entry);
+            drop(charge);
+        }
+    };
+    if !process_backlog(cpu, first) {
         defer(cpu);
     }
     true
 }
 
-/// `process_backlog`: receive up to [`DEV_WEIGHT`] waiting frames. `true`
-/// when none is left and the queue is released.
-fn process_backlog(cpu: usize) -> bool {
+/// `xfrm_trans_queue_net`: hand `packet` to its TCP connection, now or, in the
+/// middle of a round, when what it receives is done. `false` when the backlog is
+/// full and the packet was dropped.
+pub(crate) fn queue_esp_in_tcp(packet: Outgoing) -> bool {
+    let _stack = crate::crossing::into_stack();
+    // `local_bh_disable`
     let _bh = narf_scheduler::preempt_disable();
-    for _ in 0..DEV_WEIGHT {
-        let next = {
-            let mut backlog = BACKLOG[cpu].lock();
-            let next = backlog.queue.pop_front();
-            backlog.draining = next.is_some();
-            next
+    let cpu = current_cpu().min(MAX_CPUS - 1);
+    let mut owned = Some(packet);
+    match wait_in_backlog(cpu, || owned.take().map(Work::EspInTcp)) {
+        Turn::Waits => return true,
+        Turn::Dropped => return false,
+        Turn::Round => {}
+    }
+    let first = || {
+        if let Some(packet) = owned.take() {
+            packet.push();
+        }
+    };
+    if !process_backlog(cpu, first) {
+        defer(cpu);
+    }
+    true
+}
+
+/// What becomes of the work of a caller.
+enum Turn {
+    /// The caller has the queue, and does its work in a round of its own.
+    Round,
+    /// It was added to the queue.
+    Waits,
+    /// The queue is full.
+    Dropped,
+}
+
+/// `enqueue_to_backlog`: add `work` to the queue of `cpu`, which the caller is
+/// on and stays on, or else take the queue for a round.
+fn wait_in_backlog(cpu: usize, work: impl FnOnce() -> Option<Work>) -> Turn {
+    let mut backlog = BACKLOG[cpu].lock();
+    // The stack for received frames is taken, by a task that empties the queue
+    // of another CPU: this work, an answer or an interrupt's, waits for a task
+    // of its own.
+    let stack_taken = !backlog.draining && narf_memory::softirq_stack::in_use();
+    if !backlog.draining && !stack_taken {
+        backlog.draining = true;
+        return Turn::Round;
+    }
+    if backlog.queue.len() > NETDEV_MAX_BACKLOG {
+        return Turn::Dropped;
+    }
+    if let Some(work) = work() {
+        backlog.queue.push_back(work);
+    }
+    backlog.draining = true;
+    drop(backlog);
+    if stack_taken {
+        defer(cpu);
+    }
+    Turn::Waits
+}
+
+/// Let `poll` receive what devices have, as a round of this CPU's backlog: for
+/// a caller that waits for a frame and looks for it itself. The frames that
+/// software devices hand back meanwhile are received before this returns. In
+/// Linux the softirq does this while the caller sleeps, on the same stack.
+pub(crate) fn poll_devices(poll: impl FnOnce() -> bool) -> bool {
+    // `local_bh_disable`
+    let _bh = narf_scheduler::preempt_disable();
+    let cpu = current_cpu().min(MAX_CPUS - 1);
+    let mut any = false;
+    if narf_memory::softirq_stack::in_use() {
+        // Within a round, which receives what is handed back.
+        // SAFETY: preemption is off until this returns, and a poll does not
+        // sleep.
+        unsafe { narf_memory::softirq_stack::run(|| any = poll()) };
+        return any;
+    }
+    // Set already, it is that of a task which goes on with the queue when it
+    // runs again, and finds it as this leaves it.
+    let waits = core::mem::replace(&mut BACKLOG[cpu].lock().draining, true);
+    if !process_backlog(cpu, || any = poll()) && !waits {
+        defer(cpu);
+    }
+    any
+}
+
+/// `process_backlog`: do `first`, then receive up to [`DEV_WEIGHT`] waiting
+/// frames, all on the stack that this CPU has for it. `true` when none is left
+/// and the queue is released.
+fn process_backlog(cpu: usize, first: impl FnOnce()) -> bool {
+    let _stack = crate::crossing::into_stack();
+    let _bh = narf_scheduler::preempt_disable();
+    let mut first = Some(first);
+    let mut left = DEV_WEIGHT;
+    loop {
+        // SAFETY: preemption is off until this returns, and the receive path
+        // does not sleep, as in `__do_softirq`.
+        unsafe {
+            narf_memory::softirq_stack::run(|| {
+                if let Some(first) = first.take() {
+                    first();
+                }
+                receive_waiting(cpu, &mut left);
+            });
+        }
+        // Released only here, off that stack: an interrupt that finds the queue
+        // free begins a round of its own, for which it should find the stack
+        // free too.
+        let mut backlog = BACKLOG[cpu].lock();
+        backlog.draining = !backlog.queue.is_empty();
+        if !backlog.draining || left == 0 {
+            return !backlog.draining;
+        }
+    }
+}
+
+/// Receive waiting frames until there is none or `left` is used up.
+fn receive_waiting(cpu: usize, left: &mut usize) {
+    while *left > 0 {
+        // A statement of its own: the lock is free again before the frame is
+        // received.
+        let next = BACKLOG[cpu].lock().queue.pop_front();
+        let Some(work) = next else {
+            return;
         };
-        let Some(mut waiting) = next else {
-            return true;
+        *left -= 1;
+        let mut waiting = match work {
+            Work::Frame(waiting) => waiting,
+            Work::EspInTcp(packet) => {
+                packet.push();
+                continue;
+            }
         };
         // `flush_backlog`: a frame does not outlive its device, or follow it
         // into another namespace.
@@ -143,10 +304,8 @@ fn process_backlog(cpu: usize) -> bool {
         if let Some(dev) = dev.filter(|dev| dev.net_ns_id == waiting.net_ns_id) {
             deliver(&dev, &mut waiting.frame, waiting.entry);
         }
+        drop(waiting.charge);
     }
-    let mut backlog = BACKLOG[cpu].lock();
-    backlog.draining = !backlog.queue.is_empty();
-    !backlog.draining
 }
 
 /// `wakeup_softirqd`: a task receives what the round left. The queue stays
@@ -163,7 +322,7 @@ fn defer(cpu: usize) {
         .unwrap_or_else(|| crate::napi::rx_pump_spec(cpu as u32));
     narf_scheduler::spawn_with_spec(
         async move {
-            while !process_backlog(cpu) {
+            while !process_backlog(cpu, || {}) {
                 narf_scheduler::yield_now().await;
             }
         },
@@ -193,6 +352,9 @@ fn deliver(dev: &NetIfaceSnapshot, frame: &mut [u8], entry: Entry) {
             queue,
             pkt_type,
         } => crate::rx_core::netif_receive_handed(dev, frame, &meta, queue, pkt_type),
+        Entry::Napi { offload, queue } => {
+            crate::tun_pi::napi_receive(dev, frame, &offload, queue);
+        }
         Entry::Ipv6 => {
             let _ = crate::ipv6_stack::rx_frame_csum(dev.net_ns_id, &dev.name, frame, false);
         }
@@ -206,8 +368,8 @@ fn deliver(dev: &NetIfaceSnapshot, frame: &mut [u8], entry: Entry) {
 
 /// `XMIT_RECURSION_LIMIT` (net/core/dev.h).
 pub(crate) const XMIT_RECURSION_LIMIT: u32 = 8;
-/// The stack a transmit into a further device must leave free on a task's
-/// stack: a hardware driver, or the drop path, still runs on top of it.
+/// The stack that a transmit into a further device must leave free: a hardware
+/// driver, or the drop path, still runs on top of it.
 const XMIT_STACK_RESERVE: usize = 16 * 1024;
 
 const DEPTH_SHARDS: usize = 64;
@@ -230,13 +392,18 @@ fn context() -> u64 {
     }
 }
 
-/// Whether the current task's stack is nearly used up.
+/// Whether the stack that this runs on, a task's or the CPU's for received
+/// frames, is nearly used up.
 fn stack_low() -> bool {
     let marker = 0u8;
     let here = core::ptr::from_ref(&marker) as usize;
-    narf_scheduler::stackful::current_stack_range().is_some_and(|(bottom, top)| {
-        (bottom..top).contains(&here) && here - bottom < XMIT_STACK_RESERVE
-    })
+    [
+        narf_scheduler::stackful::current_stack_range(),
+        narf_memory::softirq_stack::bounds(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|(bottom, top)| (bottom..top).contains(&here) && here - bottom < XMIT_STACK_RESERVE)
 }
 
 /// One device's `ndo_start_xmit` in progress (`dev_xmit_recursion_inc`).
@@ -428,6 +595,100 @@ mod kernel_smoke {
         let _ = dev.xmit(frame);
         iface::RxHandlerResult::Consumed
     }
+
+    static ON_OWN_STACK: AtomicBool = AtomicBool::new(false);
+    static SENDER_FOUND: AtomicBool = AtomicBool::new(false);
+
+    /// An rx handler that notes which stack it runs on, and whether a walk of
+    /// the callers from there leads to [`send_from`].
+    fn note_stack(
+        _dev: &NetIfaceSnapshot,
+        _frame: &mut [u8],
+        _meta: &crate::RxMeta,
+        _queue: Option<u16>,
+    ) -> iface::RxHandlerResult {
+        ON_OWN_STACK.store(narf_memory::softirq_stack::on_it(), Ordering::Release);
+        let sender = send_from as usize as u64;
+        narf_scheduler::unwind::walk_callers(|address| {
+            let found = address.wrapping_sub(sender) < 4096;
+            SENDER_FOUND.fetch_or(found, Ordering::Release);
+            !found
+        });
+        iface::RxHandlerResult::Consumed
+    }
+
+    /// Send a broadcast on `dev`.
+    #[inline(never)]
+    fn send_from(dev: &NetIfaceSnapshot) -> bool {
+        // Not in tail position, which would leave no frame of this function.
+        core::hint::black_box(dev.xmit(&broadcast()).is_ok())
+    }
+
+    /// A frame is received on the CPU's stack for that and not on the sender's,
+    /// where the sender goes on afterwards, and a walk of the frames leads from
+    /// the one to the other.
+    fn smoke_netif_rx_receives_on_the_softirq_stack() -> TestResult {
+        cleanup();
+        let run = (|| -> Result<(), &'static str> {
+            pair()?;
+            ON_OWN_STACK.store(false, Ordering::Release);
+            SENDER_FOUND.store(false, Ordering::Release);
+            iface::netdev_rx_handler_register(VETH_B, note_stack).map_err(|_| "no rx handler")?;
+            let sent = send_from(&iface::lookup(VETH_A).ok_or("the veth is gone")?);
+            let after = narf_memory::softirq_stack::on_it();
+            iface::netdev_rx_handler_unregister(VETH_B);
+            if !sent {
+                return Err("veth transmit");
+            }
+            if !ON_OWN_STACK.load(Ordering::Acquire) {
+                return Err("the frame was received on the sender's stack");
+            }
+            if after {
+                return Err("the sender goes on on the stack for received frames");
+            }
+            if !SENDER_FOUND.load(Ordering::Acquire) {
+                return Err("the walk of the callers does not reach the sender");
+            }
+            Ok(())
+        })();
+        cleanup();
+        result(run)
+    }
+    kernel_test_in!("net/softnet", smoke_netif_rx_receives_on_the_softirq_stack);
+
+    /// What a caller that polls receives, it receives on that stack too, and
+    /// after it what a software device handed back.
+    fn smoke_poll_devices_is_a_round_of_the_backlog() -> TestResult {
+        cleanup();
+        let run = (|| -> Result<(), &'static str> {
+            pair()?;
+            let dev = iface::lookup(VETH_A).ok_or("the veth is gone")?;
+            let before = received();
+            let (mut on_it, mut sent, mut early) = (false, false, false);
+            let any = poll_devices(|| {
+                on_it = narf_memory::softirq_stack::on_it();
+                sent = dev.xmit(&broadcast()).is_ok();
+                early = received() != before;
+                true
+            });
+            if !any || !sent {
+                return Err("veth transmit");
+            }
+            if !on_it {
+                return Err("the poll ran on the caller's stack");
+            }
+            if early {
+                return Err("a frame was received within the poll");
+            }
+            if received() != before + 1 {
+                return Err("the frame was not received when the poll was over");
+            }
+            Ok(())
+        })();
+        cleanup();
+        result(run)
+    }
+    kernel_test_in!("net/softnet", smoke_poll_devices_is_a_round_of_the_backlog);
 
     const LOOP: &str = "softnetloop";
     static ENTERED: AtomicU32 = AtomicU32::new(0);

@@ -25,7 +25,7 @@
 //! - OSDev Wiki, "FAT" (algorithmic descriptions only — no code copied).
 //!   <https://wiki.osdev.org/FAT>
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -39,6 +39,7 @@ use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance, WallNs};
 use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use super::bpb::{Bpb, Fat32ExtBpb};
 use super::dir::{DirEntry as RawDirEntry, FatTimes};
@@ -277,7 +278,7 @@ pub struct FatVolume<B: BlockDevice> {
     next_removed_ino: AtomicU32,
     /// Files whose times are not written yet, each kept until they are
     /// (`mark_inode_dirty`).
-    dirty_times: IrqSafeSpinLock<VecDeque<Arc<EntryLocator>>>,
+    dirty_times: IrqSafeSpinLock<TcbQueue<Arc<EntryLocator>>>,
     /// Held to take one of them and write it, so that a sync waits for the one
     /// that the flusher has. Taken ahead of `rmw`.
     times_writer: Mutex<()>,
@@ -402,11 +403,11 @@ enum Place {
 #[derive(Debug)]
 struct RemovedFiles {
     /// Those that something still has a node of.
-    open: IrqSafeSpinLock<Vec<Weak<EntryLocator>>>,
+    open: IrqSafeSpinLock<TcbChunks<Weak<EntryLocator>>>,
     /// How many of them have not given up their clusters.
     open_count: AtomicUsize,
     /// The first cluster of each of the others that has any, to be freed.
-    chains: IrqSafeSpinLock<Vec<u32>>,
+    chains: IrqSafeSpinLock<TcbQueue<u32>>,
     /// The flusher's side of the volume. It frees what waits here, and writes
     /// the times that wait.
     late_inodes: LateInodes,
@@ -415,15 +416,19 @@ struct RemovedFiles {
 impl RemovedFiles {
     fn new(late_inodes: LateInodes) -> Self {
         Self {
-            open: IrqSafeSpinLock::new(Vec::new()),
+            open: IrqSafeSpinLock::new(TcbChunks::new()),
             open_count: AtomicUsize::new(0),
-            chains: IrqSafeSpinLock::new(Vec::new()),
+            chains: IrqSafeSpinLock::new(TcbQueue::new()),
             late_inodes,
         }
     }
 
     fn open_files(&self) -> Vec<Arc<EntryLocator>> {
-        self.open.lock().iter().filter_map(Weak::upgrade).collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.open.lock(),
+            |open| open.len(),
+            |open, live| live.extend(open.iter().filter_map(Weak::upgrade)),
+        )
     }
 
     /// Wait for those that nothing has open to be gone: a dentry that is gone
@@ -507,7 +512,7 @@ impl EntryLocator {
             core::mem::take(&mut file.first_cluster)
         };
         if first >= super::fatent::FAT_START_ENT {
-            self.removed.chains.lock().push(first);
+            self.removed.chains.lock().push_back(first);
             self.removed.late_inodes.mark_dirty();
         }
         if self.counted.swap(false, Ordering::AcqRel) {
@@ -704,7 +709,7 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             ))),
             removed_writer: Mutex::new(()),
             next_removed_ino: AtomicU32::new(u32::MAX),
-            dirty_times: IrqSafeSpinLock::new(VecDeque::new()),
+            dirty_times: IrqSafeSpinLock::new(TcbQueue::new()),
             times_writer: Mutex::new(()),
         });
         // Linux `fat_fill_super` marks a writable volume dirty at
@@ -893,6 +898,11 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         sb_flags::of(&volume) & sb_flags::RDONLY != 0
     }
 
+    /// The first cluster of the removed file `at` places down the queue.
+    fn removed_chain(&self, at: usize) -> Option<u32> {
+        self.removed.chains.lock().get(at).copied()
+    }
+
     /// Free the clusters of the files that were removed and that nothing has
     /// open any more (`fat_evict_inode`). An error keeps nobody from going on:
     /// what cannot be freed stays allocated, for `fsck.fat` to find.
@@ -905,16 +915,21 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             return;
         }
         loop {
-            let chains = self.removed.chains.lock().clone();
-            if chains.is_empty() {
-                break;
-            }
-            for &first in &chains {
+            // Only this takes any off the queue, under `removed_writer`.
+            let mut freed = 0;
+            while let Some(first) = self.removed_chain(freed) {
                 let _ = self.free_chain(first).await;
+                freed += 1;
+            }
+            if freed == 0 {
+                break;
             }
             let _ = self.writeback_fat().await;
             // Not before the device has it: until then the volume is not clean.
-            self.removed.chains.lock().drain(..chains.len());
+            let mut chains = self.removed.chains.lock();
+            for _ in 0..freed {
+                chains.pop_front();
+            }
         }
     }
 
@@ -1491,11 +1506,11 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for FatVolume<B> {
     }
 
     fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             let times = self.write_dirty_times().await;
             self.free_removed().await;
             times
-        })
+        }))
     }
 }
 
@@ -1519,7 +1534,7 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
     /// and `f_bavail`; FAT has no inode table to count; names are long
     /// names, `FAT_LFN_LEN * NLS_MAX_CHARSET_SIZE` bytes.
     fn statfs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsStat> {
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             const FAT_LFN_LEN: u32 = 255;
             const NLS_MAX_CHARSET_SIZE: u32 = 6;
             self.free_all_removed().await;
@@ -1535,7 +1550,7 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
                 name_len: FAT_LFN_LEN * NLS_MAX_CHARSET_SIZE,
                 fragment_size: cluster_size,
             })
-        })
+        }))
     }
 
     fn root(&self) -> Arc<dyn DirOps> {
@@ -1588,7 +1603,7 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
         options: &'a str,
     ) -> FsFuture<'a, ()> {
         use narf_filesystem::sb_flags::RDONLY;
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             if sb_mask & sb_flags & RDONLY != 0 && !self.is_read_only() {
                 self.free_all_removed().await;
                 // A failure does not stop the remount, as in Linux. After one,
@@ -1602,7 +1617,7 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
                 return Ok(());
             }
             self.reconfigure(options)
-        })
+        }))
     }
 
     fn name(&self) -> &str {

@@ -149,6 +149,8 @@ struct GuestBacking {
     /// Linux reports the GEM object's requested (page-rounded) size, not the
     /// sum of allocator power-of-two padding across its scatterlist entries.
     size: usize,
+    /// What the pages count in `vm_committed_as`, until they go.
+    _commit: narf_memory::commit::Committed,
 }
 
 impl GuestBacking {
@@ -179,6 +181,9 @@ fn alloc_guest_backing(dma: &narf_io::DmaDevice, size: usize) -> Result<GuestBac
         return Err(FsError::OutOfMemory);
     }
     let size = size.div_ceil(4096) * 4096;
+    // drm_gem_shmem_get_pages: the object is a shmem file with VM_NORESERVE.
+    let commit = narf_memory::commit::Committed::of_shared_pages(size as u64 / 4096)
+        .map_err(|_| FsError::NoSpace)?;
     let mut remaining = size;
     let mut segments = Vec::new();
     while remaining != 0 {
@@ -187,9 +192,14 @@ fn alloc_guest_backing(dma: &narf_io::DmaDevice, size: usize) -> Result<GuestBac
             .alloc_coherent(chunk, narf_lib::id::DomainId::DRIVER_2)
             .map_err(|_| FsError::OutOfMemory)?;
         remaining = remaining.saturating_sub(segment.len());
+        segment.count_as_shmem();
         segments.push(segment);
     }
-    Ok(GuestBacking { segments, size })
+    Ok(GuestBacking {
+        segments,
+        size,
+        _commit: commit,
+    })
 }
 
 /// Where a resource's mappable memory lives.
@@ -606,7 +616,8 @@ pub struct VirtGpuRenderState {
     /// the submitting task. The syscall layer consumes its own entry right
     /// after dispatch, so concurrent ioctls sharing one DRM fd cannot attach
     /// one another's sync_file fence.
-    pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, Arc<VirtGpuFence>)>>,
+    pending_execbuf_fences:
+        narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_map::TcbChunks<(u64, Arc<VirtGpuFence>)>>,
 }
 
 impl core::fmt::Debug for VirtGpuRenderState {
@@ -627,7 +638,9 @@ impl VirtGpuRenderState {
             context_explicit_debug_name: AtomicBool::new(false),
             context_ready: AtomicBool::new(false),
             syncobjs: narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new()),
-            pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+            pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock::new(
+                narf_lib::tcb_map::TcbChunks::new(),
+            ),
         }
     }
 
@@ -635,7 +648,9 @@ impl VirtGpuRenderState {
     pub(crate) fn take_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
         let task = narf_scheduler::current_task_id().raw();
         let mut pending = self.pending_execbuf_fences.lock();
-        let index = pending.iter().rposition(|(owner, _)| *owner == task)?;
+        // The last one: that of the submission which has just returned.
+        let own = |(at, (owner, _)): (usize, &(u64, _))| (*owner == task).then_some(at);
+        let index = pending.iter().enumerate().filter_map(own).last()?;
         let (_, fence) = pending.swap_remove(index);
         Some(fence)
     }
@@ -704,11 +719,15 @@ impl VirtGpuRenderState {
     }
 
     fn bind(&self, handle: u32, resource: Arc<VirtGpuResource>, attached: bool) {
-        self.resources.lock().push(VirtGpuHandle {
-            handle,
-            resource,
-            attached,
-        });
+        // A program decides how many handles there are: grow with the lock free.
+        narf_lib::sync::vec_push_pre_reserved(
+            &self.resources,
+            VirtGpuHandle {
+                handle,
+                resource,
+                attached,
+            },
+        );
     }
 
     pub(crate) fn import_resource(
@@ -756,6 +775,7 @@ impl VirtGpuRenderState {
                 backing: Some(ResourceBacking::Guest(GuestBacking {
                     segments: vec![buffer],
                     size,
+                    _commit: Default::default(),
                 })),
                 blob_mem: None,
                 host3d_blob: false,
@@ -883,7 +903,8 @@ impl VirtGpuRenderState {
     }
 
     pub(crate) fn drain_resources(&self) -> Vec<(u32, Arc<VirtGpuResource>, bool)> {
-        core::mem::take(&mut *self.resources.lock())
+        let resources = core::mem::take(&mut *self.resources.lock());
+        resources
             .into_iter()
             .map(|binding| (binding.handle, binding.resource, binding.attached))
             .collect()
@@ -1741,20 +1762,16 @@ fn dispatch_virtgpu_render_inner(
             // so the IRQ-safe table lock is never held while waiting for GPU
             // completion or for a pipeline slot.
             let input_fences: Vec<Arc<dyn crate::drm::syncobj::DmaFence>> = {
+                let mut fences = Vec::with_capacity(in_syncobjs.len());
                 let table = state.syncobjs.lock();
                 for dep in &out_syncobjs {
                     table.get(dep.handle).map_err(|_| invalid_at(line!()))?;
                 }
-                in_syncobjs
-                    .iter()
-                    .map(|dep| {
-                        table
-                            .get(dep.handle)
-                            .map_err(|_| invalid_at(line!()))?
-                            .fence()
-                            .ok_or_else(|| invalid_at(line!()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
+                for dep in &in_syncobjs {
+                    let input = table.get(dep.handle).map_err(|_| invalid_at(line!()))?;
+                    fences.push(input.fence().ok_or_else(|| invalid_at(line!()))?);
+                }
+                fences
             };
             // Linux skips a synchronous wait when the dependency belongs to
             // this exact ordered fence context; queue order already provides
@@ -1922,9 +1939,12 @@ pub(crate) fn virtgpu_frames(resource: &VirtGpuResource, len: usize) -> Result<V
     }
     // Guest-backed resources map their coherent DMA pages; host-visible blobs
     // map a slice of the host-visible PCI window. `page_phys` hides the split.
-    Ok((0..len / 4096)
-        .map(|page| resource.page_phys(page))
-        .collect())
+    let mut frames = Vec::new();
+    frames
+        .try_reserve_exact(len / 4096)
+        .map_err(|_| FsError::OutOfMemory)?;
+    frames.extend((0..len / 4096).map(|page| resource.page_phys(page)));
+    Ok(frames)
 }
 
 /// Read `len` bytes from a user pointer into a kernel `Vec<u8>`.
@@ -1940,10 +1960,12 @@ pub(crate) fn virtgpu_frames(resource: &VirtGpuResource, len: usize) -> Result<V
 /// # Safety
 /// The caller must hold the syscall trap context (not IRQ context, the
 /// calling task's address space active). `uptr` itself may be hostile.
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_in(uptr: usize, len: usize) -> Result<Vec<u8>, FsError> {
     // SAFETY: forwards the identical user-copy contract with generic bound.
     unsafe { copy_in_bounded(uptr, len, IOCTL_MAX_BUF) }
 }
+#[cfg_attr(debug_assertions, track_caller)]
 unsafe fn copy_in_bounded(uptr: usize, len: usize, limit: usize) -> Result<Vec<u8>, FsError> {
     if len > limit {
         return Err(invalid_at(line!()));
@@ -1967,6 +1989,7 @@ unsafe fn copy_in_bounded(uptr: usize, len: usize, limit: usize) -> Result<Vec<u
 ///
 /// # Safety
 /// As [`copy_in`].
+#[cfg_attr(debug_assertions, track_caller)]
 pub(crate) unsafe fn copy_out(uptr: usize, bytes: &[u8]) -> Result<(), FsError> {
     #[cfg(feature = "kernel-test")]
     kernel_test_buffers::before_write()?;
@@ -2056,10 +2079,12 @@ narf_kernel_test::kernel_test_in!(
 /// # Safety
 /// The kernel side of the copy must be valid for `len` bytes; the user side
 /// must have passed [`access_ok`].
+#[cfg_attr(debug_assertions, track_caller)]
 unsafe fn guarded_copy(dst: *mut u8, src: *const u8, len: usize) -> Result<(), FsError> {
     if len == 0 {
         return Ok(());
     }
+    narf_lib::context::might_fault();
     // SAFETY: forwarded from the caller; the arch helper arms the per-CPU
     // recovery probe and the STAC/CLAC window itself.
     #[cfg(target_arch = "x86_64")]
@@ -2192,8 +2217,17 @@ fn map_err(e: DrmIoctlError) -> FsError {
             | crate::drm::card::CardError::UnknownEncoder
             | crate::drm::card::CardError::UnknownFb,
         ) => FsError::NotFound,
+        DrmIoctlError::Card(crate::drm::card::CardError::OutOfMemory) => FsError::OutOfMemory,
         DrmIoctlError::Invalid | DrmIoctlError::Card(_) => invalid_at(line!()),
     }
+}
+
+/// Lock a card with room for one more framebuffer.
+fn lock_with_fb_room(
+    mode_state: &narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'_, crate::drm::card::Card>, FsError> {
+    crate::drm::objects::lock_with_room(mode_state, |card| &mut card.framebuffers)
+        .map_err(|()| FsError::OutOfMemory)
 }
 
 // ── Entry point ──────────────────────────────────────────────────────
@@ -2467,7 +2501,7 @@ fn dispatch_card_for_file_inner(
         }
         // GETRESOURCES is special because the response has pointer
         // arrays the user supplied; we must write IDs into those.
-        IoctlCmd::ModeGetResources => handle_getresources(&mode_state, arg, &ctx),
+        IoctlCmd::ModeGetResources => handle_getresources(&mode_state, arg, &ctx, open_id),
         // GETCONNECTOR fills user mode/encoder arrays + the two-pass
         // count protocol; the generic path would discard the result.
         IoctlCmd::ModeGetConnector => handle_getconnector(&mode_state, arg, &ctx),
@@ -2586,7 +2620,10 @@ fn dispatch_card_for_file_inner(
         }
         IoctlCmd::ModeListLessees => handle_list_lessees(arg, &ctx),
         // Dumb-buffer ioctls — new in Rung 3.
-        IoctlCmd::ModeCreateDumb => handle_create_dumb(&mode_state, arg, &ctx, open_id),
+        IoctlCmd::ModeCreateDumb => {
+            let commit = dumb_buffer_commit(card_index, &mode_state);
+            handle_create_dumb(&mode_state, arg, &ctx, open_id, commit)
+        }
         IoctlCmd::ModeMapDumb => handle_map_dumb(&mode_state, arg, &ctx, open_id),
         IoctlCmd::ModeDestroyDumb => handle_destroy_dumb(&mode_state, arg, &ctx, open_id),
         // SETCRTC / PAGE_FLIP — blit dumb buffer into the active scanout.
@@ -2789,14 +2826,16 @@ fn handle_version(
     Ok(0)
 }
 
-/// DRM_IOCTL_MODE_GETRESOURCES — fill counts + (if user pointers
-/// supplied) write per-object id arrays.
+/// DRM_IOCTL_MODE_GETRESOURCES (`drm_mode_getresources`) — fill counts + (if
+/// user pointers supplied) write per-object id arrays. The framebuffers are
+/// those of this open alone (`file_priv->fbs`).
 fn handle_getresources(
     mode_state: &narf_lib::tcb_arena::TcbArc<
         narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
     >,
     arg: usize,
     ctx: &DrmFileCtx,
+    open_id: u64,
 ) -> Result<u64, FsError> {
     // SAFETY: `arg` is the ioctl argument pointer validated by the syscall
     // trap layer (or kernel-owned on the test path); we request exactly
@@ -2811,35 +2850,42 @@ fn handle_getresources(
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const DrmModeCardResUapi) };
 
-    let mut card_guard = mode_state.lock();
-    // Run the existing dispatch path for the count fields.
-    let result = dispatch(&mut card_guard, 0xA0, &[], ctx).map_err(map_err)?;
-    let res = match result {
-        DrmIoctlResult::GetResources(r) => r,
-        _ => return Err(FsError::Unsupported),
+    // Room for the numbers of every framebuffer, made before the lock.
+    let mut fbs: Vec<u32> = Vec::new();
+    let (res, crtcs, connectors, encoders) = {
+        let mut card = narf_lib::sync::lock_with_room(
+            || mode_state.lock(),
+            &mut fbs,
+            |card: &crate::drm::card::Card| card.framebuffers.len(),
+        );
+        // Run the existing dispatch path for the count fields.
+        let res = match dispatch(&mut card, 0xA0, &[], ctx).map_err(map_err)? {
+            DrmIoctlResult::GetResources(r) => r,
+            _ => return Err(FsError::Unsupported),
+        };
+        // The numbers as they are now. They are written once the card is
+        // free: a store to user memory can fault, and wait.
+        let crtcs: Vec<u32> = card.crtc_ids().collect();
+        let connectors: Vec<u32> = card.connector_ids().collect();
+        let encoders: Vec<u32> = card.encoder_ids().collect();
+        let own = |fb: &&crate::drm::card::Framebuffer| fb.owner() == Some(open_id);
+        fbs.extend(card.framebuffers.iter().filter(own).map(|f| f.id));
+        (res, crtcs, connectors, encoders)
     };
-    // Re-borrow the locked Card for the ID write helpers below.
-    let card = &*card_guard;
 
     // Helper to write an id array to user memory iff (a) the user
     // supplied a non-null ptr and (b) the user-supplied count is
-    // greater than zero.
-    fn write_ids(
-        uptr: u64,
-        user_count: u32,
-        ids: impl Iterator<Item = u32>,
-    ) -> Result<(), FsError> {
+    // greater than zero. The count only ever makes it shorter: it is the
+    // caller's, and up to 2^32.
+    fn write_ids(uptr: u64, user_count: u32, ids: &[u32]) -> Result<(), FsError> {
         if uptr == 0 || user_count == 0 {
             return Ok(());
         }
-        let cap = user_count as usize;
-        let mut buf: Vec<u8> = Vec::with_capacity(cap * 4);
-        for (i, id) in ids.enumerate() {
-            if i >= cap {
-                break;
-            }
-            buf.extend_from_slice(&id.to_le_bytes());
-        }
+        let buf: Vec<u8> = ids
+            .iter()
+            .take(user_count as usize)
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
         // SAFETY: `uptr` is the user-supplied id-array out-pointer, non-null
         // (checked above); `buf` holds at most `cap` (= `user_count`) ids of
         // 4 bytes each, so we never write past the `user_count`-element
@@ -2848,21 +2894,13 @@ fn handle_getresources(
         unsafe { copy_out(uptr as usize, &buf) }
     }
 
-    write_ids(req.crtc_id_ptr, req.count_crtcs, card.crtc_ids())?;
-    write_ids(
-        req.connector_id_ptr,
-        req.count_connectors,
-        card.connector_ids(),
-    )?;
-    write_ids(req.encoder_id_ptr, req.count_encoders, card.encoder_ids())?;
-    write_ids(
-        req.fb_id_ptr,
-        req.count_fbs,
-        card.framebuffers.iter().map(|f| f.id),
-    )?;
+    write_ids(req.crtc_id_ptr, req.count_crtcs, &crtcs)?;
+    write_ids(req.connector_id_ptr, req.count_connectors, &connectors)?;
+    write_ids(req.encoder_id_ptr, req.count_encoders, &encoders)?;
+    write_ids(req.fb_id_ptr, req.count_fbs, &fbs)?;
 
     // Write back the canonical counts + dims.
-    req.count_fbs = res.count_fbs;
+    req.count_fbs = fbs.len() as u32;
     req.count_crtcs = res.count_crtcs;
     req.count_connectors = res.count_connectors;
     req.count_encoders = res.count_encoders;
@@ -2870,7 +2908,6 @@ fn handle_getresources(
     req.max_width = res.max_width;
     req.min_height = res.min_height;
     req.max_height = res.max_height;
-    drop(card_guard);
 
     let out_bytes: [u8; core::mem::size_of::<DrmModeCardResUapi>()] =
         // SAFETY: `DrmModeCardResUapi` is a `#[repr(C)]` POD of plain integer /
@@ -5407,14 +5444,13 @@ fn handle_getpropblob(
     let user_len = u32::from_le_bytes(out[4..8].try_into().unwrap());
     let data_ptr = u64::from_le_bytes(out[8..16].try_into().unwrap());
 
-    let reserved_len = mode_state
-        .lock()
-        .property_blob(blob_id)
-        .map_or(0, |data| data.len());
-    let _copy_budget = reserve_property_blob_copy(mode_state, reserved_len)?;
-    // A userspace blob (MODE_ID, CTM, GAMMA_LUT, HDR_OUTPUT_METADATA), or a
-    // connector's EDID.
-    let edid = {
+    // A userspace blob (MODE_ID, CTM, GAMMA_LUT, HDR_OUTPUT_METADATA), which can
+    // be long and is copied without the card's lock, or a connector's EDID.
+    let blob = mode_state.lock().shared_property_blob(blob_id);
+    let made;
+    let edid: &[u8] = if let Some(blob) = &blob {
+        blob.as_slice()
+    } else {
         let card = mode_state.lock();
         // A native plane's IN_FORMATS blob (amdgpu native card only).
         #[cfg(feature = "amdgpu")]
@@ -5423,26 +5459,17 @@ fn handle_getpropblob(
         let native_blob: Option<Vec<u8>> = None;
         #[cfg(feature = "intel")]
         let native_blob = native_blob.or_else(|| intel_primary_formats_blob(&card, blob_id));
-        match (card.property_blob(blob_id), native_blob) {
-            (Some(data), _) => {
-                if data.len() > reserved_len {
-                    return Err(invalid_at(line!()));
-                }
-                let mut copy = Vec::new();
-                copy.try_reserve_exact(data.len())
-                    .map_err(|_| FsError::OutOfMemory)?;
-                copy.extend_from_slice(data);
-                copy
-            }
-            (None, Some(data)) => data,
-            (None, None) => {
+        made = match native_blob {
+            Some(data) => data,
+            None => {
                 // drm_mode_getblob_ioctl: an unknown blob is ENOENT.
                 let connector_id = connector_id_from_edid_blob(blob_id).ok_or(FsError::NotFound)?;
                 connector_edid(&card, connector_id)
                     .ok_or(FsError::NotFound)?
                     .to_vec()
             }
-        }
+        };
+        &made
     };
 
     // Second pass: drm_mode_getblob_ioctl copies when the caller's
@@ -5450,7 +5477,7 @@ fn handle_getpropblob(
     // just learns it).
     if data_ptr != 0 && (user_len as usize) >= edid.len() && !edid.is_empty() {
         // SAFETY: user-supplied `data_ptr` sized for >= edid.len().
-        unsafe { copy_out(data_ptr as usize, &edid)? };
+        unsafe { copy_out(data_ptr as usize, edid)? };
     }
     // Always report the true length (drives the caller's allocation).
     out[4..8].copy_from_slice(&(edid.len() as u32).to_le_bytes());
@@ -5697,46 +5724,11 @@ fn handle_obj_getproperties(
     Ok(0)
 }
 
-struct PropertyBlobCopyBudget {
-    mode: narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
-    bytes: usize,
-}
-impl Drop for PropertyBlobCopyBudget {
-    fn drop(&mut self) {
-        #[cfg(feature = "intel")]
-        self.mode.lock().intel_release_blob_copy(self.bytes);
-        #[cfg(not(feature = "intel"))]
-        {
-            let _ = (&self.mode, self.bytes);
-        }
-    }
-}
-fn reserve_property_blob_copy(
-    mode: &narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
-    bytes: usize,
-) -> Result<Option<PropertyBlobCopyBudget>, FsError> {
-    #[cfg(feature = "intel")]
-    if mode
-        .lock()
-        .intel_reserve_blob_copy(bytes)
-        .map_err(|_| FsError::OutOfMemory)?
-    {
-        return Ok(Some(PropertyBlobCopyBudget {
-            mode: mode.clone(),
-            bytes,
-        }));
-    }
-    let _ = (mode, bytes);
-    Ok(None)
-}
-fn property_blob_limit(card: &crate::drm::card::Card) -> usize {
-    #[cfg(feature = "intel")]
-    if card.intel_gen12_lut == Some(crate::intel_gpu_color::Profile::Display12) {
-        return crate::intel_gpu_color::MAX_COLOR_BLOB;
-    }
-    let _ = card;
-    IOCTL_MAX_BUF
-}
+/// The longest property blob: drm_property_create_blob's
+/// `INT_MAX - sizeof(struct drm_property_blob)`. Memory is what limits one, and
+/// all of them.
+const MAX_PROPERTY_BLOB: usize =
+    i32::MAX as usize - core::mem::size_of::<crate::drm::card::PropertyBlob>();
 fn create_property_blob_owned(
     mode: &narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>>,
     bytes: &mut [u8],
@@ -5747,19 +5739,28 @@ fn create_property_blob_owned(
     }
     let data_ptr = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let limit = property_blob_limit(&mode.lock());
-    if len == 0 || len > limit {
+    if len == 0 || len > MAX_PROPERTY_BLOB {
         return Err(invalid_at(line!()));
     }
-    let _copy_budget = reserve_property_blob_copy(mode, len)?;
+    // Charged to the caller and allocated before the bytes are looked at, and
+    // before the card, which keeps them, is locked.
+    let size = core::mem::size_of::<crate::drm::card::PropertyBlob>() + len;
+    let memory =
+        narf_lib::sync::with_shared_alloc(|| narf_memory::KernelCharge::current(size as u64))
+            .ok_or(FsError::OutOfMemory)?;
+    let mut kept = narf_lib::tcb_arena::TcbVec::new();
+    kept.try_reserve_exact(len)
+        .map_err(|()| FsError::OutOfMemory)?;
     let data = copy(data_ptr, len)?;
     if data.len() != len {
         return Err(invalid_at(line!()));
     }
-    let result = {
-        let mut card = mode.lock();
-        card.create_property_blob(data)
-    };
+    kept.extend_from_slice(&data);
+    drop(data);
+    let kept = narf_lib::tcb_arena::TcbArc::new(kept);
+    let result = crate::drm::objects::lock_with_room(mode, |card| &mut card.property_blobs)
+        .map_err(|()| FsError::OutOfMemory)?
+        .add_property_blob(kept, memory);
     let id = result.map_err(|_| FsError::OutOfMemory)?;
     bytes[12..16].copy_from_slice(&id.to_le_bytes());
     Ok(())
@@ -5782,13 +5783,9 @@ fn handle_create_property_blob(
     // validates the complete userspace range before returning owned bytes.
     let mut bytes = unsafe { copy_in(arg, 16)? };
     create_property_blob_owned(mode_state, &mut bytes, |ptr, len| {
-        let limit = {
-            let card = mode_state.lock();
-            property_blob_limit(&card)
-        };
-        // SAFETY: helper validates the color-specific bound and this transfer
-        // validates the full user range; generic copy_in retains its 1MiB cap.
-        unsafe { copy_in_bounded(ptr as usize, len, limit) }
+        // SAFETY: the caller validates the length and this transfer the full
+        // user range; generic copy_in retains its 1MiB cap.
+        unsafe { copy_in_bounded(ptr as usize, len, MAX_PROPERTY_BLOB) }
     })?;
     // The blob belongs to this file (drm_property_create_blob's file_priv).
     let id = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
@@ -7709,7 +7706,7 @@ fn cursor_universal_native(
         return Err(invalid_at(line!()));
     }
     let requests = {
-        let mut card = mode_state.lock();
+        let mut card = lock_with_fb_room(mode_state)?;
         if let Some(a) = admission {
             a.check(&card)?;
         }
@@ -7739,6 +7736,7 @@ fn cursor_universal_native(
             }
             .map_err(|e| match e {
                 crate::drm::card::CardError::BadGemHandle => FsError::NotFound,
+                crate::drm::card::CardError::OutOfMemory => FsError::OutOfMemory,
                 _ => invalid_at(line!()),
             })?;
             wrapped = Some(id);
@@ -7925,6 +7923,40 @@ fn packed_dumb_pitch(width: u32, bpp_bytes: u32) -> Result<u32, FsError> {
         .ok_or_else(|| invalid_at(line!()))
 }
 
+/// Asks for the pages of a dumb buffer, given how many, what `vm.overcommit_memory`
+/// says to them.
+type DumbCommit = fn(u64) -> Result<narf_memory::commit::Committed, FsError>;
+
+/// How the pages of a card's dumb buffers count in `vm_committed_as`. Those of a
+/// driver with `shmem` objects (drm_gem_shmem_dumb_create, i915_gem_dumb_create) do,
+/// as pages of a file made with `VM_NORESERVE`. Those of a TTM driver (amdgpu, xe, and
+/// all with memory of their own) do not.
+fn dumb_buffer_commit(
+    card_index: u32,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
+) -> DumbCommit {
+    use narf_memory::commit::Committed;
+    let driver = mode_state.lock().driver_name;
+    #[cfg(feature = "intel")]
+    if driver == "intel-gpu" {
+        let info = crate::intel_gpu_render::DeviceInfo::for_card(card_index);
+        return if info.is_some_and(|info| info.native_xe() || info.platform.is_discrete()) {
+            |_| Ok(Committed::new())
+        } else {
+            // shmem_sg_alloc_table answers ENOMEM for ENOSPC.
+            |pages| Committed::of_shared_pages(pages).map_err(|_| FsError::OutOfMemory)
+        };
+    }
+    #[cfg(not(feature = "intel"))]
+    let _ = card_index;
+    match driver {
+        "amdgpu" => |_| Ok(Committed::new()),
+        _ => |pages| Committed::of_shared_pages(pages).map_err(|_| FsError::NoSpace),
+    }
+}
+
 /// DRM_IOCTL_MODE_CREATE_DUMB — allocate a dumb buffer (physically
 /// contiguous pages) for a scanout-capable surface. Its handle is the
 /// calling open's (`open_id`).
@@ -7937,6 +7969,7 @@ fn handle_create_dumb(
     arg: usize,
     ctx: &DrmFileCtx,
     open_id: u64,
+    commit: DumbCommit,
 ) -> Result<u64, FsError> {
     // SAFETY: arg is the ioctl arg pointer; copy_in bounds-checks.
     // SAFETY: Valid MMIO bounds or trusted driver environment
@@ -7990,9 +8023,14 @@ fn handle_create_dumb(
         o
     };
 
+    let commit = commit(pages_needed)?;
     // Allocate contiguous physical pages via the buddy allocator.
     let frame =
         narf_memory::frame::alloc_pages_above_min(order).map_err(|_| invalid_at(line!()))?;
+    if commit.pages() != 0 {
+        // The pages of a shmem file.
+        narf_memory::frame::count_as_shmem(frame, order);
+    }
     let phys = frame.start_address().raw();
 
     // Zero the buffer so userspace doesn't see stale kernel data.
@@ -8011,19 +8049,21 @@ fn handle_create_dumb(
     // calling open's.
     let registered = {
         let mut card = mode_state.lock();
-        let registered = card.register_dumb_backing(phys, size as usize, order);
-        if let Ok(handle) = registered {
-            card.grant_dumb_handle(open_id, handle);
-        }
-        registered
+        let handle = card.register_dumb_backing(phys, size as usize, order).ok();
+        handle.filter(|&handle| {
+            let is_granted = card.grant_dumb_handle(open_id, handle);
+            if is_granted {
+                card.commit_dumb_backing(handle, commit);
+            } else {
+                let _ = card.remove_dumb_backing(handle);
+            }
+            is_granted
+        })
     };
-    let handle = match registered {
-        Ok(handle) => handle,
-        Err(_) => {
-            // Nothing names the pages: they go back at once.
-            free_backing_pages(phys, order);
-            return Err(invalid_at(line!()));
-        }
+    let Some(handle) = registered else {
+        // Nothing names the pages: they go back at once.
+        free_backing_pages(phys, order);
+        return Err(FsError::OutOfMemory);
     };
 
     // Write back the result.
@@ -10117,7 +10157,10 @@ fn handle_generic(
         Vec::new()
     };
     let result = {
-        let mut card = mode_state.lock();
+        let mut card = match IoctlCmd::from_raw(nr) {
+            IoctlCmd::ModeAddFb | IoctlCmd::ModeAddFb2 => lock_with_fb_room(mode_state)?,
+            _ => mode_state.lock(),
+        };
         if !ctx.is_render_client() && fb_of_unheld_buffer(&card, nr, &in_bytes, open_id) {
             return Err(FsError::NotFound);
         }
@@ -10344,15 +10387,13 @@ pub fn amdgpu_dumb_metadata(card_index: u32, cmd: u32, arg: usize) -> Option<Res
             }
             let tiling = u64::from_le_bytes(b[16..24].try_into().unwrap());
             // A dumb BO is never created with AMDGPU_GEM_CREATE_GFX12_DCC.
-            card.set_bo_tiling(handle, tiling, false);
+            if !card.set_bo_tiling(handle, tiling, false) {
+                return Some(Err(FsError::OutOfMemory));
+            }
             Some(Ok(0))
         }
         crate::amdgpu_uapi::AMDGPU_GEM_METADATA_OP_GET_METADATA => {
-            let tiling = card
-                .bo_tiling
-                .iter()
-                .find(|t| t.0 == handle)
-                .map_or(0, |t| t.1);
+            let tiling = card.bo_tiling.get(handle).map_or(0, |tiling| tiling.0);
             drop(card);
             b[8..16].fill(0);
             b[16..24].copy_from_slice(&tiling.to_le_bytes());
@@ -10419,10 +10460,15 @@ pub fn amdgpu_addfb2_bo(
     let object = gem.object(fb.handles[0])?;
     let retained = narf_lib::tcb_arena::TcbArc::clone(&object);
     // Drop the card lock before failure diagnostics take the console lock.
-    let result = { mode_state.lock().addfb2_bo(&fb, object, open_id) };
+    let result = match lock_with_fb_room(&mode_state) {
+        Ok(mut card) => card.addfb2_bo(&fb, object, open_id),
+        Err(e) => return Some(Err(e)),
+    };
     let id = result.map_err(|error| {
-        if error == crate::drm::card::CardError::BadGemHandle {
-            return FsError::NotFound;
+        match error {
+            crate::drm::card::CardError::BadGemHandle => return FsError::NotFound,
+            crate::drm::card::CardError::OutOfMemory => return FsError::OutOfMemory,
+            _ => {}
         }
         // Framebuffer creation failures only, bounded across this boot. No
         // per-frame or successful-ioctl logging/counter work is added.
@@ -10494,13 +10540,15 @@ pub fn intel_addfb2_bo(
         crate::drm::fb_cmd::FbCmd::parse(&b)?
     };
     let object = gem.object(fb.handles[0]).ok()?;
-    let id = mode_state
-        .lock()
-        .addfb2_intel(&fb, object, open_id, info.native_xe())
-        .map_err(|e| match e {
-            crate::drm::card::CardError::BadGemHandle => FsError::NotFound,
-            _ => invalid_at(line!()),
-        });
+    let result = match lock_with_fb_room(&mode_state) {
+        Ok(mut card) => card.addfb2_intel(&fb, object, open_id, info.native_xe()),
+        Err(e) => return Some(Err(e)),
+    };
+    let id = result.map_err(|e| match e {
+        crate::drm::card::CardError::BadGemHandle => FsError::NotFound,
+        crate::drm::card::CardError::OutOfMemory => FsError::OutOfMemory,
+        _ => invalid_at(line!()),
+    });
     Some(id.and_then(|id| {
         // SAFETY: as above; fb_id is the struct's first u32.
         unsafe { copy_out(arg, &id.to_le_bytes()) }.map(|()| 0)
@@ -10577,7 +10625,7 @@ fn present_intel_frame(card_index: u32, frame: &IntelFrame) -> Result<(), FsErro
     if !object.sync_for_cpu_read() {
         return Err(crate::intel_gpu_user::io_error());
     }
-    let pages: Vec<u64> = object.pages().collect();
+    let pages = object.page_list()?;
     let size = object.size();
     blit_rows_to_scanout(
         card_index,

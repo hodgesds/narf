@@ -197,8 +197,8 @@ pub(crate) fn temp_labels(dev: &dyn HwmonDevice) -> alloc::vec::Vec<&str> {
 
 /// Strings already interned (attribute names and labels are few and
 /// repeat across devices and re-registrations).
-static INTERNED: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<&'static str>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static INTERNED: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<&'static str>> =
+    narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Intern a dynamically-generated attribute name as `&'static str`.
 ///

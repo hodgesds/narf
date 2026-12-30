@@ -222,6 +222,14 @@ fn install_proc_ext_hooks() {
         let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
         Some(net_iface_info(nic, &narf_wireless::registry::list()))
     });
+    narf_filesystem::sysfs::net_attrs::install_link_settings(|key| {
+        let (speed, duplex) = narf_net::iface::link_settings(key)?;
+        let duplex = duplex.map(|duplex| match duplex {
+            narf_net::iface::LinkDuplex::Half => narf_filesystem::sysfs::NetDuplex::Half,
+            narf_net::iface::LinkDuplex::Full => narf_filesystem::sysfs::NetDuplex::Full,
+        });
+        Some((speed, duplex))
+    });
     narf_filesystem::sysfs::install_net_iflink_hook(|key| {
         let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
         Some(narf_net::netlink_route::link_ops::dev_get_iflink(&nic))
@@ -288,10 +296,7 @@ fn install_net_stack() {
     );
     narf_net::tcp_stack::init();
 
-    // The kernel's own tests count the frames and routes of their devices.
-    #[cfg(feature = "kernel-test")]
-    narf_lib::sysctl::ipv6::configure_for_tests();
-    narf_net::ipv6::conf::init();
+    start_net_events();
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
     // draw from the kernel CSPRNG, which lives in narf-filesystem.
@@ -455,7 +460,9 @@ fn net_iface_info(
             || nic.link_layer == narf_net::iface::LinkLayer::Ieee80211Radiotap
             || wireless.iter().any(|iface| iface.name() == nic.name));
     narf_filesystem::sysfs::NetIfaceInfo {
-        loopback: nic.name == "lo",
+        arphrd: nic.hatype(),
+        addr_len: nic.addr_len(),
+        broadcast: nic.broadcast(),
         key: narf_net::iface::sysfs_key(nic.net_ns_id, &nic.name).into_owned(),
         net_ns: nic.net_ns_id,
         name: alloc::string::String::from(&*nic.ifname),
@@ -465,8 +472,7 @@ fn net_iface_info(
         link_up: nic.link_up,
         carrier: nic.carrier,
         ifindex: nic.ifindex,
-        promisc: nic.promisc,
-        allmulti: nic.allmulti,
+        flags: nic.flags(),
         name_assign_type: nic.name_assign_type,
         addr_assign_type: nic.addr_assign_type,
         dev_id: nic.dev_id,
@@ -478,11 +484,6 @@ fn net_iface_info(
         carrier_changes: nic.carrier_changes,
         carrier_up_count: nic.carrier_up_count,
         carrier_down_count: nic.carrier_down_count,
-        speed_mbps: nic.speed_mbps,
-        duplex: nic.duplex.map(|duplex| match duplex {
-            narf_net::iface::LinkDuplex::Half => narf_filesystem::sysfs::NetDuplex::Half,
-            narf_net::iface::LinkDuplex::Full => narf_filesystem::sysfs::NetDuplex::Full,
-        }),
         ifalias: nic.ifalias,
         tx_queue_len: nic.tx_queue_len,
         gro_flush_timeout_ns: nic.gro_flush_timeout_ns,
@@ -549,9 +550,10 @@ fn bond_store_errno(errno: i32) -> narf_filesystem::FsError {
     }
 }
 
+const CAP_NET_ADMIN: u32 = 12;
+
 /// `capable(CAP_NET_ADMIN)` of the task reading a file.
 fn caller_net_admin() -> bool {
-    const CAP_NET_ADMIN: u32 = 12;
     narf_filesystem::caller_capable(CAP_NET_ADMIN)
 }
 
@@ -585,13 +587,8 @@ fn install_procfs_net_hooks() {
             narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
         },
         flags: |name| {
-            let noarp = if narf_net::ipvlan::is_noarp(name) {
-                narf_net::netlink_route::IFF_NOARP
-            } else {
-                0
-            };
             let uid = narf_net::iface::uid_of(name);
-            noarp | uid.map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
+            uid.map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
         },
         slave_attrs: narf_net::bonding::BOND_SLAVE_SYSFS_ATTRS,
         slave_show: narf_net::bonding::bonding_slave_sysfs_show,
@@ -599,7 +596,8 @@ fn install_procfs_net_hooks() {
     narf_net::bonding::install_slave_sysfs_hook(narf_filesystem::sysfs::sync_bonding_slave);
     let _ = narf_filesystem::sysfs::install_net_links_hook(Some(narf_net::netdev_adj::sysfs_links));
     narf_net::netdev_adj::install_sysfs_links_hook(narf_filesystem::sysfs::sync_net_links);
-    // /sys/class/net/<port>/brport (br_sysfs_if.c).
+    // /sys/class/net/<port>/brport (br_sysfs_if.c) and
+    // /sys/class/net/<bridge>/bridge (br_sysfs_br.c).
     let _ = narf_filesystem::sysfs::install_bridge_port_attrs(Some(
         narf_filesystem::sysfs::BridgePortHooks {
             is_bridge: narf_net::bridge::is_bridge_master,
@@ -607,7 +605,10 @@ fn install_procfs_net_hooks() {
             attrs: narf_net::bridge::BRPORT_SYSFS_ATTRS,
             show: narf_net::bridge::brport_sysfs_show,
             store: |port, attr, buf| {
-                if !caller_net_admin() {
+                // `brport_store`: over the network namespace of the port.
+                let net_ns_id =
+                    narf_net::iface::net_ns_of(port).ok_or(narf_filesystem::FsError::NoDevice)?;
+                if !narf_userspace::handlers::net_ns_capable(net_ns_id, CAP_NET_ADMIN) {
                     return Err(narf_filesystem::FsError::OperationNotPermitted);
                 }
                 narf_net::bridge::brport_sysfs_store(port, attr, buf).map_err(|errno| match errno {
@@ -615,31 +616,31 @@ fn install_procfs_net_hooks() {
                     errno => bond_store_errno(errno),
                 })
             },
+            bridge_attrs: narf_net::bridge::BRIDGE_SYSFS_ATTRS,
+            bridge_show: narf_net::bridge::bridge_sysfs_show,
+            bridge_store: |name, attr, buf| {
+                // `store_bridge_parm`: over the network namespace of the bridge.
+                let net_ns_id =
+                    narf_net::iface::net_ns_of(name).ok_or(narf_filesystem::FsError::NoDevice)?;
+                if !narf_userspace::handlers::net_ns_capable(net_ns_id, CAP_NET_ADMIN) {
+                    return Err(narf_filesystem::FsError::OperationNotPermitted);
+                }
+                narf_net::bridge::bridge_sysfs_store(name, attr, buf).map_err(|errno| match errno {
+                    34 => narf_filesystem::FsError::OutOfRange,
+                    errno => bond_store_errno(errno),
+                })
+            },
+            bridge_forward: |name, offset, buf| {
+                narf_net::bridge::bridge_sysfs_forward(name, offset, buf).map_err(bond_store_errno)
+            },
         },
     ));
     narf_net::bridge::install_port_sysfs_hook(narf_filesystem::sysfs::sync_bridge_port);
-    // /dev/net/tun (#4092): chardev hooks into the tun device core.
-    narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
-        set_iff: |name, flags, caller| {
-            narf_net::tun_pi::tun_set_iff(
-                name,
-                flags,
-                &narf_net::tun_pi::TunCaller {
-                    net_ns_id: caller.net_ns_id,
-                    net_admin: caller.net_admin,
-                    euid: caller.euid,
-                    in_egroup: caller.in_egroup,
-                },
-            )
-        },
-        detach: narf_net::tun_pi::tun_detach,
-        name: narf_net::tun_pi::tun_name,
-        read: narf_net::tun_pi::tun_read,
-        write: narf_net::tun_pi::tun_write,
-        set_persist: narf_net::tun_pi::tun_set_persist,
-        set_owner_group: narf_net::tun_pi::tun_set_owner_group,
-        readable: narf_net::tun_pi::tun_readable,
+    narf_filesystem::sysfs::install_net_dev_attrs(narf_filesystem::sysfs::NetDevAttrHooks {
+        tun_attr: narf_net::tun_pi::tun_sysfs_show,
     });
+    // /dev/net/tun (#4092): chardev hooks into the tun device core.
+    narf_filesystem::devfs_misc::install_tun_hooks(narf_userspace::tun_dev::hooks());
     // /dev/vhost-* (#4107): chardev hooks into the vhost core.
     narf_filesystem::devfs_misc::install_vhost_hooks(narf_filesystem::devfs_misc::VhostHooks {
         open: narf_drivers_virtio::vhost_model::vhost_open,
@@ -652,7 +653,6 @@ fn install_procfs_net_hooks() {
 
     pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
     pn::install_sock_mem(sock_mem_adapter);
-    pn::install_snmp6(narf_net::ipv6::mib::render);
     let frames = narf_memory::frame_stats();
     narf_lib::sysctl::ipv4::init_memory_limits(frames.free as u64, frames.total as u64);
     pn::install_hooks(
@@ -666,14 +666,43 @@ fn install_procfs_net_hooks() {
         ipv6_route_adapter,
         conntrack_adapter,
         snmp_adapter,
-        narf_userspace::socket::igmp_snapshot_in,
-        narf_userspace::socket::igmp6_snapshot_in,
         tcp6_adapter,
         udp6_adapter,
         narf_userspace::socket::raw6_snapshot_in,
     );
     // Register the actual /proc/net/* files on the procfs registry.
     pn::register_all();
+    install_net_settings();
+}
+
+/// IPv4 and IPv6 hear of devices, and of writes to their settings, from here on. The
+/// kernel tests run without [`install_all_hooks`] and call this themselves.
+pub(crate) fn start_net_events() {
+    // The kernel's own tests count the frames and routes of their devices.
+    #[cfg(feature = "kernel-test")]
+    {
+        narf_lib::sysctl::ipv6::configure_for_tests();
+        narf_net::ipv6::mcast::configure_for_tests();
+    }
+    narf_net::netlink_route::netconf4::init();
+    narf_net::igmp::init();
+    narf_net::ipv6::conf::init();
+}
+
+/// `/proc/sys/net` with the settings of every device, the IPv6 counters and the multicast
+/// groups. The kernel tests run without [`install_all_hooks`] and need these.
+pub(crate) fn install_net_settings() {
+    use narf_filesystem::procfs::net as pn;
+    pn::install_snmp6(narf_net::ipv6::mib::render);
+    pn::install_ipv4_groups(pn::Ipv4Groups {
+        igmp: narf_net::igmp::render_igmp,
+        mcfilter: narf_net::igmp::render_mcfilter,
+    });
+    pn::install_ipv6_groups(pn::Ipv6Groups {
+        igmp6: narf_net::ipv6::mcast::render_igmp6,
+        mcfilter6: narf_net::ipv6::mcast::render_mcfilter6,
+        anycast6: narf_net::ipv6::anycast::render,
+    });
     // Register the system-wide /proc/sys/net/* sysctl keys.
     narf_filesystem::procfs::sys_net::register_all();
     narf_filesystem::procfs::sys_net::install_device_names(
@@ -700,32 +729,51 @@ fn install_procfs_net_hooks() {
     }
 }
 
+/// The row of one connection, with the user and the inode of its socket. One that `accept`
+/// has not returned has no inode, and the user of its listener.
+fn tcp_row<A>(
+    t: narf_net::tcp::core::TcbSnapshot<A>,
+) -> narf_filesystem::procfs::net::TcbSnapshot<A> {
+    use narf_filesystem::procfs::net::TcpRow;
+    use narf_net::tcp::core::RowKind;
+    use narf_userspace::handlers::tcb_socket;
+    let (uid, inode) = match (t.kind, t.listener) {
+        (RowKind::TimeWait, _) => (0, 0),
+        (_, Some(listener)) => (tcb_socket(listener).map_or(0, |(uid, _)| uid), 0),
+        (_, None) => tcb_socket(t.id).unwrap_or((0, 0)),
+    };
+    narf_filesystem::procfs::net::TcbSnapshot {
+        row: match t.kind {
+            RowKind::Socket => TcpRow::Socket,
+            RowKind::Request => TcpRow::Request,
+            RowKind::TimeWait => TcpRow::TimeWait,
+        },
+        timer_expires: t.timer_expires(),
+        local_addr: t.local_addr,
+        local_port: t.local_port,
+        remote_addr: t.remote_addr,
+        remote_port: t.remote_port,
+        state_code: t.state_code,
+        tx_queue: t.tx_queue,
+        rx_queue: t.rx_queue,
+        retrnsmt: t.retrnsmt,
+        timer_active: t.timer_active,
+        probes_out: t.probes_out,
+        rto: t.rto,
+        ack_timeout: t.ack_timeout,
+        ack_mode: t.ack_mode,
+        snd_cwnd: t.snd_cwnd,
+        snd_ssthresh: t.snd_ssthresh,
+        uid,
+        timeout: 0,
+        inode,
+    }
+}
+
 fn tcp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::TcbSnapshot> {
     narf_net::tcp::core::snapshot_in(net_ns_id)
         .into_iter()
-        .map(|t| {
-            let (uid, inode) = narf_userspace::handlers::tcb_socket(t.id).unwrap_or((0, 0));
-            narf_filesystem::procfs::net::TcbSnapshot {
-                local_addr: t.local_addr,
-                local_port: t.local_port,
-                remote_addr: t.remote_addr,
-                remote_port: t.remote_port,
-                state_code: t.state_code,
-                tx_queue: t.tx_queue,
-                rx_queue: t.rx_queue,
-                retrnsmt: t.retrnsmt,
-                timer_active: t.timer_active,
-                timer_expires: t.timer_expires,
-                probes_out: t.probes_out,
-                rto: t.rto,
-                ack_timeout: t.ack_timeout,
-                snd_cwnd: t.snd_cwnd,
-                snd_ssthresh: t.snd_ssthresh,
-                uid,
-                timeout: 0,
-                inode,
-            }
-        })
+        .map(tcp_row)
         .chain(narf_userspace::socket::tcp4_loopback_snapshot_in(net_ns_id))
         .collect()
 }
@@ -743,6 +791,7 @@ fn udp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::
             rx_queue: u.rx_queue,
             uid: 0,
             inode: 0,
+            drops: 0,
         })
         .chain(
             narf_userspace::socket::udp_snapshot_in(net_ns_id)
@@ -757,6 +806,7 @@ fn udp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::
                     rx_queue: u.rx_queue,
                     uid: u.uid,
                     inode: u.inode,
+                    drops: u.drops,
                 }),
         )
         .collect()
@@ -907,21 +957,53 @@ fn sock_mem_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SockMem {
 }
 
 fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
-    // SNMP counters live in atomic globals across the net stack;
-    // until those land in narf_net, surface a baseline MIB with
-    // the static defaults RFC 1213 specifies as well-known. The reassembly
-    // counters are real (`IPSTATS_MIB_REASM*`, per network namespace), as
-    // are the output fragmentation counters (`IPSTATS_MIB_FRAG*`) and the
-    // `TcpExt` ones TCP keeps.
+    use narf_lib::sysctl::ipv4_conf::{all, Key};
+    use narf_lib::sysctl::tcp_mib::TcpMib;
+    use narf_net::ip_mib::{self, Ip};
+    let ip = |what: Ip| ip_mib::get(net_ns_id, what);
+    let ctl = narf_lib::sysctl::tcp::of(net_ns_id);
+    let tcp = |counter: TcpMib| ctl.mib.get(counter);
+    // `TCP_MIB_CURRESTAB`, with the ends of connections within the host.
+    let established = narf_net::tcp::core::established_in(net_ns_id)
+        + narf_userspace::socket::tcp_established_within_host(net_ns_id);
     let reasm = narf_net::ip_fragment::stats_in(net_ns_id);
     let frag = narf_net::ip_output::frag_stats_in(net_ns_id);
     let mem = narf_net::sk_mem::mib_in(net_ns_id);
+    let udp = narf_net::udp_rx::mib_in(net_ns_id);
+    let (icmp_global, icmp_host) = narf_net::icmp_limit::refused_in(net_ns_id);
+    let icmp = narf_net::icmp_mib::snapshot_in(net_ns_id);
     let mut tcp_ext = narf_net::tcp::mib::snapshot(net_ns_id);
     tcp_ext.extend(mem.tcp_ext());
     narf_filesystem::procfs::net::SnmpMib {
-        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem,
+        udp_in_datagrams: udp.in_datagrams,
+        udp_no_ports: udp.no_ports,
+        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem + udp.in_errors,
+        udp_out_datagrams: udp.out_datagrams,
+        udp_sndbuf_errors: udp.sndbuf_errors,
+        udp_in_csum_errors: udp.in_csum_errors,
+        udp_ignored_multi: udp.ignored_multi,
         udp_rcvbuf_errors: mem.udp4.rcvbuf,
         udp_mem_errors: mem.udp4.mem,
+        icmp_in_msgs: icmp.in_msgs,
+        icmp_in_errors: icmp.in_errors,
+        icmp_in_csum_errors: icmp.in_csum_errors,
+        icmp_out_msgs: icmp.out_msgs,
+        icmp_out_errors: icmp.out_errors,
+        icmp_types: icmp.types,
+        icmp_out_rate_limit_global: icmp_global,
+        icmp_out_rate_limit_host: icmp_host,
+        ip_in_receives: ip(Ip::InReceives),
+        ip_in_hdr_errors: ip(Ip::InHdrErrors),
+        ip_in_addr_errors: ip(Ip::InAddrErrors),
+        ip_forwd_datagrams: ip(Ip::ForwDatagrams),
+        ip_in_discards: ip(Ip::InDiscards),
+        ip_in_delivers: ip(Ip::InDelivers),
+        ip_out_requests: ip(Ip::OutRequests),
+        ip_out_discards: ip(Ip::OutDiscards),
+        ip_out_no_routes: ip(Ip::OutNoRoutes),
+        ip_out_transmits: ip(Ip::OutTransmits),
+        ip_ext: ip_mib::extended(net_ns_id),
+        ip_in_unknown_protos: narf_net::ip_unknown::count_in(net_ns_id),
         ip_reasm_timeout: reasm.timeout,
         ip_reasm_reqds: reasm.reqds,
         ip_reasm_oks: reasm.oks,
@@ -929,14 +1011,28 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         ip_frag_oks: frag.oks,
         ip_frag_fails: frag.fails,
         ip_frag_creates: frag.creates,
-        ip_forwarding: 2, // 1=router, 2=host (NARF: host today)
-        ip_default_ttl: 64,
+        // `snmp_seq_show_ipstats`: 1 for a router, 2 for a host.
+        ip_forwarding: match all(net_ns_id, Key::Forwarding) {
+            0 => 2,
+            _ => 1,
+        },
+        ip_default_ttl: u64::from(narf_net::ip_sysctl::default_ttl(net_ns_id)),
         tcp_rto_algorithm: 1, // 1=other, 2=constant, 3=mil-std-1778, 4=van-jacobson
         tcp_rto_min: 200,
         tcp_rto_max: 120_000,
         tcp_max_conn: -1i64 as u64, // unbounded
+        tcp_active_opens: tcp(TcpMib::ActiveOpens),
+        tcp_passive_opens: tcp(TcpMib::PassiveOpens),
+        tcp_attempt_fails: tcp(TcpMib::AttemptFails),
+        tcp_estab_resets: tcp(TcpMib::EstabResets),
+        tcp_curr_estab: established as u64,
+        tcp_in_segs: tcp(TcpMib::InSegs),
+        tcp_out_segs: tcp(TcpMib::OutSegs),
+        tcp_retrans_segs: tcp(TcpMib::RetransSegs),
+        tcp_in_errs: tcp(TcpMib::InErrs),
+        tcp_out_rsts: tcp(TcpMib::OutRsts),
+        tcp_in_csum_errors: tcp(TcpMib::InCsumErrors),
         tcp_ext,
-        ..Default::default()
     }
 }
 
@@ -956,25 +1052,56 @@ narf_kernel_test::kernel_test_in!(
     smoke_netstat_has_a_column_per_tcp_counter
 );
 
+/// `/proc/net/snmp` has the counters of the `Tcp` line of its own namespace.
+#[cfg(feature = "kernel-test")]
+fn smoke_snmp_has_the_tcp_counters_of_a_namespace() -> narf_kernel_test::TestResult {
+    use narf_lib::sysctl::{tcp, tcp_mib::TcpMib};
+    const NET: u64 = 0x736e_6d71;
+    tcp::init_namespace(NET, 0);
+    let ctl = tcp::of(NET);
+    for (counter, n) in [
+        (TcpMib::ActiveOpens, 1),
+        (TcpMib::PassiveOpens, 2),
+        (TcpMib::AttemptFails, 3),
+        (TcpMib::EstabResets, 4),
+        (TcpMib::InSegs, 5),
+        (TcpMib::OutSegs, 6),
+        (TcpMib::RetransSegs, 7),
+        (TcpMib::InErrs, 8),
+        (TcpMib::OutRsts, 9),
+        (TcpMib::InCsumErrors, 10),
+    ] {
+        ctl.mib.add(counter, n);
+    }
+    let m = snmp_adapter(NET);
+    tcp::remove_namespace(NET);
+    let shown = [
+        m.tcp_active_opens,
+        m.tcp_passive_opens,
+        m.tcp_attempt_fails,
+        m.tcp_estab_resets,
+        m.tcp_in_segs,
+        m.tcp_out_segs,
+        m.tcp_retrans_segs,
+        m.tcp_in_errs,
+        m.tcp_out_rsts,
+        m.tcp_in_csum_errors,
+    ];
+    if shown != [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] || m.tcp_curr_estab != 0 {
+        return narf_kernel_test::TestResult::Fail("a Tcp counter shows under another name");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "filesystem/procfs/net",
+    smoke_snmp_has_the_tcp_counters_of_a_namespace
+);
+
 fn tcp6_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::Tcb6Snapshot> {
     narf_net::tcp::core::snapshot6_in(net_ns_id)
         .into_iter()
-        .map(|t| {
-            let (uid, inode) = narf_userspace::handlers::tcb_socket(t.id).unwrap_or((0, 0));
-            narf_filesystem::procfs::net::Tcb6Snapshot {
-                local_addr: t.local_addr,
-                local_port: t.local_port,
-                remote_addr: t.remote_addr,
-                remote_port: t.remote_port,
-                state_code: t.state_code,
-                tx_queue: t.tx_queue,
-                rx_queue: t.rx_queue,
-                retrnsmt: t.retrnsmt,
-                uid,
-                timeout: 0,
-                inode,
-            }
-        })
+        .map(tcp_row)
         .chain(narf_userspace::socket::tcp6_loopback_snapshot_in(net_ns_id))
         .collect()
 }
@@ -989,6 +1116,20 @@ fn smoke_proc_tcp_loopback_identity() -> narf_kernel_test::TestResult {
 }
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("userspace/proc_tcp", smoke_proc_tcp_loopback_identity);
+
+#[cfg(feature = "kernel-test")]
+fn smoke_proc_tcp_time_wait_within_the_host() -> narf_kernel_test::TestResult {
+    narf_filesystem::procfs::net::__test_with_tcp_hooks(
+        tcp_adapter,
+        tcp6_adapter,
+        narf_userspace::__test_proc_tcp_time_wait_within_the_host,
+    )
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "userspace/proc_tcp",
+    smoke_proc_tcp_time_wait_within_the_host
+);
 
 fn udp6_adapter(
     net_ns_id: u64,
@@ -1005,6 +1146,7 @@ fn udp6_adapter(
             rx_queue: u.rx_queue,
             uid: u.uid,
             inode: u.inode,
+            drops: u.drops,
         })
         .collect()
 }

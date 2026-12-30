@@ -263,11 +263,11 @@ impl FuseHandle {
                     folio[start..start + piece.len()].copy_from_slice(piece);
                     core::future::ready(Ok(folio))
                 };
-                crate::killable::killable(pages.get_or_fill(page, fresh))
+                crate::killable::killable(pages.get_or_fill_to_write(page, fresh))
                     .await
                     .ok_or(FsError::Interrupted)?
             } else {
-                self.page(page, (page + 1) * PAGE).await
+                self.page_to_write(page).await
             };
             let folio = match folio {
                 Ok(folio) if folio.published() => folio,

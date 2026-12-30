@@ -11,7 +11,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{Again, Caller, Checker, HeldStack, Kind, LockMap, Report, DEPTH};
 use crate::lockdep;
-use crate::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock};
+use crate::sync::{lock_all, IrqSafeSpinLock, IrqsEnabled, SpinLock};
 
 /// The checker the tests of the rules use: the kernel's, or on a host, where other
 /// tests run at the same time, one of their own.
@@ -70,8 +70,16 @@ impl Cpu {
         self.checker.taken(self.held.view(), map, 0, false, by);
     }
 
+    #[track_caller]
+    fn take_in_set(&self, maps: &[LockMap]) {
+        let by = self.caller();
+        for map in maps {
+            let _ = self.checker.take_in_set(self.held.view(), map, by);
+        }
+    }
+
     fn release(&self, map: &LockMap) {
-        self.held.view().remove(map.address());
+        self.held.view().release(map);
     }
 
     /// Take the locks in this order and let them go again.
@@ -316,6 +324,91 @@ fn smoke_lockdep_held_stack() -> TestResult {
 }
 kernel_test_in!("lib/lockdep", smoke_lockdep_held_stack);
 
+/// All locks of a table are held as one, more of them than a CPU can hold one by
+/// one. They come in an order with other locks as one of them does.
+fn smoke_lockdep_every_lock_of_a_table() -> TestResult {
+    let cpu = Cpu::new(checker());
+    let table = [(); 2 * DEPTH].map(|()| LockMap::new());
+    let other_table = [(); 2 * DEPTH].map(|()| LockMap::new());
+    let (outer, inner) = (LockMap::new(), LockMap::new());
+    let held = cpu.held.view();
+    verdict((|| {
+        cpu.take(&outer);
+        cpu.take_in_set(&table);
+        cpu.take(&inner);
+        fail_unless(
+            held.len() == 3 && cpu.report().is_none(),
+            "a table's locks are not held as one",
+        )?;
+        // The first goes first, and the last one after a lock taken later.
+        for map in &table[..table.len() - 1] {
+            cpu.release(map);
+        }
+        fail_unless(
+            held.len() == 3 && held.find(table[0].address()).is_none(),
+            "a table was let go before its last lock",
+        )?;
+        cpu.release(&inner);
+        cpu.release(&table[table.len() - 1]);
+        fail_unless(
+            held.len() == 1 && held.get(0).lock == outer.address(),
+            "a table's last lock stayed on the list",
+        )?;
+        cpu.release(&outer);
+
+        cpu.chain(&[&inner, &table[1]]);
+        fail_unless(
+            cpu.reported() == Some(Kind::Order),
+            "what was taken under a table's locks was forgotten",
+        )?;
+        // One lock of a table does not go with all of them, whichever is first.
+        cpu.take(&table[1]);
+        cpu.take_in_set(&table[2..]);
+        fail_unless(
+            cpu.reported() == Some(Kind::SameClass),
+            "all of a table's locks were waited for with one of them held",
+        )?;
+        for map in &table[1..] {
+            cpu.release(map);
+        }
+        cpu.take_in_set(&other_table[1..]);
+        cpu.take(&other_table[0]);
+        fail_unless(
+            cpu.reported() == Some(Kind::SameClass),
+            "one of a table's locks was waited for with the others held",
+        )?;
+        for map in &other_table {
+            cpu.release(map);
+        }
+        fail_unless(held.len() == 0, "a lock stayed on the list")
+    })())
+}
+kernel_test_in!("lib/lockdep", smoke_lockdep_every_lock_of_a_table);
+
+/// [`lock_all`] holds each lock of its table until it is dropped, and the kernel's
+/// checker, whose report would fail the test, has nothing against it.
+fn smoke_lock_all_holds_every_lock() -> TestResult {
+    const LOCKS: usize = 2 * DEPTH;
+    static TABLE: [IrqSafeSpinLock<usize>; LOCKS] = [const { IrqSafeSpinLock::new(0) }; LOCKS];
+    verdict((|| {
+        let mut all = lock_all(TABLE.each_ref());
+        for (at, value) in all.iter_mut().enumerate() {
+            **value = at;
+        }
+        fail_unless(
+            TABLE.iter().all(|lock| lock.try_lock().is_none()),
+            "a lock of the table is free",
+        )?;
+        drop(all);
+        let mut stored = TABLE.iter().enumerate();
+        fail_unless(
+            stored.all(|(at, lock)| lock.try_lock().is_some_and(|value| *value == at)),
+            "a lock of the table was not let go, or guards another one's value",
+        )
+    })())
+}
+kernel_test_in!("lib/lockdep", smoke_lock_all_holds_every_lock);
+
 /// The locks of the kernel itself are seen: the ones in use, their order, and
 /// interrupts that come on too early.
 fn smoke_lockdep_watches_the_kernels_locks() -> TestResult {
@@ -379,6 +472,8 @@ mod host {
             smoke_lockdep_attempts_and_second_acquisitions,
             smoke_lockdep_interrupt_use,
             smoke_lockdep_held_stack,
+            smoke_lockdep_every_lock_of_a_table,
+            smoke_lock_all_holds_every_lock,
         ] {
             assert_eq!(test(), TestResult::Pass);
         }

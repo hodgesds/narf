@@ -152,6 +152,14 @@ pub mod narf_time {
         }
     }
 
+    /// `schedule_hrtimeout_range`: completes once `deadline` has passed.
+    pub fn schedule_hrtimeout_range(
+        deadline: Deadline,
+        _delta_ns: u64,
+    ) -> narf_module_rt::time::SleepUntil {
+        narf_module_rt::time::sleep_until(deadline.0)
+    }
+
     /// `sleep_ms`: completes once `ms` have passed (re-polled by the
     /// executor's 1 ms heartbeat).
     pub fn sleep_ms(ms: u64) -> narf_module_rt::time::SleepUntil {
@@ -221,6 +229,18 @@ pub mod narf_lib {
         pub use narf_module_rt::sync::{
             SpinLock as IrqSafeSpinLock, SpinLockGuard as IrqSafeSpinLockGuard,
         };
+
+        /// `shared_arc`: what a module gives the kernel goes through the C
+        /// KABI, whose side of it the kernel allocates, so its own `Arc` stays
+        /// its own memory.
+        pub fn shared_arc<T>(value: T) -> alloc::sync::Arc<T> {
+            alloc::sync::Arc::new(value)
+        }
+
+        /// `with_shared_alloc`, for the same reason: `f` as it is.
+        pub fn with_shared_alloc<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
 
         const EMPTY: u8 = 0;
         const BUSY: u8 = 1;

@@ -23,9 +23,9 @@ use narf_block::{BlockDeviceSync, BlockIoError, IoDir};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{attach_pid, poll_once, read_attr, root_dir, write_attr};
+use super::{attach_pid, poll_once, read_attr, root_dir, task_exited, write_attr};
 use crate::cgroupfs::io::{charge_io, set_pid_source, unit_dev, IoController};
-use crate::cgroupfs::{register_controller, task_exited};
+use crate::cgroupfs::register_controller;
 use crate::DirOps;
 
 const LBA: u32 = 512;

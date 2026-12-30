@@ -75,8 +75,17 @@ _ap_start:
     orr  x0, x0, #(1 << 8)
     orr  x0, x0, #(1 << 24)
     orr  x0, x0, #(2 << 30)
-    mov  x1, #0x62              /* IPS=40-bit, TBI0=1, TBI1=1 */
+    mov  x1, #0x72              /* IPS=40-bit, AS=16-bit ASID, TBI0=1, TBI1=1 */
     orr  x0, x0, x1, lsl #32
+    /* HA: a CPU that can set the access flag of a page itself does so
+     * (ID_AA64MMFR1_EL1.HAFDBS), as Linux `__cpu_setup` has it. On the others the
+     * first use of a page whose flag was cleared faults
+     * (`AddressSpace::serve_present_leaf`). */
+    mrs  x1, id_aa64mmfr1_el1
+    ubfx x1, x1, #0, #4
+    cbz  x1, 77f
+    orr  x0, x0, #(1 << 39)
+77:
     msr  tcr_el1, x0
     isb
 
@@ -89,6 +98,11 @@ _ap_start:
 
     ic   ialluis
     dsb  sy
+    isb
+
+    /* This CPU's TLB starts out UNKNOWN (Linux `__cpu_setup`). */
+    tlbi vmalle1
+    dsb  nsh
     isb
 
     /* Enable MMU. */

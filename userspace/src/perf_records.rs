@@ -299,12 +299,15 @@ fn side_band_events(
     cpu: usize,
     wants: impl Fn(&PerfEventAttr) -> bool,
 ) -> Vec<Arc<PerfEventFile>> {
-    PERF_EVENT_REGISTRY
-        .lock()
-        .visible_to(task, cpu)
-        .filter_map(Weak::upgrade)
-        .filter(|event| wants(&event.attr) && event.takes_sideband(task, cpu))
-        .collect()
+    let mut events: Vec<Arc<PerfEventFile>> = narf_lib::sync::snapshot_pre_reserved(
+        || PERF_EVENT_REGISTRY.lock(),
+        |registry| registry.visible_to(task, cpu).count(),
+        |registry, events| {
+            events.extend(registry.visible_to(task, cpu).filter_map(Weak::upgrade));
+        },
+    );
+    events.retain(|event| wants(&event.attr) && event.takes_sideband(task, cpu));
+    events
 }
 
 // ── mappings ─────────────────────────────────────────────────────

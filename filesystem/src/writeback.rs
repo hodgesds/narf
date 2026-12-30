@@ -83,7 +83,6 @@ pub mod dirty_throttle;
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{
@@ -93,8 +92,11 @@ use core::task::{Context, Poll, Waker};
 
 use narf_lib::mutex::Mutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{snapshot_pre_reserved, IrqSafeSpinLock, OnceLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
+use narf_lib::waker_list::WakerList;
+use narf_memory::memcg::FileUse;
 use narf_memory::{SharedAlloc, FRAME_MAX_NUMA_NODES as MAX_NUMA_NODES};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef, Workqueue};
 use narf_time::timer::{jiffies, msecs_to_jiffies, HZ};
@@ -493,8 +495,6 @@ struct InodeLocked {
     pin: Option<HostPin>,
     /// `i_nlink == 0`: never pinned.
     unlinked: bool,
-    /// Tasks waiting for `I_SYNC` to clear.
-    sync_waiters: TcbVec<Waker>,
     /// `AS_ENOSPC`.
     enospc: bool,
     /// `AS_EIO`, with the error that set it.
@@ -521,6 +521,8 @@ pub struct WbInode {
     dirtied_when: AtomicU64,
     /// `mapping->writeback_index`: where a `range_cyclic` pass resumes.
     writeback_index: AtomicU64,
+    /// Tasks waiting for `I_SYNC` to clear.
+    sync_waiters: WakerList,
 }
 
 impl core::fmt::Debug for WbInode {
@@ -559,7 +561,6 @@ impl WbInode {
             i_lock: IrqSafeSpinLock::new(InodeLocked {
                 pin: None,
                 unlinked: false,
-                sync_waiters: TcbVec::new(),
                 enospc: false,
                 eio: None,
             }),
@@ -567,6 +568,7 @@ impl WbInode {
             io_seq: AtomicU64::new(0),
             dirtied_when: AtomicU64::new(0),
             writeback_index: AtomicU64::new(0),
+            sync_waiters: WakerList::new(),
         })
     }
 
@@ -773,9 +775,9 @@ impl WbInode {
     }
 
     /// `inode_sync_complete`: writeback of the inode ended.
-    fn sync_complete(&self, st: &mut InodeLocked) -> Vec<Waker> {
+    fn sync_complete(&self, _st: &mut InodeLocked) -> TcbVec<Waker> {
         self.i_state.fetch_and(!I_SYNC, Ordering::SeqCst);
-        core::mem::take(&mut st.sync_waiters).into()
+        self.sync_waiters.take()
     }
 
     /// `inode->dirtied_when` (tests).
@@ -809,14 +811,19 @@ impl Future for WaitForSync<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let mut st = self.0.i_lock.lock();
-        if self.0.i_state.load(Ordering::SeqCst) & I_SYNC == 0 {
+        let syncing = || {
+            let _st = self.0.i_lock.lock();
+            self.0.i_state.load(Ordering::SeqCst) & I_SYNC != 0
+        };
+        if !syncing() {
             return Poll::Ready(());
         }
-        if !st.sync_waiters.iter().any(|w| w.will_wake(cx.waker())) {
-            st.sync_waiters.push(cx.waker().clone());
+        self.0.sync_waiters.add(cx.waker());
+        if syncing() {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
         }
-        Poll::Pending
     }
 }
 
@@ -862,6 +869,14 @@ impl WbLists {
 
     fn len(&self) -> usize {
         self.b_dirty.len() + self.b_io.len() + self.b_more_io.len()
+    }
+
+    /// The next inode to be written of the first list that holds one.
+    fn any(&self) -> Option<Arc<WbInode>> {
+        [&self.b_dirty, &self.b_io, &self.b_more_io]
+            .into_iter()
+            .find_map(|list| list.values().next())
+            .cloned()
     }
 
     /// `list_del_init(&inode->i_io_list)`.
@@ -966,7 +981,8 @@ impl core::fmt::Debug for BackingDevInfo {
 /// fs-module domain; sync/reclaim walk it from FRAME/foreign
 /// domains. `Arc<BackingDevInfo>` payloads are the public
 /// escaping-Arc remainder; their lists/name are arena below.
-static BDI_LIST: IrqSafeSpinLock<TcbVec<Arc<BackingDevInfo>>> = IrqSafeSpinLock::new(TcbVec::new());
+static BDI_LIST: IrqSafeSpinLock<TcbChunks<Arc<BackingDevInfo>>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 static BDI_WQ: AtomicPtr<Workqueue> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -1043,6 +1059,10 @@ impl BackingDevInfo {
         let _ = bdi_wq();
         BDI_LIST.lock().push(bdi.clone());
         narf_memory::reclaim::set_flusher_wake_hook(reclaim_wake_flushers);
+        narf_memory::reclaim::set_node_files_hook(|node| narf_memory::reclaim::NodeFiles {
+            mapped: node_page_state_on(Some(node), NodeStat::FileMapped),
+            dirty: node_page_state_on(Some(node), NodeStat::FileDirty),
+        });
         dirty_throttle::writeback_set_ratelimit();
         bdi
     }
@@ -1063,25 +1083,27 @@ impl BackingDevInfo {
         BDI_LIST
             .lock()
             .retain(|bdi| !core::ptr::eq(Arc::as_ptr(bdi), self));
-        let mut pins: Vec<Option<HostPin>> = Vec::new();
-        let orphans: Vec<Arc<WbInode>> = {
-            let mut lists = self.list_lock.lock();
-            let mut all: Vec<Arc<WbInode>> = Vec::with_capacity(lists.len());
-            all.extend(core::mem::take(&mut lists.b_dirty).into_values());
-            all.extend(core::mem::take(&mut lists.b_io).into_values());
-            all.extend(core::mem::take(&mut lists.b_more_io).into_values());
-            for inode in &all {
-                let mut st = inode.i_lock.lock();
-                inode.io_list.store(IoList::None as u8, Ordering::Relaxed);
-                inode.i_state.fetch_and(!I_SYNC_QUEUED, Ordering::SeqCst);
-                pins.push(st.pin.take());
-            }
-            self.state.fetch_and(!WB_HAS_DIRTY_IO, Ordering::AcqRel);
-            all
-        };
-        drop(pins);
-        drop(orphans);
+        // One at a time: there can be as many as programs have open or in the
+        // caches, and the last reference to a node takes these locks when it goes.
+        // Nothing is listed any more once the device is not registered.
+        while let Some(let_go) = self.unlist_any() {
+            drop(let_go);
+        }
         true
+    }
+
+    /// Take some inode off the lists, with the node pin it had.
+    fn unlist_any(&self) -> Option<(Arc<WbInode>, Option<HostPin>)> {
+        let mut lists = self.list_lock.lock();
+        let Some(inode) = lists.any() else {
+            self.io_lists_depopulated(&lists);
+            return None;
+        };
+        let pin = {
+            let mut st = inode.i_lock.lock();
+            self.io_list_del_locked(&mut lists, &inode, &mut st)
+        };
+        Some((inode, pin))
     }
 
     /// `bdi_unregister` → `wb_shutdown` for a caller that cannot wait (a
@@ -1362,10 +1384,7 @@ impl BackingDevInfo {
                 inode.io_list.store(IoList::Io as u8, Ordering::Relaxed);
             }
         } else {
-            let more: Vec<Arc<WbInode>> = core::mem::take(&mut lists.b_more_io)
-                .into_values()
-                .collect();
-            for inode in more {
+            while let Some((_, inode)) = lists.b_more_io.pop_first() {
                 lists.seq += 1;
                 let seq = lists.seq;
                 inode.io_seq.store(seq, Ordering::Relaxed);
@@ -1517,7 +1536,7 @@ impl<'a> SyncGuard<'a> {
     /// `inode_sync_complete`, by a pass that requeued the inode under the
     /// locks `st` was taken with. Returns the waiters to wake once they are
     /// released.
-    fn complete(mut self, st: &mut InodeLocked) -> Vec<Waker> {
+    fn complete(mut self, st: &mut InodeLocked) -> TcbVec<Waker> {
         self.armed = false;
         self.inode.sync_complete(st)
     }
@@ -2031,7 +2050,11 @@ fn wb_workfn(work: WorkRef) -> WorkFuture {
 /// `sync(2)` before it waits, reclaim when it finds only dirty pages, a
 /// changed `dirty_writeback_centisecs`.
 pub fn wakeup_flusher_threads(reason: WbReason) {
-    let devices: Vec<Arc<BackingDevInfo>> = BDI_LIST.lock().iter().cloned().collect();
+    let devices = snapshot_pre_reserved(
+        || BDI_LIST.lock(),
+        |list| list.len(),
+        |list, devices| devices.extend(list.iter().cloned()),
+    );
     for wb in devices {
         wb.start_writeback(reason);
     }
@@ -2321,52 +2344,86 @@ pub async fn sync_file_range(
 
 // ── Folio accounting (mm/page-writeback.c) ──────────────────────────────
 
-/// `folio_account_dirtied`: `nr` pages of a device's mapping became dirty, which
-/// lie on `node`, as below.
-pub(crate) fn account_dirtied(wb: &BackingDevInfo, node: usize, nr: usize) {
-    let nr = nr as i64;
-    node_stat_mod(node, NodeStat::FileDirty, nr);
-    node_stat_mod(node, NodeStat::Dirtied, nr);
+/// The pages of a folio, and the node that they lie on.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct FolioPlace {
+    pub(crate) node: usize,
+    pub(crate) first: narf_memory::PhysAddr,
+    pub(crate) pages: usize,
+}
+
+impl FolioPlace {
+    /// `mod_zone_page_state(.., NR_ZONE_WRITE_PENDING, ..)`: the folio is dirty or being
+    /// written, once for each, or with -1 no more.
+    fn count_pending(&self, change: i64) {
+        narf_memory::vmstat::count_write_pending(self.first, change * self.pages as i64);
+    }
+
+    /// `lruvec_stat_mod_folio`: the folio is in `file_use`, or with -1 no more. It counts
+    /// on its node, and in the memory cgroup that it is charged to.
+    fn count_use(&self, file_use: FileUse, change: i64) {
+        let pages = change * self.pages as i64;
+        let item = match file_use {
+            FileUse::Mapped => NodeStat::FileMapped,
+            FileUse::Dirty => NodeStat::FileDirty,
+            FileUse::Writeback => NodeStat::Writeback,
+            // No page of a file is in the swap cache, which counts for itself, or is shmem.
+            FileUse::SwapCached | FileUse::SwapCacheOnly | FileUse::ShmemStays => return,
+        };
+        node_stat_mod(self.node, item, pages);
+        narf_memory::memcg::count_file_use(self.first, file_use, pages);
+    }
+}
+
+/// `folio_account_dirtied`: a folio of a device's mapping became dirty.
+pub(crate) fn account_dirtied(wb: &BackingDevInfo, folio: FolioPlace) {
+    let nr = folio.pages as i64;
+    folio.count_pending(1);
+    folio.count_use(FileUse::Dirty, 1);
+    node_stat_mod(folio.node, NodeStat::Dirtied, nr);
     wb.stat_mod(WbStat::Reclaimable, nr);
     wb.stat_mod(WbStat::Dirtied, nr);
     dirty_throttle::task_account_dirtied(nr);
 }
 
-/// `folio_account_cleaned`: `nr` dirty pages were dropped without being
-/// written (truncation).
-pub(crate) fn account_cleaned(wb: &BackingDevInfo, node: usize, nr: usize) {
-    let nr = nr as i64;
-    node_stat_mod(node, NodeStat::FileDirty, -nr);
+/// `folio_account_cleaned`: a dirty folio was dropped without being written
+/// (truncation).
+pub(crate) fn account_cleaned(wb: &BackingDevInfo, folio: FolioPlace) {
+    let nr = folio.pages as i64;
+    folio.count_pending(-1);
+    folio.count_use(FileUse::Dirty, -1);
     wb.stat_mod(WbStat::Reclaimable, -nr);
 }
 
-/// `folio_clear_dirty_for_io`: `nr` dirty pages are about to be written.
-pub(crate) fn account_clear_dirty_for_io(wb: &BackingDevInfo, node: usize, nr: usize) {
-    account_cleaned(wb, node, nr);
+/// `folio_clear_dirty_for_io`: a dirty folio is about to be written.
+pub(crate) fn account_clear_dirty_for_io(wb: &BackingDevInfo, folio: FolioPlace) {
+    account_cleaned(wb, folio);
 }
 
 /// `__folio_start_writeback`.
-pub(crate) fn account_start_writeback(wb: &BackingDevInfo, node: usize, nr: usize) {
-    let nr = nr as i64;
-    node_stat_mod(node, NodeStat::Writeback, nr);
+pub(crate) fn account_start_writeback(wb: &BackingDevInfo, folio: FolioPlace) {
+    let nr = folio.pages as i64;
+    folio.count_pending(1);
+    folio.count_use(FileUse::Writeback, 1);
     wb.stat_mod(WbStat::Writeback, nr);
 }
 
 /// `__folio_end_writeback`.
-pub(crate) fn account_end_writeback(wb: &BackingDevInfo, node: usize, nr: usize) {
-    let nr = nr as i64;
-    node_stat_mod(node, NodeStat::Writeback, -nr);
-    node_stat_mod(node, NodeStat::Written, nr);
+pub(crate) fn account_end_writeback(wb: &BackingDevInfo, folio: FolioPlace) {
+    let nr = folio.pages as i64;
+    folio.count_pending(-1);
+    folio.count_use(FileUse::Writeback, -1);
+    node_stat_mod(folio.node, NodeStat::Written, nr);
     wb.stat_mod(WbStat::Writeback, -nr);
     wb.stat_mod(WbStat::Written, nr);
     dirty_throttle::wb_writeout_add(wb, nr);
 }
 
-/// `folio_redirty_for_writepage`: the pages were dirtied again by writeback
-/// itself, not by a writer, so they do not count as newly dirtied.
-pub(crate) fn account_redirtied(wb: &BackingDevInfo, node: usize, nr: usize) {
-    let nr = nr as i64;
-    node_stat_mod(node, NodeStat::Dirtied, -nr);
+/// `folio_redirty_for_writepage`: the folio was dirtied again by writeback itself, not by
+/// a writer, so its pages do not count as newly dirtied.
+pub(crate) fn account_redirtied(wb: &BackingDevInfo, folio: FolioPlace) {
+    let nr = folio.pages as i64;
+    node_stat_mod(folio.node, NodeStat::Dirtied, -nr);
     wb.stat_mod(WbStat::Dirtied, -nr);
     dirty_throttle::task_account_dirtied(-nr);
 }

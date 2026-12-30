@@ -199,7 +199,8 @@ impl<T> SupplyCache<T> {
                 return cached.2.clone();
             }
         }
-        let value = Arc::new(refresh());
+        // The next reader may be in another protection domain.
+        let value = narf_lib::sync::with_shared_alloc(|| Arc::new(refresh()));
         let displaced = {
             let mut cached = self.value.lock();
             core::mem::replace(

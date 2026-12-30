@@ -17,7 +17,8 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::class::ExtconDevice;
 use crate::typec::{TypecConnector, TypecMux};
@@ -27,8 +28,8 @@ use crate::typec::{TypecConnector, TypecMux};
 /// Linux analogue: the per-class device list maintained by the
 /// driver model under `struct class typec_class` in
 /// `drivers/usb/typec/class.c`.
-pub static TYPEC_REGISTRY: IrqSafeSpinLock<Vec<Arc<TypecConnector>>> =
-    IrqSafeSpinLock::new(Vec::new());
+pub static TYPEC_REGISTRY: SharedRegistryLock<Vec<Arc<TypecConnector>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Board-registered Type-C muxes, keyed by connector name.
 ///
@@ -42,8 +43,8 @@ pub static TYPEC_REGISTRY: IrqSafeSpinLock<Vec<Arc<TypecConnector>>> =
 /// path binds it. A connector with no registered mux keeps
 /// `mux: None` — no mux is invented, and no board wiring is
 /// assumed.
-pub static MUX_REGISTRY: IrqSafeSpinLock<Vec<(&'static str, Arc<dyn TypecMux>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+pub static MUX_REGISTRY: SharedRegistryLock<Vec<(&'static str, Arc<dyn TypecMux>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register a mux for the connector named `connector_name`.
 ///
@@ -53,6 +54,7 @@ pub static MUX_REGISTRY: IrqSafeSpinLock<Vec<(&'static str, Arc<dyn TypecMux>)>>
 /// `typec_mux_register()` (mux.c:435) — the mux driver registers
 /// itself, and the port looks it up by connection.
 pub fn register_mux(connector_name: &'static str, mux: Arc<dyn TypecMux>) {
+    narf_memory::debug_assert_shared(&*mux);
     let mut registry = MUX_REGISTRY.lock();
     if let Some(slot) = registry
         .iter_mut()
@@ -110,6 +112,10 @@ pub fn typec_register_with_parent(
     conn: Arc<TypecConnector>,
     parent: Option<Arc<narf_filesystem::sysfs::Kobject>>,
 ) {
+    // The port driver, sysfs and the alternate modes use it, each in its own
+    // domain.
+    narf_memory::debug_assert_shared(&*conn);
+    let _shared = SharedAllocScope::enter();
     {
         let mut registry = TYPEC_REGISTRY.lock();
         if registry.iter().any(|c| Arc::ptr_eq(c, &conn)) {

@@ -1258,7 +1258,7 @@ static PHYS_ID_BUSY: narf_lib::sync::IrqSafeSpinLock<
 > = narf_lib::sync::IrqSafeSpinLock::new(TcbVec::new());
 
 fn phys_id_claim(name: &str) -> nic::Result<alloc::sync::Arc<core::sync::atomic::AtomicBool>> {
-    let mut busy = PHYS_ID_BUSY.lock();
+    let mut busy = narf_lib::sync::lock_with_spare(|| PHYS_ID_BUSY.lock(), 1);
     if busy.iter().any(|(n, _)| n == name) {
         return Err(16);
     }
@@ -1350,9 +1350,11 @@ fn phys_id_start(name: &str, seconds: u32) -> nic::Result<()> {
     let name = alloc::string::String::from(name);
     // DRIVER_0 (net): the identify window only sleeps and steps its
     // own NIC's LED through the device control (a module shim nests
-    // its module scope); the name/cancel were allocated by the caller.
+    // its module scope); the name/cancel were allocated by the caller,
+    // and what the device control allocates is as shared as it would be
+    // in a syscall.
     narf_scheduler::spawn_in_domain(
-        async move {
+        narf_lib::shared_alloc::SharedAllocFuture::new(async move {
             let sleep = narf_scheduler::narf_time::sleep_ms;
             let stopped = |name: &str| {
                 cancel.load(Ordering::Acquire) || crate::iface::device_control(name).is_none()
@@ -1386,7 +1388,7 @@ fn phys_id_start(name: &str, seconds: u32) -> nic::Result<()> {
             }
             phys_id_release(&name);
             let _ = phys_id_step(&name, nic::PhysIdState::Inactive);
-        },
+        }),
         narf_lib::id::DomainId::DRIVER_0,
     );
     Ok(())

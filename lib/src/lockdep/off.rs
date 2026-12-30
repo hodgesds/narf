@@ -6,6 +6,7 @@
 
 use core::fmt;
 use core::marker::PhantomData;
+use core::panic::Location;
 
 /// Whether this build checks the order of locks.
 pub const CHECKED: bool = false;
@@ -60,6 +61,9 @@ pub fn before(_: &LockMap, _: u8) {}
 pub fn acquire(_: &LockMap, _: u8) {}
 
 #[inline(always)]
+pub fn acquire_in_set(_: &LockMap, _: &'static Location<'static>) {}
+
+#[inline(always)]
 pub fn taken(_: &LockMap, _: u8, _: bool) {}
 
 #[inline(always)]
@@ -78,6 +82,11 @@ pub fn chained(_: &LockMap) -> u8 {
 #[inline(always)]
 pub fn chained_sleeping(_: &SleepingStack, _: &LockMap) -> u8 {
     0
+}
+
+#[inline(always)]
+pub fn any_sleeping(_: &SleepingStack) -> bool {
+    false
 }
 
 #[inline(always)]

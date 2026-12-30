@@ -2231,17 +2231,12 @@ impl Ixgbe {
             return 0;
         };
         let len = (desc.length as usize).min(out.len()).min(RX_BUF_LEN);
-        let buf_phys = queue.rx_slots.lock()[head].dma_addr().raw();
+        // The slot keeps its buffer while `head_g` is held.
+        let buf = queue.rx_slots.lock()[head].cpu_ptr_at::<u8>(0);
         for (i, b) in out[..len].iter_mut().enumerate() {
-            // SAFETY: identity-mapped DMA buffer; `buf_phys` is the
-            // descriptor-published frame address and `i < len <= RX_BUF_LEN`,
-            // so the byte read stays within the device-owned buffer.
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            *b = unsafe {
-                core::ptr::read_volatile((queue.rx_slots.lock()[head]).cpu_ptr_at::<u8>(
-                    (buf_phys + i as u64) - (queue.rx_slots.lock()[head]).dma_addr().raw(),
-                ))
-            };
+            // SAFETY: `buf` is the CPU's mapping of the slot's buffer of
+            // `RX_BUF_LEN` bytes, and `i < len <= RX_BUF_LEN`.
+            *b = unsafe { core::ptr::read_volatile(buf.add(i)) };
         }
         self.rx_rearm(q, queue, head);
         *head_g = ((head + 1) % ring_len) as u32;
@@ -2823,7 +2818,7 @@ impl Ixgbe {
         // Fresh VT epoch: drop any VF state from a previous
         // enablement (stale MACs / API versions must not leak
         // into the new one).
-        *self.vf_table.lock() = vmdq::VfTable::new();
+        self.vf_table.lock().reset();
         // VT mode rewrote `MRQC` to VMDQEN: a previously recorded
         // RSS-only config no longer matches the hardware, so drop
         // the record (callers re-apply RSS via `configure_vmdq_rss`).
@@ -4708,6 +4703,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             rx_checksum: true,
             max_tso_bytes: TX_TSO_MAX_TX as u32,
             vlan_insert: true,
+            ..narf_net::OffloadCapabilities::NONE
         },
     );
     narf_net::iface::set_owned_send_context(&name, index as u64, ixgbe_send_frame_owned);
@@ -4715,7 +4711,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // PTP hardware clock (#4076): register before publishing the
     // datapath so ethtool ts_info never reports a clock index
     // that /dev/ptpN cannot open. Detach unregisters it.
-    let phc = narf_time::phc::register(Arc::new(IxgbePhcDevice(Arc::downgrade(&dev))));
+    let phc = narf_time::phc::register(narf_lib::sync::shared_arc(IxgbePhcDevice(Arc::downgrade(
+        &dev,
+    ))));
     dev.phc_index.store(phc as i32, Ordering::Release);
     narf_filesystem::devfs_ptp::register();
     dev.init_ipsec_offload();

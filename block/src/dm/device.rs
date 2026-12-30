@@ -11,6 +11,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 
+use narf_lib::sync::shared_arc;
+
 use crate::blk_crypto::{CryptoProfile, InlineCrypt};
 use crate::disk_policy::DevId;
 use crate::registry::{BlockCaps, BlockDeviceSync, BlockIoError};
@@ -58,7 +60,7 @@ impl TableDevice {
         devt: u64,
         id: DevId,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        shared_arc(Self {
             _opener: dev.open(),
             dev,
             name,

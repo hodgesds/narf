@@ -354,7 +354,11 @@ static HANDLES: SharedRegistryLock<Vec<(u32, Vec<u32>, Clock)>> =
 
 /// Register `provider` as the clock provider at DT phandle
 /// `phandle`, replacing any previous provider there.
+///
+/// Every consumer calls through it, in its own domain: `provider` is shared
+/// memory (`narf_lib::sync::shared_arc`).
 pub fn register_provider(phandle: u32, provider: Arc<dyn ClockProvider>) {
+    narf_memory::debug_assert_shared(&*provider);
     {
         let mut providers = PROVIDERS.lock();
         if let Some(slot) = providers.iter_mut().find(|(ph, _)| *ph == phandle) {
@@ -397,6 +401,7 @@ pub fn lookup(phandle: u32, specifier: &[u32]) -> Result<Clock, ClockError> {
         .find(|(ph, _)| *ph == phandle)
         .map(|(_, provider)| provider.clone())
         .ok_or(ClockError::Deferred)?;
+    // The handle is cached for the consumers that come after this one.
     let clock = with_shared_alloc(|| Clock {
         inner: Arc::new(Inner::new(Some(phandle), Vec::from(specifier), provider)),
     });

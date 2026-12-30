@@ -1495,7 +1495,7 @@ impl Backend {
     async fn submit_request(
         &self,
         context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
-        batch: crate::intel_gpu_user::UserBatch,
+        mut batch: crate::intel_gpu_user::UserBatch,
         output: Option<&crate::intel_gpu_user::UserOutput<'_>>,
     ) -> Result<narf_lib::tcb_arena::TcbArc<CompletionFence>, crate::intel_gpu_user::OutputError>
     {
@@ -1504,6 +1504,11 @@ impl Backend {
             .owner
             .upgrade()
             .ok_or(narf_filesystem::FsError::NoDevice)?;
+        // This takes as long as the job maps memory, and everybody else waits for
+        // the owner's lock. Under it the scheduler finds it done.
+        if let Some(dma) = crate::intel_gpu::dma::for_bar(owner.pending.bar.phys.raw()) {
+            batch.0.prepare_dma(Some(dma))?;
+        }
         let awake = Awake::take(&owner).await?;
         let mut state = owner.lock_running().await;
         if state.phase != Phase::Running || owner.suspended.load(Ordering::Acquire) {
@@ -1594,6 +1599,9 @@ impl Backend {
 /// after the owner is gone) suspension is refused and resume is a no-op.
 struct PmOps(IrqSafeSpinLock<narf_lib::tcb_arena::TcbWeak<Owner>>);
 impl RuntimePmOps for PmOps {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn runtime_suspend(&self) -> RpmFuture<'_> {
         let owner = self.0.lock().upgrade();
         Box::pin(async move {
@@ -1670,7 +1678,7 @@ impl Awake {
     }
     /// Release when `fence` reaches a terminal state, not at ioctl return.
     fn until(self, fence: narf_lib::tcb_arena::TcbArc<CompletionFence>) {
-        narf_scheduler::spawn(async move {
+        crate::domain::spawn(async move {
             let _ = fence.wait().await;
             drop(self);
         });
@@ -1709,7 +1717,8 @@ impl narf_filesystem::mmap_relocation::DeviceFrameRefault for VramRefault {
         _phys: narf_memory::PhysAddr,
     ) -> narf_filesystem::mmap_relocation::DeviceRefaultFuture {
         let owner = self.0.clone();
-        Box::pin(async move {
+        // The faulting task polls it.
+        let wake = async move {
             use narf_filesystem::mmap_relocation::DeviceRefaultError;
             let owner = owner.upgrade().ok_or(DeviceRefaultError::Bus)?;
             owner
@@ -1717,7 +1726,11 @@ impl narf_filesystem::mmap_relocation::DeviceFrameRefault for VramRefault {
                 .await
                 .map(drop)
                 .map_err(|_| DeviceRefaultError::Bus)
-        })
+        };
+        Box::pin(narf_scheduler::domain_scope::DomainTask::new(
+            wake,
+            crate::domain::GRAPHICS,
+        ))
     }
 }
 
@@ -1967,7 +1980,7 @@ pub(crate) fn start_pending() {
             })
             .map(|_| crate::intel_gpu_xe_usm::Usm::new());
         if let Some(usm) = &usm {
-            narf_scheduler::spawn(crate::intel_gpu_xe_usm::serve(
+            crate::domain::spawn(crate::intel_gpu_xe_usm::serve(
                 narf_lib::tcb_arena::TcbArc::downgrade(usm),
             ));
         }
@@ -2135,13 +2148,17 @@ pub(crate) fn start_pending() {
         // only while the device may wake) and resume_noirq restores D0
         // and config before the async relight. Direct-complete, when
         // granted, skips both and leaves the runtime wake setting.
-        let bus_pm = Arc::new(narf_power::pci_pm::PciSystemPm::new_async_prepared(
-            owner.pci_pm.clone(),
-            Arc::new(OwnerPm(owner.clone())),
-        ));
+        let bus_pm =
+            narf_lib::sync::shared_arc(narf_power::pci_pm::PciSystemPm::new_async_prepared(
+                owner.pci_pm.clone(),
+                narf_lib::sync::shared_arc(OwnerPm(owner.clone())),
+            ));
         narf_power::device_pm::register_device_pm_ops(&name, bus_pm);
-        narf_power::system_pm::register_async_system_pm(&name, Arc::new(OwnerPm(owner.clone())));
-        narf_scheduler::spawn(async move { Owner::run(owner).await });
+        narf_power::system_pm::register_async_system_pm(
+            &name,
+            narf_lib::sync::shared_arc(OwnerPm(owner.clone())),
+        );
+        crate::domain::spawn(async move { Owner::run(owner).await });
     }
 }
 
@@ -4254,7 +4271,9 @@ impl Owner {
             revocation: None,
         };
         let (start, len) = closed.pool.cpu_window();
-        let refault = Arc::new(VramRefault(narf_lib::tcb_arena::TcbArc::downgrade(this)));
+        // A page fault of any process clones and calls it.
+        let refault =
+            narf_lib::sync::shared_arc(VramRefault(narf_lib::tcb_arena::TcbArc::downgrade(this)));
         // On refusal `closed` drops here and reopens kernel access.
         closed.revocation = Some(
             crate::intel_gpu_gem::cpu_mapping::revoke_window(start, len, refault)
@@ -4316,7 +4335,7 @@ impl Owner {
             crate::drm_registry::DrmCard::intel_user_backend(&*self.pending.card),
         ) {
             if !pool.restore_pending().is_empty() {
-                narf_scheduler::spawn(restore_pinned_after_resume(
+                crate::domain::spawn(restore_pinned_after_resume(
                     self.pending.index,
                     backend,
                     pool,
@@ -4456,6 +4475,9 @@ impl core::fmt::Debug for OwnerPm {
 }
 
 impl narf_power::device_pm::DevicePmOps for OwnerPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare(&self) -> Result<bool, narf_power::device_pm::DeviceSuspendError> {
         narf_power::device_pm::DevicePmOps::prepare(&*self.0)
     }
@@ -4477,6 +4499,9 @@ impl narf_power::device_pm::DevicePmOps for OwnerPm {
 }
 
 impl narf_power::system_pm::AsyncSystemPm for OwnerPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
         narf_power::system_pm::AsyncSystemPm::prepare_suspend(&*self.0)
     }
@@ -4486,6 +4511,9 @@ impl narf_power::system_pm::AsyncSystemPm for OwnerPm {
 }
 
 impl narf_power::device_pm::DevicePmOps for Owner {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     /// `.prepare`: ask for direct-complete only where Linux xe allows
     /// it ([`display_rpm::direct_complete`]: integrated display,
     /// runtime-suspended, may not wake, no unsaved local memory,
@@ -4543,6 +4571,9 @@ impl narf_power::device_pm::DevicePmOps for Owner {
 }
 
 impl narf_power::system_pm::AsyncSystemPm for Owner {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
         Box::pin(async move {
             use narf_power::device_pm::DeviceSuspendError as E;
@@ -4722,7 +4753,7 @@ impl narf_power::system_pm::AsyncSystemPm for Owner {
                 crate::drm_registry::DrmCard::intel_user_backend(&*self.pending.card),
             ) {
                 if !pool.restore_pending().is_empty() {
-                    narf_scheduler::spawn(restore_pinned_after_resume(
+                    crate::domain::spawn(restore_pinned_after_resume(
                         self.pending.index,
                         backend,
                         pool,
@@ -4942,7 +4973,7 @@ pub(crate) fn probe_nvl_display(
     crate::intel_gpu::dma::install(&device, bar, dma)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let index = crate::drm_registry::count() as u32;
-    let card = Arc::new(IntelGpuCard::new(
+    let card = narf_lib::sync::shared_arc(IntelGpuCard::new(
         alloc::format!("card{index}"),
         device.id.vendor,
         device.id.device,
@@ -5027,7 +5058,7 @@ pub(crate) fn probe_discrete(
         None
     };
     let index = crate::drm_registry::count() as u32;
-    let card = Arc::new(IntelGpuCard::new(
+    let card = narf_lib::sync::shared_arc(IntelGpuCard::new(
         alloc::format!("card{index}"),
         device.id.vendor,
         device.id.device,

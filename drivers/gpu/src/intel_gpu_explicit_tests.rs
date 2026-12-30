@@ -26,9 +26,11 @@ impl Fds {
 }
 impl IoctlContext for Fds {
     fn read(&self, address: u64, data: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.user.read(address, data)
     }
     fn write(&self, address: u64, data: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if self.fail_report.load(Ordering::Relaxed) && address == 120 {
             return Err(FsError::BadAddress);
         }

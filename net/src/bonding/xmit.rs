@@ -8,7 +8,7 @@
 //! The state lock covers the choice only; the slave's device is looked up
 //! and used after it is dropped.
 
-use alloc::vec::Vec;
+use narf_lib::tcb_map::TcbChunks;
 
 use super::main::slave_dev_is_up;
 use super::{
@@ -19,64 +19,6 @@ use super::{
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::pkt::ETH_HDR_LEN;
 
-/// Software fallback for an offload the chosen slave lacks (the features
-/// changed after the stack built the frame): `skb_gso_segment` /
-/// `skb_checksum_help`, as the VLAN device does.
-fn sw_fallback(
-    frame: &[u8],
-    meta: &crate::TxMeta,
-    allowed: &crate::OffloadCapabilities,
-) -> Option<Result<Vec<Vec<u8>>, ()>> {
-    if let Some(mss) = meta.tso_mss {
-        if allowed.max_tso_bytes == 0 {
-            let segs = match frame.get(12..14) {
-                Some([0x86, 0xdd]) => crate::gso::segment_ipv6_tcp(frame, usize::from(mss)),
-                _ => crate::gso::segment_ipv4_tcp(frame, usize::from(mss)),
-            };
-            return Some(match segs {
-                Some(v) if v.len() == 1 && v[0].as_slice() == frame => {
-                    checksum_help(frame, crate::L4CsumKind::Tcp).map(|f| alloc::vec![f])
-                }
-                Some(v) => Ok(v),
-                None => Err(()),
-            });
-        }
-        return None;
-    }
-    let kind = meta.csum_l4?;
-    if allowed.tx_checksum {
-        return None;
-    }
-    Some(checksum_help(frame, kind).map(|f| alloc::vec![f]))
-}
-
-fn checksum_help(frame: &[u8], kind: crate::L4CsumKind) -> Result<Vec<u8>, ()> {
-    let eth = ETH_HDR_LEN;
-    let (l4, proto) = match frame.get(12..14).ok_or(())? {
-        [0x08, 0x00] => {
-            let ihl = usize::from(frame.get(eth).ok_or(())? & 0x0f) * 4;
-            (eth + ihl, *frame.get(eth + 9).ok_or(())?)
-        }
-        [0x86, 0xdd] => (eth + 40, *frame.get(eth + 6).ok_or(())?),
-        _ => return Err(()),
-    };
-    let field = match (kind, proto) {
-        (crate::L4CsumKind::Tcp, crate::pkt::IP_PROTO_TCP) => l4 + 16,
-        (crate::L4CsumKind::Udp, crate::pkt::IP_PROTO_UDP) => l4 + 6,
-        _ => return Err(()),
-    };
-    if frame.len() < field + 2 {
-        return Err(());
-    }
-    let mut out = frame.to_vec();
-    let mut csum = crate::pkt::ip_checksum(&out[l4..]);
-    if proto == crate::pkt::IP_PROTO_UDP && csum == 0 {
-        csum = 0xffff;
-    }
-    out[field..field + 2].copy_from_slice(&csum.to_be_bytes());
-    Ok(out)
-}
-
 /// `bond_dev_queue_xmit`: send `frame` on one slave, with the software
 /// offload fallback.
 fn bond_dev_queue_xmit(
@@ -85,21 +27,7 @@ fn bond_dev_queue_xmit(
     meta: crate::TxMeta,
     info: iface::TxSkbInfo,
 ) -> Result<(), ()> {
-    match sw_fallback(frame, &meta, &slave.offloads) {
-        None => slave.xmit_meta_info(frame, meta, info),
-        Some(resolved) => {
-            let plain = crate::TxMeta {
-                vlan_tag: meta.vlan_tag,
-                more: meta.more,
-                ..crate::TxMeta::plain()
-            };
-            let mut result = Ok(());
-            for f in resolved? {
-                result = result.and(slave.xmit_meta_info(&f, plain, info));
-            }
-            result
-        }
-    }
+    crate::vlan::xmit_tagged(slave, frame, meta, info, None, &slave.offloads)
 }
 
 /// The device of a chosen slave, if it can send now. Linux hands the frame
@@ -217,7 +145,7 @@ fn xmit_broadcast(
     info: iface::TxSkbInfo,
     usable_only: bool,
 ) -> Result<(), ()> {
-    let slaves: Vec<DevUid> = {
+    let slaves: TcbChunks<DevUid> = {
         let s = bond.state.lock();
         s.slaves
             .iter()

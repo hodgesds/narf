@@ -85,7 +85,6 @@
 //! selected.
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -99,7 +98,8 @@ use narf_bus::{BusDevice, BusDeviceCap, MatchKind, MmioRegion, PciMatch, ProbeEr
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_map::TcbQueue;
 
 use crate::amd_ccp::{
     passthru_function, queue_reg, CcpError, CcpMmio, Desc, COMMANDS_PER_QUEUE, DESC_SIZE_BYTES,
@@ -176,9 +176,9 @@ struct Hw {
     mmio: Box<dyn CcpMmio + Send>,
     q: Vec<QState>,
     /// Requests waiting for a command queue (`ccp->cmd`).
-    cmd: VecDeque<Waiter>,
+    cmd: TcbQueue<Waiter>,
     /// Requests beyond [`MAX_CMD_QLEN`] (`ccp->backlog`).
-    backlog: VecDeque<Waiter>,
+    backlog: TcbQueue<Waiter>,
     /// Queues handed to a waiter that has not collected them yet.
     granted: Vec<(u64, usize)>,
     next_ticket: u64,
@@ -486,8 +486,8 @@ impl CcpDevice {
             hw: SharedRegistryLock::new(Hw {
                 mmio,
                 q: states,
-                cmd: VecDeque::new(),
-                backlog: VecDeque::new(),
+                cmd: TcbQueue::new(),
+                backlog: TcbQueue::new(),
                 granted: Vec::new(),
                 next_ticket: 0,
                 rr: 0,
@@ -601,14 +601,15 @@ impl CcpDevice {
     /// queue with [`CcpError::Stopped`]. Requests already running
     /// finish; [`Self::idle`] reports when they have.
     pub fn shutdown(&self) {
-        let wakers: Vec<Waker> = {
+        let waiters = {
             let mut hw = self.hw.lock();
             hw.stopped = true;
-            let mut w: Vec<Waker> = hw.cmd.drain(..).filter_map(|w| w.waker).collect();
-            w.extend(hw.backlog.drain(..).filter_map(|w| w.waker));
-            w
+            [
+                core::mem::take(&mut hw.cmd),
+                core::mem::take(&mut hw.backlog),
+            ]
         };
-        for w in wakers {
+        for w in waiters.into_iter().flatten().filter_map(|w| w.waker) {
             w.wake();
         }
     }
@@ -1147,7 +1148,7 @@ pub fn register_dma(dev: &Arc<CcpDevice>, name: &str) -> Result<Arc<DmaDevice>, 
             max_segment: u64::from(u32::MAX),
             phandle: None,
         },
-        Arc::new(CcpDma { dev: dev.clone() }),
+        narf_lib::sync::shared_arc(CcpDma { dev: dev.clone() }),
     )
 }
 
@@ -1262,7 +1263,7 @@ struct Bound {
     _irq: Option<IrqRoute>,
 }
 
-static PROBED: IrqSafeSpinLock<Vec<Bound>> = IrqSafeSpinLock::new(Vec::new());
+static PROBED: SharedRegistryLock<Vec<Bound>> = SharedRegistryLock::new(Vec::new());
 
 /// CCPs bound so far.
 pub fn probed() -> Vec<Arc<CcpDevice>> {

@@ -79,6 +79,8 @@ fn pinned(cpu: usize) -> narf_scheduler::TaskSpec {
 fn wait_until(ns: u64, mut done: impl FnMut() -> bool) -> bool {
     let deadline = narf_time::monotonic_ns().saturating_add(ns);
     loop {
+        // This CPU may run masked, and a peer may wait for its answer.
+        narf_lib::sync::service_masked_spin();
         if done() {
             return true;
         }
@@ -169,7 +171,7 @@ impl Fixture {
         let knobs = dirty_throttle::__knobs_for_test();
         dirty_throttle::__reset_current_task_throttle();
         let bdi = BackingDevInfo::register(name);
-        let cache = Arc::new(PageCache::with_capacity(4096));
+        let cache = Arc::new(PageCache::new());
         cache.attach_bdi(&bdi);
         let base = writeback::node_page_state_snapshot(NodeStat::FileDirty)
             + writeback::node_page_state_snapshot(NodeStat::Writeback);
@@ -1152,46 +1154,52 @@ kernel_test_in!(
     smoke_writeback_mmap_store_survives_sync
 );
 
-/// Reclaim is offered a mapped page to unmap while it is clean, and not while it
-/// holds a store that is not written.
-fn smoke_writeback_mapped_page_is_offered_to_reclaim_when_clean() -> TestResult {
+/// Reclaim has a mapped page taken out of the mappings, by its file and its place there.
+/// One with a store that is not written stays in the cache until it is written.
+fn smoke_writeback_mapped_page_goes_once_written() -> TestResult {
+    const ANCHOR: usize = 0x5eed_0002;
+    static ASKED: IrqSafeSpinLock<Option<(usize, u64, u64)>> = IrqSafeSpinLock::new(None);
+    fn unmap(anchor: usize, pages: &[(u64, u64)]) {
+        for &(offset, phys) in pages {
+            // Others may be reclaimed meanwhile, and faulted in again.
+            if anchor == ANCHOR {
+                *ASKED.lock() = Some((anchor, offset, phys));
+                page_cache::release_mapped_folio(phys);
+            }
+        }
+    }
+
     let fx = Fixture::new("wb-test-mapped-reclaim");
+    page_cache::register_for_reclaim(&fx.cache);
     let node = Node::new(&fx, 1);
     let Some(folio) = node.folio(0) else {
         return TestResult::Fail("could not fill the page");
     };
-    let phys = node.mapping.mmap_frame(&folio, 0x5eed_0002);
-    // Other pages may be mapped too: go on from this one.
-    let offered = || {
-        let mut pages = [page_cache::MappedPage::default(); 1];
-        let (found, next) = page_cache::mapped_clean_pages(u64::MAX, phys, &mut pages);
-        (found == 1 && pages[0].phys == phys && next == phys + 4096)
-            .then_some((pages[0].anchor, pages[0].offset))
-    };
-    let clean = offered();
+    let phys = node.mapping.mmap_frame(&folio, ANCHOR);
+    drop(folio);
+    let (first, last) = (page_cache::PageKey::FIRST, page_cache::PageKey::LAST);
+    let reclaim = || fx.cache.__reclaim_for_test(first, last);
+    let before = page_cache::__swap_unmap_hook(Some(unmap));
     let stored = page_cache::mapped_folio_write_fault(phys);
-    let dirty = offered();
+    let while_dirty = (reclaim(), fx.cache.len(), ASKED.lock().take());
     let synced = poll(writeback::sync_inodes_sb(&fx.bdi)).is_some();
-    let written = offered();
-    page_cache::release_mapped_folio(phys);
-    let unmapped = offered();
-    if clean != Some((0x5eed_0002, 0)) {
-        return TestResult::Fail("a clean mapped page is not offered to reclaim");
+    let once_written = (reclaim(), fx.cache.len(), ASKED.lock().take());
+    page_cache::__swap_unmap_hook(before);
+    if while_dirty.2 != Some((ANCHOR, 0, phys)) {
+        page_cache::release_mapped_folio(phys);
+        return TestResult::Fail("reclaim did not have the mapped page unmapped");
     }
-    if !stored || dirty.is_some() {
-        return TestResult::Fail("a page with an unwritten store is offered to reclaim");
+    if !stored || while_dirty.0 != 0 || while_dirty.1 != 1 {
+        return TestResult::Fail("reclaim took a page with an unwritten store");
     }
-    if !synced || written.is_none() {
-        return TestResult::Fail("a written page is not offered to reclaim");
-    }
-    if unmapped.is_some() {
-        return TestResult::Fail("a page that nobody maps is offered to be unmapped");
+    if !synced || once_written != (1, 0, None) {
+        return TestResult::Fail("reclaim left the page once it was written");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "filesystem/writeback",
-    smoke_writeback_mapped_page_is_offered_to_reclaim_when_clean
+    smoke_writeback_mapped_page_goes_once_written
 );
 
 /// Truncate under writeback: the filesystem must not free or reuse the

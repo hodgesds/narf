@@ -39,12 +39,12 @@
 //! and the `write_space` work).
 
 use crate::tcb_map::TcbMap;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbQueue;
 
 use super::state::{XfrmState, EAGAIN, EINVAL, EMSGSIZE, ENOBUFS, ENOENT, EOPNOTSUPP};
 use super::uapi::*;
@@ -59,7 +59,6 @@ const IKE_RCVBUF: usize = 131072;
 /// `READ_ONCE(net_hotdata.max_backlog)`: ESP messages waiting while the
 /// connection's sender is busy (`espintcp_queue_out`).
 const OUT_QUEUE_MAX: usize = 1000;
-const ECONNRESET: i32 = 104;
 /// `MSG_*` flags `recv` / `send` look at.
 pub const MSG_PEEK: u32 = 2;
 pub const MSG_TRUNC: u32 = 0x20;
@@ -70,7 +69,7 @@ pub const MSG_DONTWAIT: u32 = 0x40;
 struct Rx {
     /// Bytes of an incomplete message.
     buf: Vec<u8>,
-    ike: VecDeque<Vec<u8>>,
+    ike: TcbQueue<Vec<u8>>,
     ike_bytes: usize,
     /// `sk_err` set by the parser (`strp_abort_strp`) or the connection.
     err: i32,
@@ -90,7 +89,7 @@ struct Ctx {
     /// with `try_lock` from the output path (`tx_running`).
     tx: IrqSafeSpinLock<Vec<u8>>,
     /// `ctx->out_queue`.
-    out_queue: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    out_queue: IrqSafeSpinLock<TcbQueue<Vec<u8>>>,
 }
 
 static CTXS: IrqSafeSpinLock<TcbMap<u32, Arc<Ctx>>> = IrqSafeSpinLock::new(TcbMap::new());
@@ -130,7 +129,7 @@ pub fn attach(net_ns_id: u64, tcb: u32) -> Result<(), i32> {
         family,
         rx: IrqSafeSpinLock::new(Rx::default()),
         tx: IrqSafeSpinLock::new(Vec::new()),
-        out_queue: IrqSafeSpinLock::new(VecDeque::new()),
+        out_queue: IrqSafeSpinLock::new(TcbQueue::new()),
     });
     {
         let mut m = CTXS.lock();
@@ -417,7 +416,11 @@ fn find(x: &XfrmState, e: &EncapTmpl) -> Option<Arc<Ctx>> {
     if !any() {
         return None;
     }
-    let all: Vec<Arc<Ctx>> = CTXS.lock().values().cloned().collect();
+    let all: Vec<Arc<Ctx>> = narf_lib::sync::snapshot_pre_reserved(
+        || CTXS.lock(),
+        |ctxs| ctxs.len(),
+        |ctxs, all| all.extend(ctxs.values().cloned()),
+    );
     all.into_iter().find(|c| {
         if c.net_ns_id != x.net_ns_id || c.family != x.family {
             return false;
@@ -440,44 +443,72 @@ pub(crate) fn has_sock(x: &XfrmState, e: &EncapTmpl) -> bool {
     find(x, e).is_some()
 }
 
-/// `esp_output_tail_tcp` → `espintcp_push_skb` for the ESP packet `esp`
-/// of `x`: the length field and the packet go to the connection; the
-/// outer IP header is not sent. The packet is consumed either way; an
-/// error only says why it was dropped.
+/// `esp_output_tail_tcp` for the ESP packet `esp` of `x`: the length field and
+/// the packet go to the connection; the outer IP header is not sent. As in
+/// Linux it is a softirq that hands them over, so that TCP's way out does not
+/// add to the stack of the packet's own ([`crate::softnet::queue_esp_in_tcp`]).
+/// The packet is consumed either way; an error only says why it was dropped.
 pub(crate) fn output(x: &XfrmState, e: &EncapTmpl, esp: &[u8]) -> Result<(), i32> {
+    let _stack = crate::crossing::into_stack();
     let len = esp.len() + 2;
     if len > IP_MAX_MTU {
         return Err(EMSGSIZE);
     }
-    let c = find(x, e).ok_or(ENOENT)?;
-    let mut m = Vec::with_capacity(len);
-    m.extend_from_slice(&(len as u16).to_be_bytes());
-    m.extend_from_slice(esp);
-    let Some(mut tx) = c.tx.try_lock() else {
-        // The sender is busy (the socket is "owned by user"): queue for
-        // it, then make sure someone runs the queue.
-        {
-            let mut q = c.out_queue.lock();
-            if q.len() >= OUT_QUEUE_MAX {
-                return Err(ENOBUFS);
+    let to = find(x, e).ok_or(ENOENT)?;
+    let mut message = Vec::with_capacity(len);
+    message.extend_from_slice(&(len as u16).to_be_bytes());
+    message.extend_from_slice(esp);
+    if crate::softnet::queue_esp_in_tcp(Outgoing { to, message }) {
+        Ok(())
+    } else {
+        Err(ENOBUFS)
+    }
+}
+
+/// An ESP message on its way to its connection.
+pub(crate) struct Outgoing {
+    to: Arc<Ctx>,
+    message: Vec<u8>,
+}
+
+impl core::fmt::Debug for Outgoing {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Outgoing")
+            .field("tcb", &self.to.tcb)
+            .field("len", &self.message.len())
+            .finish()
+    }
+}
+
+impl Outgoing {
+    /// `esp_output_tcp_finish` → `espintcp_push_skb`.
+    pub(crate) fn push(self) {
+        let Self { to: c, message } = self;
+        let Some(mut tx) = c.tx.try_lock() else {
+            // The sender is busy (the socket is "owned by user"): queue for
+            // it, then make sure someone runs the queue.
+            {
+                let mut q = c.out_queue.lock();
+                if q.len() >= OUT_QUEUE_MAX {
+                    return;
+                }
+                q.push_back(message);
             }
-            q.push_back(m);
+            tx_run(&c);
+            return;
+        };
+        if !established(c.tcb) {
+            return;
         }
+        let _ = push(&c, &mut tx);
+        if !tx.is_empty() {
+            return;
+        }
+        *tx = message;
+        let _ = push(&c, &mut tx);
+        drop(tx);
         tx_run(&c);
-        return Ok(());
-    };
-    if !established(c.tcb) {
-        return Err(ECONNRESET);
     }
-    let _ = push(&c, &mut tx);
-    if !tx.is_empty() {
-        return Err(ENOBUFS);
-    }
-    *tx = m;
-    let _ = push(&c, &mut tx);
-    drop(tx);
-    tx_run(&c);
-    Ok(())
 }
 
 /// `espintcp_poll` (`datagram_poll_queue` on the IKE queue) for the TCP

@@ -1298,6 +1298,8 @@ fn smoke_rtl8188eu_receiver_composes_claim_rx_gate_and_proven_stop() -> TestResu
         }
     }
     {
+        // `begin_receive` takes the lock of the control pipe with this one held.
+        let starts = bulk.state.lock().starts;
         let m = control.0.lock();
         let posted = m
             .ops
@@ -1309,7 +1311,7 @@ fn smoke_rtl8188eu_receiver_composes_claim_rx_gate_and_proven_stop() -> TestResu
             .iter()
             .position(|op| matches!(op,Op::Write(0x100,v)if v[0]&0xc0==0x80))
             .unwrap();
-        if posted >= opened || bulk.state.lock().starts != 1 || m.regs[0x100] & 0xc0 != 0x80 {
+        if posted >= opened || starts != 1 || m.regs[0x100] & 0xc0 != 0x80 {
             return TestResult::Fail(
                 "MAC RX opened before persistent buffer ownership or TX opened",
             );

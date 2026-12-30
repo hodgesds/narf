@@ -464,7 +464,7 @@ impl H5Transport {
         // re-binding the same UART replaces its ops.
         narf_power::device_pm::register_device_pm_ops(
             &alloc::format!("h5-{}", transport.port_name()),
-            alloc::sync::Arc::new(H5TransportPm::new(transport.clone())),
+            narf_lib::sync::shared_arc(H5TransportPm::new(transport.clone())),
         );
         Some(transport)
     }
@@ -1385,8 +1385,10 @@ pub mod tests {
             // by bring-up.
             op::HCI_READ_LOCAL_NAME => &[0u8; 248],
             op::HCI_READ_CLASS_OF_DEVICE => &[0x0C, 0x01, 0x00],
-            // LE features (8 bytes), read last.
-            op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES => &[0u8; 8],
+            // LE features and states (8 bytes each), read last.
+            op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES | op::HCI_LE_READ_SUPPORTED_STATES => {
+                &[0u8; 8]
+            }
             _ => &[],
         };
         let mut params = Vec::with_capacity(4 + ret.len());
@@ -1706,7 +1708,7 @@ pub mod tests {
         );
         device_pm::register_device_pm_ops(
             "h5-pm-fixture",
-            Arc::new(H5TransportPm::new(transport.clone())),
+            narf_lib::sync::shared_arc(H5TransportPm::new(transport.clone())),
         );
         Some((peer, transport, index))
     }
@@ -1842,7 +1844,7 @@ pub mod tests {
         }
         device_pm::register_device_pm_ops(
             "h5-pm-no-index",
-            Arc::new(H5TransportPm::new(transport.clone())),
+            narf_lib::sync::shared_arc(H5TransportPm::new(transport.clone())),
         );
         if !device_pm::suspend_all_devices().ok() || !peer.saw_link(LinkControlKind::Sleep) {
             return TestResult::Fail("suspend without an index did not send SLEEP");

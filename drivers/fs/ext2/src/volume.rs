@@ -35,6 +35,7 @@ use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuff
 use narf_lib::mutex::Mutex;
 
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
+use narf_lib::tcb_map::TcbChunks;
 use narf_time::now_wall;
 
 use super::group_desc::GroupDesc;
@@ -353,7 +354,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// data in the running transaction (jbd2's `t_inode_list`). Their dirty
     /// pages are written before that transaction commits
     /// ([`Self::write_ordered_data`]).
-    ordered: IrqSafeSpinLock<Vec<Weak<super::node::Ext2Node<B>>>>,
+    ordered: IrqSafeSpinLock<TcbChunks<Weak<super::node::Ext2Node<B>>>>,
     /// The inode cache (Linux `fs/inode.c` icache): at most one live
     /// `Ext2Node` per on-disk inode, so every lookup, open, hard link and
     /// `FsInstance::root` of one inode shares one in-memory inode — and,
@@ -369,7 +370,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// inode its node dropped with: a write after unlink defers its inode
     /// to writeback, so the disk copy can be behind the block map the
     /// release must free. Drained by [`Self::lock_inode_updates`].
-    orphans: IrqSafeSpinLock<Vec<(u32, Option<Inode>)>>,
+    orphans: IrqSafeSpinLock<TcbChunks<(u32, Option<Inode>)>>,
     /// The on-disk orphan record: the orphan file and the `s_last_orphan`
     /// list (`orphan.rs`).
     pub(crate) orphans_state: IrqSafeSpinLock<orphan::Orphans>,
@@ -436,6 +437,8 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// `data_err=abort` in force: a failed ordered-data write at journal
     /// commit aborts the journal instead of committing (`jbd.rs`).
     data_err_abort: core::sync::atomic::AtomicBool,
+    /// `PolicyOptions::ext2_type` of the mount that made the volume.
+    ext2_type: bool,
     /// The gate rules this mount was made under.
     profile: sb_state::GateProfile,
     /// Why the gate refused a read-write mount, if it did.
@@ -1101,10 +1104,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             page_cache: page_cache.clone(),
             bdev_mapping: BlockMapping::new(page_cache, 0),
             bdi,
-            ordered: IrqSafeSpinLock::new(Vec::new()),
+            ordered: IrqSafeSpinLock::new(TcbChunks::new()),
             icache: IrqSafeSpinLock::new(BTreeMap::new()),
             inode_writes: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)),
-            orphans: IrqSafeSpinLock::new(Vec::new()),
+            orphans: IrqSafeSpinLock::new(TcbChunks::new()),
             orphans_state: IrqSafeSpinLock::new(orphan::Orphans::default()),
             large_file: core::sync::atomic::AtomicBool::new(
                 superblock.feature_ro_compat & super::superblock::ro_compat::LARGE_FILE != 0,
@@ -1124,6 +1127,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             access_times: IrqSafeSpinLock::new(()),
             errors_policy: core::sync::atomic::AtomicU8::new(errors_policy.code()),
             data_err_abort: core::sync::atomic::AtomicBool::new(data_err_abort),
+            ext2_type: policy.ext2_type,
             profile,
             refusal,
             mount_state,
@@ -2159,12 +2163,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// [`Self::prewrite_ordered`] for a caller that has claimed it.
     async fn prewrite_ordered_nodes(&self) {
-        let nodes: Vec<_> = self
-            .ordered
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let nodes = narf_lib::sync::snapshot_pre_reserved(
+            || self.ordered.lock(),
+            |ordered| ordered.len(),
+            |ordered, nodes| nodes.extend(ordered.iter().filter_map(Weak::upgrade)),
+        );
         for node in nodes {
             node.prewrite_ordered().await;
         }
@@ -2178,13 +2181,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Whether a live node holds an inode whose last link is gone (Linux's
     /// `s_remove_count`).
     pub(crate) fn has_open_unlinked(&self) -> bool {
-        let nodes: Vec<_> = self
-            .icache
-            .lock()
-            .values()
-            .filter_map(|w| w.upgrade())
-            .collect();
-        nodes.iter().any(|node| node.is_orphaned())
+        self.live_nodes().iter().any(|node| node.is_orphaned())
+    }
+
+    /// The nodes in the inode cache that are in use. Room for them is allocated
+    /// with its lock free, and they are let go of without it.
+    pub(crate) fn live_nodes(&self) -> Vec<Arc<super::node::Ext2Node<B>>> {
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.icache.lock(),
+            |nodes| nodes.len(),
+            |nodes, live| live.extend(nodes.values().filter_map(Weak::upgrade)),
+        )
     }
 
     /// Queue an orphaned inode whose last node just dropped, with the
@@ -2228,7 +2235,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Directory metadata is write-through. Complete deferred inode teardown
     /// before flushing the device, and preserve a failed flush as an error.
-    pub(crate) async fn sync_metadata(&self) -> Result<(), FsError> {
+    pub(crate) fn sync_metadata(
+        &self,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.sync_metadata_in_scope())
+    }
+
+    /// [`Self::sync_metadata`], with reclaim kept out of filesystems.
+    async fn sync_metadata_in_scope(&self) -> Result<(), FsError> {
         self.check_not_aborted()?;
         if self.is_read_only() {
             return self.check_not_aborted();
@@ -3132,7 +3146,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// Free block `block_no` (absolute 1-based).
-    pub async fn free_block(&self, block_no: u64) -> Result<(), FsError> {
+    pub fn free_block(
+        &self,
+        block_no: u64,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.free_block_in_scope(block_no))
+    }
+
+    /// [`Self::free_block`], with reclaim kept out of filesystems.
+    async fn free_block_in_scope(&self, block_no: u64) -> Result<(), FsError> {
         self.check_freeable(block_no, 1).await?;
         let _allocation = self.allocation_lock.lock().await;
         let bpg = self.superblock.blocks_per_group as u64;
@@ -3331,7 +3353,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     ///
     /// LINUX-GAP: no Orlov spreading of new directories across groups
     /// (`find_group_orlov`).
-    pub async fn alloc_inode(&self) -> Result<u32, FsError> {
+    pub fn alloc_inode(&self) -> impl core::future::Future<Output = Result<u32, FsError>> + '_ {
+        narf_memory::context::nofs(self.alloc_inode_in_scope())
+    }
+
+    /// [`Self::alloc_inode`], with reclaim kept out of filesystems.
+    async fn alloc_inode_in_scope(&self) -> Result<u32, FsError> {
         // EROFS before ENOSPC, as the VFS refuses a read-only mount before
         // the filesystem looks for space.
         if self.is_read_only() {
@@ -3407,7 +3434,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.write_new_inode(inode_no, &deleted).await
     }
 
-    async fn release_inode_allocation(&self, inode_no: u32) -> Result<(), FsError> {
+    fn release_inode_allocation(
+        &self,
+        inode_no: u32,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.release_inode_allocation_in_scope(inode_no))
+    }
+
+    /// [`Self::release_inode_allocation`], with reclaim kept out of filesystems.
+    async fn release_inode_allocation_in_scope(&self, inode_no: u32) -> Result<(), FsError> {
         // The number is about to become reusable: a node still held for the
         // freed inode must not be what a later `iget` of a NEW inode with the
         // same number returns. Unhash it (Linux `remove_inode_hash`).
@@ -3424,7 +3459,20 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Keep `bg_used_dirs_count` synchronized with directory inode creation
     /// and removal, including its group-descriptor checksum.
-    pub async fn note_dir_count_delta(&self, inode_no: u32, delta: i64) -> Result<(), FsError> {
+    pub fn note_dir_count_delta(
+        &self,
+        inode_no: u32,
+        delta: i64,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.note_dir_count_delta_in_scope(inode_no, delta))
+    }
+
+    /// [`Self::note_dir_count_delta`], with reclaim kept out of filesystems.
+    async fn note_dir_count_delta_in_scope(
+        &self,
+        inode_no: u32,
+        delta: i64,
+    ) -> Result<(), FsError> {
         let _allocation = self.allocation_lock.lock().await;
         let (group, _) = self
             .inode_group_and_index(inode_no)

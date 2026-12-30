@@ -26,7 +26,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// One control's identity.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -344,7 +344,7 @@ impl Control {
 
 // ── Registry ────────────────────────────────────────────────────────
 
-static MIXER_REGISTRY: IrqSafeSpinLock<Vec<CardMixer>> = IrqSafeSpinLock::new(Vec::new());
+static MIXER_REGISTRY: SharedRegistryLock<Vec<CardMixer>> = SharedRegistryLock::new(Vec::new());
 
 /// Reset the mixer registry (test-only).
 pub fn __reset_for_test() {

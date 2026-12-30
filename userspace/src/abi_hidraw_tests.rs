@@ -15,7 +15,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use async_trait::async_trait;
 use narf_input::hid_device::{self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 
 const BAD: u64 = 0x0000_8000_0000_0000;
 const EIO: i64 = -5;
@@ -128,7 +128,8 @@ impl HidTransport for Token {
             return Err(e);
         }
         if set {
-            self.sets.lock().push((id, buf.to_vec(), kind));
+            // This runs in the driver's domain, and the test reads it outside.
+            with_shared_alloc(|| self.sets.lock().push((id, buf.to_vec(), kind)));
             return Ok(buf.len());
         }
         let reply = [id, 0x11, 0x22, 0x33];

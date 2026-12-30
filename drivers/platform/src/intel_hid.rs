@@ -800,6 +800,8 @@ fn read_dmi() -> DmiInfo {
 /// Initialize the Intel HID Event Filter + Virtual Buttons
 /// drivers.
 pub fn init() {
+    // The notifications use the devices in the input domain.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let dmi = read_dmi();
     let mut bus = AmlBus;
     let mut found = 0usize;

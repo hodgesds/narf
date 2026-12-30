@@ -26,6 +26,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, MmapLifetime, Mode, Stat};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tcb_map::TcbChunks;
+use narf_memory::shmem::ShmemError;
+use narf_memory::shmem_object::ShmemObject;
 use narf_memory::{
     AddressSpace, AddressSpaceError, FileFaultError, MappingReceipt, PhysAddr, RegionPerms,
     VirtAddr, VmaAdvice, ZapOutcome,
@@ -37,103 +40,26 @@ use crate::fd::{Description, OpenFileDescription};
 mod futex_index;
 pub(crate) use futex_index::{Identity as SharedFutexIdentity, Key as SharedFutexKey};
 
-const ANON_SHARED_INLINE_PAGES: usize = 4;
-
 /// The unnamed shmem inode behind one `MAP_SHARED | MAP_ANONYMOUS` mapping.
 ///
 /// This deliberately is not a full MemFs inode. Linux uses an unlinked shmem
 /// file here, but the hot stress-ng shape creates tens of thousands of
 /// three-page objects: giving every one its own superblock, quota tables,
-/// xattrs, timestamps and B-tree node makes kernel metadata rival the resident
-/// pages. Four atomic slots cover that common shape without another allocation;
-/// larger objects spill into the same fallible sparse backing used by VMAs.
+/// xattrs and timestamps makes kernel metadata rival the resident
+/// pages. A [`ShmemObject`] has a list as long as its pages need.
 struct AnonymousSharedFile {
     len: u64,
-    inline: [AtomicU64; ANON_SHARED_INLINE_PAGES],
-    overflow: IrqSafeSpinLock<narf_memory::region_backing::RegionBacking>,
-    policy: narf_memory::SharedPolicy,
-    commit: narf_memory::commit::SharedCommit,
+    object: ShmemObject,
 }
 
-impl AnonymousSharedFile {
-    fn new(len: u64, commit: narf_memory::commit::SharedCommit) -> Self {
-        Self {
-            len,
-            inline: [const { AtomicU64::new(0) }; ANON_SHARED_INLINE_PAGES],
-            overflow: IrqSafeSpinLock::new(narf_memory::region_backing::RegionBacking::new()),
-            policy: narf_memory::SharedPolicy::new(),
-            commit,
-        }
-    }
-
-    fn allocate_zeroed(&self, index: usize) -> Result<narf_memory::PhysFrame, FsError> {
-        let index = index as u64;
-        // Shared anonymous memory is shmem: charged to the memory cgroup of
-        // the task that faults it in, uncharged by its final free.
-        // The memory policy places it (`shmem_get_pgoff_policy`).
-        // `shmem_inode_acct_blocks` comes before.
-        self.commit.add_page().map_err(|_| FsError::NoSpace)?;
-        let frame =
-            narf_memory::frame::alloc_shmem_frame(self.policy.at(index), index).map_err(|_| {
-                self.commit.remove_page();
-                FsError::OutOfMemory
-            })?;
-        // SAFETY: this fresh allocator frame is exclusively owned here and is
-        // reachable through the kernel direct map.
-        unsafe {
-            core::ptr::write_bytes(frame.start_address().kernel_mut_ptr::<u8>(), 0, 4096);
-        }
-        Ok(frame)
-    }
-
-    fn inline_fault(&self, index: usize) -> Result<u64, FsError> {
-        let slot = &self.inline[index];
-        let existing = slot.load(Ordering::Acquire);
-        if existing != 0 {
-            return Ok(existing);
-        }
-        let frame = self.allocate_zeroed(index)?;
-        let candidate = frame.start_address().raw();
-        match slot.compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Ok(candidate),
-            Err(winner) => {
-                narf_memory::free_frame(frame);
-                self.commit.remove_page();
-                Ok(winner)
-            }
-        }
-    }
-
-    fn overflow_fault(&self, index: usize) -> Result<u64, FsError> {
-        let mut backing = self.overflow.lock();
-        if let Some(existing) = backing.get(index).filter(|phys| phys.raw() != 0) {
-            return Ok(existing.raw());
-        }
-        backing
-            .reserve_slot(index)
-            .map_err(|_| FsError::OutOfMemory)?;
-        let frame = self.allocate_zeroed(index)?;
-        let phys = frame.start_address();
-        *backing
-            .get_mut(index)
-            .expect("reserved anonymous-shmem slot disappeared") = phys;
-        Ok(phys.raw())
-    }
-}
-
-impl Drop for AnonymousSharedFile {
-    fn drop(&mut self) {
-        for slot in &self.inline {
-            let phys = slot.load(Ordering::Relaxed);
-            if phys != 0 {
-                narf_memory::free_frame(narf_memory::PhysFrame::new(PhysAddr::new(phys)));
-            }
-        }
-        for (_, phys) in self.overflow.lock().indexed() {
-            if phys.raw() != 0 {
-                narf_memory::free_frame(narf_memory::PhysFrame::new(*phys));
-            }
-        }
+/// What a fault, or a system call, says of an object's page that cannot be had.
+pub(crate) fn shmem_fs_error(error: ShmemError) -> FsError {
+    match error {
+        ShmemError::NoMemory(_) => FsError::OutOfMemory,
+        ShmemError::NoRoom => FsError::NoSpace,
+        ShmemError::PastEnd => FsError::BadAddress,
+        ShmemError::Io => FsError::Io(narf_block::BlockError::IOError),
+        ShmemError::Busy => FsError::Busy,
     }
 }
 
@@ -160,8 +86,36 @@ impl FileOps for AnonymousSharedFile {
     }
 
     fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
-        f(&self.policy);
+        f(self.object.policy());
         true
+    }
+
+    fn is_shmem(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, _needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let end = offset.saturating_add(len).div_ceil(4096);
+            narf_memory::shmem::read_ahead(self.object.file(), offset >> 12, end);
+            Ok(())
+        })
+    }
+
+    /// For the pages in swap that `smaps` shows.
+    fn cachestat_range(&self, first: u64, last: u64) -> Option<narf_filesystem::CacheStat> {
+        let (nr_cache, nr_evicted) = self.object.usage(first, last.saturating_add(1));
+        Some(narf_filesystem::CacheStat {
+            nr_cache,
+            nr_dirty: 0,
+            nr_writeback: 0,
+            nr_evicted,
+            nr_recently_evicted: 0,
+        })
     }
 
     fn supports_mmap_fault(&self) -> bool {
@@ -169,16 +123,21 @@ impl FileOps for AnonymousSharedFile {
     }
 
     fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {
-        if offset & 0xfff != 0 || offset >= self.len {
+        if offset & 0xfff != 0 {
             return Err(FsError::BadAddress);
         }
-        let index = usize::try_from(offset >> 12).map_err(|_| FsError::BadAddress)?;
-        if index < ANON_SHARED_INLINE_PAGES {
-            self.inline_fault(index)
-        } else {
-            self.overflow_fault(index)
-        }
+        (self.object.map(offset >> 12))
+            .map(PhysAddr::raw)
+            .map_err(shmem_fs_error)
     }
+}
+
+/// Have up to `pages` pages of `ops`, which [`new_anonymous_shared_file`] made, written to
+/// swap.
+pub(crate) fn __test_write_out_anonymous(ops: &dyn FileOps, pages: usize) -> usize {
+    ops.as_any()
+        .and_then(|file| file.downcast_ref::<AnonymousSharedFile>())
+        .map_or(0, |file| file.object.write_out(pages))
 }
 
 /// `shmem_zero_setup` for a mapping of `len` bytes, in `space`. It counts in
@@ -197,7 +156,8 @@ pub(crate) fn new_anonymous_shared_file(
         // `shmem_acct_size`.
         SharedCommit::of_size(len, Some(space.total_vm())).map_err(|_| FsError::OutOfMemory)?
     };
-    Arc::try_new(AnonymousSharedFile::new(len, commit))
+    let object = ShmemObject::new(len.div_ceil(4096), commit);
+    Arc::try_new(AnonymousSharedFile { len, object })
         .map(|file| file as Arc<dyn FileOps>)
         .map_err(|_| FsError::OutOfMemory)
 }
@@ -290,33 +250,6 @@ fn wait_device_refault(
     future: narf_memory::address_space::DeviceRefaultFuture,
 ) -> Option<Result<(), narf_memory::address_space::DeviceRefaultError>> {
     crate::handlers::poll_io_to_completion(future)
-}
-
-#[derive(Clone)]
-struct FileWriteback {
-    offset: u64,
-    /// Materialized prefix of this VMA. Missing tail entries are unfaulted,
-    /// exactly like the corresponding FILE_DEMAND Region backing.
-    phys: Vec<PhysAddr>,
-}
-
-fn clone_writeback_window(
-    source: &[PhysAddr],
-    first: usize,
-    pages: usize,
-) -> Result<Vec<PhysAddr>, AddressSpaceError> {
-    let requested_end = first
-        .checked_add(pages)
-        .ok_or(AddressSpaceError::AllocationFailed)?;
-    let materialized_end = requested_end.min(source.len());
-    let slice = source
-        .get(first.min(materialized_end)..materialized_end)
-        .ok_or(AddressSpaceError::Unmapped)?;
-    let mut phys = Vec::new();
-    phys.try_reserve_exact(slice.len())
-        .map_err(|_| AddressSpaceError::AllocationFailed)?;
-    phys.extend_from_slice(slice);
-    Ok(phys)
 }
 
 /// One mapping-owner row's membership in its file's reverse map — Linux
@@ -416,11 +349,15 @@ fn file_mappers(identity: usize) -> Vec<u64> {
     if mapped_filter(identity).load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
-    mapper_shard(identity)
-        .lock()
-        .range((identity, 0)..=(identity, u64::MAX))
-        .map(|((_, space), _)| *space)
-        .collect()
+    let of_file = (identity, 0)..=(identity, u64::MAX);
+    narf_lib::sync::snapshot_pre_reserved(
+        || mapper_shard(identity).lock(),
+        |rows| rows.range(of_file.clone()).count(),
+        |rows, spaces| {
+            let rows = rows.range(of_file.clone());
+            spaces.extend(rows.map(|((_, space), _)| *space));
+        },
+    )
 }
 
 /// Every user mapping of the given pages of file `anchor`: per address
@@ -449,19 +386,26 @@ fn page_mappings(anchor: usize, pages: &[(u64, PhysAddr)]) -> Vec<SpaceMappings>
         let Some(bucket) = existing_mapping_owners(id) else {
             continue;
         };
-        let mut hits = Vec::new();
-        {
-            let owners = bucket.lock();
+        let each = |owners: &TcbChunks<MappingOwner>, hit: &mut dyn FnMut((u64, PhysAddr))| {
             for row in owners.iter().filter(|row| {
                 row.mapper.identity == anchor && !row.private_copy && row.pfn.is_none()
             }) {
                 for (offset, phys) in pages {
                     if *offset >= row.file_offset && *offset - row.file_offset < row.len {
-                        hits.push((row.base + (*offset - row.file_offset), *phys));
+                        hit((row.base + (*offset - row.file_offset), *phys));
                     }
                 }
             }
-        }
+        };
+        let hits = narf_lib::sync::snapshot_pre_reserved(
+            || bucket.lock(),
+            |owners| {
+                let mut count = 0;
+                each(owners, &mut |_| count += 1);
+                count
+            },
+            |owners, hits| each(owners, &mut |hit| hits.push(hit)),
+        );
         if !hits.is_empty() {
             out.push((space, hits));
         }
@@ -572,6 +516,81 @@ fn unmap_cached_pages(anchor: usize, pages: &[(u64, u64)]) {
     unmap_pages(anchor, &pages);
 }
 
+/// The VM half of `narf_filesystem::mmap_relocation::unmap`: take the pages of the
+/// object whose `mmap_backing_identity` is `identity` from every process that maps
+/// it, and keep the mappings (Linux `unmap_mapping_range`). At most
+/// [`UNMAP_PAGES_PER_HOLD`] pages go per hold of an address space's transactions.
+pub(crate) fn unmap_object(identity: usize) {
+    let mappers = file_mappers(identity);
+    if mappers.is_empty() {
+        return;
+    }
+    let mut spaces = crate::handlers::all_address_spaces();
+    if let Some(current) = crate::handlers::active_user_as() {
+        if !spaces.iter().any(|space| Arc::ptr_eq(space, &current)) {
+            spaces.push(current);
+        }
+    }
+    for space in spaces {
+        let id = space.identity();
+        if mappers.contains(&id) {
+            unmap_object_in(&space, identity);
+        }
+    }
+}
+
+/// [`unmap_object`] in one address space.
+pub(crate) fn unmap_object_in(space: &narf_memory::AddressSpace, identity: usize) {
+    let id = space.identity();
+    let Some(bucket) = existing_mapping_owners(id) else {
+        return;
+    };
+    let mut from = Some(0);
+    while let Some(at) = from {
+        from = space.with_vma_transaction(|| {
+            narf_memory::with_address_space_shared_mapping_transaction(id, || {
+                unmap_object_part(space, &bucket, identity, at)
+            })
+        });
+    }
+    // A zap may have had to unmap a range whole.
+    release_retired(id);
+}
+
+/// One hold of [`unmap_object_in`], from the address `from` on: where the next
+/// begins. The caller holds the address space's VMA and shared-owner transactions.
+fn unmap_object_part(
+    space: &narf_memory::AddressSpace,
+    bucket: &MappingOwners,
+    identity: usize,
+    from: u64,
+) -> Option<u64> {
+    let found = {
+        let owners = bucket.lock();
+        let found = overlapping(&owners, from, u64::MAX)
+            .filter(|row| row.mapper.identity == identity && !row.private_copy && row.pfn.is_none())
+            .find_map(|row| {
+                let end = row.base.saturating_add(row.len);
+                let base = space.next_resident(row.base.max(from), end)?;
+                Some((base, (end - base).min(UNMAP_PAGES_PER_HOLD * 4096)))
+            });
+        found
+    };
+    let (base, len) = found?;
+    let _ = publish_current_zap(space.identity(), base, len, || {
+        // SAFETY: the caller holds this address space's VMA and shared-owner
+        // transactions in order.
+        unsafe {
+            space.zap_mapping_range_locked_for_syscall_with_shared(
+                narf_memory::VirtAddr::new(base),
+                len,
+                true,
+            )
+        }
+    });
+    base.checked_add(len)
+}
+
 struct MappingOwner {
     /// This row's place in its file's reverse map.
     mapper: FileMapper,
@@ -593,11 +612,12 @@ struct MappingOwner {
     /// allocated frame owned by the VMA instead of a page-cache/device frame
     /// carrying an external mapping hold.
     private_copy: bool,
-    /// Ordinary file MAP_SHARED mappings use private physical frames as a
-    /// fallback when the filesystem cannot expose cache pages directly. Keep
-    /// their frame list so fsync/msync can copy dirty bytes back to FileOps.
-    /// Device mappings leave this `None`: they already alias device memory.
-    writeback: Option<FileWriteback>,
+    /// An ordinary file's `MAP_SHARED` mapping of the cache here
+    /// ([`SharedFilePages`]), the fallback where the filesystem cannot expose
+    /// cache pages directly. That cache knows which of its pages are dirty, for
+    /// fsync and msync. Device mappings leave this unset: they already alias
+    /// device memory.
+    fallback: bool,
     /// File offset at and beyond which this mapping must read as zero, even
     /// though the file has bytes there — `binfmt_elf`'s `padzero()` window.
     ///
@@ -679,6 +699,138 @@ pub(crate) struct ProcMapping {
     pub(crate) provenance: Option<Arc<MappingProvenance>>,
     pub(crate) vm_flags: narf_filesystem::MmapVmFlags,
     pub(crate) madvise: u8,
+    pub(crate) ops: Arc<dyn FileOps>,
+}
+
+/// `shmem_swap_usage`: how many pages of the file of `ops`, which `region` maps from `offset`
+/// on, are in swap. Nothing if that is no shared memory. For a private mapping that can be
+/// written, only where it has no page of its own (`smaps_pte_hole`).
+pub(crate) fn shmem_swap_usage(
+    space: &AddressSpace,
+    region: &narf_memory::RegionMetadata,
+    ops: &dyn FileOps,
+    offset: u64,
+) -> u64 {
+    use narf_memory::PageView;
+
+    if !ops.is_shmem() || region.len == 0 {
+        return 0;
+    }
+    let first = offset >> 12;
+    let pages = region.len.div_ceil(4096);
+    let swapped = |first: u64, last: u64| {
+        ops.cachestat_range(first, last)
+            .map_or(0, |found| found.nr_evicted)
+    };
+    let all = swapped(first, first.saturating_add(pages - 1));
+    if all == 0
+        || region.perms.contains(RegionPerms::SHARED)
+        || !region.perms.contains(RegionPerms::WRITE)
+    {
+        return all;
+    }
+    let mut views = [PageView::default(); 64];
+    let mut sum = 0;
+    for done in (0..pages).step_by(views.len()) {
+        let views = &mut views[..(pages - done).min(64) as usize];
+        space.page_views(VirtAddr::new(region.base.as_u64() + done * 4096), views);
+        for (index, view) in (first + done..).zip(views.iter()) {
+            if !view.is(PageView::PRESENT | PageView::SWAPPED) {
+                sum += swapped(index, index);
+            }
+        }
+    }
+    sum
+}
+
+/// `__mincore_unmapped_range` for shared memory: set the byte in `out`, which has one for each
+/// page from `start` on, of those pages that are in memory though `space` has not mapped them.
+/// Who could not write to the file is told that all are (`can_do_mincore`).
+pub(crate) fn add_resident_shmem(space: &AddressSpace, start: u64, out: &mut [u8]) {
+    let end = start.saturating_add(out.len() as u64 * 4096);
+    for region in space.regions_metadata_snapshot() {
+        let segment = region.perms.contains(RegionPerms::SYSV_SHM);
+        let base = region.base.as_u64();
+        let pages = base.max(start)..end.min(base.saturating_add(region.len));
+        if pages.is_empty() || !segment && !region.perms.contains(RegionPerms::SHMEM) {
+            continue;
+        }
+        let owns = || {
+            shared_file_at(space.identity(), base)
+                .is_some_and(|(ops, _)| ops.owners().0 == crate::handlers::current_fs_ids().0)
+                || crate::handlers::capable(crate::handlers::CAP_FOWNER)
+        };
+        let told = region.perms.may(RegionPerms::WRITE) || owns();
+        for va in pages.step_by(4096) {
+            let slot = &mut out[((va - start) >> 12) as usize];
+            if !told {
+                *slot = 1;
+            }
+            if *slot != 0 {
+                continue;
+            }
+            let resident = if segment {
+                crate::handlers::shm_usage(space.identity(), va, 1).0
+            } else {
+                shared_file_at(space.identity(), va)
+                    .and_then(|(ops, offset)| ops.cachestat_range(offset >> 12, offset >> 12))
+                    .map_or(0, |found| found.nr_cache)
+            };
+            *slot = u8::from(resident != 0);
+        }
+    }
+}
+
+/// How far into `region` of `space` the shared memory that it maps has pages, in bytes. This
+/// process need not have them mapped: reclaim unmaps a page, and somebody else may have
+/// brought it back.
+pub(crate) fn dumped_shmem_len(space: &AddressSpace, region: &narf_memory::Region) -> u64 {
+    let pages = region.len >> 12;
+    let base = region.base.as_u64();
+    let segment = region.perms.contains(RegionPerms::SYSV_SHM);
+    if pages == 0 || !segment && !region.perms.contains(RegionPerms::SHMEM) {
+        return 0;
+    }
+    let file = shared_file_at(space.identity(), base);
+    let from = |page: u64| {
+        if segment {
+            let va = base + page * 4096;
+            return crate::handlers::shm_usage(space.identity(), va, pages - page) != (0, 0);
+        }
+        file.as_ref().is_some_and(|(ops, offset)| {
+            let first = offset >> 12;
+            ops.cachestat_range(first + page, first + pages - 1)
+                .is_some_and(|found| found.nr_cache + found.nr_evicted != 0)
+        })
+    };
+    // The last such page, by halves.
+    let (mut below, mut above) = (0, pages);
+    while below < above {
+        let middle = below + (above - below) / 2;
+        if from(middle) {
+            below = middle + 1;
+        } else {
+            above = middle;
+        }
+    }
+    below * 4096
+}
+
+/// Fault in the page of shared memory at `va` of `space`, if there is one, for a core dump
+/// (`get_dump_page`). Whether there was.
+pub(crate) fn fault_dumped_shmem(space: &AddressSpace, va: u64) -> bool {
+    let there = match shared_file_at(space.identity(), va) {
+        Some((ops, offset)) => {
+            let index = offset >> 12;
+            ops.is_shmem()
+                && ops
+                    .cachestat_range(index, index)
+                    .is_some_and(|found| found.nr_cache + found.nr_evicted != 0)
+        }
+        None => crate::handlers::shm_usage(space.identity(), va, 1) != (0, 0),
+    };
+    // SAFETY: the dumping task's own space, whose tables are live.
+    there && unsafe { space.demand_alloc_page(VirtAddr::new(va)) }.is_ok()
 }
 
 /// Copy both kinds of procfs metadata under the same owner-table lock. An
@@ -687,20 +839,38 @@ pub(crate) fn proc_mappings_snapshot(address_space_id: u64) -> Vec<ProcMapping> 
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return Vec::new();
     };
-    let owners = bucket.lock();
+    copy_rows(&bucket, |owners| 0..owners.len())
+}
+
+/// The rows of `bucket` that `which` picks, for procfs. They are as many as a
+/// program maps, so the room is made with the table's lock free.
+fn copy_rows(
+    bucket: &MappingOwnerTable,
+    which: impl Fn(&TcbChunks<MappingOwner>) -> core::ops::Range<usize>,
+) -> Vec<ProcMapping> {
     let mut snapshot = Vec::new();
-    if snapshot.try_reserve_exact(owners.len()).is_err() {
-        return Vec::new();
+    loop {
+        let owners = bucket.lock();
+        let which = which(&owners);
+        let most = which.len();
+        if most <= snapshot.capacity() {
+            let rows = owners.iter().skip(which.start).take(most);
+            snapshot.extend(rows.map(|owner| ProcMapping {
+                base: owner.base,
+                len: owner.len,
+                file_offset: owner.file_offset,
+                provenance: owner.provenance.clone(),
+                vm_flags: owner.vm_flags,
+                madvise: owner.madvise,
+                ops: Arc::clone(&owner.ops),
+            }));
+            return snapshot;
+        }
+        drop(owners);
+        if snapshot.try_reserve_exact(most).is_err() {
+            return snapshot;
+        }
     }
-    snapshot.extend(owners.iter().map(|owner| ProcMapping {
-        base: owner.base,
-        len: owner.len,
-        file_offset: owner.file_offset,
-        provenance: owner.provenance.clone(),
-        vm_flags: owner.vm_flags,
-        madvise: owner.madvise,
-    }));
-    snapshot
 }
 
 /// [`proc_mappings_snapshot`] cut to the owners a bounded maps chunk
@@ -718,29 +888,17 @@ pub(crate) fn proc_mappings_snapshot_range(
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return Vec::new();
     };
-    let owners = bucket.lock();
-    let mut start = owners.partition_point(|owner| owner.base <= lo);
-    if start > 0 {
-        let predecessor = &owners[start - 1];
-        if lo < predecessor.base.saturating_add(predecessor.len) {
-            start -= 1;
+    copy_rows(&bucket, |owners| {
+        let mut start = owners.partition_point(|owner| owner.base <= lo);
+        if start > 0 {
+            let predecessor = &owners[start - 1];
+            if lo < predecessor.base.saturating_add(predecessor.len) {
+                start -= 1;
+            }
         }
-    }
-    let end = owners.partition_point(|owner| owner.base < hi).max(start);
-    let rows = &owners[start..end];
-    let mut snapshot = Vec::new();
-    if snapshot.try_reserve_exact(rows.len()).is_err() {
-        return Vec::new();
-    }
-    snapshot.extend(rows.iter().map(|owner| ProcMapping {
-        base: owner.base,
-        len: owner.len,
-        file_offset: owner.file_offset,
-        provenance: owner.provenance.clone(),
-        vm_flags: owner.vm_flags,
-        madvise: owner.madvise,
-    }));
-    snapshot
+        let end = owners.partition_point(|owner| owner.base < hi).max(start);
+        start..end
+    })
 }
 
 /// The driver `vm_flags` of the owner row covering `va`; none without one.
@@ -778,10 +936,10 @@ type MappingOwners = Arc<MappingOwnerTable>;
 
 /// The rows of one address space.
 struct MappingOwnerRows {
-    mapped: Vec<MappingOwner>,
+    mapped: TcbChunks<MappingOwner>,
     /// What an operation took out of [`Self::mapped`], with the task that runs it,
     /// until it calls [`release_retired`].
-    retired: Vec<(u64, MappingOwner)>,
+    retired: TcbChunks<(u64, MappingOwner)>,
 }
 
 struct MappingOwnerTable {
@@ -800,8 +958,8 @@ impl MappingOwnerTable {
     fn new() -> Self {
         Self {
             rows: IrqSafeSpinLock::new(MappingOwnerRows {
-                mapped: Vec::new(),
-                retired: Vec::new(),
+                mapped: TcbChunks::new(),
+                retired: TcbChunks::new(),
             }),
             futex_view: futex_index::View::new(),
             unsplittable: IrqSafeSpinLock::new(()),
@@ -864,16 +1022,27 @@ pub(crate) fn release_retired(address_space_id: u64) {
         return;
     };
     let task = crate::handlers::current_task_id();
-    let mine: Vec<(u64, MappingOwner)> = {
+    let mine = {
         let mut rows = bucket.rows.lock();
-        if !rows.retired.iter().any(|(owner, _)| *owner == task) {
+        let retired = &mut rows.retired;
+        let count = retired.iter().filter(|(owner, _)| *owner == task).count();
+        if count == 0 {
             return;
         }
-        let (mine, others) = core::mem::take(&mut rows.retired)
-            .into_iter()
-            .partition(|(owner, _)| *owner == task);
-        rows.retired = others;
-        mine
+        if count == retired.len() {
+            core::mem::take(retired)
+        } else {
+            let mut mine = TcbChunks::new();
+            let mut at = 0;
+            while at < retired.len() {
+                if retired[at].0 == task {
+                    mine.push(retired.swap_remove(at));
+                } else {
+                    at += 1;
+                }
+            }
+            mine
+        }
     };
     RETIRED_ROWS.fetch_sub(mine.len() as u64, Ordering::Release);
     // vm_ops->close waits (FUSE writeback) before munmap returns, once
@@ -905,7 +1074,7 @@ impl Drop for CloseRetired {
 impl MappingOwnerRows {
     /// The rows that are mapped, and where one that is taken out goes
     /// ([`RetiredRows::push`]).
-    fn split(&mut self) -> (&mut Vec<MappingOwner>, RetiredRows<'_>) {
+    fn split(&mut self) -> (&mut TcbChunks<MappingOwner>, RetiredRows<'_>) {
         let retired = RetiredRows {
             rows: &mut self.retired,
             task: crate::handlers::current_task_id(),
@@ -916,7 +1085,7 @@ impl MappingOwnerRows {
 
 /// Where an operation of `task` puts the rows that it takes out under the locks.
 struct RetiredRows<'a> {
-    rows: &'a mut Vec<(u64, MappingOwner)>,
+    rows: &'a mut TcbChunks<(u64, MappingOwner)>,
     task: u64,
 }
 
@@ -925,6 +1094,30 @@ impl RetiredRows<'_> {
     fn push(&mut self, row: MappingOwner) {
         RETIRED_ROWS.fetch_add(1, Ordering::Release);
         self.rows.push((self.task, row));
+    }
+}
+
+impl MappingOwner {
+    /// This row for another place in the reverse map: the same range of the same
+    /// file (`vm_area_dup`).
+    fn copied(&self, mapper: FileMapper) -> Self {
+        Self {
+            mapper,
+            base: self.base,
+            len: self.len,
+            file_offset: self.file_offset,
+            ops: Arc::clone(&self.ops),
+            futex_identity: self.futex_identity,
+            lifetime: self.lifetime.clone(),
+            private_copy: self.private_copy,
+            fallback: self.fallback,
+            zero_from: self.zero_from,
+            file: self.file.clone(),
+            provenance: self.provenance.clone(),
+            pfn: self.pfn,
+            vm_flags: self.vm_flags,
+            madvise: self.madvise,
+        }
     }
 }
 
@@ -947,7 +1140,7 @@ impl MappingOwnerGuard<'_> {
 }
 
 impl core::ops::Deref for MappingOwnerGuard<'_> {
-    type Target = Vec<MappingOwner>;
+    type Target = TcbChunks<MappingOwner>;
     fn deref(&self) -> &Self::Target {
         &self.rows.mapped
     }
@@ -955,8 +1148,8 @@ impl core::ops::Deref for MappingOwnerGuard<'_> {
 
 impl core::ops::DerefMut for MappingOwnerGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // Every structural mutation passes this boundary, including whole-Vec
-        // replacement. Read-only owner queries leave a published view intact.
+        // Every structural mutation passes this boundary, including replacement
+        // of the whole table. Read-only owner queries leave a published view intact.
         self.view.invalidate();
         &mut self.rows.mapped
     }
@@ -1021,22 +1214,14 @@ fn existing_mapping_owners(address_space_id: u64) -> Option<MappingOwners> {
 /// [`commit_prepared_punch_locked`] removes in place. A point belongs to
 /// at most one row, so the binary search and the old linear `find`
 /// return the identical unique answer.
-fn find_owner(owners: &[MappingOwner], addr: u64) -> Option<&MappingOwner> {
+fn find_owner(owners: &TcbChunks<MappingOwner>, addr: u64) -> Option<&MappingOwner> {
     let index = owners.partition_point(|mapping| mapping.base <= addr);
     let mapping = owners.get(index.checked_sub(1)?)?;
     (addr < mapping.base.saturating_add(mapping.len)).then_some(mapping)
 }
 
-/// [`find_owner`] for the writeback-registration half of a fault, which
-/// mutates the covering row's fallback table.
-fn find_owner_mut(owners: &mut [MappingOwner], addr: u64) -> Option<&mut MappingOwner> {
-    let index = owners.partition_point(|mapping| mapping.base <= addr);
-    let mapping = owners.get_mut(index.checked_sub(1)?)?;
-    (addr < mapping.base.saturating_add(mapping.len)).then_some(mapping)
-}
-
 /// Insert one row into a base-sorted bucket, keeping the order.
-fn insert_owner_sorted(owners: &mut Vec<MappingOwner>, row: MappingOwner) {
+fn insert_owner_sorted(owners: &mut TcbChunks<MappingOwner>, row: MappingOwner) {
     let index = owners.partition_point(|mapping| mapping.base < row.base);
     owners.insert(index, row);
 }
@@ -1046,13 +1231,24 @@ fn insert_owner_sorted(owners: &mut Vec<MappingOwner>, row: MappingOwner) {
 /// replacement) and the rows it replaces were punched first, so a merge
 /// keeps the order; a plain `extend` would append the batch after rows
 /// whose bases are larger. Cold paths only (mremap, resize, alias).
-fn extend_owners_sorted(owners: &mut Vec<MappingOwner>, batch: Vec<MappingOwner>) {
-    let mut start = 0usize;
+fn extend_owners_sorted(owners: &mut TcbChunks<MappingOwner>, batch: TcbChunks<MappingOwner>) {
     for row in batch {
-        let index = owners[start..].partition_point(|mapping| mapping.base < row.base) + start;
-        owners.insert(index, row);
-        start = index + 1;
+        insert_owner_sorted(owners, row);
     }
+}
+
+/// The rows that `[start, end)` meets, in address order. A row whose end is past
+/// the last address is among them.
+fn overlapping(
+    owners: &TcbChunks<MappingOwner>,
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = &MappingOwner> {
+    let from = owners.partition_point(|row| row.base.saturating_add(row.len) <= start);
+    owners
+        .iter()
+        .skip(from)
+        .take_while(move |row| row.base < end)
 }
 
 /// Resolve the `(object, file offset)` half of a shared futex key. The warm
@@ -1125,45 +1321,69 @@ pub(crate) fn shared_policy_at(
     shared.then_some(policy)
 }
 
+/// What keeps the policies of its pages itself.
+enum PolicyKeeper {
+    File(Arc<dyn FileOps>),
+    /// A System V segment, by its handle.
+    Segment(u64),
+}
+
 /// The pages `[first, last)` of a file that keeps its own policies, and where
 /// they are mapped.
 pub(crate) struct PolicyFile {
-    ops: Arc<dyn FileOps>,
+    keeper: PolicyKeeper,
     base: u64,
     first: u64,
     last: u64,
 }
 
-/// The files mapped in `[start, end)` that keep their own policies, in address
-/// order, for [`set_shared_policy`]. The error is no memory for the list.
+/// The files mapped in `[start, end)` that keep their own policies, segments among
+/// them, in address order, for [`set_shared_policy`]. The error is no memory for the list.
 pub(crate) fn shared_policy_files(
     address_space_id: u64,
     start: u64,
     end: u64,
 ) -> Result<Vec<PolicyFile>, narf_memory::SharedPolicyFull> {
     let mut files = Vec::new();
+    let segments = crate::handlers::shm_policy_ranges(address_space_id, start, end)?;
+    files
+        .try_reserve(segments.len())
+        .map_err(|_| narf_memory::SharedPolicyFull)?;
+    files.extend(
+        (segments.into_iter()).map(|(handle, base, first, last)| PolicyFile {
+            keeper: PolicyKeeper::Segment(handle),
+            base,
+            first,
+            last,
+        }),
+    );
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        files.sort_unstable_by_key(|file| file.base);
         return Ok(files);
     };
-    let owners = bucket.lock();
-    let from = owners.partition_point(|m| m.base.saturating_add(m.len) <= start);
-    for m in owners[from..].iter().take_while(|m| m.base < end) {
-        if !m.ops.with_shared_policy(&mut |_| {}) {
-            continue;
-        }
+    // One row at a time, so that the list grows with the rows unlocked.
+    let mut from = start;
+    while from < end {
         files
             .try_reserve(1)
             .map_err(|_| narf_memory::SharedPolicyFull)?;
-        let base = m.base.max(start);
+        let owners = bucket.lock();
+        let next = overlapping(&owners, from, end).find(|m| m.ops.with_shared_policy(&mut |_| {}));
+        let Some(m) = next else {
+            break;
+        };
+        let base = m.base.max(from);
         let to = m.base.saturating_add(m.len).min(end);
         let first = m.file_offset.wrapping_add(base - m.base) >> 12;
         files.push(PolicyFile {
-            ops: Arc::clone(&m.ops),
+            keeper: PolicyKeeper::File(Arc::clone(&m.ops)),
             base,
             first,
             last: first.saturating_add(to.saturating_sub(base) >> 12),
         });
+        from = to;
     }
+    files.sort_unstable_by_key(|file| file.base);
     Ok(files)
 }
 
@@ -1177,15 +1397,19 @@ pub(crate) fn set_shared_policy(
 ) -> Result<(), u64> {
     for file in files {
         let mut done = Ok(());
-        file.ops
-            .with_shared_policy(&mut |shared| done = shared.set(file.first, file.last, policy));
+        let set = &mut |shared: &narf_memory::SharedPolicy| {
+            done = shared.set(file.first, file.last, policy);
+        };
+        match &file.keeper {
+            PolicyKeeper::File(ops) => ops.with_shared_policy(set),
+            PolicyKeeper::Segment(handle) => crate::handlers::with_shm_policy(*handle, set),
+        };
         done.map_err(|narf_memory::SharedPolicyFull| file.base)?;
     }
     Ok(())
 }
 
-/// Retain the actual owner for mmap identity tests, outside the futex hot path.
-#[cfg(target_arch = "x86_64")]
+/// The file that a shared mapping has at `va`, and the offset in it.
 pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn FileOps>, u64)> {
     let bucket = existing_mapping_owners(address_space_id)?;
     let owners = bucket.lock();
@@ -1194,6 +1418,17 @@ pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn 
         Arc::clone(&mapping.ops),
         mapping.file_offset.checked_add(va - mapping.base)?,
     ))
+}
+
+/// The file that the mapping at `va` has, shared or not. `None` if there is none, or it is
+/// what shared anonymous memory has, which nobody opens.
+pub(crate) fn file_at(address_space_id: u64, va: u64) -> Option<Arc<dyn FileOps>> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    let ops = &find_owner(&owners, va).filter(|m| m.pfn.is_none())?.ops;
+    let nameless =
+        (ops.as_any()).is_some_and(|ops| ops.downcast_ref::<AnonymousSharedFile>().is_some());
+    (!nameless).then(|| Arc::clone(ops))
 }
 
 /// `mmput` by the last user of an address space: its mappings keep no file open any
@@ -1215,10 +1450,10 @@ pub(crate) fn release_files(address_space_id: u64) {
         let mut files = [const { None::<Description> }; ROWS];
         {
             let mut owners = bucket.lock();
-            let Some(rows) = owners.get_mut(from..).filter(|rows| !rows.is_empty()) else {
+            if from >= owners.len() {
                 return;
-            };
-            for (owner, file) in rows.iter_mut().zip(&mut files) {
+            }
+            for (owner, file) in owners.iter_mut().skip(from).zip(&mut files) {
                 *file = owner.file.take();
             }
         }
@@ -1294,7 +1529,8 @@ pub(crate) struct MappingOwnerRegistration {
     /// and PFN mappings. Publication must not invoke filesystem metadata hooks.
     pub(crate) futex_identity: Option<SharedFutexIdentity>,
     pub(crate) lifetime: Option<Arc<dyn MmapLifetime>>,
-    pub(crate) writeback_phys: Option<Vec<PhysAddr>>,
+    /// See [`MappingOwner::fallback`].
+    pub(crate) fallback: bool,
     pub(crate) private_copy: bool,
     pub(crate) replace: bool,
     /// See [`MappingOwner::zero_from`]. Only the ELF loader sets it.
@@ -1343,7 +1579,7 @@ fn publish_mapping_owner(
         ops,
         futex_identity,
         lifetime,
-        writeback_phys,
+        fallback,
         private_copy,
         replace,
         zero_from,
@@ -1358,6 +1594,7 @@ fn publish_mapping_owner(
         vm_flags.io = true;
         vm_flags.pfn_map = true;
     }
+    vm_flags.own_address = ops.chooses_mmap_address();
     // Enrolled before the VMA is published: a truncate of this file that
     // runs from here on finds this address space and waits for the
     // publication instead of missing the mapping. Dropped again if the
@@ -1370,6 +1607,13 @@ fn publish_mapping_owner(
     let mapper = FileMapper::new(ops.as_ref(), address_space_id);
     let owner_bucket = mapping_owners(address_space_id);
     let mut owners = owner_bucket.lock_mut();
+    // This row, and the second part of one that it splits.
+    owners
+        .try_reserve(2)
+        .map_err(|()| AddressSpaceError::AllocationFailed)?;
+    if replace {
+        owners.reserve_retired(&[(base, len)])?;
+    }
     let receipt = publish()?;
     if replace {
         punch_locked(&mut owners, base, len);
@@ -1391,10 +1635,7 @@ fn publish_mapping_owner(
             futex_identity,
             lifetime,
             private_copy,
-            writeback: writeback_phys.map(|phys| FileWriteback {
-                offset: file_offset,
-                phys,
-            }),
+            fallback,
             zero_from,
             file,
             provenance,
@@ -1462,6 +1703,10 @@ pub(crate) fn publish_current_unowned_mapping<T: Copy>(
         finish(receipt)?;
         return Ok(receipt);
     }
+    owners
+        .try_reserve(1)
+        .map_err(|()| AddressSpaceError::AllocationFailed)?;
+    owners.reserve_retired(&[(base, len)])?;
     let receipt = publish()?;
     punch_locked(&mut owners, base, len);
     drop(owners);
@@ -1521,7 +1766,7 @@ fn publish_fixed_remap<T>(
         drop(owners);
         return publish();
     }
-    let suffixes = prepare_punch_locked(&mut owners, base, len, 0).map_err(|error| {
+    let suffix = prepare_punch_locked(&mut owners, base, len, 0).map_err(|error| {
         narf_memory::FixedRelocationError {
             error,
             target_punched: false,
@@ -1530,7 +1775,7 @@ fn publish_fixed_remap<T>(
     })?;
     let result = publish();
     if result.is_ok() || result.as_ref().is_err_and(|failure| failure.target_punched) {
-        commit_prepared_punch_locked(&mut owners, base, len, suffixes);
+        commit_prepared_punch_locked(&mut owners, base, len, suffix);
         drop(owners);
         // The target range was retired or reshaped (#737 step 2).
         scrub_advice_range(address_space_id, base, len);
@@ -1623,18 +1868,18 @@ fn publish_owner_relocation<T>(
         return publish();
     }
 
-    let target_suffixes = if fixed {
-        prepare_punch_suffixes_locked(&owners, new_addr, new_len).map_err(fail)?
+    let target_suffix = if fixed {
+        prepare_punch_suffix_locked(&owners, new_addr, new_len).map_err(fail)?
     } else {
-        Vec::new()
+        None
     };
-    let source_suffixes = if source_owned {
-        prepare_punch_suffixes_locked(&owners, old_addr, old_len).map_err(fail)?
+    let source_suffix = if source_owned {
+        prepare_punch_suffix_locked(&owners, old_addr, old_len).map_err(fail)?
     } else {
-        Vec::new()
+        None
     };
-    let shrink_suffixes = if source_owned && old_len > new_len {
-        prepare_punch_suffixes_locked(
+    let shrink_suffix = if source_owned && old_len > new_len {
+        prepare_punch_suffix_locked(
             &owners,
             old_addr
                 .checked_add(new_len)
@@ -1643,20 +1888,12 @@ fn publish_owner_relocation<T>(
         )
         .map_err(fail)?
     } else {
-        Vec::new()
+        None
     };
-    let success_growth = target_suffixes
-        .len()
-        .checked_add(source_suffixes.len())
-        .and_then(|count| count.checked_add(destination.len()))
-        .ok_or_else(|| fail(AddressSpaceError::AllocationFailed))?;
-    let failed_growth = target_suffixes
-        .len()
-        .checked_add(shrink_suffixes.len())
-        .ok_or_else(|| fail(AddressSpaceError::AllocationFailed))?;
+    // Two punches, each of which can split a row, and what arrives.
     owners
-        .try_reserve_exact(core::cmp::max(success_growth, failed_growth))
-        .map_err(|_| fail(AddressSpaceError::AllocationFailed))?;
+        .try_reserve(2 + destination.len())
+        .map_err(|()| fail(AddressSpaceError::AllocationFailed))?;
     owners
         .reserve_retired(&[(new_addr, new_len), (old_addr, old_len)])
         .map_err(fail)?;
@@ -1665,10 +1902,10 @@ fn publish_owner_relocation<T>(
     match &result {
         Ok(_) => {
             if fixed {
-                commit_prepared_punch_locked(&mut owners, new_addr, new_len, target_suffixes);
+                commit_prepared_punch_locked(&mut owners, new_addr, new_len, target_suffix);
             }
             if source_owned {
-                commit_prepared_punch_locked(&mut owners, old_addr, old_len, source_suffixes);
+                commit_prepared_punch_locked(&mut owners, old_addr, old_len, source_suffix);
                 extend_owners_sorted(&mut owners, destination);
             }
             drop(owners);
@@ -1681,14 +1918,14 @@ fn publish_owner_relocation<T>(
             }
         }
         Err(failure) if failure.target_punched => {
-            commit_prepared_punch_locked(&mut owners, new_addr, new_len, target_suffixes);
+            commit_prepared_punch_locked(&mut owners, new_addr, new_len, target_suffix);
             let shrunk = failure.source_shrunk && old_len > new_len && source_owned;
             if shrunk {
                 commit_prepared_punch_locked(
                     &mut owners,
                     old_addr + new_len,
                     old_len - new_len,
-                    shrink_suffixes,
+                    shrink_suffix,
                 );
             }
             drop(owners);
@@ -1724,19 +1961,10 @@ pub(crate) fn publish_current_owner_resize<T>(
         drop(owners);
         return publish();
     }
-    let suffixes = prepare_punch_suffixes_locked(&owners, base, old_len)?;
-    owners
-        .try_reserve_exact(
-            suffixes
-                .len()
-                .checked_add(replacement.len())
-                .ok_or(AddressSpaceError::AllocationFailed)?,
-        )
-        .map_err(|_| AddressSpaceError::AllocationFailed)?;
-    owners.reserve_retired(&[(base, old_len)])?;
+    let suffix = prepare_punch_locked(&mut owners, base, old_len, replacement.len())?;
     let result = publish();
     if result.is_ok() {
-        commit_prepared_punch_locked(&mut owners, base, old_len, suffixes);
+        commit_prepared_punch_locked(&mut owners, base, old_len, suffix);
         extend_owners_sorted(&mut owners, replacement);
         drop(owners);
         // The row's extent changed: a batch recorded against the old
@@ -1797,20 +2025,20 @@ fn publish_owner_alias<T>(
     }
 
     let aliases = prepare_aliases_locked(&owners, old_addr, new_addr, len).map_err(fail)?;
-    let suffixes = if fixed {
-        Some(prepare_punch_locked(&mut owners, new_addr, len, aliases.len()).map_err(fail)?)
+    let suffix = if fixed {
+        prepare_punch_locked(&mut owners, new_addr, len, aliases.len()).map_err(fail)?
     } else {
         owners
-            .try_reserve_exact(aliases.len())
-            .map_err(|_| fail(AddressSpaceError::AllocationFailed))?;
+            .try_reserve(aliases.len())
+            .map_err(|()| fail(AddressSpaceError::AllocationFailed))?;
         None
     };
 
     let result = publish();
     match &result {
         Ok(_) => {
-            if let Some(suffixes) = suffixes {
-                commit_prepared_punch_locked(&mut owners, new_addr, len, suffixes);
+            if fixed {
+                commit_prepared_punch_locked(&mut owners, new_addr, len, suffix);
             }
             extend_owners_sorted(&mut owners, aliases);
             drop(owners);
@@ -1821,8 +2049,8 @@ fn publish_owner_alias<T>(
             }
         }
         Err(failure) if failure.target_punched => {
-            if let Some(suffixes) = suffixes {
-                commit_prepared_punch_locked(&mut owners, new_addr, len, suffixes);
+            if fixed {
+                commit_prepared_punch_locked(&mut owners, new_addr, len, suffix);
             }
             drop(owners);
             // `aliases` drops without publication: memory did not establish a
@@ -1849,10 +2077,10 @@ pub(crate) fn publish_current_punch(
         return publish();
     };
     let mut owners = owner_bucket.lock_mut();
-    let suffixes = prepare_punch_locked(&mut owners, base, len, 0)?;
+    let suffix = prepare_punch_locked(&mut owners, base, len, 0)?;
     let result = publish();
     if result.is_ok() {
-        commit_prepared_punch_locked(&mut owners, base, len, suffixes);
+        commit_prepared_punch_locked(&mut owners, base, len, suffix);
         drop(owners);
         // The punched range's mappings are gone or reshaped; recorded
         // batches over it must not survive in their old shape (#737
@@ -1862,44 +2090,11 @@ pub(crate) fn publish_current_punch(
     result
 }
 
-/// Drop only the window's recorded writeback frames from every overlapping
-/// owner row, keeping each row's base, length and file offset — the owner
-/// mirror of a memory-side zap that retained the VMA. Zeroing is the
-/// "no fallback frame here" state every writeback consumer already
-/// honours (flush skips zero entries; a later fault re-publishes the slot
-/// through the ordinary demand path), so the row stays truthful about the
-/// surviving mapping while forgetting the frames the zap just released.
-/// Without this, msync would write back through a retired folio's frame
-/// and a re-fault could adopt it as the mapping's backing again.
-fn zap_owner_rows_locked(owners: &mut [MappingOwner], base: u64, len: u64) {
-    let Some(end) = base.checked_add(len) else {
-        return;
-    };
-    for mapping in owners.iter_mut() {
-        let Some(mapping_end) = mapping.base.checked_add(mapping.len) else {
-            continue;
-        };
-        if mapping_end <= base || mapping.base >= end {
-            continue;
-        }
-        let Some(writeback) = mapping.writeback.as_mut() else {
-            continue;
-        };
-        let first = ((base.max(mapping.base) - mapping.base) / 4096) as usize;
-        let last =
-            (((end.min(mapping_end) - mapping.base) / 4096) as usize).min(writeback.phys.len());
-        for slot in writeback.phys.iter_mut().take(last).skip(first) {
-            *slot = PhysAddr::new(0);
-        }
-    }
-}
-
 /// Publish a transaction-held truncate zap and mirror its outcome in the
 /// file-owner rows before the caller releases the VMA transaction.
 ///
 /// The memory zap reports which of its two shapes ran, because the owner
-/// mirror differs: [`ZapOutcome::Retained`] keeps every row and drops only
-/// the window's writeback entries ([`zap_owner_rows_locked`]);
+/// mirror differs: [`ZapOutcome::Retained`] leaves every row as it is;
 /// [`ZapOutcome::RangeRemoved`] (the swap/huge fallback to the full punch)
 /// retires rows exactly like [`publish_current_punch`]. The removal shape
 /// needs its split suffixes prepared before memory becomes destructive —
@@ -1915,14 +2110,13 @@ pub(crate) fn publish_current_zap(
         return publish();
     };
     let mut owners = owner_bucket.lock_mut();
-    let suffixes = prepare_punch_locked(&mut owners, base, len, 0)?;
+    let suffix = prepare_punch_locked(&mut owners, base, len, 0)?;
     let result = publish();
     match &result {
-        Ok(ZapOutcome::Retained) => zap_owner_rows_locked(&mut owners, base, len),
         Ok(ZapOutcome::RangeRemoved) => {
-            commit_prepared_punch_locked(&mut owners, base, len, suffixes)
+            commit_prepared_punch_locked(&mut owners, base, len, suffix)
         }
-        Err(_) => {}
+        Ok(ZapOutcome::Retained) | Err(_) => {}
     }
     result
 }
@@ -1984,6 +2178,29 @@ struct SharedFilePage {
     /// Unmapped, known clean, kept for reuse: listed in
     /// [`SharedFilePages::idle_clean`].
     idle_clean: bool,
+    /// As what the page is in the counters of its node ([`Self::count`]).
+    counted: narf_memory::vmstat::FilePageUse,
+}
+
+impl SharedFilePage {
+    /// Bring the counters of the page's node (`nr_mapped`, `nr_dirty`, `nr_writeback`) up
+    /// to what the page is now. Call it after each change of that. A page that a batch
+    /// holds and that is not dirty any more is being written.
+    fn count(&mut self) {
+        let dirty = self.dirty || (self.idle_dirty && self.wb_pins == 0);
+        self.count_as(narf_memory::vmstat::FilePageUse {
+            mapped: self.mappings != 0,
+            dirty,
+            writeback: self.wb_pins != 0 && !dirty,
+        });
+    }
+
+    fn count_as(&mut self, now: narf_memory::vmstat::FilePageUse) {
+        if now != self.counted {
+            narf_memory::vmstat::count_file_page_use(self.phys, self.counted, now);
+            self.counted = now;
+        }
+    }
 }
 
 // Pointer anchors and generation counters are only unique within a mounted
@@ -2038,9 +2255,9 @@ struct SharedFilePages {
     /// Frames of pages removed from the cache while a writeback batch held
     /// them, with the number of holds left. The last release frees the frame.
     doomed: BTreeMap<u64, usize>,
-    /// Unmapped clean pages kept for reuse, by frame: the list eviction
-    /// takes its victims from (Linux reclaim works on an LRU list, never by
-    /// scanning a mapping). Bounded by [`MAX_RETAINED_SHARED_FILE_PAGES`].
+    /// Unmapped clean pages kept for reuse, by frame. They stay until reclaim takes
+    /// them off its lists, or `drop_caches` off this one, as Linux keeps the pages of
+    /// a file in its cache.
     idle_clean: alloc::collections::BTreeSet<u64>,
 }
 
@@ -2052,7 +2269,8 @@ struct SharedFilePages {
 /// and it is dropped at the next point that holds no lock:
 /// [`release_deferred_slots`], called by `munmap`, address-space teardown,
 /// the flusher and every sync.
-static DEFERRED_SLOTS: IrqSafeSpinLock<Vec<FileSlot>> = IrqSafeSpinLock::new(Vec::new());
+static DEFERRED_SLOTS: IrqSafeSpinLock<TcbChunks<FileSlot>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 fn defer_slot(slot: FileSlot) {
     DEFERRED_SLOTS.lock().push(slot);
@@ -2065,12 +2283,11 @@ pub(crate) fn release_deferred_slots() {
 }
 
 /// What [`SharedFilePages::page_idle`] hands back for the caller to let go
-/// of once the cache lock is released: the page's own frame and that of a
-/// page evicted to make room for it, and the file's entry if this was the
-/// last page that needed it.
+/// of once the cache lock is released: the page's frame if it does not stay,
+/// and the file's entry if this was the last page that needed it.
 #[derive(Default)]
 struct IdleOutcome {
-    frames: [Option<PhysAddr>; 2],
+    frame: Option<PhysAddr>,
     slot: Option<FileSlot>,
 }
 
@@ -2108,7 +2325,8 @@ impl SharedFilePages {
     /// caller owns the frame — but see [`Self::retire_phys`], which is what
     /// every path that goes on to free it must use.
     fn remove_phys(&mut self, phys: u64) -> Option<SharedFilePage> {
-        let page = self.by_phys.remove(&phys)?;
+        let mut page = self.by_phys.remove(&phys)?;
+        page.count_as(Default::default());
         let key = Self::key_from_ptr(page.identity, page.offset);
         assert_eq!(
             self.by_file.remove(&key),
@@ -2177,6 +2395,10 @@ impl SharedFilePages {
     fn unpin(&mut self, phys: u64) -> (bool, Option<PhysAddr>) {
         if let Some(page) = self.by_phys.get_mut(&phys) {
             page.wb_pins = page.wb_pins.saturating_sub(1);
+            page.count();
+            if page.wb_pins == 0 {
+                narf_memory::vmscan::end_writeback(page.phys);
+            }
             return (true, None);
         }
         match self.doomed.get_mut(&phys) {
@@ -2213,6 +2435,7 @@ impl SharedFilePages {
         let identity = page.identity;
         let key = Self::key_from_ptr(identity, page.offset);
         let was_dirty = core::mem::take(&mut page.idle_dirty);
+        page.count();
         let was_listed_clean = core::mem::take(&mut page.idle_clean);
         let recorded = page.ops.clone();
         if was_listed_clean {
@@ -2259,16 +2482,17 @@ impl SharedFilePages {
         }
         match fate {
             // Clean, or of a file no open can ever write again.
-            IdleFate::Retire => outcome.frames[0] = self.retire_phys_discarding(phys),
+            IdleFate::Retire => outcome.frame = self.retire_phys_discarding(phys),
             IdleFate::KeepDirty => {
                 if let Some(page) = self.by_phys.get_mut(&phys) {
                     page.idle_dirty = true;
                     page.write_due = None;
+                    page.count();
                 }
                 self.idle_dirty.insert(key);
                 writeback::IDLE_DIRTY_PAGES.fetch_add(1, Ordering::Relaxed);
             }
-            IdleFate::KeepClean => outcome.frames[1] = self.keep_idle_clean(phys),
+            IdleFate::KeepClean => self.keep_idle_clean(phys),
         }
         if unused {
             outcome.slot = self.remove_slot(identity);
@@ -2276,24 +2500,12 @@ impl SharedFilePages {
         outcome
     }
 
-    /// List the unmapped clean page at `phys` for reuse. The list has a
-    /// cap; past it one other listed page is evicted — one list operation,
-    /// whatever the size of the cache — and its frame returned.
-    fn keep_idle_clean(&mut self, phys: u64) -> Option<PhysAddr> {
+    /// List the unmapped clean page at `phys` for reuse.
+    fn keep_idle_clean(&mut self, phys: u64) {
         if let Some(page) = self.by_phys.get_mut(&phys) {
             page.idle_clean = true;
         }
         self.idle_clean.insert(phys);
-        if self.idle_clean.len() <= MAX_RETAINED_SHARED_FILE_PAGES {
-            return None;
-        }
-        let victim = self
-            .idle_clean
-            .iter()
-            .find(|listed| **listed != phys)
-            .copied()?;
-        writeback::EVICTIONS.fetch_add(1, Ordering::Relaxed);
-        self.retire_phys(victim)
     }
 
     /// Mark an idle page as holding bytes the file does not (a `write(2)`
@@ -2305,6 +2517,7 @@ impl SharedFilePages {
             return;
         };
         page.dirty = true;
+        page.count();
         if page.idle_dirty || page.mappings != 0 || page.pending != 0 {
             return;
         }
@@ -2366,6 +2579,7 @@ impl SharedFilePages {
         if !core::mem::take(&mut page.idle_dirty) {
             return;
         }
+        page.count();
         let key = Self::key_from_ptr(page.identity, page.offset);
         let identity = page.identity;
         self.idle_dirty.remove(&key);
@@ -2378,11 +2592,6 @@ impl SharedFilePages {
 
 static SHARED_FILE_PAGES: IrqSafeSpinLock<SharedFilePages> =
     IrqSafeSpinLock::new(SharedFilePages::new());
-
-/// Clean idle pages retained between mappings. Dirty pages remain cached
-/// until an explicit writeback makes them reclaimable; dropping them would
-/// lose MAP_SHARED writes. Linux makes the same distinction in its page cache.
-const MAX_RETAINED_SHARED_FILE_PAGES: usize = 1024;
 
 /// `page` caches `ops`'s file. A page with live mappings or pending holds is
 /// pinned by those mappers' strong `FileOps` references, so its identity
@@ -2450,8 +2659,8 @@ fn idle_shared_page_fate(page: &SharedFilePage) -> IdleFate {
         // can ever reach it again and its identity cannot be trusted across
         // opens; retaining the frame only leaks it. A generation-carrying
         // page is the opposite case: its file is identified by (identity,
-        // generation), a later open can still reuse it, and the cap on the
-        // idle-clean list bounds retention.
+        // generation), a later open can still reuse it, and reclaim takes it
+        // when the memory is needed.
         return IdleFate::Retire;
     }
     if page.dirty {
@@ -2556,7 +2765,7 @@ impl SharedFilePublication {
                 };
                 if idle {
                     let outcome = pages.page_idle(phys.raw());
-                    free.extend(outcome.frames.into_iter().flatten());
+                    free.extend(outcome.frame);
                     unused.extend(outcome.slot);
                 }
             }
@@ -2600,35 +2809,41 @@ fn current_address_space_id() -> Option<u64> {
 /// entered from the page-fault handler. `address_space_id` comes from the
 /// owning `AddressSpace`, not the CPU's currently active user root: ptrace may
 /// fault a stopped tracee's file-backed page while the tracer's root is live.
-/// What a resolved generic shared fault can tell the fault-around
-/// expansion: the owner row that served it. Only the generic path
-/// produces one — a private copy and a direct-provider page have no
-/// cache window to widen into.
+/// What a resolved shared fault can tell the fault-around expansion: the
+/// owner row that served it. A private copy has no window to widen into, nor
+/// has a direct provider that did not ask for one (`mmap_fault_policy`).
 struct FaultExpansion {
     owner_base: u64,
     owner_len: u64,
     ops: Arc<dyn FileOps>,
     offset: u64,
+    /// The pages of the aligned window around the fault, a power of two.
+    window: u64,
+    /// Whether the page is of the generic cache, which records batches.
+    cached: bool,
 }
 
 /// The single-page fault hook installed in `narf-memory`: resolve one
-/// page through [`demand_frame_inner`], then — for a generic shared
-/// fault only — widen it through [`fault_around`]. The expansion lives
+/// page through [`demand_frame_inner`], then — for a shared fault whose
+/// file has a window — widen it through [`fault_around`]. The expansion lives
 /// here, in the single-page entry, and never in the fill core: that is
 /// what makes bulk faulting acyclic (see `demand_alloc_range` in
 /// `narf-memory` and [`demand_frames_batch`] below).
 pub(crate) fn demand_frame(address_space_id: u64, vaddr: u64) -> Result<u64, FileFaultError> {
     // The faulting task's id rides along so the fill counts as a minor
     // (page-cache hit) or major (file read) fault for that task.
-    let (phys, expansion) =
-        demand_frame_inner(address_space_id, vaddr, crate::handlers::current_task_id())?;
+    let task = crate::handlers::current_task_id();
+    let (phys, expansion) = match demand_frame_inner(address_space_id, vaddr, task) {
+        Err(FileFaultError::NoOwner) => (segment_frame(address_space_id, vaddr, task)?, None),
+        other => other?,
+    };
     if let Some(expansion) = expansion {
         // A recorded batch (#737 step 2) outranks the fixed window:
         // the caller once named this whole range as its upcoming scan,
         // so the first fault inside it restores the batch in one bulk
         // operation. Only when no batch covers the fault does the
         // window heuristic run.
-        if restore_recorded_batch(address_space_id, vaddr & !0xFFF) {
+        if expansion.cached && restore_recorded_batch(address_space_id, vaddr & !0xFFF) {
             return Ok(phys);
         }
         fault_around(
@@ -2638,9 +2853,24 @@ pub(crate) fn demand_frame(address_space_id: u64, vaddr: u64) -> Result<u64, Fil
             expansion.owner_len,
             &expansion.ops,
             expansion.offset,
+            expansion.window,
         );
     }
     Ok(phys)
+}
+
+/// [`demand_frame_inner`] for a page of a System V segment, which is no file here.
+fn segment_frame(address_space_id: u64, vaddr: u64, task: u64) -> Result<u64, FileFaultError> {
+    let watch = FillWatch::start();
+    match crate::handlers::shm_fault(address_space_id, vaddr & !0xFFF) {
+        None => Err(FileFaultError::NoOwner),
+        Some(Ok(phys)) => {
+            note_file_fault(task, watch.was_read());
+            Ok(phys)
+        }
+        Some(Err(ShmemError::NoMemory(_))) => Err(FileFaultError::NoMemory(None)),
+        Some(Err(_)) => Err(FileFaultError::Bus),
+    }
 }
 
 /// The batch fill hook installed in `narf-memory` beside
@@ -2667,7 +2897,11 @@ pub(crate) fn demand_frames_batch(address_space_id: u64, first_vaddr: u64, out: 
         } else {
             // Batch prefetch, never a fault: fault_task 0, so the fill
             // counts nothing even when it reads from the file.
-            if let Ok((phys, _)) = demand_frame_inner(address_space_id, vaddr, 0) {
+            let found = match demand_frame_inner(address_space_id, vaddr, 0) {
+                Err(FileFaultError::NoOwner) => segment_frame(address_space_id, vaddr, 0),
+                other => other.map(|(phys, _)| phys),
+            };
+            if let Ok(phys) = found {
                 out[index] = phys;
             }
             index += 1;
@@ -2688,9 +2922,9 @@ pub(crate) fn demand_frames_batch(address_space_id: u64, first_vaddr: u64, out: 
 /// The fill is the per-page generic-fallback fill with the per-page
 /// repetitions removed: one owner resolution, one
 /// `reserve_cached_shared_file_pages` for the run, one retain per page,
-/// one publication commit, one owner-bucket lock hold for the writeback
-/// registrations. Every per-page decision — the EOF check, the
-/// generation revalidation, the covering-row re-check at registration —
+/// one publication commit, one owner-bucket lock hold to look whether the
+/// rows are still there. Every per-page decision — the EOF check, the
+/// covering-row re-check —
 /// is the same check the single-page fill makes, at the same point
 /// relative to its fill; a concurrent replace, truncate, or write lands
 /// a page in the same outcome (`Recorded`, `Revoked`, or a zero slot
@@ -2701,7 +2935,7 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
     let (offset, ops, owner_base, owner_len, writable) = {
         let owners = owner_bucket.lock();
         let owner = find_owner(&owners, first_page)?;
-        if owner.private_copy || owner.writeback.is_none() {
+        if owner.private_copy || !owner.fallback {
             return None;
         }
         (
@@ -2734,7 +2968,6 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
     if run == 0 {
         return None;
     }
-    let expected_generation = ops.mmap_cache_generation();
     let (phys, publication) = reserve_cached_shared_file_pages(&ops, offset, run)?;
     // Retain before the commit, as the single-page fill does; a page
     // whose retain fails (its cache page went away between the reserve
@@ -2761,17 +2994,16 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
         // names the same writer the single-page fill names per page.
         writeback::note_writer(&ops);
     }
-    // One owner-bucket lock hold for the whole run's registrations. The
-    // row cannot change under the lock, but it may have been replaced
-    // between resolution and here, so each page re-checks its covering
-    // row exactly as the single-page fill does; a page whose row is
-    // gone keeps a zero slot, and its hold is released below. `out`
-    // arrives zeroed (the batch hook contract), so a slot stays zero
-    // exactly when its page was not retained or its registration
-    // failed, and the failures are re-derived from `out` rather than
-    // collected in a second allocation.
+    // One owner-bucket lock hold for the whole run. The row cannot change
+    // under the lock, but it may have been replaced between resolution and
+    // here, so each page re-checks its covering row exactly as the
+    // single-page fill does; a page whose row is gone keeps a zero slot, and
+    // its hold is released below. `out` arrives zeroed (the batch hook
+    // contract), so a slot stays zero exactly when its page was not retained
+    // or its row is gone, and the failures are re-derived from `out` rather
+    // than collected in a second allocation.
     {
-        let mut owners = owner_bucket.lock_mut();
+        let owners = owner_bucket.lock();
         for index in 0..run {
             if !retained[index] {
                 continue;
@@ -2781,21 +3013,7 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
             // cannot saturate; the re-check below would refuse the page
             // if it ever did.
             let page_offset = offset.saturating_add((index as u64).saturating_mul(4096));
-            let outcome = match find_owner_mut(&mut owners, page).filter(|mapping| {
-                Arc::ptr_eq(&mapping.ops, &ops)
-                    && mapping.file_offset.checked_add(page - mapping.base) == Some(page_offset)
-            }) {
-                None => WritebackRegistration::Failed,
-                Some(mapping) => register_writeback(
-                    mapping,
-                    page,
-                    page_offset,
-                    phys[index],
-                    &ops,
-                    expected_generation,
-                ),
-            };
-            if !matches!(outcome, WritebackRegistration::Failed) {
+            if still_maps(&owners, page, &ops, page_offset) {
                 out[index] = phys[index].raw();
             }
         }
@@ -2809,83 +3027,28 @@ fn fill_cached_run(address_space_id: u64, first_vaddr: u64, out: &mut [u64]) -> 
     Some(run)
 }
 
-/// Recording a fetched frame as its owner row's writeback fallback has
-/// three outcomes, because a fill runs lock-free and the world may have
-/// moved since its entry checks:
+/// Whether a row still maps `offset` of the file `ops` at `page`. A fill runs
+/// lock-free, so the mapping may be gone or another one by the time it has a frame;
+/// then it gives up its hold and fails the fault.
 ///
-/// - `Recorded`: the slot now names the frame. It is written only for
-///   a fill publication can still adopt — see `Revoked`.
-/// - `Revoked`: the file changed under the fill — its size shrank
-///   past this page, or its cache generation moved (any content
-///   mutation bumps it). The filesystems publish the new EOF and bump
-///   the generation BEFORE revoking mappings (the #690 truncate
-///   ordering), and this check runs under the same owner-bucket lock
-///   as the zap's owner mirror (`zap_owner_rows_locked`), so a
-///   shrink that crossed this page is always visible here by the
-///   time registration could land after the mirror pass. In that
-///   interleave the truncate zap has cancelled this fault's demand
-///   claim, `finish_demand_page` will refuse publication, and the
-///   fault path will release the frame's mapping hold through its
-///   false path; writing the slot anyway would leave the RETAINED
-///   row naming a frame no mapping holds, and a later msync would
-///   write back through it. So the slot is left empty — the "no
-///   fallback frame" state every consumer already honours — and the
-///   frame is still returned, with its hold, for memory's finish to
-///   dispose of. A generation move without a shrink (a racing write)
-///   takes the same branch: the page may well publish, just without
-///   a fallback record; the frame remains the canonical cache page,
-///   reachable by the cache-side flush (`flush_shared_pages_for_ops`),
-///   which is the same reach the flush lifecycle gives any fallback
-///   page whose owner has unmapped it.
-/// - `Failed`: the row (or its writeback table, or the capacity to
-///   extend it) is gone, so no publication may proceed — the
-///   historical outcome: release the hold here and fail the fault.
-enum WritebackRegistration {
-    Recorded,
-    Revoked,
-    Failed,
-}
-
-/// Record one fetched frame as `mapping`'s writeback fallback. The
-/// caller holds the owner-bucket lock and has already re-checked that
-/// `mapping` is still the row covering `page` for `ops` at `offset`
-/// (the race the single-page fill's second lookup guards). Shared by
-/// the single-page fill and the batch run fill so the two paths cannot
-/// drift: the slot logic, the EOF/generation revalidation, and the
-/// stale-identity overwrite are one implementation.
-fn register_writeback(
-    mapping: &mut MappingOwner,
+/// A file that changed under the fill is not looked for here. The filesystems
+/// publish the new EOF and bump the cache generation BEFORE revoking mappings (the
+/// #690 truncate ordering). A truncate zap that crossed this page has cancelled the
+/// fault's demand claim, so `finish_demand_page` refuses publication and the fault
+/// path releases the frame's mapping hold through its false path. After a racing
+/// write the frame remains the canonical cache page, which the cache-side flush
+/// (`flush_shared_pages_for_ops`) reaches.
+fn still_maps(
+    owners: &TcbChunks<MappingOwner>,
     page: u64,
-    offset: u64,
-    phys: PhysAddr,
     ops: &Arc<dyn FileOps>,
-    expected_generation: Option<u64>,
-) -> WritebackRegistration {
-    let Some(writeback) = mapping.writeback.as_mut() else {
-        return WritebackRegistration::Failed;
-    };
-    let index = ((page - mapping.base) >> 12) as usize;
-    if index >= writeback.phys.len()
-        && writeback
-            .phys
-            .try_reserve_exact(index + 1 - writeback.phys.len())
-            .is_err()
-    {
-        return WritebackRegistration::Failed;
-    }
-    if index >= writeback.phys.len() {
-        writeback.phys.resize(index + 1, PhysAddr::new(0));
-    }
-    if offset >= ops.stat().size || ops.mmap_cache_generation() != expected_generation {
-        return WritebackRegistration::Revoked;
-    }
-    let slot = &mut writeback.phys[index];
-    // A prior leaf-install failure can leave a safe, unretained cache
-    // identity in this writeback slot. The memory fault path balanced
-    // that page's mapping reference; overwrite the stale identity on
-    // retry before publication.
-    *slot = phys;
-    WritebackRegistration::Recorded
+    offset: u64,
+) -> bool {
+    find_owner(owners, page).is_some_and(|mapping| {
+        mapping.fallback
+            && Arc::ptr_eq(&mapping.ops, ops)
+            && mapping.file_offset.checked_add(page - mapping.base) == Some(offset)
+    })
 }
 
 /// Whether a file page has to be read for a fault, which makes it a major one
@@ -2894,6 +3057,8 @@ struct FillWatch {
     /// The bytes the calling thread has read from disks, and how often it has
     /// slept.
     before: (u64, u64),
+    /// [`narf_memory::shmem::reads_here`].
+    swapped_in: (usize, u64),
 }
 
 impl FillWatch {
@@ -2907,12 +3072,14 @@ impl FillWatch {
     fn start() -> Self {
         Self {
             before: Self::now(),
+            swapped_in: narf_memory::shmem::reads_here(),
         }
     }
 
-    /// A page that is in memory is there without either.
+    /// A page that is in memory is there without any of these.
     fn was_read(&self) -> bool {
-        Self::now() != self.before
+        let (cpu, reads) = narf_memory::shmem::reads_here();
+        Self::now() != self.before || cpu == self.swapped_in.0 && reads != self.swapped_in.1
     }
 }
 
@@ -2948,7 +3115,7 @@ fn demand_frame_inner(
                 .checked_add(page - owner.base)
                 .ok_or(FileFaultError::Bus)?,
             Arc::clone(&owner.ops),
-            owner.writeback.is_some(),
+            owner.fallback,
             owner.private_copy,
             owner.zero_from,
             owner.base,
@@ -3006,7 +3173,16 @@ fn demand_frame_inner(
             .map_err(|error| fault_error(&ops, error))
             .map(|phys| {
                 note_file_fault(fault_task, watch.was_read());
-                (phys, None)
+                let window = ops.mmap_fault_policy().around;
+                let expansion = (fault_task != 0 && window > 1).then(|| FaultExpansion {
+                    owner_base,
+                    owner_len,
+                    ops: Arc::clone(&ops),
+                    offset,
+                    window,
+                    cached: false,
+                });
+                (phys, expansion)
             });
     }
 
@@ -3019,14 +3195,13 @@ fn demand_frame_inner(
     }
     let mut attempts = 0usize;
     let watch = FillWatch::start();
-    let (phys, publication, expected_generation) = loop {
+    let (phys, publication) = loop {
         let changes_at_read = writeback::content_changes(ops.mmap_backing_identity());
         let expected_generation = ops.mmap_cache_generation();
         if let Some((phys, publication)) = reserve_cached_shared_file_pages(&ops, offset, 1) {
             break (
                 *phys.first().ok_or(FileFaultError::NoMemory(None))?,
                 publication,
-                expected_generation,
             );
         }
         // A page of the file's cache, which only the task's policy places.
@@ -3057,7 +3232,6 @@ fn demand_frame_inner(
             break (
                 *phys.first().ok_or(FileFaultError::NoMemory(None))?,
                 publication,
-                expected_generation,
             );
         }
     };
@@ -3078,23 +3252,9 @@ fn demand_frame_inner(
         writeback::note_writer(&ops);
     }
 
-    // Recording the fetched frame as the owner row's writeback fallback
-    // re-checks the covering row: this fill ran lock-free and the world
-    // may have moved since the resolution above (see
-    // [`WritebackRegistration`]).
-    let registration = {
-        let mut owners = owner_bucket.lock_mut();
-        match find_owner_mut(&mut owners, page).filter(|mapping| {
-            Arc::ptr_eq(&mapping.ops, &ops)
-                && mapping.file_offset.checked_add(page - mapping.base) == Some(offset)
-        }) {
-            None => WritebackRegistration::Failed,
-            Some(mapping) => {
-                register_writeback(mapping, page, offset, phys, &ops, expected_generation)
-            }
-        }
-    };
-    if matches!(registration, WritebackRegistration::Failed) {
+    // This fill ran lock-free and the world may have moved since the
+    // resolution above.
+    if !still_maps(&owner_bucket.lock(), page, &ops, offset) {
         let released = release_shared_file_page(phys.raw());
         debug_assert!(released);
         return Err(FileFaultError::NoOwner);
@@ -3113,6 +3273,8 @@ fn demand_frame_inner(
             owner_len,
             ops,
             offset,
+            window: FAULT_AROUND_PAGES,
+            cached: true,
         }),
     ))
 }
@@ -3146,8 +3308,9 @@ const FAULT_AROUND_PAGES: u64 = 16;
 /// resolved its page, install a bounded window of neighbours so a
 /// sequential scan stops trapping once per page (#734).
 ///
-/// The window is [`FAULT_AROUND_PAGES`] pages, aligned in the mapping's
-/// own page space (first index `fault_index & !(FAULT_AROUND_PAGES - 1)`,
+/// The window is `window` pages ([`FAULT_AROUND_PAGES`] for the generic
+/// cache), aligned in the mapping's
+/// own page space (first index `fault_index & !(window - 1)`,
 /// the alignment Linux applies in file-offset space), clamped to the
 /// owner row that served the fault and to the file's current `i_size`:
 /// a page at or past EOF can only SIGBUS, so there is nothing to install
@@ -3185,6 +3348,7 @@ fn fault_around(
     owner_len: u64,
     ops: &Arc<dyn FileOps>,
     fault_offset: u64,
+    window: u64,
 ) {
     let Some(aspace) = crate::handlers::active_user_as() else {
         return;
@@ -3197,8 +3361,8 @@ fn fault_around(
         return;
     }
     let fault_index = (fault_page - owner_base) / 4096;
-    let window_first = fault_index & !(FAULT_AROUND_PAGES - 1);
-    let mut window_last = (window_first + FAULT_AROUND_PAGES).min(owner_pages);
+    let window_first = fault_index & !(window - 1);
+    let mut window_last = (window_first + window).min(owner_pages);
     // Nothing at or past i_size is installable; clamp the window to
     // the pages that begin below EOF, exactly the set the per-page
     // loop's `>= size` skip admitted.
@@ -3230,6 +3394,9 @@ pub(crate) fn fault_error(ops: &Arc<dyn FileOps>, error: FsError) -> FileFaultEr
     match error {
         FsError::OutOfMemory if ops.with_shared_policy(&mut |_| {}) => {
             FileFaultError::NoMemory(None)
+        }
+        FsError::OutOfMemory if !ops.mmap_fault_policy().kill => {
+            FileFaultError::NoMemory(narf_memory::request_device_room())
         }
         FsError::OutOfMemory => FileFaultError::NoMemory(narf_memory::request_cache_room()),
         _ => FileFaultError::Bus,
@@ -3342,32 +3509,47 @@ pub(crate) fn populate_file_cache(ops: &Arc<dyn FileOps>, offset: u64, len: u64)
 /// the primitive, to the file's current `i_size`. Private mappings are
 /// skipped (their faults copy through `load_file_demand_page` directly
 /// and never consult this cache) and so are direct-provider owners
-/// (no writeback state); anonymous ranges have no owner and are a no-op.
+/// (no writeback state); anonymous ranges have no owner and are a no-op. What a file of
+/// shared memory has in swap is read into the swap cache (`shmem_swapin_range`).
 pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) {
+    /// Of a mapping: its base, its length, where in the file it begins, whether the cache
+    /// here has its pages, and the file.
+    type Row = (u64, u64, u64, bool, Arc<dyn FileOps>);
+
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
     };
-    let owners: Vec<(u64, u64, u64, Arc<dyn FileOps>)> = {
-        let owners = bucket.lock();
-        owners
-            .iter()
-            .filter(|mapping| mapping.writeback.is_some() && !mapping.private_copy)
-            .map(|mapping| {
+    let end = base.saturating_add(len);
+    // Those that the range meets.
+    let covers = |mapping: &&MappingOwner| {
+        mapping.base < end && base < mapping.base.saturating_add(mapping.len)
+    };
+    let owners = narf_lib::sync::snapshot_pre_reserved(
+        || bucket.lock(),
+        |owners| owners.iter().filter(covers).count(),
+        |owners, out: &mut Vec<Row>| {
+            out.extend(owners.iter().filter(covers).map(|mapping| {
                 (
                     mapping.base,
                     mapping.len,
                     mapping.file_offset,
+                    mapping.fallback && !mapping.private_copy,
                     Arc::clone(&mapping.ops),
                 )
-            })
-            .collect()
-    };
-    let end = base.saturating_add(len);
-    for (owner_base, owner_len, file_offset, ops) in owners {
+            }));
+        },
+    );
+    for (owner_base, owner_len, file_offset, cached, ops) in owners {
         let start = base.max(owner_base);
         let stop = end.min(owner_base.saturating_add(owner_len));
-        if start < stop {
-            populate_file_cache(&ops, file_offset + (start - owner_base), stop - start);
+        if start >= stop {
+            continue;
+        }
+        let offset = file_offset + (start - owner_base);
+        if cached {
+            populate_file_cache(&ops, offset, stop - start);
+        } else if ops.is_shmem() {
+            let _ = crate::handlers::poll_blocking(ops.read_ahead(offset, stop - start, 0));
         }
     }
 }
@@ -3510,18 +3692,17 @@ pub(crate) fn record_advice_range(address_space_id: u64, base: u64, len: u64) {
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
     };
-    let intersections: Vec<(u64, u64, Arc<dyn FileOps>)> = {
-        let owners = bucket.lock();
-        owners
-            .iter()
-            .filter(|mapping| mapping.writeback.is_some() && !mapping.private_copy)
-            .filter_map(|mapping| {
-                let start = base.max(mapping.base);
-                let stop = end.min(mapping.base.saturating_add(mapping.len));
-                (start < stop).then(|| (start, stop - start, Arc::clone(&mapping.ops)))
-            })
-            .collect()
+    let covered = |mapping: &MappingOwner| {
+        let start = base.max(mapping.base);
+        let stop = end.min(mapping.base.saturating_add(mapping.len));
+        (mapping.fallback && !mapping.private_copy && start < stop)
+            .then(|| (start, stop - start, Arc::clone(&mapping.ops)))
     };
+    let intersections = narf_lib::sync::snapshot_pre_reserved(
+        || bucket.lock(),
+        |owners| owners.iter().filter_map(covered).count(),
+        |owners, out| out.extend(owners.iter().filter_map(covered)),
+    );
     if intersections.is_empty() {
         return;
     }
@@ -3591,7 +3772,11 @@ pub(crate) fn scrub_advice_range(address_space_id: u64, base: u64, len: u64) {
 /// guarantee.
 fn trim_advice_records_for_file(identity: usize) {
     for shard in &ADVICE_RECORD_BUCKETS {
-        let spaces: Vec<AdviceRecords> = shard.buckets.lock().values().map(Arc::clone).collect();
+        let spaces = narf_lib::sync::snapshot_pre_reserved(
+            || shard.buckets.lock(),
+            |spaces| spaces.len(),
+            |spaces, out: &mut Vec<AdviceRecords>| out.extend(spaces.values().map(Arc::clone)),
+        );
         for records in spaces {
             records
                 .lock()
@@ -3663,9 +3848,7 @@ fn restore_recorded_batch(address_space_id: u64, fault_page: u64) -> bool {
     let (first_va, owner_base, owner_end, file_offset, ops) = {
         let owners = bucket.lock();
         let Some(owner) = find_owner(&owners, fault_page).filter(|mapping| {
-            mapping.writeback.is_some()
-                && !mapping.private_copy
-                && Arc::ptr_eq(&mapping.ops, &record.ops)
+            mapping.fallback && !mapping.private_copy && Arc::ptr_eq(&mapping.ops, &record.ops)
         }) else {
             return false;
         };
@@ -3744,13 +3927,8 @@ fn classify_owner(address_space_id: u64, page: u64) -> OwnerClass {
     // constant leaf getter, but the discipline costs nothing).
     let snapshot = {
         let owners = bucket.lock();
-        find_owner(&owners, page).map(|owner| {
-            (
-                owner.private_copy,
-                owner.writeback.is_some(),
-                Arc::clone(&owner.ops),
-            )
-        })
+        find_owner(&owners, page)
+            .map(|owner| (owner.private_copy, owner.fallback, Arc::clone(&owner.ops)))
     };
     let Some((private_copy, has_writeback, ops)) = snapshot else {
         return OwnerClass::None;
@@ -3957,7 +4135,7 @@ pub(crate) fn populate_range(
             });
             while cur < stop {
                 let page = VirtAddr::new(cur);
-                // First: a guarded page of a shared mapping keeps its frame.
+                // First: a guarded page of a shared mapping may keep its frame.
                 if aspace.is_guard_page(page) {
                     return Err(PopulateError::Fault);
                 }
@@ -4177,6 +4355,9 @@ pub(crate) fn publish_shared_file_pages_checked(
                 phys
             } else {
                 let phys = candidate.raw();
+                narf_memory::lru::set_file_key(candidate, writeback::PAGE_KEY);
+                // `filemap_add_folio`: a page that reclaim took a moment ago is active.
+                writeback::shadows_of(identity).refault(page_offset >> 12, candidate, 1);
                 assert!(
                     pages
                         .by_phys
@@ -4198,6 +4379,7 @@ pub(crate) fn publish_shared_file_pages_checked(
                                 past_eof_passes: 0,
                                 dirty: false,
                                 idle_clean: false,
+                                counted: Default::default(),
                             },
                         )
                         .is_none(),
@@ -4217,21 +4399,6 @@ pub(crate) fn publish_shared_file_pages_checked(
                 .get_mut(&phys.raw())
                 .expect("shared-file key points to no physical page");
             retain_pending_shared_page(page);
-        }
-        // Bound the retained set while this publication already holds the
-        // cache lock. Victims come off the idle-clean list — one list
-        // operation each — so a publication costs the same however large
-        // the cache is. Pages that may be dirty are not on that list: they
-        // leave only through writeback.
-        while pages.idle_clean.len() > MAX_RETAINED_SHARED_FILE_PAGES {
-            let Some(victim) = pages.idle_clean.iter().next().copied() else {
-                break;
-            };
-            writeback::EVICTIONS.fetch_add(1, Ordering::Relaxed);
-            // Unlisted whether or not its frame can be freed yet.
-            if let Some(evicted) = pages.retire_phys(victim) {
-                retired.push(evicted);
-            }
         }
     }
     for phys in rejected.into_iter().chain(retired) {
@@ -4367,6 +4534,7 @@ fn retain_page(phys: u64, writable: bool) -> bool {
         .mappings
         .checked_add(1)
         .expect("shared-file mapping hold overflow");
+    page.count();
     // Dirtiness is recorded by the write-notify fault, not by who maps it.
     let _ = writable;
     true
@@ -4448,6 +4616,7 @@ pub(crate) fn shared_page_write_fault(phys: u64) -> bool {
         return false;
     };
     page.dirty = true;
+    page.count();
     if page.wb_pins != 0 {
         page.redirtied = true;
     }
@@ -4495,9 +4664,11 @@ fn ghost_write_fault(pages: &mut SharedFilePages, phys: u64) -> bool {
     page.dirty = true;
     page.idle_dirty = false;
     page.idle_clean = false;
+    page.count();
     let identity = page.identity;
     let key = SharedFilePages::key(identity, page.offset);
     let owner = page.ops.clone();
+    narf_memory::lru::set_file_key(page.phys, writeback::PAGE_KEY);
     pages.by_phys.insert(phys, page);
     pages.by_file.insert(key, phys);
     writeback::page_filter_add(identity);
@@ -4513,13 +4684,14 @@ fn ghost_write_fault(pages: &mut SharedFilePages, phys: u64) -> bool {
 /// `execve` — does no I/O and waits for nothing (Linux `zap_pte_range` only
 /// transfers the PTE dirty bit to the folio).
 pub(crate) fn release_shared_file_page(phys: u64) -> bool {
-    let IdleOutcome { frames, slot } = {
+    let IdleOutcome { frame, slot } = {
         let mut pages = SHARED_FILE_PAGES.lock();
         let Some(page) = pages.by_phys.get_mut(&phys) else {
             return false;
         };
         assert!(page.mappings != 0, "shared-file mapping hold underflow");
         page.mappings -= 1;
+        page.count();
         if page.mappings != 0 || page.pending != 0 {
             return true;
         }
@@ -4531,7 +4703,7 @@ pub(crate) fn release_shared_file_page(phys: u64) -> bool {
     if let Some(slot) = slot {
         defer_slot(slot);
     }
-    for frame in frames.into_iter().flatten() {
+    if let Some(frame) = frame {
         narf_memory::free_frame(narf_memory::PhysFrame::new(frame));
     }
     true
@@ -4544,7 +4716,7 @@ fn register(
     file_offset: u64,
     ops: Arc<dyn FileOps>,
     lifetime: Option<Arc<dyn MmapLifetime>>,
-    writeback: Option<FileWriteback>,
+    fallback: bool,
 ) {
     let futex_identity = Some(SharedFutexIdentity::of(ops.as_ref()));
     let mapper = FileMapper::new(ops.as_ref(), address_space_id);
@@ -4561,7 +4733,7 @@ fn register(
             futex_identity,
             lifetime,
             private_copy: false,
-            writeback,
+            fallback,
             // Not an ELF segment: no `padzero` window.
             zero_from: None,
             file: None,
@@ -4608,31 +4780,19 @@ fn punch(address_space_id: u64, base: u64, len: u64) {
 /// reports success. Holes are intentional: anonymous shared portions have no
 /// file-owner row and are owned entirely by the memory/shared-frame layer.
 fn prepare_aliases_locked(
-    owners: &[MappingOwner],
+    owners: &TcbChunks<MappingOwner>,
     old_addr: u64,
     new_addr: u64,
     len: u64,
-) -> Result<Vec<MappingOwner>, AddressSpaceError> {
+) -> Result<TcbChunks<MappingOwner>, AddressSpaceError> {
     let old_end = old_addr
         .checked_add(len)
         .ok_or(AddressSpaceError::OutOfRange)?;
     let new_end = new_addr
         .checked_add(len)
         .ok_or(AddressSpaceError::OutOfRange)?;
-    let count = owners
-        .iter()
-        .filter(|mapping| {
-            mapping
-                .base
-                .checked_add(mapping.len)
-                .is_some_and(|end| mapping.base < old_end && old_addr < end)
-        })
-        .count();
-    let mut aliases = Vec::new();
-    aliases
-        .try_reserve_exact(count)
-        .map_err(|_| AddressSpaceError::AllocationFailed)?;
-    for mapping in owners {
+    let mut aliases = TcbChunks::new();
+    for mapping in overlapping(owners, old_addr, old_end) {
         let Some(mapping_end) = mapping.base.checked_add(mapping.len) else {
             continue;
         };
@@ -4651,50 +4811,26 @@ fn prepare_aliases_locked(
             .file_offset
             .checked_add(source_offset)
             .ok_or(AddressSpaceError::OutOfRange)?;
-        let writeback = if let Some(original) = mapping.writeback.as_ref() {
-            if source_offset & 0xfff != 0 || alias_len & 0xfff != 0 {
-                return Err(AddressSpaceError::AlignmentMismatch);
-            }
-            let first = usize::try_from(source_offset >> 12)
-                .map_err(|_| AddressSpaceError::AllocationFailed)?;
-            let pages = usize::try_from(alias_len >> 12)
-                .map_err(|_| AddressSpaceError::AllocationFailed)?;
-            let phys = clone_writeback_window(&original.phys, first, pages)?;
-            Some(FileWriteback {
-                offset: original
-                    .offset
-                    .checked_add(source_offset)
-                    .ok_or(AddressSpaceError::OutOfRange)?,
-                phys,
-            })
-        } else {
-            None
-        };
+        if mapping.fallback && (source_offset & 0xfff != 0 || alias_len & 0xfff != 0) {
+            return Err(AddressSpaceError::AlignmentMismatch);
+        }
+        aliases
+            .try_reserve(1)
+            .map_err(|()| AddressSpaceError::AllocationFailed)?;
         aliases.push(MappingOwner {
             base: alias_base,
             len: alias_len,
             file_offset,
-            mapper: mapping.mapper.clone(),
-            ops: Arc::clone(&mapping.ops),
-            futex_identity: mapping.futex_identity,
-            lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
-            file: mapping.file.clone(),
-            provenance: mapping.provenance.clone(),
-            pfn: mapping.pfn,
-            vm_flags: mapping.vm_flags,
-            madvise: mapping.madvise,
-            writeback,
+            ..mapping.copied(mapping.mapper.clone())
         });
     }
     // A Region has exactly one backing kind. Once any file owner intersects
     // the source, owner rows must form one exact, non-overlapping partition of
     // the whole source range. Treating a hole as anonymous would publish a
     // FILE_DEMAND VMA whose fault hook has no owner; accepting overlap would
-    // make fault lookup depend on Vec order and could select the wrong file.
+    // make fault lookup depend on the order of the rows and could select the
+    // wrong file. The table is in address order, and so are they.
     if !aliases.is_empty() {
-        aliases.sort_unstable_by_key(|mapping| mapping.base);
         let mut cursor = new_addr;
         for alias in &aliases {
             if alias.base < cursor {
@@ -4714,7 +4850,7 @@ fn prepare_aliases_locked(
     Ok(aliases)
 }
 
-fn owner_range_intersects(owners: &[MappingOwner], base: u64, len: u64) -> bool {
+fn owner_range_intersects(owners: &TcbChunks<MappingOwner>, base: u64, len: u64) -> bool {
     let Some(end) = base.checked_add(len) else {
         return false;
     };
@@ -4732,12 +4868,12 @@ fn owner_range_intersects(owners: &[MappingOwner], base: u64, len: u64) -> bool 
 /// one-Region rule: accepting a hole would leave FILE_DEMAND faults without a
 /// backing object after the move.
 fn prepare_relocated_owners_locked(
-    owners: &[MappingOwner],
+    owners: &TcbChunks<MappingOwner>,
     old_addr: u64,
     old_len: u64,
     new_addr: u64,
     new_len: u64,
-) -> Result<Vec<MappingOwner>, AddressSpaceError> {
+) -> Result<TcbChunks<MappingOwner>, AddressSpaceError> {
     let old_end = old_addr
         .checked_add(old_len)
         .ok_or(AddressSpaceError::OutOfRange)?;
@@ -4748,28 +4884,10 @@ fn prepare_relocated_owners_locked(
     let new_end = new_addr
         .checked_add(new_len)
         .ok_or(AddressSpaceError::OutOfRange)?;
-    let count = owners
-        .iter()
-        .filter(|mapping| {
-            mapping
-                .base
-                .checked_add(mapping.len)
-                .is_some_and(|end| mapping.base < old_end && old_addr < end)
-        })
-        .count();
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut source_ranges = Vec::new();
-    source_ranges
-        .try_reserve_exact(count)
-        .map_err(|_| AddressSpaceError::AllocationFailed)?;
-    let mut destination = Vec::new();
-    destination
-        .try_reserve_exact(count)
-        .map_err(|_| AddressSpaceError::AllocationFailed)?;
-    for mapping in owners {
+    let mut destination = TcbChunks::new();
+    // The rows come in address order: up to here they leave no hole.
+    let mut cursor = old_addr;
+    for mapping in overlapping(owners, old_addr, old_end) {
         let Some(mapping_end) = mapping.base.checked_add(mapping.len) else {
             continue;
         };
@@ -4778,7 +4896,14 @@ fn prepare_relocated_owners_locked(
         if source_base >= source_end {
             continue;
         }
-        source_ranges.push((source_base, source_end));
+        if source_base != cursor {
+            return Err(if source_base < cursor {
+                AddressSpaceError::Overlap
+            } else {
+                AddressSpaceError::Unmapped
+            });
+        }
+        cursor = source_end;
 
         let kept_base = source_base;
         let kept_mapping_end = source_end.min(kept_end);
@@ -4790,22 +4915,9 @@ fn prepare_relocated_owners_locked(
             .checked_add(kept_base - old_addr)
             .ok_or(AddressSpaceError::OutOfRange)?;
         let destination_len = kept_mapping_end - kept_base;
-        let writeback = if let Some(original) = mapping.writeback.as_ref() {
-            let first = usize::try_from(source_offset >> 12)
-                .map_err(|_| AddressSpaceError::AllocationFailed)?;
-            let pages = usize::try_from(destination_len >> 12)
-                .map_err(|_| AddressSpaceError::AllocationFailed)?;
-            let phys = clone_writeback_window(&original.phys, first, pages)?;
-            Some(FileWriteback {
-                offset: original
-                    .offset
-                    .checked_add(source_offset)
-                    .ok_or(AddressSpaceError::OutOfRange)?,
-                phys,
-            })
-        } else {
-            None
-        };
+        destination
+            .try_reserve(1)
+            .map_err(|()| AddressSpaceError::AllocationFailed)?;
         destination.push(MappingOwner {
             base: destination_base,
             len: destination_len,
@@ -4813,38 +4925,18 @@ fn prepare_relocated_owners_locked(
                 .file_offset
                 .checked_add(source_offset)
                 .ok_or(AddressSpaceError::OutOfRange)?,
-            mapper: mapping.mapper.clone(),
-            ops: Arc::clone(&mapping.ops),
-            futex_identity: mapping.futex_identity,
-            lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
-            file: mapping.file.clone(),
-            provenance: mapping.provenance.clone(),
-            pfn: mapping.pfn,
-            vm_flags: mapping.vm_flags,
-            madvise: mapping.madvise,
-            writeback,
+            ..mapping.copied(mapping.mapper.clone())
         });
     }
 
-    source_ranges.sort_unstable_by_key(|range| range.0);
-    let mut cursor = old_addr;
-    for &(base, end) in &source_ranges {
-        if base != cursor || end <= base {
-            return Err(if base < cursor {
-                AddressSpaceError::Overlap
-            } else {
-                AddressSpaceError::Unmapped
-            });
-        }
-        cursor = end;
+    if cursor == old_addr {
+        // No file owner intersects the source.
+        return Ok(destination);
     }
     if cursor != old_end {
         return Err(AddressSpaceError::Unmapped);
     }
 
-    destination.sort_unstable_by_key(|mapping| mapping.base);
     if new_len > old_len {
         let tail = destination.last_mut().ok_or(AddressSpaceError::Unmapped)?;
         let delta = new_len - old_len;
@@ -4871,228 +4963,134 @@ fn prepare_relocated_owners_locked(
     Ok(destination)
 }
 
-fn prepare_punch_suffixes_locked(
-    owners: &[MappingOwner],
+/// The part behind `[base, end)` of the row that this range is inside of, if there
+/// is one: the rows do not overlap, so it is one at the most.
+///
+/// It starts `end - row.base` further into the file. A stale offset here would
+/// fault the wrong page of the file into the surviving half of a punched mapping.
+fn punch_suffix(owners: &TcbChunks<MappingOwner>, base: u64, end: u64) -> Option<MappingOwner> {
+    let row = find_owner(owners, base)?;
+    let row_end = row.base.saturating_add(row.len);
+    (row.base < base && row_end > end).then(|| MappingOwner {
+        base: end,
+        len: row_end - end,
+        file_offset: row.file_offset.saturating_add(end - row.base),
+        ..row.copied(row.mapper.clone())
+    })
+}
+
+/// [`punch_suffix`] of `[base, base + len)`.
+fn prepare_punch_suffix_locked(
+    owners: &TcbChunks<MappingOwner>,
     base: u64,
     len: u64,
-) -> Result<Vec<MappingOwner>, AddressSpaceError> {
+) -> Result<Option<MappingOwner>, AddressSpaceError> {
     let end = base.checked_add(len).ok_or(AddressSpaceError::OutOfRange)?;
-    let split_count = owners
-        .iter()
-        .filter(|mapping| {
-            mapping
-                .base
-                .checked_add(mapping.len)
-                .is_some_and(|mapping_end| mapping.base < base && mapping_end > end)
-        })
-        .count();
-    let mut suffixes = Vec::new();
-    suffixes
-        .try_reserve_exact(split_count)
-        .map_err(|_| AddressSpaceError::AllocationFailed)?;
-    for mapping in owners.iter() {
-        let Some(mapping_end) = mapping.base.checked_add(mapping.len) else {
-            continue;
-        };
-        if mapping.base >= base || mapping_end <= end {
-            continue;
-        }
-        let mut writeback = None;
-        if let Some(original) = mapping.writeback.as_ref() {
-            let skip = ((end - mapping.base) / 4096) as usize;
-            let tail = original.phys.get(skip..).unwrap_or_default();
-            let mut phys = Vec::new();
-            phys.try_reserve_exact(tail.len())
-                .map_err(|_| AddressSpaceError::AllocationFailed)?;
-            phys.extend_from_slice(tail);
-            writeback = Some(FileWriteback {
-                offset: original.offset.saturating_add(end - mapping.base),
-                phys,
-            });
-        }
-        suffixes.push(MappingOwner {
-            base: end,
-            len: mapping_end - end,
-            file_offset: mapping.file_offset.saturating_add(end - mapping.base),
-            mapper: mapping.mapper.clone(),
-            ops: Arc::clone(&mapping.ops),
-            futex_identity: mapping.futex_identity,
-            lifetime: mapping.lifetime.clone(),
-            private_copy: mapping.private_copy,
-            zero_from: mapping.zero_from,
-            file: mapping.file.clone(),
-            provenance: mapping.provenance.clone(),
-            pfn: mapping.pfn,
-            vm_flags: mapping.vm_flags,
-            madvise: mapping.madvise,
-            writeback,
-        });
-    }
-    Ok(suffixes)
+    Ok(punch_suffix(owners, base, end))
 }
 
 /// Reserve every allocation required to split owner metadata before the
 /// corresponding memory punch can become destructive. Only a mapping which
-/// survives on both sides needs a new owner row and a copied writeback tail.
+/// survives on both sides needs a new owner row.
 fn prepare_punch_locked(
     owners: &mut MappingOwnerGuard<'_>,
     base: u64,
     len: u64,
     additional_rows: usize,
-) -> Result<Vec<MappingOwner>, AddressSpaceError> {
-    let suffixes = prepare_punch_suffixes_locked(owners, base, len)?;
+) -> Result<Option<MappingOwner>, AddressSpaceError> {
+    let suffix = prepare_punch_suffix_locked(owners, base, len)?;
     owners
-        .try_reserve_exact(
-            suffixes
-                .len()
-                .checked_add(additional_rows)
-                .ok_or(AddressSpaceError::AllocationFailed)?,
-        )
-        .map_err(|_| AddressSpaceError::AllocationFailed)?;
+        .try_reserve(additional_rows.saturating_add(1))
+        .map_err(|()| AddressSpaceError::AllocationFailed)?;
     owners.reserve_retired(&[(base, len)])?;
-    Ok(suffixes)
+    Ok(suffix)
 }
 
 /// Apply a punch after [`prepare_punch_locked`] has made every split
 /// allocation infallible. Rows stay sorted by `base` for [`find_owner`]:
-/// a surviving row keeps its place, a split row's suffix is inserted in
-/// order, and a fully covered row is removed in place (not swapped with
-/// the last row) and set aside for [`release_retired`].
+/// a surviving row keeps its place, a split row's suffix is inserted behind
+/// it, and the rows that are covered whole are set aside for
+/// [`release_retired`]; those behind them move up once.
 fn commit_prepared_punch_locked(
     owners: &mut MappingOwnerGuard<'_>,
     base: u64,
     len: u64,
-    suffixes: Vec<MappingOwner>,
+    suffix: Option<MappingOwner>,
 ) {
     let end = base
         .checked_add(len)
         .expect("prepared owner punch range changed");
     owners.view.invalidate();
     let (owners, mut retired) = owners.rows.split();
-    let mut total = owners.len();
-    let mut index = 0usize;
-    let mut suffixes = suffixes.into_iter();
-    let mut visited = 0usize;
-    while visited < total {
-        visited += 1;
-        let mapping_end = owners[index].base.saturating_add(owners[index].len);
-        if mapping_end <= base || owners[index].base >= end {
-            index += 1;
-            continue;
-        }
-        if owners[index].base < base {
-            let split = mapping_end > end;
-            owners[index].len = base - owners[index].base;
-            let prefix_pages = (owners[index].len / 4096) as usize;
-            if let Some(writeback) = owners[index].writeback.as_mut() {
-                writeback.phys.truncate(prefix_pages);
-            }
-            index += 1;
-            if split {
-                insert_owner_sorted(
-                    owners,
-                    suffixes.next().expect("prepared owner suffix disappeared"),
-                );
-                // The suffix lands in the scan's path and is visited
-                // (and skipped, its base at the punch end) on the next
-                // iteration; the scan still owes every original row a
-                // visit.
-                total += 1;
-            }
-        } else if mapping_end > end {
-            let skipped = end - owners[index].base;
-            owners[index].base = end;
-            owners[index].len = mapping_end - end;
-            owners[index].file_offset = owners[index].file_offset.saturating_add(skipped);
-            if let Some(writeback) = owners[index].writeback.as_mut() {
-                let pages = (skipped / 4096) as usize;
-                writeback.offset = writeback.offset.saturating_add(skipped);
-                writeback.phys.drain(..pages.min(writeback.phys.len()));
-            }
-            index += 1;
-        } else {
-            retired.push(owners.remove(index));
+    let mut from = owners.partition_point(|row| row.base.saturating_add(row.len) <= base);
+    let mut to = owners.partition_point(|row| row.base < end).max(from);
+    if from < to && owners[from].base < base {
+        let row = &mut owners[from];
+        row.len = base - row.base;
+        from += 1;
+        if let Some(suffix) = suffix {
+            // The range was inside this row, so no other meets it.
+            owners.insert(from, suffix);
+            return;
         }
     }
-    assert!(suffixes.next().is_none(), "unused prepared owner suffix");
+    assert!(suffix.is_none(), "unused prepared owner suffix");
+    if from < to {
+        let row = &mut owners[to - 1];
+        let row_end = row.base.saturating_add(row.len);
+        if row_end > end {
+            let skipped = end - row.base;
+            row.base = end;
+            row.len = row_end - end;
+            row.file_offset = row.file_offset.saturating_add(skipped);
+            to -= 1;
+        }
+    }
+    owners.remove_range(from, to, |row| retired.push(row));
 }
 
 /// Punch `[base, base + len)` out of the bucket, splitting a straddled
-/// row into a prefix and a suffix. Rebuilds in order — survivors keep
-/// their relative order and a split row's suffix follows its prefix —
-/// so the base-sorted order [`find_owner`] relies on is preserved. A row
-/// that is covered whole is set aside for [`release_retired`].
+/// row into a prefix and a suffix. Only the rows that the range meets are
+/// touched, and what is left of them stays in its place, so the
+/// base-sorted order [`find_owner`] relies on is preserved. A row that is
+/// covered whole is set aside for [`release_retired`].
 fn punch_locked(owners: &mut MappingOwnerGuard<'_>, base: u64, len: u64) {
     let Some(end) = base.checked_add(len) else {
         return;
     };
-    owners.view.invalidate();
-    let (owners, mut retired) = owners.rows.split();
-    let old = core::mem::take(owners);
-    for mut mapping in old {
-        let Some(mapping_end) = mapping.base.checked_add(mapping.len) else {
-            retired.push(mapping);
-            continue;
+    let suffix = punch_suffix(owners, base, end);
+    commit_prepared_punch_locked(owners, base, len, suffix);
+}
+
+/// The rows of `parent` for the address space `child_id` forked from it, and
+/// the ranges that it does not get. A program decides how many rows there are:
+/// they are copied one by one, and both lists grow with the lock free.
+fn inherited_rows(
+    parent: &MappingOwnerTable,
+    child_id: u64,
+) -> (TcbChunks<MappingOwner>, Vec<(u64, u64)>) {
+    let mut inherited = TcbChunks::new();
+    let mut skipped = Vec::new();
+    let mut next = 0;
+    loop {
+        skipped.reserve(1);
+        let owners = parent.lock();
+        let at = owners.partition_point(|mapping| mapping.base < next);
+        let Some(mapping) = owners.get(at) else {
+            return (inherited, skipped);
         };
-        if mapping_end <= base || mapping.base >= end {
-            owners.push(mapping);
+        // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
+        // child's tree and never duplicated. Its range is removed from
+        // the child's region copy by `finish_fork_address_space`.
+        if mapping.vm_flags.dont_copy {
+            skipped.push((mapping.base, mapping.len));
+            next = mapping.base + 1;
             continue;
         }
-        if mapping.base < base {
-            let original_base = mapping.base;
-            let suffix = if mapping_end > end {
-                let mut suffix = MappingOwner {
-                    base: end,
-                    len: mapping_end - end,
-                    // The suffix starts `end - original_base` further into the
-                    // file, exactly as its writeback offset below does. A
-                    // stale offset here would fault the wrong page of the file
-                    // into the surviving half of a punched mapping.
-                    file_offset: mapping.file_offset.saturating_add(end - original_base),
-                    mapper: mapping.mapper.clone(),
-                    ops: Arc::clone(&mapping.ops),
-                    futex_identity: mapping.futex_identity,
-                    lifetime: mapping.lifetime.clone(),
-                    private_copy: mapping.private_copy,
-                    zero_from: mapping.zero_from,
-                    file: mapping.file.clone(),
-                    provenance: mapping.provenance.clone(),
-                    pfn: mapping.pfn,
-                    vm_flags: mapping.vm_flags,
-                    madvise: mapping.madvise,
-                    writeback: mapping.writeback.clone(),
-                };
-                if let Some(wb) = suffix.writeback.as_mut() {
-                    let skip = ((end - original_base) / 4096) as usize;
-                    wb.offset = wb.offset.saturating_add(end - original_base);
-                    wb.phys = wb.phys.get(skip..).unwrap_or_default().to_vec();
-                }
-                Some(suffix)
-            } else {
-                None
-            };
-            mapping.len = base - mapping.base;
-            if let Some(wb) = mapping.writeback.as_mut() {
-                wb.phys.truncate((mapping.len / 4096) as usize);
-            }
-            owners.push(mapping);
-            if let Some(suffix) = suffix {
-                owners.push(suffix);
-            }
-        } else if mapping_end > end {
-            let skipped = end - mapping.base;
-            mapping.base = end;
-            mapping.len = mapping_end - end;
-            mapping.file_offset = mapping.file_offset.saturating_add(skipped);
-            if let Some(wb) = mapping.writeback.as_mut() {
-                let pages = (skipped / 4096) as usize;
-                wb.offset = wb.offset.saturating_add(skipped);
-                wb.phys = wb.phys.get(pages..).unwrap_or_default().to_vec();
-            }
-            owners.push(mapping);
-        } else {
-            retired.push(mapping);
-        }
+        let copy = mapping.copied(mapping.mapper.for_space(child_id));
+        next = mapping.base + 1;
+        drop(owners);
+        inherited.push(copy);
     }
 }
 
@@ -5100,48 +5098,23 @@ pub(crate) fn fork_address_space(parent_id: u64, child_id: u64) {
     if parent_id == child_id {
         return;
     }
-    let mut skipped = Vec::new();
     let parent_bucket = existing_mapping_owners(parent_id);
     let has_files = (parent_bucket.as_ref())
         .is_some_and(|parent_bucket| parent_bucket.has_files.load(Ordering::Acquire));
-    let inherited: Vec<MappingOwner> = match parent_bucket {
-        None => Vec::new(),
-        Some(parent_bucket) => parent_bucket
-            .lock()
-            .iter()
-            .filter(|mapping| {
-                // mm/mmap.c::dup_mmap: a VM_DONTCOPY VMA is cleared from the
-                // child's tree and never duplicated. Its range is removed from
-                // the child's region copy by `finish_fork_address_space`.
-                let dont_copy = mapping.vm_flags.dont_copy;
-                if dont_copy {
-                    skipped.push((mapping.base, mapping.len));
-                }
-                !dont_copy
-            })
-            .map(|mapping| MappingOwner {
-                mapper: mapping.mapper.for_space(child_id),
-                base: mapping.base,
-                len: mapping.len,
-                file_offset: mapping.file_offset,
-                ops: Arc::clone(&mapping.ops),
-                futex_identity: mapping.futex_identity,
-                lifetime: mapping.lifetime.clone(),
-                private_copy: mapping.private_copy,
-                zero_from: mapping.zero_from,
-                file: mapping.file.clone(),
-                provenance: mapping.provenance.clone(),
-                pfn: mapping.pfn,
-                vm_flags: mapping.vm_flags,
-                madvise: mapping.madvise,
-                writeback: mapping.writeback.clone(),
-            })
-            .collect(),
-    };
+    let (inherited, skipped) = parent_bucket
+        .as_ref()
+        .map_or_else(Default::default, |parent| inherited_rows(parent, child_id));
     // Most of what a driver takes back is VM_DONTCOPY and not here.
     let has_lifetimes = inherited.iter().any(|mapping| mapping.lifetime.is_some());
     let child_bucket = mapping_owners(child_id);
-    child_bucket.lock().extend(inherited);
+    {
+        let mut owners = child_bucket.lock();
+        if owners.is_empty() {
+            *owners = inherited;
+        } else {
+            owners.extend(inherited);
+        }
+    }
     if has_files {
         child_bucket.has_files.store(true, Ordering::Release);
     }
@@ -5199,8 +5172,18 @@ pub(crate) fn withheld_mappings(
         Ok::<_, AddressSpaceError>(())
     };
     if let Some(bucket) = existing_mapping_owners(parent.identity()) {
-        for mapping in bucket.lock().iter().filter(|m| m.vm_flags.dont_copy) {
-            keep((mapping.base, mapping.base.saturating_add(mapping.len)))?;
+        let mut from = 0;
+        loop {
+            let owners = bucket.lock();
+            let next = overlapping(&owners, from, u64::MAX)
+                .find(|m| m.vm_flags.dont_copy)
+                .map(|m| (m.base, m.base.saturating_add(m.len)));
+            drop(owners);
+            let Some(range) = next else {
+                break;
+            };
+            keep(range)?;
+            from = range.1;
         }
     }
     for range in mappings_with(parent, RegionPerms::DONT_FORK) {
@@ -5256,8 +5239,8 @@ pub(crate) fn dont_expand_at(address_space_id: u64, va: u64) -> bool {
 }
 
 /// `madvise_vma_behavior` for the advice a mapping keeps
-/// (`MADV_DONTFORK`, `MADV_WIPEONFORK`, `MADV_DONTDUMP` and their opposites) on
-/// `[start, end)`. `AlignmentMismatch` is `EINVAL`, `MappingLimit` and
+/// (`MADV_DONTFORK`, `MADV_WIPEONFORK`, `MADV_DONTDUMP` and their opposites, and
+/// `MADV_NORMAL`, `MADV_RANDOM` and `MADV_SEQUENTIAL`) on `[start, end)`. `AlignmentMismatch` is `EINVAL`, `MappingLimit` and
 /// `AllocationFailed` are `EAGAIN`; holes are the caller's to report.
 ///
 /// A driver's `VM_DONTCOPY`, `VM_DONTDUMP`, `VM_IO` and the like are in its
@@ -5298,8 +5281,7 @@ fn next_row_for_advice(
         return none;
     };
     let owners = bucket.lock();
-    let first = owners.partition_point(|m| m.base.saturating_add(m.len) <= from);
-    for m in owners[first..].iter().take_while(|m| m.base < end) {
+    for m in overlapping(&owners, from, end) {
         let flags = m.vm_flags;
         let (has_it, refused) = match advice {
             VmaAdvice::DontFork => (flags.dont_copy, false),
@@ -5309,6 +5291,10 @@ fn next_row_for_advice(
             VmaAdvice::KeepOnFork => (false, false),
             VmaAdvice::DontDump => (flags.dont_dump, false),
             VmaAdvice::DoDump => (false, flags.io || flags.pfn_map || flags.dont_expand),
+            // [`madvise_unsplittable`] did it.
+            VmaAdvice::Normal | VmaAdvice::Random | VmaAdvice::Sequential => {
+                (flags.no_split, false)
+            }
         };
         if refused {
             return (m.base.max(from), None);
@@ -5327,12 +5313,15 @@ fn next_row_for_advice(
 /// len)`: `vma_dump_size` writes none of their contents.
 pub(crate) fn dont_dump_ranges(space: &narf_memory::AddressSpace) -> Vec<(u64, u64)> {
     let mut out = existing_mapping_owners(space.identity()).map_or_else(Vec::new, |bucket| {
-        bucket
-            .lock()
-            .iter()
-            .filter(|m| m.vm_flags.dont_dump || m.vm_flags.io)
-            .map(|m| (m.base, m.len))
-            .collect::<Vec<_>>()
+        let withheld = |m: &&MappingOwner| m.vm_flags.dont_dump || m.vm_flags.io;
+        narf_lib::sync::snapshot_pre_reserved(
+            || bucket.lock(),
+            |owners| owners.iter().filter(withheld).count(),
+            |owners, out| {
+                let owners = owners.iter().filter(withheld);
+                out.extend(owners.map(|m| (m.base, m.len)));
+            },
+        )
     });
     out.extend(
         mappings_with(space, RegionPerms::DONT_DUMP).map(|(start, end)| (start, end - start)),
@@ -5387,7 +5376,7 @@ pub(crate) fn unsplittable_cuts(
 /// `mbind`, `mseal`), and every `no_split` row is published or moved under
 /// one too. `mprotect` cannot: the address space takes that transaction
 /// itself, after the check. So `mprotect` holds this lock from its check to
-/// its last change, and `mmap` of a mapping that refuses splits and an
+/// its last change, and `mmap` of a mapping that refuses splits, `mseal` and an
 /// `mremap` that may move one take it around their VMA transaction.
 ///
 /// Order: a SysV mapping transaction, then this lock, then the VMA
@@ -5413,24 +5402,37 @@ pub(crate) fn retire_unsplittable_within(address_space_id: u64, start: u64, end:
     };
     {
         let mut owners = bucket.lock_mut();
-        if !owners.iter().any(inside) {
+        if !overlapping(&owners, start, end).any(inside) {
             return;
         }
         let (owners, mut retired) = owners.rows.split();
-        let (unmapped, kept): (Vec<_>, Vec<_>) =
-            core::mem::take(owners).into_iter().partition(inside);
-        *owners = kept;
-        for row in unmapped {
-            retired.push(row);
+        // Those that stay go to the front, in their order.
+        let mut kept = 0;
+        for at in 0..owners.len() {
+            if !inside(&owners[at]) {
+                owners.swap(kept, at);
+                kept += 1;
+            }
         }
+        let len = owners.len();
+        owners.remove_range(kept, len, |row| retired.push(row));
     }
     scrub_advice_range(address_space_id, start, end - start);
 }
 
-/// Whether another holds the address space's [`with_unsplittable_lock`].
-pub(crate) fn unsplittable_lock_held_for_test(address_space_id: u64) -> bool {
-    existing_mapping_owners(address_space_id)
-        .is_some_and(|owners| owners.unsplittable.try_lock().is_none())
+/// Looks at the [`with_unsplittable_lock`] of one address space. Looking waits for
+/// no lock, so a callback of the address space may do it.
+pub(crate) struct UnsplittableLockProbe(MappingOwners);
+
+impl UnsplittableLockProbe {
+    pub(crate) fn new(address_space_id: u64) -> Option<Self> {
+        existing_mapping_owners(address_space_id).map(Self)
+    }
+
+    /// Whether another holds the lock.
+    pub(crate) fn held(&self) -> bool {
+        self.0.unsplittable.try_lock().is_none()
+    }
 }
 
 /// Whether an operation on `[start, end)` would cut a `no_split` row:
@@ -5507,35 +5509,35 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
     let Some(owner_bucket) = existing_mapping_owners(address_space_id) else {
         return Ok(());
     };
-    let (ranges, files) = {
+    // A mapping at a time, as `msync` goes on with the next VMA after it has let
+    // go of `mmap_lock` to wait. A program decides how many there are.
+    let mut files: Vec<(Arc<dyn FileOps>, _)> = Vec::new();
+    let mut from = base;
+    while from < end {
         let owners = owner_bucket.lock();
-        let mut ranges: Vec<(Arc<dyn FileOps>, u64, u64)> = Vec::new();
-        let mut files: Vec<(Arc<dyn FileOps>, _)> = Vec::new();
-        for mapping in owners
-            .iter()
-            .filter(|mapping| mapping.base < end && base < mapping.base.saturating_add(mapping.len))
-        {
-            if mapping.writeback.is_some() {
-                let low = base.max(mapping.base);
-                let high = end.min(mapping.base.saturating_add(mapping.len));
-                ranges.push((
-                    Arc::clone(&mapping.ops),
-                    mapping.file_offset.saturating_add(low - mapping.base),
-                    mapping.file_offset.saturating_add(high - mapping.base),
-                ));
-            }
-            if !mapping.private_copy
-                && !files
-                    .iter()
-                    .any(|(file, _)| Arc::ptr_eq(file, &mapping.ops))
-            {
-                files.push((Arc::clone(&mapping.ops), mapping.provenance.clone()));
+        let Some(mapping) = overlapping(&owners, from, end).next() else {
+            break;
+        };
+        let low = from.max(mapping.base);
+        let high = end.min(mapping.base.saturating_add(mapping.len));
+        let cached = mapping.fallback.then(|| {
+            (
+                mapping.file_offset.saturating_add(low - mapping.base),
+                mapping.file_offset.saturating_add(high - mapping.base),
+            )
+        });
+        let ops = Arc::clone(&mapping.ops);
+        let shared = (!mapping.private_copy).then(|| mapping.provenance.clone());
+        drop(owners);
+        from = high;
+        if let Some((low, high)) = cached {
+            writeback::sync_file(&ops, low, high)?;
+        }
+        if let Some(provenance) = shared {
+            if !files.iter().any(|(file, _)| Arc::ptr_eq(file, &ops)) {
+                files.push((ops, provenance));
             }
         }
-        (ranges, files)
-    };
-    for (ops, low, high) in ranges {
-        writeback::sync_file(&ops, low, high)?;
     }
     // Direct page-cache mappings have no fallback frames to copy. Their
     // filesystem marks faulted folios dirty, so msync completes by driving
@@ -5602,26 +5604,31 @@ pub fn truncate_file_mappings(
         TRUNCATE_SPACE_VISITS.fetch_add(1, Ordering::Relaxed);
         let result = address_space.with_vma_transaction(|| {
             narf_memory::with_address_space_shared_mapping_transaction(id, || {
-                // Snapshot only after both transactions are held. Otherwise a
+                // Looked up only with both transactions held. Otherwise a
                 // concurrent unmap/remap could replace one of these virtual
                 // ranges between the identity check and the zap, and a file
                 // truncation would tear down the unrelated replacement VMA.
-                let ranges: Vec<(u64, u64)> = owner_bucket
-                    .lock()
-                    .iter()
-                    .filter(|mapping| {
-                        mapping.ops.mmap_backing_identity() == file.mmap_backing_identity()
+                // One range at a time: a program decides how many there are.
+                let beyond = |mapping: &MappingOwner| {
+                    if mapping.ops.mmap_backing_identity() != file.mmap_backing_identity() {
+                        return None;
+                    }
+                    let file_end = mapping.file_offset.checked_add(mapping.len)?;
+                    let invalid_offset = first_invalid.max(mapping.file_offset);
+                    (invalid_offset < file_end).then(|| {
+                        let base = mapping.base + (invalid_offset - mapping.file_offset);
+                        (base, file_end - invalid_offset)
                     })
-                    .filter_map(|mapping| {
-                        let file_end = mapping.file_offset.checked_add(mapping.len)?;
-                        let invalid_offset = first_invalid.max(mapping.file_offset);
-                        (invalid_offset < file_end).then(|| {
-                            let base = mapping.base + (invalid_offset - mapping.file_offset);
-                            (base, file_end - invalid_offset)
-                        })
-                    })
-                    .collect();
-                for (base, len) in ranges {
+                };
+                let mut from = 0;
+                loop {
+                    let owners = owner_bucket.lock();
+                    let next = overlapping(&owners, from, u64::MAX).find_map(beyond);
+                    drop(owners);
+                    let Some((base, len)) = next else {
+                        break;
+                    };
+                    from = base.saturating_add(len);
                     // The outcome is consumed by the owner mirror inside
                     // `publish_current_zap`; the truncate itself succeeds
                     // either way (retained-and-zapped, or removed by the
@@ -5744,12 +5751,14 @@ pub(crate) fn note_file_written(
                         core::slice::from_raw_parts_mut(page.phys.kernel_mut_ptr::<u8>(), 4096)
                     };
                     frame[in_page..in_page + n].copy_from_slice(&bytes[done..done + n]);
+                    narf_memory::icache::flush_dcache_page(page.phys);
                     if page.wb_pins == 0 && page.wb_seq <= stamp.seq {
                         // The file has these bytes: the page's dirty state
                         // is whatever it was.
                     } else {
                         page.redirtied = true;
                         page.dirty = true;
+                        page.count();
                         now_idle_dirty = page.mappings == 0 && page.pending == 0;
                     }
                 }
@@ -5781,11 +5790,11 @@ pub(crate) fn cached_page_state_for_test(
     let page = pages.by_phys.get(phys)?;
     Some((page.dirty, page.idle_dirty, page.mappings))
 }
-/// Kernel tests: run the flusher's mapped-page reclaim step directly.
+/// Kernel tests: have reclaim take pages of the cache, mapped or not.
 /// Used by the x86_64 `sys_mmap` tests only.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn reclaim_mapped_for_test(target: usize) -> usize {
-    writeback::reclaim_mapped(u64::MAX, target)
+    writeback::reclaim_for_test(target)
 }
 pub(crate) use writeback::shrink_all_for_test;
 /// Read by the x86_64 `sys_mmap` writeback tests only.
@@ -5935,6 +5944,63 @@ mod tests {
         smoke_advice_record_splits_stay_bounded
     );
 
+    /// `vm.max_map_count` mappings may be files: their rows stay in order and
+    /// whole when they come in any order, are cut, and are inherited.
+    fn smoke_mapped_file_many_rows() -> TestResult {
+        const PARENT: u64 = u64::MAX - 40;
+        const CHILD: u64 = u64::MAX - 39;
+        const ROWS: u64 = 8000;
+        const BASE: u64 = 0x1000_0000;
+        let base = |n: u64| BASE + n * 0x4000;
+        drop_address_space(PARENT);
+        drop_address_space(CHILD);
+        let owner: Arc<dyn FileOps> = Arc::new(FixedRemapOwner);
+        // 7 and the number of rows have no common divisor.
+        for n in 0..ROWS {
+            let at = base(n * 7 % ROWS);
+            register(PARENT, at, 0x3000, at, Arc::clone(&owner), None, false);
+        }
+        // The middle of the first quarter's rows, and the second quarter whole.
+        for n in 0..ROWS / 4 {
+            punch(PARENT, base(n) + 0x1000, 0x1000);
+        }
+        punch(PARENT, base(ROWS / 4), base(ROWS / 2) - base(ROWS / 4));
+        fork_address_space(PARENT, CHILD);
+        let verdict = [PARENT, CHILD].into_iter().find_map(|space| {
+            let Some(bucket) = existing_mapping_owners(space) else {
+                return Some("an address space has no rows");
+            };
+            let rows = bucket.lock();
+            let mut want = (0..ROWS / 4)
+                .flat_map(|n| [(base(n), 0x1000), (base(n) + 0x2000, 0x1000)])
+                .chain((ROWS / 2..ROWS).map(|n| (base(n), 0x3000)));
+            if !rows
+                .iter()
+                .all(|row| want.next() == Some((row.base, row.len)) && row.file_offset == row.base)
+                || want.next().is_some()
+            {
+                return Some("the rows are not those that were mapped");
+            }
+            let found = |addr: u64| find_owner(&rows, addr).map(|row| row.base);
+            let middle = base(ROWS / 4 - 1);
+            if found(middle + 0x1fff).is_some()
+                || found(middle + 0x2000) != Some(middle + 0x2000)
+                || found(base(ROWS / 2) - 1).is_some()
+                || found(base(ROWS - 1) + 0x2fff) != Some(base(ROWS - 1))
+            {
+                return Some("an address has another row's mapping");
+            }
+            None
+        });
+        drop_address_space(PARENT);
+        drop_address_space(CHILD);
+        match verdict {
+            Some(why) => TestResult::Fail(why),
+            None => TestResult::Pass,
+        }
+    }
+    kernel_test_in!("userspace/mapped_file", smoke_mapped_file_many_rows);
+
     fn smoke_mapped_file_owner_lifecycle() -> TestResult {
         const PARENT: u64 = u64::MAX - 20;
         const CHILD: u64 = u64::MAX - 19;
@@ -5952,7 +6018,7 @@ mod tests {
             0,
             Arc::clone(&owner),
             Some(Arc::clone(&lifetime)),
-            None,
+            false,
         );
         drop(owner);
         drop(lifetime);
@@ -6011,7 +6077,7 @@ mod tests {
             0,
             Arc::new(TestOwner),
             Some(Arc::new(TestLifetime) as Arc<dyn MmapLifetime>),
-            None,
+            false,
         );
         let under_locks = {
             let _closing = CloseRetired(SPACE);
@@ -6080,7 +6146,7 @@ mod tests {
         const BASE: u64 = 0x1000;
         const LEN: u64 = 0x3000;
         let map = || {
-            register(WITNESSED, BASE, LEN, 0, Arc::new(LockWitness), None, None);
+            register(WITNESSED, BASE, LEN, 0, Arc::new(LockWitness), None, false);
         };
         let closed = || CLOSED.load(Ordering::Relaxed);
         drop_address_space(WITNESSED);
@@ -6147,7 +6213,7 @@ mod tests {
             0,
             Arc::clone(&owner),
             None,
-            None,
+            false,
         );
         register(
             ADDRESS_SPACE,
@@ -6156,7 +6222,7 @@ mod tests {
             0x1000,
             Arc::clone(&owner),
             None,
-            None,
+            false,
         );
         register(
             ADDRESS_SPACE,
@@ -6165,7 +6231,7 @@ mod tests {
             0x2000,
             Arc::clone(&owner),
             None,
-            None,
+            false,
         );
 
         let post_punch = publish_fixed_remap(ADDRESS_SPACE, POST_PUNCH, 0x1000, || {
@@ -6231,14 +6297,7 @@ mod tests {
             0,
             Arc::clone(&owner),
             None,
-            Some(FileWriteback {
-                offset: 0,
-                phys: alloc::vec![
-                    PhysAddr::new(0x11_000),
-                    PhysAddr::new(0x12_000),
-                    PhysAddr::new(0x13_000),
-                ],
-            }),
+            true,
         );
         let snapshot = || {
             existing_mapping_owners(ADDRESS_SPACE).map(|bucket| {
@@ -6249,18 +6308,15 @@ mod tests {
                         (
                             mapping.base,
                             mapping.len,
-                            mapping
-                                .writeback
-                                .as_ref()
-                                .map(|writeback| writeback.phys.clone()),
+                            mapping.file_offset,
+                            mapping.fallback,
                         )
                     })
                     .collect::<Vec<_>>()
             })
         };
 
-        // Retained: the row survives whole; only the window's recorded
-        // writeback frame is forgotten.
+        // Retained: the row survives whole.
         let retained = publish_current_zap(ADDRESS_SPACE, BASE + 0x1000, 0x1000, || {
             Ok(ZapOutcome::Retained)
         });
@@ -6270,8 +6326,7 @@ mod tests {
         });
         let after_retained = snapshot();
         // RangeRemoved (the memory fallback to a full punch): rows retire
-        // exactly like a punch — the window tail goes away and the
-        // surviving prefix keeps its (already zapped) frame list.
+        // exactly like a punch — the window tail goes away.
         let removed = publish_current_zap(ADDRESS_SPACE, BASE + 0x2000, 0x1000, || {
             Ok(ZapOutcome::RangeRemoved)
         });
@@ -6280,22 +6335,8 @@ mod tests {
         if retained != Ok(ZapOutcome::Retained)
             || failed != Err(AddressSpaceError::AllocationFailed)
             || removed != Ok(ZapOutcome::RangeRemoved)
-            || after_retained
-                != Some(alloc::vec![(
-                    BASE,
-                    0x3000,
-                    Some(alloc::vec![
-                        PhysAddr::new(0x11_000),
-                        PhysAddr::new(0),
-                        PhysAddr::new(0x13_000),
-                    ]),
-                )])
-            || after_removed
-                != Some(alloc::vec![(
-                    BASE,
-                    0x2000,
-                    Some(alloc::vec![PhysAddr::new(0x11_000), PhysAddr::new(0)]),
-                )])
+            || after_retained != Some(alloc::vec![(BASE, 0x3000, 0, true)])
+            || after_removed != Some(alloc::vec![(BASE, 0x2000, 0, true)])
         {
             return TestResult::Fail("truncate zap owner mirror diverged from the memory outcome");
         }
@@ -6445,18 +6486,7 @@ mod tests {
             zap_outcome: AtomicU64::new(0),
         });
         let ops: Arc<dyn FileOps> = owner.clone();
-        register(
-            id,
-            VB,
-            8192,
-            0,
-            Arc::clone(&ops),
-            None,
-            Some(FileWriteback {
-                offset: 0,
-                phys: alloc::vec![],
-            }),
-        );
+        register(id, VB, 8192, 0, Arc::clone(&ops), None, true);
         if aspace
             .map_region(narf_memory::Region {
                 base: narf_memory::VirtAddr::new(VB),
@@ -6481,16 +6511,6 @@ mod tests {
                 .lookup(narf_memory::VirtAddr::new(VB))
                 .and_then(|r| r.phys.get(index).copied())
         };
-        let writeback_slot_of = |index: usize| {
-            existing_mapping_owners(id).and_then(|bucket| {
-                bucket
-                    .lock()
-                    .iter()
-                    .find(|mapping| mapping.base == VB)
-                    .and_then(|mapping| mapping.writeback.as_ref()?.phys.get(index).copied())
-            })
-        };
-
         // The straddling fault. It returns Ok — finish refusal is the
         // fault path's silent drop, with SIGBUS deferred to the retry —
         // but nothing may be left published behind it.
@@ -6498,7 +6518,6 @@ mod tests {
         let first = unsafe { aspace.demand_alloc_page(narf_memory::VirtAddr::new(VB + 4096)) };
         let zap_outcome = owner.zap_outcome.load(Ordering::Relaxed);
         let slot_after = slot_of(1);
-        let writeback_after = writeback_slot_of(1);
         // The fetched frame's cache hold must be balanced: either the
         // idle page was retired outright, or it sits with zero mappings.
         let hold_balanced = {
@@ -6541,18 +6560,11 @@ mod tests {
                 bytes.iter().all(|&b| b == 0xB2)
             }
         });
-        let writeback_regrown = writeback_slot_of(1);
         // A flush over the row must not push anything stale over the
         // current content.
         let flush_ok = existing_mapping_owners(id)
-            .and_then(|bucket| {
-                bucket
-                    .lock()
-                    .iter()
-                    .find(|mapping| mapping.base == VB)
-                    .and_then(|mapping| mapping.writeback.clone())
-            })
-            .is_some_and(|_recorded| flush_current_file(&ops).is_ok());
+            .is_some_and(|bucket| find_owner(&bucket.lock(), VB).is_some_and(|row| row.fallback))
+            && flush_current_file(&ops).is_ok();
         let store_intact = {
             let store = owner.store.lock();
             store[4096..].iter().all(|&b| b == 0xB2)
@@ -6570,9 +6582,6 @@ mod tests {
         if slot_after.is_some_and(|phys| phys.raw() != 0) {
             return TestResult::Fail("the straddled fault left its pre-shrink frame resident");
         }
-        if writeback_after.is_some_and(|phys| phys.raw() != 0) {
-            return TestResult::Fail("the cancelled fill left a dangling writeback slot");
-        }
         if !hold_balanced {
             return TestResult::Fail("the cancelled fill's cache hold was not balanced");
         }
@@ -6584,9 +6593,6 @@ mod tests {
         }
         if regrown != Ok(()) || !regrown_bytes_ok {
             return TestResult::Fail("the regrown range does not serve the file's current bytes");
-        }
-        if writeback_regrown != slot_regrown || slot_regrown.is_none_or(|phys| phys.raw() == 0) {
-            return TestResult::Fail("the healthy fault did not record its writeback frame");
         }
         if !flush_ok || !store_intact {
             return TestResult::Fail("a flush after the interleave disturbed current content");
@@ -6610,10 +6616,7 @@ mod tests {
             0x80_000,
             Arc::clone(&owner),
             None,
-            Some(FileWriteback {
-                offset: 0x80_000,
-                phys: alloc::vec![PhysAddr::new(0x11_000), PhysAddr::new(0x12_000),],
-            }),
+            true,
         );
         register(
             ADDRESS_SPACE,
@@ -6622,7 +6625,7 @@ mod tests {
             0,
             Arc::clone(&owner),
             None,
-            None,
+            false,
         );
 
         let late =
@@ -6658,16 +6661,7 @@ mod tests {
                 .lock()
                 .iter()
                 .find(|mapping| mapping.base == DESTINATION)
-                .map(|mapping| {
-                    (
-                        mapping.len,
-                        mapping.file_offset,
-                        mapping
-                            .writeback
-                            .as_ref()
-                            .map(|writeback| (writeback.offset, writeback.phys.clone())),
-                    )
-                })
+                .map(|mapping| (mapping.len, mapping.file_offset, mapping.fallback))
         });
         drop_address_space(ADDRESS_SPACE);
         if late
@@ -6678,15 +6672,7 @@ mod tests {
             })
             || after_failure != alloc::vec![(SOURCE, 0x2000), (TARGET + 0x2000, 0x1000)]
             || moved != Ok(())
-            || destination
-                != Some((
-                    0x3000,
-                    0x80_000,
-                    Some((
-                        0x80_000,
-                        alloc::vec![PhysAddr::new(0x11_000), PhysAddr::new(0x12_000),],
-                    )),
-                ))
+            || destination != Some((0x3000, 0x80_000, true))
         {
             return TestResult::Fail("shared relocation owner state diverged from memory");
         }
@@ -6713,15 +6699,7 @@ mod tests {
             0x20_000,
             Arc::clone(&owner),
             None,
-            Some(FileWriteback {
-                offset: 0x20_000,
-                phys: alloc::vec![
-                    PhysAddr::new(0x11_000),
-                    PhysAddr::new(0x12_000),
-                    PhysAddr::new(0x13_000),
-                    PhysAddr::new(0x14_000),
-                ],
-            }),
+            true,
         );
 
         // This is the owner operation needed by legacy old_len==0 shared
@@ -6737,11 +6715,7 @@ mod tests {
                 mapping.base == ALIAS
                     && mapping.len == 0x2000
                     && mapping.file_offset == 0x21_000
-                    && mapping.writeback.as_ref().is_some_and(|writeback| {
-                        writeback.offset == 0x21_000
-                            && writeback.phys
-                                == alloc::vec![PhysAddr::new(0x12_000), PhysAddr::new(0x13_000),]
-                    })
+                    && mapping.fallback
             })
         });
         if alias != Ok(7) || !alias_ok {
@@ -6758,7 +6732,7 @@ mod tests {
             0x30_000,
             Arc::clone(&owner),
             None,
-            None,
+            false,
         );
         let fixed = publish_owner_alias(ADDRESS_SPACE, SOURCE, FIXED, 0x1000, true, || Ok(()));
 
@@ -6769,7 +6743,7 @@ mod tests {
             0x40_000,
             Arc::clone(&owner),
             None,
-            None,
+            false,
         );
         let early = publish_owner_alias(ADDRESS_SPACE, SOURCE, EARLY_TARGET, 0x1000, true, || {
             Err::<(), _>(narf_memory::FixedRelocationError {
@@ -6786,7 +6760,7 @@ mod tests {
             0x50_000,
             Arc::clone(&owner),
             None,
-            None,
+            false,
         );
         let post = publish_owner_alias(ADDRESS_SPACE, SOURCE, POST_TARGET, 0x1000, true, || {
             Err::<(), _>(narf_memory::FixedRelocationError {
@@ -6847,7 +6821,7 @@ mod tests {
         drop_address_space(OVERLAP_AS);
         let owner: Arc<dyn FileOps> = Arc::new(FixedRemapOwner);
 
-        register(GAP_AS, SOURCE, 0x1000, 0, Arc::clone(&owner), None, None);
+        register(GAP_AS, SOURCE, 0x1000, 0, Arc::clone(&owner), None, false);
         register(
             GAP_AS,
             SOURCE + 0x2000,
@@ -6855,7 +6829,7 @@ mod tests {
             0x2000,
             Arc::clone(&owner),
             None,
-            None,
+            false,
         );
         let gap_publish_calls = AtomicUsize::new(0);
         let gap = publish_owner_alias(GAP_AS, SOURCE, DESTINATION, 0x3000, false, || {
@@ -6870,7 +6844,7 @@ mod tests {
             0,
             Arc::clone(&owner),
             None,
-            None,
+            false,
         );
         register(
             OVERLAP_AS,
@@ -6879,7 +6853,7 @@ mod tests {
             0x1000,
             Arc::clone(&owner),
             None,
-            None,
+            false,
         );
         let overlap_publish_calls = AtomicUsize::new(0);
         let overlap = publish_owner_alias(OVERLAP_AS, SOURCE, DESTINATION, 0x2000, false, || {
@@ -7236,6 +7210,80 @@ mod tests {
         "userspace/perf",
         smoke_shared_file_cache_survives_publisher_close
     );
+
+    /// A page of a file that only mappings brought in counts as mapped, as dirty and as
+    /// being written on its node (`nr_mapped`, `nr_dirty`, `nr_writeback`), like one of a
+    /// filesystem's own cache.
+    fn smoke_shared_file_pages_count_on_their_node() -> TestResult {
+        use narf_memory::vmstat::{node_pages, NodeItem};
+
+        const OFFSET: u64 = 0x7ffa_0000;
+        static ANCHOR: AtomicU64 = AtomicU64::new(0);
+        let candidate = match narf_memory::alloc_frame() {
+            Ok(frame) => frame.start_address(),
+            Err(_) => return TestResult::Skip("frame allocator drained"),
+        };
+        let node = narf_memory::frame::node_for_phys(candidate.raw());
+        let counts = || {
+            [
+                NodeItem::FileMapped,
+                NodeItem::FileDirty,
+                NodeItem::FileWriteback,
+            ]
+            .map(|item| node_pages(Some(node), item))
+        };
+        let file: Arc<dyn FileOps> = Arc::new(AnchoredOwner {
+            device: 0,
+            identity: &ANCHOR as *const AtomicU64 as usize,
+            generation: Arc::new(AtomicU64::new(7)),
+        });
+        let before = counts();
+        let (_, publication) =
+            publish_shared_file_pages(&file, OFFSET, alloc::vec![candidate], Some(7));
+        let retained = retain_shared_file_page(candidate.raw());
+        publication.commit();
+        let mapped = counts();
+        let released = release_shared_file_page(candidate.raw());
+        let mut seen = [[0u64; 3]; 2];
+        // The flusher finds nothing to do for the page while the cache is locked.
+        let retired = {
+            let mut pages = SHARED_FILE_PAGES.lock();
+            if let Some(page) = pages.by_phys.get_mut(&candidate.raw()) {
+                page.dirty = true;
+                page.count();
+                seen[0] = counts();
+                page.dirty = false;
+                page.wb_pins = 1;
+                page.count();
+                seen[1] = counts();
+                page.wb_pins = 0;
+            }
+            pages.remove_phys(candidate.raw())
+        };
+        let gone = retired.is_some();
+        if gone {
+            narf_memory::free_frame(narf_memory::PhysFrame::new(candidate));
+        }
+        if !retained || !released || !gone {
+            return TestResult::Fail("the page of the test did not get into the cache");
+        }
+        let [at_first, dirty_at_first, written_at_first] = before;
+        if mapped != [at_first + 1, dirty_at_first, written_at_first] {
+            return TestResult::Fail("a mapped page of a file is not in nr_mapped");
+        }
+        if seen[0] != [at_first, dirty_at_first + 1, written_at_first] {
+            return TestResult::Fail("a dirty page of a file is not in nr_dirty");
+        }
+        if seen[1] != [at_first, dirty_at_first, written_at_first + 1] {
+            return TestResult::Fail("a page that is being written is not in nr_writeback");
+        }
+        if counts() != before {
+            return TestResult::Fail("a page that is gone is still counted");
+        }
+        TestResult::Pass
+    }
+
+    kernel_test_in!("userspace", smoke_shared_file_pages_count_on_their_node);
 
     /// Build the minimal ISO 9660 image the driver crate's own
     /// tests use (PVD at sector 16, terminator at 17, root

@@ -106,7 +106,7 @@ fn smoke_btrfs_loader_private_map_survives_replacement() -> TestResult {
         let space = Arc::new(
             unsafe { AddressSpace::new_for_user() }.map_err(|_| "user root allocation failed")?,
         );
-        *LOADER_AS.lock() = Some(space.clone());
+        drop(LOADER_AS.replace(Some(space.clone())));
         crate::handlers::install_address_space_lookup(address_space);
         let result = (|| {
             let vol = complete(narf_drivers_fs_btrfs::volume::BtrfsVolume::mount(
@@ -188,7 +188,7 @@ fn smoke_btrfs_loader_private_map_survives_replacement() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *LOADER_AS.lock() = None;
+        drop(LOADER_AS.replace(None));
         result
     })
 }

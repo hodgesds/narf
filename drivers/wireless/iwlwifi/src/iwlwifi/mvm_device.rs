@@ -1860,6 +1860,7 @@ impl Device {
             *active = Some(self.clone());
             drop(state);
             drop(active);
+            let _setup = narf_net::iface::DriverSetup::begin();
             narf_net::iface::register(self.name(), self.mac, send_frame);
             super::mei::set_netdev(self.mac, send_frame);
             narf_net::iface::set_link_metadata(self.name(), false, None, None);
@@ -1877,7 +1878,7 @@ impl Device {
         if worker {
             narf_power::system_pm::register_async_system_pm(
                 "iwlwifi-mvm",
-                Arc::new(SystemPm(self.clone())),
+                narf_lib::sync::shared_arc(SystemPm(self.clone())),
             );
             super::ptp::register(&(self.clone() as Arc<dyn super::ptp::Gp2>));
             let device = self.clone();

@@ -27,8 +27,6 @@
 //!     reflects `reclaim::watermark_min() * 4`.
 //!   - `watermark_scale_factor` — drives the reclaim band gap via
 //!     `narf_memory::reclaim::set_watermark_scale_factor`.
-//!   - `kswapd_threads_per_node` — parallel kswapd workers per NUMA
-//!     node (0 = auto: min(node CPUs, 8), cap 16); live resize.
 //!   - `swappiness`         — drives kswapd's file-vs-anon reclaim balance
 //!     via `narf_memory::reclaim::set_swappiness`; read reflects the live
 //!     `reclaim::swappiness()`.
@@ -37,12 +35,17 @@
 //!     `narf_memory::reclaim::set_overcommit_mode`. `overcommit_ratio`,
 //!     `overcommit_kbytes`, `admin_reserve_kbytes` and `user_reserve_kbytes`
 //!     are the limits of its mode 2 (`narf_memory::commit`).
-//!   - `zone_reclaim_mode`, `min_unmapped_ratio` — reclaim of the local node
-//!     before another is used (`narf_memory::reclaim::node_reclaim`).
+//!   - `zone_reclaim_mode`, `min_unmapped_ratio`, `min_slab_ratio` — reclaim of
+//!     the local node before another is used (`memory/src/reclaim/node.rs`).
+//!   - `page-cluster`     — how many pages come back from swap around the one that
+//!     is needed, as a power of 2 (`narf_memory::swap_cache`).
 //!   - `drop_caches`      — write triggers `narf_memory::reclaim::drop_caches`.
 //!   - `max_map_count`    — the most mappings an address space may have
 //!     (`narf_memory::set_max_map_count`).
 //!   - `panic_on_oom`     — asked by the OOM killer before it picks a process.
+//!   - `oom_kill_allocating_task` — whether the OOM killer takes the process that asks for
+//!     the memory, whatever the others have.
+//!   - `oom_dump_tasks`   — whether the OOM killer's report has a table of the processes.
 //!   - `nr_hugepages`, `nr_hugepages_mempolicy`, `nr_overcommit_hugepages`
 //!     — the default hstate's pool (`narf_memory::hugetlb`).
 //!
@@ -64,7 +67,7 @@
 extern crate alloc;
 
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use super::sys::register_sysctl;
 use super::sys::SysctlEntry;
@@ -78,6 +81,8 @@ use crate::FsError;
 
 static VFS_CACHE_PRESSURE: AtomicU64 = AtomicU64::new(100);
 static PANIC_ON_OOM: AtomicU64 = AtomicU64::new(0);
+static OOM_DUMP_TASKS: AtomicI32 = AtomicI32::new(1);
+static OOM_KILL_ALLOCATING_TASK: AtomicI32 = AtomicI32::new(0);
 
 // ── Parse helpers ────────────────────────────────────────────────
 
@@ -134,29 +139,26 @@ fn hugetlb_resize(s: &str, obey_mempolicy: bool) -> Result<(), FsError> {
 
 // ── drop_caches trigger ──────────────────────────────────────────
 
-/// Write-only: 1=drop pagecache, 2=drop reclaimable slab objects, 3=both.
-///
-/// NARF's caches (page cache, mapped-file cache, btrfs caches) all register
-/// as shrinkers without Linux's pagecache/slab split, so either bit runs
-/// every shrinker until a pass frees nothing and then returns the heap's
-/// empty frames to the buddy (`narf_memory::reclaim::drop_slab`). This used
-/// to be a no-op, so a soak's "drop caches, then read Slab" measured nothing
-/// having been dropped. Like Linux, concurrent writers are not serialised:
+/// Write-only: 1=drop the clean pages of files, 2=drop what the caches of the
+/// kernel can give back and return the heap's empty frames to the buddy, 3=both,
+/// 4=no more lines in the kernel log about it (`narf_memory::reclaim::drop_caches`).
+/// Like Linux, concurrent writers are not serialised:
 /// the shrinkers and the slab release each take their own locks, and must
 /// not run under an IRQ-masking spinlock held across them.
 ///
-/// Linux ref: `mm/vmscan.c` `drop_caches_sysctl_handler`, `drop_slab`.
+/// Linux ref: `fs/drop_caches.c` `drop_caches_sysctl_handler`, `mm/vmscan.c`
+/// `drop_slab`.
 fn drop_caches_read() -> String {
     // Write-only per Linux convention; reading returns "0\n".
     String::from("0\n")
 }
 
 fn drop_caches_write(s: &str) -> Result<(), FsError> {
-    let v = parse_u64_max(s, 3)?;
+    let v = parse_u64_max(s, 4)?;
     if v == 0 {
         return Err(FsError::InvalidData);
     }
-    narf_memory::reclaim::drop_slab();
+    narf_memory::reclaim::drop_caches(v);
     Ok(())
 }
 
@@ -179,8 +181,23 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // zone_reclaim_mode and min_unmapped_ratio: whether, and with how much cache
-    // on it, a node is reclaimed from before an allocation goes to another one.
+    // page-cluster: 0-31. Linux ref: `mm/swap_state.c` `swap_readahead_sysctl_table`,
+    // with `mm/swap.c` `page_cluster`.
+    register_sysctl(SysctlEntry {
+        path: "vm/page-cluster",
+        read: || read_val(u64::from(narf_memory::swap_cache::page_cluster())),
+        write: Some(|s| {
+            let most = u64::from(narf_memory::swap_cache::PAGE_CLUSTER_MAX);
+            let order = parse_u64_max(s, most)?;
+            narf_memory::swap_cache::set_page_cluster(order as u32);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+
+    // zone_reclaim_mode, min_unmapped_ratio and min_slab_ratio: whether, and with
+    // how much cache on it, a node is reclaimed from before an allocation goes to
+    // another one.
     // Linux ref: `mm/vmscan.c` `node_reclaim`, `mm/page_alloc.c`
     // `sysctl_min_unmapped_ratio_sysctl_handler`.
     register_sysctl(SysctlEntry {
@@ -202,18 +219,11 @@ pub fn register_all() {
         }),
         perms: 0o644,
     });
-
-    // kswapd_threads_per_node: 0=auto (min(node CPUs, 8)), explicit
-    // 1..=16 clamped (readback shows the clamped value). WIRED:
-    // live resize — growing spawns workers, shrinking parks excess
-    // helpers after their current claim. NARF extension; Linux has
-    // one kswapd per node and no equivalent knob.
     register_sysctl(SysctlEntry {
-        path: "vm/kswapd_threads_per_node",
-        read: || read_val(narf_memory::reclaim::kswapd_threads_configured() as u64),
+        path: "vm/min_slab_ratio",
+        read: || read_val(narf_memory::reclaim::min_slab_ratio()),
         write: Some(|s| {
-            let v = narf_memory::reclaim::parse_kswapd_threads(s).ok_or(FsError::InvalidData)?;
-            narf_memory::reclaim::set_kswapd_threads_per_node(v);
+            narf_memory::reclaim::set_min_slab_ratio(parse_u64_max(s, 100)?);
             Ok(())
         }),
         perms: 0o644,
@@ -307,13 +317,15 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // overcommit_ratio: default 50, any number. Linux ref: `mm/util.c`
-    // `overcommit_ratio_handler`.
+    // overcommit_ratio: default 50, any int. Linux ref: `mm/util.c`
+    // `overcommit_ratio_handler` (`proc_dointvec`).
     register_sysctl(SysctlEntry {
         path: "vm/overcommit_ratio",
-        read: || read_val(narf_memory::commit::overcommit_ratio()),
+        read: || alloc::format!("{}\n", narf_memory::commit::overcommit_ratio()),
         write: Some(|s| {
-            narf_memory::commit::set_overcommit_ratio(parse_u64_max(s, i32::MAX as u64)?);
+            let int = (i64::from(i32::MIN), i64::from(i32::MAX));
+            let percent = super::sys_kernel::parse_dointvec_minmax(s, int.0, int.1)?;
+            narf_memory::commit::set_overcommit_ratio(percent as i32);
             Ok(())
         }),
         perms: 0o644,
@@ -394,8 +406,7 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // drop_caches: write-only trigger. 1=pagecache, 2=slab, 3=both.
-    // NARF stub: accepts values 1-3, no-op until page-cache lands.
+    // drop_caches: write-only trigger, see `drop_caches_read`.
     register_sysctl(SysctlEntry {
         path: "vm/drop_caches",
         read: drop_caches_read,
@@ -443,6 +454,30 @@ pub fn register_all() {
         }),
         perms: 0o644,
     });
+    // oom_kill_allocating_task: default 0, any int (`proc_dointvec`).
+    register_sysctl(SysctlEntry {
+        path: "vm/oom_kill_allocating_task",
+        read: || alloc::format!("{}\n", OOM_KILL_ALLOCATING_TASK.load(Ordering::Relaxed)),
+        write: Some(|s| {
+            let int = (i64::from(i32::MIN), i64::from(i32::MAX));
+            let v = super::sys_kernel::parse_dointvec_minmax(s, int.0, int.1)?;
+            OOM_KILL_ALLOCATING_TASK.store(v as i32, Ordering::Relaxed);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+    // oom_dump_tasks: default 1, any int (`proc_dointvec`).
+    register_sysctl(SysctlEntry {
+        path: "vm/oom_dump_tasks",
+        read: || alloc::format!("{}\n", OOM_DUMP_TASKS.load(Ordering::Relaxed)),
+        write: Some(|s| {
+            let int = (i64::from(i32::MIN), i64::from(i32::MAX));
+            let v = super::sys_kernel::parse_dointvec_minmax(s, int.0, int.1)?;
+            OOM_DUMP_TASKS.store(v as i32, Ordering::Relaxed);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
 }
 
 // ── Public accessors for wired keys ─────────────────────────────
@@ -451,6 +486,16 @@ pub fn register_all() {
 #[inline]
 pub fn panic_on_oom() -> u64 {
     PANIC_ON_OOM.load(Ordering::Relaxed)
+}
+
+/// `vm.oom_kill_allocating_task`: whether the process that asks for the memory is killed.
+pub fn oom_kill_allocating_task() -> bool {
+    OOM_KILL_ALLOCATING_TASK.load(Ordering::Relaxed) != 0
+}
+
+/// `vm.oom_dump_tasks`: whether the report of the OOM killer has the processes.
+pub fn oom_dump_tasks() -> bool {
+    OOM_DUMP_TASKS.load(Ordering::Relaxed) != 0
 }
 
 // ── Tests ────────────────────────────────────────────────────────
@@ -522,6 +567,32 @@ kernel_test_in!(
     smoke_vm_swappiness_write_roundtrip
 );
 
+/// `vm.page-cluster` is what is read ahead by, and takes no more than 31.
+fn smoke_vm_page_cluster_drives_readahead() -> TestResult {
+    use narf_memory::swap_cache::{page_cluster, set_page_cluster};
+
+    ensure_registered();
+    let path = ["sys", "vm", "page-cluster"];
+    let saved = page_cluster();
+    let written = sysctl_write(&path, b"5\n");
+    let live = page_cluster();
+    let read = sysctl_read(&path);
+    let refused = sysctl_write(&path, b"32\n");
+    let kept = page_cluster();
+    set_page_cluster(saved);
+    if !matches!(written, Some(Ok(_))) || live != 5 || read.as_deref() != Some("5\n") {
+        return TestResult::Fail("vm/page-cluster does not set how much is read ahead");
+    }
+    if !matches!(refused, Some(Err(FsError::InvalidData))) || kept != 5 {
+        return TestResult::Fail("vm/page-cluster takes more than 31");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_vm",
+    smoke_vm_page_cluster_drives_readahead
+);
+
 fn smoke_vm_swappiness_rejects_out_of_range() -> TestResult {
     ensure_registered();
     let w = sysctl_write(&["sys", "vm", "swappiness"], b"201\n");
@@ -587,6 +658,78 @@ fn smoke_vm_overcommit_memory_valid() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs/sys_vm", smoke_vm_overcommit_memory_valid);
+
+/// The name of a switch, its value, and whether the OOM killer takes it to be on.
+type Switch = (&'static str, &'static AtomicI32, fn() -> bool);
+
+/// `vm.oom_dump_tasks` and `vm.oom_kill_allocating_task` are off with 0 alone.
+fn smoke_vm_oom_switches() -> TestResult {
+    ensure_registered();
+    let switches: [Switch; 2] = [
+        ("oom_dump_tasks", &OOM_DUMP_TASKS, oom_dump_tasks),
+        (
+            "oom_kill_allocating_task",
+            &OOM_KILL_ALLOCATING_TASK,
+            oom_kill_allocating_task,
+        ),
+    ];
+    for (name, cell, is_on) in switches {
+        let saved = cell.load(Ordering::Relaxed);
+        let path = ["sys", "vm", name];
+        let set = |value: &str| {
+            let written = sysctl_write(&path, value.as_bytes());
+            let same = sysctl_read(&path).as_deref() == Some(value);
+            (matches!(written, Some(Ok(_))) && same).then(is_on)
+        };
+        let seen = [set("0\n"), set("-1\n"), set("1\n")];
+        cell.store(saved, Ordering::Relaxed);
+        if seen != [Some(false), Some(true), Some(true)] {
+            return TestResult::Fail("a switch of the OOM killer does not do what it says");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/sys_vm", smoke_vm_oom_switches);
+
+/// `proc_dointvec`: a number below 0 is one, and what is beyond an int is not.
+fn smoke_vm_overcommit_ratio_is_an_int() -> TestResult {
+    use narf_memory::commit;
+
+    ensure_registered();
+    let (ratio, kbytes) = (commit::overcommit_ratio(), commit::overcommit_kbytes());
+    let path = ["sys", "vm", "overcommit_ratio"];
+    let verdict = (|| {
+        if !matches!(sysctl_write(&path, b"-20\n"), Some(Ok(_)))
+            || commit::overcommit_ratio() != -20
+        {
+            return Err("vm/overcommit_ratio did not take a number below 0");
+        }
+        if sysctl_read(&path).as_deref().map(str::trim) != Some("-20") {
+            return Err("vm/overcommit_ratio does not read as it was written");
+        }
+        for beyond in [&b"-2147483649\n"[..], b"2147483648\n", b"-\n"] {
+            if !matches!(sysctl_write(&path, beyond), Some(Err(FsError::InvalidData))) {
+                return Err("vm/overcommit_ratio took what is no int");
+            }
+        }
+        if commit::overcommit_ratio() != -20 {
+            return Err("a refused write changed vm/overcommit_ratio");
+        }
+        Ok(())
+    })();
+    match kbytes {
+        0 => commit::set_overcommit_ratio(ratio),
+        kbytes => commit::set_overcommit_kbytes(kbytes),
+    }
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_vm",
+    smoke_vm_overcommit_ratio_is_an_int
+);
 
 fn smoke_vm_overcommit_memory_rejects_3() -> TestResult {
     ensure_registered();

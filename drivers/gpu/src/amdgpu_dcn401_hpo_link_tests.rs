@@ -199,7 +199,7 @@ fn dcn401_hpo_link_all_routes_and_stream_sets_drain_before_clock_stop() -> TestR
                 // The retained PHY root clock still blocks clock/timing changes.
                 assert!(e
                     .layout
-                    .idle
+                    .idle()
                     .iter()
                     .any(|(a, m)| *a == e.layout.link_clock && e.io.inner.regs[a] & m != 0));
             }

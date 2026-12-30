@@ -298,6 +298,11 @@ impl FsInstance for EfivarFs {
         "efivarfs"
     }
 
+    /// `efivarfs_get_tree`.
+    fn superblock_identity(&self) -> (usize, u64) {
+        crate::single_superblock::EFIVARFS
+    }
+
     /// A read-only instance is mounted `ro` whatever was asked, so the VFS
     /// answers EROFS before any file operation runs.
     fn always_read_only(&self) -> bool {
@@ -1162,9 +1167,11 @@ mod tests {
 
     impl IoctlContext for Opener {
         fn read(&self, _address: u64, _destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn write(&self, _address: u64, _source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn nonblocking(&self) -> bool {

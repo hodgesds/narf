@@ -262,6 +262,7 @@ fn smoke_slab_drop_caches_empties_shrinker_cache() -> TestResult {
     drop(old);
     crate::reclaim::register_shrinker(crate::reclaim::Shrinker {
         name: MOCK_SHRINKER,
+        holds: crate::reclaim::Holds::Heap,
         count: mock_count,
         scan: mock_scan,
     });

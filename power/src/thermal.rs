@@ -333,6 +333,7 @@ pub fn register_cooling_device(
     dev: Arc<dyn CoolingDevice>,
 ) -> Result<(), ThermalError> {
     cap.invoke(NoopOp)?;
+    narf_memory::debug_assert_shared(&*dev);
     let is_acpi = dev.acpi_path().is_some();
     REG.lock()
         .as_mut()
@@ -732,7 +733,7 @@ pub fn install_active_cooling<P: CoolingPolicy>(
     cap.invoke(NoopOp)?;
     let mut r = REG.lock();
     let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
-    reg.policy = Some(Box::new(policy));
+    reg.policy = Some(narf_lib::sync::shared_box(policy));
     Ok(())
 }
 

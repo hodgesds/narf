@@ -22,6 +22,9 @@
 //!
 //! Add to this module only when a knob genuinely spans that boundary.
 
+pub mod tcp;
+pub mod tcp_mib;
+
 /// `net.core.*` tunables that span the procfs/datapath boundary.
 pub mod core {
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -33,6 +36,11 @@ pub mod core {
 
     /// `SK_MEMORY_PCPU_RESERVE`.
     pub const MEM_PCPU_RSV_MIN: u32 = 256;
+
+    /// `net.core.rmem_max`: what an unprivileged `SO_RCVBUF` may ask for, and with
+    /// `tcp_rmem[2]` what the window scale of a connection has to be enough for. 4
+    /// MiB, as Linux since 6.18.
+    pub static RMEM_MAX: AtomicU32 = AtomicU32::new(4 << 20);
 
     /// `net/core/default_qdisc` (`proc_do_default_qdisc`,
     /// `net/core/sysctl_net_core.c`): the qdisc `attach_default_qdiscs`
@@ -48,10 +56,16 @@ pub mod core {
     pub static DEFAULT_QDISC: AtomicU32 = AtomicU32::new(0);
 
     /// `net.core.devconf_inherit_init_net`: what a new network namespace starts
-    /// with for `net.ipv6.conf.{all,default}`. 1 is what the initial namespace has
-    /// now, 3 what the namespace of the caller has, anything else what Linux starts
-    /// with (`addrconf_init_net`).
+    /// with for `net.ipv4.conf.{all,default}` and `net.ipv6.conf.{all,default}`. 1 is what
+    /// the initial namespace has now, 3 what the namespace of the caller has, 2 what Linux
+    /// starts with, and 0 the first for IPv4 and the last for IPv6 (`devinet_init_net`,
+    /// `addrconf_init_net`).
     pub static DEVCONF_INHERIT_INIT_NET: AtomicU32 = AtomicU32::new(0);
+
+    /// `net.core.neigh_inherit_init_net`: whether the neighbour tables of a new network
+    /// namespace start with the values that `net.{ipv4,ipv6}.neigh.default` of the initial
+    /// one has now, or with those that Linux starts with (`neigh_table_inherit`).
+    pub static NEIGH_INHERIT_INIT_NET: AtomicU32 = AtomicU32::new(1);
 
     /// Codes for [`DEFAULT_QDISC`], matching `QdiscKind` discriminants
     /// for the kinds a default may name.
@@ -237,10 +251,16 @@ pub mod conntrack {
 /// `net.{ipv4,ipv6}.fib_multipath_*`: which of the next hops of a route a packet
 /// takes, `narf-net` decides by them.
 pub mod multipath {
+    use alloc::collections::BTreeSet;
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    /// `net.ipv4.fib_multipath_hash_policy`, as [`IPV6_HASH_POLICY`]; IPv4 has no
-    /// flow label, and 0 is the addresses alone. Linux default 0.
+    use crate::sync::SharedRegistryLock;
+
+    /// `net.ipv4.fib_multipath_hash_policy`: the hash of a flow is that of its
+    /// addresses (0), of its addresses, protocol and ports (1), as 0 but of what a
+    /// tunnel carries (2), or of [`IPV4_HASH_FIELDS`] (3). That of IPv6, which each
+    /// network namespace has its own of (`super::ipv6_net`), counts the flow label and
+    /// the protocol too for 0. Linux default 0.
     pub static IPV4_HASH_POLICY: AtomicU32 = AtomicU32::new(0);
 
     /// `net.ipv4.fib_multipath_hash_fields`.
@@ -255,46 +275,66 @@ pub mod multipath {
     /// random number of this boot.
     pub static HASH_SEED: AtomicU32 = AtomicU32::new(0);
 
-    /// `net.ipv6.fib_multipath_hash_policy`: the hash of a flow is that of its
-    /// addresses, flow label and protocol (0), of its addresses, protocol and
-    /// ports (1), as 0 but of what a tunnel carries (2), or of
-    /// [`IPV6_HASH_FIELDS`] (3). Linux default 0.
-    pub static IPV6_HASH_POLICY: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv6.fib_multipath_hash_fields`.
-    pub static IPV6_HASH_FIELDS: AtomicU32 = AtomicU32::new(DEFAULT_FIELDS);
-
     /// `FIB_MULTIPATH_HASH_FIELD_DEFAULT_MASK`: the addresses and the protocol.
     const DEFAULT_FIELDS: u32 = 0x7;
     /// `FIB_MULTIPATH_HASH_FIELD_ALL_MASK`.
     pub const ALL_FIELDS: u32 = 0xfff;
 
     /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields` of an address
-    /// family.
-    pub fn hash_policy(v6: bool) -> (u32, u32) {
-        let (policy, fields) = if v6 {
-            (&IPV6_HASH_POLICY, &IPV6_HASH_FIELDS)
-        } else {
-            (&IPV4_HASH_POLICY, &IPV4_HASH_FIELDS)
-        };
+    /// family in namespace `net_ns_id`.
+    pub fn hash_policy(net_ns_id: u64, v6: bool) -> (u32, u32) {
+        use super::ipv6_net::{get, NetKey};
+        if v6 {
+            // A write is within the bounds of both.
+            let number = |key| u32::try_from(get(net_ns_id, key)).unwrap_or(0);
+            return (
+                number(NetKey::FibMultipathHashPolicy),
+                number(NetKey::FibMultipathHashFields),
+            );
+        }
         (
-            policy.load(Ordering::Relaxed),
-            fields.load(Ordering::Relaxed),
+            IPV4_HASH_POLICY.load(Ordering::Relaxed),
+            IPV4_HASH_FIELDS.load(Ordering::Relaxed),
         )
     }
 
     pub fn ipv4_uses_neigh() -> bool {
         IPV4_USE_NEIGH.load(Ordering::Relaxed) != 0
     }
+
+    /// The network namespaces that have set [`nexthop_compat_mode`] to 0.
+    static NO_NEXTHOP_COMPAT: SharedRegistryLock<BTreeSet<u64>> =
+        SharedRegistryLock::new(BTreeSet::new());
+
+    /// `net.ipv4.nexthop_compat_mode` of network namespace `net_ns_id`, for IPv6 too:
+    /// rtnetlink shows a route through a next hop object also with what that says, for
+    /// programs that know no objects. Each namespace starts with 1.
+    pub fn nexthop_compat_mode(net_ns_id: u64) -> bool {
+        !NO_NEXTHOP_COMPAT.lock().contains(&net_ns_id)
+    }
+
+    /// Set [`nexthop_compat_mode`].
+    pub fn set_nexthop_compat_mode(net_ns_id: u64, on: bool) {
+        let mut off = NO_NEXTHOP_COMPAT.lock();
+        if on {
+            off.remove(&net_ns_id);
+        } else {
+            off.insert(net_ns_id);
+        }
+    }
+
+    /// Network namespace `net_ns_id` is gone.
+    pub fn remove_namespace(net_ns_id: u64) {
+        set_nexthop_compat_mode(net_ns_id, true);
+    }
 }
 
-/// `net.ipv4.*` tunables.
+/// `net.ipv4.*` tunables. Those of `net.ipv4.conf.{all,default}` are the initial network
+/// namespace's; [`ipv4_conf`] has the others'.
 pub mod ipv4 {
-    use alloc::collections::BTreeMap;
-    use alloc::string::String;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-    use crate::sync::SharedRegistryLock;
+    use super::ipv4_conf::{self, either, Key, IGNORE_LINKDOWN_DEVICES, RP_FILTER_DEVICES};
 
     /// `net.ipv4.ip_forward`, which Linux aliases to
     /// `net.ipv4.conf.all.forwarding`. Non-zero means: route packets that are
@@ -328,11 +368,6 @@ pub mod ipv4 {
     /// `net.ipv4.conf.default.rp_filter`, seeding new devices.
     pub static RP_FILTER_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
-    /// Devices whose own `rp_filter` is not 0, kept under `DEV_CONF`'s lock
-    /// so the receive path skips the per-device lookup while every value is
-    /// 0 (the Linux default).
-    static RP_FILTER_DEVICES: AtomicU32 = AtomicU32::new(0);
-
     /// `net.ipv4.conf.all.accept_local`: take packets that have one of this
     /// host's own addresses as their source from a device. On for a device
     /// when this or its own value is (`IN_DEV_ORCONF`). Linux default 0.
@@ -365,90 +400,35 @@ pub mod ipv4 {
     /// `net.ipv4.conf.default.log_martians`, seeding new devices.
     pub static LOG_MARTIANS_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
-    /// `net.ipv4.conf.all.ignore_routes_with_linkdown`. Kept, and obeyed by
-    /// nothing: only the device's own value counts
-    /// (`IN_DEV_IGNORE_ROUTES_WITH_LINKDOWN` is `IN_DEV_CONF_GET`).
+    /// `net.ipv4.conf.all.ignore_routes_with_linkdown`. On for a device when this or its
+    /// own value is (`IN_DEV_IGNORE_ROUTES_WITH_LINKDOWN` is `IN_DEV_ORCONF`).
     pub static IGNORE_LINKDOWN_ALL: AtomicU32 = AtomicU32::new(0);
 
     /// `net.ipv4.conf.default.ignore_routes_with_linkdown`, seeding new devices.
     pub static IGNORE_LINKDOWN_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
-    /// Devices whose own `ignore_routes_with_linkdown` is not 0, kept as
-    /// [`RP_FILTER_DEVICES`] is.
-    static IGNORE_LINKDOWN_DEVICES: AtomicU32 = AtomicU32::new(0);
-
-    /// Count again the devices that have something a packet path asks for.
-    fn count_devices(g: &BTreeMap<String, DevConf>) {
-        let n = g.values().filter(|d| d.rp_filter != 0).count() as u32;
-        RP_FILTER_DEVICES.store(n, Ordering::Release);
-        let n = g.values().filter(|d| d.ignore_linkdown != 0).count() as u32;
-        IGNORE_LINKDOWN_DEVICES.store(n, Ordering::Release);
-    }
-
     /// Whether a route out of `iface` goes unused while that has no carrier.
     /// Takes no lock while no device is set so (the Linux default).
     pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
-        IGNORE_LINKDOWN_DEVICES.load(Ordering::Acquire) != 0
-            && device_ignore_linkdown_value(iface) != 0
+        let anywhere = IGNORE_LINKDOWN_DEVICES.load(Ordering::Acquire) != 0
+            || IGNORE_LINKDOWN_ALL.load(Ordering::Relaxed) != 0
+            || IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed) != 0;
+        anywhere && either(iface, Key::IgnoreLinkdown)
     }
 
     /// `IN_DEV_RPFILTER(in_dev)` for `iface`: the larger of `conf.all` and
     /// the device's own `rp_filter` (`IN_DEV_MAXCONF`). 0 means no
     /// reverse-path check.
     pub fn rp_filter_mode(iface: &str) -> u32 {
-        let all = RP_FILTER_ALL.load(Ordering::Relaxed);
         if RP_FILTER_DEVICES.load(Ordering::Acquire) == 0
+            && RP_FILTER_ALL.load(Ordering::Relaxed) == 0
             && RP_FILTER_DEFAULT.load(Ordering::Relaxed) == 0
         {
-            return all;
+            return 0;
         }
-        all.max(device_rp_filter_value(iface))
+        let (all, own) = ipv4_conf::both(iface, Key::RpFilter);
+        (all as i32).max(own as i32) as u32
     }
-
-    /// One interface's `net.ipv4.conf.<dev>.*` values.
-    #[derive(Clone, Debug)]
-    struct DevConf {
-        forwarding: u32,
-        send_redirects: u32,
-        rp_filter: u32,
-        accept_local: u32,
-        src_valid_mark: u32,
-        route_localnet: u32,
-        log_martians: u32,
-        ignore_linkdown: u32,
-    }
-
-    impl DevConf {
-        /// What a new device starts with (`devconf_dflt`).
-        fn seeded() -> Self {
-            Self {
-                forwarding: IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
-                send_redirects: SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
-                rp_filter: RP_FILTER_DEFAULT.load(Ordering::Relaxed),
-                accept_local: ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
-                src_valid_mark: SRC_VALID_MARK_DEFAULT.load(Ordering::Relaxed),
-                route_localnet: ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
-                log_martians: LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
-                ignore_linkdown: IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
-            }
-        }
-    }
-
-    /// Per-interface conf, for interfaces that have been seeded. Absent means
-    /// "inherit the `conf.default` value".
-    static DEV_CONF: SharedRegistryLock<BTreeMap<String, DevConf>> =
-        SharedRegistryLock::new(BTreeMap::new());
-
-    /// `net.ipv4.icmp_echo_ignore_all`. Non-zero means: do not answer ICMP
-    /// echo requests at all. Linux default 0 (`icmp_sk_init`,
-    /// `net/ipv4/icmp.c`).
-    pub static ICMP_ECHO_IGNORE_ALL: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv4.icmp_echo_ignore_broadcasts`. Non-zero means: do not answer
-    /// echo requests addressed to a broadcast or multicast destination.
-    /// Linux default 1 — this is the Smurf-amplification guard, so the
-    /// secure value is the default and a fresh boot must already enforce it.
-    pub static ICMP_ECHO_IGNORE_BROADCASTS: AtomicU32 = AtomicU32::new(1);
 
     /// `net.ipv4.ip_default_ttl`. The TTL stamped on packets this host
     /// originates. Linux default 64 (`IPDEFTTL`), read through
@@ -458,10 +438,6 @@ pub mod ipv4 {
     /// one for this hop.
     pub static IP_DEFAULT_TTL: AtomicU32 = AtomicU32::new(64);
 
-    /// `net.core.somaxconn`. The ceiling `listen(2)` clamps its backlog to.
-    /// Linux default 4096 (`SOMAXCONN`).
-    pub static SOMAXCONN: AtomicU32 = AtomicU32::new(4096);
-
     /// The TTL to stamp on a locally-originated packet.
     #[inline]
     pub fn ip_default_ttl() -> u8 {
@@ -470,67 +446,14 @@ pub mod ipv4 {
         IP_DEFAULT_TTL.load(Ordering::Relaxed).clamp(1, 255) as u8
     }
 
-    /// Clamp a `listen(2)` backlog to `net.core.somaxconn`, as
-    /// `__sys_listen_socket` does before the protocol's own listen runs.
-    #[inline]
-    pub fn clamp_backlog(backlog: usize) -> usize {
-        backlog.min(SOMAXCONN.load(Ordering::Relaxed) as usize)
-    }
-
-    /// `net.ipv4.tcp_max_syn_backlog`: with [`TCP_SYNCOOKIES`] 0, a listener
-    /// drops further SYNs once its half-open connections leave less than a
-    /// quarter of this free (`tcp_conn_request`). With SYN cookies only the
-    /// `listen(2)` backlog counts. The procfs default already advertised 256;
-    /// that stays the default rather than Linux's memory-derived value.
-    pub static TCP_MAX_SYN_BACKLOG: AtomicU32 = AtomicU32::new(256);
-
-    /// `net.ipv4.tcp_abort_on_overflow`. Linux default 0: a handshake that
-    /// completes while the accept queue is full stays half-open and is tried
-    /// again. Non-zero resets it.
-    pub static TCP_ABORT_ON_OVERFLOW: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv4.tcp_syncookies`. Linux default 1: answer a SYN with a
-    /// cookie once a listener's SYN queue is full. 0 drops it, 2 answers
-    /// every SYN with a cookie.
-    pub static TCP_SYNCOOKIES: AtomicU32 = AtomicU32::new(1);
-
-    /// `net.ipv4.tcp_invalid_ratelimit` in milliseconds. Linux default 500:
-    /// the shortest gap between two answers of one connection to segments
-    /// that might be part of an ACK loop. 0 answers each.
-    pub static TCP_INVALID_RATELIMIT: AtomicU32 = AtomicU32::new(500);
-
-    /// [`TCP_INVALID_RATELIMIT`] in nanoseconds.
-    #[inline]
-    pub fn tcp_invalid_ratelimit_ns() -> u64 {
-        u64::from(TCP_INVALID_RATELIMIT.load(Ordering::Relaxed)) * 1_000_000
-    }
-
-    /// `net.ipv4.tcp_challenge_ack_limit`: how many challenge ACKs (RFC 5961
-    /// §7) the host sends a second. Linux default `INT_MAX`, no limit.
-    pub static TCP_CHALLENGE_ACK_LIMIT: AtomicU32 = AtomicU32::new(i32::MAX as u32);
-
-    /// `net.ipv4.tcp_window_scaling`. Linux default 1.
-    pub static TCP_WINDOW_SCALING: AtomicU32 = AtomicU32::new(1);
-
-    /// `net.ipv4.tcp_timestamps`. Linux default 1. Linux also accepts 2,
-    /// meaning "on, but without the random per-connection offset"; NARF has
-    /// no such offset, so any non-zero value behaves as 1.
-    pub static TCP_TIMESTAMPS: AtomicU32 = AtomicU32::new(1);
-
-    /// `net.ipv4.tcp_sack`. Linux default 1.
-    pub static TCP_SACK: AtomicU32 = AtomicU32::new(1);
-
     /// `net.ipv4.tcp_mem` and `net.ipv4.udp_mem`: the pages that all sockets of
     /// the protocol may hold before it is careful, under pressure, and refuses
     /// more. Without a limit until [`init_memory_limits`].
     pub static TCP_MEM: [AtomicU64; 3] = [const { AtomicU64::new(i64::MAX as u64) }; 3];
     pub static UDP_MEM: [AtomicU64; 3] = [const { AtomicU64::new(i64::MAX as u64) }; 3];
 
-    /// `net.ipv4.tcp_rmem[0]` and `tcp_wmem[0]`, `udp_rmem_min` and
-    /// `udp_wmem_min`: what a socket may hold when its protocol is past the
-    /// first two.
-    pub static TCP_RMEM_MIN: AtomicU32 = AtomicU32::new(4096);
-    pub static TCP_WMEM_MIN: AtomicU32 = AtomicU32::new(4096);
+    /// `net.ipv4.udp_rmem_min` and `udp_wmem_min`: what a UDP socket may hold when
+    /// the protocol is past the first two.
     pub static UDP_RMEM_MIN: AtomicU32 = AtomicU32::new(4096);
     pub static UDP_WMEM_MIN: AtomicU32 = AtomicU32::new(4096);
 
@@ -549,108 +472,9 @@ pub mod ipv4 {
                 value.store(pages, Ordering::Relaxed);
             }
         }
-        // `alloc_large_system_hash("TCP established")`: a bucket for each
-        // 128 KiB, of which there are half as many orphans.
-        let buckets = (all / 32).max(1).next_power_of_two().min(512 * 1024);
-        TCP_MAX_ORPHANS.store((buckets / 2) as u32, Ordering::Relaxed);
-    }
-
-    /// `net.ipv4.tcp_rmem[2]`: the most receive-buffer autotuning may give
-    /// one connection (`tcp_rcvbuf_grow`). Linux default 6 MiB.
-    pub static TCP_RMEM_MAX: AtomicU32 = AtomicU32::new(6_291_456);
-
-    /// `net.ipv4.tcp_wmem[2]`: the most send-buffer autotuning may give one
-    /// connection (`tcp_sndbuf_expand`). Linux default 4 MiB.
-    pub static TCP_WMEM_MAX: AtomicU32 = AtomicU32::new(4_194_304);
-
-    /// `net.ipv4.tcp_limit_output_bytes`: the ceiling on what one
-    /// connection may leave in a device queue (TCP Small Queues). Linux
-    /// default 4 MiB.
-    pub static TCP_LIMIT_OUTPUT_BYTES: AtomicU32 = AtomicU32::new(4 << 20);
-
-    /// `net.ipv4.tcp_retries1`: unanswered retransmissions after which the
-    /// route is looked up again and the segment size doubted. Default 3.
-    pub static TCP_RETRIES1: AtomicU32 = AtomicU32::new(3);
-
-    /// `net.ipv4.tcp_retries2`: unanswered retransmissions an established
-    /// connection gets, taken as the time they need when the timeout starts
-    /// at 200 ms and doubles. Default 15, which is 924.6 s.
-    pub static TCP_RETRIES2: AtomicU32 = AtomicU32::new(15);
-
-    /// `net.ipv4.tcp_orphan_retries`: the same for a connection its
-    /// application closed. Default 0, which stands for 8.
-    pub static TCP_ORPHAN_RETRIES: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv4.tcp_syn_retries`: SYN retransmissions of an active open,
-    /// unless `TCP_SYNCNT` sets them. Default 6.
-    pub static TCP_SYN_RETRIES: AtomicU32 = AtomicU32::new(6);
-
-    /// `net.ipv4.tcp_synack_retries`: SYN-ACK retransmissions of a passive
-    /// open, unless the listener's `TCP_SYNCNT` sets them. Default 5.
-    pub static TCP_SYNACK_RETRIES: AtomicU32 = AtomicU32::new(5);
-
-    /// `net.ipv4.tcp_syn_linear_timeouts`: SYN timeouts before the back-off
-    /// starts, on top of `tcp_syn_retries`. Default 4.
-    pub static TCP_SYN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(4);
-
-    /// `net.ipv4.tcp_early_retrans`: 3 or 4 enables tail loss probes.
-    /// Default 3.
-    pub static TCP_EARLY_RETRANS: AtomicU32 = AtomicU32::new(3);
-
-    /// `net.ipv4.tcp_recovery`: bits of RACK loss detection. 2 keeps its
-    /// reordering window at a quarter of the round trip, 4 leaves the count
-    /// of SACKed segments out of it. Default 1.
-    pub static TCP_RECOVERY: AtomicU32 = AtomicU32::new(1);
-
-    /// `net.ipv4.tcp_dsack`: non-zero reports data that arrived twice to the
-    /// sender (RFC 2883). Default 1.
-    pub static TCP_DSACK: AtomicU32 = AtomicU32::new(1);
-
-    /// `net.ipv4.tcp_reordering`: how many segments may overtake one before
-    /// it counts as lost, until a connection finds more. Default 3.
-    pub static TCP_REORDERING: AtomicU32 = AtomicU32::new(3);
-
-    /// `net.ipv4.tcp_max_reordering`: the most a connection may find.
-    /// Default 300.
-    pub static TCP_MAX_REORDERING: AtomicU32 = AtomicU32::new(300);
-
-    /// `net.ipv4.tcp_frto`: non-zero tests after a timeout whether it was
-    /// spurious (RFC 5682). Default 2.
-    pub static TCP_FRTO: AtomicU32 = AtomicU32::new(2);
-
-    /// `net.ipv4.tcp_thin_linear_timeouts`: no back-off for thin streams,
-    /// as `TCP_THIN_LINEAR_TIMEOUTS` asks for one connection. Default 0.
-    pub static TCP_THIN_LINEAR_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv4.tcp_rto_min_us`: a new connection's `icsk_rto_min`.
-    /// Default 200 ms.
-    pub static TCP_RTO_MIN_US: AtomicU32 = AtomicU32::new(200_000);
-
-    /// `net.ipv4.tcp_rto_max_ms`: a new connection's `icsk_rto_max`.
-    /// Default 120 s, which is also the most.
-    pub static TCP_RTO_MAX_MS: AtomicU32 = AtomicU32::new(120_000);
-
-    /// `net.ipv4.tcp_mtu_probing`: non-zero lets a connection whose
-    /// segments never get through try smaller ones. Default 0.
-    pub static TCP_MTU_PROBING: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv4.tcp_moderate_rcvbuf`. Linux default 1: grow the receive
-    /// buffer to match what the application reads per round trip.
-    pub static TCP_MODERATE_RCVBUF: AtomicU32 = AtomicU32::new(1);
-
-    /// The three TCP option knobs, as `(window_scaling, timestamps, sack)`.
-    ///
-    /// They gate both directions, as in Linux. On a SYN we send, each option
-    /// is offered only if its knob allows (`tcp_syn_options`). On a SYN we
-    /// receive, an option the knob forbids is ignored rather than negotiated
-    /// (`tcp_parse_options` tests them with `!estab`), so a peer cannot turn
-    /// on something this host has switched off.
-    pub fn tcp_option_defaults() -> (bool, bool, bool) {
-        (
-            TCP_WINDOW_SCALING.load(Ordering::Relaxed) != 0,
-            TCP_TIMESTAMPS.load(Ordering::Relaxed) != 0,
-            TCP_SACK.load(Ordering::Relaxed) != 0,
-        )
+        // `tcp_init`: half as many orphans as there are places for connections.
+        let connections = super::tcp::init_by_memory(free, all);
+        TCP_MAX_ORPHANS.store(connections / 2, Ordering::Relaxed);
     }
 
     /// True iff `net.ipv4.ip_forward` (`conf.all.forwarding`) is set.
@@ -677,28 +501,13 @@ pub mod ipv4 {
 
     /// As [`device_forwarding`], but the raw value — what procfs prints.
     pub fn device_forwarding_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.forwarding,
-            None => IP_FORWARD_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::Forwarding)
     }
 
     /// Set one interface's `conf.<dev>.forwarding`. Affects only that
     /// interface, as writing the per-device key does in Linux.
     pub fn set_device_forwarding(iface: &str, on: bool) {
-        let v = u32::from(on);
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.forwarding = v,
-            None => {
-                let conf = DevConf {
-                    forwarding: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::Forwarding, u32::from(on));
     }
 
     /// True iff this interface may send ICMP Redirects.
@@ -708,35 +517,17 @@ pub mod ipv4 {
     /// which reads the interface alone. So silencing redirects takes clearing
     /// both.
     pub fn device_send_redirects(iface: &str) -> bool {
-        if SEND_REDIRECTS_ALL.load(Ordering::Relaxed) != 0 {
-            return true;
-        }
-        device_send_redirects_value(iface) != 0
+        either(iface, Key::SendRedirects)
     }
 
     /// The raw per-interface `send_redirects` value — what procfs prints.
     pub fn device_send_redirects_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.send_redirects,
-            None => SEND_REDIRECTS_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::SendRedirects)
     }
 
     /// Set one interface's `conf.<dev>.send_redirects`.
     pub fn set_device_send_redirects(iface: &str, on: bool) {
-        let v = u32::from(on);
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.send_redirects = v,
-            None => {
-                let conf = DevConf {
-                    send_redirects: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::SendRedirects, u32::from(on));
     }
 
     /// Write `net.ipv4.ip_forward` / `conf.all.forwarding`.
@@ -751,254 +542,109 @@ pub mod ipv4 {
     /// changes — rewriting the current value leaves per-device settings
     /// alone.
     pub fn set_all_forwarding(on: bool) {
-        let v = u32::from(on);
-        if IP_FORWARD.swap(v, Ordering::Relaxed) == v {
-            return;
-        }
-        IP_FORWARD_DEFAULT.store(v, Ordering::Relaxed);
-        let mut g = DEV_CONF.lock();
-        for d in g.values_mut() {
-            d.forwarding = v;
-        }
+        let _ = ipv4_conf::forward_all(0, u32::from(on));
     }
 
-    /// Give `iface` its starting values, inherited from the `conf.default` keys.
+    /// Give `iface` its starting values, inherited from the `conf.default` keys of
+    /// namespace `net_ns_id`.
     /// Called when an interface is registered, mirroring Linux seeding a new
     /// `in_device`'s cnf from `devconf_dflt`.
-    pub fn init_device_conf(iface: &str) {
-        let mut g = DEV_CONF.lock();
-        if g.contains_key(iface) {
-            return;
-        }
-        g.insert(String::from(iface), DevConf::seeded());
-        count_devices(&g);
+    pub fn init_device_conf(net_ns_id: u64, iface: &str) {
+        ipv4_conf::init_device(net_ns_id, iface);
     }
 
     /// The raw per-interface `rp_filter` value — what procfs prints.
     pub fn device_rp_filter_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.rp_filter,
-            None => RP_FILTER_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::RpFilter)
     }
 
     /// Set one interface's `conf.<dev>.rp_filter`.
     pub fn set_device_rp_filter(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.rp_filter = v,
-            None => {
-                let conf = DevConf {
-                    rp_filter: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
-        count_devices(&g);
+        ipv4_conf::set_device(iface, Key::RpFilter, v);
     }
 
     /// The raw per-interface `ignore_routes_with_linkdown` value.
     pub fn device_ignore_linkdown_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.ignore_linkdown,
-            None => IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::IgnoreLinkdown)
     }
 
     /// Set one interface's `conf.<dev>.ignore_routes_with_linkdown`.
     pub fn set_device_ignore_linkdown(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.ignore_linkdown = v,
-            None => {
-                let conf = DevConf {
-                    ignore_linkdown: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
-        count_devices(&g);
-    }
-
-    /// Whether `iface` has settings of its own: from its registration until it
-    /// goes.
-    pub fn has_device_conf(iface: &str) -> bool {
-        DEV_CONF.lock().contains_key(iface)
+        ipv4_conf::set_device(iface, Key::IgnoreLinkdown, v);
     }
 
     /// `IN_DEV_ACCEPT_LOCAL`: `conf.all` or the device's own value.
     pub fn accept_local(iface: &str) -> bool {
-        ACCEPT_LOCAL_ALL.load(Ordering::Relaxed) != 0 || device_accept_local_value(iface) != 0
+        either(iface, Key::AcceptLocal)
     }
 
     /// The raw per-interface `accept_local` value, as procfs prints it.
     pub fn device_accept_local_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.accept_local,
-            None => ACCEPT_LOCAL_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::AcceptLocal)
     }
 
     /// Set one interface's `conf.<dev>.accept_local`.
     pub fn set_device_accept_local(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.accept_local = v,
-            None => {
-                let conf = DevConf {
-                    accept_local: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::AcceptLocal, v);
     }
 
     /// `IN_DEV_SRC_VMARK`: `conf.all` or the device's own value.
     pub fn src_valid_mark(iface: &str) -> bool {
-        SRC_VALID_MARK_ALL.load(Ordering::Relaxed) != 0 || device_src_valid_mark_value(iface) != 0
+        either(iface, Key::SrcValidMark)
     }
 
     /// The raw per-interface `src_valid_mark` value, as procfs prints it.
     pub fn device_src_valid_mark_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.src_valid_mark,
-            None => SRC_VALID_MARK_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::SrcValidMark)
     }
 
     /// Set one interface's `conf.<dev>.src_valid_mark`.
     pub fn set_device_src_valid_mark(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.src_valid_mark = v,
-            None => {
-                let conf = DevConf {
-                    src_valid_mark: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::SrcValidMark, v);
     }
 
     /// `IN_DEV_ROUTE_LOCALNET`: `conf.all` or the device's own value.
     pub fn route_localnet(iface: &str) -> bool {
-        ROUTE_LOCALNET_ALL.load(Ordering::Relaxed) != 0 || device_route_localnet_value(iface) != 0
+        either(iface, Key::RouteLocalnet)
     }
 
     /// The raw per-interface `route_localnet` value, as procfs prints it.
     pub fn device_route_localnet_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.route_localnet,
-            None => ROUTE_LOCALNET_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::RouteLocalnet)
     }
 
     /// Set one interface's `conf.<dev>.route_localnet`.
     pub fn set_device_route_localnet(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.route_localnet = v,
-            None => {
-                let conf = DevConf {
-                    route_localnet: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::RouteLocalnet, v);
     }
 
     /// `IN_DEV_LOG_MARTIANS`: `conf.all` or the device's own value.
     pub fn log_martians(iface: &str) -> bool {
-        LOG_MARTIANS_ALL.load(Ordering::Relaxed) != 0 || device_log_martians_value(iface) != 0
+        either(iface, Key::LogMartians)
     }
 
     /// The raw per-interface `log_martians` value, as procfs prints it.
     pub fn device_log_martians_value(iface: &str) -> u32 {
-        let g = DEV_CONF.lock();
-        match g.get(iface) {
-            Some(d) => d.log_martians,
-            None => LOG_MARTIANS_DEFAULT.load(Ordering::Relaxed),
-        }
+        ipv4_conf::device(iface, Key::LogMartians)
     }
 
     /// Set one interface's `conf.<dev>.log_martians`.
     pub fn set_device_log_martians(iface: &str, v: u32) {
-        let mut g = DEV_CONF.lock();
-        match g.get_mut(iface) {
-            Some(d) => d.log_martians = v,
-            None => {
-                let conf = DevConf {
-                    log_martians: v,
-                    ..DevConf::seeded()
-                };
-                g.insert(String::from(iface), conf);
-            }
-        }
+        ipv4_conf::set_device(iface, Key::LogMartians, v);
     }
 
     /// Drop an interface's settings when it goes away.
     pub fn forget_device_conf(iface: &str) {
-        let mut g = DEV_CONF.lock();
-        g.remove(iface);
-        count_devices(&g);
+        ipv4_conf::forget_device(iface);
     }
 
-    /// True iff echo requests must be ignored outright.
-    #[inline]
-    pub fn icmp_echo_ignore_all() -> bool {
-        ICMP_ECHO_IGNORE_ALL.load(Ordering::Relaxed) != 0
-    }
-
-    /// True iff echo requests to broadcast/multicast must be ignored.
-    #[inline]
-    pub fn icmp_echo_ignore_broadcasts() -> bool {
-        ICMP_ECHO_IGNORE_BROADCASTS.load(Ordering::Relaxed) != 0
-    }
-
-    /// Restore both knobs to their Linux defaults. Test-only.
+    /// Restore the knobs, those of TCP in the initial namespace too, to their
+    /// Linux defaults. Test-only.
     pub fn __reset_for_test() {
         IP_FORWARD.store(0, Ordering::Relaxed);
         IP_FORWARD_DEFAULT.store(0, Ordering::Relaxed);
         IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
-        SOMAXCONN.store(4096, Ordering::Relaxed);
-        TCP_MAX_SYN_BACKLOG.store(256, Ordering::Relaxed);
-        TCP_SYNCOOKIES.store(1, Ordering::Relaxed);
-        TCP_ABORT_ON_OVERFLOW.store(0, Ordering::Relaxed);
-        TCP_INVALID_RATELIMIT.store(500, Ordering::Relaxed);
-        TCP_CHALLENGE_ACK_LIMIT.store(i32::MAX as u32, Ordering::Relaxed);
-        TCP_WINDOW_SCALING.store(1, Ordering::Relaxed);
-        TCP_TIMESTAMPS.store(1, Ordering::Relaxed);
-        TCP_SACK.store(1, Ordering::Relaxed);
-        TCP_RMEM_MAX.store(6_291_456, Ordering::Relaxed);
-        TCP_WMEM_MAX.store(4_194_304, Ordering::Relaxed);
-        TCP_MODERATE_RCVBUF.store(1, Ordering::Relaxed);
-        TCP_LIMIT_OUTPUT_BYTES.store(4 << 20, Ordering::Relaxed);
-        TCP_RETRIES1.store(3, Ordering::Relaxed);
-        TCP_RETRIES2.store(15, Ordering::Relaxed);
-        TCP_ORPHAN_RETRIES.store(0, Ordering::Relaxed);
-        TCP_SYN_RETRIES.store(6, Ordering::Relaxed);
-        TCP_SYNACK_RETRIES.store(5, Ordering::Relaxed);
-        TCP_SYN_LINEAR_TIMEOUTS.store(4, Ordering::Relaxed);
-        TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
-        TCP_RECOVERY.store(1, Ordering::Relaxed);
-        TCP_DSACK.store(1, Ordering::Relaxed);
-        TCP_REORDERING.store(3, Ordering::Relaxed);
-        TCP_MAX_REORDERING.store(300, Ordering::Relaxed);
-        TCP_FRTO.store(2, Ordering::Relaxed);
-        TCP_THIN_LINEAR_TIMEOUTS.store(0, Ordering::Relaxed);
-        TCP_RTO_MIN_US.store(200_000, Ordering::Relaxed);
-        TCP_RTO_MAX_MS.store(120_000, Ordering::Relaxed);
-        TCP_MTU_PROBING.store(0, Ordering::Relaxed);
+        super::tcp::__reset_for_test();
         SEND_REDIRECTS_ALL.store(1, Ordering::Relaxed);
         SEND_REDIRECTS_DEFAULT.store(1, Ordering::Relaxed);
         RP_FILTER_ALL.store(0, Ordering::Relaxed);
@@ -1011,14 +657,19 @@ pub mod ipv4 {
         ROUTE_LOCALNET_DEFAULT.store(0, Ordering::Relaxed);
         LOG_MARTIANS_ALL.store(0, Ordering::Relaxed);
         LOG_MARTIANS_DEFAULT.store(0, Ordering::Relaxed);
-        DEV_CONF.lock().clear();
-        RP_FILTER_DEVICES.store(0, Ordering::Release);
+        ipv4_conf::__reset_for_test();
+        super::ipv4_net::__reset_for_test();
         IGNORE_LINKDOWN_ALL.store(0, Ordering::Relaxed);
         IGNORE_LINKDOWN_DEFAULT.store(0, Ordering::Relaxed);
-        IGNORE_LINKDOWN_DEVICES.store(0, Ordering::Release);
-        ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
-        ICMP_ECHO_IGNORE_BROADCASTS.store(1, Ordering::Relaxed);
     }
 }
 
+pub mod ipv4_conf;
+pub mod ipv4_net;
 pub mod ipv6;
+pub mod ipv6_net;
+pub mod mld;
+pub mod neigh;
+pub mod neigh4;
+pub mod neigh6;
+pub mod route4;

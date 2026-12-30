@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 // ── Cache entry + ring buffer ───────────────────────────────────────
 
@@ -163,9 +163,12 @@ pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
 /// Insert or refresh a mapping in the named interface's ARP cache.
 /// Creates the per-interface entry if it doesn't exist yet.
 pub fn insert(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
-    let mut g = ARP_CACHES.lock();
+    let mut g = lock_with_spare(|| ARP_CACHES.lock(), 1);
     if let Some(entry) = g.iter_mut().find(|e| e.name == iface_name) {
         entry.cache.insert(ip, mac);
+        return;
+    }
+    if g.try_reserve(1).is_err() {
         return;
     }
     let mut cache = ArpCache::new();

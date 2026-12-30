@@ -26,11 +26,14 @@ use narf_block::{BlockDevice, BlockError};
 use narf_filesystem::FsError;
 use narf_lib::id::DomainId;
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
+use narf_memory::reclaim::ReclaimCtx;
 
 use alloc::string::String;
 
 use crate::btree;
+use crate::cache_budget::{is_on_node, NodeBytes, LOOK};
 use crate::chunk::{ChunkMap, ChunkProfile};
 use crate::format::{self, BtrfsKey, Superblock};
 use crate::inode::InodeItem;
@@ -167,7 +170,7 @@ pub(crate) static WRITE_OUT_HELD: core::sync::atomic::AtomicBool =
 /// A data extent withheld from allocation while its write is in flight
 /// ([`BtrfsVolume::hold_inflight_data`]); released on drop.
 pub(crate) struct InflightData<'a> {
-    list: &'a IrqSafeSpinLock<Vec<(u64, u64)>>,
+    list: &'a IrqSafeSpinLock<TcbChunks<(u64, u64)>>,
     range: (u64, u64),
 }
 
@@ -226,8 +229,10 @@ struct NodeCache {
     old: BTreeMap<u64, Arc<alloc::vec::Vec<u8>>>,
     dirty: BTreeMap<u64, Arc<alloc::vec::Vec<u8>>>,
     /// Bytes charged for `young` and `old` ([`node_charge`]).
-    young_bytes: usize,
-    old_bytes: usize,
+    young_bytes: NodeBytes,
+    old_bytes: NodeBytes,
+    /// Where a shrinker for one node goes on, that passed over many nodes of others.
+    look_from: u64,
     /// Most bytes both generations may hold together.
     budget: usize,
     epoch: u64,
@@ -286,16 +291,18 @@ impl NodeCache {
             young: BTreeMap::new(),
             old: BTreeMap::new(),
             dirty: BTreeMap::new(),
-            young_bytes: 0,
-            old_bytes: 0,
+            young_bytes: NodeBytes::new(),
+            old_bytes: NodeBytes::new(),
+            look_from: 0,
             budget,
             epoch: 0,
         }
     }
 
-    /// Bytes both generations hold.
+    /// Test-only: bytes both generations hold.
+    #[cfg(feature = "kernel-test")]
     fn bytes(&self) -> usize {
-        self.young_bytes + self.old_bytes
+        self.young_bytes.total() + self.old_bytes.total()
     }
 
     /// Drop `logical` and advance the epoch, so any fill already in flight for
@@ -314,7 +321,7 @@ impl NodeCache {
             return Some((hit.clone(), None));
         }
         let hit = self.old.remove(&logical)?;
-        self.old_bytes -= node_charge(&hit);
+        self.old_bytes.sub(&hit, node_charge(&hit));
         let retired = self.insert(logical, hit.clone());
         Some((hit, retired))
     }
@@ -327,24 +334,26 @@ impl NodeCache {
             return None;
         }
         if let Some(stale) = self.old.remove(&logical) {
-            self.old_bytes -= node_charge(&stale);
+            self.old_bytes.sub(&stale, node_charge(&stale));
         }
         let charge = node_charge(&node);
         if let Some(slot) = self.young.get_mut(&logical) {
+            self.young_bytes.add(&node, charge);
             let replaced = core::mem::replace(slot, node);
-            self.young_bytes = self.young_bytes - node_charge(&replaced) + charge;
+            self.young_bytes.sub(&replaced, node_charge(&replaced));
             return None;
         }
         // Turn over before the young generation outgrows half the budget, so
         // the two together never exceed it (a node bigger than half the
         // budget, which no floor allows, would still be kept alone).
-        let retired =
-            (!self.young.is_empty() && self.young_bytes + charge > self.budget / 2).then(|| {
-                self.old_bytes = core::mem::take(&mut self.young_bytes);
+        let retired = (!self.young.is_empty()
+            && self.young_bytes.total() + charge > self.budget / 2)
+            .then(|| {
+                self.old_bytes = core::mem::replace(&mut self.young_bytes, NodeBytes::new());
                 core::mem::replace(&mut self.old, core::mem::take(&mut self.young))
             });
+        self.young_bytes.add(&node, charge);
         self.young.insert(logical, node);
-        self.young_bytes += charge;
         retired
     }
 
@@ -378,11 +387,17 @@ impl NodeCache {
     /// its write-out ends, the cache is the only place it exists.
     fn remove(&mut self, logical: u64) {
         if let Some(node) = self.young.remove(&logical) {
-            self.young_bytes -= node_charge(&node);
+            self.young_bytes.sub(&node, node_charge(&node));
         }
         if let Some(node) = self.old.remove(&logical) {
-            self.old_bytes -= node_charge(&node);
+            self.old_bytes.sub(&node, node_charge(&node));
         }
+    }
+
+    /// Test-only: [`Self::shrink_on`] for every NUMA node.
+    #[cfg(feature = "kernel-test")]
+    fn shrink(&mut self, max_bytes: usize) -> usize {
+        self.shrink_on(&ReclaimCtx::global(0), max_bytes)
     }
 
     /// Give back at most `max_bytes` (the shrinker's share): the old
@@ -391,31 +406,41 @@ impl NodeCache {
     ///
     /// Allocation-free. Dropping an entry does not move the epoch: what is
     /// left is still current, and a fill in flight may still publish.
-    fn shrink(&mut self, max_bytes: usize) -> usize {
+    ///
+    /// With a NUMA node in `ctx` only of what lies there.
+    fn shrink_on(&mut self, ctx: &ReclaimCtx, max_bytes: usize) -> usize {
         let mut freed = 0;
-        for young in [false, true] {
-            loop {
-                let map = if young {
-                    &mut self.young
-                } else {
-                    &mut self.old
-                };
-                let Some(entry) = map.first_entry() else {
+        let mut looks = LOOK;
+        for (map, bytes) in [
+            (&mut self.old, &mut self.old_bytes),
+            (&mut self.young, &mut self.young_bytes),
+        ] {
+            let mut from = self.look_from;
+            while bytes.of(ctx) != 0 {
+                let Some((&at, node)) = map.range(from..).next() else {
                     break;
                 };
-                let charge = node_charge(entry.get());
+                if !is_on_node(ctx, node) {
+                    looks -= 1;
+                    if looks == 0 {
+                        self.look_from = at;
+                        return freed;
+                    }
+                    from = at + 1;
+                    continue;
+                }
+                let charge = node_charge(node);
                 if freed + charge > max_bytes {
                     return freed;
                 }
-                drop(entry.remove());
-                if young {
-                    self.young_bytes -= charge;
-                } else {
-                    self.old_bytes -= charge;
+                if let Some(node) = map.remove(&at) {
+                    bytes.sub(&node, charge);
                 }
+                from = at;
                 freed += charge;
             }
         }
+        self.look_from = 0;
         freed
     }
 
@@ -458,8 +483,8 @@ impl NodeCache {
 }
 
 /// Every mounted filesystem's node cache, for the shrinker.
-static NODE_CACHES: IrqSafeSpinLock<Vec<Weak<IrqSafeSpinLock<NodeCache>>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static NODE_CACHES: SharedRegistryLock<Vec<Weak<IrqSafeSpinLock<NodeCache>>>> =
+    SharedRegistryLock::new(Vec::new());
 
 static NODE_SHRINKER_REGISTERED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -477,6 +502,7 @@ fn register_node_cache(cache: &Arc<IrqSafeSpinLock<NodeCache>>) {
     if !NODE_SHRINKER_REGISTERED.swap(true, core::sync::atomic::Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "btrfs-nodes",
+            holds: narf_memory::reclaim::Holds::Heap,
             count: node_shrinker_count,
             scan: node_shrinker_scan,
         });
@@ -484,20 +510,21 @@ fn register_node_cache(cache: &Arc<IrqSafeSpinLock<NodeCache>>) {
 }
 
 /// Shrinker `count`: base pages the node caches hold. Allocation-free.
-fn node_shrinker_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+fn node_shrinker_count(ctx: &ReclaimCtx) -> usize {
     let caches = NODE_CACHES.lock();
     let bytes = caches
         .iter()
         .filter_map(Weak::upgrade)
         .fold(0usize, |sum, cache| {
-            sum.saturating_add(cache.lock().bytes())
+            let cache = cache.lock();
+            sum.saturating_add(cache.young_bytes.of(ctx) + cache.old_bytes.of(ctx))
         });
     bytes / crate::cache_budget::PAGE
 }
 
 /// Shrinker `scan`: release at most `nr` base pages of cached nodes, never
 /// reporting more. Allocation-free.
-fn node_shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
+fn node_shrinker_scan(ctx: &ReclaimCtx, nr: usize) -> usize {
     let max = nr.saturating_mul(crate::cache_budget::PAGE);
     let mut freed = 0usize;
     let caches = NODE_CACHES.lock();
@@ -505,7 +532,7 @@ fn node_shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usi
         if freed >= max {
             break;
         }
-        freed += cache.lock().shrink(max - freed);
+        freed += cache.lock().shrink_on(ctx, max - freed);
     }
     freed / crate::cache_budget::PAGE
 }
@@ -591,15 +618,27 @@ pub(crate) fn __test_node_cache_bytes_and_shrink() -> Result<(), &'static str> {
             return Err("node cache outgrew its byte budget");
         }
     }
-    let (old, young) = (cache.old_bytes, cache.young_bytes);
+    let (old, young) = (cache.old_bytes.total(), cache.young_bytes.total());
     if old == 0 || young == 0 {
         return Err("node cache did not keep two generations");
     }
     if cache.shrink(charge - 1) != 0 {
         return Err("shrink released more than it was asked for");
     }
-    if cache.shrink(charge) != charge || cache.old_bytes != old - charge {
+    if cache.shrink(charge) != charge || cache.old_bytes.total() != old - charge {
         return Err("shrink did not release the old generation first");
+    }
+    // Each NUMA node gives up what lies there, and nothing else.
+    for node in 0..narf_memory::FRAME_MAX_NUMA_NODES {
+        let ctx = ReclaimCtx::for_node(node, 0);
+        let (there, all) = (
+            cache.old_bytes.of(&ctx) + cache.young_bytes.of(&ctx),
+            cache.bytes(),
+        );
+        let one = charge.min(there);
+        if cache.shrink_on(&ctx, charge) != one || cache.bytes() != all - one {
+            return Err("a shrink for one node went by another");
+        }
     }
     let rest = cache.bytes();
     if cache.shrink(usize::MAX) != rest || cache.bytes() != 0 {
@@ -730,7 +769,7 @@ pub(crate) struct ReaderEpochs {
     active: BTreeMap<u64, u32>,
     /// Ranges a commit released while older readers ran: `(last epoch that
     /// can reference it, start, len)`, oldest epoch first.
-    retired: alloc::collections::VecDeque<(u64, u64, u64)>,
+    retired: TcbQueue<(u64, u64, u64)>,
 }
 
 impl ReaderEpochs {
@@ -756,18 +795,18 @@ impl ReaderEpochs {
         }
     }
 
-    /// A commit made these ranges unreachable from every tree a reader
-    /// starting from now on can sample. Returns the epoch the ranges were
-    /// retired at: a reader that started in that epoch or earlier may still
-    /// reference them.
-    fn retire(&mut self, ranges: &[(u64, u64)]) -> u64 {
-        let epoch = self.current;
+    /// A commit made this range unreachable from every tree a reader starting
+    /// after the next [`Self::advance`] can sample. A reader that started in the
+    /// current epoch or earlier may still reference it.
+    fn retire(&mut self, start: u64, len: u64) {
         if !self.active.is_empty() {
-            self.retired
-                .extend(ranges.iter().map(|&(start, len)| (epoch, start, len)));
+            self.retired.push_back((self.current, start, len));
         }
+    }
+
+    /// Whoever starts reading from now on starts in the next epoch.
+    fn advance(&mut self) {
         self.current += 1;
-        epoch
     }
 
     /// No running reader started in `epoch` or earlier, so a range retired
@@ -2036,7 +2075,7 @@ pub struct VolCore<B: BlockDevice> {
     /// while the previous one's superblock is still going out, a global
     /// release would hand the newer commit's freed blocks back before any
     /// durable superblock stopped referencing them.
-    pinned: IrqSafeSpinLock<alloc::vec::Vec<(u64, u64, u64)>>,
+    pinned: IrqSafeSpinLock<TcbChunks<(u64, u64, u64)>>,
     /// Data extents carved for a write whose data is still being written,
     /// with no transaction lock held (Linux: the reserved extent of an
     /// ordered extent, `btrfs_reserve_extent` before the bio, the file
@@ -2044,7 +2083,7 @@ pub struct VolCore<B: BlockDevice> {
     /// allocator withholds them ([`BtrfsVolume::pinned_ranges`]): the batch
     /// they were carved from may commit — without recording them — before
     /// the write stages them into a later one. See [`InflightData`].
-    data_inflight: IrqSafeSpinLock<alloc::vec::Vec<(u64, u64)>>,
+    data_inflight: IrqSafeSpinLock<TcbChunks<(u64, u64)>>,
     /// Tree roots a lock-free reader is walking from, with a count per
     /// address ([`BtrfsVolume::pin_live_root`]). A reader verifies every
     /// child it reads against its parent's pointer (generation, level, first
@@ -4600,8 +4639,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             crashed: core::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "kernel-test")]
             fail_before_publish: core::sync::atomic::AtomicBool::new(false),
-            pinned: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
-            data_inflight: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+            pinned: IrqSafeSpinLock::new(TcbChunks::new()),
+            data_inflight: IrqSafeSpinLock::new(TcbChunks::new()),
             reader_roots: IrqSafeSpinLock::new(BTreeMap::new()),
             reader_epochs: IrqSafeSpinLock::new(ReaderEpochs::default()),
             evicting: IrqSafeSpinLock::new(BTreeSet::new()),
@@ -4742,12 +4781,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
     /// The deleted subvolumes whose trees are still there.
     pub(crate) fn dead_roots(&self) -> Vec<u64> {
-        self.inode_tables
-            .lock()
-            .dead_roots
-            .keys()
-            .copied()
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.inode_tables.lock(),
+            |tables| tables.dead_roots.len(),
+            |tables, dead| dead.extend(tables.dead_roots.keys().copied()),
+        )
     }
 
     /// Whether the tree of the deleted subvolume `id` is being dropped, or is
@@ -4889,9 +4927,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// point where it holds nothing it read from the tree beyond what its
     /// inode and directory locks keep stable. With nothing joined it closes
     /// first (mount, unmount, tests).
+    ///
+    /// What `work` allocates does not enter a filesystem to be had, since that may want
+    /// the transaction (`GFP_NOFS`).
     pub(crate) async fn exclusive<T>(&self, work: impl core::future::Future<Output = T>) -> T {
         if self.txn_gate.closed_by_current() {
-            return work.await;
+            return narf_memory::context::nofs(work).await;
         }
         let upgrade = self
             .txn_gate
@@ -4902,8 +4943,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             // previous write-out first (`commit_txn_inner`), and a second
             // await before `work` would keep a third copy of it in every
             // caller's future.
+            // The scope is made here for the same reason.
             let _closed = self.txn_gate.close().await;
-            work.await
+            narf_memory::context::nofs(work).await
         };
         if let Some(upgrade) = upgrade {
             upgrade.step_in().await;
@@ -5003,7 +5045,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Test-only: the data extents being written outside any transaction.
     #[cfg(feature = "kernel-test")]
     pub(crate) fn inflight_data(&self) -> alloc::vec::Vec<(u64, u64)> {
-        self.data_inflight.lock().clone()
+        self.data_inflight.lock().iter().copied().collect()
     }
 
     /// Leave the running transaction for a stretch of work that holds
@@ -5854,7 +5896,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// otherwise sit in each of their frames.
     #[inline(never)]
     pub(crate) fn finish_write_out(&self) -> crate::write::BoxFut<'_, ()> {
-        Box::pin(self.finish_write_out_inner())
+        Box::pin(narf_memory::context::nofs(self.finish_write_out_inner()))
     }
 
     async fn finish_write_out_inner(&self) -> Result<(), FsError> {
@@ -6014,7 +6056,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         match logged {
             (Ok(Logged::Nothing), _joined) => return Ok(()),
             (Ok(Logged::InLog { gen, transid }), joined) => {
-                let synced = crate::write::tree_log::sync_log(self, gen, transid).await;
+                // Whoever waits for the log is behind this one (`btrfs_sync_log`).
+                let synced = narf_memory::context::nofs(crate::write::tree_log::sync_log(
+                    self, gen, transid,
+                ))
+                .await;
                 drop(joined);
                 match synced {
                     Ok(true) => return Ok(()),
@@ -6274,32 +6320,41 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// two under the `pinned` lock ([`Self::unpin_through`]), so a range
     /// found missing from it is already in them.
     pub(crate) fn pinned_ranges(&self) -> alloc::vec::Vec<(u64, u64)> {
-        let mut ranges: alloc::vec::Vec<(u64, u64)> = self
-            .pinned
-            .lock()
-            .iter()
-            .map(|&(_, start, len)| (start, len))
-            .collect();
-        ranges.extend(self.data_inflight.lock().iter().copied());
-        ranges.extend(self.discards.lock().withheld());
-        ranges.extend(
-            self.reader_epochs
-                .lock()
-                .retired
-                .iter()
-                .map(|&(_, start, len)| (start, len)),
-        );
+        use narf_lib::sync::snapshot_pre_reserved as snapshot;
+        // Room for each list is made with its lock free: a commit can have
+        // freed any number of extents.
+        let mut ranges = self.pinned_extents();
+        ranges.append(&mut snapshot(
+            || self.data_inflight.lock(),
+            |inflight| inflight.len(),
+            |inflight, ranges| ranges.extend(inflight.iter().copied()),
+        ));
+        ranges.append(&mut snapshot(
+            || self.discards.lock(),
+            |discards| discards.withheld().count(),
+            |discards, ranges| ranges.extend(discards.withheld()),
+        ));
+        ranges.append(&mut snapshot(
+            || self.reader_epochs.lock(),
+            |epochs| epochs.retired.len(),
+            |epochs, ranges| {
+                let retired = epochs.retired.iter();
+                ranges.extend(retired.map(|&(_, start, len)| (start, len)));
+            },
+        ));
         ranges
     }
 
     /// The extents freed by commits whose superblocks are not on the device
     /// yet, and the tree-log's blocks (Linux `bytes_pinned`): `(start, len)`.
     pub(crate) fn pinned_extents(&self) -> alloc::vec::Vec<(u64, u64)> {
-        self.pinned
-            .lock()
-            .iter()
-            .map(|&(_, start, len)| (start, len))
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.pinned.lock(),
+            |pinned| pinned.len(),
+            |pinned, extents| {
+                extents.extend(pinned.iter().map(|&(_, start, len)| (start, len)));
+            },
+        )
     }
 
     /// Enter the lock-free read side. Call before sampling any root: nothing
@@ -6413,7 +6468,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// ranges the allocator must not hand out.
     pub(crate) fn reader_root_ranges(&self) -> alloc::vec::Vec<(u64, u64)> {
         let n = self.nodesize() as u64;
-        self.reader_roots.lock().keys().map(|&a| (a, n)).collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.reader_roots.lock(),
+            |roots| roots.len(),
+            |roots, ranges| ranges.extend(roots.keys().map(|&a| (a, n))),
+        )
     }
 
     /// Release the extents freed by transactions of generation `gen` or
@@ -6430,22 +6489,22 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // a range in none of the three places and hand it out while an older
         // reader still reads it or before its TRIM completes. Lock order:
         // `pinned`, then `discards`, then `reader_epochs`.
+        let discard = self.discard_mode() != crate::mount_opts::Discard::Off;
         let mut pinned = self.pinned.lock();
-        let mut released = alloc::vec::Vec::new();
+        let mut discards = discard.then(|| self.discards.lock());
+        let mut epochs = self.reader_epochs.lock();
+        let epoch = epochs.current;
         pinned.retain(|&(freed_at, start, len)| {
             let release = freed_at <= gen;
             if release {
-                released.push((start, len));
+                epochs.retire(start, len);
+                if let Some(discards) = &mut discards {
+                    discards.insert(start, len, epoch);
+                }
             }
             !release
         });
-        let epoch = self.reader_epochs.lock().retire(&released);
-        if self.discard_mode() != crate::mount_opts::Discard::Off {
-            let mut discards = self.discards.lock();
-            for &(start, len) in &released {
-                discards.insert(start, len, epoch);
-            }
-        }
+        epochs.advance();
     }
 
     /// Publish a node this volume has just written, so the read that follows

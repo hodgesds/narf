@@ -21,24 +21,24 @@ pub const MACVLAN_MACADDR_SET: u32 = 3;
 impl PortState {
     /// `macvlan_hash_add_source`.
     fn add_source(&mut self, id: u64, addr: Mac) {
-        let owners = self.sources.entry(addr).or_default();
-        if !owners.contains(&id) {
-            owners.push(id);
-        }
+        self.sources.entry(addr).or_default().insert(id);
     }
 
     /// `macvlan_flush_sources` for device `id`.
     pub(super) fn flush_sources(&mut self, id: u64) {
         self.sources.retain(|_, owners| {
-            owners.retain(|owner| *owner != id);
+            owners.remove(&id);
             !owners.is_empty()
         });
     }
 
     /// The senders on the list of device `id`.
-    pub(super) fn sources_of(&self, id: u64) -> Vec<Mac> {
-        let mine = self.sources.iter().filter(|(_, ids)| ids.contains(&id));
-        mine.map(|(addr, _)| *addr).collect()
+    pub(super) fn sources_of(&self, id: u64) -> impl Iterator<Item = Mac> + '_ {
+        let mine = self
+            .sources
+            .iter()
+            .filter(move |(_, ids)| ids.contains(&id));
+        mine.map(|(addr, _)| *addr)
     }
 
     /// `macvlan_changelink_sources` for device `id`: `EINVAL` where `mode` needs
@@ -49,7 +49,7 @@ impl PortState {
             MACVLAN_MACADDR_DEL => {
                 let addr = data.macaddr.ok_or(EINVAL)?;
                 if let Some(owners) = self.sources.get_mut(&addr) {
-                    owners.retain(|owner| *owner != id);
+                    owners.remove(&id);
                     if owners.is_empty() {
                         self.sources.remove(&addr);
                     }
@@ -75,9 +75,14 @@ impl Port {
     pub(super) fn forward_source(&self, lower: &NetIfaceSnapshot, skb: &Skb<'_>) -> bool {
         let mut consume = false;
         let mut targets = Vec::new();
+        let sender = mac_at(skb.frame, 6);
         {
-            let state = self.state.lock();
-            let Some(owners) = state.sources.get(&mac_at(skb.frame, 6)) else {
+            let state = narf_lib::sync::lock_with_room(
+                || self.state.lock(),
+                &mut targets,
+                |state| state.sources.get(&sender).map_or(0, |owners| owners.len()),
+            );
+            let Some(owners) = state.sources.get(&sender) else {
                 return false;
             };
             for vlan in owners.iter().filter_map(|id| state.vlan(*id)) {

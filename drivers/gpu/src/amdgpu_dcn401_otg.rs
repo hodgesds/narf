@@ -933,8 +933,9 @@ struct Layout {
     mpc_base: u64,
     link_clock: u64,
     dio_clock: u64,
-    /// The idle witnesses; a fused OTG's are `(0, 0)` and never read.
-    idle: [(u64, u32); clocks::IDLE_REG_COUNT],
+    /// Where [`Self::idle`] finds the idle witnesses. Not their list: this
+    /// value is copied for each register address.
+    display: clocks::Layout,
     /// The resource pool this owner was built with: pipe index to hardware
     /// instance (`PipePool::hw`).
     pool: crate::amdgpu_rdna4::PipePool,
@@ -981,9 +982,13 @@ impl Layout {
                 0xe59, // MPC and four independent HPO stream-to-link mappers
             )
             .map_err(|_| Error::Unsupported)?,
-            idle: display.idle_registers(),
+            display,
             pool: crate::amdgpu_rdna4::pipe_pool(),
         })
+    }
+    /// The idle witnesses; a fused OTG's are `(0, 0)` and never read.
+    fn idle(self) -> [(u64, u32); clocks::IDLE_REG_COUNT] {
+        self.display.on_pool(self.pool).idle_registers()
     }
     /// Pipe `pipe`'s blocks' hardware instance (its HUBP, DPP, OPP, OTG and
     /// MPCC): every per-pipe register address below, and every instance
@@ -1432,7 +1437,7 @@ impl<I: Io> Engine<I> {
         }
         let l = self.layout;
         // A fused OTG's witnesses are (0, 0): never read.
-        for (at, mask) in l.idle.into_iter().filter(|&(_, mask)| mask != 0) {
+        for (at, mask) in l.idle().into_iter().filter(|&(_, mask)| mask != 0) {
             let timing = l
                 .pool
                 .pipes()

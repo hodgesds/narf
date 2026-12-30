@@ -123,7 +123,7 @@ fn lookup_pop_as() -> Option<Arc<AddressSpace>> {
 /// test swaps this from parent to child mid-test, the way a real
 /// context switch would change which space the syscall acts on.
 fn set_current_as(aspace: &Arc<AddressSpace>) {
-    *POP_AS.lock() = Some(Arc::clone(aspace));
+    drop(POP_AS.replace(Some(Arc::clone(aspace))));
 }
 
 fn fresh_aspace() -> Result<Arc<AddressSpace>, &'static str> {
@@ -143,7 +143,7 @@ fn with_aspace(body: impl FnOnce(&Arc<AddressSpace>) -> Result<(), &'static str>
         crate::handlers::install_address_space_lookup(lookup_pop_as);
         let result = body(&aspace);
         crate::handlers::restore_address_space_lookup(None);
-        *POP_AS.lock() = None;
+        drop(POP_AS.replace(None));
         result
     })
 }
@@ -198,7 +198,7 @@ fn with_fat_file(
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *POP_AS.lock() = None;
+        drop(POP_AS.replace(None));
         result
     })
 }
@@ -480,6 +480,75 @@ kernel_test_in!(
     smoke_populate_write_breaks_cow
 );
 
+/// `mprotect_fixup`: a locked private mapping that becomes writable has pages of its own at
+/// once, and one that is locked as pages come in (`MLOCK_ONFAULT`) goes on sharing them
+/// until it is written, as one that is not locked does.
+fn smoke_mprotect_of_a_locked_mapping_breaks_cow() -> TestResult {
+    const MLOCK_ONFAULT: u64 = 1;
+    const PAGES: u64 = 4;
+    with_aspace(|parent| {
+        let base = map_anon(PAGES * PAGE, PROT_READ | PROT_WRITE)?;
+        let frames = |space: &Arc<AddressSpace>| {
+            [0, 1, 2, 3].map(|page| mapped_frame(space, base + page * PAGE))
+        };
+        for page in 0..PAGES {
+            fault(parent, base + page * PAGE)?;
+            let frame = mapped_frame(parent, base + page * PAGE).ok_or("a page is not there")?;
+            // SAFETY: the frame is the parent's alone until the fork below; the write goes
+            // through the direct map.
+            unsafe {
+                *narf_memory::PhysAddr::new(frame).kernel_mut_ptr::<u64>() = 0x5afe_0000 + page;
+            }
+        }
+        let protect = |pages: u64, prot: u64| {
+            call(Syscall::MProtect.raw(), a2(base, pages * PAGE, prot)) == Some(0)
+        };
+        // Two pages are locked, one is locked as it comes in, and one is not.
+        if call(Syscall::MLock.raw(), a1(base, 2 * PAGE)) != Some(0)
+            || call(
+                Syscall::Mlock2.raw(),
+                a2(base + 2 * PAGE, PAGE, MLOCK_ONFAULT),
+            ) != Some(0)
+            || !protect(PAGES, PROT_READ)
+        {
+            return Err("could not lock the test range");
+        }
+        // SAFETY: kernel tests run with paging enabled; the parent space is live and
+        // quiescent under the harness.
+        let child =
+            Arc::new(unsafe { parent.clone_for_fork() }.map_err(|_| "clone_for_fork failed")?);
+        let shared = frames(&child);
+        if shared.contains(&None) || frames(parent) != shared {
+            return Err("fork did not share the pages");
+        }
+        if !protect(PAGES, PROT_READ) || frames(parent) != shared {
+            return Err("mprotect to the same access copied pages");
+        }
+        if !protect(PAGES, PROT_READ | PROT_WRITE) {
+            return Err("mprotect to writable failed");
+        }
+        let now = frames(parent);
+        for (page, (now, shared)) in (0u64..2).zip(now.iter().zip(&shared)) {
+            let own = now.filter(|_| now != shared);
+            let own = own.ok_or("a locked page is still shared after mprotect")?;
+            // SAFETY: the frame backs the page in the live parent space; the read goes
+            // through the direct map.
+            let word = unsafe { *narf_memory::PhysAddr::new(own).kernel_ptr::<u64>() };
+            if word != 0x5afe_0000 + page {
+                return Err("the copy of a locked page has other contents");
+            }
+        }
+        if now[2..] != shared[2..] || frames(&child) != shared {
+            return Err("mprotect copied a page that is not locked for good");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/populate/mprotect_locked",
+    smoke_mprotect_of_a_locked_mapping_breaks_cow
+);
+
 /// A range running past the end of the mapping into unmapped space
 /// fails with ENOMEM — and the mapped prefix stays populated (Linux:
 /// pages populated before the failure remain; there is no rollback).
@@ -645,37 +714,37 @@ kernel_test_in!(
     smoke_populate_permissions
 );
 
-// Shared guards retain their object-owned frame while removing its leaf.
-// A backing-only check must not mistake that retained frame for population.
+// A guard over a page of a shared mapping removes its leaf and lets go of the
+// frame, which the file still has. Population does not bring it back until the
+// guard is gone.
 fn smoke_populate_shared_guard_is_not_resident() -> TestResult {
-    with_aspace(|aspace| {
-        let base = map_file(
-            u64::MAX,
-            PAGE,
-            PROT_READ | PROT_WRITE,
-            MAP_SHARED | MAP_ANONYMOUS,
-        )?;
-        if madvise(base, PAGE, MADV_POPULATE_WRITE) != Some(0) {
-            return Err("shared anonymous population failed");
-        }
-        if madvise(base, PAGE, 102) != Some(0) {
-            return Err("shared guard installation failed");
-        }
-        if !aspace.is_guard_page(VirtAddr::new(base)) || mapped_frame(aspace, base).is_none() {
-            return Err("fixture must retain shared backing behind a guard");
-        }
-        for advice in [MADV_POPULATE_READ, MADV_POPULATE_WRITE] {
-            if madvise(base, PAGE, advice) != Some(EFAULT) {
-                return Err("guarded shared backing was reported as populated");
+    with_fat_file(&content(0x31, PAGE as usize), |fx| {
+        let (aspace, prot) = (&fx.aspace, PROT_READ | PROT_WRITE);
+        let file = map_file(fx.fd, PAGE, prot, MAP_SHARED)?;
+        let memory = map_file(u64::MAX, PAGE, prot, MAP_SHARED | MAP_ANONYMOUS)?;
+        for base in [file, memory] {
+            if madvise(base, PAGE, MADV_POPULATE_WRITE) != Some(0) {
+                return Err("population of a shared mapping failed");
             }
-            if !aspace.is_guard_page(VirtAddr::new(base)) {
-                return Err("population removed a guard marker");
+            if madvise(base, PAGE, 102) != Some(0) {
+                return Err("shared guard installation failed");
             }
-        }
-        if madvise(base, PAGE, 103) != Some(0)
-            || madvise(base, PAGE, MADV_POPULATE_WRITE) != Some(0)
-        {
-            return Err("population did not recover after guard removal");
+            if !aspace.is_guard_page(VirtAddr::new(base)) || mapped_frame(aspace, base).is_some() {
+                return Err("the guard is not there, or the mapping still has the page");
+            }
+            for advice in [MADV_POPULATE_READ, MADV_POPULATE_WRITE] {
+                if madvise(base, PAGE, advice) != Some(EFAULT) {
+                    return Err("guarded shared backing was reported as populated");
+                }
+                if !aspace.is_guard_page(VirtAddr::new(base)) {
+                    return Err("population removed a guard marker");
+                }
+            }
+            if madvise(base, PAGE, 103) != Some(0)
+                || madvise(base, PAGE, MADV_POPULATE_WRITE) != Some(0)
+            {
+                return Err("population did not recover after guard removal");
+            }
         }
         Ok(())
     })
@@ -683,4 +752,58 @@ fn smoke_populate_shared_guard_is_not_resident() -> TestResult {
 kernel_test_in!(
     "syscall_abi/populate/shared_guard",
     smoke_populate_shared_guard_is_not_resident
+);
+
+/// `MADV_DONTNEED` takes the page of a file on a disk from a shared mapping, which no longer
+/// counts it as resident. What was stored there is in the file, also before the next access
+/// brings the page back.
+fn smoke_populate_dontneed_lets_go_of_file_pages() -> TestResult {
+    const MADV_DONTNEED: u64 = 4;
+    const MS_SYNC: u64 = 4;
+    with_fat_file(&content(0x32, 2 * PAGE as usize), |fx| {
+        let aspace = &fx.aspace;
+        let base = map_file(fx.fd, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED)?;
+        if madvise(base, 2 * PAGE, MADV_POPULATE_WRITE) != Some(0) {
+            return Err("population of the mapping failed");
+        }
+        let frame = mapped_frame(aspace, base).ok_or("the page is not there")?;
+        let other = mapped_frame(aspace, base + PAGE);
+        // A store faults on the clean page first, which records it. Through the direct
+        // map the test takes that step itself.
+        crate::mapped_file::shared_page_write_fault(frame);
+        let page = narf_memory::PhysAddr::new(frame).kernel_mut_ptr::<u8>();
+        // SAFETY: the mapping has the frame, and nothing else reads or writes it now.
+        unsafe { page.write(0x5E) };
+        let shared = || {
+            let stats = aspace.memory_stats();
+            (stats.resident_pages, stats.shared_resident_pages)
+        };
+        let before = shared();
+        if madvise(base, PAGE, MADV_DONTNEED) != Some(0) {
+            return Err("MADV_DONTNEED of a file mapping failed");
+        }
+        if mapped_frame(aspace, base).is_some() || shared() != (before.0 - 1, before.1 - 1) {
+            return Err("the mapping still has the page, or counts it");
+        }
+        if mapped_frame(aspace, base + PAGE) != other {
+            return Err("MADV_DONTNEED took the page beside it");
+        }
+        let mut byte = [0u8; 1];
+        let read = a3(fx.fd, byte.as_mut_ptr() as u64, 1, 0);
+        if call(Syscall::Pread64.raw(), read) != Some(1) || byte != [0x5E] {
+            return Err("the file does not have what was stored through the mapping");
+        }
+        fault(aspace, base)?;
+        if mapped_bytes(aspace, base, 1)? != [0x5E] || shared() != before {
+            return Err("the page did not come back as it was");
+        }
+        if call(Syscall::Msync.raw(), a2(base, PAGE, MS_SYNC)) != Some(0) {
+            return Err("msync(MS_SYNC) failed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/populate/dontneed_file",
+    smoke_populate_dontneed_lets_go_of_file_pages
 );

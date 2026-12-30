@@ -260,15 +260,9 @@ kernel_test_in!(
 // installed for this task") before exercising any counting code.
 // Refs #2643.
 fn smoke_page_cache_remove_range_counts_cancelled_write_bytes() -> TestResult {
-    use narf_filesystem::page_cache::{
-        set_free_pages_hook, set_low_watermark_pages, CacheFolio, PageCache, PageKey, PAGE_SIZE,
-    };
+    use narf_filesystem::page_cache::{CacheFolio, PageCache, PageKey, PAGE_SIZE};
 
     with_setup(|| {
-        // Same no-leak promise as the filesystem tests' `reset_globals`:
-        // a test never leaks memory-pressure state into its neighbours.
-        set_low_watermark_pages(0);
-        set_free_pages_hook(None);
         let owner = match narf_block::stats::current_submitter() {
             Some(owner) => owner,
             None => return Err("no submitter installed for this task"),
@@ -283,7 +277,7 @@ fn smoke_page_cache_remove_range_counts_cancelled_write_bytes() -> TestResult {
             folio[..].fill(fill);
             folio
         };
-        let cache = PageCache::with_capacity(4);
+        let cache = PageCache::new();
         cache.__insert_folio_for_test(key(0), clean_folio(0));
         cache.__insert_folio_for_test(key(1), clean_folio(1));
         if !cache.mark_dirty(key(0)) {
@@ -4086,6 +4080,7 @@ fn smoke_abi_proc_pids_max_refuses_fork() -> TestResult {
             }
         })();
         narf_filesystem::cgroupfs::task_exited(me);
+        narf_filesystem::cgroupfs::task_released(me);
         let _ = call_rmdir(DIR.as_ptr() as u64);
         let _ = cgroup_file_write(ROOT_CONTROL, b"-pids");
         outcome
@@ -4098,6 +4093,118 @@ fn smoke_abi_proc_pids_max_refuses_fork() -> TestResult {
 }
 #[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 kernel_test_in!("syscall_abi/pids_max", smoke_abi_proc_pids_max_refuses_fork);
+
+/// A process that nobody waits for gives its pid back while it exits. It has left its
+/// cgroup by then, so `pids.current` does not count it any more.
+#[cfg(all(feature = "kernel-test", feature = "cgroup", target_arch = "x86_64"))]
+fn smoke_abi_proc_pids_current_after_an_orphan_exited() -> TestResult {
+    use crate::user_task::{__test_restore_exit_observers, __test_take_exit_observers};
+
+    const ROOT_CONTROL: &[u8] = b"/sys/fs/cgroup/cgroup.subtree_control\0";
+    const DIR: &[u8] = b"/sys/fs/cgroup/t_pids_orphan\0";
+    const CURRENT: &[u8] = b"/sys/fs/cgroup/t_pids_orphan/pids.current\0";
+    const TASK: u64 = 71_901;
+    let mut built_in = true;
+    let result = with_setup(|| {
+        if cgroup_file_write(ROOT_CONTROL, b"+pids") < 0 {
+            built_in = false;
+            return Ok(());
+        }
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        // What boot registers, whichever tests ran before.
+        let saved = __test_take_exit_observers();
+        crate::handlers::wait_init();
+        let (_, observers) = __test_take_exit_observers();
+        __test_restore_exit_observers(saved);
+        let pid = crate::alloc_pid().raw();
+        let current = || cgroup_file_read(CURRENT);
+        let outcome = (|| {
+            if call_mkdir(DIR.as_ptr() as u64, 0o755) != Some(0) {
+                return Err("mkdir of the pids test cgroup failed");
+            }
+            narf_filesystem::cgroupfs::attach_by_path("/t_pids_orphan", pid)
+                .map_err(|_| "attaching a process to the pids cgroup failed")?;
+            if current().trim() != "1" {
+                return Err("pids.current does not count a process");
+            }
+            for observer in observers {
+                observer(pid, TASK);
+            }
+            if current().trim() != "0" {
+                return Err("pids.current counts a process that gave its pid back");
+            }
+            Ok(())
+        })();
+        narf_filesystem::cgroupfs::task_exited(pid);
+        narf_filesystem::cgroupfs::task_released(pid);
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        let _ = cgroup_file_write(ROOT_CONTROL, b"-pids");
+        outcome
+    });
+    if built_in {
+        result
+    } else {
+        TestResult::Skip("the pids controller is not built in")
+    }
+}
+#[cfg(all(feature = "kernel-test", feature = "cgroup", target_arch = "x86_64"))]
+kernel_test_in!(
+    "syscall_abi/pids_max",
+    smoke_abi_proc_pids_current_after_an_orphan_exited
+);
+
+/// `cgroup_enter_frozen` and `cgroup_leave_frozen` from the side of the thread: its cgroup
+/// is frozen from when it sleeps, whatever for, until it goes on, and a thread that wakes
+/// up in a cgroup that is to be frozen counts on.
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+fn smoke_abi_proc_cgroup_counts_a_sleeping_thread_as_frozen() -> TestResult {
+    use crate::jobctl::{enter_frozen, flags, leave_frozen, COUNTS_AS_FROZEN};
+
+    const DIR: &[u8] = b"/sys/fs/cgroup/t_frozen_abi\0";
+    const FREEZE: &[u8] = b"/sys/fs/cgroup/t_frozen_abi/cgroup.freeze\0";
+    const EVENTS: &[u8] = b"/sys/fs/cgroup/t_frozen_abi/cgroup.events\0";
+    with_setup(|| {
+        let me = crate::handlers::task_to_pid_raw(FAKE_TASK).unwrap_or(FAKE_TASK);
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        let is = |frozen: &str| cgroup_file_read(EVENTS).contains(frozen);
+        let counts = || flags(FAKE_TASK) & COUNTS_AS_FROZEN != 0;
+        let outcome = (|| {
+            if call_mkdir(DIR.as_ptr() as u64, 0o755) != Some(0) {
+                return Err("mkdir of the test cgroup failed");
+            }
+            narf_filesystem::cgroupfs::attach_by_path("/t_frozen_abi", me)
+                .map_err(|_| "attaching the harness task failed")?;
+            if cgroup_file_write(FREEZE, b"1") != 1 || !is("frozen 0") {
+                return Err("a cgroup is frozen while its task runs");
+            }
+            enter_frozen(FAKE_TASK);
+            if !counts() || !is("frozen 1") {
+                return Err("a cgroup did not freeze with its last task");
+            }
+            leave_frozen(FAKE_TASK, false);
+            if !counts() || !is("frozen 1") {
+                return Err("a task that has to go back to sleep is counted out");
+            }
+            leave_frozen(FAKE_TASK, true);
+            if counts() || !is("frozen 0") {
+                return Err("a task that goes on in any case is counted as frozen");
+            }
+            Ok(())
+        })();
+        let _ = cgroup_file_write(FREEZE, b"0");
+        leave_frozen(FAKE_TASK, true);
+        crate::jobctl::__test_reset(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_exited(me);
+        narf_filesystem::cgroupfs::task_released(me);
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        outcome
+    })
+}
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_proc_cgroup_counts_a_sleeping_thread_as_frozen
+);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_abi_proc_rlimit_nproc_refuses_fork() -> TestResult {

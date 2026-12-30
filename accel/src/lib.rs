@@ -79,12 +79,15 @@ pub mod registry {
     use super::*;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
-    static REGISTRY: IrqSafeSpinLock<Vec<Arc<dyn AccelDeviceTrait>>> =
-        IrqSafeSpinLock::new(Vec::new());
+    static REGISTRY: SharedRegistryLock<Vec<Arc<dyn AccelDeviceTrait>>> =
+        SharedRegistryLock::new(Vec::new());
 
+    /// Register an accelerator. Users of any domain submit through it: `device`
+    /// is shared memory (`narf_lib::sync::shared_arc`).
     pub fn register(device: Arc<dyn AccelDeviceTrait>) {
+        narf_memory::debug_assert_shared(&*device);
         REGISTRY.lock().push(device);
     }
 

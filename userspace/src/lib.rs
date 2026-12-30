@@ -48,10 +48,11 @@ pub mod container;
 mod creator;
 pub mod linux_compat;
 
-pub mod anon_reclaim;
+pub mod alloc_report;
 pub(crate) mod bpf_iter;
 #[cfg(feature = "cgroup")]
 pub(crate) mod cgroup_bpf;
+pub mod commit_log;
 /// IA-32 (i386) system calls: the `int 0x80` dispatch hook, TLS and the
 /// i386 table.
 #[cfg(target_arch = "x86_64")]
@@ -64,9 +65,11 @@ pub mod elf;
 pub mod epoll;
 pub mod errno;
 mod exec_lock;
+mod exec_old;
 pub mod fd;
 mod file_caps;
 pub(crate) mod file_handle;
+mod flow_label_files;
 mod fork_signals;
 pub(crate) mod fsnotify;
 mod futex_pi;
@@ -78,10 +81,12 @@ pub mod init;
 pub mod interp;
 mod io_accounting;
 pub mod io_mux;
+mod ip_sysctl_files;
 pub mod jobctl;
 pub mod keyring;
 mod killable_wait;
 pub mod landlock;
+pub mod last_users;
 pub mod loader;
 mod local_port_files;
 #[cfg(feature = "kernel-test")]
@@ -97,6 +102,7 @@ pub mod namespaces;
 mod net_sysctl;
 pub mod network_daemon;
 mod new_frames;
+mod nexthop_compat;
 pub mod ns_ucount;
 mod numa_faults;
 pub mod oom;
@@ -131,8 +137,10 @@ pub mod syscall;
 pub mod sysvipc;
 pub mod task;
 mod task_events;
+mod tcp_sysctl;
 pub mod time_ns;
 pub mod timer_slack;
+pub mod tun_dev;
 mod txq_files;
 mod vlan_files;
 
@@ -179,6 +187,8 @@ mod vsock_files;
 pub mod xdp_socket;
 
 mod abi_9p_fault_tests;
+#[cfg(target_arch = "aarch64")]
+mod abi_access_flag_tests;
 mod abi_af_alg_tests;
 mod abi_af_key_tests;
 mod abi_aio_tests;
@@ -208,6 +218,7 @@ mod abi_conntrack_sysctl_tests;
 mod abi_cpu_timer_tests;
 mod abi_create_race_tests;
 mod abi_creds_tests;
+mod abi_defer_accept_tests;
 mod abi_device_mmap_tests;
 mod abi_drm_prime_tests;
 mod abi_espintcp_tests;
@@ -229,6 +240,7 @@ mod abi_futex_pi_tests;
 mod abi_futex_requeue_pi_tests;
 mod abi_futex_tests;
 mod abi_getattr_tests;
+mod abi_tcp_sysctl_tests;
 // The FIDO authenticator behind the fake transport is a test fixture.
 #[cfg(feature = "kernel-test")]
 mod abi_hidraw_tests;
@@ -237,7 +249,9 @@ mod abi_idmap_tests;
 mod abi_init_signal_tests;
 mod abi_inode_identity_tests;
 mod abi_ioerrno_tests;
+mod abi_ip_options_tests;
 mod abi_ipc_tests;
+mod abi_ipv6_sysctl_tests;
 mod abi_itimer_tests;
 mod abi_kallsyms_tests;
 mod abi_kill_permission_tests;
@@ -259,6 +273,10 @@ mod abi_mq_descriptor_tests;
 mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
+mod abi_net_owner_tests;
+#[cfg(feature = "container")]
+mod abi_net_values_tests;
+#[cfg(feature = "container")]
 mod abi_netns_lo_tests;
 mod abi_new_inode_tests;
 mod abi_nft_tests;
@@ -270,6 +288,7 @@ mod abi_orphan_tests;
 mod abi_overlay_tests;
 mod abi_packet_tests;
 mod abi_pacman_tests;
+mod abi_page_age_bench;
 mod abi_path_search_tests;
 mod abi_path_tests;
 mod abi_pathx_tests;
@@ -301,10 +320,11 @@ mod abi_signal_tests;
 mod abi_socket_errno_tests;
 
 #[cfg(feature = "kernel-test")]
-pub use tests::proc_tcp::__test_proc_tcp_loopback_identity;
+pub use tests::proc_tcp::{
+    __test_proc_tcp_loopback_identity, __test_proc_tcp_time_wait_within_the_host,
+};
 mod abi_socket_tests;
 mod abi_sound_tests;
-#[cfg(target_arch = "x86_64")]
 mod abi_swap_tests;
 mod abi_sync_file_tests;
 mod abi_test_support;
@@ -394,6 +414,7 @@ pub fn fork_mapped_file_address_space(
     mapped_file::fork_address_space(parent_id, child_id);
     // A mapping under `MADV_DONTFORK` is not in the child, nor is its owner.
     mapped_file::withhold_dont_fork(parent, child_id);
+    handlers::fork_address_space_shm(parent, child)?;
     // The others keep their memory policies and seals.
     let withheld = mapped_file::withheld_mappings(parent)?;
     handlers::fork_address_space_mbind_ranges(parent_id, child_id, &withheld)
@@ -572,6 +593,9 @@ pub fn release_pid(pid: ProcessId) {
     // state that already says `exited`. See `pidfd::forget_pid`.
     pidfd::forget_pid(raw);
     handlers::cad_pid_released(raw);
+    // `release_task`: the process had its pid until now, and counted for `pids.max`.
+    #[cfg(feature = "cgroup")]
+    narf_filesystem::cgroupfs::task_released(raw);
     PID_IDR.lock().remove(raw);
 }
 

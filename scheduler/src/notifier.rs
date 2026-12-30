@@ -271,6 +271,7 @@ mod tests {
         static OVER: AtomicU32 = AtomicU32::new(0);
         static SEEN: AtomicU32 = AtomicU32::new(0);
         static ID: IrqSafeSpinLock<Option<NotifierId>> = IrqSafeSpinLock::new(None);
+        let _on = crate::tests::InterruptsOn::new();
         CHAIN.clear();
         INSIDE.store(0, Ordering::Release);
         OVER.store(0, Ordering::Release);

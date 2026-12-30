@@ -99,7 +99,11 @@ impl HwRng for CcpTrng {
 
 /// Register `dev`'s TRNG as `name` (Linux `ccp_register_rng`).
 pub fn register(dev: &Arc<CcpDevice>, name: &str) -> Result<(), HwRngError> {
-    hwrng::register(name, 0, Arc::new(CcpTrng::new(dev.clone())))
+    hwrng::register(
+        name,
+        0,
+        narf_lib::sync::shared_arc(CcpTrng::new(dev.clone())),
+    )
 }
 
 /// Remove the TRNG registered as `name` (Linux `ccp_unregister_rng`).

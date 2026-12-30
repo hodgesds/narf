@@ -143,6 +143,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock, SpinLockGuard};
+use narf_memory::kmem::KernelItem;
+use narf_memory::KernelCharge;
 use narf_virt::abi::{
     get_u32, get_u64, Errno, KvmResult, KVM_CHECK_EXTENSION as KVM_CHECK_EXTENSION_IOCTL,
     KVM_CREATE_VCPU as KVM_CREATE_VCPU_IOCTL, KVM_MEM_GUEST_MEMFD, KVM_MEM_LOG_DIRTY_PAGES,
@@ -158,7 +160,7 @@ use narf_virt::host::{KvmHost, Vm, KVM_RUN_AGAIN};
 use narf_virt::memslot::{
     NoPinValidator, PinToken, PinValidator, MAX_MEMSLOTS, PAGE_SIZE as MEMSLOT_PAGE_SIZE,
 };
-use narf_virt::vcpu::{NoBackend, VcpuBackend};
+use narf_virt::vcpu::{NoBackend, Vcpu, VcpuBackend};
 
 use crate::killable::{killable, SignalWatch};
 use crate::{
@@ -202,19 +204,35 @@ pub fn backend_present() -> bool {
     }
 }
 
+/// What the pages of a vCPU take at most: the page tables of
+/// its guest, the control blocks and the permission maps,
+/// and two areas for the extended state.
+const VCPU_CHARGE: u64 = 48 * PAGE_SIZE as u64;
+
 /// Frame-allocator page source for the bridge (production).
 /// Pages are contiguous buddy allocations, exclusively owned
 /// until the bridge returns them; the kernel pointer goes
 /// through the direct map, never an identity assumption.
+/// They are charged to the memory cgroup of the task that
+/// makes the vCPU (Linux `GFP_KERNEL_ACCOUNT`). The bridge
+/// allocates with its lock held, so the room is made before,
+/// with [`VCPU_CHARGE`].
 #[cfg(all(target_arch = "x86_64", not(test)))]
 #[derive(Debug, Default)]
-struct KernelPageSource;
+pub(crate) struct KernelPageSource;
 
 #[cfg(all(target_arch = "x86_64", not(test)))]
 impl narf_virt::backend::BridgePageSource for KernelPageSource {
     fn alloc_pages(&mut self, pages: usize) -> Option<narf_virt::backend::BridgePages> {
         let order = pages.next_power_of_two().trailing_zeros() as u8;
         let frame = narf_memory::alloc_pages(order).ok()?;
+        let mut item = KernelItem::Other;
+        if pages == narf_virt::backend::BRIDGE_SLAT_PAGES {
+            // The one block of this size has the page tables of a guest.
+            narf_memory::vmstat::count_secondary_tables(frame.start_address(), 1 << order, false);
+            item = KernelItem::SecPageTables;
+        }
+        narf_memory::kmem::charge_block_anyway(frame, order, item);
         let pa = frame.start_address().raw();
         let ptr = narf_memory::PhysAddr::new(pa).kernel_mut_ptr::<u8>();
         // SAFETY: buddy allocation of `1 << order >= pages`
@@ -225,10 +243,11 @@ impl narf_virt::backend::BridgePageSource for KernelPageSource {
 
     fn free_pages(&mut self, pages: narf_virt::backend::BridgePages) {
         let order = pages.pages().next_power_of_two().trailing_zeros() as u8;
-        narf_memory::free_pages(
-            narf_memory::PhysFrame::new(narf_memory::PhysAddr::new(pages.pa())),
-            order,
-        );
+        let phys = narf_memory::PhysAddr::new(pages.pa());
+        if pages.pages() == narf_virt::backend::BRIDGE_SLAT_PAGES {
+            narf_memory::vmstat::count_secondary_tables(phys, -(1 << order), false);
+        }
+        narf_memory::free_pages(narf_memory::PhysFrame::new(phys), order);
     }
 }
 
@@ -647,7 +666,7 @@ type BridgeHandle = Arc<IrqSafeSpinLock<KvmBridge>>;
 /// global surface: registry + bridge + enable.
 #[derive(Debug)]
 struct KvmRegistry {
-    vms: narf_lib::tcb_arena::TcbVec<(u32, VmHandle)>,
+    vms: crate::tcb_map::TcbMap<u32, VmHandle>,
     next_vm_id: u32,
     bridge: BridgeHandle,
 }
@@ -655,7 +674,7 @@ struct KvmRegistry {
 impl Default for KvmRegistry {
     fn default() -> Self {
         Self {
-            vms: narf_lib::tcb_arena::TcbVec::new(),
+            vms: crate::tcb_map::TcbMap::new(),
             next_vm_id: 0,
             bridge: Arc::new(IrqSafeSpinLock::new(KvmBridge::default())),
         }
@@ -679,20 +698,16 @@ impl KvmRegistry {
         #[cfg(all(target_arch = "x86_64", not(test)))]
         vm.set_host_tsc_khz((narf_arch::x86_64::tsc::frequency_hz() / 1000) as u32);
         let handle: VmHandle = Arc::new(SpinLock::new(vm));
-        self.vms.push((id, Arc::clone(&handle)));
+        self.vms.insert(id, Arc::clone(&handle));
         (id, handle)
     }
 
     fn lookup(&self, id: u32) -> Option<VmHandle> {
-        self.vms
-            .iter()
-            .find(|(vm_id, _)| *vm_id == id)
-            .map(|(_, handle)| Arc::clone(handle))
+        self.vms.get(&id).cloned()
     }
 
     fn destroy_vm(&mut self, id: u32) -> Option<VmHandle> {
-        let pos = self.vms.iter().position(|(vm_id, _)| *vm_id == id)?;
-        Some(self.vms.remove(pos).1)
+        self.vms.remove(&id)
     }
 }
 
@@ -779,6 +794,9 @@ fn dispatch_routed(
             }
             let handle = lookup_vm(registry, file.vm).ok_or(Errno::Einval)?;
             let bridge = bridge_handle(registry);
+            if cmd == KVM_CREATE_VCPU_IOCTL && !narf_memory::kmem::charge_first(VCPU_CHARGE) {
+                return Err(Errno::Enomem);
+            }
             let mut vm = lock_vm(&handle);
             let result = vm.dispatch_at(cmd, arg, buf, pins, narf_time::monotonic_ns());
             if cmd == KVM_CREATE_VCPU_IOCTL {
@@ -1010,21 +1028,23 @@ struct RunFrames {
 }
 
 impl RunFrames {
-    /// Allocate the whole area, zeroed. `ENOMEM` on any frame
+    /// Allocate the whole area, zeroed, and charge it to the
+    /// memory cgroup of the current task. `ENOMEM` on any frame
     /// failure, with the frames already taken freed again.
     fn allocate() -> Result<Self, FsError> {
         #[cfg(not(test))]
         {
             let mut frames = Vec::new();
             for _ in 0..VCPU_MMAP_SIZE / PAGE_SIZE {
-                match narf_memory::alloc_frame() {
-                    Ok(frame) => frames.push(frame),
-                    Err(_) => {
-                        for frame in frames {
-                            narf_memory::free_frame(frame);
-                        }
-                        return Err(FsError::OutOfMemory);
+                let charged = narf_memory::alloc_frame().is_ok_and(|frame| {
+                    frames.push(frame);
+                    narf_memory::kmem::charge_frame(frame, KernelItem::Other)
+                });
+                if !charged {
+                    for frame in frames {
+                        narf_memory::free_frame(frame);
                     }
+                    return Err(FsError::OutOfMemory);
                 }
             }
             let addrs = frames
@@ -1158,6 +1178,9 @@ impl narf_memory::mmu_notifier::MmuIntervalNotifierOps for MemslotInvalidation {
 struct MemslotPinHold {
     _pins: Vec<narf_memory::address_space::UserPagePin>,
     _notifier: narf_memory::mmu_notifier::MmuIntervalNotifier,
+    /// The lists of the slot's pages are charged to the memory
+    /// cgroup of the task that sets it.
+    _memory: KernelCharge,
 }
 
 impl core::fmt::Debug for MemslotPinHold {
@@ -1250,10 +1273,14 @@ fn pin_memslot(
         if pins.len() as u64 != pages {
             return Err(FsError::BadAddress);
         }
+        let size = core::mem::size_of_val(&*pins) + pins.len() * core::mem::size_of::<u64>();
+        let memory = KernelCharge::waiting(KernelItem::SlabUnreclaimable, size as u64)
+            .ok_or(FsError::OutOfMemory)?;
         let hpas: Vec<u64> = pins.iter().map(|pin| pin.phys().raw()).collect();
         let hold = Box::new(MemslotPinHold {
             _pins: pins,
             _notifier: notifier,
+            _memory: memory,
         });
         let token = PinToken::from_pinned(hpas, hold, invalidated).map_err(map_errno)?;
         return Ok(PrePinned {
@@ -1337,6 +1364,9 @@ pub struct KvmFile {
     /// `vcpu->mutex`).
     busy: Arc<Mutex<()>>,
     owned: bool,
+    /// An owned file has its VM or vCPU charged to the memory
+    /// cgroup of the task that made it.
+    _memory: KernelCharge,
 }
 
 impl core::fmt::Debug for KvmFile {
@@ -1389,6 +1419,7 @@ impl KvmFile {
             run: Arc::new(IrqSafeSpinLock::new(None)),
             busy: Arc::new(Mutex::new(())),
             owned: false,
+            _memory: KernelCharge::NONE,
         }
     }
 
@@ -1401,6 +1432,7 @@ impl KvmFile {
             run: Arc::new(IrqSafeSpinLock::new(None)),
             busy: Arc::new(Mutex::new(())),
             owned: false,
+            _memory: KernelCharge::NONE,
         }
     }
 
@@ -1413,6 +1445,7 @@ impl KvmFile {
             run: Arc::new(IrqSafeSpinLock::new(None)),
             busy: Arc::new(Mutex::new(())),
             owned: false,
+            _memory: KernelCharge::NONE,
         }
     }
 
@@ -1426,6 +1459,7 @@ impl KvmFile {
             run: Arc::new(IrqSafeSpinLock::new(None)),
             busy: Arc::new(Mutex::new(())),
             owned: true,
+            _memory: KernelCharge::NONE,
         }
     }
 
@@ -1437,6 +1471,7 @@ impl KvmFile {
             run: Arc::new(IrqSafeSpinLock::new(None)),
             busy: Arc::new(Mutex::new(())),
             owned: true,
+            _memory: KernelCharge::NONE,
         }
     }
 
@@ -1571,6 +1606,13 @@ impl KvmFile {
                 // reservation on any error below is
                 // `put_unused_fd`.
                 let reservation = context.reserve_fd(true)?;
+                let size = match new_kind {
+                    FdKind::Vm => core::mem::size_of::<Vm>(),
+                    FdKind::Vcpu => core::mem::size_of::<Vcpu>(),
+                    FdKind::System => 0,
+                };
+                let memory = KernelCharge::waiting(KernelItem::SlabUnreclaimable, size as u64)
+                    .ok_or(FsError::OutOfMemory)?;
                 let destroy = |registry: &IrqSafeSpinLock<Option<KvmRegistry>>, id: u32| {
                     match new_kind {
                         FdKind::Vm => destroy_vm(registry, id),
@@ -1594,7 +1636,7 @@ impl KvmFile {
                         .map_err(map_errno)?
                 };
                 let id = u32::try_from(id).map_err(|_| FsError::InvalidData)?;
-                let file = match new_kind {
+                let mut file = match new_kind {
                     FdKind::Vm => KvmFile::vm_owned(id),
                     FdKind::Vcpu => KvmFile::vcpu_owned(self.vm, id),
                     // marshal_plan only creates VM/vCPU fds.
@@ -1603,6 +1645,7 @@ impl KvmFile {
                         return Err(FsError::InvalidData);
                     }
                 };
+                file._memory = memory;
                 // Linux installs both anon fds O_RDWR|O_CLOEXEC
                 // (`anon_inode_getfd`); cloexec was captured at
                 // reserve time.
@@ -1758,6 +1801,7 @@ impl FileOps for KvmFile {
             run: Arc::clone(&self.run),
             busy: Arc::clone(&self.busy),
             owned: false,
+            _memory: KernelCharge::NONE,
         };
         Box::pin(async move {
             if file.kind != FdKind::Vcpu {
@@ -1890,6 +1934,7 @@ mod tests {
 
     impl IoctlContext for TestContext {
         fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let user = self.user.lock();
             let start = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
             let end = start
@@ -1901,6 +1946,7 @@ mod tests {
         }
 
         fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let mut user = self.user.lock();
             let start = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
             let end = start.checked_add(source.len()).ok_or(FsError::BadAddress)?;

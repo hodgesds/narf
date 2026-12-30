@@ -7983,9 +7983,6 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         for feature in &config.features {
             ensure_feature(&mut features, feature);
         }
-        if let Some(n) = config.mm_kswapd_threads_per_node {
-            cmd.env("NARF_KSWAPD_THREADS_PER_NODE", n.to_string());
-        }
     }
     if no_default_features {
         cmd.arg("--no-default-features");
@@ -8316,7 +8313,8 @@ fn emit_serial_tail(serial: &[u8]) {
 struct SerialProgress {
     /// Milliseconds since `started` at which the last bytes arrived.
     last_output_ms: std::sync::atomic::AtomicU64,
-    /// A kernel panic/fault marker has been seen.
+    /// A kernel panic/fault marker has been seen, and nothing after it that says that
+    /// a test wanted it ([`EXPECTED_FAULT`]).
     panicked: std::sync::atomic::AtomicBool,
 }
 
@@ -8329,6 +8327,17 @@ const PANIC_MARKERS: &[&str] = &[
     "kernel page fault",
     "unsafe precondition",
 ];
+
+/// What the kernel says after the report of a stack overflow that a kernel test caused:
+/// only the task ends (`frame/src/kstack_overflow.rs`).
+const EXPECTED_FAULT: &str = "(expected by a kernel test";
+
+/// Whether the kernel stopped for good, as far as `text` tells.
+fn stopped_for_good(text: &str) -> Option<bool> {
+    let marker = PANIC_MARKERS.iter().filter_map(|m| text.rfind(m)).max();
+    let expected = text.rfind(EXPECTED_FAULT);
+    (marker.is_some() || expected.is_some()).then_some(marker > expected)
+}
 
 /// How long the kernel-test phase may print nothing *and* leave QEMU
 /// CPU-idle before it is treated as hung. Serial silence alone is not a
@@ -8725,8 +8734,8 @@ fn capture_serial_stream(
                     let from = bytes.len().saturating_sub(32);
                     bytes.extend_from_slice(chunk);
                     let recent = String::from_utf8_lossy(&bytes[from..]);
-                    if PANIC_MARKERS.iter().any(|marker| recent.contains(marker)) {
-                        progress.panicked.store(true, Ordering::Release);
+                    if let Some(stopped) = stopped_for_good(&recent) {
+                        progress.panicked.store(stopped, Ordering::Release);
                     }
                 } else {
                     bytes.extend_from_slice(chunk);
@@ -9045,9 +9054,10 @@ fn run_boot(
             .saturating_sub(u128::from(last_output_ms));
         let serial_silence = Duration::from_millis(u64::try_from(silent_ms).unwrap_or(u64::MAX));
         let cpu_activity = cpu_liveness.observe(now);
-        if progress.panicked.load(Ordering::Acquire) && panic_seen_at.is_none() {
-            panic_seen_at = Some(now);
-        }
+        panic_seen_at = match progress.panicked.load(Ordering::Acquire) {
+            true => panic_seen_at.or(Some(now)),
+            false => None,
+        };
         let reason = if now >= deadline {
             Some(format!("timed out after {secs}s (possible kernel hang)"))
         } else if gate_exit
@@ -17246,6 +17256,28 @@ mod serial_progress_tests {
         assert!(progress.panicked.load(Ordering::Acquire));
         assert_eq!(last_serial_line(&loud), "*** KERNEL PANIC *** at x");
         assert_eq!(last_serial_line(b""), "<no serial output>");
+        // An overflow that a test wants is no end, and one after it is.
+        let wanted: [&'static [u8]; 3] = [
+            b"*** kernel stack overflow (double fault) ***\n",
+            b"  (expected by a ker",
+            b"nel test: retiring the task)\n  [ OK ] a / three\n",
+        ];
+        let capture = |chunks: &[&'static [u8]]| {
+            let progress = std::sync::Arc::new(SerialProgress::default());
+            let shared = Some((progress.clone(), started));
+            capture_serial_stream(Chunks(chunks.to_vec()), None, false, shared);
+            progress.panicked.load(Ordering::Acquire)
+        };
+        assert!(capture(&wanted[..1]));
+        assert!(!capture(&wanted));
+        assert!(capture(&[
+            wanted[0],
+            wanted[1],
+            wanted[2],
+            b"panicked at x\n"
+        ]));
+        let whole: &'static [u8] = wanted.concat().leak();
+        assert!(!capture(&[whole]));
     }
 }
 
@@ -20533,7 +20565,9 @@ mod dma_addr_source_guard {
             let Some(name) = bound_name(stmt) else {
                 continue;
             };
-            let dirty = device(stmt) || tainted.iter().any(|t| mentions(stmt, t));
+            // The value alone: `let a = other;` names `a` and does not read it.
+            let value = stmt.split_once('=').map_or("", |(_, value)| value);
+            let dirty = device(value) || tainted.iter().any(|t| mentions(value, t));
             tainted.retain(|t| *t != name);
             if dirty && !SANCTIONED.iter().any(|k| stmt.contains(k)) {
                 tainted.push(name);
@@ -20552,6 +20586,13 @@ mod dma_addr_source_guard {
         assert_eq!(device_addresses_used_as_physical(bad).len(), 1);
         let direct = concat!("let p = PhysAddr", "::new(buf.dma_addr", "_at(8).raw());");
         assert_eq!(device_addresses_used_as_physical(direct).len(), 1);
+        // A new binding made from the old one is still the device's address.
+        let rebound = concat!(
+            "let a = buf.dma_addr",
+            "().raw(); let a = a + 16; PhysAddr",
+            "::new(a);",
+        );
+        assert_eq!(device_addresses_used_as_physical(rebound).len(), 1);
         // The name means something else in the next function, after a new
         // binding, and as a field.
         for good in [

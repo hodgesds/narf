@@ -7,78 +7,104 @@
 //! The TCP sockets that listen on a port, for AF_INET and AF_INET6. Which of
 //! them may share it is for `tcp_port` to say.
 
-use super::{SockError, SockOptions, SocketFile, INET6_LISTENERS, INET_LISTENERS};
-use alloc::collections::{BTreeMap, VecDeque};
+use super::reuseport::Candidates;
+use super::{
+    SockError, SockOptions, SocketFile, AF_INET, INET6_LISTENERS, INET_LISTENERS, IPPROTO_TCP,
+};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, SocketAddr};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
+use narf_net::reuseport::{self, Packet};
 
 /// The listening sockets by (network namespace, address, port): several with
-/// SO_REUSEPORT, or bound to different devices.
-pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), Vec<Arc<SocketFile>>>;
+/// SO_REUSEPORT, or bound to different devices. That may be any number.
+pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), TcbChunks<Arc<SocketFile>>>;
 
-/// Where a connection within the host arrives.
-#[derive(Clone, Copy)]
+/// A connection within the host that looks for its listener.
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Arriving {
     pub(super) ns: u64,
-    pub(super) port: u16,
+    /// The device that it arrives on.
     pub(super) dev: u32,
+    pub(super) from: SocketAddr,
+    pub(super) to: SocketAddr,
 }
 
-/// `inet_lhash2_lookup`: the listener on `addr`, for which `serves` holds, that
-/// takes a connection. One bound to the device comes before one that is not
-/// bound to any, and those of an SO_REUSEPORT group share the connections
-/// (`reuseport_select_sock`).
-fn listener_on<A: Ord>(
-    listeners: &IrqSafeSpinLock<Option<ListenerMap<A>>>,
-    addr: A,
-    Arriving { ns, port, dev }: Arriving,
-    serves: fn(&SockOptions) -> bool,
-) -> Option<Arc<SocketFile>> {
-    let listeners = listeners.lock();
-    let group = listeners.as_ref()?.get(&(ns, addr, port))?;
-    // Whether it is bound to `dev`, or `None` if it is to another device.
-    let takes = |listener: &Arc<SocketFile>| {
-        let options = listener.options.lock();
-        let bound = options.bindtodevice_index;
-        (serves(&options) && (bound == 0 || bound == dev)).then_some(bound != 0)
-    };
-    let best = group.iter().filter_map(takes).max()?;
-    let mut equal: Vec<_> = group.iter().filter(|&l| takes(l) == Some(best)).collect();
-    let pick = match equal.len() {
-        0 => return None,
-        1 => 0,
-        n => usize::from(narf_net::ip_output::get_random_u16()) % n,
-    };
-    Some(equal.swap_remove(pick).clone())
+impl Arriving {
+    /// Add those of `listeners` on `addr` that take it to `found`.
+    fn look_on<A: Ord>(
+        &self,
+        listeners: &IrqSafeSpinLock<Option<ListenerMap<A>>>,
+        (addr, exact): (A, bool),
+        serves: fn(&SockOptions) -> bool,
+        found: &mut Candidates,
+    ) {
+        let listeners = listeners.lock();
+        let on_port = listeners
+            .as_ref()
+            .and_then(|map| map.get(&(self.ns, addr, self.to.port())));
+        found.extend(on_port.into_iter().flatten().filter_map(|listener| {
+            let bound = {
+                let options = listener.options.lock();
+                let bound = options.bindtodevice_index;
+                if !serves(&options) || (bound != 0 && bound != self.dev) {
+                    return None;
+                }
+                bound != 0
+            };
+            let inet = self.to.is_ipv4() && listener.domain == AF_INET;
+            let score = 1 + u32::from(bound) + u32::from(inet);
+            Some(listener.candidate(exact, score, false))
+        }));
+    }
+
+    /// The one of `found` that takes it, as the SYN that it stands for.
+    fn choose(&self, found: Candidates) -> Option<Arc<SocketFile>> {
+        const SYN: [u8; 2] = [5 << 4, 2];
+        let (src, dst) = (self.from.ip().to_canonical(), self.to.ip().to_canonical());
+        let mut header = [0; 20];
+        header[..2].copy_from_slice(&self.from.port().to_be_bytes());
+        header[2..4].copy_from_slice(&self.to.port().to_be_bytes());
+        header[12..14].copy_from_slice(&SYN);
+        let packet = Packet {
+            src,
+            dst,
+            protocol: IPPROTO_TCP as u8,
+            ttl: 64,
+            tos: 0,
+            ifindex: self.dev,
+            header: &header,
+            payload: &[],
+        };
+        let hash = reuseport::flow_hash(self.ns, (src, self.from.port()), (dst, self.to.port()));
+        reuseport::lookup(found, hash, Some(&packet))
+    }
 }
 
-/// The listener for an IPv4 connection to `ip`: of those on this address, and
-/// then of those on any, an AF_INET one before an AF_INET6 one
-/// (`compute_score`). That one is on a v4-mapped address, or on `::` without
-/// IPV6_V6ONLY.
-pub(super) fn listener4(ip: u32, to: Arriving) -> Option<Arc<SocketFile>> {
+/// `__inet_lookup_listener`: the listener for an IPv4 connection to `ip`, of
+/// those on this address or else of those on any. An AF_INET6 one is on a
+/// v4-mapped address, or on `::` without IPV6_V6ONLY.
+pub(super) fn listener4(ip: u32, conn: &Arriving) -> Option<Arc<SocketFile>> {
     let mapped = |ip: u32| Ipv4Addr::from(ip).to_ipv6_mapped().octets();
-    let inet = |ip| listener_on(&INET_LISTENERS, ip, to, |_| true);
-    let inet6 = |ip| listener_on(&INET6_LISTENERS, ip, to, |options| !options.ipv6_v6only);
-    inet(ip)
-        .or_else(|| inet6(mapped(ip)))
-        .or_else(|| inet(0))
-        .or_else(|| inet6(mapped(0)))
-        .or_else(|| inet6([0; 16]))
+    let serves4 = |options: &SockOptions| !options.ipv6_v6only;
+    let mut found = Candidates::new();
+    for (ip, exact) in [(ip, true), (0, false)] {
+        conn.look_on(&INET_LISTENERS, (ip, exact), |_| true, &mut found);
+        conn.look_on(&INET6_LISTENERS, (mapped(ip), exact), serves4, &mut found);
+    }
+    conn.look_on(&INET6_LISTENERS, ([0; 16], false), serves4, &mut found);
+    conn.choose(found)
 }
 
-/// The listener for an IPv6 connection to `ip`.
-pub(super) fn listener6(ip: [u8; 16], to: Arriving) -> Option<Arc<SocketFile>> {
-    let inet6 = |ip| listener_on(&INET6_LISTENERS, ip, to, |_| true);
-    inet6(ip).or_else(|| inet6([0; 16]))
-}
-
-/// `sk_acceptq_is_full`: a listener holds one connection more than its backlog,
-/// which `listen` limits to `net.core.somaxconn`.
-pub(super) fn accept_queue_is_full(pending: &VecDeque<Arc<SocketFile>>, backlog: u32) -> bool {
-    pending.len() > narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize)
+/// `inet6_lookup_listener`: the listener for an IPv6 connection to `ip`.
+pub(super) fn listener6(ip: [u8; 16], conn: &Arriving) -> Option<Arc<SocketFile>> {
+    let mut found = Candidates::new();
+    for on in [(ip, true), ([0; 16], false)] {
+        conn.look_on(&INET6_LISTENERS, on, |_| true, &mut found);
+    }
+    conn.choose(found)
 }
 
 impl SocketFile {
@@ -95,12 +121,14 @@ impl SocketFile {
         if !self.tcp_start_listening() {
             return Err(SockError::AddrInUse);
         }
-        listeners
-            .lock()
+        let mut listeners = listeners.lock();
+        let on_port = listeners
             .get_or_insert_with(BTreeMap::new)
             .entry((self.net_ns_id(), addr, port))
-            .or_default()
-            .push(self.clone());
+            .or_default();
+        // `inet_hash`.
+        self.enter_chain(on_port.iter().rev());
+        on_port.push(self.clone());
         Ok(())
     }
 
@@ -117,7 +145,11 @@ impl SocketFile {
         };
         let key = (self.net_ns_id(), addr, port);
         if let Some(group) = map.get_mut(&key) {
+            let before = group.len();
             group.retain(|l| !core::ptr::eq(Arc::as_ptr(l), self));
+            if group.len() < before {
+                self.leave_group();
+            }
             if group.is_empty() {
                 map.remove(&key);
             }

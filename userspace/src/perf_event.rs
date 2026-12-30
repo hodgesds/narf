@@ -19,6 +19,7 @@ use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::perf_limits::LIMITS;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 #[cfg(feature = "cgroup")]
 pub(crate) use narf_memory::KernelCharge;
 #[path = "perf_attr.rs"]
@@ -1761,7 +1762,7 @@ const SIGIO_POLL_HUP: u8 = 6;
 const DEAD_TASK: u64 = u64::MAX - 1;
 
 struct InheritedTaskState {
-    live: Vec<u64>,
+    live: TcbChunks<u64>,
     /// Software-clock time captured before an inherited task's per-task
     /// ledgers are swept at exit. Keeping it here makes the event's raw count
     /// monotonic after the task disappears. After [`exec_transfer`] it makes
@@ -1848,7 +1849,7 @@ struct PerfEventFile {
     refresh_limit: AtomicU32,
     /// `event->fasync`: the `O_ASYNC` subscriptions (SIGIO waiter ids, see
     /// `fd::is_fasync_waiter_id`) on this event's readiness cell.
-    fasync_waiters: IrqSafeSpinLock<Vec<u64>>,
+    fasync_waiters: IrqSafeSpinLock<TcbChunks<u64>>,
     /// `event->waitq` and the level `perf_poll` would report now, without
     /// taking `rb->poll`: `EPOLLHUP` with no ring or once the event's task
     /// is gone, else the ring's pending `EPOLLIN`, or `EPOLLERR` for a pinned
@@ -1905,7 +1906,7 @@ struct PerfEventFile {
     output_target: IrqSafeSpinLock<Option<OutputTarget>>,
     /// `event->sibling_list`. A sibling is in it until it goes away or leaves the
     /// group ([`Self::detach_group`]).
-    group_members: IrqSafeSpinLock<Vec<Sibling>>,
+    group_members: IrqSafeSpinLock<TcbChunks<Sibling>>,
     // A member keeps its leader's open-file description alive. The leader
     // holds only weak member links, so this cannot form a reference cycle.
     _group_leader: Option<Arc<dyn FileOps>>,
@@ -1978,7 +1979,7 @@ struct PerfRing {
     /// `rb->event_list`, for `ring_buffer_wakeup`: the readiness cells of the
     /// events attached to this ring, the event that mapped it and those whose
     /// records `PERF_EVENT_IOC_SET_OUTPUT` sent here.
-    waiters: IrqSafeSpinLock<Vec<Weak<narf_lib::readiness::Readiness>>>,
+    waiters: IrqSafeSpinLock<TcbChunks<Weak<narf_lib::readiness::Readiness>>>,
 }
 
 /// Where `PERF_EVENT_IOC_SET_OUTPUT` sends an event's records: the event that
@@ -2089,7 +2090,7 @@ impl PerfRing {
             wakeup: AtomicU64::new(0),
             events: AtomicU32::new(0),
             poll: AtomicU32::new(0),
-            waiters: IrqSafeSpinLock::new(Vec::new()),
+            waiters: IrqSafeSpinLock::new(TcbChunks::new()),
         };
         // perf_event_init_userpage: "Allow new userspace to detect that bit 0
         // is deprecated"; `size = offsetof(..., __reserved)`.
@@ -4394,11 +4395,13 @@ impl PerfEventFile {
     }
 
     fn member_files(&self) -> Vec<Arc<dyn FileOps>> {
-        self.group_members
-            .lock()
-            .iter()
-            .filter_map(|sibling| sibling.file.upgrade())
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.group_members.lock(),
+            |members| members.len(),
+            |members, files| {
+                files.extend(members.iter().filter_map(|sibling| sibling.file.upgrade()));
+            },
+        )
     }
 
     /// `event`, which the open file `file` is, joins this leader's group.
@@ -4634,15 +4637,22 @@ pub(crate) fn on_exec(
     let dumpable = crate::proc_task::dumpable(task);
     let parent = crate::handlers::parent_of_get(u64::from(pid));
     let parent_pid = parent.map_or(0, |parent| perf_task_identity(parent).0);
-    let mut registry = PERF_EVENT_REGISTRY.lock();
+    // Any number of events can follow a task.
+    let mut own = Vec::new();
+    let mut registry = narf_lib::sync::lock_with_room(
+        || PERF_EVENT_REGISTRY.lock(),
+        &mut own,
+        |registry| registry.list(EventList::Task(task)).count(),
+    );
     let cpu = narf_lib::percpu::current_cpu();
     // perf_event_exec: perf_event_enable_on_exec and then
     // perf_event_remove_on_exec, for the whole context, before the COMM record
     // of the exec is made.
-    let own: Vec<_> = registry
-        .list(EventList::Task(task))
-        .filter_map(Weak::upgrade)
-        .collect();
+    own.extend(
+        registry
+            .list(EventList::Task(task))
+            .filter_map(Weak::upgrade),
+    );
     for event in &own {
         event.enable_for_exec();
     }
@@ -4719,7 +4729,7 @@ fn end_task_ctx(registry: &mut EventRegistry, task: u64, parent_pid: u32) {
             let _ = event.task_record(PERF_RECORD_EXIT, pid, parent_pid, tid, parent_pid);
         }
     }
-    let own: Vec<_> = registry
+    let own: TcbChunks<_> = registry
         .list(EventList::Task(task))
         .filter_map(Weak::upgrade)
         .collect();
@@ -4760,7 +4770,7 @@ fn cgroup_has_task(cgroup_id: u64, task: u64) -> bool {
 /// task, 0, has no process; to [`crate::handlers::task_to_pid_raw`] a 0 is the
 /// caller.
 #[cfg(feature = "cgroup")]
-fn cgroup_member_ids(task: u64) -> (Option<u64>, u64) {
+pub(crate) fn cgroup_member_ids(task: u64) -> (Option<u64>, u64) {
     if task == 0 {
         return (None, 0);
     }
@@ -4946,13 +4956,19 @@ pub(crate) fn on_clone(
     }
     // What was sampled before comes before the record.
     drain_irq_samples();
-    let mut registry = PERF_EVENT_REGISTRY.lock();
+    let mut inheriting = Vec::new();
+    let mut registry = narf_lib::sync::lock_with_room(
+        || PERF_EVENT_REGISTRY.lock(),
+        &mut inheriting,
+        |registry| registry.list(EventList::Task(parent_tid)).count(),
+    );
     let cpu = narf_lib::percpu::current_cpu();
-    let inheriting: Vec<_> = registry
-        .list(EventList::Task(parent_tid))
-        .filter_map(Weak::upgrade)
-        .filter(|event| event.owns_task_ctx(parent_tid) && event.is_inherited_by(clone_flags))
-        .collect();
+    inheriting.extend(
+        registry
+            .list(EventList::Task(parent_tid))
+            .filter_map(Weak::upgrade)
+            .filter(|event| event.owns_task_ctx(parent_tid) && event.is_inherited_by(clone_flags)),
+    );
     for event in &inheriting {
         event.sched.lock().tasks.follow(child_tid);
         let mut inherited = event.inherited_tasks.lock();
@@ -5979,17 +5995,22 @@ impl DrainSnapshot {
     fn refresh(&mut self, source: Option<(usize, u64)>) -> &[Arc<PerfEventFile>] {
         let current = PERF_REGISTRY_GENERATION.load(Ordering::Acquire);
         if self.taken != Some((current, source)) {
-            let registry = PERF_EVENT_REGISTRY.lock();
-            // Read under the lock that publish bumps it under.
+            // As many as programs open; one published after the generation was
+            // read has the next look take them again.
             let generation = PERF_REGISTRY_GENERATION.load(Ordering::Acquire);
-            let events: Vec<_> = match source {
-                Some((cpu, task)) => registry
-                    .visible_to(task, cpu)
-                    .filter_map(Weak::upgrade)
-                    .collect(),
-                None => registry.all().filter_map(Weak::upgrade).collect(),
-            };
-            drop(registry);
+            let events = narf_lib::sync::snapshot_pre_reserved(
+                || PERF_EVENT_REGISTRY.lock(),
+                |registry| match source {
+                    Some((cpu, task)) => registry.visible_to(task, cpu).count(),
+                    None => registry.all().count(),
+                },
+                |registry, events| match source {
+                    Some((cpu, task)) => {
+                        events.extend(registry.visible_to(task, cpu).filter_map(Weak::upgrade));
+                    }
+                    None => events.extend(registry.all().filter_map(Weak::upgrade)),
+                },
+            );
             // The previous snapshot's references drop outside the lock.
             self.events = events;
             self.taken = Some((generation, source));
@@ -6248,36 +6269,41 @@ pub(crate) fn sample_from_irq_for_test(task: u64, ip: u64) {
     }
 }
 
-pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
-    let owner = crate::handlers::current_task_id();
-    fd::with_table(owner, |table| {
-        if let Some(event) = table
-            .get(fd_num)
-            .and_then(|entry| entry.ops.as_any())
-            .and_then(|any| any.downcast_ref::<PerfEventFile>())
-        {
-            if !event.enabled.load(Ordering::Acquire) || !event.tracks_task(task) {
-                return false;
-            }
-            let mut context = SampledContext::kernel_at(&ip);
-            context.period = event.sample_period.load(Ordering::Acquire);
-            let _ = event.sample_record(
-                &context,
-                task,
-                RecordIdentity::of(task, event.clock.now()),
-                narf_lib::percpu::current_cpu(),
-                &[],
-                task_cgroup_id(task),
-            );
-            deliver_sigtrap(event, task, 0);
-            if event.overflow() {
-                narf_net::readiness::bump_generation();
-            }
-            return true;
-        }
-        false
+/// The file `fd_num` of the current task. Its table is not locked any more: what
+/// a test does to an event may wake a poller, and no table is held for that.
+fn file_for_test(fd_num: u32) -> Option<Arc<dyn FileOps>> {
+    fd::with_table(crate::handlers::current_task_id(), |table| {
+        table.get(fd_num).map(|entry| Arc::clone(&entry.ops))
     })
-    .unwrap_or(false)
+    .flatten()
+}
+
+pub(crate) fn sample_fd_for_test(fd_num: u32, task: u64, ip: u64) -> bool {
+    let file = file_for_test(fd_num);
+    let Some(event) = file.as_ref().and_then(as_perf_event) else {
+        return false;
+    };
+    if !event.enabled.load(Ordering::Acquire) || !event.tracks_task(task) {
+        return false;
+    }
+    // As the interrupt that takes a sample.
+    narf_lib::sync::without_interrupts(|| {
+        let mut context = SampledContext::kernel_at(&ip);
+        context.period = event.sample_period.load(Ordering::Acquire);
+        let _ = event.sample_record(
+            &context,
+            task,
+            RecordIdentity::of(task, event.clock.now()),
+            narf_lib::percpu::current_cpu(),
+            &[],
+            task_cgroup_id(task),
+        );
+        deliver_sigtrap(event, task, 0);
+        if event.overflow() {
+            narf_net::readiness::bump_generation();
+        }
+    });
+    true
 }
 
 /// How many events a hook about `task` on `cpu` looks at: those of the task's
@@ -6413,45 +6439,40 @@ pub(crate) fn end_tick_for_test() {
 
 #[cfg(feature = "kernel-test")]
 pub(crate) fn expire_software_clock_for_test(fd_num: u32) -> bool {
-    fd::with_table(current_task_id(), |table| {
-        let Some(event) = table
-            .get(fd_num)
-            .and_then(|entry| entry.ops.as_any())
-            .and_then(|any| any.downcast_ref::<PerfEventFile>())
-        else {
-            return false;
-        };
-        let Some(clock) = &event.software_clock else {
-            return false;
-        };
-        clock.expire_for_test(narf_lib::percpu::current_cpu());
-        true
-    })
-    .unwrap_or(false)
+    file_for_test(fd_num).is_some_and(|file| expire_clock_of_for_test(&file))
+}
+
+/// [`expire_software_clock_for_test`] for a caller that has the file already, and
+/// may hold locks under which no descriptor table is taken.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn expire_clock_of_for_test(file: &Arc<dyn FileOps>) -> bool {
+    let Some(clock) = as_perf_event(file).and_then(|event| event.software_clock.as_ref()) else {
+        return false;
+    };
+    clock.expire_for_test(narf_lib::percpu::current_cpu());
+    true
 }
 
 /// The task context that holds the cgroup event at `fd_num` leaves the event's
 /// CPU, in a switch that read the clock at `now`.
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 pub(crate) fn cgroup_ctx_out_at_for_test(fd_num: u32, now: u64) -> bool {
-    fd::with_table(current_task_id(), |table| {
-        let Some(event) = table
-            .get(fd_num)
-            .and_then(|entry| entry.ops.as_any())
-            .and_then(|any| any.downcast_ref::<PerfEventFile>())
-            .filter(|event| event.is_cgroup_event())
-        else {
-            return false;
-        };
-        let cpu = event.target_cpu() as usize;
-        let task = event.sched.lock().ctx_task[cpu];
-        if task == NO_TASK {
-            return false;
-        }
-        event.task_ctx_out(cpu, task, now);
-        true
-    })
-    .unwrap_or(false)
+    let file = file_for_test(fd_num);
+    let Some(event) = file
+        .as_ref()
+        .and_then(as_perf_event)
+        .filter(|event| event.is_cgroup_event())
+    else {
+        return false;
+    };
+    let cpu = event.target_cpu() as usize;
+    let task = event.sched.lock().ctx_task[cpu];
+    if task == NO_TASK {
+        return false;
+    }
+    // As the switch.
+    narf_lib::sync::without_interrupts(|| event.task_ctx_out(cpu, task, now));
+    true
 }
 
 /// `__perf_event_read_size`: the bytes a read of an event with `read_format`
@@ -7160,6 +7181,7 @@ impl FileOps for PerfEventFile {
             no_split: true,
             io: true,
             pfn_map: true,
+            own_address: false,
         }
     }
 
@@ -7796,7 +7818,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         cgroup_id,
         cpu_time: cgroup && !names_cgroup,
         inherited_tasks: IrqSafeSpinLock::new(InheritedTaskState {
-            live: Vec::new(),
+            live: TcbChunks::new(),
             retired_software_ns: 0,
             target_software_retired: false,
         }),
@@ -7819,7 +7841,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         exited: AtomicBool::new(false),
         pending_wakeup: AtomicBool::new(false),
         refresh_limit: AtomicU32::new(0),
-        fasync_waiters: IrqSafeSpinLock::new(Vec::new()),
+        fasync_waiters: IrqSafeSpinLock::new(TcbChunks::new()),
         // No ring yet: `perf_poll` reports EPOLLHUP.
         readiness: Arc::new(narf_lib::readiness::Readiness::new(
             narf_filesystem::POLL_HUP,
@@ -7847,7 +7869,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         mmap_seq: AtomicU32::new(0),
         mmap: perf_mmap::new_slot(),
         output_target: IrqSafeSpinLock::new(None),
-        group_members: IrqSafeSpinLock::new(Vec::new()),
+        group_members: IrqSafeSpinLock::new(TcbChunks::new()),
         _group_leader: group_leader.clone(),
         group_detached: AtomicBool::new(false),
         enable_on_exec: AtomicBool::new(attr.flags & PERF_ATTR_FLAG_ENABLE_ON_EXEC != 0),

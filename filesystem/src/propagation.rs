@@ -21,11 +21,13 @@
 //! member to that group's own master, which is what [`live`] answers.
 //!
 //! Every change to the shape or propagation of what is in a mount table is
-//! made under [`TOPOLOGY`], as Linux makes it under `namespace_sem`. A propagated copy
+//! made under [`topology`], a lock that sleeps, as Linux makes it under
+//! `namespace_sem`: `fs.mount-max` lets a namespace have 100000 mounts, and the
+//! work lists of an operation are as long. A propagated copy
 //! needs its mountpoint resolved in the mount that receives it, which may
-//! wait for a filesystem, so an attach surveys the receivers, prepares their
-//! copies with the lock released, and commits only if a second survey under
-//! the lock still finds the same receivers.
+//! wait for a filesystem that mounts something itself, so an attach surveys the
+//! receivers, prepares their copies with the lock released, and commits only if
+//! a second survey under the lock still finds the same receivers.
 //!
 //! What a mount namespace of another user namespace gets, in its first copy or
 //! by propagation, is locked (`lock_mnt_tree`, [`mnt_flags::LOCKED`]): the
@@ -37,27 +39,34 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, Write};
+use narf_lib::mutex::{SharedMutex, SharedMutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{
     alloc_mount_id, attach_child_dentry, attach_index, build_bind_fs, build_clone_fs,
-    covering_index, mnt_flags, mount_covers_path, mount_module_pins, move_mount_tree,
-    note_mnt_flags, notify_mount_change, path_is_proper_descendant, pathwalk, sb_flags,
-    super_active, super_owner, Dentry, FsError, FsInstance, MntPropagation, Mount, MountNamespace,
-    MountPoint, Placement, VfsRegistry, PRIVATE_MOUNT_NS, REGISTRY,
+    covering_index, is_same_on_top, mnt_flags, mount_covers_path, mount_module_pins,
+    move_mount_tree, note_mnt_flags, notify_mount_change, path_is_proper_descendant, pathwalk,
+    private_mount_namespaces, sb_flags, super_active, super_owner, Dentry, FsError, FsInstance,
+    MntPropagation, Mount, MountNamespace, MountPoint, Placement, VfsRegistry, REGISTRY,
 };
 
 /// `namespace_sem`: serialises changes to mount topology and propagation
 /// across every mount table. Taken before a table's own lock. Nothing that
-/// can wait runs under it.
-pub(crate) static TOPOLOGY: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+/// waits for a filesystem runs under it.
+static TOPOLOGY: SharedMutex<()> = SharedMutex::new(());
+
+/// `namespace_lock`: it sleeps while another has it.
+#[track_caller]
+pub(crate) fn topology() -> SharedMutexGuard<'static, ()> {
+    crate::sync_wait::lock_sleeping(&TOPOLOGY)
+}
 
 /// `mnt_group_ida`. Ids start at 1: 0 is "in no group".
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
@@ -737,7 +746,7 @@ fn tables(own: &VfsRegistry) -> Vec<Table> {
     if !core::ptr::eq(own, &REGISTRY) {
         all.push(Table::Global);
     }
-    for ns in PRIVATE_MOUNT_NS.lock().iter().filter_map(Weak::upgrade) {
+    for ns in private_mount_namespaces() {
         // `own`'s namespace is held by the caller, so this is not its last
         // reference.
         if !core::ptr::eq(ns.store(), own) {
@@ -783,7 +792,7 @@ struct Receiver {
     spared: bool,
 }
 
-/// What an attach found under [`TOPOLOGY`].
+/// What an attach found under [`topology`].
 struct Survey {
     tables: Vec<Table>,
     /// `dest_mnt`.
@@ -968,7 +977,7 @@ impl Survey {
                 .filter(|receiver| receiver.table == index)
                 .map(|receiver| (receiver.mount, receiver))
                 .collect();
-            let mut mounts = registry.inner.lock();
+            let mut mounts = registry.table();
             for mount in mounts.iter_mut() {
                 let Some(receiver) = receivers.get(&mount.id) else {
                     continue;
@@ -1196,11 +1205,11 @@ fn remove_cut(
 }
 
 impl VfsRegistry {
-    /// What attaching a tree at `path` reaches. Called under [`TOPOLOGY`].
+    /// What attaching a tree at `path` reaches. Called under [`topology`].
     fn survey(&self, path: &str, graft: Graft<'_>) -> Result<Survey, FsError> {
         let mut moving = Vec::new();
         let (parent, site) = {
-            let mounts = self.inner.lock();
+            let mounts = self.table();
             let covers = |mount: &Mount| mount_covers_path(&mount.path, path);
             let parent = match graft {
                 Graft::New {
@@ -1271,13 +1280,13 @@ impl VfsRegistry {
         };
         let max = usize::try_from(crate::procfs::sys_fs::mount_max()).unwrap_or(usize::MAX);
         let Some(site) = &survey.site else {
-            survey.full = attached != 0 && self.inner.lock().len().saturating_add(attached) > max;
+            survey.full = attached != 0 && self.table().len().saturating_add(attached) > max;
             return Ok(survey);
         };
         let mut reached = Reached::from(site.group);
         survey.tables = tables(self);
         for (table, entry) in survey.tables.iter().enumerate() {
-            let mounts = entry.registry(self).inner.lock();
+            let mounts = entry.registry(self).table();
             let latest: BTreeMap<&str, usize> = (mounts.iter().enumerate())
                 .map(|(index, mount)| (mount.path.as_str(), index))
                 .collect();
@@ -1321,7 +1330,8 @@ impl VfsRegistry {
 
     /// `attach_recursive_mnt` of a new tree: attach `tree`, root first, at
     /// `path` and, when the mount there is shared, a copy of it at the same
-    /// place in every mount that receives from it.
+    /// place in every mount that receives from it. `Busy` for [`Placement::New`] where
+    /// the same superblock is on top.
     pub(crate) fn attach_new_tree(
         &self,
         path: &str,
@@ -1336,11 +1346,14 @@ impl VfsRegistry {
         };
         // Before anything is made for it: most refusals are settled here.
         let mut plan = {
-            let _topology = TOPOLOGY.lock();
+            let _topology = topology();
             self.survey(path, graft)?
         };
         if plan.full {
             return Err(FsError::NoSpace);
+        }
+        if !narf_memory::kmem::charge_first(tree.len() as u64 * Mount::BYTES) {
+            return Err(FsError::OutOfMemory);
         }
         let paths: Vec<String> = tree.iter().map(|mount| mount.path.clone()).collect();
         let parents = parents(paths.iter().map(String::as_str));
@@ -1388,6 +1401,7 @@ impl VfsRegistry {
                 devname: node.devname,
                 module_pins,
                 active,
+                _memory: Mount::charge(),
             });
         }
         let (handle, superblock) = source
@@ -1405,8 +1419,16 @@ impl VfsRegistry {
             }
             let states = plan.states(source.iter().map(|mount| &mount.propagation));
             let mut copies = plan.copies(&source.iter().collect::<Vec<_>>(), &paths, &states);
-            let topology = TOPOLOGY.lock();
+            let topology = topology();
             let now = self.survey(path, graft)?;
+            // Both locks go before what was made for the tree does.
+            let is_same = placement == Placement::New
+                && source
+                    .first()
+                    .is_some_and(|mount| is_same_on_top(&self.table(), path, mount.fs.as_ref()));
+            if is_same {
+                return Err(FsError::Busy);
+            }
             if now.full || (surveys < SURVEYS && !now.matches(&plan)) {
                 drop(topology);
                 plan = now;
@@ -1417,7 +1439,7 @@ impl VfsRegistry {
                 note_mnt_flags(mount.flags());
             }
             {
-                let mut mounts = self.inner.lock();
+                let mut mounts = self.table();
                 let slot = attach_index(&mounts, path, placement);
                 let above = slot + source.len();
                 for (offset, mount) in source.drain(..).enumerate() {
@@ -1445,7 +1467,7 @@ impl VfsRegistry {
         let target = trim_path(target);
         let graft = Graft::Move(source);
         let mut plan = {
-            let _topology = TOPOLOGY.lock();
+            let _topology = topology();
             self.survey(target, graft)?
         };
         let mut displaced: Vec<Arc<Dentry>> = Vec::new();
@@ -1466,7 +1488,7 @@ impl VfsRegistry {
             let states = plan.states(plan.moving.iter().map(|(_, m)| &m.propagation));
             let tree: Vec<&Mount> = plan.moving.iter().map(|(_, mount)| mount).collect();
             let mut copies = plan.copies(&tree, &paths, &states);
-            let topology = TOPOLOGY.lock();
+            let topology = topology();
             let now = self.survey(target, graft)?;
             if now.full || (surveys < SURVEYS && !now.matches(&plan)) {
                 drop(topology);
@@ -1474,7 +1496,7 @@ impl VfsRegistry {
                 continue;
             }
             {
-                let mut mounts = self.inner.lock();
+                let mut mounts = self.table();
                 let source_mountpoint = mounts
                     .iter()
                     .rfind(|m| m.path == source)
@@ -1519,11 +1541,11 @@ impl VfsRegistry {
 
     /// For each mount table, the entries unmounting the topmost mount at
     /// `path` takes — with `whole`, everything below it too. `InvalidData` if
-    /// that mount is locked. Called under [`TOPOLOGY`], and the indices hold
+    /// that mount is locked. Called under [`topology`], and the indices hold
     /// only while it is.
     fn cut(&self, path: &str, whole: bool) -> Result<Vec<(Table, Vec<usize>)>, FsError> {
         let (victims, sites) = {
-            let mounts = self.inner.lock();
+            let mounts = self.table();
             let top = mounts
                 .iter()
                 .rposition(|m| m.path == path)
@@ -1557,7 +1579,7 @@ impl VfsRegistry {
                     Table::Own => &victims,
                     _ => &[],
                 };
-                let cut = propagated_cut(&table.registry(self).inner.lock(), victims, &sites);
+                let cut = propagated_cut(&table.registry(self).table(), victims, &sites);
                 (table, cut)
             })
             .collect())
@@ -1570,14 +1592,14 @@ impl VfsRegistry {
         let mut gone: Vec<Mount> = Vec::new();
         let mut vacated: Vec<Arc<Dentry>> = Vec::new();
         let mut displaced: Vec<Arc<Dentry>> = Vec::new();
-        let topology = TOPOLOGY.lock();
+        let topology = topology();
         let cuts = self.cut(path, whole)?;
         for (table, cut) in &cuts {
             if cut.is_empty() {
                 continue;
             }
             let registry = table.registry(self);
-            let mut mounts = registry.inner.lock();
+            let mut mounts = registry.table();
             let mut removed = remove_cut(&mut mounts, cut, &mut displaced);
             let left: BTreeSet<&str> = mounts.iter().map(|mount| mount.path.as_str()).collect();
             for mount in &mut removed {
@@ -1627,12 +1649,12 @@ impl VfsRegistry {
     /// one: what `propagate_mount_busy` asks about before a plain unmount.
     pub fn propagated_unmounts(&self, path: &str) -> Vec<PropagatedMount> {
         let mut found = Vec::new();
-        let topology = TOPOLOGY.lock();
+        let topology = topology();
         let Ok(cuts) = self.cut(path, false) else {
             return found;
         };
         for (table, cut) in &cuts {
-            let mounts = table.registry(self).inner.lock();
+            let mounts = table.registry(self).table();
             let own = matches!(table, Table::Own);
             let top = mounts.iter().rposition(|m| m.path == path);
             for &index in cut {
@@ -1659,8 +1681,8 @@ impl VfsRegistry {
     /// `path` and, when `recursive`, of every mount below it. Returns `false`
     /// when nothing is mounted at `path`.
     pub fn change_propagation_at(&self, path: &str, prop: MntPropagation, recursive: bool) -> bool {
-        let topology = TOPOLOGY.lock();
-        let mut mounts = self.inner.lock();
+        let topology = topology();
+        let mut mounts = self.table();
         let Some(top) = mounted_at(&mounts, path) else {
             return false;
         };
@@ -1672,6 +1694,7 @@ impl VfsRegistry {
         for index in affected {
             mounts[index].propagation.change(prop);
         }
+        self.publish_lookup_locked(&mounts);
         drop(mounts);
         drop(topology);
         self.mountinfo_generation.fetch_add(1, Ordering::AcqRel);
@@ -1684,8 +1707,8 @@ impl VfsRegistry {
     /// one at `from`. Both must be mounts of one superblock, and `from`'s
     /// root must contain `to`'s.
     pub fn share_group(&self, from: &str, to: &str) -> Result<(), FsError> {
-        let topology = TOPOLOGY.lock();
-        let mut mounts = self.inner.lock();
+        let topology = topology();
+        let mut mounts = self.table();
         let at = |path: &str| mounted_at(&mounts, path).ok_or(FsError::InvalidData);
         let (from, to) = (at(from)?, at(to)?);
         let state = mounts[from].propagation.copied();
@@ -1702,6 +1725,7 @@ impl VfsRegistry {
             left_out: core::mem::take(&mut mounts[to].propagation.left_out),
             ..state
         };
+        self.publish_lookup_locked(&mounts);
         drop(mounts);
         drop(topology);
         self.mountinfo_generation.fetch_add(1, Ordering::AcqRel);
@@ -1720,8 +1744,8 @@ impl VfsRegistry {
         recursive: bool,
         purpose: CloneFor,
     ) -> Result<Vec<TreeMount>, FsError> {
-        let topology = TOPOLOGY.lock();
-        let mounts = self.inner.lock();
+        let topology = topology();
+        let mounts = self.table();
         let source = covering_index(&mounts, path).ok_or(FsError::NotFound)?;
         let refused =
             |mount: &Mount| purpose != CloneFor::Walk && mount.propagation.is_unbindable();
@@ -1776,7 +1800,7 @@ impl VfsRegistry {
     /// was on it went with it.
     pub fn has_locked_children(&self, id: u64, path: &str) -> bool {
         let path = trim_path(path);
-        let mounts = self.inner.lock();
+        let mounts = self.table();
         let Some(on) = mounts.iter().position(|mount| mount.id == id) else {
             return true;
         };
@@ -1796,10 +1820,10 @@ impl VfsRegistry {
     /// table on Linux.
     pub fn leave_outside(&self, root: &str) {
         let root = trim_path(root);
-        let mounts = self.inner.lock();
+        let mounts = self.table();
         // A directory that nothing is mounted on is no root of a namespace.
         if mounts.iter().any(|mount| mount.path == root) {
-            *self.root.lock() = crate::tcb_map::ArenaString::copy_from_str(root);
+            self.set_namespace_root(Some(root));
         }
         for mount in mounts.iter() {
             let mark = match below(&mount.path, root) {
@@ -1822,7 +1846,7 @@ impl VfsRegistry {
     /// LINUX-GAP: the access time policy is not compared. The kernel's own
     /// mounts of proc and sysfs have none, unlike those systemd makes.
     pub fn already_visible(&self, fs_type: &str, flags: u64) -> Option<u64> {
-        let mounts = self.inner.lock();
+        let mounts = self.table();
         // Which mounts have something locked in place over a part of them.
         let mut covered = alloc::vec![false; mounts.len()];
         for (mount, parent) in mounts.iter().zip(table_parents(&mounts)) {
@@ -1852,7 +1876,7 @@ impl VfsRegistry {
     /// one `put_old` is on, nor the parent of the new root, nor the parent of
     /// the old one may be shared, and the new root may not be locked.
     pub fn pivot_is_refused(&self, old_root: &str, new_root: &str, put_old: &str) -> bool {
-        let mounts = self.inner.lock();
+        let mounts = self.table();
         let shared = |index: Option<usize>| index.is_some_and(|i| mounts[i].is_shared());
         let parent_of = |path: &str| {
             covering_index(&mounts, path).and_then(|index| parent_index(&mounts, index))

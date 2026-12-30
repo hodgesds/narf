@@ -29,7 +29,7 @@ pub use mempolicy::{ set_active, alloc_frame_policied, Mempolicy, /* MPOL_* */ }
 `memory/src/heap_backend.rs:37`
 
 ```rust
-pub trait HeapBackend: Any + Send + Sync {
+pub trait HeapBackend: Send + Sync + 'static {
     fn name(&self) -> &'static str;                              // required
     unsafe fn alloc(&self, layout: Layout) -> *mut u8;          // required
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout);     // required
@@ -108,35 +108,13 @@ pub fn install_pager<P: Pager>(cap: &Cap<PagerAuthority, Grant>, p: P)
 Cap marker: `PagerAuthority` (`pager.rs:155`, `KIND = CapKind::Pager`).
 In-tree impls: `NoopPager` (`:169`, default) and `ZpoolPager` (`:214`, a
 compression-backed pager — today `page_out` returns `Err(NoBacking)` pending
-a later wave). The reclaim loop calls the installed pager via
-`pager::page_out_via_installed()` (`reclaim.rs:645`).
+a later wave). Reclaim does not use it: pages of programs go to the swap areas
+(`swap.rs`), pages of files back to their filesystems.
 
 This is the seam to implement a custom swap device (disk, network, remote
 memory): implement `Pager`, `install_pager(cap, MyPager)`.
 
-## Seam 4 — reclaim callbacks (`ReclaimFn`) ✅ pluggable (fn-ptr protocol)
-
-Not a trait — a **function-pointer protocol**. The reclaim loop asks each
-registered page's owner to free it:
-
-```rust
-// memory/src/reclaim.rs:153
-pub type ReclaimFn = fn(phys: PhysAddr) -> ReclaimOutcome;
-
-// memory/src/reclaim.rs:110
-pub enum ReclaimOutcome { Freed, Dirty, Locked, DeferToPager }
-
-// memory/src/reclaim.rs:368
-pub fn register_page(entry: PageEntry) -> PageHandle;
-```
-
-You supply a plain `fn` pointer (`Copy`, lives in `.rodata` — no `Box`, no
-capture) as part of the `PageEntry` you register. When the reclaimer targets
-your page it calls your `ReclaimFn`; return `Freed`, `Dirty`, `Locked`, or
-`DeferToPager`. Inspect `PageEntry`'s fields in `reclaim.rs` to see exactly
-what you register.
-
-## Seam 5 — memory policy (`Mempolicy`) ⚠️ value, not trait
+## Seam 4 — memory policy (`Mempolicy`) ⚠️ value, not trait
 
 `memory/src/mempolicy.rs:67`
 
@@ -211,7 +189,6 @@ impl Pager for MyDiskPager {
 | Heap backend | `HeapBackend` (`heap_backend.rs:37`) | `install_heap_backend` (`:176`) | ✅ (must be `static`) |
 | Frame allocator | `FrameAlloc` (`frame.rs:1049`) | `install_frame_alloc` (`:1193`) | ✅ single-frame ops only |
 | Pager / swap | `Pager` (`pager.rs:118`) | `install_pager` (`:254`) | ✅ |
-| Reclaim callback | `ReclaimFn` fn-ptr (`reclaim.rs:153`) | `register_page` (`:368`) | ✅ per-page |
 | Memory policy | `Mempolicy` value (`mempolicy.rs:67`) | `set_active` (`:94`) | ⚠️ value only; new modes edit core |
 | Buddy allocator | `BuddyZone` (`buddy.rs:285`) | — | ❌ use `FrameAlloc` instead |
 | Zpool / compress | concrete (`zpool.rs:75`) | — | ❌ codec fixed; use `Pager` |

@@ -15,7 +15,6 @@
 //! that is whoever has the device open, the receivers, and the set-up itself
 //! when netlink made it.
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -25,7 +24,7 @@ use narf_filesystem::killable::interruptible;
 use narf_filesystem::stream_socket::KeptSocket;
 use narf_filesystem::{devfs_block, stream_socket, FileOps, FsError};
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::disk::Disk;
 use crate::proto::{Reply, FLAG_CAN_MULTI_CONN, REPLY_LEN, REQUEST_LEN};
@@ -90,16 +89,16 @@ impl core::fmt::Debug for Device {
 }
 
 /// `nbd_index_idr`, by number.
-static DEVICES: IrqSafeSpinLock<Vec<Arc<Device>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<Device>>> = SharedRegistryLock::new(Vec::new());
 /// Names, which outlive their devices.
-static NAMES: IrqSafeSpinLock<Vec<(u32, &'static str)>> = IrqSafeSpinLock::new(Vec::new());
+static NAMES: SharedRegistryLock<Vec<(u32, &'static str)>> = SharedRegistryLock::new(Vec::new());
 
 fn name_of(index: u32) -> &'static str {
     let mut names = NAMES.lock();
     if let Some((_, name)) = names.iter().find(|(i, _)| *i == index) {
         return name;
     }
-    let name = Box::leak(format!("nbd{index}").into_boxed_str());
+    let name = narf_lib::shared_alloc::shared_static_str(&format!("nbd{index}"));
     names.push((index, name));
     name
 }
@@ -178,7 +177,7 @@ fn add(index: Option<u32>) -> Result<Arc<Device>, FsError> {
             .find(|&index| !taken(index))
             .ok_or(FsError::NoSpace)?,
     };
-    let device = Arc::new(Device {
+    let device = narf_lib::sync::shared_arc(Device {
         index,
         name: name_of(index),
         state: IrqSafeSpinLock::new(DeviceState {
@@ -660,8 +659,17 @@ impl Device {
     fn serve(self: &Arc<Self>, config: &Arc<Config>, session: Session) {
         self.state.lock().refs += 1;
         let session = Arc::new(session);
-        narf_scheduler::spawn(send(config.clone(), session.clone()));
-        narf_scheduler::spawn(receive(self.clone(), config.clone(), session));
+        // Memory may be free only once a request has gone out and its answer is in
+        // (`memalloc_noreclaim_save` in `__sock_xmit`).
+        let spared = narf_memory::context::AllocFlags::MEMALLOC;
+        narf_scheduler::spawn(narf_memory::context::scoped(
+            spared,
+            send(config.clone(), session.clone()),
+        ));
+        narf_scheduler::spawn(narf_memory::context::scoped(
+            spared,
+            receive(self.clone(), config.clone(), session),
+        ));
     }
 
     /// `nbd_disconnect`: tell the server.

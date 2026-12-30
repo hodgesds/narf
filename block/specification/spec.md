@@ -109,7 +109,8 @@ Two more methods are for devices that keep their data in memory, like zram.
 (Linux `swap_slot_free_notify`); it is called with interrupts off and must not
 sleep, allocate or start I/O. `is_ram_backed()` says that no write to the device
 reaches a disk, so `PolicyGuard` and `write_allowed` let it be written under
-every `narf.disks=` policy. A device on top of another one must not claim that.
+every `narf.disks=` policy, and that swap reads nothing ahead from it. A device on
+top of another one must not claim that.
 `PolicyGuard` forwards both.
 
 ### 3.2 Request / completion
@@ -306,6 +307,8 @@ roots included. The block layer charges nobody for a write, because writeback
 is rarely done by the task that wrote: the page cache calls
 `stats::account_write(bytes)` for the task that dirties a page, and a writer
 without a page cache (FAT, exFAT, Minix, a block device node) calls it itself.
+`stats::paged_kb()` has the KiB of all reads and writes submitted since boot, each
+once (`pgpgin` and `pgpgout` of `/proc/vmstat`).
 The accumulator also carries `cancelled_write_bytes`, charged by the page
 cache when the truncating task drops a still-dirty folio before writeback (see
 the filesystem spec).
@@ -652,9 +655,8 @@ LUKS authentication: neither encrypted-root designation nor
 manager must use ordinary block registration and enforce caller permission,
 mapping read-only state, discard opt-in, and table lifetime separately.
 `from_dm_crypt_hex(inner, hex, params)` accepts the fault-contained kernel copy
-of a Linux table key. Decoding, key copying, cryptographic use and destruction
-enter KEYS using paired logical and hardware domain scopes, with preemption
-disabled; backing metadata queries and I/O remain in the caller's domain.
+of a Linux table key. The key is stored, used and destroyed in KEYS, using
+paired logical and hardware domain scopes, with preemption disabled; backing metadata queries and I/O remain in the caller's domain.
 The scopes restore caller state on success and error and never cross await.
 
 `dm_crypt::crypt_ctr(params, len_sectors, lookup)` constructs a target from a
@@ -808,6 +810,7 @@ pub struct BlkCryptoKey;                         // zeroized; identity = id()
 impl BlkCryptoKey {
     pub fn new(bytes, key_type, mode, dun_bytes, data_unit_size, flags)
         -> Result<Self, BlkCryptoError>;         // blk_crypto_init_key rules
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R; // f runs in KEYS
 }
 pub struct BioCryptContext { pub key: Arc<BlkCryptoKey>, pub dun: [u64; 4] }
 pub struct InlineCrypt { pub slot: Option<u32>, pub key, pub dun }
@@ -844,6 +847,11 @@ pub mod model;   // ModelEngine / ModelInlineDevice: a register-level model
 `BlockDeviceSync` carries `crypto_profile()` and `inline_crypt_io(write,
 lba, n, data, &InlineCrypt)` (defaults: none / refuse); `SyncBlock` and
 `PartitionBlockDevice` forward both (a partition shares its disk's profile).
+A key is shared by every domain that submits with it, so the object is shared
+memory and the bytes are in KEYS: `with_bytes`, for a driver that programs a
+keyslot, runs its closure there. The closure reaches shared memory and device
+registers, not the memory of another domain, and must not sleep. The fallback's
+keyed transform is used, wiped and freed in KEYS as well.
 The fallback en/decrypts each data unit with the mode's crypto API algorithm
 under the IV of its DUN (little-endian words), into a bounce buffer for a
 write and in place for a read; it takes raw keys only, so a hardware-wrapped
@@ -958,6 +966,9 @@ its own and stripes are not read in parallel.
   user side does not need to issue cancel explicitly; the scheduler
   notices the dropped wake-target and propagates. This closes the
   DMA-buffer UAF hazard at the layer where it can be enforced.
+- What the block layer and a driver allocate for a request starts no I/O to be had
+  (`GFP_NOIO`): `SyncBlock` puts a `NO_IO` scope around each call of the device and each
+  poll of a request's future. The memory could otherwise wait for the very device.
 
 ## 5. Architecture notes
 

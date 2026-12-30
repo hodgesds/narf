@@ -92,9 +92,14 @@ pub(crate) struct Mark {
     pub(crate) _held: Option<Holding>,
     /// `FSNOTIFY_MARK_FLAG_ATTACHED`.
     pub(crate) attached: AtomicBool,
+    /// `inotify_inode_mark_cachep`, `fanotify_mark_cache`: the memory cgroup of the task
+    /// that made it, which has room for [`Mark::BYTES`] before it takes a lock.
+    pub(crate) _memory: narf_memory::KernelCharge,
 }
 
 impl Mark {
+    pub(crate) const BYTES: u64 = size_of::<Self>() as u64;
+
     pub(crate) fn mask(&self) -> u32 {
         self.mask.load(Ordering::Acquire)
     }
@@ -406,8 +411,11 @@ pub(crate) fn take_marks(object: &Object) {
 pub(crate) fn marked(is_one: impl Fn(&Object) -> bool) -> Vec<Object> {
     let mut found = Vec::new();
     for shard in &TABLE {
-        let table = shard.0.lock();
-        found.extend(table.keys().filter(|object| is_one(object)).copied());
+        found.extend(narf_lib::sync::snapshot_pre_reserved(
+            || shard.0.lock(),
+            |table| table.keys().filter(|object| is_one(object)).count(),
+            |table, out| out.extend(table.keys().filter(|object| is_one(object)).copied()),
+        ));
     }
     found
 }

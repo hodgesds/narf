@@ -111,6 +111,11 @@ impl RingPsock {
         }
     }
 
+    /// Whether the writing end has sent its FIN, or either end an RST.
+    pub(super) fn fin(&self) -> bool {
+        self.fin.load(Ordering::SeqCst)
+    }
+
     /// The psock that takes the bytes written into this ring, if any.
     fn rx_psock(&self) -> Option<Arc<Psock>> {
         if !self.hooked.load(Ordering::Acquire) {
@@ -446,7 +451,7 @@ impl PsockSocket for SocketFile {
         let Some((rx, _)) = self.loopback_rings() else {
             return narf_net::tcp_bpf::ingress(self.kernel_tcb_id()?, data);
         };
-        let Ok(n) = rx.write(data) else {
+        let Ok(n) = rx.write_judged(data) else {
             // sk_psock_backlog: -EAGAIN, again a jiffy later. No reader comes
             // to an empty ring.
             if let Some(psock) = self.psock() {
@@ -470,7 +475,7 @@ impl PsockSocket for SocketFile {
 
     fn psock_meta(&self) -> SkMeta {
         let mut m = SkMeta {
-            family: u32::from(self.family()),
+            family: u32::from(self.domain),
             ..SkMeta::default()
         };
         let wired = match &*self.state.lock() {

@@ -10,21 +10,27 @@
 //! `VM_MERGEABLE` regions `pages_to_scan` pages at a time and, as Linux's
 //! `cmp_and_merge_page` does:
 //!
-//! 1. looks the page up in the stable tree, the set of KSM pages, and maps
-//!    the KSM page in its place when the bytes match;
-//! 2. otherwise, once its checksum has held still for a whole scan, looks
-//!    it up in the unstable tree, this scan's set of candidate pages, and
-//!    merges the pair into a new KSM page on a match;
-//! 3. otherwise inserts it into the unstable tree.
+//! 1. leaves a page alone until its checksum has held still for a whole scan;
+//! 2. looks it up in the stable tree, the set of KSM pages, and maps the KSM
+//!    page in its place when the bytes match;
+//! 3. otherwise looks it up in the unstable tree, this scan's set of
+//!    candidate pages, and merges the pair into a new KSM page on a match;
+//! 4. otherwise inserts it into the unstable tree.
 //!
 //! A KSM page is write-protected in every mapping; a write breaks the
-//! sharing with a private copy (the ordinary COW split, see
-//! `address_space::ksm_vm`). The stable tree holds one frame reference per
-//! KSM page, so a KSM page is never written in place.
+//! sharing with a private copy, also when only one mapping is left
+//! (`cow::sharers`, `address_space::ksm_vm`).
+//!
+//! The stable tree has no reference to its pages ([`crate::ksm_pages`]). A
+//! page goes with its last mapping, by a write, an exit, or reclaim, which
+//! swaps it out for all who have it at once (`address_space::swap_shared`).
+//! ksmd finds its node stale later and drops it. A page that comes back from
+//! swap is no KSM page any more ([`needs_copy`]).
 //!
 //! Linux keeps both trees ordered by page contents; here pages are found by
 //! a keyed 64-bit hash of the contents, and every match is confirmed by
-//! comparing the bytes, so the merges are the same.
+//! comparing the bytes, so the merges are the same. With
+//! `merge_across_nodes` off the memory node is part of the key.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -33,11 +39,16 @@ use core::ops::Bound::{Excluded, Unbounded};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbSet;
 
 use crate::address_space::{ksm_compatible, AddressSpace, KsmCursor, RegionPerms};
-use crate::frame::{free_frame, PhysFrame};
+use crate::frame::{cow, free_frame, node_for_phys, PhysFrame};
+use crate::ksm_pages::{self, Got, NodeId};
+use crate::region_backing::AnonPlace;
+use crate::swap_cache::CachedPage;
 use crate::PhysAddr;
+
+pub use crate::ksm_pages::is_merged;
 
 pub const KSM_RUN_STOP: u32 = 0;
 pub const KSM_RUN_MERGE: u32 = 1;
@@ -59,9 +70,9 @@ static MAX_PAGE_SHARING: AtomicI32 = AtomicI32::new(256);
 static ADVISOR_SCAN_TIME: AtomicBool = AtomicBool::new(false);
 /// `ksm_thread_sleep_millisecs`.
 pub static SLEEP_MILLISECS: AtomicU32 = AtomicU32::new(20);
-/// `ksm_stable_node_chains_prune_millisecs`. A stable node is dropped as
-/// soon as its last mapping goes, so there are no stale chain entries for
-/// a periodic prune to collect; the value is kept for the interface.
+/// `ksm_stable_node_chains_prune_millisecs`: how often a search goes through
+/// all pages of a chain, drops those that are gone and takes the one that most
+/// have, and not just the first that has room.
 pub static PRUNE_MILLISECS: AtomicU32 = AtomicU32::new(2000);
 /// `ksm_use_zero_pages`.
 pub static USE_ZERO_PAGES: AtomicBool = AtomicBool::new(false);
@@ -76,27 +87,14 @@ pub static ADVISOR_TARGET_SCAN_TIME: AtomicU64 = AtomicU64::new(200);
 
 /// Address spaces with `MMF_VM_MERGE_ANY`, by identity. A leaf lock: the
 /// mmap path consults it with the region transaction held.
-static MERGE_ANY: IrqSafeSpinLock<TcbVec<u64>> = IrqSafeSpinLock::new(TcbVec::new());
+static MERGE_ANY: IrqSafeSpinLock<TcbSet<u64>> = IrqSafeSpinLock::new(TcbSet::new());
 
 fn merge_any_insert(id: u64) -> bool {
-    let mut set = MERGE_ANY.lock();
-    if set.contains(&id) {
-        false
-    } else {
-        set.push(id);
-        true
-    }
+    MERGE_ANY.lock().insert(id)
 }
 
 fn merge_any_remove(id: u64) -> bool {
-    let mut set = MERGE_ANY.lock();
-    match set.iter().position(|&x| x == id) {
-        Some(at) => {
-            set.remove(at);
-            true
-        }
-        None => false,
-    }
+    MERGE_ANY.lock().remove(&id)
 }
 static MERGE_ANY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -114,18 +112,17 @@ pub enum KsmError {
 enum ItemState {
     /// Tracked, in no tree.
     Volatile,
-    /// In the unstable tree (inserted under the hash `Item::checksum`).
+    /// In the unstable tree (inserted under `Item::nid` and `Item::checksum`).
     Unstable,
-    /// Mapped to the KSM page at this frame.
-    Stable(u64),
-    /// Mapped to the KSM zero page (`use_zero_pages`).
-    Zero,
+    /// Mapped to the KSM page of this node.
+    Stable(NodeId),
 }
 
 /// `struct ksm_rmap_item`.
 #[derive(Copy, Clone, Debug)]
 struct Item {
     checksum: u64,
+    nid: u8,
     age: u8,
     remaining_skips: u8,
     state: ItemState,
@@ -133,6 +130,7 @@ struct Item {
 
 const NEW_ITEM: Item = Item {
     checksum: 0,
+    nid: 0,
     age: 0,
     remaining_skips: 0,
     state: ItemState::Volatile,
@@ -142,12 +140,41 @@ const NEW_ITEM: Item = Item {
 struct Slot {
     aspace: Weak<AddressSpace>,
     items: BTreeMap<u64, Item>,
+    /// The scan that was under way when it came. That one leaves it out, "to
+    /// let the area settle down a little" (`__ksm_enter`).
+    came_during: Option<u64>,
 }
 
-/// `struct ksm_stable_node`: the mappings known to share the page.
+/// `get_kpfn_nid` and the contents: where a page is in either tree.
+type Key = (u8, u64);
+
+/// `struct ksm_stable_node`: the mappings known to share the page. Which page
+/// that is, [`ksm_pages`] knows.
 struct Node {
-    hash: u64,
+    key: Key,
+    /// It is in the tree. If not, its page moved to another memory node, whose
+    /// tree it goes to when ksmd meets the page again (`migrate_nodes`).
+    placed: bool,
     sharers: Vec<(u64, u64)>,
+}
+
+/// The KSM pages with the same contents: more than one where so many mappings
+/// have them that one page has no room for all (`max_page_sharing`).
+#[derive(Default)]
+struct Chain {
+    nodes: Vec<NodeId>,
+    /// `chain_prune_time`.
+    pruned_ns: u64,
+}
+
+/// What a look into the stable tree gave (`stable_tree_search`).
+enum Found {
+    /// A page with these contents and room for one mapping more. The caller has a
+    /// reference to it.
+    Page(NodeId, PhysAddr),
+    /// Reclaim or migration is at work on the page.
+    Busy,
+    Nothing,
 }
 
 /// `struct advisor_ctx`.
@@ -173,19 +200,61 @@ struct State {
     /// `ksm_scan`: (slot, next address), `None` between scans.
     cursor: Option<(u64, u64)>,
     seqnr: u64,
-    stable: BTreeMap<u64, Node>,
-    by_hash: BTreeMap<u64, Vec<u64>>,
-    unstable: BTreeMap<u64, Vec<(u64, u64)>>,
-    zero_frame: u64,
+    nodes: BTreeMap<NodeId, Node>,
+    stable: BTreeMap<Key, Chain>,
+    unstable: BTreeMap<Key, Vec<(u64, u64)>>,
+    /// The node to look at next for whether its page is gone.
+    prune_from: NodeId,
+    now_ns: u64,
     rmap_items: u64,
     pages_shared: u64,
     pages_sharing: u64,
     pages_unshared: u64,
     pages_scanned: u64,
     pages_skipped: u64,
-    zero_pages: u64,
     advisor: AdvisorCtx,
     cpu_ns: u64,
+}
+
+/// The page of `use_zero_pages`, once there is one. It stays, and KSM has a
+/// reference to it.
+static ZERO_PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `phys` is the zero page that KSM maps (`is_ksm_zero_pte`).
+pub(crate) fn is_zero_page(phys: PhysAddr) -> bool {
+    let zero = ZERO_PAGE.load(Ordering::Acquire);
+    zero != 0 && zero == phys.raw()
+}
+
+/// The mappings of it (`ksm_zero_pages`), by their references: one that a fork child has
+/// not touched is not in the reverse map.
+fn zero_pages() -> u64 {
+    match ZERO_PAGE.load(Ordering::Acquire) {
+        0 => 0,
+        // One is that of KSM.
+        zero => u64::from(cow::count(PhysAddr::new(zero)).saturating_sub(1)),
+    }
+}
+
+/// Those of one address space (`mm->ksm_zero_pages`).
+fn zero_pages_of(aspace: &AddressSpace) -> u64 {
+    if ZERO_PAGE.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    aspace.ksm_count_pages(is_zero_page)
+}
+
+/// The zero page. The caller is ksmd.
+fn zero_page() -> Option<PhysAddr> {
+    let known = ZERO_PAGE.load(Ordering::Acquire);
+    if known != 0 {
+        return Some(PhysAddr::new(known));
+    }
+    let frame = crate::frame::alloc_frame().ok()?.start_address();
+    // SAFETY: a fresh frame no one else maps yet.
+    unsafe { core::ptr::write_bytes(frame.kernel_mut_ptr::<u8>(), 0, 4096) };
+    ZERO_PAGE.store(frame.raw(), Ordering::Release);
+    Some(frame)
 }
 
 static STATE: IrqSafeSpinLock<Option<State>> = IrqSafeSpinLock::new(None);
@@ -279,7 +348,7 @@ fn merge_with_ksm_page(aspace: &AddressSpace, va: u64, page: PhysAddr, kpage: Ph
 
 /// `try_to_merge_two_pages`: turn `p` into a KSM page in place, then map it
 /// at `va2` in place of `q`. On success the write-protect reference on `p`
-/// is the stable tree's.
+/// is the caller's, who lets go of it once the page has its node.
 fn merge_two_pages(
     aspace: &AddressSpace,
     va: u64,
@@ -336,19 +405,119 @@ impl State {
         }
     }
 
-    fn is_ksm_frame(&self, p: PhysAddr) -> bool {
-        self.stable.contains_key(&p.raw()) || (self.zero_frame != 0 && self.zero_frame == p.raw())
+    /// `get_kpfn_nid`: the tree that the page at `phys` belongs in.
+    fn tree_of(phys: PhysAddr) -> u8 {
+        if merge_across_nodes() != 0 {
+            0
+        } else {
+            node_for_phys(phys.raw()) as u8
+        }
     }
 
-    fn drop_node(&mut self, k: u64) {
-        if let Some(node) = self.stable.remove(&k) {
-            if let Some(v) = self.by_hash.get_mut(&node.hash) {
-                v.retain(|&x| x != k);
-                if v.is_empty() {
-                    self.by_hash.remove(&node.hash);
+    /// Put the node into the tree under `key`, beside others with the same
+    /// contents (`stable_node_chain_add_dup`).
+    fn place(&mut self, id: NodeId, key: Key) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        node.key = key;
+        node.placed = true;
+        let chain = self.stable.entry(key).or_default();
+        chain.nodes.insert(0, id);
+        if chain.nodes.len() == 2 {
+            chain.pruned_ns = self.now_ns;
+        }
+    }
+
+    /// Take it out of the tree (`stable_node_dup_del`).
+    fn unplace(&mut self, id: NodeId) {
+        let Some(node) = self.nodes.get_mut(&id).filter(|node| node.placed) else {
+            return;
+        };
+        node.placed = false;
+        if let Some(chain) = self.stable.get_mut(&node.key) {
+            chain.nodes.retain(|&other| other != id);
+            if chain.nodes.is_empty() {
+                self.stable.remove(&node.key);
+            }
+        }
+    }
+
+    /// A node for the page at `phys`, which is a KSM page from now on
+    /// (`stable_tree_insert`).
+    fn new_node(&mut self, phys: PhysAddr, key: Key) -> NodeId {
+        let id = loop {
+            match ksm_pages::add(phys) {
+                Ok(id) => break id,
+                Err(stale) => self.remove_node(stale),
+            }
+        };
+        let node = Node {
+            key,
+            placed: false,
+            sharers: Vec::new(),
+        };
+        self.nodes.insert(id, node);
+        self.place(id, key);
+        id
+    }
+
+    /// `remove_node_from_stable_tree`: its page is gone, or to be no KSM page.
+    fn remove_node(&mut self, id: NodeId) {
+        self.unplace(id);
+        if let Some(node) = self.nodes.remove(&id) {
+            if let Some(more) = node.sharers.len().checked_sub(1) {
+                self.pages_shared -= 1;
+                self.pages_sharing -= more as u64;
+            }
+            for (sid, va) in node.sharers {
+                let slot = self.slots.get_mut(&sid);
+                if let Some(item) = slot.and_then(|slot| slot.items.get_mut(&va)) {
+                    if item.state == ItemState::Stable(id) {
+                        *item = NEW_ITEM;
+                    }
                 }
             }
-            release(PhysAddr::new(k));
+        }
+        ksm_pages::remove(id);
+    }
+
+    /// `remove_all_stable_nodes`. `false`: some page is still mapped, or in use.
+    fn remove_all_nodes(&mut self) -> bool {
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        let mut all = true;
+        for id in ids {
+            match ksm_pages::get(id) {
+                Got::Gone => self.remove_node(id),
+                Got::Busy => all = false,
+                Got::Page(page) => {
+                    // Beside the reference that this has just taken. Not every mapping is
+                    // in the reverse map.
+                    if cow::count_beside_cache(page) <= 1 {
+                        self.remove_node(id);
+                    } else {
+                        all = false;
+                    }
+                    release(page);
+                }
+            }
+        }
+        all
+    }
+
+    /// Drop some of the nodes whose page is gone, as a search through Linux's
+    /// tree does with those that it meets.
+    fn prune(&mut self) {
+        const LOOK: usize = 4;
+        for _ in 0..LOOK {
+            let Some((&id, _)) = self.nodes.range(self.prune_from..).next() else {
+                self.prune_from = 0;
+                return;
+            };
+            self.prune_from = id + 1;
+            if ksm_pages::is_gone(id) {
+                self.remove_node(id);
+            }
         }
     }
 
@@ -357,41 +526,43 @@ impl State {
         match item.state {
             ItemState::Volatile => {}
             ItemState::Unstable => {
-                if let Some(v) = self.unstable.get_mut(&item.checksum) {
+                if let Some(v) = self.unstable.get_mut(&(item.nid, item.checksum)) {
                     v.retain(|&e| e != (sid, va));
                 }
                 self.pages_unshared -= 1;
             }
-            ItemState::Stable(k) => {
-                let mut empty = false;
-                if let Some(node) = self.stable.get_mut(&k) {
+            ItemState::Stable(id) => {
+                if ksm_pages::is_gone(id) {
+                    self.remove_node(id);
+                } else if let Some(node) = self.nodes.get_mut(&id) {
+                    let before = node.sharers.len();
                     node.sharers.retain(|&e| e != (sid, va));
-                    empty = node.sharers.is_empty();
-                    if empty {
-                        self.pages_shared -= 1;
-                    } else {
-                        self.pages_sharing -= 1;
+                    if node.sharers.len() != before {
+                        if node.sharers.is_empty() {
+                            self.pages_shared -= 1;
+                        } else {
+                            self.pages_sharing -= 1;
+                        }
                     }
                 }
-                if empty {
-                    self.drop_node(k);
-                }
+                // What Linux keeps for the reverse map lies over the checksum
+                // and the age, so these begin anew.
+                *item = NEW_ITEM;
             }
-            ItemState::Zero => self.zero_pages -= 1,
         }
         item.state = ItemState::Volatile;
     }
 
     /// `stable_tree_append`.
-    fn append(&mut self, sid: u64, va: u64, item: &mut Item, k: u64) {
-        if let Some(node) = self.stable.get_mut(&k) {
+    fn append(&mut self, sid: u64, va: u64, item: &mut Item, id: NodeId) {
+        if let Some(node) = self.nodes.get_mut(&id) {
             node.sharers.push((sid, va));
             if node.sharers.len() == 1 {
                 self.pages_shared += 1;
             } else {
                 self.pages_sharing += 1;
             }
-            item.state = ItemState::Stable(k);
+            item.state = ItemState::Stable(id);
         }
     }
 
@@ -442,16 +613,18 @@ impl State {
             }
             self.remove_slot(id);
         }
+        let came_during = self.cursor.map(|_| self.seqnr);
         self.slots.entry(aspace.identity()).or_insert_with(|| Slot {
             aspace: Arc::downgrade(aspace),
             items: BTreeMap::new(),
+            came_during,
         });
     }
 
     /// `should_skip_rmap_item`.
     fn should_skip(&mut self, sid: u64, va: u64, item: &mut Item, page: PhysAddr) -> bool {
         if !SMART_SCAN.load(Ordering::Relaxed)
-            || self.is_ksm_frame(page)
+            || is_merged(page)
             || matches!(item.state, ItemState::Stable(_))
         {
             return false;
@@ -473,24 +646,112 @@ impl State {
         true
     }
 
-    /// A KSM page with room for another mapping holding `page`'s bytes.
-    fn stable_search(&self, hash: u64, page: PhysAddr) -> Option<u64> {
+    /// `stable_tree_search` for the contents of `page` under `key`, with
+    /// `chain_prune` where several pages have them.
+    fn stable_search(&mut self, key: Key, page: PhysAddr) -> Found {
         let max = MAX_PAGE_SHARING.load(Ordering::Relaxed).max(2) as usize;
-        self.by_hash.get(&hash)?.iter().copied().find(|&k| {
-            k != page.raw()
-                && self.stable.get(&k).is_some_and(|n| n.sharers.len() < max)
-                && pages_identical(page, PhysAddr::new(k))
-        })
+        let now = self.now_ns;
+        let Some(chain) = self.stable.get_mut(&key) else {
+            return Found::Nothing;
+        };
+        let interval = u64::from(PRUNE_MILLISECS.load(Ordering::Relaxed)) * 1_000_000;
+        let all = chain.nodes.len() > 1 && now >= chain.pruned_ns.saturating_add(interval);
+        if all {
+            chain.pruned_ns = now;
+        }
+        let ids = chain.nodes.clone();
+        let mut best: Option<(NodeId, PhysAddr, usize)> = None;
+        for id in ids {
+            if best.is_some() && !all {
+                break;
+            }
+            let there = match ksm_pages::get(id) {
+                Got::Page(there) => there,
+                Got::Gone => {
+                    self.remove_node(id);
+                    continue;
+                }
+                Got::Busy if best.is_none() => return Found::Busy,
+                Got::Busy => continue,
+            };
+            if Self::tree_of(there) != key.0 {
+                self.unplace(id);
+                release(there);
+                continue;
+            }
+            let sharers = self.nodes.get(&id).map_or(0, |node| node.sharers.len());
+            // One that nobody has any more is about to be freed.
+            let has_room = sharers != 0 && sharers < max;
+            if has_room
+                && best.is_none_or(|(_, _, most)| sharers > most)
+                && pages_identical(page, there)
+            {
+                if let Some((_, before, _)) = best.replace((id, there, sharers)) {
+                    release(before);
+                }
+            } else {
+                release(there);
+            }
+        }
+        let Some((id, there, sharers)) = best else {
+            return Found::Nothing;
+        };
+        // The next search finds it at once, if it still has room then.
+        if sharers + 1 < max {
+            if let Some(chain) = self.stable.get_mut(&key) {
+                if chain.nodes.first() != Some(&id) {
+                    chain.nodes.retain(|&other| other != id);
+                    chain.nodes.insert(0, id);
+                }
+            }
+        }
+        Found::Page(id, there)
     }
 
-    fn zero_frame(&mut self) -> Option<PhysAddr> {
-        if self.zero_frame == 0 {
-            let frame = crate::frame::alloc_frame().ok()?.start_address();
-            // SAFETY: a fresh frame no one else maps yet.
-            unsafe { core::ptr::write_bytes(frame.kernel_mut_ptr::<u8>(), 0, 4096) };
-            self.zero_frame = frame.raw();
+    /// `cmp_and_merge_page` for a page at `va` that has a node: one that ksmd
+    /// mapped there, or a fork, or that moved.
+    fn scan_ksm_page(
+        &mut self,
+        sid: u64,
+        aspace: &Arc<AddressSpace>,
+        va: u64,
+        phys: PhysAddr,
+        id: NodeId,
+        item: &mut Item,
+    ) {
+        let Some(&Node { key, placed, .. }) = self.nodes.get(&id) else {
+            return;
+        };
+        let here = (Self::tree_of(phys), key.1);
+        if placed && key.0 != here.0 {
+            self.unplace(id);
         }
-        Some(PhysAddr::new(self.zero_frame))
+        if !placed || key.0 != here.0 {
+            match self.stable_search(here, phys) {
+                Found::Busy => return self.untree(sid, va, item),
+                Found::Page(other, there) => {
+                    // With one mapping it can go to the page that is there already.
+                    let merge = cow::count_beside_cache(phys) <= 1;
+                    if merge {
+                        self.untree(sid, va, item);
+                        if merge_with_ksm_page(aspace, va, phys, there) {
+                            self.append(sid, va, item, other);
+                        }
+                    }
+                    release(there);
+                    if merge {
+                        return;
+                    }
+                }
+                Found::Nothing => {}
+            }
+            self.place(id, here);
+        }
+        if item.state != ItemState::Stable(id) {
+            // As many as there are forks, also beyond `max_page_sharing`.
+            self.untree(sid, va, item);
+            self.append(sid, va, item, id);
+        }
     }
 
     /// `cmp_and_merge_page` for the page `phys` at `va` of slot `sid`.
@@ -503,48 +764,40 @@ impl State {
         mut item: Item,
         keep: &mut Vec<Arc<AddressSpace>>,
     ) {
-        match item.state {
-            ItemState::Stable(k) if k == phys.raw() => return self.put_item(sid, va, item),
-            ItemState::Zero if self.zero_frame == phys.raw() => {
-                return self.put_item(sid, va, item);
-            }
-            _ => self.untree(sid, va, &mut item),
-        }
-        // Already a KSM page: another mapping of it, through fork.
-        if self.stable.contains_key(&phys.raw()) {
-            self.append(sid, va, &mut item, phys.raw());
+        if let Some(id) = ksm_pages::node_of(phys) {
+            self.scan_ksm_page(sid, aspace, va, phys, id, &mut item);
             return self.put_item(sid, va, item);
         }
-        if self.zero_frame != 0 && phys.raw() == self.zero_frame {
-            item.state = ItemState::Zero;
-            self.zero_pages += 1;
-            return self.put_item(sid, va, item);
-        }
+        self.untree(sid, va, &mut item);
         let hash = page_hash(&self.hash_key, phys);
-        if let Some(k) = self.stable_search(hash, phys) {
-            if merge_with_ksm_page(aspace, va, phys, PhysAddr::new(k)) {
-                self.append(sid, va, &mut item, k);
-            }
-            return self.put_item(sid, va, item);
-        }
-        // A page whose checksum moved since the last scan is changing:
-        // keep it out of the unstable tree.
+        // A page whose checksum moved since the last scan is changing: do not
+        // waste time on it.
         if item.checksum != hash {
             item.checksum = hash;
             return self.put_item(sid, va, item);
         }
         // `try_to_merge_with_zero_page`.
         if USE_ZERO_PAGES.load(Ordering::Relaxed) && page_is_zero(phys) {
-            if let Some(z) = self.zero_frame() {
-                if merge_with_ksm_page(aspace, va, phys, z) {
-                    item.state = ItemState::Zero;
-                    self.zero_pages += 1;
+            if let Some(zero) = zero_page() {
+                if merge_with_ksm_page(aspace, va, phys, zero) {
                     return self.put_item(sid, va, item);
                 }
             }
         }
+        let key = (Self::tree_of(phys), hash);
+        match self.stable_search(key, phys) {
+            Found::Busy => return self.put_item(sid, va, item),
+            Found::Page(id, there) => {
+                if merge_with_ksm_page(aspace, va, phys, there) {
+                    self.append(sid, va, &mut item, id);
+                }
+                release(there);
+                return self.put_item(sid, va, item);
+            }
+            Found::Nothing => {}
+        }
         // `unstable_tree_search_insert`.
-        let candidates = self.unstable.get(&hash).cloned().unwrap_or_default();
+        let candidates = self.unstable.get(&key).cloned().unwrap_or_default();
         let mut stale = Vec::new();
         for (sid2, va2) in candidates {
             if (sid2, va2) == (sid, va) {
@@ -568,38 +821,34 @@ impl State {
                 keep.push(aspace2);
                 continue;
             };
-            if q == phys {
-                // The same page through another mapping (fork).
+            // The same page through another mapping (fork), or one that moved to
+            // another memory node, whose tree it goes to in the next scan.
+            if q == phys || Self::tree_of(q) != key.0 {
                 keep.push(aspace2);
                 return self.put_item(sid, va, item);
             }
-            if self.is_ksm_frame(q) || !pages_identical(phys, q) {
+            if is_merged(q) || !pages_identical(phys, q) {
                 keep.push(aspace2);
                 continue;
             }
-            if merge_two_pages(aspace, va, phys, &aspace2, va2, q) {
-                self.stable.insert(
-                    phys.raw(),
-                    Node {
-                        hash,
-                        sharers: Vec::new(),
-                    },
-                );
-                self.by_hash.entry(hash).or_default().push(phys.raw());
+            if ksm_pages::make_room() && merge_two_pages(aspace, va, phys, &aspace2, va2, q) {
+                let id = self.new_node(phys, key);
                 if let Some(mut item2) = self.take_item(sid2, va2) {
                     self.untree(sid2, va2, &mut item2);
-                    self.append(sid2, va2, &mut item2, phys.raw());
+                    self.append(sid2, va2, &mut item2, id);
                     self.put_item(sid2, va2, item2);
                 }
-                self.append(sid, va, &mut item, phys.raw());
+                self.append(sid, va, &mut item, id);
+                release(phys);
             }
             keep.push(aspace2);
             return self.put_item(sid, va, item);
         }
-        if let Some(v) = self.unstable.get_mut(&hash) {
+        if let Some(v) = self.unstable.get_mut(&key) {
             v.retain(|e| !stale.contains(e));
         }
-        self.unstable.entry(hash).or_default().push((sid, va));
+        self.unstable.entry(key).or_default().push((sid, va));
+        item.nid = key.0;
         item.state = ItemState::Unstable;
         self.pages_unshared += 1;
         self.put_item(sid, va, item);
@@ -623,7 +872,7 @@ impl State {
             let next_slot = |st: &Self| {
                 st.slots
                     .range((Excluded(sid), Unbounded))
-                    .next()
+                    .find(|(_, slot)| slot.came_during != Some(st.seqnr))
                     .map(|(&id, _)| id)
             };
             let aspace = self.slots.get(&sid).and_then(|s| s.aspace.upgrade());
@@ -657,6 +906,7 @@ impl State {
                         return Step::Busy;
                     }
                     self.cmp_and_merge_page(sid, &aspace, va, phys, item, keep);
+                    self.prune();
                     self.pages_scanned += 1;
                     keep.push(aspace);
                     return Step::Scanned;
@@ -669,8 +919,14 @@ impl State {
                 }
                 KsmCursor::End => {
                     self.trim(sid, from, u64::MAX);
+                    let next = next_slot(self);
+                    // A whole look found nothing that may be merged. madvise
+                    // brings it back.
+                    if from == 0 && !merge_any(&aspace) && !aspace.ksm_any_mergeable() {
+                        self.remove_slot(sid);
+                    }
                     keep.push(aspace);
-                    match next_slot(self) {
+                    match next {
                         Some(n) => self.cursor = Some((n, 0)),
                         None => {
                             self.cursor = None;
@@ -709,30 +965,61 @@ impl State {
         ctx.cpu_time = self.cpu_ns;
         PAGES_TO_SCAN.store(pages as u32, Ordering::Relaxed);
     }
-
-    /// The KSM frames, for unsharing.
-    fn ksm_frames(&self) -> TcbVec<u64> {
-        // `stable` keys iterate in order; keep the snapshot sorted
-        // for binary-search membership in `unshare`.
-        let mut set: TcbVec<u64> = self.stable.keys().copied().collect();
-        if self.zero_frame != 0 {
-            if let Err(at) = set.binary_search(&self.zero_frame) {
-                set.insert(at, self.zero_frame);
-            }
-        }
-        set
-    }
 }
 
 /// Unshare every KSM page `[lo, hi)` of `aspace` maps (`break_ksm`).
 fn unshare(aspace: &AddressSpace, lo: u64, hi: u64) -> Result<(), KsmError> {
-    let frames = with_state(|st| st.ksm_frames());
-    if frames.is_empty() {
-        return Ok(());
-    }
     // SAFETY: `aspace` is live and the direct map is up.
-    unsafe { aspace.ksm_break_range(lo, hi, |p| frames.binary_search(&p.raw()).is_ok()) }
+    unsafe { aspace.ksm_break_range(lo, hi, |page| is_merged(page) || is_zero_page(page)) }
         .map_err(|_| KsmError::NoMemory)
+}
+
+/// `__ksm_del_vma`: the mergeable mappings in `[lo, hi)`, one after the other, are not
+/// that any more, and have pages of their own. The first that finds no memory for that
+/// stays as it is, and so do those after it.
+fn unmerge(aspace: &AddressSpace, lo: u64, hi: u64) -> Result<(), KsmError> {
+    for (base, end) in aspace.ksm_mergeable_spans(lo, hi) {
+        // Clear VM_MERGEABLE first, so that ksmd merges nothing new there.
+        aspace
+            .ksm_set_mergeable(base, end, false)
+            .map_err(|_| KsmError::NoMemory)?;
+        if let Err(error) = unshare(aspace, base, end) {
+            let _ = aspace.ksm_set_mergeable(base, end, true);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `aspace` has a KSM page in `[base, base + len)`. mremap asks before it moves
+/// them, which is to give the range pages of its own ([`unshare_range`],
+/// `prep_move_vma`).
+pub fn has_merged_pages(aspace: &AddressSpace, base: u64, len: u64) -> bool {
+    // No look at every page of the range where KSM never merged any.
+    if !ksm_pages::is_used() && ZERO_PAGE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let end = base.saturating_add(len);
+    aspace.ksm_has_page(base, end, |page| is_merged(page) || is_zero_page(page))
+}
+
+/// Give `[base, base + len)` pages of its own in place of KSM pages. It may be merged again.
+pub fn unshare_range(aspace: &AddressSpace, base: u64, len: u64) -> Result<(), KsmError> {
+    unshare(aspace, base, base.saturating_add(len))
+}
+
+/// `ksm_might_need_to_copy`: whether the page that came back from swap has to be copied for
+/// the mapping that has it at `place`.
+///
+/// A page that is a KSM page still, because it was merged while the swap cache had it, can
+/// be mapped anywhere. Any other belongs to the area that has it first, and to those of its
+/// forks. That a KSM page had one slot for areas that have nothing to do with each other is
+/// no reason for them to share memory now: ksmd looks whether to merge them again.
+pub(crate) fn needs_copy(page: &CachedPage, place: AnonPlace) -> bool {
+    if is_merged(page.phys()) {
+        return run() & KSM_RUN_UNMERGE != 0 || ksm_pages::node_of(page.phys()).is_none();
+    }
+    !page.belongs_to(place)
 }
 
 fn page_range(base: u64, len: u64) -> Result<(u64, u64), KsmError> {
@@ -763,16 +1050,7 @@ pub fn madvise(
         }
         return Ok(());
     }
-    // Clear VM_MERGEABLE first so ksmd merges nothing new in the range,
-    // then unshare what it already merged; a failure restores the flag.
-    aspace
-        .ksm_set_mergeable(lo, hi, false)
-        .map_err(|_| KsmError::NoMemory)?;
-    if let Err(e) = unshare(aspace, lo, hi) {
-        let _ = aspace.ksm_set_mergeable(lo, hi, true);
-        return Err(e);
-    }
-    Ok(())
+    unmerge(aspace, lo, hi)
 }
 
 /// `MMF_VM_MERGE_ANY` (`PR_GET_MEMORY_MERGE`).
@@ -780,13 +1058,9 @@ pub fn merge_any(aspace: &AddressSpace) -> bool {
     MERGE_ANY_COUNT.load(Ordering::Relaxed) != 0 && MERGE_ANY.lock().contains(&aspace.identity())
 }
 
-fn set_all_mergeable(aspace: &AddressSpace, set: bool) -> Result<(), KsmError> {
-    for (b, e) in aspace.ksm_region_spans() {
-        aspace
-            .ksm_set_mergeable(b, e, set)
-            .map_err(|_| KsmError::NoMemory)?;
-    }
-    Ok(())
+/// `ksm_add_vmas`. A mapping that a failed split leaves without the flag is only not merged.
+fn add_all(aspace: &AddressSpace) {
+    let _ = aspace.ksm_set_mergeable(0, u64::MAX, true);
 }
 
 /// `ksm_enable_merge_any` / `ksm_disable_merge_any` (`PR_SET_MEMORY_MERGE`).
@@ -800,15 +1074,13 @@ pub fn set_merge_any(aspace: &Arc<AddressSpace>, on: bool) -> Result<(), KsmErro
         if merge_any_insert(id) {
             MERGE_ANY_COUNT.fetch_add(1, Ordering::Relaxed);
         }
-        // `ksm_add_vmas`; a VMA a failed split leaves unflagged is only
-        // not merged.
-        let _ = set_all_mergeable(aspace, true);
+        add_all(aspace);
         return Ok(());
     }
     // `ksm_del_vmas`, undone with `ksm_add_vmas` on failure.
-    if let Err(e) = set_all_mergeable(aspace, false).and_then(|()| unshare(aspace, 0, u64::MAX)) {
-        let _ = set_all_mergeable(aspace, true);
-        return Err(e);
+    if let Err(error) = unmerge(aspace, 0, u64::MAX) {
+        add_all(aspace);
+        return Err(error);
     }
     if merge_any_remove(id) {
         MERGE_ANY_COUNT.fetch_sub(1, Ordering::Relaxed);
@@ -874,27 +1146,39 @@ pub fn set_run(flags: u32) -> Result<bool, KsmError> {
 
 /// `unmerge_and_remove_all_rmap_items`.
 fn unmerge_all() -> Result<(), KsmError> {
-    let spaces: Vec<Weak<AddressSpace>> =
-        with_state(|st| st.slots.values().map(|s| s.aspace.clone()).collect());
-    // This may wait for memory, so no address space but the one at hand is kept
-    // from going away.
-    for aspace in spaces.iter().filter_map(Weak::upgrade) {
-        unshare(&aspace, 0, u64::MAX)?;
-    }
-    with_state(|st| {
-        let ids: Vec<u64> = st.slots.keys().copied().collect();
-        for id in ids {
-            st.trim(id, 0, u64::MAX);
-            let dead = st
-                .slots
-                .get(&id)
-                .is_some_and(|s| s.aspace.strong_count() == 0);
-            if dead {
+    // One after the other, by their numbers: that of a child is higher than its parent's,
+    // so one that is forked meanwhile gets its turn too.
+    let mut last: Option<u64> = None;
+    loop {
+        let next = with_state(|st| {
+            let from = last.map_or(Unbounded, Excluded);
+            let (&id, slot) = st.slots.range((from, Unbounded)).next()?;
+            Some((id, slot.aspace.upgrade()))
+        });
+        let Some((id, aspace)) = next else {
+            break;
+        };
+        // This may wait for memory.
+        if let Some(aspace) = &aspace {
+            unshare(aspace, 0, u64::MAX)?;
+        }
+        with_state(|st| {
+            if aspace.is_some() {
+                st.trim(id, 0, u64::MAX);
+            } else {
                 st.remove_slot(id);
             }
-        }
+        });
+        last = Some(id);
+    }
+    with_state(|st| {
         st.unstable.clear();
         st.cursor = None;
+        // Some may be in use still; they go once they are not.
+        st.remove_all_nodes();
+        for slot in st.slots.values_mut() {
+            slot.came_during = None;
+        }
         st.seqnr = 0;
     });
     Ok(())
@@ -934,21 +1218,21 @@ pub fn merge_across_nodes() -> u32 {
     MERGE_ACROSS_NODES.load(Ordering::Relaxed)
 }
 
-/// `merge_across_nodes_store`: refused while pages are shared.
-///
-/// LINUX-GAP: with 0 Linux keeps one tree per NUMA node; NARF's trees are
-/// global, so the value is kept but the merging does not change.
+/// `merge_across_nodes_store`: whether pages of two memory nodes are merged.
+/// Refused while pages are shared.
 pub fn set_merge_across_nodes(knob: u64) -> Result<(), KsmError> {
     if knob > 1 {
         return Err(KsmError::Invalid);
     }
-    if u64::from(merge_across_nodes()) != knob {
-        if with_state(|st| st.pages_shared) != 0 {
-            return Err(KsmError::Busy);
+    with_state(|st| {
+        if u64::from(merge_across_nodes()) != knob {
+            if st.pages_shared != 0 || !st.remove_all_nodes() {
+                return Err(KsmError::Busy);
+            }
+            MERGE_ACROSS_NODES.store(knob as u32, Ordering::Relaxed);
         }
-        MERGE_ACROSS_NODES.store(knob as u32, Ordering::Relaxed);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn max_page_sharing() -> i32 {
@@ -960,13 +1244,15 @@ pub fn set_max_page_sharing(knob: i32) -> Result<(), KsmError> {
     if knob < 2 {
         return Err(KsmError::Invalid);
     }
-    if max_page_sharing() != knob {
-        if with_state(|st| st.pages_shared) != 0 {
-            return Err(KsmError::Busy);
+    with_state(|st| {
+        if max_page_sharing() != knob {
+            if st.pages_shared != 0 || !st.remove_all_nodes() {
+                return Err(KsmError::Busy);
+            }
+            MAX_PAGE_SHARING.store(knob, Ordering::Relaxed);
         }
-        MAX_PAGE_SHARING.store(knob, Ordering::Relaxed);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// `ksmd_should_run`.
@@ -985,6 +1271,7 @@ pub fn ksmd_scan(now_ns: &dyn Fn() -> u64) {
             let mut g = STATE.lock();
             let st = g.get_or_insert_with(State::new);
             let at_head = st.cursor.is_none();
+            st.now_ns = t0;
             let step = st.scan_step(&mut keep);
             if at_head && advisor_scan_time() {
                 st.advisor.start_scan_ns = t0;
@@ -1024,17 +1311,13 @@ pub struct KsmStats {
     pub rmap_items: u64,
 }
 
-/// `folio_test_ksm`: whether `phys` is a page that ksmd merged.
-pub(crate) fn is_merged(phys: PhysAddr) -> bool {
-    STATE.lock().as_ref().is_some_and(|s| s.is_ksm_frame(phys))
-}
-
 pub fn stats() -> KsmStats {
+    let zero_pages = zero_pages() as i64;
     with_state(|st| {
         let (mut chains, mut dups) = (0, 0);
-        for v in st.by_hash.values().filter(|v| v.len() > 1) {
+        for chain in st.stable.values().filter(|chain| chain.nodes.len() > 1) {
             chains += 1;
-            dups += v.len() as u64;
+            dups += chain.nodes.len() as u64;
         }
         let items = st.rmap_items as i64;
         KsmStats {
@@ -1048,11 +1331,11 @@ pub fn stats() -> KsmStats {
                 - st.pages_unshared as i64)
                 .max(0),
             pages_skipped: st.pages_skipped,
-            ksm_zero_pages: st.zero_pages as i64,
+            ksm_zero_pages: zero_pages,
             full_scans: st.seqnr,
             stable_node_chains: chains,
             stable_node_dups: dups,
-            general_profit: (st.pages_sharing as i64 + st.zero_pages as i64) * PAGE_SIZE
+            general_profit: (st.pages_sharing as i64 + zero_pages) * PAGE_SIZE
                 - items * RMAP_ITEM_SIZE,
             rmap_items: st.rmap_items,
         }
@@ -1072,28 +1355,19 @@ pub struct MmStat {
 
 /// `proc_pid_ksm_stat` for the address space `identity`.
 pub fn mm_stat(identity: u64) -> MmStat {
-    let (items, merging, zero, aspace) = with_state(|st| match st.slots.get(&identity) {
+    let (items, merging, aspace) = with_state(|st| match st.slots.get(&identity) {
         Some(s) => {
             let merging = s
                 .items
                 .values()
                 .filter(|i| matches!(i.state, ItemState::Stable(_)))
                 .count();
-            let zero = s
-                .items
-                .values()
-                .filter(|i| i.state == ItemState::Zero)
-                .count();
-            (
-                s.items.len() as u64,
-                merging as u64,
-                zero as i64,
-                s.aspace.upgrade(),
-            )
+            (s.items.len() as u64, merging as u64, s.aspace.upgrade())
         }
-        None => (0, 0, 0, None),
+        None => (0, 0, None),
     });
     let mergeable = aspace.as_ref().is_some_and(|a| a.ksm_any_mergeable());
+    let zero = aspace.as_ref().map_or(0, |a| zero_pages_of(a)) as i64;
     drop(aspace);
     MmStat {
         rmap_items: items,

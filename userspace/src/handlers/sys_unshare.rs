@@ -172,8 +172,13 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    // `copy_net_ns`: -ENOMEM for a network namespace that the memory cgroup of
+    // `create_new_namespaces`: -ENOMEM for namespaces that the memory cgroup of
     // the caller has no room for.
+    #[cfg(feature = "container")]
+    if !crate::namespaces::room_for(flags) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     #[cfg(feature = "container")]
     let net_memory = if flags & crate::namespaces::CLONE_NEWNET != 0 {
         let Some(memory) = crate::namespaces::NetNamespace::memory() else {
@@ -240,7 +245,6 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
     }
 
     if flags & CLONE_NEWNS != 0 {
-        task_mount_ns_init();
         let task = current_task_id();
         // Owned by the credential CLONE_NEWUSER installed above, if any:
         // `unshare_nsproxy_namespaces` hands `new_cred->user_ns` on.

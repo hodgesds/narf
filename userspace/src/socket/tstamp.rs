@@ -28,6 +28,9 @@ pub(crate) enum ErrQueueEntry {
     Ext6(super::ExtSockError6),
     /// A timestamp report (`__skb_complete_tx_timestamp`).
     Tstamp(Box<TstampSkb>),
+    /// No error, and never in the queue: what a receive got in place of a datagram
+    /// (`ipv6_recv_rxpmtu`).
+    PathMtu(super::pmtu::Ip6MtuInfo),
 }
 
 impl ErrQueueEntry {
@@ -37,7 +40,9 @@ impl ErrQueueEntry {
             Self::Ext(e) if e.origin == super::SO_EE_ORIGIN_ICMP => {
                 Some(SockError::Stack(e.errno as i32))
             }
-            Self::Ext6(e) => Some(SockError::Stack(e.errno as i32)),
+            Self::Ext6(e) if e.origin == super::SO_EE_ORIGIN_ICMP6 => {
+                Some(SockError::Stack(e.errno as i32))
+            }
             _ => None,
         }
     }
@@ -48,7 +53,14 @@ impl ErrQueueEntry {
             Self::Ext(e) => e.payload.len(),
             Self::Ext6(e) => e.payload.len(),
             Self::Tstamp(skb) => skb.truesize(),
+            Self::PathMtu(_) => 0,
         }
+    }
+
+    /// Whether the entry comes from the error queue, which `recvmsg` says with
+    /// MSG_ERRQUEUE.
+    pub(crate) fn is_queued(&self) -> bool {
+        !matches!(self, Self::PathMtu(_))
     }
 }
 
@@ -244,7 +256,13 @@ impl SocketFile {
         // `sk_err` is the error at the head of the queue, and is over with the
         // last one that is read.
         if next.is_some() || entry.icmp_errno().is_some() {
-            *self.pending_error.lock() = next;
+            match self.kernel_tcb_id() {
+                // The connection has the error of its socket.
+                Some(id) => {
+                    narf_net::tcp::core::set_sk_err(id, next.map_or(0, SockError::errno));
+                }
+                None => *self.pending_error.lock() = next,
+            }
         }
         let charge = entry.charge();
         self.err_rmem.fetch_sub(
@@ -268,13 +286,14 @@ impl SocketFile {
         // timestamp report `serr->port` is 0 and the origin is TIMESTAMPING:
         // no `msg_name` (`msg_namelen` stays 0).
         let (data, peer) = match &entry {
-            ErrQueueEntry::Ext(ext) => (&ext.payload[..], Some(ext.name(self.family()))),
+            ErrQueueEntry::Ext(ext) => (&ext.payload[..], Some(ext.name(self.domain))),
             ErrQueueEntry::Ext6(ext) => {
                 let scope = ext.scope_of(&ext.name_ip);
                 let peer = make_sockaddr_in6_scoped(ext.name_ip, ext.name_port, scope);
                 (&ext.payload[..], Some(peer))
             }
             ErrQueueEntry::Tstamp(skb) => (&skb.data[..], None),
+            ErrQueueEntry::PathMtu(info) => (&[][..], Some(info.name())),
         };
         let full_len = data.len();
         let n = full_len.min(buf.len());
@@ -373,21 +392,30 @@ impl SocketFile {
             if let Some(ip6) = skb.ipv6_header() {
                 let mut saddr = [0u8; 16];
                 saddr.copy_from_slice(&ip6[8..24]);
-                let mut daddr = [0u8; 16];
-                daddr.copy_from_slice(&ip6[24..40]);
-                if asked.pktinfo {
-                    let mut info = [0u8; 20];
-                    info[..16].copy_from_slice(&daddr);
-                    info[16..].copy_from_slice(&skb.iif.to_ne_bytes());
-                    out.push((SOL_IPV6, 50, info.to_vec()));
-                }
-                if asked.hoplimit {
-                    out.push((SOL_IPV6, 52, i32::from(ip6[7]).to_ne_bytes().to_vec()));
-                }
-                if asked.tclass {
-                    let tc = (ip6[0] & 0x0f) << 4 | ip6[1] >> 4;
-                    out.push((SOL_IPV6, 67, i32::from(tc).to_ne_bytes().to_vec()));
-                }
+                let mut destination = [0u8; 16];
+                destination.copy_from_slice(&ip6[24..40]);
+                let payload = skb.network_offset.and_then(|at| skb.data.get(at + 40..));
+                let port = payload.and_then(|payload| {
+                    let l4 = narf_net::ipv6_stack::skip_extension_headers(ip6[6], payload)?;
+                    let port = payload.get(l4.offset + 2..l4.offset + 4)?;
+                    Some(u16::from_be_bytes([port[0], port[1]]))
+                });
+                let rx = super::Inet6RecvAncillary {
+                    destination,
+                    dport: port.unwrap_or(0),
+                    ifindex: skb.iif,
+                    hop_limit: i32::from(ip6[7]),
+                    traffic_class: (ip6[0] & 0x0f) << 4 | ip6[1] >> 4,
+                    // What is sent has no `IP6CB` flags, so its extension headers do
+                    // not show.
+                    headers: narf_net::rx_headers::RxHeaders::of(ip6, ip6.len(), 0),
+                    ..Default::default()
+                };
+                let asked = super::Inet6CmsgOptions {
+                    origdstaddr: asked.origdstaddr && port.is_some(),
+                    ..asked
+                };
+                super::push_ip6_cmsgs(&mut out, &rx, asked);
                 offender[8..24].copy_from_slice(&saddr);
                 // `ipv6_iface_scope_id`: a link-local address names the
                 // interface.
@@ -517,10 +545,13 @@ fn inet4_rx_of(skb: &TstampSkb) -> Option<([u8; 4], super::Inet4RxInfo)> {
         spec_dst: 0,
         ttl: iph[8],
         tos: iph[1],
+        options: Default::default(),
         gso_size: 0,
         tstamp_ns: 0,
         hwtstamp_ns: None,
         pkt_len: 0,
+        frag_max: 0,
+        dropcount: 0,
     };
     Some(([iph[12], iph[13], iph[14], iph[15]], rx))
 }
@@ -614,12 +645,26 @@ pub(crate) fn loopback_xmit_tstamps(req: &ts::TxReq, frame: &[u8]) {
     tstamp.skb_tx_timestamp();
 }
 
+/// [`loopback_xmit_tstamps`] of the IPv6 `packet`.
+pub(super) fn loopback_xmit_tstamps6(req: &ts::TxReq, packet: &[u8]) {
+    let mut frame = alloc::vec![0u8; 12];
+    frame.extend_from_slice(&narf_net::pkt::ETHERTYPE_IPV6.to_be_bytes());
+    frame.extend_from_slice(packet);
+    loopback_xmit_tstamps(req, &frame);
+}
+
 impl SocketFile {
     /// A loopback TCP stream queued `payload`: `tcp_tx_timestamp` keys the
     /// send's request on its last byte, `lo` stamps the segment at once
     /// ([`loopback_xmit_tstamps`]) and the peer's stack, which acknowledges
-    /// on receipt, ends it with `SCM_TSTAMP_ACK`.
-    pub(crate) fn loopback_stream_tstamps(&self, flow: LoopbackFlow, payload: &[u8]) {
+    /// on receipt, ends it with `SCM_TSTAMP_ACK`. `end` has the statistics that go with
+    /// them.
+    pub(crate) fn loopback_stream_tstamps(
+        &self,
+        flow: LoopbackFlow,
+        payload: &[u8],
+        end: Option<End>,
+    ) {
         let n = payload.len() as u32;
         let start = self.loopback_tx_seq.fetch_add(n, Ordering::AcqRel);
         let sockc = self.send_sockc();
@@ -627,16 +672,31 @@ impl SocketFile {
             return;
         }
         let last = start.wrapping_add(n - 1);
-        let Some(req) = ts::TxReq::tcp_tx_timestamp(&self.tstamp, &sockc, last) else {
+        let Some(mut req) = ts::TxReq::tcp_tx_timestamp(&self.tstamp, &sockc, last) else {
             return;
         };
+        req.leaves_at(narf_scheduler::narf_time::monotonic_ns());
+        let ns = self.net_ns_id();
+        let ttl = match (&end, flow) {
+            (Some(end), _) => end.ttl_of_other(),
+            (None, LoopbackFlow::V4 { .. }) => narf_net::ip_sysctl::default_ttl(ns),
+            (None, LoopbackFlow::V6 { .. }) => narf_lib::sysctl::ipv6::hop_limit(ns, "lo"),
+        };
+        if let Some(end) = end {
+            let most = self.options.lock().ext.max_pacing_rate;
+            req = req.with_stats(ts::StatsFn(Arc::new(move |reported| {
+                let now = narf_scheduler::narf_time::monotonic_ns();
+                end.opt_stats(now, most, reported).encode()
+            })));
+        }
         if req.wants_tx() {
             let frame = loopback_frame(flow, narf_net::pkt::IP_PROTO_TCP, start, payload);
             loopback_xmit_tstamps(&req, &frame);
         }
-        ts::tcp_ack_tstamp(&ts::TcpTsMark {
+        let mark = ts::TcpTsMark {
             req,
             payload: payload.to_vec(),
-        });
+        };
+        ts::tcp_ack_tstamp(&mark, ttl);
     }
 }

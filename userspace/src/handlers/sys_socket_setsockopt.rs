@@ -50,15 +50,48 @@ pub(crate) fn sys_socket_setsockopt(ctx: &mut dyn TrapContext) {
         ctx.set_return(ret);
         return;
     }
-    // No NARF-modelled option is larger than a page. Linux copies at most the
-    // option's own size from optval, so clamp rather than reject a longer
-    // buffer (IP_MSFILTER / MCAST_MSFILTER carry variable-length tails).
-    let val_len = core::cmp::min(val_len as u32 as usize, SETSOCKOPT_MAX_COPY);
+    // Few NARF-modelled options are larger than a page. Linux copies at
+    // most the option's own size from optval, so clamp rather than reject a
+    // longer buffer.
+    let mut val_len = val_len as u32 as usize;
+    if sock.filter_header(level, name).is_some() {
+        // `ipv6_set_mcast_msfilter` and the like for IPv4 take all that the option
+        // memory of a socket could hold, and do not look at more.
+        if val_len > narf_filesystem::procfs::sys_net::optmem_max(sock.net_ns_id()) {
+            ctx.set_return(errno_ret(ENOBUFS));
+            return;
+        }
+    } else if level == crate::socket::IPPROTO_IPV6 && name == crate::socket::IPV6_FLOWLABEL_MGR {
+        // The options of the label are behind the request.
+        val_len = val_len.min(crate::socket::FLOW_LABEL_REQUEST_MAX);
+    } else {
+        val_len = val_len.min(SETSOCKOPT_MAX_COPY);
+    }
     let mut buf = alloc::vec![0u8; val_len];
     // SAFETY: AS active; SMAP bracket inside copy_from_user. A NULL/faulting
     // optval is caught here → -EFAULT.
     if val_len != 0 && unsafe { copy_from_user(&mut buf, val_ptr) }.is_err() {
         ctx.set_return(errno_ret(EFAULT));
+        return;
+    }
+    // `ipv6_flowlabel_get` tells the program which label it was given; a fault then is
+    // no error.
+    if sock.domain == crate::socket::AF_INET6
+        && level == crate::socket::IPPROTO_IPV6
+        && name == crate::socket::IPV6_FLOWLABEL_MGR
+    {
+        match sock.flow_label_set(&buf) {
+            Ok(given) => {
+                if let Some(label) = given {
+                    let label = label.to_be_bytes();
+                    // SAFETY: AS active; copy_to_user range-checks the four bytes at the
+                    // label of the request, and brackets SMAP.
+                    let _ = unsafe { copy_to_user(val_ptr.wrapping_add(16), &label) };
+                }
+                ctx.set_return(SyscallReturn::ok(0));
+            }
+            Err(errno) => ctx.set_return(errno_ret(i64::from(errno))),
+        }
         return;
     }
     match sock.dispatch_op(crate::socket::SocketOp::SetSockOpt {

@@ -39,12 +39,16 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use narf_filesystem::ioctl_domain::{self, InstanceOwned};
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_ERR,
     POLL_HUP, POLL_OUT,
 };
+use narf_lib::id::DomainId;
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_map::TcbChunks;
+use narf_scheduler::domain_scope::{finish_release, DomainTask};
 
 use crate::usbdev::{self, Owner, RootHub, UsbDev};
 use crate::xhci::PortSpeed;
@@ -665,7 +669,8 @@ macro_rules! node_metadata {
             _flags: u32,
         ) -> FsFuture<'a, ()> {
             let r = if name == ACL_XATTR {
-                self.meta().lock().access_acl = Some(value.to_vec());
+                let value = value.to_vec();
+                self.meta().lock().access_acl = Some(value);
                 Ok(())
             } else {
                 Err(FsError::Unsupported)
@@ -764,7 +769,10 @@ pub struct Shared {
     /// Spawn a completion pump while URBs are in flight (off in smokes,
     /// which drive the engine from the ioctls themselves).
     autopump: bool,
-    state: IrqSafeSpinLock<FileState>,
+    /// The ioctls' memory: requests with the program's data. The last user of
+    /// the file may be the hub code that looks for the holder of an
+    /// interface.
+    state: InstanceOwned<IrqSafeSpinLock<FileState>>,
     readiness: Readiness,
     /// Orders [`Shared::refresh_readiness`] calls. Taken before `state`.
     refresh: IrqSafeSpinLock<()>,
@@ -775,16 +783,20 @@ pub struct Shared {
 pub struct UsbfsFile(Arc<Shared>);
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
-static OPEN: SharedRegistryLock<Vec<Weak<Shared>>> = SharedRegistryLock::new(Vec::new());
+static OPEN: SharedRegistryLock<TcbChunks<Weak<Shared>>> =
+    SharedRegistryLock::new(TcbChunks::new());
 
 /// Port claims (`hub->ports[i]->port_owner`): hub, port, owning file.
 static PORT_OWNERS: SharedRegistryLock<Vec<(NodeKey, u8, u64)>> =
     SharedRegistryLock::new(Vec::new());
 
 fn open_files() -> Vec<Arc<Shared>> {
-    let mut open = OPEN.lock();
-    open.retain(|w| w.strong_count() > 0);
-    open.iter().filter_map(Weak::upgrade).collect()
+    OPEN.lock().retain(|w| w.strong_count() > 0);
+    narf_lib::sync::snapshot_pre_reserved(
+        || OPEN.lock(),
+        |open| open.len(),
+        |open, files| files.extend(open.iter().filter_map(Weak::upgrade)),
+    )
 }
 
 /// `usbfs`'s `driver_disconnect` for an unbind the kernel forces (a
@@ -795,8 +807,15 @@ pub(crate) async fn disconnect_interface(dev: &UsbDev, ifnum: u8) {
         return;
     };
     if let Some(file) = open_files().into_iter().find(|f| f.id == id) {
-        file.state.lock().ifclaimed &= !(1u64 << ifnum);
-        file.destroy(|u| u.ifnum == Some(ifnum)).await;
+        // The hub code calls this; the file's requests are the instance's.
+        DomainTask::new(
+            async {
+                file.state.lock().ifclaimed &= !(1u64 << ifnum);
+                file.destroy(|u| u.ifnum == Some(ifnum)).await;
+            },
+            DomainId::DRIVER_3,
+        )
+        .await;
     }
     dev.release(ifnum, &Owner::File(id));
 }
@@ -826,7 +845,7 @@ impl UsbfsFile {
                 if dev.generation() != d.generation {
                     return Err(FsError::NoDevice);
                 }
-                Some(Arc::new(XhciPipe::new(dev)))
+                Some(shared_arc(XhciPipe::new(dev)))
             }
         };
         Ok(Self::with_pipe(target, meta, pipe, write, autopump))
@@ -839,33 +858,36 @@ impl UsbfsFile {
         write: bool,
         autopump: bool,
     ) -> Arc<Self> {
-        let shared = Arc::new(Shared {
+        let shared = shared_arc(Shared {
             target,
             meta,
             pipe,
             id: NEXT_FILE.fetch_add(1, Ordering::Relaxed),
             writable: write,
             autopump,
-            state: IrqSafeSpinLock::new(FileState {
-                engine: Engine::default(),
-                ifclaimed: 0,
-                interface_allowed_mask: 0xffff_ffff,
-                privileges_dropped: false,
-                discsignr: 0,
-                disccontext: 0,
-                disc_pid: 0,
-                suspend_allowed: false,
-                not_yet_resumed: false,
-                removed: false,
-                pump_running: false,
-                recovering: Vec::new(),
-                next_sync: 1,
-            }),
+            state: InstanceOwned::new(
+                DomainId::DRIVER_3,
+                IrqSafeSpinLock::new(FileState {
+                    engine: Engine::default(),
+                    ifclaimed: 0,
+                    interface_allowed_mask: 0xffff_ffff,
+                    privileges_dropped: false,
+                    discsignr: 0,
+                    disccontext: 0,
+                    disc_pid: 0,
+                    suspend_allowed: false,
+                    not_yet_resumed: false,
+                    removed: false,
+                    pump_running: false,
+                    recovering: Vec::new(),
+                    next_sync: 1,
+                }),
+            ),
             readiness: Readiness::new(0),
             refresh: IrqSafeSpinLock::new(()),
         });
         OPEN.lock().push(Arc::downgrade(&shared));
-        Arc::new(UsbfsFile(shared))
+        shared_arc(UsbfsFile(shared))
     }
 
     /// The per-open state (smokes inspect it).
@@ -884,31 +906,29 @@ impl UsbfsFile {
 
 impl Drop for UsbfsFile {
     /// `usbdev_release`: release port claims and interfaces, kill every
-    /// pending URB and drop what was never reaped.
+    /// pending URB and drop what was never reaped. With requests on the
+    /// controller, a system call that closes the file returns when the last of
+    /// them is over ([`finish_release`]), as `usb_kill_urb` waits there.
     fn drop(&mut self) {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         let sh = self.0.clone();
         PORT_OWNERS.lock().retain(|(_, _, f)| *f != sh.id);
-        let claimed = sh.state.lock().ifclaimed;
-        for ifnum in 0..64u8 {
-            if claimed & (1u64 << ifnum) != 0 {
-                sh.target.release(ifnum, &Owner::File(sh.id));
-            }
-        }
-        sh.state.lock().ifclaimed = 0;
         let stops = sh.kill_matching(|_| true);
-        if stops.is_empty() {
-            sh.free_all();
-        } else if let Some(pipe) = sh.pipe.clone() {
-            narf_scheduler::spawn(async move {
-                for stop in stops {
-                    let r = pipe.stop(stop.receipt).await;
-                    sh.state.lock().engine.end_kill(&*pipe, stop, r);
-                }
-                sh.free_all();
-            });
+        if stops.is_empty() && !sh.state.lock().engine.busy() {
+            sh.release_all();
+            return;
         }
+        finish_release(
+            async move {
+                sh.stop_all(stops).await;
+                sh.wait_for_other_stops().await;
+                // `releaseintf` ends an interface's requests before anybody
+                // else can claim it.
+                sh.release_all();
+            },
+            DomainId::DRIVER_3,
+        );
     }
 }
 
@@ -941,8 +961,15 @@ impl Shared {
         self.readiness.set(mask, !mask);
     }
 
-    /// Uncharge and drop everything the engine still holds.
-    fn free_all(&self) {
+    /// The end of the file, once it has no request on the controller: give the
+    /// interfaces back, and uncharge and drop everything the engine still holds.
+    fn release_all(&self) {
+        let claimed = core::mem::take(&mut self.state.lock().ifclaimed);
+        for ifnum in 0..64u8 {
+            if claimed & (1u64 << ifnum) != 0 {
+                self.target.release(ifnum, &Owner::File(self.id));
+            }
+        }
         let mut st = self.state.lock();
         uncharge(st.engine.charged());
         st.engine = Engine::default();
@@ -996,24 +1023,28 @@ impl Shared {
             st.pump_running = true;
         }
         let weak = Arc::downgrade(self);
-        narf_scheduler::spawn(async move {
-            loop {
-                let Some(sh) = weak.upgrade() else {
-                    return;
-                };
-                sh.pump();
-                sh.recover_halted().await;
-                {
-                    let mut st = sh.state.lock();
-                    if !st.engine.busy() {
-                        st.pump_running = false;
+        // Completes the requests that the ioctls made, in their domain.
+        narf_scheduler::spawn_in_domain(
+            async move {
+                loop {
+                    let Some(sh) = weak.upgrade() else {
                         return;
+                    };
+                    sh.pump();
+                    sh.recover_halted().await;
+                    {
+                        let mut st = sh.state.lock();
+                        if !st.engine.busy() {
+                            st.pump_running = false;
+                            return;
+                        }
                     }
+                    drop(sh);
+                    narf_time::sleep_ms(1).await;
                 }
-                drop(sh);
-                narf_time::sleep_ms(1).await;
-            }
-        });
+            },
+            DomainId::DRIVER_3,
+        );
     }
 
     /// Mark matching pending URBs killed; the posted ones come back for
@@ -1032,17 +1063,35 @@ impl Shared {
     /// Kill matching URBs and wait for the stops (`destroy_async`).
     async fn destroy(&self, pred: impl Fn(&Urb) -> bool) {
         let stops = self.kill_matching(pred);
-        if let Some(pipe) = self.pipe.as_deref() {
-            for stop in stops {
-                let r = pipe.stop(stop.receipt).await;
-                self.state.lock().engine.end_kill(pipe, stop, r);
-            }
-        }
+        self.stop_all(stops).await;
         self.refresh_readiness();
+    }
+
+    /// Take the requests of `stops` off the controller.
+    async fn stop_all(&self, stops: Vec<Stop>) {
+        let Some(pipe) = self.pipe.as_deref() else {
+            return;
+        };
+        for stop in stops {
+            let r = pipe.stop(stop.receipt).await;
+            self.state.lock().engine.end_kill(pipe, stop, r);
+        }
+    }
+
+    /// Wait for requests that somebody else is taking off the controller, a
+    /// forced unbind for example. No stop lasts nearly as long as the limit.
+    async fn wait_for_other_stops(&self) {
+        const LIMIT_MS: u64 = 10_000;
+        let end = narf_time::Deadline::after_ms(LIMIT_MS);
+        while self.state.lock().engine.busy() && !end.expired() {
+            narf_time::sleep_ms(1).await;
+        }
     }
 
     /// The device went away (`usbdev_remove`).
     fn removed(&self) {
+        // The hub code calls this; the requests are the instance's.
+        let _instance_scope = ioctl_domain::enter_instance(DomainId::DRIVER_3);
         {
             let mut st = self.state.lock();
             if let Some(pipe) = self.pipe.as_deref() {
