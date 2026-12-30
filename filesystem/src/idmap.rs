@@ -1381,6 +1381,10 @@ impl FileOps for IdmappedFile {
         self.inner.mmap_is_ram()
     }
 
+    fn mmap_is_bpf_ram(&self) -> bool {
+        self.inner.mmap_is_bpf_ram()
+    }
+
     fn is_shmem(&self) -> bool {
         self.inner.is_shmem()
     }

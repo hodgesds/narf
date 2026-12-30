@@ -1393,6 +1393,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                             | RegionPerms::LOCK_EXEMPT
                             | if ops.mmap_is_ram() {
                                 RegionPerms::PINNABLE_RAM
+                            } else if ops.mmap_is_bpf_ram() {
+                                RegionPerms::BPF_RAM
                             } else {
                                 RegionPerms(0)
                             }
@@ -1512,7 +1514,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     } = object.unwrap_or_else(|| narf_filesystem::MmapObject {
                         file: Arc::clone(ops),
                         memory_type: narf_memory::MemoryType::WriteBack,
-                        vm_flags: narf_filesystem::MmapVmFlags::default(),
+                        vm_flags: ops.mmap_vm_flags(offset),
                     });
                     // Installed here rather than at boot: a FILE_DEMAND region
                     // cannot exist before this line has run, so there is no window
@@ -1560,6 +1562,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                             }
                             | if faulted.mmap_is_ram() {
                                 RegionPerms::PINNABLE_RAM
+                            } else if faulted.mmap_is_bpf_ram() {
+                                RegionPerms::BPF_RAM
                             } else {
                                 RegionPerms(0)
                             }
@@ -5505,13 +5509,65 @@ mod tests {
             arena_test_teardown();
             return TestResult::Fail("the fault did not install the arena's own frame");
         }
-        // What userspace reads through that mapping is what the kernel wrote.
-        // SAFETY: the frame is one the arena owns and holds for its whole life;
-        // `kernel_ptr` is the direct-map view of it.
-        let seen = unsafe { region.phys[1].kernel_ptr::<u64>().read_volatile() };
-        if seen != 0xFEED_FACE_0000_0001 {
+        // What userspace reads through that mapping is what the kernel wrote. A
+        // debugger and a core dump read it as here (`process_vm_readv`,
+        // `get_dump_page`): through the kernel's own alias of the frame, which has
+        // the protection key of the BPF domain.
+        let remote = |page: u64| -> Option<u64> {
+            let mut bytes = [0u8; 8];
+            let access = narf_memory::RemoteAccess {
+                write: false,
+                force: false,
+                expand_stack: None,
+            };
+            let buf = narf_memory::RemoteBuf::Read(&mut bytes);
+            // SAFETY: `aspace` is a live user root; paging is active.
+            let read = unsafe { aspace.access_remote(base + page * 4096, buf, access) };
+            (read == 8).then(|| u64::from_ne_bytes(bytes))
+        };
+        if remote(1) != Some(0xFEED_FACE_0000_0001) {
             arena_test_teardown();
             return TestResult::Fail("the mapping did not show the bytes written after the mmap");
+        }
+        let mut dumped = [0u8; 8];
+        if !aspace.read_dump_page(base + 4096, &mut dumped)
+            || u64::from_ne_bytes(dumped) != 0xFEED_FACE_0000_0001
+        {
+            arena_test_teardown();
+            return TestResult::Fail("a core dump does not have the bytes of the mapping");
+        }
+        // The profiler's reads of user memory (`copy_from_user_nmi`) go there too.
+        let mut sampled = [0u8; 8];
+        let at = narf_memory::VirtAddr::new(base + 4096);
+        if aspace.copy_user_bytes_nofault(at, &mut sampled) != 8 || sampled != dumped {
+            arena_test_teardown();
+            return TestResult::Fail("a sample does not have the bytes of the mapping");
+        }
+        // And `process_vm_writev` writes to the page that the programs have.
+        let bytes = 0xFEED_FACE_0000_0002u64.to_ne_bytes();
+        let access = narf_memory::RemoteAccess {
+            write: true,
+            force: false,
+            expand_stack: None,
+        };
+        // SAFETY: as in `remote`.
+        let wrote = unsafe {
+            aspace.access_remote(base + 4096, narf_memory::RemoteBuf::Write(&bytes), access)
+        };
+        let kernel_sees = {
+            let _scope = narf_memory::bpf_scope::enter();
+            // SAFETY: as for the store above.
+            unsafe { ((arena.kva() + 4096) as *const u64).read_volatile() }
+        };
+        if wrote != 8 || kernel_sees != 0xFEED_FACE_0000_0002 {
+            arena_test_teardown();
+            return TestResult::Fail("a write from another process did not reach the arena");
+        }
+        // `arena_map_mmap`: `VM_DONTEXPAND | VM_DONTCOPY`.
+        let vm_flags = crate::mapped_file::vm_flags_at(aspace.identity(), base);
+        if !vm_flags.dont_copy || !vm_flags.dont_expand || vm_flags.dont_dump {
+            arena_test_teardown();
+            return TestResult::Fail("the arena mapping has other flags than Linux gives it");
         }
 
         // ── direction 2: userspace faults a page the arena had not backed ──
@@ -5540,8 +5596,7 @@ mod tests {
         // A freshly populated page must be zeroed — arena memory is
         // program-visible and must never carry the previous owner's bytes into
         // a userspace mapping.
-        // SAFETY: as above.
-        if unsafe { region.phys[2].kernel_ptr::<u64>().read_volatile() } != 0 {
+        if remote(2) != Some(0) {
             arena_test_teardown();
             return TestResult::Fail("a demand-populated arena page reached userspace unzeroed");
         }
