@@ -137,7 +137,7 @@ fn smoke_accelerator_of_a_driver() -> TestResult {
     // Not a number that a real one has.
     const UNITS: u32 = 0x5a5e;
     across(
-        || registry::register(shared_arc(Npu { units: UNITS })),
+        || registry::register(narf_lib::tcb_arena::TcbArc::new(Npu { units: UNITS })),
         |()| {
             let found = registry::list()
                 .into_iter()

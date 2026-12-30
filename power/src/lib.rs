@@ -19,10 +19,13 @@
 //!
 #![no_std]
 #![feature(allocator_api)]
+#![feature(arbitrary_self_types)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
 extern crate alloc;
+
+use narf_lib::tcb_arena::TcbArc;
 
 pub mod ac;
 pub mod acpi_device_pm;
@@ -186,15 +189,15 @@ pub trait PowerSource: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
-static SOURCES: SharedRegistryLock<TcbVec<Arc<dyn PowerSource>>> =
+static SOURCES: SharedRegistryLock<TcbVec<TcbArc<dyn PowerSource>>> =
     SharedRegistryLock::new(TcbVec::new());
 
-pub fn register_source(source: Arc<dyn PowerSource>) {
+pub fn register_source(source: TcbArc<dyn PowerSource>) {
     narf_memory::debug_assert_shared(&*source);
     SOURCES.lock().push(source);
 }
 
-pub fn list_sources() -> Vec<Arc<dyn PowerSource>> {
+pub fn list_sources() -> Vec<TcbArc<dyn PowerSource>> {
     SOURCES.lock().iter().cloned().collect()
 }
 
@@ -700,7 +703,6 @@ pub fn register_initcalls() {
 }
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::future::Future;

@@ -17,7 +17,7 @@
 //! 1. **Dropping the link detaches.** [`BpfLink::drop`] calls
 //!    [`BpfLink::detach`], so the last `close(2)` on the fd tears the hook
 //!    down. Nothing else is required of the fd layer: dropping the `FdEntry`
-//!    drops the `Arc<dyn FileOps>`, which drops the [`LinkFile`], which drops
+//!    drops the `TcbArc<dyn FileOps>`, which drops the [`LinkFile`], which drops
 //!    the `Arc<BpfLink>`. A `dup`ed fd keeps the link alive, which is the same
 //!    thing it does on Linux.
 //! 2. **The program outlives the attach.** The link holds its own

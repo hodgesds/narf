@@ -6,8 +6,9 @@
 //! subscription creates a native START or RF owner by itself.
 use super::*;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbWeak;
 pub(crate) async fn register(
-    iface: Weak<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbWeak<crate::iface::p2p::P2pDeviceIface>,
     authority: Arc<RadioControlAuthority>,
     frame_type: u16,
     prefix: Vec<u8>,
@@ -48,7 +49,7 @@ pub(crate) async fn register(
 }
 pub(in crate::mt7921::firmware_transport) fn register_session<B: Backend>(
     session: &mut Session<B>,
-    iface: Weak<crate::iface::p2p::P2pDeviceIface>,
+    iface: TcbWeak<crate::iface::p2p::P2pDeviceIface>,
     authority: Arc<RadioControlAuthority>,
     frame_type: u16,
     prefix: &[u8],

@@ -19,6 +19,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A firmware call the model saw.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -850,7 +851,7 @@ fn smoke_power_acpi_shared_resource_on_waits_for_off() -> TestResult {
     }
     let _ = model.taken();
 
-    let spawn = |dev: Arc<AcpiDevice>, state: u8| {
+    let spawn = |dev: TcbArc<AcpiDevice>, state: u8| {
         let result = Arc::new(AtomicI32::new(PENDING));
         let (pm, out) = (pm.clone(), result.clone());
         narf_scheduler::spawn_stackful(async move {

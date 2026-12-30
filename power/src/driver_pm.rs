@@ -12,14 +12,12 @@ use crate::{
     runtime_pm::{RpmError, RpmFuture, RpmStatus, RuntimePmDevice, RuntimePmOps, SchedulerEnv},
     system_pm::{AsyncSystemPm, SystemPmFuture},
 };
-use alloc::{
-    boxed::Box,
-    sync::{Arc, Weak},
-};
+use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// Driver event ABI shared by built-in and module NICs. 0: may autosuspend
@@ -36,8 +34,8 @@ pub struct DriverPm {
     name: TcbString,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    ops: Arc<dyn DriverPowerOps>,
-    pub runtime: Arc<RuntimePmDevice>,
+    ops: TcbArc<dyn DriverPowerOps>,
+    pub runtime: TcbArc<RuntimePmDevice>,
     system: AtomicBool,
     /// The idle poll is asking the driver. It looks at `system` after it set
     /// this, and `prepare` waits for it after it set `system`, so the poll
@@ -65,7 +63,7 @@ impl Drop for Preparing<'_> {
         }
     }
 }
-struct Runtime(Weak<DriverPm>);
+struct Runtime(TcbWeak<DriverPm>);
 fn rpm(rc: i32) -> Result<(), RpmError> {
     match rc {
         0 => Ok(()),
@@ -274,12 +272,13 @@ impl AsyncSystemPm for DriverPm {
         })
     }
 }
-static DEVICES: SharedRegistryLock<TcbVec<Arc<DriverPm>>> = SharedRegistryLock::new(TcbVec::new());
-pub fn unregister(pm: &Arc<DriverPm>) {
+static DEVICES: SharedRegistryLock<TcbVec<TcbArc<DriverPm>>> =
+    SharedRegistryLock::new(TcbVec::new());
+pub fn unregister(pm: &TcbArc<DriverPm>) {
     pm.retire();
-    DEVICES.lock().retain(|entry| !Arc::ptr_eq(entry, pm));
+    DEVICES.lock().retain(|entry| !TcbArc::ptr_eq(entry, pm));
 }
-pub fn lookup(name: &str) -> Option<Arc<DriverPm>> {
+pub fn lookup(name: &str) -> Option<TcbArc<DriverPm>> {
     DEVICES
         .lock()
         .iter()
@@ -290,19 +289,19 @@ pub fn register(
     name: &str,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    ops: Arc<dyn DriverPowerOps>,
-) -> Arc<DriverPm> {
+    ops: TcbArc<dyn DriverPowerOps>,
+) -> TcbArc<DriverPm> {
     narf_memory::debug_assert_shared(&*ops);
     let pm = {
         // The transitions, sysfs and the idle poll reach it, each in its own
         // protection domain.
         let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
-        create(name, cap, device, ops, Arc::new(SchedulerEnv))
+        create(name, cap, device, ops, TcbArc::new(SchedulerEnv))
     };
     DEVICES.lock().push(pm.clone());
     crate::runtime_pm_sysfs::register(device.addr, &pm.runtime);
     crate::system_pm::register_async_system_pm(name, pm.clone());
-    let weak = Arc::downgrade(&pm);
+    let weak = TcbArc::downgrade(&pm);
     narf_scheduler::spawn(async move {
         if let Some(pm) = weak.upgrade() {
             pm.runtime.set_autosuspend_delay(10_000).await;
@@ -327,17 +326,17 @@ fn create(
     name: &str,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    ops: Arc<dyn DriverPowerOps>,
-    env: Arc<dyn crate::runtime_pm::RpmEnv>,
-) -> Arc<DriverPm> {
+    ops: TcbArc<dyn DriverPowerOps>,
+    env: TcbArc<dyn crate::runtime_pm::RpmEnv>,
+) -> TcbArc<DriverPm> {
     let parent = narf_bus::pci::upstream_bridge(&device)
         .and_then(|b| crate::runtime_pm_pci::bridge_node(&b, &env));
-    let pm = Arc::new_cyclic(|weak| DriverPm {
+    let pm = TcbArc::new_cyclic(|weak| DriverPm {
         name: TcbString::copy_from_str(name),
         cap,
         device,
         ops,
-        runtime: RuntimePmDevice::new(name, Some(Arc::new(Runtime(weak.clone()))), parent, env),
+        runtime: RuntimePmDevice::new(name, Some(TcbArc::new(Runtime(weak.clone()))), parent, env),
         system: AtomicBool::new(false),
         polling: AtomicBool::new(false),
         retired: AtomicBool::new(false),

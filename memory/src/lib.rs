@@ -81,6 +81,7 @@ pub mod memtype;
 pub mod migrate;
 pub mod mmu_notifier;
 pub mod module_text;
+mod move_room;
 pub mod numa_tier;
 pub mod oom;
 pub mod page_blocks;
@@ -166,7 +167,7 @@ pub use address_space::{
     FutureLockPolicy, HugeRegion, LateUser, LockedPage, MappingReceipt, MemSizeStats, MmUser,
     MmapPlacement, MoveShared, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
     PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    SharedSwapOut, StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
+    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 
@@ -339,17 +340,19 @@ pub use zswap::{ZswapBackend, ZswapConfig, ZswapStats};
 /// counterpart is [`tcb_arena`]: cap-table slot buffers and
 /// registry storage carved from keyed arena chunks at runtime.
 #[cfg(target_arch = "x86_64")]
-pub fn tcb_static_ranges() -> [(&'static str, u64, u64); 5] {
+pub fn tcb_static_ranges() -> [(&'static str, u64, u64); 6] {
     let (a, b) = x86_64::mmu::early_page_tables_range();
     let (c, d) = frame::pt_registry_range();
     let (e, f) = pageattr::keyed_registry_range();
     let [(g, h), (i, j)] = narf_capabilities::object_table::tcb_pool_ranges();
+    let (k, l, _used) = narf_lib::tcb_arena::early_pool_range();
     [
         ("early page tables", a, b),
         ("PT registry", c, d),
         ("keyed-page registry", e, f),
         ("capability leaf pool", g, h),
         ("capability directory pool", i, j),
+        ("tcb early pool", k, l),
     ]
 }
 #[cfg(not(target_arch = "x86_64"))]

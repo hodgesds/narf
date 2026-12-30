@@ -24,6 +24,7 @@ use crate::{
     bootstrap_mount_authority, clone_filesystem_subtree, posix_access_ok, AccessRequest, Accessor,
     DirOps, FileOps, FileOwner, FsError, FsInstance, MemFs, MountNamespace, OverlayFs,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 type Outcome = Result<(), &'static str>;
 
@@ -56,14 +57,14 @@ fn container_map() -> Arc<IdMap> {
 }
 
 /// A filesystem as itself, and as it looks through an ID-mapped mount.
-type Mounts = (Arc<dyn FsInstance>, Arc<dyn FsInstance>);
+type Mounts = (TcbArc<dyn FsInstance>, TcbArc<dyn FsInstance>);
 
 /// A filesystem with the files `f` (owned by 5:6) and `d/g` (7:7), and `x`,
 /// whose owner 5000 the map leaves out; as itself, and ID-mapped.
 fn fixture() -> Result<Mounts, &'static str> {
-    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new("idmap-src"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("idmap-src"));
     let root = fs.root();
-    let make = |dir: &Arc<dyn DirOps>, name: &str, uid, gid| {
+    let make = |dir: &TcbArc<dyn DirOps>, name: &str, uid, gid| {
         now(dir.create_with_attrs(name, 0o640, uid, gid)).map_err(|_| "creating a file failed")
     };
     make(&root, "f", 5, 6)?;
@@ -74,7 +75,7 @@ fn fixture() -> Result<Mounts, &'static str> {
     Ok((fs, mapped))
 }
 
-fn file(fs: &Arc<dyn FsInstance>, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn file(fs: &TcbArc<dyn FsInstance>, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     now(fs.root().lookup_async(name)).map_err(|_| "a file is missing")
 }
 
@@ -178,7 +179,8 @@ fn acl(user: u32, group: u32) -> Vec<u8> {
 fn acls_and_capabilities_are_mapped() -> Outcome {
     let (fs, mapped) = fixture()?;
     let (stored, shown) = (file(&fs, "f")?, file(&mapped, "f")?);
-    let get = |file: &Arc<dyn FileOps>, name: &str| now(file.get_xattr(name)).unwrap_or_default();
+    let get =
+        |file: &TcbArc<dyn FileOps>, name: &str| now(file.get_xattr(name)).unwrap_or_default();
 
     let name = XATTR_NAME_POSIX_ACL_ACCESS;
     if now(shown.set_xattr(name, &acl(100_050, 100_060), 0)).is_err() {
@@ -279,7 +281,7 @@ fn binds_keep_the_mapping() -> Outcome {
     let ns = MountNamespace::from_mounts(&[], None, None);
     for (path, fs) in [("/", &fs), ("/m", &mapped)] {
         if ns
-            .mount_arc_on_top(&auth, path, Arc::clone(fs), 0, None)
+            .mount_arc_on_top(&auth, path, TcbArc::clone(fs), 0, None)
             .is_err()
         {
             return Err("mounting failed");
@@ -327,7 +329,7 @@ kernel_test_in!("filesystem/idmap", smoke_idmap_binds_keep_the_mapping);
 /// what it can hold (`ovl_upper_mnt_idmap`). A directory it cannot hold is not
 /// copied up in part.
 fn overlay_stores_through_the_upper_mapping() -> Outcome {
-    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new("idmap-ovl-upper"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("idmap-ovl-upper"));
     let lower = MemFs::new("idmap-ovl-lower").root();
     for (name, id) in [("held", 100_007), ("unheld", 7)] {
         let dir = now(lower.mkdir(name)).map_err(|_| "creating a directory failed")?;

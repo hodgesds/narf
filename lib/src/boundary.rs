@@ -595,6 +595,18 @@ pub fn clear_frame_close_live_verified(mask: u32) {
     FRAME_CLOSE_LIVE_VERIFIED.fetch_and(!mask, core::sync::atomic::Ordering::AcqRel);
 }
 
+/// Whether the trap-entry set is live-verified TCB-tagged:
+/// the census-backed `frame_tcb_tagged` verdict. True only
+/// after frame tagged every trap-table range `FRAME_TCB` on
+/// every alias and recorded it (x86_64 frame confinement);
+/// false on aarch64 (FRAME is the untagged domain by design),
+/// with confinement off, and after any tagging failure clears
+/// the verification. Callers must read this, not assert the
+/// prerequisite record.
+pub fn frame_tcb_tagged() -> bool {
+    FRAME_CLOSE_LIVE_VERIFIED.load(core::sync::atomic::Ordering::Acquire) & (1 << 2) != 0
+}
+
 /// Bits 2 and 3 of the prerequisite mask that are not
 /// live-verified. Zero only once frame has recorded both.
 pub fn frame_close_live_missing_mask() -> u32 {

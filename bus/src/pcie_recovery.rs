@@ -35,7 +35,6 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_capabilities::{Cap, Write};
@@ -44,6 +43,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::addr::BusAddr;
 use crate::device::BusDevice;
 use crate::registry::BusDeviceCap;
+use narf_lib::tcb_arena::TcbArc;
 
 /// What kind of error the Root Port / DPC port saw. Mirrors Linux's
 /// `pci_channel_state_t`.
@@ -182,7 +182,7 @@ pub trait ErrorCallback: Send + Sync {
 /// Registry entry — opaque to consumers.
 struct CallbackEntry {
     addr: BusAddr,
-    cb: Arc<dyn ErrorCallback>,
+    cb: TcbArc<dyn ErrorCallback>,
 }
 
 impl core::fmt::Debug for CallbackEntry {
@@ -198,7 +198,7 @@ static CALLBACKS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<CallbackEntry>> =
 
 /// Register a driver's error callback for `bdf`. Replaces any
 /// previously registered entry. Safe to call from any context.
-pub fn register_error_callback(bdf: BusAddr, cb: Arc<dyn ErrorCallback>) {
+pub fn register_error_callback(bdf: BusAddr, cb: TcbArc<dyn ErrorCallback>) {
     let mut tbl = CALLBACKS.lock();
     if let Some(slot) = tbl.iter_mut().find(|e| e.addr == bdf) {
         slot.cb = cb;
@@ -214,7 +214,7 @@ pub fn unregister_error_callback(bdf: BusAddr) {
 }
 
 /// Look up a registered callback. Returns `None` if no driver opted in.
-pub fn lookup_error_callback(bdf: BusAddr) -> Option<Arc<dyn ErrorCallback>> {
+pub fn lookup_error_callback(bdf: BusAddr) -> Option<TcbArc<dyn ErrorCallback>> {
     let tbl = CALLBACKS.lock();
     tbl.iter().find(|e| e.addr == bdf).map(|e| e.cb.clone())
 }
@@ -325,7 +325,7 @@ pub fn do_recovery(
 ) -> RecoveryOutcome {
     // Snapshot all the callbacks up-front so a concurrent
     // register/unregister can't change the broadcast set mid-flight.
-    let cbs: Vec<(BusAddr, Option<Arc<dyn ErrorCallback>>)> = subtree
+    let cbs: Vec<(BusAddr, Option<TcbArc<dyn ErrorCallback>>)> = subtree
         .iter()
         .map(|a| (*a, lookup_error_callback(*a)))
         .collect();

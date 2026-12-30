@@ -31,6 +31,7 @@
 //! cannot be pinned in bpffs; `BPF_OBJ_GET_INFO_BY_FD` on its fd reports the
 //! `BPF_LINK_TYPE_SOCKMAP` info.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 use alloc::sync::Arc;
@@ -241,7 +242,7 @@ pub(crate) fn link_create(attr: &[u8], which: Which) -> i64 {
     };
     // A failed install drops the file and with it the link, which empties
     // the slot again.
-    let ops: Arc<dyn narf_filesystem::FileOps> = Arc::new(SockmapLinkFile::new(link));
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = TcbArc::new(SockmapLinkFile::new(link));
     match fd::install(
         current_task_id(),
         crate::fd::FdEntry {

@@ -19,19 +19,19 @@
 
 use alloc::format;
 use alloc::string::ToString;
-use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::{
     kobject_add_attr, kobject_add_attr_mode, kobject_add_writable_attr, Kobject,
 };
 
 use crate::loader::Module;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Install `/sys/module/<name>/` for the supplied module.
 ///
 /// Idempotent — re-installing on the same name replaces the
 /// previous kobject tree (which lets reloads work cleanly).
-pub fn install_module(module: &narf_lib::tcb_arena::TcbArc<Module>) -> Arc<Kobject> {
+pub fn install_module(module: &narf_lib::tcb_arena::TcbArc<Module>) -> TcbArc<Kobject> {
     // The module kset, shared with built-in parameters
     // (`mod_sysfs_init`); its `uevent` comes with the kobject.
     let kobj = narf_filesystem::sysfs::module_kobject(module.name());

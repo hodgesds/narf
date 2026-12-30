@@ -33,6 +33,7 @@ use crate::fwnode::{software_node_register, Fwnode, PropertyEntry, PropertyValue
 use crate::typec::{Orientation, TypecConnector};
 use crate::typec_class;
 use crate::usb_role::{install_work_spawner, UsbRoleWork};
+use narf_lib::tcb_arena::TcbArc;
 
 /// A provider recording every orientation and state it is given. Each set
 /// sleeps once (answers `Pending`) before it records, as a provider waiting
@@ -144,7 +145,7 @@ fn finish(r: Result<(), &'static str>) -> TestResult {
     }
 }
 
-fn path(parts: &[&str]) -> Option<Arc<Kobject>> {
+fn path(parts: &[&str]) -> Option<TcbArc<Kobject>> {
     let mut cur = get_root();
     for p in parts {
         cur = cur.get_child(p)?;

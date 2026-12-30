@@ -8,6 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_scheduler::block_on_spin;
@@ -229,7 +230,7 @@ fn chown_and_chmod_stay(_user_ns: &UserNs) -> Outcome {
     fn moved() -> Vec<NetIfaceInfo> {
         alloc::vec![dev("own3", NET_NS, "new3")]
     }
-    let file_in = |net_ns, device: &str, name: &str| -> Result<Arc<dyn FileOps>, &'static str> {
+    let file_in = |net_ns, device: &str, name: &str| -> Result<TcbArc<dyn FileOps>, &'static str> {
         let mut dir = SysFs::of_net_ns(net_ns).root();
         for component in ["devices", "virtual", "net", device] {
             dir = dir.lookup_dir(component).ok_or("no device")?;
@@ -237,7 +238,7 @@ fn chown_and_chmod_stay(_user_ns: &UserNs) -> Outcome {
         dir.lookup(name).ok_or("no file")
     };
     let file = |device: &str, name: &str| file_in(0, device, name);
-    let is = |file: &Arc<dyn FileOps>, owners: (u32, u32), perms: u16| {
+    let is = |file: &TcbArc<dyn FileOps>, owners: (u32, u32), perms: u16| {
         file.owners() == owners && file.stat().mode.perms == perms
     };
     install_net_snapshot_hook(device);

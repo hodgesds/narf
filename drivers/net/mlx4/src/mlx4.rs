@@ -21,7 +21,6 @@
 
 use core::sync::atomic::{fence, Ordering};
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::platform::{map_bar, BusDevice, MmioRegion};
@@ -67,7 +66,11 @@ use crate::platform::{
     console as narf_console, scheduler as narf_scheduler, time as narf_time,
     Lock as IrqSafeSpinLock,
 };
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
 use cmd::CmdOp;
+#[cfg(feature = "builtin")]
+use narf_lib::tcb_arena::TcbArc;
 
 #[cfg(feature = "builtin")]
 mod tests;
@@ -389,9 +392,9 @@ pub struct Mlx4Eth {
     /// it (which capped upload with retransmits). Supersedes the
     /// `tx_ipc_ring` + pump path.
     #[cfg(feature = "builtin")]
-    tx_queue: Arc<narf_net::txq::TxQueue>,
+    tx_queue: TcbArc<narf_net::txq::TxQueue>,
     #[cfg(feature = "builtin")]
-    tx_dma_pool: Arc<narf_io::pool::DmaPool>,
+    tx_dma_pool: TcbArc<narf_io::pool::DmaPool>,
     #[cfg(feature = "builtin")]
     rx_ipc_prod: IrqSafeSpinLock<Option<Producer<Frame, RX_RING_N>>>,
     #[cfg(feature = "builtin")]
@@ -692,7 +695,7 @@ impl Mlx4Eth {
     /// # Safety
     /// Caller owns the device's BARs exclusively for the duration of
     /// init.
-    pub unsafe fn bring_up(device: &BusDevice) -> Result<Arc<Self>, Mlx4Error> {
+    pub unsafe fn bring_up(device: &BusDevice) -> Result<TcbArc<Self>, Mlx4Error> {
         // SAFETY: caller-authority over the device.
         let mmio = unsafe { map_bar(device, 0) }.map_err(|_| Mlx4Error::BarMapFailed)?;
         // SAFETY: caller-authority over the device; BAR2 is the UAR region.
@@ -709,7 +712,7 @@ impl Mlx4Eth {
             #[cfg(feature = "builtin")]
             tx_prod,
         );
-        let dev = Self::run_bringup(Arc::new(dev))?;
+        let dev = Self::run_bringup(TcbArc::new(dev))?;
         #[cfg(feature = "builtin")]
         spawn_pumps(dev.clone(), tx_cons);
         Ok(dev)
@@ -767,7 +770,7 @@ impl Mlx4Eth {
                 max_frame_descs: 1,
             }),
             #[cfg(feature = "builtin")]
-            tx_dma_pool: Arc::new(narf_io::pool::DmaPool::new_for(
+            tx_dma_pool: TcbArc::new(narf_io::pool::DmaPool::new_for(
                 narf_io::DmaDevice::coherent(),
                 MAX_TSO_BYTES,
                 DomainId::DRIVER_0,
@@ -783,17 +786,17 @@ impl Mlx4Eth {
     /// Bring the HCA and the port up for the first time. What the firmware
     /// tells on the way goes into the new controller, which nobody else has
     /// yet: the pumps start after this.
-    fn run_bringup(mut dev: Arc<Self>) -> Result<Arc<Self>, Mlx4Error> {
+    fn run_bringup(mut dev: TcbArc<Self>) -> Result<TcbArc<Self>, Mlx4Error> {
         use core::fmt::Write as _;
         let hca = dev.start_hca()?;
         {
             let d =
-                Arc::get_mut(&mut dev).ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?;
+                TcbArc::get_mut(&mut dev).ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?;
             #[cfg(feature = "builtin")]
             {
                 let dma = narf_bus::dma::configure_masked(&d.device, u64::MAX)
                     .map_err(|_| Mlx4Error::Other("DMA configuration failed"))?;
-                d.tx_dma_pool = Arc::new(narf_io::pool::DmaPool::new_for(
+                d.tx_dma_pool = TcbArc::new(narf_io::pool::DmaPool::new_for(
                     dma,
                     if hca.dev_cap.eth_lso {
                         MAX_TSO_BYTES
@@ -807,7 +810,7 @@ impl Mlx4Eth {
             d.adopt(&hca);
         }
         dev.start_port()?;
-        Arc::get_mut(&mut dev)
+        TcbArc::get_mut(&mut dev)
             .ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?
             .bringup_deadline = None;
         dev.refresh_link()?;
@@ -2013,7 +2016,7 @@ impl narf_net::txq::TxBackpressure for Mlx4Eth {
     fn tx_queue_count(&self) -> u16 {
         1
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<narf_net::txq::TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<narf_net::txq::TxQueue>> {
         (q == 0).then(|| self.tx_queue.clone())
     }
     fn tx_select_queue(&self, _frame: &[u8]) -> u16 {
@@ -2142,11 +2145,11 @@ impl crate::HwNic for Mlx4Eth {
 // ── Probe / registration ────────────────────────────────────────────
 
 #[cfg(feature = "builtin")]
-static CONTROLLERS: IrqSafeSpinLock<Vec<Arc<Mlx4Eth>>> = IrqSafeSpinLock::new(Vec::new());
+static CONTROLLERS: IrqSafeSpinLock<Vec<TcbArc<Mlx4Eth>>> = IrqSafeSpinLock::new(Vec::new());
 
 /// The probed controller at `index`.
 #[cfg(feature = "builtin")]
-pub fn controller(index: usize) -> Option<Arc<Mlx4Eth>> {
+pub fn controller(index: usize) -> Option<TcbArc<Mlx4Eth>> {
     CONTROLLERS.lock().get(index).cloned()
 }
 
@@ -2295,7 +2298,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 #[derive(Debug)]
 #[cfg(feature = "builtin")]
 pub struct Mlx4NetIface {
-    nic: Arc<Mlx4Eth>,
+    nic: TcbArc<Mlx4Eth>,
 }
 
 #[cfg(feature = "builtin")]
@@ -2326,7 +2329,7 @@ impl narf_net::Interface for Mlx4NetIface {
 }
 
 #[cfg(feature = "builtin")]
-fn spawn_pumps(device: Arc<Mlx4Eth>, tx_cons: Consumer<Frame, TX_RING_N>) {
+fn spawn_pumps(device: TcbArc<Mlx4Eth>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // The CQ is polled, without an interrupt that would name a CPU. The TX
     // pump reaps the same CQ when the send queue is full, received frames
     // included, so it stays on the CPU of the RX pump.
@@ -2347,7 +2350,7 @@ fn spawn_pumps(device: Arc<Mlx4Eth>, tx_cons: Consumer<Frame, TX_RING_N>) {
 }
 
 #[cfg(feature = "builtin")]
-async fn mlx4_rx_pump(device: Arc<Mlx4Eth>) {
+async fn mlx4_rx_pump(device: TcbArc<Mlx4Eth>) {
     let idle_cycles = narf_time::ns_to_cycles(RX_POLL_INTERVAL_NS);
     let busy_cycles = narf_time::ns_to_cycles(TX_COMPLETION_POLL_NS);
     loop {
@@ -2382,7 +2385,7 @@ async fn mlx4_rx_pump(device: Arc<Mlx4Eth>) {
 }
 
 #[cfg(feature = "builtin")]
-async fn mlx4_tx_pump(device: Arc<Mlx4Eth>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn mlx4_tx_pump(device: TcbArc<Mlx4Eth>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(first) = tx_cons.recv().await {
         // Service a burst per wakeup: the frame we just blocked for plus
         // everything already queued behind it. Post each WQE without a

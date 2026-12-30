@@ -19,16 +19,20 @@
 //! and becomes active if that happened before. The others go: to swap, or, if it is a page of
 //! a file, away. What has the page, a mapping, a file or the swap cache, is found from the
 //! frame: through the reverse map ([`crate::rmap`]), the slot of the swap cache, or the key
-//! that the cache of the file left with the page ([`lru::set_file_key`]). A page may be freed
+//! that the cache of the file left with the page ([`lru::set_file_key`]). Those that have a
+//! page since a fork and have not touched it have not used it either. They are looked for when
+//! the page is to go ([`crate::address_space::fork_family`]). A page may be freed
 //! by its owner at any time while it is off its list, and the frame may have another page then.
 //! So every owner is asked for the page by name and checks that it is still in this frame,
 //! with its own lock held, before anything happens to it.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Weak;
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::address_space::{AddressSpace, LateUser, PageUse, SharedSwapOut};
+use crate::address_space::{fork_family, AddressSpace, LateUser, PageUse, SharedSwapOut};
 use crate::frame::{cow, MAX_NUMA_NODES};
 use crate::lru::{self, Cluster, Counted, FileKey, Isolated, Lru, CLUSTER};
 use crate::reclaim::{AnonScan, ReclaimCtx, ReclaimFlags, SWAPPINESS_ANON_ONLY};
@@ -38,7 +42,7 @@ use crate::vmstat::{
     count_event, mod_node, node_pages, split_frame_word, NodeItem, PageKind, Reclaimer, VmEvent,
     ACTIVE, LAZYFREE, RECLAIM, REFERENCED, SWAPCACHE_ONLY, UNEVICTABLE, WORKINGSET,
 };
-use crate::{PhysAddr, PAGE_SIZE};
+use crate::{PhysAddr, VirtAddr, PAGE_SIZE};
 
 /// `DEF_PRIORITY`.
 const DEF_PRIORITY: u32 = 12;
@@ -168,14 +172,28 @@ pub(crate) struct Spaces {
 struct Met {
     space: LateUser,
     /// The process that has it is in the cgroup that the pass is for (`mm_match_cgroup`), or
-    /// the pass is for all.
-    matches: bool,
+    /// the pass is for all. `None`: nobody has asked yet.
+    matches: Option<bool>,
+}
+
+impl Met {
+    fn new(space: LateUser, matches: Option<bool>) -> Self {
+        // Frames that it unmapped and that wait for their batch only.
+        space.flush_deferred();
+        Self { space, matches }
+    }
 }
 
 impl core::fmt::Debug for Spaces {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_tuple("Spaces").field(&self.met.len()).finish()
     }
+}
+
+/// `mm_match_cgroup` for the process `pid`, 0 if it is not known, and a pass for cgroup
+/// `target`.
+fn matches(pid: u64, target: u32) -> bool {
+    target == 0 || pid == 0 || crate::memcg::is_member(pid, target)
 }
 
 impl Spaces {
@@ -196,13 +214,85 @@ impl Spaces {
     pub(crate) fn meet(&mut self, root: PhysAddr) {
         let target = self.target;
         self.met.entry(root.as_u64()).or_insert_with(|| {
-            let (space, pid) = crate::migrate::resolve_with_process(root)?;
-            let space = LateUser::of(&space)?;
-            // Frames that it unmapped and that wait for their batch only.
-            space.flush_deferred();
-            let matches = target == 0 || pid == 0 || crate::memcg::is_member(pid, target);
-            Some(Met { space, matches })
+            let mut process = 0;
+            let space = LateUser::take(|| {
+                let (space, pid) = crate::migrate::resolve_with_process(root)?;
+                process = pid;
+                Some(space)
+            })?;
+            Some(Met::new(space, Some(matches(process, target))))
         });
+    }
+
+    /// [`Self::meet`] for all who have a page. Each is looked for among all tasks. So if there
+    /// are several, the family of one is gone through for the others first: mostly they are of
+    /// it.
+    pub(crate) fn meet_all(&mut self, owners: impl Iterator<Item = Owner>) {
+        let mut roots: Vec<u64> = Vec::new();
+        for Owner { root, .. } in owners {
+            if self.met.contains_key(&root.as_u64()) {
+                continue;
+            }
+            // A pass for a cgroup asks for the process of each in any case.
+            if self.target != 0 || roots.try_reserve(1).is_err() {
+                self.meet(root);
+            } else {
+                roots.push(root.as_u64());
+            }
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        while let Some(root) = roots.pop() {
+            let root = PhysAddr::new(root);
+            self.meet(root);
+            let family = self.there(root).map_or(0, AddressSpace::fork_family);
+            if family != 0 && !roots.is_empty() {
+                self.meet_family(family, &roots);
+                roots.retain(|root| !self.met.contains_key(root));
+            }
+        }
+    }
+
+    /// Keep those of `family` whose page-table roots are among `roots`, which are in order.
+    fn meet_family(&mut self, family: u64, roots: &[u64]) {
+        let met = &mut self.met;
+        let mut left = roots.len();
+        let wants = |root: PhysAddr| roots.binary_search(&root.as_u64()).is_ok();
+        fork_family::for_each_member(family, 0, wants, |root, space| {
+            if let Some(space) = LateUser::take(|| space.upgrade()) {
+                met.insert(root.as_u64(), Some(Met::new(space, Some(true))));
+            }
+            left = left.saturating_sub(1);
+            if left == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+    }
+
+    /// Have `look` look at the address space of a fork family that `space` leads to, whose
+    /// page tables are at `root`. It is kept, for [`Self::there`], if the answer is yes. One that
+    /// is gone or about to be has its pages stay for this time.
+    pub(crate) fn ask(
+        &mut self,
+        root: PhysAddr,
+        space: &Weak<AddressSpace>,
+        look: &mut dyn FnMut(&AddressSpace) -> bool,
+    ) {
+        if let Some(met) = self.met.get(&root.as_u64()) {
+            if let Some(met) = met {
+                look(&met.space);
+            }
+            return;
+        }
+        let Some(space) = LateUser::take(|| space.upgrade()) else {
+            return;
+        };
+        let met = Met::new(space, (self.target == 0).then_some(true));
+        if look(&met.space) {
+            self.met.insert(root.as_u64(), Some(met));
+        }
     }
 
     pub(crate) fn there(&self, root: PhysAddr) -> Option<&AddressSpace> {
@@ -214,8 +304,13 @@ impl Spaces {
     /// (`invalid_folio_referenced_vma`). `None` if it cannot be asked.
     fn page_use(&mut self, owner: Owner, phys: PhysAddr) -> Option<PageUse> {
         self.meet(owner.root);
-        let met = self.met.get(&owner.root.as_u64())?.as_ref()?;
-        let page = met.space.page_use(owner.va, phys, met.matches);
+        let target = self.target;
+        let met = self.met.get_mut(&owner.root.as_u64())?.as_mut()?;
+        let matches = *met.matches.get_or_insert_with(|| {
+            let found = crate::migrate::resolve_with_process(owner.root);
+            matches(found.map_or(0, |(_, pid)| pid), target)
+        });
+        let page = met.space.page_use(owner.va, phys, matches);
         Some(page)
     }
 }
@@ -239,12 +334,15 @@ fn frames_of(folio: &Isolated) -> impl Iterator<Item = PhysAddr> {
 
 /// `folio_referenced`: ask every mapping of the pages of `folio`, which all start anew then.
 /// `None` if one of them cannot be asked now, as its address space is about to end.
+///
+/// Who has a page without a leaf since a fork is no mapping here and has not used it.
 fn references(spaces: &mut Spaces, folio: &Isolated) -> Option<References> {
     let mut found = References::default();
     let mut owners: Vec<(PhysAddr, Owner)> = Vec::new();
     for phys in frames_of(folio) {
         crate::rmap::for_each_owner(phys, |owner| owners.push((phys, owner)));
     }
+    spaces.meet_all(owners.iter().map(|&(_, owner)| owner));
     for (phys, owner) in owners {
         let page = spaces.page_use(owner, phys)?;
         found.used += u32::from(page.used);
@@ -536,7 +634,8 @@ fn swap_out(
     spaces: &mut Spaces,
     shrunk: &mut Shrunk,
 ) {
-    // Addresses by root, so that neighbours go together, and what several have.
+    // Addresses by root, so that neighbours go together, and what several have, or somebody
+    // whom the reverse map does not name, or who has no leaf for it.
     let mut alone: Vec<(u64, u64, PhysAddr)> = Vec::new();
     let mut shared: Vec<u64> = Vec::new();
     let mut of_files: Vec<Isolated> = Vec::new();
@@ -564,8 +663,8 @@ fn swap_out(
             of_files.push(*page);
             continue;
         }
-        let merged = crate::ksm::is_merged(page.phys);
-        match crate::rmap::sole_owner(page.phys).filter(|_| !merged) {
+        let shares = crate::ksm::is_merged(page.phys) || cow::count_beside_cache(page.phys) > 1;
+        match crate::rmap::sole_owner(page.phys).filter(|_| !shares) {
             Some(owner) => alone.push((owner.root.as_u64(), owner.va.as_u64(), page.phys)),
             None => shared.push(page.phys.raw()),
         }
@@ -583,21 +682,28 @@ fn swap_out(
         let mut candidates = Vec::new();
         user.collect_anon_reclaim_candidates_at(&mut candidates, &pages, scan);
         let plan = crate::reclaim::plan_reclaim_ranges(&candidates, pages.len(), pages.len());
-        if plan.ranges.is_empty() {
-            continue;
+        let mut swapped = 0;
+        if !plan.ranges.is_empty() {
+            // What it looks at and takes is counted with the list.
+            let ctx = ReclaimCtx {
+                flags: ReclaimFlags::empty(),
+                ..ReclaimCtx::global(pages.len())
+            };
+            // SAFETY: `spaces` keeps the address space, whose root is live, and the executor
+            // checks every range against it.
+            swapped = unsafe { user.swap_out_reclaim_plan(&plan, &ctx) }.swapped_pages;
+            shrunk.freed += swapped as u64;
         }
-        // What it looks at and takes is counted with the list.
-        let ctx = ReclaimCtx {
-            flags: ReclaimFlags::empty(),
-            ..ReclaimCtx::global(pages.len())
-        };
-        // SAFETY: `spaces` keeps the address space, whose root is live, and the executor
-        // checks every range against it.
-        let report = unsafe { user.swap_out_reclaim_plan(&plan, &ctx) };
-        shrunk.freed += report.swapped_pages as u64;
+        if swapped != pages.len() {
+            for &(va, phys) in &pages {
+                if user.lacks_leaf(VirtAddr::new(va), phys) {
+                    shared.push(phys.raw());
+                }
+            }
+        }
     }
     if !shared.is_empty() {
-        let gone = SharedSwapOut::new().swap_out_frames(&shared, shared.len(), scan);
+        let gone = SharedSwapOut { spaces }.swap_out_frames(&shared, shared.len(), scan);
         shrunk.freed += gone as u64;
     }
     if !of_files.is_empty() {
@@ -616,23 +722,30 @@ fn swap_out(
 }
 
 /// `shrink_folio_list` for a page that its program gave up with `MADV_FREE`: it goes, unless
-/// it was written to since. Then it is a page like any other again.
+/// it was written to since, or somebody else has it who wants it. Then it is a page like any
+/// other again.
 fn discard(spaces: &mut Spaces, phys: PhysAddr) -> Fate {
-    let Some(owner) = crate::rmap::sole_owner(phys) else {
-        // Several have it since a fork, or nobody any more.
-        take_back(phys);
-        return Fate::Activate;
+    let shares = crate::ksm::is_merged(phys) || cow::count_beside_cache(phys) > 1;
+    // Behind `PROT_NONE` it goes the way of those that several have.
+    let owner = crate::rmap::sole_owner(phys).filter(|owner| {
+        let has_leaf = |space: &AddressSpace| !space.lacks_leaf(owner.va, phys);
+        !shares && spaces.get(owner.root).is_none_or(has_leaf)
+    });
+    let discarded = match owner {
+        Some(owner) => spaces
+            .get(owner.root)
+            .and_then(|space| space.discard_lazyfree_page(owner.va, phys)),
+        None => SharedSwapOut { spaces }.discard_page(phys),
     };
-    let Some(space) = spaces.get(owner.root) else {
-        return Fate::Keep;
-    };
-    match space.discard_lazyfree_page(owner.va, phys) {
+    match discarded {
         Some(true) => Fate::Gone,
         Some(false) => {
             take_back(phys);
             Fate::Activate
         }
-        None => Fate::Keep,
+        None if owner.is_some() => Fate::Keep,
+        // Not everybody who has it was found. It stays given up.
+        None => Fate::Activate,
     }
 }
 

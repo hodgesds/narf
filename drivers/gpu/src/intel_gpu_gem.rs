@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::dma_buf::{dma_resv_usage_rw, DmaBufObject, DmaResvFence, DmaResvUsage};
 use narf_filesystem::{FsError, IoctlContext, MmapBacking};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_memory::frame::PhysFrame;
 
@@ -1492,7 +1493,7 @@ impl GemObject {
     /// precede the common CPU/GPU admission lock; mutation is one batch.
     pub(crate) fn import_fences(
         &self,
-        fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+        fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
         write: bool,
     ) {
         if fences.is_empty() {

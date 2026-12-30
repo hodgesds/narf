@@ -8,6 +8,7 @@
 use super::*;
 use crate::brcmfmac::runtime_tests::station_model::ap_model::{CLIENT, RATES};
 use narf_capabilities::{Cap, Invoke};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::{ap_control::ApControlAuthority, WirelessNetIface};
 
 // Native flow retirement and watchdog settling really wait on the clock.
@@ -172,8 +173,8 @@ fn ethernet() -> Vec<u8> {
     out
 }
 struct Bound {
-    device: Arc<ModelDevice>,
-    iface: Arc<dyn WirelessNetIface>,
+    device: TcbArc<ModelDevice>,
+    iface: TcbArc<dyn WirelessNetIface>,
     bus: Handle,
     admin: narf_net::AdminHandle,
     source: Arc<Source>,
@@ -211,7 +212,7 @@ impl Bound {
         })
         .map_err(|_| "AP original admin authority")?
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = device.clone();
         narf_wireless::registry::register(iface.clone());
         // Production attachment binds this exact receiver's ndo open/stop
         // target before administrative UP. Exercise the same AP DOWN

@@ -8,8 +8,8 @@
 //! when a listener of a `SO_REUSEPORT` group stops. Another one of the group takes them
 //! over, the half-open ones too.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -18,7 +18,7 @@ use super::listeners::others_of_group;
 use super::mib::{self, Mib};
 use super::state_machine::TcpState;
 
-type Shared = Arc<IrqSafeSpinLock<Tcb>>;
+type Shared = TcbArc<IrqSafeSpinLock<Tcb>>;
 
 /// The listener `from` stops, and `queue` are those of its `children` that only wait for
 /// `accept`. If `net.ipv4.tcp_migrate_req` is on and it was one of a `SO_REUSEPORT`

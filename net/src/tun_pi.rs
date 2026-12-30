@@ -16,7 +16,7 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use narf_lib::tcb_map::TcbQueue;
 
 /// `IFF_TUN`: IP packet device.
@@ -1248,11 +1248,11 @@ struct TunDev {
     ring_size: usize,
     /// The device's `struct netdev_queue`s. As many as there were files at a
     /// time, and one.
-    txqs: TcbVec<Arc<TxQueue>>,
+    txqs: TcbVec<TcbArc<TxQueue>>,
     /// The transmit-queue contract, from the first file with
     /// `IFF_BACKPRESSURE` on. Without that flag a queue never stops, and what
     /// a full ring does not take is lost with or without a qdisc before it.
-    tx: Option<Arc<TunTx>>,
+    tx: Option<TcbArc<TunTx>>,
     txflt: TapFilter,
     /// `tun->cbpf_prog` and `tun->fprog`.
     cbpf_prog: Option<Arc<cbpf::Program>>,
@@ -1294,7 +1294,7 @@ impl TunDev {
     /// `__tun_detach`: the last file takes over the queue, with what waits for
     /// it. The packets of the file that leaves go. The caller runs the wake
     /// passes once `DEVS` is unlocked, and drops the file.
-    fn vacate(&mut self, queue: usize) -> (TunFile, [Option<Arc<TxQueue>>; 2]) {
+    fn vacate(&mut self, queue: usize) -> (TunFile, [Option<TcbArc<TxQueue>>; 2]) {
         let file = self.files.swap_remove(queue);
         let last = self.files.len();
         self.flows.retain(|_, (at, _)| usize::from(*at) != last);
@@ -1316,7 +1316,7 @@ impl TunDev {
 
     /// `tun_attach`: `file` is the next queue. `txq` is for a device that never
     /// had so many.
-    fn occupy(&mut self, file: TunFile, txq: Arc<TxQueue>) -> Option<Arc<TxQueue>> {
+    fn occupy(&mut self, file: TunFile, txq: TcbArc<TxQueue>) -> Option<TcbArc<TxQueue>> {
         let queue = self.files.len();
         self.files.push(file);
         if self.txqs.len() == queue {
@@ -1327,7 +1327,7 @@ impl TunDev {
 
     /// `netdev_get_tx_queue` of a queue that backpressure may stop: the device
     /// asks for it, runs, and has a qdisc that keeps the frames.
-    fn stoppable(&self, queue: usize) -> Option<&Arc<TxQueue>> {
+    fn stoppable(&self, queue: usize) -> Option<&TcbArc<TxQueue>> {
         let txq = self.txqs.get(queue)?;
         let keeps = txq.is_active() && txq.qdisc_kind() != crate::txq::QdiscKind::Noqueue;
         (self.tx.is_some() && self.flags & IFF_BACKPRESSURE != 0 && keeps).then_some(txq)
@@ -1335,7 +1335,7 @@ impl TunDev {
 
     /// `tun_force_wake_queue`. The caller runs the queue's wake pass
     /// ([`TxQueue::run_wakeups`]) once `DEVS` is unlocked.
-    fn force_wake(&mut self, queue: usize) -> Option<Arc<TxQueue>> {
+    fn force_wake(&mut self, queue: usize) -> Option<TcbArc<TxQueue>> {
         if let Some(file) = self.files.get_mut(queue) {
             file.cons_cnt = 0;
         }
@@ -1344,7 +1344,7 @@ impl TunDev {
 
     /// `__tun_wake_queue` after one packet was read: a stopped queue goes on
     /// when half of its ring, or all of it, has been read.
-    fn consumed(&mut self, queue: usize) -> Option<Arc<TxQueue>> {
+    fn consumed(&mut self, queue: usize) -> Option<TcbArc<TxQueue>> {
         let txq = self.txqs.get(queue).filter(|txq| txq.is_stopped())?.clone();
         let half = self.ring_size / 2;
         let file = self.files.get_mut(queue)?;
@@ -1610,7 +1610,7 @@ pub fn tun_set_iff(
 
 /// A `struct netdev_queue`. The device tells it when to stop, so the numbers
 /// that a ring of descriptors has mean nothing.
-fn new_txq() -> Arc<TxQueue> {
+fn new_txq() -> TcbArc<TxQueue> {
     TxQueue::new(TxQueueGeometry {
         ring_len: TUN_READQ_SIZE,
         max_frame_descs: 1,
@@ -1626,7 +1626,7 @@ fn publish_queues(cookie: u64) {
             return;
         };
         if dev.tx.is_none() && dev.flags & IFF_BACKPRESSURE != 0 {
-            dev.tx = Some(shared_arc(TunTx { cookie }));
+            dev.tx = Some(TcbArc::new(TunTx { cookie }));
         }
         dev.tx
             .clone()
@@ -2191,7 +2191,7 @@ impl TxBackpressure for TunTx {
             .map_or(0, |d| d.files.len().max(1) as u16)
     }
 
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         let g = DEVS.lock();
         let dev = g.iter().find(|d| d.cookie == self.cookie)?;
         if usize::from(q) >= dev.files.len().max(1) {

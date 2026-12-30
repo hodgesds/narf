@@ -19,6 +19,7 @@ use crate::{
     bootstrap_mount_authority, mnt_flags, DirOps, FsError, FsInstance, MemFs, MntPropagation,
     MountNamespace, NsOwner,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 type Outcome = Result<(), &'static str>;
 
@@ -31,7 +32,7 @@ fn report(outcome: Outcome) -> TestResult {
 
 /// Mount a fresh in-memory filesystem at `path`, on top.
 fn mount(ns: &MountNamespace, path: &str, name: &'static str) -> Outcome {
-    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new(name));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new(name));
     ns.mount_arc_on_top(&bootstrap_mount_authority(), path, fs, 0, None)
         .map(|_| ())
         .map_err(|_| "mounting an in-memory filesystem failed")
@@ -973,7 +974,7 @@ impl Asked {
 }
 
 impl FsInstance for Asked {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.fs.root()
     }
 
@@ -997,7 +998,7 @@ impl FsInstance for Asked {
 fn table_is_not_behind_a_spinlock() -> Outcome {
     let host = shared_ns()?;
     let peer = host.snapshot();
-    let asked = Arc::new(Asked {
+    let asked = TcbArc::new(Asked {
         fs: MemFs::new("prop-asked"),
         in_spinlock: AtomicBool::new(false),
     });

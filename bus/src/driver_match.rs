@@ -1427,7 +1427,7 @@ struct ModuleNetIface {
     /// The device may have another one since, after a move between namespaces.
     ifindex: u32,
     tx_callback: ModuleTxCallback,
-    tx_queue: Option<alloc::sync::Arc<module_tx::ModuleTxQueue>>,
+    tx_queue: Option<narf_lib::tcb_arena::TcbArc<module_tx::ModuleTxQueue>>,
     rx_drain: Option<ModuleCallbackFn>,
 }
 

@@ -19,6 +19,7 @@ use crate::journal::{
     block_type, feature, tag_flag, IoFuture, Journal, JournalError, JournalIo, JBD2_MAGIC_NUMBER,
 };
 use crate::metadata_csum::crc32c;
+use narf_lib::tcb_arena::TcbArc;
 
 fn run<F: core::future::Future>(fut: F) -> F::Output {
     let mut fut = core::pin::pin!(fut);
@@ -1223,7 +1224,7 @@ pub(crate) fn empty_log(img: &mut [u8]) {
 }
 
 fn names(
-    volume: &Arc<Ext2Volume<impl BlockDevice + 'static>>,
+    volume: &TcbArc<Ext2Volume<impl BlockDevice + 'static>>,
 ) -> Option<Vec<alloc::string::String>> {
     let entries = run(volume.root().enumerate_async(0, 16)).ok()?;
     Some(entries.into_iter().map(|(n, _)| n).collect())
@@ -2512,7 +2513,7 @@ kernel_test_in!(
 
 /// A journaled read-write mount of the ext3 fixture with room to
 /// allocate (the bitmap/free-count setup the orphan tests use).
-fn journaled_rw_volume() -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
+fn journaled_rw_volume() -> Option<(Arc<RamBlockDevice>, TcbArc<Ext2Volume<RamBlockDevice>>)> {
     journaled_volume(0)
 }
 
@@ -2520,7 +2521,7 @@ fn journaled_rw_volume() -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlock
 /// `incompat` features on top of the fixture's.
 fn journaled_volume(
     incompat: u32,
-) -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
+) -> Option<(Arc<RamBlockDevice>, TcbArc<Ext2Volume<RamBlockDevice>>)> {
     journaled_volume_with(incompat, 100)
 }
 
@@ -2528,7 +2529,7 @@ fn journaled_volume(
 fn journaled_volume_with(
     incompat: u32,
     free: u16,
-) -> Option<(Arc<RamBlockDevice>, Arc<Ext2Volume<RamBlockDevice>>)> {
+) -> Option<(Arc<RamBlockDevice>, TcbArc<Ext2Volume<RamBlockDevice>>)> {
     let mut image = ext3_image(false, 1, 0x8000 | 0o600);
     empty_log(&mut image);
     for bit in (0..28).chain(28 + usize::from(free)..2048) {
@@ -2553,7 +2554,7 @@ fn le32_at(img: &[u8], at: usize) -> u32 {
 }
 
 /// Write one block at a time to a new file until the volume is full.
-fn fill_volume(volume: &Arc<Ext2Volume<RamBlockDevice>>) -> Option<()> {
+fn fill_volume(volume: &TcbArc<Ext2Volume<RamBlockDevice>>) -> Option<()> {
     let filler = run(volume.root().create("filler")).ok()?;
     let block = [0xEE; FS_BS];
     for i in 0..1000u64 {
@@ -2766,7 +2767,7 @@ fn smoke_ext4_freed_space_is_usable_at_once() -> TestResult {
     use narf_filesystem::page_cache;
     const BIG: usize = 60 * FS_BS;
     // Each on a full volume from which "big" was just deleted.
-    type Op = fn(&Arc<Ext2Volume<RamBlockDevice>>, &Arc<dyn FileOps>) -> bool;
+    type Op = fn(&TcbArc<Ext2Volume<RamBlockDevice>>, &TcbArc<dyn FileOps>) -> bool;
     let cases: [(&str, Op); 6] = [
         ("one large write", |_, file| {
             run(file.write(0, &[7; BIG])) == Ok(BIG)
@@ -3052,7 +3053,8 @@ kernel_test_in!(
 /// A full volume with file "f" on it: its four extents fill the root, and
 /// the last maps blocks 8..48. A transaction takes one chunk of a block.
 #[allow(clippy::type_complexity)]
-fn full_volume_with_full_root() -> Option<(Arc<Ext2Volume<RamBlockDevice>>, Arc<dyn FileOps>)> {
+fn full_volume_with_full_root() -> Option<(TcbArc<Ext2Volume<RamBlockDevice>>, TcbArc<dyn FileOps>)>
+{
     const BS: u64 = FS_BS as u64;
     let (_, volume) = journaled_volume(crate::superblock::incompat::EXTENTS)?;
     let file = run(volume.root().create("f")).ok()?;
@@ -3140,9 +3142,9 @@ fn chattr(file: &dyn narf_filesystem::FileOps, flags: u32) -> Result<(), FsError
 /// A file with a block map, on a volume where files have extents, and a block
 /// of data at every second place up to `blocks`.
 fn block_mapped_file(
-    volume: &Arc<Ext2Volume<RamBlockDevice>>,
+    volume: &TcbArc<Ext2Volume<RamBlockDevice>>,
     blocks: u64,
-) -> Option<Arc<dyn narf_filesystem::FileOps>> {
+) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
     let file = run(volume.root().create("mapped")).ok()?;
     chattr(&*file, 0).ok()?;
     for at in (0..blocks).step_by(2) {
@@ -3275,7 +3277,7 @@ fn smoke_ext4_chattr_keeps_a_block_from_a_commit() -> TestResult {
         return TestResult::Fail("chattr +e did not count the new blocks");
     }
     let ino = file.ino() as u32;
-    let mapped = |volume: &Arc<Ext2Volume<RamBlockDevice>>| {
+    let mapped = |volume: &TcbArc<Ext2Volume<RamBlockDevice>>| {
         run(volume.read_inode(ino)).is_ok_and(|inode| {
             inode.flags & I_FLAGS_EXTENTS != 0
                 && (8..12).all(|at| run(volume.map_block(&inode, at)).is_ok_and(|to| to != 0))
@@ -3365,12 +3367,12 @@ kernel_test_in!(
 // ── `O_TMPFILE` (`ext4_tmpfile`) ────────────────────────────────────
 
 /// The links `file` has.
-fn links(file: &Arc<dyn FileOps>) -> u32 {
+fn links(file: &TcbArc<dyn FileOps>) -> u32 {
     file.inode_attrs().nlink
 }
 
 fn free_inodes<B: narf_block::BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
 ) -> Result<u64, &'static str> {
     run(volume.statfs())
         .map(|stat| stat.files_free)
@@ -3379,9 +3381,9 @@ fn free_inodes<B: narf_block::BlockDevice + 'static>(
 
 /// A file of `O_TMPFILE` in the root directory that holds `body`.
 fn unnamed_file<B: narf_block::BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     body: &[u8],
-) -> Result<Arc<dyn FileOps>, &'static str> {
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     let file = run(volume.root().tmpfile(0o640, 7, 8)).map_err(|_| "O_TMPFILE failed")?;
     if run(file.write(0, body)) != Ok(body.len()) {
         return Err("write failed");
@@ -3390,7 +3392,7 @@ fn unnamed_file<B: narf_block::BlockDevice + 'static>(
 }
 
 fn file_holds<B: narf_block::BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     name: &str,
     body: &[u8],
 ) -> Result<(), &'static str> {
@@ -3518,7 +3520,7 @@ fn smoke_ext2_tmpfile_names() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2/journal", smoke_ext2_tmpfile_names);
 
-type TestVolume = Arc<Ext2Volume<RamBlockDevice>>;
+type TestVolume = TcbArc<Ext2Volume<RamBlockDevice>>;
 
 fn inode_in(volume: &TestVolume, dir: u32, name: &[u8]) -> Result<u32, &'static str> {
     let inode = run(volume.read_inode(dir)).map_err(|_| "a directory did not read")?;

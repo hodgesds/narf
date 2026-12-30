@@ -117,7 +117,7 @@ struct Owned {
     /// ([`crate::acpi_device_pm`]) already manages it: the `_DSW` and wake
     /// power resources then go through its reference count
     /// (`acpi_enable_wakeup_device_power`), as every Linux wake user's do.
-    acpi_prepared: Option<alloc::sync::Arc<crate::acpi_device_pm::AcpiDevice>>,
+    acpi_prepared: Option<narf_lib::tcb_arena::TcbArc<crate::acpi_device_pm::AcpiDevice>>,
     endpoint_armed: bool,
     ready: bool,
     evidence: WakeEvidence,

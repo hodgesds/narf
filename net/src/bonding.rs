@@ -66,6 +66,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::{TcbChunks, TcbSet};
 
@@ -392,29 +393,30 @@ impl Drop for BondDev {
 }
 
 /// Every bond, oldest first.
-static BONDS: IrqSafeSpinLock<TcbVec<Arc<BondDev>>> = IrqSafeSpinLock::new(TcbVec::new());
+static BONDS: IrqSafeSpinLock<TcbVec<TcbArc<BondDev>>> = IrqSafeSpinLock::new(TcbVec::new());
 static NR_BONDS: AtomicUsize = AtomicUsize::new(0);
 /// The bond of each slave (`dev->rx_handler_data`).
-static SLAVES: IrqSafeSpinLock<TcbMap<DevUid, Arc<BondDev>>> = IrqSafeSpinLock::new(TcbMap::new());
+static SLAVES: IrqSafeSpinLock<TcbMap<DevUid, TcbArc<BondDev>>> =
+    IrqSafeSpinLock::new(TcbMap::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn active() -> bool {
     NR_BONDS.load(Ordering::Acquire) != 0
 }
 
-fn bond_by_name(name: &str) -> Option<Arc<BondDev>> {
+fn bond_by_name(name: &str) -> Option<TcbArc<BondDev>> {
     if !active() {
         return None;
     }
     BONDS.lock().iter().find(|b| b.name == name).cloned()
 }
 
-fn bond_by_id(id: u64) -> Option<Arc<BondDev>> {
+fn bond_by_id(id: u64) -> Option<TcbArc<BondDev>> {
     BONDS.lock().iter().find(|b| b.id == id).cloned()
 }
 
 /// `bond_slave_get_rcu(dev)->bond`.
-fn bond_of_uid(uid: DevUid) -> Option<Arc<BondDev>> {
+fn bond_of_uid(uid: DevUid) -> Option<TcbArc<BondDev>> {
     if !active() {
         return None;
     }
@@ -545,7 +547,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         }
     }
     let uid = iface::uid_of(&name).unwrap_or(DevUid::NONE);
-    let bond = Arc::new(BondDev {
+    let bond = TcbArc::new(BondDev {
         id,
         name: name.clone(),
         uid,
@@ -579,7 +581,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         g.push(bond.clone());
         NR_BONDS.store(g.len(), Ordering::Release);
     }
-    let _ = iface::set_device_control(&name, Arc::new(main::BondControl { id }));
+    let _ = iface::set_device_control(&name, TcbArc::new(main::BondControl { id }));
     // `bond_setup`: `NETIF_F_HW_VLAN_CTAG_FILTER | NETIF_F_HW_VLAN_STAG_FILTER`,
     // by which the VLAN ids registered on the bond come to it.
     iface::set_hw_features(&name, main::BOND_VLAN_FILTER, main::BOND_VLAN_FILTER);
@@ -599,7 +601,7 @@ fn bond_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
 /// `bond_dellink` / `unregister_netdevice`: the device is closed, `bond_uninit`
 /// releases every slave, then it goes. Works still pending hold the bond, find
 /// it closed and end. Nothing happens to a bond that is already gone.
-fn bond_destroy(bond: &Arc<BondDev>) {
+fn bond_destroy(bond: &TcbArc<BondDev>) {
     let _rtnl = rtnl_lock();
     if bond_by_id(bond.id).is_none() {
         // Deleted while this waited; the name may be another device's now.
@@ -616,7 +618,7 @@ fn bond_destroy(bond: &Arc<BondDev>) {
 
 /// `bond_uninit`: "Release the bonded slaves", off the list. `gone` is the
 /// bond's device when it already left the registry.
-fn bond_uninit(bond: &Arc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
+fn bond_uninit(bond: &TcbArc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
     main::bond_close(bond);
     loop {
         // One at a time: releasing may run other configuration.
@@ -633,7 +635,7 @@ fn bond_uninit(bond: &Arc<BondDev>, gone: Option<&NetIfaceSnapshot>) {
 }
 
 /// The bonds of one namespace (`bond_net->dev_list`), oldest first.
-fn bonds_in(net_ns_id: u64) -> Vec<Arc<BondDev>> {
+fn bonds_in(net_ns_id: u64) -> Vec<TcbArc<BondDev>> {
     let mut bonds = snapshot_pre_reserved(
         || BONDS.lock(),
         |all| all.len(),
@@ -766,7 +768,7 @@ fn ensure_notifier() {
 /// Delete every bond, for tests.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
+    let bonds: Vec<TcbArc<BondDev>> = BONDS.lock().iter().cloned().collect();
     for bond in bonds {
         bond_destroy(&bond);
     }

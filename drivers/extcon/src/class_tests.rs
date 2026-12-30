@@ -20,6 +20,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
 use crate::typec::TypecConnector;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Where the class devices these smokes create live.
 const EXTCON_DEVICES: &str = "/devices/virtual/extcon/";
@@ -52,7 +53,7 @@ fn finish(r: Result<(), &'static str>) -> TestResult {
     }
 }
 
-fn node(parts: &[&str]) -> Option<Arc<Kobject>> {
+fn node(parts: &[&str]) -> Option<TcbArc<Kobject>> {
     let mut cur = get_root();
     for p in parts {
         cur = cur.get_child(p)?;
@@ -60,7 +61,7 @@ fn node(parts: &[&str]) -> Option<Arc<Kobject>> {
     Some(cur)
 }
 
-fn virt(name: &str) -> Option<Arc<Kobject>> {
+fn virt(name: &str) -> Option<TcbArc<Kobject>> {
     node(&["devices", "virtual", "extcon", name])
 }
 

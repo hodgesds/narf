@@ -12,6 +12,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::Value;
 use narf_bus::pci::PciError;
@@ -75,7 +76,7 @@ fn namespace(endpoint: bool) -> Arc<Model> {
     Model::new(&objects, &[])
 }
 
-fn platform(model: &Arc<Model>, slot: u8) -> Option<Arc<AcpiPciPlatform>> {
+fn platform(model: &Arc<Model>, slot: u8) -> Option<TcbArc<AcpiPciPlatform>> {
     let pm = Arc::new(AcpiPm::new(model.clone()));
     // Root port 00:1c.0, the function 01:00.0 behind it.
     AcpiPciPlatform::with_pm(
@@ -169,7 +170,7 @@ fn smoke_power_acpi_pci_endpoint_companion_arms_its_own_gpe() -> TestResult {
     let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
         .expect("creator-gated mint (#1538)");
     let writes = Arc::new(IrqSafeSpinLock::new(Vec::new()));
-    let io: Arc<dyn PciSleepIo> = Arc::new(Io(IrqSafeSpinLock::new(0), writes.clone()));
+    let io: TcbArc<dyn PciSleepIo> = TcbArc::new(Io(IrqSafeSpinLock::new(0), writes.clone()));
     let dev = PciDevPm::with_io(cap, *p.device(), io, Some(p.clone()), true);
     let r = (|| {
         if !narf_bus::wakeup::device_can_wakeup(dev.device()) || !model.taken().is_empty() {
@@ -283,7 +284,7 @@ fn smoke_power_acpi_pci_d3cold_through_the_platform() -> TestResult {
         }
         fn delay_us(&self, _: u64) {}
     }
-    let io: Arc<dyn PciSleepIo> = Arc::new(Pme(IrqSafeSpinLock::new(0), writes.clone()));
+    let io: TcbArc<dyn PciSleepIo> = TcbArc::new(Pme(IrqSafeSpinLock::new(0), writes.clone()));
     let dev = PciDevPm::with_io(cap, *p.device(), io, Some(p.clone()), true);
     let _target = Target;
     crate::acpi_device_pm::acpi_pm_start(crate::acpi_device_pm::ACPI_STATE_S3);

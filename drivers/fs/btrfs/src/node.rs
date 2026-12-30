@@ -10,7 +10,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
@@ -28,6 +28,7 @@ use crate::inode::InodeItem;
 use crate::out_of_line::boxed;
 use crate::volume::BtrfsVolume;
 use crate::write::RenameOpts;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// Linux `STATX_BASIC_STATS` — the fields this driver populates.
 const STATX_BASIC_STATS: u32 = 0x7ff;
@@ -373,7 +374,7 @@ pub fn nested_write_action(
 /// subvolume's fs-tree root reached by descending a `ROOT_ITEM` directory entry.
 #[derive(Debug)]
 pub struct BtrfsNode<B: BlockDevice + 'static> {
-    vol: Weak<BtrfsVolume<B>>,
+    vol: TcbWeak<BtrfsVolume<B>>,
     tree_root: Option<u64>,
     tree_id: Option<u64>,
     ino: u64,
@@ -383,14 +384,14 @@ pub struct BtrfsNode<B: BlockDevice + 'static> {
 
 impl<B: BlockDevice + 'static> BtrfsNode<B> {
     pub fn new(
-        vol: Weak<BtrfsVolume<B>>,
+        vol: TcbWeak<BtrfsVolume<B>>,
         tree_root: Option<u64>,
         ino: u64,
         inode: InodeItem,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         let volume = vol.upgrade().expect("node constructed from a live volume");
         let anchor = volume.mmap_anchor(volume.fs_tree_id(), ino, inode);
-        Arc::new(BtrfsNode {
+        TcbArc::new(BtrfsNode {
             vol,
             tree_root,
             tree_id: None,
@@ -400,15 +401,15 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     }
 
     fn new_in_subvolume(
-        vol: Weak<BtrfsVolume<B>>,
+        vol: TcbWeak<BtrfsVolume<B>>,
         tree_root: u64,
         tree_id: u64,
         ino: u64,
         inode: InodeItem,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         let volume = vol.upgrade().expect("node constructed from a live volume");
         let anchor = volume.mmap_anchor(tree_id, ino, inode);
-        Arc::new(BtrfsNode {
+        TcbArc::new(BtrfsNode {
             vol,
             tree_root: Some(tree_root),
             tree_id: Some(tree_id),
@@ -548,7 +549,11 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// — owner and other entries from the outer triplets, the group triplet
     /// on the mask (on `group::` without one), named entries untouched — and
     /// store it as `btrfs_set_acl` does. No ACL, nothing to do.
-    async fn acl_chmod_locked(&self, vol: &Arc<BtrfsVolume<B>>, perms: u16) -> Result<(), FsError> {
+    async fn acl_chmod_locked(
+        &self,
+        vol: &TcbArc<BtrfsVolume<B>>,
+        perms: u16,
+    ) -> Result<(), FsError> {
         use narf_filesystem::{AclType, PosixAcl};
         let raw = match <Self as FileOps>::get_xattr(self, AclType::Access.xattr_name()).await {
             Ok(raw) => raw,
@@ -596,7 +601,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// [`Self::set_acl`] with the decoded ACL and the inode lock held.
     async fn set_acl_locked(
         &self,
-        vol: &Arc<BtrfsVolume<B>>,
+        vol: &TcbArc<BtrfsVolume<B>>,
         ty: narf_filesystem::AclType,
         acl: Option<narf_filesystem::PosixAcl>,
     ) -> Result<(), FsError> {
@@ -628,7 +633,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
         if let Some(blob) = &blob {
             crate::write::check_xattr_size(vol, ty.xattr_name(), blob)?;
         }
-        let vol = Arc::clone(vol);
+        let vol = TcbArc::clone(vol);
         autogrow!(
             vol,
             async {
@@ -651,7 +656,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// The volume this node reads through. `NotFound` once the filesystem was
     /// unmounted. A deleted subvolume's tree stays for as long as a node of it
     /// does ([`crate::dead_roots`]).
-    fn volume(&self) -> Result<Arc<BtrfsVolume<B>>, FsError> {
+    fn volume(&self) -> Result<TcbArc<BtrfsVolume<B>>, FsError> {
         self.vol.upgrade().ok_or(FsError::NotFound)
     }
 
@@ -663,7 +668,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// tracked live (descent tracks it; an untracked tree's
     /// pinned root may be stale, so writing through it could
     /// resurrect a superseded tree).
-    fn write_volume(&self) -> Result<Arc<BtrfsVolume<B>>, FsError> {
+    fn write_volume(&self) -> Result<TcbArc<BtrfsVolume<B>>, FsError> {
         let vol = self.volume()?;
         let Some(id) = self.tree_id else {
             return Ok(vol);
@@ -683,7 +688,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// A child node created in this node's tree, inheriting
     /// the tree pin: a file created inside a nested subvolume
     /// lives in that subvolume, not the mounted one.
-    fn child_node(&self, ino: u64, inode: InodeItem) -> Arc<BtrfsNode<B>> {
+    fn child_node(&self, ino: u64, inode: InodeItem) -> TcbArc<BtrfsNode<B>> {
         // The parent mount's weak, never the write view's: the
         // view is dropped when the creating call returns, and
         // the child must outlive it.
@@ -1052,7 +1057,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
 
     fn snapshot_impl<'a>(
         &'a self,
-        source: Arc<dyn DirOps>,
+        source: TcbArc<dyn DirOps>,
         name: &'a str,
         readonly: bool,
         inherit: Option<crate::write::QgroupInherit>,
@@ -1085,7 +1090,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
             }
             let vol = self.volume()?;
             let source_vol = source.volume()?;
-            if !Arc::ptr_eq(&vol, &source_vol) {
+            if !TcbArc::ptr_eq(&vol, &source_vol) {
                 return Err(FsError::CrossDevice);
             }
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
@@ -1419,7 +1424,7 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// stops an eviction that has not begun; one already past that point
     /// marked the inode evicting, so start over against the current tree.
     /// Evictions of other inodes never send a lookup back.
-    async fn lookup_child(&self, name: &str) -> Result<Arc<BtrfsNode<B>>, FsError> {
+    async fn lookup_child(&self, name: &str) -> Result<TcbArc<BtrfsNode<B>>, FsError> {
         let vol = self.volume()?;
         let _reader = vol.begin_reader();
         let tree = self.tree_id.unwrap_or_else(|| vol.fs_tree_id());
@@ -1452,9 +1457,9 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
     /// tree in the root tree and enter it at its root directory (inode 256).
     async fn load_child(
         &self,
-        vol: &Arc<BtrfsVolume<B>>,
+        vol: &TcbArc<BtrfsVolume<B>>,
         entry: &BtrfsDirEntry,
-    ) -> Result<Arc<BtrfsNode<B>>, FsError> {
+    ) -> Result<TcbArc<BtrfsNode<B>>, FsError> {
         match entry.location.item_type {
             format::INODE_ITEM_KEY => {
                 let ino = entry.child_objectid();
@@ -1539,7 +1544,7 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     }
 
     /// `chrdev_open`: no driver has the number of a whiteout, 0/0.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if self.stat().mode.file_type == FileType::Special && self.rdev() == 0 {
             return Err(FsError::NoDeviceAddress);
         }
@@ -2035,7 +2040,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         true
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Lookups are async (tree reads), but the synchronous VFS API must
         // still resolve real entries: OverlayFS consults its lower layers
         // through it (the session-writable root over a read-only btrfs root),
@@ -2050,7 +2055,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         self.try_lookup(name).ok()
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.try_lookup_dir(name).ok()
     }
 
@@ -2059,11 +2064,11 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     /// device or for a damaged block, `Interrupted` when this task was killed
     /// while it waited, `InvalidData` for items that contradict each other.
     /// Only `NotFound` may become a negative dentry.
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         narf_filesystem::wait_sync(self.lookup_async(name))
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         narf_filesystem::wait_sync(self.lookup_dir_async(name))
     }
 
@@ -2071,17 +2076,17 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         Box::new(core::iter::empty())
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move { Ok(self.lookup_child(name).await? as Arc<dyn FileOps>) })
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+        Box::pin(async move { Ok(self.lookup_child(name).await? as TcbArc<dyn FileOps>) })
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let node = self.lookup_child(name).await?;
             if !node.inode().is_dir() {
                 return Err(FsError::NotFound);
             }
-            Ok(node as Arc<dyn DirOps>)
+            Ok(node as TcbArc<dyn DirOps>)
         })
     }
 
@@ -2194,7 +2199,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     fn snapshot_async<'a>(
         &'a self,
-        source: Arc<dyn DirOps>,
+        source: TcbArc<dyn DirOps>,
         name: &'a str,
         readonly: bool,
     ) -> FsFuture<'a, ()> {
@@ -2203,7 +2208,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     fn snapshot_with_quota_async<'a>(
         &'a self,
-        source: Arc<dyn DirOps>,
+        source: TcbArc<dyn DirOps>,
         name: &'a str,
         readonly: bool,
         quota: FsQuotaInherit,
@@ -2220,7 +2225,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         )
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_with_attrs(name, 0o644, 0, 0)
     }
 
@@ -2232,7 +2237,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             // Nested-subvolume directories write through a view of
             // their tree (#3275, `write_volume`).
@@ -2248,7 +2253,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                     vol.bump_cache_generation(vol.fs_tree_id(), ino);
                     // Pin before releasing the locks: another task may immediately
                     // unlink the new name, but this returned handle must survive.
-                    Ok(self.child_node(ino, inode) as Arc<dyn FileOps>)
+                    Ok(self.child_node(ino, inode) as TcbArc<dyn FileOps>)
                 }
                 .await
             )
@@ -2275,7 +2280,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         self.mkdir_with_attrs(name, SUBVOL_ROOT_ATTRS)
     }
 
@@ -2283,7 +2288,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         &'a self,
         name: &'a str,
         attrs: NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let vol = self.write_volume()?;
@@ -2293,7 +2298,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                 vol,
                 async {
                     let (ino, inode) = crate::write::mkdir_dir(&vol, self.ino, name, attrs).await?;
-                    Ok(self.child_node(ino, inode) as Arc<dyn DirOps>)
+                    Ok(self.child_node(ino, inode) as TcbArc<dyn DirOps>)
                 }
                 .await
             )
@@ -2436,7 +2441,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     }
 
     /// `linkat(2)` of an open file: `vfs_link`, then `btrfs_link`.
-    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+    fn link_node<'a>(&'a self, name: &'a str, node: TcbArc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
             use core::sync::atomic::Ordering;
             let source = node
@@ -2481,7 +2486,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
 
     /// `btrfs_tmpfile`: a file under an orphan item, which the last close
     /// evicts unless [`Self::link_node`] gave it a name.
-    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let vol = self.write_volume()?;
             autogrow!(
@@ -2499,7 +2504,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                         .linkable
                         .store(true, core::sync::atomic::Ordering::Release);
                     vol.note_orphan(tree, ino);
-                    Ok(node as Arc<dyn FileOps>)
+                    Ok(node as TcbArc<dyn FileOps>)
                 }
                 .await
             )
@@ -2510,7 +2515,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         Some(self)
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.symlink_with_owner(name, target, 0, 0)
     }
 
@@ -2520,7 +2525,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         target: &'a str,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
             let vol = self.write_volume()?;
@@ -2532,7 +2537,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                     let (ino, inode) =
                         crate::write::symlink_node(&vol, self.ino, name, target, (uid, gid))
                             .await?;
-                    Ok(self.child_node(ino, inode) as Arc<dyn FileOps>)
+                    Ok(self.child_node(ino, inode) as TcbArc<dyn FileOps>)
                 }
                 .await
             )
@@ -2544,7 +2549,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         name: &'a str,
         file_type: FileType,
         rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
     }
 
@@ -2557,7 +2562,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             // Map the VFS file type to the mode's `S_IF*` bits and the on-disk
             // `BTRFS_FT_*` directory-entry type.
@@ -2587,14 +2592,14 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
                     let (ino, inode) =
                         crate::write::mknod_node(&vol, self.ino, name, mode, ft, kdev, owner)
                             .await?;
-                    Ok(self.child_node(ino, inode) as Arc<dyn FileOps>)
+                    Ok(self.child_node(ino, inode) as TcbArc<dyn FileOps>)
                 }
                 .await
             )
         })
     }
 
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_socket_with_attrs(name, perms, 0, 0)
     }
 
@@ -2604,7 +2609,7 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.mknod_with_attrs(name, FileType::Socket, 0, perms, uid, gid)
     }
 
@@ -2747,7 +2752,7 @@ impl<B: BlockDevice + 'static> FsInstance for BtrfsVolume<B> {
         Arc::as_ptr(self.core()) as *const () as usize
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let inode = self.root_inode().expect("btrfs root inode cached at mount");
         // `None` = mounted subvolume, resolved dynamically so a COW write's new
         // fs-tree root is observed by subsequent reads.
@@ -2756,7 +2761,7 @@ impl<B: BlockDevice + 'static> FsInstance for BtrfsVolume<B> {
             None,
             format::FIRST_FREE_OBJECTID,
             inode,
-        ) as Arc<dyn DirOps>
+        ) as TcbArc<dyn DirOps>
     }
 
     fn name(&self) -> &str {

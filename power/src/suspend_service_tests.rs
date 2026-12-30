@@ -23,10 +23,10 @@
 extern crate alloc;
 
 use alloc::rc::Rc;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, BlockIoError};
 use narf_crypto::aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
@@ -206,7 +206,7 @@ impl KeyCustodyAnchor for TestAnchor {
 ///
 /// Interior mutability is required, not a style choice:
 /// `ImageStore::write_all` takes `&self` (the production
-/// `BlockStore` writes through an `Arc<dyn BlockDeviceSync>` the
+/// `BlockStore` writes through an `TcbArc<dyn BlockDeviceSync>` the
 /// same way), so a plain `Vec` field cannot be written through the
 /// trait (CI E0596 at the `write_all` body). The bytes sit behind
 /// the same `IrqSafeSpinLock` the `RamBlockDevice` fixture below
@@ -1025,7 +1025,7 @@ fn smoke_power_suspend_block_store_round_trip() -> TestResult {
     // (MemImageStore is offset-general and cannot see that class of
     // failure; that is why this fixture goes through the block
     // trait instead.)
-    let dev = Arc::new(RamBlockDevice::new(512, STORE_LEN));
+    let dev = TcbArc::new(RamBlockDevice::new(512, STORE_LEN));
     let mut store = BlockStore::new(dev);
     let image = pattern_image(5000);
     if svc.seal_image(&mut store, token_policy(), &image).is_err() {

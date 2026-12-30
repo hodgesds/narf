@@ -179,7 +179,10 @@ pub(crate) fn publish(
     Some(index)
 }
 
-fn register_node() -> Option<(alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, u32)> {
+fn register_node() -> Option<(
+    narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
+    u32,
+)> {
     use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_attr};
     let class = class_register("hwmon");
     let taken = class.child_names();
@@ -225,7 +228,7 @@ pub(crate) fn publish_writable(
 /// class node's index, so both paths name the same device. Idempotent: a
 /// re-populate finds the existing node and its attributes.
 pub(crate) fn publish_under_device(
-    parent: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>,
+    parent: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
     index: u32,
     names: Vec<&'static str>,
     show: fn(&'static str) -> Result<String, narf_filesystem::FsError>,
@@ -265,7 +268,7 @@ pub(crate) fn publish_under_device(
 pub(crate) struct DeviceNode(narf_lib::sync::SharedRegistryLock<DeviceNodeState>);
 struct DeviceNodeState {
     class: Option<u32>,
-    dir: Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>>,
+    dir: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>>,
     published: bool,
 }
 impl DeviceNode {
@@ -280,7 +283,7 @@ impl DeviceNode {
     pub(crate) fn class_node(
         &self,
         index: u32,
-        publish: impl FnOnce(&alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, u32),
+        publish: impl FnOnce(&narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>, u32),
     ) {
         if let Some((dir, index)) = self.complete(|s| s.class = Some(index)) {
             publish(&dir, index);
@@ -289,8 +292,8 @@ impl DeviceNode {
     /// The card's PCI device directory exists.
     pub(crate) fn device_dir(
         &self,
-        dir: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>,
-        publish: impl FnOnce(&alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, u32),
+        dir: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
+        publish: impl FnOnce(&narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>, u32),
     ) {
         if let Some((dir, index)) = self.complete(|s| s.dir = Some(dir.clone())) {
             publish(&dir, index);
@@ -301,7 +304,10 @@ impl DeviceNode {
     fn complete(
         &self,
         record: impl FnOnce(&mut DeviceNodeState),
-    ) -> Option<(alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, u32)> {
+    ) -> Option<(
+        narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
+        u32,
+    )> {
         let mut state = self.0.lock();
         record(&mut state);
         if state.published {
@@ -340,8 +346,9 @@ mod tests {
         for directory_first in [true, false] {
             let node = DeviceNode::new();
             let mut published = Vec::new();
-            let mut record = |d: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, index: u32| {
-                published.push((alloc::sync::Arc::ptr_eq(d, &dir), index))
+            let mut record = |d: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
+                              index: u32| {
+                published.push((narf_lib::tcb_arena::TcbArc::ptr_eq(d, &dir), index))
             };
             if directory_first {
                 node.device_dir(&dir, &mut record);

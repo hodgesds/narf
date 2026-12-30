@@ -14,11 +14,12 @@ use core::{
 use narf_filesystem::{dma_buf::*, DrmFence, InstallFdError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 struct Cpu {
     bytes: SharedRegistryLock<[u8; 32]>,
-    input: SharedRegistryLock<Option<Vec<Arc<dyn DrmFence>>>>,
-    exported: SharedRegistryLock<Vec<Arc<dyn DrmFence>>>,
+    input: SharedRegistryLock<Option<Vec<TcbArc<dyn DrmFence>>>>,
+    exported: SharedRegistryLock<Vec<TcbArc<dyn DrmFence>>>,
     lookups: AtomicUsize,
     parks: AtomicUsize,
     fault: AtomicBool,
@@ -71,7 +72,7 @@ impl IoctlContext for Cpu {
     fn nonblocking(&self) -> bool {
         false
     }
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>> {
         assert!(RESERVATIONS.try_lock().is_some());
         self.lookups.fetch_add(1, Ordering::Relaxed);
         if fd == 7 {
@@ -82,7 +83,7 @@ impl IoctlContext for Cpu {
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, InstallFdError> {
         report(9).map_err(InstallFdError::Report)?;
@@ -118,8 +119,12 @@ struct Foreign {
     owner: narf_lib::tcb_arena::TcbWeak<GemObject>,
 }
 impl Foreign {
-    fn new(owner: &narf_lib::tcb_arena::TcbArc<GemObject>, context: u64, seqno: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(
+        owner: &narf_lib::tcb_arena::TcbArc<GemObject>,
+        context: u64,
+        seqno: u64,
+    ) -> TcbArc<Self> {
+        TcbArc::new(Self {
             done: AtomicI32::new(0),
             context,
             seqno,
@@ -233,8 +238,8 @@ fn smoke_intel_prime_import_shared_aliases_cpu_direction_and_sync_file_export() 
         run(alias.ioctl_user(DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 0, &cpu)),
         Ok(0)
     );
-    let exact: Arc<dyn DrmFence> = reader.clone();
-    assert!(Arc::ptr_eq(&cpu.exported.lock()[0], &exact));
+    let exact: TcbArc<dyn DrmFence> = reader.clone();
+    assert!(TcbArc::ptr_eq(&cpu.exported.lock()[0], &exact));
     let writer = Foreign::new(&object, 92, 1);
     *cpu.input.lock() = Some(vec![writer.clone()]);
     cpu.request(3, 7);
@@ -347,7 +352,7 @@ impl DrmFence for Race {
 fn smoke_intel_prime_racing_import_invalidates_cpu_and_all_object_gpu_admission() -> TestResult {
     let b = object();
     let object = object();
-    let race = Arc::new(Race {
+    let race = TcbArc::new(Race {
         object: narf_lib::tcb_arena::TcbArc::downgrade(&object),
         armed: AtomicBool::new(false),
         inserted: narf_lib::tcb_arena::TcbArc::new(CompletionFence::new()),
@@ -383,7 +388,7 @@ fn smoke_intel_prime_mapping_and_shared_fences_outlive_handles_and_descriptors()
     let mapping = file.mmap_backing(0, PAGE as usize).unwrap();
     let weak = narf_lib::tcb_arena::TcbArc::downgrade(&object);
     let foreign = Foreign::new(&object, 95, 1);
-    let raw: Arc<dyn DrmFence> = foreign.clone();
+    let raw: TcbArc<dyn DrmFence> = foreign.clone();
     let cpu = Cpu::new();
     *cpu.input.lock() = Some(vec![raw]);
     cpu.request(2, 7);

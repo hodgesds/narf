@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_filesystem::{FsError, FsFuture, Mode, Stat};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Non-zero while a [`DetachFixture`] is live: killed operations go to it
 /// instead of the scheduler, so a test can finish them by hand.
@@ -240,8 +241,8 @@ struct NeverFile {
 }
 
 impl NeverFile {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             reads: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
             full_syncs: AtomicUsize::new(0),
@@ -353,9 +354,9 @@ impl FileOps for EventFile {
 fn smoke_killable_wait_leaves_pollable_descriptors_alone() -> TestResult {
     let _fixture = DetachFixture::new(SYSCALL_TASK);
     crate::handlers::install_task_id_lookup(syscall_task);
-    let plain: Arc<dyn FileOps> = NeverFile::new();
-    let event = Arc::new(EventFile(AtomicUsize::new(0)));
-    let pollable: Arc<dyn FileOps> = event.clone();
+    let plain: TcbArc<dyn FileOps> = NeverFile::new();
+    let event = TcbArc::new(EventFile(AtomicUsize::new(0)));
+    let pollable: TcbArc<dyn FileOps> = event.clone();
     if !stores_file_data(plain.as_ref()) || stores_file_data(pollable.as_ref()) {
         return TestResult::Fail("a pollable descriptor was classed as stored file data");
     }
@@ -389,7 +390,7 @@ fn smoke_killable_read_of_a_stuck_file_returns_on_sigkill() -> TestResult {
     let _fixture = DetachFixture::new(SYSCALL_TASK);
     crate::handlers::install_task_id_lookup(syscall_task);
     let file = NeverFile::new();
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     let mut staging = alloc::vec![0u8; 4096];
     file.kill_when_queued();
     let outcome = read(&ops, 0, &mut staging, 4096, ReadOptions::default());
@@ -421,7 +422,7 @@ fn smoke_killable_write_completes_after_its_writer_is_killed() -> TestResult {
     let _fixture = DetachFixture::new(SYSCALL_TASK);
     crate::handlers::install_task_id_lookup(syscall_task);
     let file = NeverFile::new();
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     let mut payload = alloc::vec![0xa5u8; 1500];
     let description = Arc::new(());
     file.kill_when_queued();
@@ -469,7 +470,7 @@ fn smoke_killable_read_and_write_round_trip() -> TestResult {
     crate::handlers::install_task_id_lookup(syscall_task);
     let file = NeverFile::new();
     file.release.store(true, Ordering::Release);
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     let mut staging = alloc::vec![0u8; 64];
     if read(&ops, 0, &mut staging, 16, ReadOptions::default()) != Ok(Some(Ok(16)))
         || staging.len() != 64
@@ -512,7 +513,7 @@ fn smoke_killable_write_syncs_on_a_sync_mount_without_o_sync() -> TestResult {
     crate::handlers::install_task_id_lookup(syscall_task);
     let file = NeverFile::new();
     file.release.store(true, Ordering::Release);
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     // No O_SYNC anywhere: the mount flag alone owes the commit.
     let mut payload = alloc::vec![7u8; 16];
     let sync = WriteSync::of_description(0).with_sb_flags(SYNCHRONOUS);
@@ -541,7 +542,7 @@ fn smoke_killable_fill_frame_frees_the_frame_of_a_killed_fault() -> TestResult {
     let _fixture = DetachFixture::new(SYSCALL_TASK);
     crate::handlers::install_task_id_lookup(syscall_task);
     let file = NeverFile::new();
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     let Ok(frame) = narf_memory::alloc_frame() else {
         return TestResult::Skip("no frame to fault into");
     };
@@ -584,7 +585,7 @@ fn smoke_killable_exec_image_read_ends_on_sigkill() -> TestResult {
     let _fixture = DetachFixture::new(SYSCALL_TASK);
     crate::handlers::install_task_id_lookup(syscall_task);
     let file = NeverFile::new();
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     let image = crate::handlers::ExecSource::File {
         ops: ops.clone(),
         size: 1 << 20,
@@ -637,7 +638,7 @@ struct SyncState {
 struct StuckSync(Arc<SyncState>);
 
 impl StuckSync {
-    fn new(kill_at: usize, kill: fn()) -> (Arc<Self>, Arc<SyncState>) {
+    fn new(kill_at: usize, kill: fn()) -> (TcbArc<Self>, Arc<SyncState>) {
         let state = Arc::new(SyncState {
             polls: AtomicUsize::new(0),
             kill_at,
@@ -645,7 +646,7 @@ impl StuckSync {
             release: AtomicBool::new(false),
             finished: AtomicUsize::new(0),
         });
-        (Arc::new(Self(state.clone())), state)
+        (TcbArc::new(Self(state.clone())), state)
     }
 
     fn commit(&self) -> FsFuture<'static, ()> {
@@ -734,7 +735,7 @@ fn kill_fake_task() {
     crate::handlers::raise_signal_pending(crate::abi_test_support::FAKE_TASK, 9);
 }
 
-fn install_on(task: u64, ops: Arc<dyn FileOps>) -> Option<u32> {
+fn install_on(task: u64, ops: TcbArc<dyn FileOps>) -> Option<u32> {
     crate::fd::install(
         task,
         crate::fd::FdEntry {

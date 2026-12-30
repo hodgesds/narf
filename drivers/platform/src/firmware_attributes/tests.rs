@@ -30,6 +30,7 @@ use super::dell_sysman::{
 use super::think_lmi::{self, PwdCfg};
 use super::WmiBus;
 use crate::think_lmi::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Fake WMI ──────────────────────────────────────────────────────────
 
@@ -201,7 +202,7 @@ fn outcome(r: Result<(), &'static str>) -> TestResult {
     }
 }
 
-fn dir(device: &str, path: &[&str]) -> Result<Arc<Kobject>, &'static str> {
+fn dir(device: &str, path: &[&str]) -> Result<TcbArc<Kobject>, &'static str> {
     let mut k = class::find_device(device).ok_or("class device missing")?;
     for p in path {
         k = k.get_child(p).ok_or("sysfs directory missing")?;

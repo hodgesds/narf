@@ -108,6 +108,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_acpi::battery::{
     canonical_technology_name, BatteryInfo, BatteryState, BatteryStatus, BatteryTech, PowerUnit,
@@ -1415,7 +1416,7 @@ pub fn init() {
         }
         let name = NAMES.get(bat.slot() as usize).copied().unwrap_or("SBSX");
         pack_supply::publish(&dev.path, name, bat.slot(), bat.info());
-        register_source(Arc::new(SbsPowerSource {
+        register_source(TcbArc::new(SbsPowerSource {
             slot: bat.slot(),
             name,
         }));

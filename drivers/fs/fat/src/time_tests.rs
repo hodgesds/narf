@@ -19,6 +19,7 @@ use narf_lib::id::DomainId;
 use super::dir::{fat_time_from_unix, fat_time_to_unix_ns, FatTimes};
 use super::tests::{build_fat12_image, drive, fat12_root_slot, poll_once, DeferredDmaDevice};
 use super::volume::FatVolume;
+use narf_lib::tcb_arena::TcbArc;
 
 const SEC: WallNs = 1_000_000_000;
 /// 2001-01-01, long before any change that a test makes.
@@ -29,7 +30,7 @@ fn now() -> WallNs {
     FatTimes::mtime_of(narf_time::now_wall().as_nanos(), 0).into()
 }
 
-type Volume = Arc<FatVolume<RamBlockDevice>>;
+type Volume = TcbArc<FatVolume<RamBlockDevice>>;
 
 fn mount(device: &Arc<RamBlockDevice>) -> Option<Volume> {
     poll_once(FatVolume::mount(device.clone(), DomainId::DRIVER_0))?.ok()
@@ -364,7 +365,7 @@ fn smoke_fat_reads_move_the_access_date() -> TestResult {
 }
 kernel_test_in!("drivers/fs/fat", smoke_fat_reads_move_the_access_date);
 
-type SlowVolume = Arc<FatVolume<DeferredDmaDevice>>;
+type SlowVolume = TcbArc<FatVolume<DeferredDmaDevice>>;
 
 fn mount_slow(device: &Arc<DeferredDmaDevice>) -> Option<SlowVolume> {
     drive(FatVolume::mount(device.clone(), DomainId::DRIVER_0))?.ok()

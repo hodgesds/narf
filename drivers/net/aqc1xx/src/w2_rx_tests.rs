@@ -204,10 +204,15 @@ fn refuse_send(_: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
 
 /// An AQC113 `AqNic` (no PCI function, no tasks) published as a stand-in
 /// interface from `template`, up.
-fn published_nic(template: &str) -> (Arc<crate::nic::AqNic>, alloc::string::String) {
+fn published_nic(
+    template: &str,
+) -> (
+    narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
+    alloc::string::String,
+) {
     let regs: Arc<dyn RegIo + Send + Sync> = Arc::new(NullRegs);
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0).expect("AQC113 board");
-    let nic = Arc::new(crate::nic::AqNic::new(
+    let nic = narf_lib::tcb_arena::TcbArc::new(crate::nic::AqNic::new(
         board,
         AqHw::new(regs, board.caps),
         None,

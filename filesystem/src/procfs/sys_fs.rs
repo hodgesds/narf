@@ -80,6 +80,7 @@ use narf_lib::sync::OnceLock;
 use super::sys::register_sysctl;
 use super::sys::SysctlEntry;
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Per-key storage cells ────────────────────────────────────────
 
@@ -616,8 +617,8 @@ fn smoke_fs_mount_max_bounds_a_namespace() -> TestResult {
     ensure_registered();
     let auth = crate::bootstrap_mount_authority();
     let mount = |ns: &crate::MountNamespace, path: &str| {
-        let fs: alloc::sync::Arc<dyn crate::FsInstance> =
-            alloc::sync::Arc::new(crate::MemFs::new("mount-max"));
+        let fs: narf_lib::tcb_arena::TcbArc<dyn crate::FsInstance> =
+            TcbArc::new(crate::MemFs::new("mount-max"));
         ns.mount_arc_on_top(&auth, path, fs, 0, None).map(|_| ())
     };
     let small = crate::MountNamespace::from_mounts(&[], None, None);

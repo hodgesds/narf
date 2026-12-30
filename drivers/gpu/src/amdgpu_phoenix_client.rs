@@ -125,8 +125,8 @@ impl Backend {
         writeback: impl Into<Memory>,
         bar2: MmioRegion,
         authority: Cap<BusDeviceCap, Write>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             queues: IrqSafeSpinLock::new(Queues { gfx, compute }),
             writeback: writeback.into(),
             bar2,

@@ -22,8 +22,8 @@
 use super::*;
 use crate::tcb_map::{list_locked, TcbSet};
 use alloc::collections::BTreeSet;
-use alloc::sync::Weak;
 use core::sync::atomic::AtomicBool;
+use narf_lib::tcb_arena::TcbWeak;
 
 #[derive(Clone)]
 enum DynamicNode {
@@ -32,9 +32,9 @@ enum DynamicNode {
         target: ArenaString,
         inode: u64,
     },
-    Directory(Arc<DynamicDirectory>),
+    Directory(TcbArc<DynamicDirectory>),
     /// A device of the kernel that is not where the kernel made it.
-    Device(Arc<MovedDevice>),
+    Device(TcbArc<MovedDevice>),
 }
 
 impl DynamicNode {
@@ -52,10 +52,12 @@ impl DynamicNode {
     }
 
     /// The node, if it is no directory.
-    fn file(self) -> Option<Arc<dyn FileOps>> {
+    fn file(self) -> Option<TcbArc<dyn FileOps>> {
         match self {
-            DynamicNode::Node(node) => Some(Arc::new(MknodFile { node })),
-            DynamicNode::Symlink { target, inode } => Some(Arc::new(DevSymlink { target, inode })),
+            DynamicNode::Node(node) => Some(TcbArc::new(MknodFile { node })),
+            DynamicNode::Symlink { target, inode } => {
+                Some(TcbArc::new(DevSymlink { target, inode }))
+            }
             DynamicNode::Directory(_) => None,
             DynamicNode::Device(device) => Some(device.file()),
         }
@@ -74,18 +76,18 @@ struct MovedDevice {
 impl MovedDevice {
     fn node(path: ArenaString, inode: u64, metadata: MknodMetadata) -> DynamicNode {
         let metadata = IrqSafeSpinLock::new(metadata);
-        DynamicNode::Device(Arc::new(Self {
+        DynamicNode::Device(TcbArc::new(Self {
             path,
             remains: Arc::new(MknodNode { inode, metadata }),
         }))
     }
 
-    fn file(&self) -> Arc<dyn FileOps> {
+    fn file(&self) -> TcbArc<dyn FileOps> {
         let (dir, name) = split(&self.path);
         let rdev = self.remains.metadata.lock().rdev;
         let node = view_at(dir).and_then(|view| view.lookup(name));
         node.filter(|node| node.rdev() == rdev).unwrap_or_else(|| {
-            Arc::new(MknodFile {
+            TcbArc::new(MknodFile {
                 node: self.remains.clone(),
             })
         })
@@ -150,10 +152,10 @@ pub struct DynamicDirectory {
     owners: (u32, u32),
     perms: IrqSafeSpinLock<u16>,
     names: IrqSafeSpinLock<Names>,
-    this: Weak<DynamicDirectory>,
+    this: TcbWeak<DynamicDirectory>,
     /// The directory that has this one, `None` for the root. Changes under
     /// [`TREE`].
-    parent: IrqSafeSpinLock<Option<Weak<DynamicDirectory>>>,
+    parent: IrqSafeSpinLock<Option<TcbWeak<DynamicDirectory>>>,
     /// Has no name any more, and takes none (`IS_DEADDIR`). Changes with
     /// `names` locked.
     removed: AtomicBool,
@@ -170,7 +172,7 @@ static TREE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// The directory that shows each view, by the path of the view. Nothing else is
 /// locked with it held.
-static VIEWED: IrqSafeSpinLock<TcbMap<ArenaString, Arc<DynamicDirectory>>> =
+static VIEWED: IrqSafeSpinLock<TcbMap<ArenaString, TcbArc<DynamicDirectory>>> =
     IrqSafeSpinLock::new(TcbMap::new());
 
 /// Whether a node of the kernel was ever renamed or removed.
@@ -205,8 +207,8 @@ fn split(path: &str) -> (&str, &str) {
 }
 
 /// The view at `path`, as the drivers have it.
-fn view_at(path: &str) -> Option<Arc<dyn DirOps>> {
-    let mut view: Arc<dyn DirOps> = Arc::new(KernelRoot);
+fn view_at(path: &str) -> Option<TcbArc<dyn DirOps>> {
+    let mut view: TcbArc<dyn DirOps> = TcbArc::new(KernelRoot);
     for name in path.split('/').filter(|name| !name.is_empty()) {
         view = view.lookup_dir(name)?;
     }
@@ -214,7 +216,7 @@ fn view_at(path: &str) -> Option<Arc<dyn DirOps>> {
 }
 
 /// The directory that shows the view at `path`, if there is a view.
-fn viewed(path: &str, parent: &Weak<DynamicDirectory>) -> Option<Arc<DynamicDirectory>> {
+fn viewed(path: &str, parent: &TcbWeak<DynamicDirectory>) -> Option<TcbArc<DynamicDirectory>> {
     let view = view_at(path)?;
     let known = VIEWED.lock().get(path).cloned();
     Some(known.unwrap_or_else(|| show(path, &*view, Some(parent.clone()))))
@@ -223,8 +225,8 @@ fn viewed(path: &str, parent: &Weak<DynamicDirectory>) -> Option<Arc<DynamicDire
 fn show(
     path: &str,
     view: &dyn DirOps,
-    parent: Option<Weak<DynamicDirectory>>,
-) -> Arc<DynamicDirectory> {
+    parent: Option<TcbWeak<DynamicDirectory>>,
+) -> TcbArc<DynamicDirectory> {
     let inode = match view.ino() {
         0 => named_inode(path, 3),
         inode => inode,
@@ -236,13 +238,13 @@ fn show(
 }
 
 /// The root of devtmpfs.
-pub(super) fn root() -> Arc<DynamicDirectory> {
+pub(super) fn root() -> TcbArc<DynamicDirectory> {
     let known = VIEWED.lock().get("").cloned();
     known.unwrap_or_else(|| show("", &KernelRoot, None))
 }
 
 /// The directory that shows the view at `path`, if anybody looked at it yet.
-pub(crate) fn directory_of(path: &str) -> Option<Arc<DynamicDirectory>> {
+pub(crate) fn directory_of(path: &str) -> Option<TcbArc<DynamicDirectory>> {
     VIEWED.lock().get(path).cloned()
 }
 
@@ -260,7 +262,7 @@ fn is_above(node: &DynamicNode, of: &DynamicDirectory) -> bool {
     };
     let mut at = Some(of.this.clone());
     while let Some(dir) = at.take().and_then(|dir| dir.upgrade()) {
-        if Arc::ptr_eq(&dir, top) {
+        if TcbArc::ptr_eq(&dir, top) {
             return true;
         }
         at = dir.parent.lock().clone();
@@ -281,12 +283,12 @@ impl DynamicDirectory {
         inode: u64,
         perms: u16,
         owners: (u32, u32),
-        parent: Option<Weak<DynamicDirectory>>,
+        parent: Option<TcbWeak<DynamicDirectory>>,
         view: Option<ArenaString>,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         // Whoever looks first may be a driver.
         narf_lib::sync::with_shared_alloc(|| {
-            Arc::new_cyclic(|this| Self {
+            TcbArc::new_cyclic(|this| Self {
                 inode,
                 owners,
                 perms: IrqSafeSpinLock::new(perms & 0o7777),
@@ -300,7 +302,7 @@ impl DynamicDirectory {
     }
 
     /// A directory that `parent` gets, which shows no view.
-    fn empty_in(parent: &Weak<Self>, perms: u16) -> Arc<Self> {
+    fn empty_in(parent: &TcbWeak<Self>, perms: u16) -> TcbArc<Self> {
         let inode = NEXT_DYNAMIC_INO.fetch_add(1, Ordering::Relaxed);
         Self::new(inode, perms, (0, 0), Some(parent.clone()), None)
     }
@@ -309,7 +311,7 @@ impl DynamicDirectory {
         self.view.lock().clone()
     }
 
-    fn view(&self) -> Option<Arc<dyn DirOps>> {
+    fn view(&self) -> Option<TcbArc<dyn DirOps>> {
         let path = self.path()?;
         view_at(&path)
     }
@@ -340,7 +342,7 @@ impl DynamicDirectory {
         }
     }
 
-    fn file(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn file(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         match self.own(name) {
             Own::Node(DynamicNode::Node(node)) => {
                 // One that a program made ahead of the driver, with the number
@@ -362,7 +364,7 @@ impl DynamicDirectory {
         }
     }
 
-    fn directory(&self, name: &str) -> Option<Arc<Self>> {
+    fn directory(&self, name: &str) -> Option<TcbArc<Self>> {
         match self.own(name) {
             Own::Node(DynamicNode::Directory(dir)) => Some(dir),
             Own::Node(_) => None,
@@ -424,16 +426,20 @@ impl DynamicDirectory {
         Ok(())
     }
 
-    fn make_node(&self, name: &str, metadata: MknodMetadata) -> Result<Arc<dyn FileOps>, FsError> {
+    fn make_node(
+        &self,
+        name: &str,
+        metadata: MknodMetadata,
+    ) -> Result<TcbArc<dyn FileOps>, FsError> {
         let node = Arc::new(MknodNode {
             inode: NEXT_DYNAMIC_INO.fetch_add(1, Ordering::Relaxed),
             metadata: IrqSafeSpinLock::new(metadata),
         });
         self.insert(name, DynamicNode::Node(node.clone()))?;
-        Ok(Arc::new(MknodFile { node }))
+        Ok(TcbArc::new(MknodFile { node }))
     }
 
-    fn make_symlink(&self, name: &str, target: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn make_symlink(&self, name: &str, target: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         let inode = NEXT_DYNAMIC_INO.fetch_add(1, Ordering::Relaxed);
         let target = ArenaString::copy_from_str(target);
         let node = DynamicNode::Symlink {
@@ -441,10 +447,10 @@ impl DynamicDirectory {
             inode,
         };
         self.insert(name, node)?;
-        Ok(Arc::new(DevSymlink { target, inode }))
+        Ok(TcbArc::new(DevSymlink { target, inode }))
     }
 
-    fn make_dir(&self, name: &str, perms: u16) -> Result<Arc<Self>, FsError> {
+    fn make_dir(&self, name: &str, perms: u16) -> Result<TcbArc<Self>, FsError> {
         let dir = Self::empty_in(&self.this, perms);
         self.insert(name, DynamicNode::Directory(dir.clone()))?;
         Ok(dir)
@@ -484,7 +490,7 @@ impl DynamicDirectory {
         let _tree = TREE.lock();
         let mut names = self.names.lock();
         let is_it = match names.here.get(name) {
-            Some(DynamicNode::Directory(here)) => Arc::ptr_eq(here, &dir),
+            Some(DynamicNode::Directory(here)) => TcbArc::ptr_eq(here, &dir),
             Some(_) => false,
             None => viewed && !names.gone.contains(name),
         };
@@ -560,16 +566,16 @@ impl DynamicDirectory {
 /// takes along the nodes that it has now, and the view gets another directory,
 /// which has none of them.
 struct Leaving {
-    dir: Arc<DynamicDirectory>,
+    dir: TcbArc<DynamicDirectory>,
     path: ArenaString,
     nodes: Vec<(String, DynamicNode)>,
     /// For the nodes that the view has from now on, at the old name.
-    next: Arc<DynamicDirectory>,
+    next: TcbArc<DynamicDirectory>,
 }
 
 impl Leaving {
     /// What has to be done for `node` to leave directory `parent`.
-    async fn of(node: Option<&DynamicNode>, parent: &Weak<DynamicDirectory>) -> Vec<Self> {
+    async fn of(node: Option<&DynamicNode>, parent: &TcbWeak<DynamicDirectory>) -> Vec<Self> {
         let mut all = Vec::new();
         let mut todo = Vec::new();
         if let Some(DynamicNode::Directory(dir)) = node {
@@ -865,26 +871,26 @@ impl DirOps for DynamicDirectory {
         self.owners
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.file(name)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        self.directory(name).map(|dir| dir as Arc<dyn DirOps>)
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
+        self.directory(name).map(|dir| dir as TcbArc<dyn DirOps>)
     }
 
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         match (self.own(name), self.view()) {
             (Own::AsViewed, Some(view)) => view.try_lookup(name),
             _ => self.file(name).ok_or(FsError::NotFound),
         }
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         self.lookup_dir(name).ok_or(FsError::NotFound)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             match (self.own(name), self.view()) {
                 (Own::AsViewed, Some(view)) => view.lookup_async(name).await,
@@ -893,7 +899,7 @@ impl DirOps for DynamicDirectory {
         })
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
     }
 
@@ -936,7 +942,7 @@ impl DirOps for DynamicDirectory {
         name: &'a str,
         file_type: FileType,
         rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             if !matches!(file_type, FileType::Special | FileType::Block) {
                 return Err(FsError::Unsupported);
@@ -946,7 +952,7 @@ impl DirOps for DynamicDirectory {
         })
     }
 
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_socket_with_attrs(name, perms, 0, 0)
     }
 
@@ -956,7 +962,7 @@ impl DirOps for DynamicDirectory {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let metadata = MknodMetadata {
                 file_type: FileType::Socket,
@@ -969,14 +975,14 @@ impl DirOps for DynamicDirectory {
         })
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let result = self.make_symlink(name, target);
         Box::pin(async move { result })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         let result = self.make_dir(name, 0o755);
-        Box::pin(async move { result.map(|dir| dir as Arc<dyn DirOps>) })
+        Box::pin(async move { result.map(|dir| dir as TcbArc<dyn DirOps>) })
     }
 
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
@@ -1021,7 +1027,7 @@ impl DirOps for DynamicDirectory {
         true
     }
 
-    fn devtmpfs_dir(&self) -> Option<Arc<DynamicDirectory>> {
+    fn devtmpfs_dir(&self) -> Option<TcbArc<DynamicDirectory>> {
         self.this.upgrade()
     }
 }

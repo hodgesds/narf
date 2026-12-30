@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use narf_filesystem::{FileAttr, FsError};
 
@@ -170,7 +171,7 @@ pub(super) fn is_fileattr_ioctl(cmd: u32) -> bool {
 /// (`fs/ioctl.c::do_vfs_ioctl`). `None` for an inode without attributes, whose
 /// driver may know the command.
 pub(super) fn fileattr_ioctl(
-    ops: &Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
     file: Option<&crate::fd::OpenFileDescription>,
     cmd: u32,
     arg: u64,

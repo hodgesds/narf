@@ -36,7 +36,6 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::TcbChunks;
@@ -65,6 +64,7 @@ use crate::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, UserIo, POLL_HUP, POLL_IN,
     POLL_OUT, POLL_RDNORM, POLL_WRNORM,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 /// `SCSI_GENERIC_MAJOR`.
 pub const SCSI_GENERIC_MAJOR: u32 = 21;
@@ -187,7 +187,7 @@ struct FileState {
 
 /// An open `/dev/sg*`.
 struct SgFile {
-    node: Arc<SgNode>,
+    node: TcbArc<SgNode>,
     /// Opened with `O_RDWR`.
     read_write: bool,
     state: IrqSafeSpinLock<FileState>,
@@ -474,7 +474,7 @@ impl SgFile {
 
     /// `sg_write` in the old format: a header, the command, and the data.
     fn write_old(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         old: &[u8; OLD_HDR_LEN],
         at: u64,
         count: usize,
@@ -539,7 +539,7 @@ impl SgFile {
     /// Have the command sent once the device gets to it, or give the request
     /// up if it is none (`blk_execute_rq_nowait`).
     fn send(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         id: u64,
         command: Result<Command, i64>,
         at_head: bool,
@@ -779,7 +779,7 @@ fn reserved_size(wanted: u32, most: u32) -> u32 {
     wanted.min(most).max(4096).next_multiple_of(512)
 }
 
-impl UserIo for Arc<SgFile> {
+impl UserIo for TcbArc<SgFile> {
     fn read_user(&self, at: u64, count: usize, ctx: &dyn IoctlContext) -> Answer {
         let mut pack_id = -1;
         if self.state.lock().force_pack_id && count >= OLD_HDR_LEN {
@@ -835,7 +835,7 @@ impl UserIo for Arc<SgFile> {
 
 /// A command on its way to the device.
 struct Job {
-    file: Arc<SgFile>,
+    file: TcbArc<SgFile>,
     id: u64,
     command: Command,
 }
@@ -859,7 +859,7 @@ const ACL_XATTR: &str = "system.posix_acl_access";
 
 /// Who has the device open.
 struct OpenState {
-    files: TcbChunks<Arc<SgFile>>,
+    files: TcbChunks<TcbArc<SgFile>>,
     exclusive: bool,
     /// The device is gone (`detaching`), and sysfs knows.
     detached: bool,
@@ -868,23 +868,23 @@ struct OpenState {
 /// `struct sg_device`.
 struct SgNode {
     minor: u32,
-    device: Arc<ScsiDevice>,
+    device: TcbArc<ScsiDevice>,
     open: IrqSafeSpinLock<OpenState>,
     jobs: IrqSafeSpinLock<Jobs>,
     meta: IrqSafeSpinLock<NodeMeta>,
     /// Its class device, once it is there.
-    kobject: IrqSafeSpinLock<Option<Arc<Kobject>>>,
+    kobject: IrqSafeSpinLock<Option<TcbArc<Kobject>>>,
 }
 
 /// `sg_index_idr`. A minor is free again once its device is gone and nobody
 /// has it open any more.
-static NODES: IrqSafeSpinLock<TcbVec<Arc<SgNode>>> = IrqSafeSpinLock::new(TcbVec::new());
+static NODES: IrqSafeSpinLock<TcbVec<TcbArc<SgNode>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Carry out what is queued for a device, in a task of its own: a command may
 /// take minutes, and the drivers let other tasks run while they wait only
 /// where there is a stack to leave. The task is not preempted, as it may have
 /// a driver's request gate.
-async fn run_jobs(node: Arc<SgNode>) {
+async fn run_jobs(node: TcbArc<SgNode>) {
     loop {
         let job = {
             let mut jobs = node.jobs.lock();
@@ -908,7 +908,7 @@ async fn run_jobs(node: Arc<SgNode>) {
 }
 
 impl SgNode {
-    fn queue_job(self: &Arc<Self>, job: Job, at_head: bool) {
+    fn queue_job(self: &TcbArc<Self>, job: Job, at_head: bool) {
         let start = {
             let mut jobs = self.jobs.lock();
             if at_head {
@@ -938,7 +938,7 @@ impl SgNode {
     }
 
     /// `sg_open`. `WouldBlock` says to try again.
-    fn open(self: &Arc<Self>, flags: u32) -> Result<OpenSg, FsError> {
+    fn open(self: &TcbArc<Self>, flags: u32) -> Result<OpenSg, FsError> {
         let exclusive = flags & O_EXCL != 0;
         if exclusive && flags & O_ACCMODE == O_RDONLY {
             return Err(FsError::OperationNotPermitted);
@@ -947,7 +947,7 @@ impl SgNode {
             // Its number is no device's.
             return Err(FsError::NoDevice);
         }
-        let file = Arc::new(SgFile {
+        let file = TcbArc::new(SgFile {
             node: self.clone(),
             read_write: flags & O_ACCMODE == O_RDWR,
             state: IrqSafeSpinLock::new(FileState {
@@ -987,10 +987,10 @@ impl SgNode {
     }
 
     /// `sg_release`.
-    fn release(&self, file: &Arc<SgFile>) {
+    fn release(&self, file: &TcbArc<SgFile>) {
         let unused = {
             let mut open = self.open.lock();
-            open.files.retain(|f| !Arc::ptr_eq(f, file));
+            open.files.retain(|f| !TcbArc::ptr_eq(f, file));
             open.exclusive = false;
             // `detach` sees to it otherwise.
             open.files.is_empty() && open.detached
@@ -1023,13 +1023,13 @@ impl SgNode {
 fn forget(node: &SgNode) {
     NODES
         .lock()
-        .retain(|n| !core::ptr::eq(Arc::as_ptr(n), node));
+        .retain(|n| !core::ptr::eq(TcbArc::as_ptr(n), node));
 }
 
 /// `/dev/sg<N>`: what a path leads to, or an open one.
 struct OpenSg {
-    node: Arc<SgNode>,
-    file: Option<Arc<SgFile>>,
+    node: TcbArc<SgNode>,
+    file: Option<TcbArc<SgFile>>,
 }
 
 impl core::fmt::Debug for OpenSg {
@@ -1093,9 +1093,9 @@ impl FileOps for OpenSg {
         &self,
         flags: u32,
         _context: &dyn IoctlContext,
-    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let open = self.node.open(flags)?;
-        Ok(Some(Arc::new(open)))
+        Ok(Some(TcbArc::new(open)))
     }
 
     fn stat(&self) -> Stat {
@@ -1235,14 +1235,14 @@ pub(crate) fn errno_answer(answer: Answer) -> u64 {
 
 // ── devfs ──────────────────────────────────────────────────────────────
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let minor: u32 = name.strip_prefix("sg")?.parse().ok()?;
     let node = NODES.lock().iter().find(|n| n.minor == minor).cloned()?;
     // No `sg01`, and no device that is gone.
     if node.name() != name || node.device.is_gone() {
         return None;
     }
-    Some(Arc::new(OpenSg { node, file: None }))
+    Some(TcbArc::new(OpenSg { node, file: None }))
 }
 
 /// The devices there are, in the order they came: `sg0`, ...
@@ -1265,7 +1265,7 @@ fn enumerate() -> Vec<(String, FileType)> {
 const CLASS: &str = "scsi_generic";
 
 /// `device_create` of the class device, and the link back to it.
-fn build_sysfs(node: &SgNode) -> Arc<Kobject> {
+fn build_sysfs(node: &SgNode) -> TcbArc<Kobject> {
     let name = node.name();
     let parent = block_host::materialize_scsi(node.device.info());
     let glue_parent = parent.clone().unwrap_or_else(|| {
@@ -1322,18 +1322,18 @@ fn remove_sysfs(node: &SgNode, sg: &Kobject) {
 }
 
 /// `sg_add_device`.
-fn attach(device: &Arc<ScsiDevice>) {
+fn attach(device: &TcbArc<ScsiDevice>) {
     let node = {
         let mut nodes = NODES.lock();
         // The hook tells of every device when it is installed again.
-        if nodes.iter().any(|n| Arc::ptr_eq(&n.device, device)) {
+        if nodes.iter().any(|n| TcbArc::ptr_eq(&n.device, device)) {
             return;
         }
         let taken = |minor: u32| nodes.iter().any(|n| n.minor == minor);
         let Some(minor) = (0..MAX_DEVICES as u32).find(|m| !taken(*m)) else {
             return;
         };
-        let node = narf_lib::sync::shared_arc(SgNode {
+        let node = TcbArc::new(SgNode {
             minor,
             device: device.clone(),
             open: IrqSafeSpinLock::new(OpenState {
@@ -1375,7 +1375,7 @@ fn take_away(node: &SgNode) {
     node.detach();
 }
 
-fn device_changed(device: &Arc<ScsiDevice>, change: Change) {
+fn device_changed(device: &TcbArc<ScsiDevice>, change: Change) {
     match change {
         Change::Added => attach(device),
         Change::Removed => {
@@ -1383,7 +1383,7 @@ fn device_changed(device: &Arc<ScsiDevice>, change: Change) {
                 let nodes = NODES.lock();
                 nodes
                     .iter()
-                    .find(|n| Arc::ptr_eq(&n.device, device))
+                    .find(|n| TcbArc::ptr_eq(&n.device, device))
                     .cloned()
             };
             if let Some(node) = node {

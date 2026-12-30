@@ -28,8 +28,8 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FsError};
 
@@ -323,7 +323,7 @@ async fn write_through(file: &dyn FileOps, offset: u64, data: &[u8]) -> Result<(
 /// The file `leaf` in `dir`, made if it is not there: root's, and nobody
 /// else may open it. It will hold everything that was in memory. An error
 /// when the filesystem cannot keep the others out.
-async fn private_file(dir: &dyn DirOps, leaf: &str) -> Result<Arc<dyn FileOps>, FsError> {
+async fn private_file(dir: &dyn DirOps, leaf: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
     let file = match dir.lookup_async(leaf).await {
         Ok(file) => file,
         Err(FsError::NotFound) => dir.create_with_attrs(leaf, 0o600, 0, 0).await?,

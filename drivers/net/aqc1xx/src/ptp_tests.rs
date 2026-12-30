@@ -29,7 +29,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
@@ -52,6 +52,7 @@ use crate::nic::{AqNic, AqNicInner};
 use crate::pci::{HW_ATL2_CAPS_AQC113, HW_ATL_B0_CAPS_AQC107};
 use crate::ptp::*;
 use crate::ring::{AqRing, AqRingParam};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Linux constants (gcc over the Linux headers) ────────────────────
 
@@ -1006,7 +1007,7 @@ fn smoke_aqc1xx_ptp_hwtstamp_filters() -> TestResult {
     let fake3 = Fake::new();
     let rec3 = RecOps::leak(&HW_ATL2_OPS);
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0).expect("AQC113");
-    let anic = Arc::new(AqNic::new(board, a2_hw(&fake3), None, 2));
+    let anic = TcbArc::new(AqNic::new(board, a2_hw(&fake3), None, 2));
     anic.disable_timer_tasks();
     let ctl = crate::netdev::AqNetIf { nic: anic.clone() };
     let req = |tx_type, rx_filter| HwTstampConfig {
@@ -1028,7 +1029,7 @@ fn smoke_aqc1xx_ptp_hwtstamp_filters() -> TestResult {
         let mut p = manual_ptp(false, 0, 0);
         set_reserved_locations(&mut p);
         p.ptp_clock = Some(7);
-        p.owner = Arc::downgrade(&anic);
+        p.owner = TcbArc::downgrade(&anic);
         g.aq_ptp = Some(p);
     }
     // PTPv2 L4 SYNC → V2_EVENT; the datapath goes up (filters
@@ -1079,7 +1080,7 @@ kernel_test_in!("drivers/net/aqc113", smoke_aqc1xx_ptp_hwtstamp_filters);
 fn smoke_aqc1xx_ptp_a2_init_and_rings() -> TestResult {
     let fake = Fake::new();
     let mut nic = a2_inner(&fake, &HW_ATL2_OPS);
-    kt_assert!(aq_ptp_init(&mut nic, 1, Weak::new()).is_ok());
+    kt_assert!(aq_ptp_init(&mut nic, 1, narf_lib::tcb_arena::TcbWeak::new()).is_ok());
     let Some(index) = nic.aq_ptp.as_ref().and_then(|p| p.ptp_clock) else {
         return TestResult::Fail("A2 PTP not initialised");
     };
@@ -1191,7 +1192,7 @@ fn smoke_aqc1xx_ptp_b1_init_phc_and_rings() -> TestResult {
         };
         let mut nic = AqNicInner::new(b1_hw(&fake, fw), &HW_ATL_OPS_B0, irqvecs);
         cfg(&mut nic);
-        kt_assert!(aq_ptp_init(&mut nic, 1, Weak::new()).is_ok());
+        kt_assert!(aq_ptp_init(&mut nic, 1, narf_lib::tcb_arena::TcbWeak::new()).is_ok());
         kt_assert!(nic.aq_ptp.is_none());
     }
 
@@ -1200,13 +1201,13 @@ fn smoke_aqc1xx_ptp_b1_init_phc_and_rings() -> TestResult {
     let fw = RecFw::leak();
     let rec = RecOps::leak(&HW_ATL_OPS_B0);
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x07B1, 0).expect("AQC107");
-    let anic = Arc::new(AqNic::new(board, b1_hw(&fake, fw), None, 2));
+    let anic = TcbArc::new(AqNic::new(board, b1_hw(&fake, fw), None, 2));
     anic.disable_timer_tasks();
     let index = {
         let mut g = anic.lock();
         g.aq_hw_ops = rec;
         cfg(&mut g);
-        kt_assert!(aq_ptp_init(&mut g, 1, Arc::downgrade(&anic)).is_ok());
+        kt_assert!(aq_ptp_init(&mut g, 1, TcbArc::downgrade(&anic)).is_ok());
         let Some(index) = g.aq_ptp.as_ref().and_then(|p| p.ptp_clock) else {
             return TestResult::Fail("B1 PTP not initialised");
         };
@@ -1461,7 +1462,7 @@ fn rx_writeback(ring: &AqRing, i: u32, len: u32) {
 fn smoke_aqc1xx_ptp_a2_datapath() -> TestResult {
     let fake = Fake::new();
     let mut nic = a2_inner(&fake, &HW_ATL2_OPS);
-    kt_assert!(aq_ptp_init(&mut nic, 1, Weak::new()).is_ok());
+    kt_assert!(aq_ptp_init(&mut nic, 1, narf_lib::tcb_arena::TcbWeak::new()).is_ok());
     kt_assert!(aq_ptp_ring_alloc(&mut nic).is_ok());
     kt_assert!(aq_ptp_ring_init(&mut nic).is_ok());
     kt_assert!(aq_ptp_ring_start(&mut nic).is_ok());
@@ -1555,7 +1556,7 @@ fn smoke_aqc1xx_ptp_b1_hwts_datapath() -> TestResult {
     let fake = Fake::new();
     preload_mbox(&fake, CAPS_PTP_AND_TS_PIN);
     let mut nic = b1_inner(&fake, &HW_ATL_OPS_B0, RecFw::leak());
-    kt_assert!(aq_ptp_init(&mut nic, 1, Weak::new()).is_ok());
+    kt_assert!(aq_ptp_init(&mut nic, 1, narf_lib::tcb_arena::TcbWeak::new()).is_ok());
     kt_assert!(aq_ptp_ring_alloc(&mut nic).is_ok());
     kt_assert!(aq_ptp_ring_init(&mut nic).is_ok());
     kt_assert!(aq_ptp_ring_start(&mut nic).is_ok());

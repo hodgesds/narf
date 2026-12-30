@@ -1501,10 +1501,10 @@ fn smoke_abi_fsx2_mount_namespace_stack_pos() -> TestResult {
     with_setup(|| {
         let ns = narf_filesystem::MountNamespace::snapshot_global();
         let auth = narf_filesystem::bootstrap_mount_authority();
-        let first: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-            alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("stack-first"));
-        let second: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-            alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("stack-second"));
+        let first: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("stack-first"));
+        let second: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("stack-second"));
         if ns.mount_arc(&auth, "/abi-private-stack", first).is_err() {
             return Err("first private namespace mount failed");
         }
@@ -1535,8 +1535,8 @@ fn smoke_abi_fsx2_mount_namespace_move_pos() -> TestResult {
     with_setup(|| {
         let ns = narf_filesystem::MountNamespace::snapshot_global();
         let auth = narf_filesystem::bootstrap_mount_authority();
-        let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-            alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("move-source"));
+        let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("move-source"));
         if ns.mount_arc(&auth, "/abi-move-source", fs).is_err() {
             return Err("private namespace move setup failed");
         }
@@ -1970,8 +1970,8 @@ fn smoke_abi_fsx2_rename_resolves_in_private_mount_namespace() -> TestResult {
             // Mounted ONLY in this namespace — the global registry never
             // learns about it, which is the whole point.
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::MemFs::with_seeds("nsdata", &[]));
+            let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::MemFs::with_seeds("nsdata", &[]));
             if ns.mount_arc(&auth, "/abi-nsdata", fs).is_err() {
                 return Err("private-namespace mount setup failed");
             }
@@ -2038,8 +2038,8 @@ fn smoke_abi_fsx2_mutations_resolve_in_private_mount_namespace() -> TestResult {
                 None => return Err("unshare did not install a mount namespace"),
             };
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::MemFs::with_seeds("nsmut", &[]));
+            let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::MemFs::with_seeds("nsmut", &[]));
             if ns.mount_arc(&auth, "/abi-nsmut", fs).is_err() {
                 return Err("private-namespace mount setup failed");
             }
@@ -2144,8 +2144,8 @@ fn smoke_abi_fsx2_cross_dir_rename_in_private_mount_namespace() -> TestResult {
                 None => return Err("unshare did not install a mount namespace"),
             };
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::MemFs::with_seeds("nsxdir", &[]));
+            let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::MemFs::with_seeds("nsxdir", &[]));
             if ns.mount_arc(&auth, "/abi-nsxdir", fs).is_err() {
                 return Err("private-namespace mount setup failed");
             }
@@ -2293,10 +2293,10 @@ fn smoke_abi_fsx2_open_tree_clone_recursion() -> TestResult {
                 None => return Err("unshare did not install a mount namespace"),
             };
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let root: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("tree-root"));
-            let child: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("tree-child"));
+            let root: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("tree-root"));
+            let child: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("tree-child"));
             if ns.mount_arc(&auth, "/abi-tree-source", root).is_err()
                 || ns
                     .mount_arc(&auth, "/abi-tree-source/run/incoming", child)
@@ -2365,10 +2365,12 @@ fn smoke_abi_fsx2_recursive_bind_preserves_descendant_mounts_pos() -> TestResult
                 None => return Err("unshare did not install a mount namespace"),
             };
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let root: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("rbind-root"));
-            let child: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("rbind-child"));
+            let root: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("rbind-root"));
+            let child: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new(
+                    "rbind-child",
+                ));
             if ns.mount_arc(&auth, "/abi-rbind-source", root).is_err()
                 || ns
                     .mount_arc(&auth, "/abi-rbind-source/sys/fs/cgroup", child)
@@ -2382,9 +2384,9 @@ fn smoke_abi_fsx2_recursive_bind_preserves_descendant_mounts_pos() -> TestResult
             // passed only when an earlier test had left a filesystem stacked
             // on `/` that answered for any name — it failed or passed with the
             // link order of the test registry.
-            let scratch: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
+            let scratch: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
                 match narf_filesystem::TmpFs::from_options("mode=0755", 0, 0) {
-                    Ok(fs) => alloc::sync::Arc::new(fs),
+                    Ok(fs) => narf_lib::tcb_arena::TcbArc::new(fs),
                     Err(_) => return Err("tmpfs for the bind target failed"),
                 };
             if ns.mount_arc(&auth, "/abi-rbind-dst", scratch).is_err() {
@@ -2866,37 +2868,42 @@ fn smoke_abi_fsx2_mount_listings_print_linux_fs_types() -> TestResult {
         }
         let auth = bootstrap_mount_authority();
         let fuse = |subtype: &'static str| {
-            let conn = alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseConnection::new());
-            alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
-                as alloc::sync::Arc<dyn narf_filesystem::FsInstance>
+            let conn =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseConnection::new());
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
+                as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>
         };
         let upper = narf_filesystem::FsInstance::root(&MemFs::new("abi-fstn-upper"));
         let lower = narf_filesystem::FsInstance::root(&MemFs::new("abi-fstn-lower"));
         let overlay =
             narf_filesystem::OverlayFs::new("abi-fstn-overlay", upper, alloc::vec![lower]);
-        let installed = alloc::sync::Arc::new(MemFs::new("btrfs"));
+        let installed = narf_lib::tcb_arena::TcbArc::new(MemFs::new("btrfs"));
         let root_overlay = narf_filesystem::root_mount::tmpfs_overlay_root(installed)
             .map_err(|_| "could not build the root overlay")?;
         let fixtures: [(
             &str,
-            alloc::sync::Arc<dyn narf_filesystem::FsInstance>,
+            narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>,
             &str,
         ); 6] = [
             // An in-memory tree under a label is tmpfs to Linux.
             (
                 "/abi-fstn-mem",
-                alloc::sync::Arc::new(MemFs::new("abi-fstn-label")),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::new("abi-fstn-label")),
                 "tmpfs",
             ),
             // One standing in for a Linux pseudo-filesystem keeps its type.
             (
                 "/abi-fstn-sec",
-                alloc::sync::Arc::new(MemFs::new("securityfs")),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::new("securityfs")),
                 "securityfs",
             ),
             ("/abi-fstn-fuse", fuse("portal"), "fuse.portal"),
             ("/abi-fstn-fuse-plain", fuse("fuse"), "fuse"),
-            ("/abi-fstn-ovl", alloc::sync::Arc::new(overlay), "overlay"),
+            (
+                "/abi-fstn-ovl",
+                narf_lib::tcb_arena::TcbArc::new(overlay),
+                "overlay",
+            ),
             // The session overlay over an installed root stands in for it.
             ("/abi-fstn-rootov", root_overlay, "btrfs"),
         ];
@@ -3991,16 +3998,20 @@ fn smoke_abi_fsx2_statmount_reports_fs_type_and_subtype_apart() -> TestResult {
         }
         let auth = bootstrap_mount_authority();
         let fuse = |subtype: &'static str| {
-            let conn = alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseConnection::new());
-            alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
-                as alloc::sync::Arc<dyn narf_filesystem::FsInstance>
+            let conn =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseConnection::new());
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
+                as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>
         };
-        let fixtures: [(&str, alloc::sync::Arc<dyn narf_filesystem::FsInstance>); 3] = [
+        let fixtures: [(
+            &str,
+            narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>,
+        ); 3] = [
             ("/abi-smst-portal", fuse("portal")),
             ("/abi-smst-fuse", fuse("fuse")),
             (
                 "/abi-smst-mem",
-                alloc::sync::Arc::new(MemFs::new("abi-smst-label")),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::new("abi-smst-label")),
             ),
         ];
         for (path, fs) in fixtures {

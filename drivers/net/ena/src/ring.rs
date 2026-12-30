@@ -17,7 +17,6 @@
 //! and no more to come. The memory stays the device's until it has destroyed
 //! the queues or was reset; only then may the ring be dropped.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
@@ -34,6 +33,7 @@ use crate::hw::{
     RX_CDESC, RX_DESC, TX_CDESC, TX_CDESC_FLAGS, TX_DESC,
 };
 use crate::packet::{rx_checksum, RxChecksum, TxPlan, MAX_FRAME};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Entries one frame can need, with slack for the space check of a
 /// device-memory queue (`ena_com_sq_have_enough_space`).
@@ -300,23 +300,23 @@ const COPY_BUFFERS: [usize; 2] = [4096, 16384];
 #[derive(Clone, Debug)]
 pub struct TxFace {
     pub depth: u16,
-    pub pool: Arc<DmaPool>,
+    pub pool: TcbArc<DmaPool>,
     /// Of each of `COPY_BUFFERS`; longer frames go to `pool`.
-    copies: Arc<[DmaPool; 2]>,
-    pub txq: Arc<TxQueue>,
+    copies: TcbArc<[DmaPool; 2]>,
+    pub txq: TcbArc<TxQueue>,
 }
 
 impl TxFace {
     pub fn new(dma: &DmaDevice, depth: u16) -> Result<Self, ComError> {
         assert!(depth.is_power_of_two() && depth >= 16, "ena: ring size");
         let most = usize::from(depth) - 1;
-        let pool = Arc::new(DmaPool::new_for(
+        let pool = TcbArc::new(DmaPool::new_for(
             dma.clone(),
             MAX_FRAME,
             DomainId::DRIVER_0,
             most,
         ));
-        let copies = Arc::new(
+        let copies = TcbArc::new(
             COPY_BUFFERS.map(|len| DmaPool::new_for(dma.clone(), len, DomainId::DRIVER_0, most)),
         );
         // Grown by the copy path up to what the ring can hold.
@@ -348,9 +348,9 @@ pub struct TxRing {
     /// with it.
     max_header: usize,
     dma: DmaDevice,
-    pool: Arc<DmaPool>,
-    copies: Arc<[DmaPool; 2]>,
-    txq: Arc<TxQueue>,
+    pool: TcbArc<DmaPool>,
+    copies: TcbArc<[DmaPool; 2]>,
+    txq: TcbArc<TxQueue>,
     state: IrqSafeSpinLock<TxState>,
 }
 
@@ -412,11 +412,11 @@ impl TxRing {
             (l.layout.entry_size * usize::from(self.depth)) as u64
         })
     }
-    pub fn txq(&self) -> &Arc<TxQueue> {
+    pub fn txq(&self) -> &TcbArc<TxQueue> {
         &self.txq
     }
     /// The buffers the stack builds this queue's frames in.
-    pub fn pool(&self) -> &Arc<DmaPool> {
+    pub fn pool(&self) -> &TcbArc<DmaPool> {
         &self.pool
     }
     pub fn stats(&self) -> TxStats {

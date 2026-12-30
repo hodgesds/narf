@@ -39,6 +39,7 @@
 //! file's `O_TRUNC`, mid-extent or not — must commit exactly once: old state
 //! or new, nothing in between.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -80,7 +81,7 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// Write `body` at `at`, whole.
-async fn write_all(file: &Arc<dyn FileOps>, at: u64, body: &[u8]) -> Result<(), String> {
+async fn write_all(file: &TcbArc<dyn FileOps>, at: u64, body: &[u8]) -> Result<(), String> {
     let mut done = 0;
     while done < body.len() {
         let n = file
@@ -99,11 +100,11 @@ async fn write_all(file: &Arc<dyn FileOps>, at: u64, body: &[u8]) -> Result<(), 
 /// other: page-sized writes make an extent each, larger ones an extent per
 /// 128 KiB.
 fn build(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     name: &str,
     count: usize,
     len: usize,
-) -> Result<Arc<dyn FileOps>, String> {
+) -> Result<TcbArc<dyn FileOps>, String> {
     block_on(async {
         let file = dir.create(name).await.map_err(err("create"))?;
         for i in 0..count {
@@ -192,10 +193,10 @@ fn measure(
 /// Create `name` from `count` page-sized writes a page apart: `count`
 /// extents with a hole after each.
 fn build_strided(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     name: &str,
     count: usize,
-) -> Result<Arc<dyn FileOps>, String> {
+) -> Result<TcbArc<dyn FileOps>, String> {
     block_on(async {
         let file = dir.create(name).await.map_err(err("create"))?;
         for i in 0..count {
@@ -209,7 +210,7 @@ fn build_strided(
 
 /// Whether `[at, at + len)` of `file` reads as zeros, checked a page at a
 /// time with a stride (the whole of a large file would take long).
-fn reads_zero(file: &Arc<dyn FileOps>, at: u64, len: u64) -> Result<bool, String> {
+fn reads_zero(file: &TcbArc<dyn FileOps>, at: u64, len: u64) -> Result<bool, String> {
     block_on(async {
         let mut page = vec![0u8; PAGE];
         let stride = (len / 2048).max(PAGE as u64) / PAGE as u64 * PAGE as u64;
@@ -246,15 +247,15 @@ fn orphan_items(img: &Path, id: u64) -> Result<usize, String> {
 
 /// What a file must hold after an `fallocate` row: (row, file, offset and
 /// length of a range that must read as zeros, the size it must have).
-type RangeCheck = (usize, Arc<dyn FileOps>, u64, u64, u64);
+type RangeCheck = (usize, TcbArc<dyn FileOps>, u64, u64, u64);
 
 /// The reservation half; returns its report lines.
 fn reservation(args: &Args) -> Result<String, String> {
     let dir = args.workdir.join("release");
     let img = mkfs(&dir, 6 << 30, 1, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let mount = || -> Result<(Arc<RecDev>, Arc<dyn FsInstance>), String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let mount = || -> Result<(TcbArc<RecDev>, TcbArc<dyn FsInstance>), String> {
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev.clone(), &fsid)?;
         Ok((
             dev,
@@ -634,8 +635,8 @@ fn crash_case(args: &Args, case: &Case) -> Result<String, String> {
         case.features,
     )?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let open = |recording: bool| -> Result<(Arc<RecDev>, Arc<dyn FsInstance>), String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let open = |recording: bool| -> Result<(TcbArc<RecDev>, TcbArc<dyn FsInstance>), String> {
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         dev.set_recording(recording);
         narf::register_root(dev.clone(), &fsid)?;
         Ok((
@@ -860,8 +861,8 @@ fn dir_orphan(args: &Args) -> Result<String, String> {
     let dir = args.workdir.join("release-dir-orphan");
     let img = mkfs(&dir, 512 << 20, 0x0d1, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let mount = || -> Result<Arc<dyn FsInstance>, String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let mount = || -> Result<TcbArc<dyn FsInstance>, String> {
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev, &fsid)?;
         Ok(narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0))
     };
@@ -928,7 +929,7 @@ fn readonly_snapshot(args: &Args) -> Result<String, String> {
     let (fsid, nodesize, _) = dev::image_identity(&img);
     // Files to snapshot, committed; the image the replay starts from.
     {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         let fs = narf::mount_default(dev, &fsid, "@")?;
         let top = block_on(fs.root().mkdir("data")).map_err(err("mkdir"))?;
         drop(build(&top, "pages", 60, PAGE)?);
@@ -942,7 +943,7 @@ fn readonly_snapshot(args: &Args) -> Result<String, String> {
     linux::clone_file(&img, &base);
     let base_gen = dev::image_identity(&base).2;
 
-    let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
     dev.set_recording(true);
     let fs = narf::mount_default(dev.clone(), &fsid, "@")?;
     let root = fs.root();
@@ -1152,7 +1153,7 @@ fn no_free_space_tree(args: &Args) -> Result<String, String> {
         },
     )?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
     let fs = narf::mount_default(dev, &fsid, "@")?;
     let top = block_on(fs.root().mkdir("churn")).map_err(err("mkdir"))?;
     let mut done = 0usize;
@@ -1221,7 +1222,7 @@ fn two_handles(args: &Args) -> Result<String, String> {
     let dir = args.workdir.join("release-two-handles");
     let img = mkfs(&dir, 512 << 20, 0x2b, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
     narf::register_root(dev, &fsid)?;
     let fs = narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0);
     let root = fs.root();
@@ -1366,8 +1367,8 @@ fn group_commit(args: &Args) -> Result<String, String> {
     let dir = args.workdir.join("release-group-commit");
     let img = mkfs(&dir, 512 << 20, 0x6c, FEATURES)?;
     let (fsid, nodesize, _) = dev::image_identity(&img);
-    let open = |recording: bool| -> Result<(Arc<RecDev>, Arc<dyn FsInstance>), String> {
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+    let open = |recording: bool| -> Result<(TcbArc<RecDev>, TcbArc<dyn FsInstance>), String> {
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         dev.set_recording(recording);
         narf::register_root(dev.clone(), &fsid)?;
         Ok((
@@ -1397,7 +1398,7 @@ fn group_commit(args: &Args) -> Result<String, String> {
     let root = fs.root();
     let before = narf::walk(&root)?.0;
     let top = block_on(root.lookup_dir_async("g")).map_err(err("lookup"))?;
-    let files: Vec<Arc<dyn FileOps>> = (0..FILES)
+    let files: Vec<TcbArc<dyn FileOps>> = (0..FILES)
         .map(|i| block_on(top.lookup_async(&name(i))).map_err(err("lookup")))
         .collect::<Result<_, _>>()?;
     let victim = block_on(top.lookup_async("victim")).map_err(err("lookup"))?;

@@ -34,6 +34,7 @@ use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{drop_parents, task_cgroup, Cgroup, ControllerState, THREAD_CGROUP};
 
@@ -260,11 +261,11 @@ impl CssRef {
 }
 
 /// One more reference to the [`Css`] of `state`.
-pub(super) fn css_of(state: &Arc<dyn ControllerState>) -> Option<Arc<Css>> {
+pub(super) fn css_of(state: &TcbArc<dyn ControllerState>) -> Option<Arc<Css>> {
     state.css()?.get()
 }
 
 /// [`CssRef::kill`] for `state`.
-pub(super) fn kill(state: &Arc<dyn ControllerState>) -> Option<Arc<Css>> {
+pub(super) fn kill(state: &TcbArc<dyn ControllerState>) -> Option<Arc<Css>> {
     state.css()?.kill()
 }

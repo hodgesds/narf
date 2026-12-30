@@ -913,7 +913,9 @@ fn smoke_drm_registry_register_one_card() -> TestResult {
 kernel_test_in!("drivers/gpu/e2e", smoke_drm_registry_register_one_card);
 
 // Follow the class link to its real kobject, as userspace canonicalization does.
-fn drm_device_node(name: &str) -> Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>> {
+fn drm_device_node(
+    name: &str,
+) -> Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>> {
     let root = narf_filesystem::sysfs::sysfs_root();
     let target = root
         .get_child("class")?
@@ -940,7 +942,9 @@ fn drm_device_node(name: &str) -> Option<alloc::sync::Arc<narf_filesystem::sysfs
 // `device` link names. The host comes from the BDF's own domain:bus: a fake
 // card past index 14 gets a bus-1+ test slot (`test_slot_addr`), so a fixed
 // `pci0000:00` lookup misses it once enough cards are registered.
-fn pci_function_node(bdf: &str) -> Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>> {
+fn pci_function_node(
+    bdf: &str,
+) -> Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>> {
     let host = alloc::format!("pci{}", bdf.get(..7)?);
     narf_filesystem::sysfs::get_root()
         .get_child("devices")?
@@ -1259,7 +1263,7 @@ fn smoke_drm_render_node_device_link_matches_card() -> TestResult {
     };
     if !drm_dir
         .get_child(&names.render)
-        .is_some_and(|node| alloc::sync::Arc::ptr_eq(&node, &render))
+        .is_some_and(|node| narf_lib::tcb_arena::TcbArc::ptr_eq(&node, &render))
     {
         return TestResult::Fail("device/drm/ does not list the render minor");
     }

@@ -17,7 +17,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::acpi_bus;
 use narf_filesystem::sysfs::{
@@ -27,14 +26,15 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 
 use crate::client::SpiClient;
+use narf_lib::tcb_arena::TcbArc;
 
-fn sys_dir(path: &[&str]) -> Arc<Kobject> {
+fn sys_dir(path: &[&str]) -> TcbArc<Kobject> {
     path.iter()
         .fold(get_root(), |dir, name| get_or_create_child(&dir, name))
 }
 
 /// `/sys/devices/spi<N>` for the device's controller.
-fn controller_dir(client: &SpiClient) -> Option<Arc<Kobject>> {
+fn controller_dir(client: &SpiClient) -> Option<TcbArc<Kobject>> {
     let (nr, _) = crate::registry::entry(client.bus().name())?;
     Some(sys_dir(&["devices", &format!("spi{nr}")]))
 }

@@ -51,6 +51,7 @@ use crate::future_heap;
 use alloc::{boxed::Box, sync::Arc};
 use narf_drivers_usb::device::USBDevice;
 use narf_drivers_wireless_rtl_usb::UsbControl;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::device_pm::DevicePmError;
 use narf_time::Deadline;
 use narf_wireless::AssociateRequest;
@@ -70,7 +71,7 @@ pub(super) enum Mode {
 /// A retired, powered-off original generation awaiting its fresh one.
 pub(super) struct Parked {
     device: Arc<USBDevice>,
-    old: Arc<Station>,
+    old: TcbArc<Station>,
     origin: Origin,
     name: &'static str,
     operating: bool,

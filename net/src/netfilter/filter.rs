@@ -38,6 +38,7 @@ use super::{
 };
 use crate::nft_expr::{self, Expr, MapTarget};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A base chain: when it runs at its hook, the index of its table and its own.
 #[derive(Clone, Copy, Debug)]
@@ -346,7 +347,7 @@ impl Ruleset {
 
     /// What packets read of it, and what it needs of each packet
     /// ([`Filter::active`]).
-    fn index(&mut self, pace: &Pace<'_>) -> (Arc<Live>, u16) {
+    fn index(&mut self, pace: &Pace<'_>) -> (TcbArc<Live>, u16) {
         self.summarize(pace);
         let mut order = HookOrder::default();
         let mut active = 0;
@@ -376,7 +377,7 @@ impl Ruleset {
             chains.sort_by_key(|hooked| (hooked.priority, hooked.registered));
         }
         let tables = self.tables.clone();
-        (Arc::new(Live { tables, order }), active)
+        (TcbArc::new(Live { tables, order }), active)
     }
 
     /// `nft_table_validate`: whether the jumps from every base chain end, and
@@ -627,7 +628,7 @@ fn next_generation(generation: u32) -> u32 {
 }
 
 /// What was replaced while a packet read it.
-static RETIRED: IrqSafeSpinLock<TcbVec<Arc<Live>>> = IrqSafeSpinLock::new(TcbVec::new());
+static RETIRED: IrqSafeSpinLock<TcbVec<TcbArc<Live>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// What nobody reads and is still to be freed.
 static GARBAGE: IrqSafeSpinLock<TcbVec<Garbage>> = IrqSafeSpinLock::new(TcbVec::new());
@@ -640,8 +641,8 @@ static DESTROY_WORK: DelayedWork = DelayedWork::new(WorkFn::Async(destroy_work),
 /// Free what was replaced (`nf_tables_commit_release`). A packet on another CPU
 /// may still read it, and must not be the one to free it in the middle of an
 /// interrupt: then it is left to a worker (`nf_tables_trans_destroy_work`).
-fn retire(old: Arc<Live>) {
-    match Arc::try_unwrap(old) {
+fn retire(old: TcbArc<Live>) {
+    match TcbArc::try_unwrap(old) {
         // A listing or a batch may have the same tables.
         Ok(live) => discard(Arc::into_inner(live.tables).unwrap_or_default()),
         Err(old) => {
@@ -696,14 +697,14 @@ fn free_garbage() -> bool {
 #[derive(Debug)]
 struct Current {
     ruleset: Ruleset,
-    live: Arc<Live>,
+    live: TcbArc<Live>,
 }
 
 impl Current {
     fn new() -> Self {
         Self {
             ruleset: Ruleset::new(),
-            live: Arc::default(),
+            live: TcbArc::default(),
         }
     }
 }
@@ -808,7 +809,7 @@ impl Filter {
     }
 
     /// What a packet reads.
-    fn live(&self) -> Arc<Live> {
+    fn live(&self) -> TcbArc<Live> {
         self.inner.lock().live.clone()
     }
 

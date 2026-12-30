@@ -10,6 +10,7 @@ use super::super::ap_host as host;
 use super::*;
 use alloc::vec;
 pub(super) use host::{error, Operation};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::ap_control::ApControlAuthority;
 type Start = (
     Box<super::super::ap_wire::Plan>,
@@ -356,9 +357,9 @@ impl Device {
             }
             early.as_ref().unwrap().validate(&plan).map_err(|_| 22)?;
             let device = self.me.upgrade().ok_or(19)?;
-            let iface: Arc<dyn WirelessNetIface> = device.clone();
+            let iface: TcbArc<dyn WirelessNetIface> = device.clone();
             let proof = super::super::ap_owner::Owner::new(
-                Arc::downgrade(&iface),
+                TcbArc::downgrade(&iface),
                 authority.identity().map_err(|_| 1)?,
                 authority.event_authority().map_err(|_| 1)?,
                 request.as_ref().unwrap().authority.clone(),

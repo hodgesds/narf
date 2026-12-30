@@ -134,9 +134,9 @@ pub(super) fn register(gpe: Option<u32>, global_lock: bool) {
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
-    use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FsInstance};
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::tcb_arena::TcbArc;
 
     fn poll_once<F: core::future::Future>(fut: F) -> Option<F::Output> {
         use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -158,7 +158,7 @@ mod tests {
         }
     }
 
-    fn read_text(file: &Arc<dyn FileOps>) -> Option<String> {
+    fn read_text(file: &TcbArc<dyn FileOps>) -> Option<String> {
         let mut buf = [0u8; 32];
         let n = poll_once(file.read(0, &mut buf))?.ok()?;
         Some(String::from_utf8_lossy(&buf[..n]).into_owned())

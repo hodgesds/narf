@@ -113,6 +113,7 @@ use crate::class_registry::{
 use crate::device::USBDevice;
 use crate::usbnet;
 use crate::xhci::{EndpointConfig, EndpointKind};
+use narf_lib::tcb_arena::TcbArc;
 
 // Wire constants/types/codec shared with r8152.ko
 // (`narf-drivers-usb-r8152`); see that crate's codec. The
@@ -7202,7 +7203,7 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
                 .unwrap_or(1500);
         }
     }
-    narf_net::iface::set_device_control(&assigned, Arc::new(RtlControl { idx }));
+    narf_net::iface::set_device_control(&assigned, TcbArc::new(RtlControl { idx }));
     drop(setup);
     let _ = writeln!(
         narf_console::Writer,

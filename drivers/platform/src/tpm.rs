@@ -101,6 +101,7 @@ use core::future::Future;
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 use narf_tpm::{TpmDevice, TpmError as HighLevelTpmError, TpmInfo};
 
 use narf_lib::mutex::{Mutex, MutexGuard};
@@ -1565,7 +1566,7 @@ pub fn try_init_default() {
         // until the resume (Linux `crb_pm` / `tpm_tis_pm`).
         narf_power::device_pm::register_device_pm_ops(
             "tpm",
-            narf_lib::sync::shared_arc(TpmPm { dev: dev.clone() }),
+            TcbArc::new(TpmPm { dev: dev.clone() }),
         );
         *TPM.lock() = Some(dev);
     }

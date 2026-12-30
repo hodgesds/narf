@@ -79,6 +79,6 @@ impl AsyncSystemPm for SystemPm {
 pub(super) fn register() {
     narf_power::system_pm::register_async_system_pm(
         "rtl8xxxu",
-        narf_lib::sync::shared_arc(SystemPm),
+        narf_lib::tcb_arena::TcbArc::new(SystemPm),
     );
 }

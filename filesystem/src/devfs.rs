@@ -33,6 +33,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat, POLL_OUT,
@@ -111,7 +112,7 @@ struct MknodFile {
 }
 
 impl FileOps for MknodFile {
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         // `mknod` records a dev_t before a driver has necessarily bound it.
         // Preserve that node for stat, udev ownership rules and O_PATH, but
         // never turn an unclaimed char/block number into a fake EOF or
@@ -640,7 +641,7 @@ impl FileOps for DevFuseNode {
     fn ino(&self) -> u64 {
         device_inode(self.rdev(), 1)
     }
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         Some(crate::fuse_conn::DevFuse::open_new())
     }
 }
@@ -650,11 +651,11 @@ impl FileOps for DevFuseNode {
 /// Optional `FileOps` delegate for `/dev/fb0`. Installed by the FB
 /// initcall when a scanout is active. Exposes the active framebuffer
 /// as a Linux-compatible character device.
-static FB0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
+static FB0_NODE: IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register the `/dev/fb0` file node. Called from the `fb-devfs`
 /// initcall after the scanout-picker confirms a backend is active.
-pub fn register_fb0(node: Arc<dyn FileOps>) {
+pub fn register_fb0(node: TcbArc<dyn FileOps>) {
     narf_memory::debug_assert_shared(&*node);
     *FB0_NODE.lock() = Some(node);
 }
@@ -662,7 +663,7 @@ pub fn register_fb0(node: Arc<dyn FileOps>) {
 /// Test hook: another `/dev/fb0` file node, or none. Returns the one before, for
 /// the case to put back.
 #[doc(hidden)]
-pub fn __test_swap_fb0(node: Option<Arc<dyn FileOps>>) -> Option<Arc<dyn FileOps>> {
+pub fn __test_swap_fb0(node: Option<TcbArc<dyn FileOps>>) -> Option<TcbArc<dyn FileOps>> {
     core::mem::replace(&mut *FB0_NODE.lock(), node)
 }
 
@@ -749,7 +750,7 @@ pub fn install_video_hooks(
 /// circular dependency between `narf-filesystem` and `narf-drivers-gpu`.
 ///
 /// Linux ref: `drivers/gpu/drm/drm_drv.c::drm_dev_register` — minor allocation.
-static DRI_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(None);
+static DRI_DIR: IrqSafeSpinLock<Option<TcbArc<dyn DirOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register (or replace) the `/dev/dri/` directory delegate.
 ///
@@ -757,7 +758,7 @@ static DRI_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(
 /// Idempotent.
 ///
 /// Linux ref: `drm_dev_register` (drivers/gpu/drm/drm_drv.c).
-pub fn register_dri_dir(dir: Arc<dyn DirOps>) {
+pub fn register_dri_dir(dir: TcbArc<dyn DirOps>) {
     narf_memory::debug_assert_shared(&*dir);
     *DRI_DIR.lock() = Some(dir);
 }
@@ -768,13 +769,13 @@ pub fn register_dri_dir(dir: Arc<dyn DirOps>) {
 ///
 /// Same hook/delegate pattern as the fingerprint provider to avoid a
 /// circular dependency between `narf-filesystem` and `narf-drivers-sound`.
-static SND_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(None);
+static SND_DIR: IrqSafeSpinLock<Option<TcbArc<dyn DirOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register (or replace) the `/dev/snd/` directory delegate.
 ///
 /// Called once from `narf_drivers_sound::sound_fs_initcall()` after the
 /// first card is probed.  Idempotent.
-pub fn register_snd_dir(dir: Arc<dyn DirOps>) {
+pub fn register_snd_dir(dir: TcbArc<dyn DirOps>) {
     narf_memory::debug_assert_shared(&*dir);
     *SND_DIR.lock() = Some(dir);
 }
@@ -882,7 +883,7 @@ impl FileOps for DevFb0Proxy {
 /// checks).
 #[derive(Clone)]
 struct NvmeCtrlNode {
-    node: Arc<dyn FileOps>,
+    node: TcbArc<dyn FileOps>,
     namespaces: narf_lib::tcb_arena::TcbVec<&'static str>,
 }
 
@@ -901,7 +902,7 @@ static NVME_CTRL_NODES: IrqSafeSpinLock<TcbMap<u32, NvmeCtrlNode>> =
 /// registry names of the controller's namespaces (`nvme<C>n<N>`).
 pub fn register_nvme_controller(
     instance: u32,
-    node: Arc<dyn FileOps>,
+    node: TcbArc<dyn FileOps>,
     namespaces: Vec<&'static str>,
 ) {
     narf_memory::debug_assert_shared(&*node);
@@ -927,7 +928,7 @@ pub fn unregister_nvme_controller(instance: u32) {
 
 /// Register (or replace) `/dev/nvme0` with no namespace list: its
 /// passthrough is then writable only under `narf.disks=all`.
-pub fn register_nvme0(node: Arc<dyn FileOps>) {
+pub fn register_nvme0(node: TcbArc<dyn FileOps>) {
     register_nvme_controller(0, node, Vec::new());
 }
 
@@ -949,12 +950,12 @@ fn nvme_ctrl_instance(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-fn nvme_ctrl_lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn nvme_ctrl_lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let instance = nvme_ctrl_instance(name)?;
     NVME_CTRL_NODES
         .lock()
         .contains_key(&instance)
-        .then(|| Arc::new(DevNvmeCtrlProxy { instance }) as Arc<dyn FileOps>)
+        .then(|| TcbArc::new(DevNvmeCtrlProxy { instance }) as TcbArc<dyn FileOps>)
 }
 
 fn nvme_ctrl_enumerate() -> Vec<(String, FileType)> {
@@ -1084,11 +1085,11 @@ pub fn __nvme_passthrough_allowed_for_test(instance: u32, cmd: u32) -> Option<bo
 /// stays the block registry's; `devfs_block` delegates 'N'-magic
 /// ioctls here. Same writable gate as the controller node, scoped
 /// to this one namespace; `NVME_IOCTL_ID` is always allowed.
-static NVME_NS_NODES: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn FileOps>>> =
+static NVME_NS_NODES: IrqSafeSpinLock<TcbMap<&'static str, TcbArc<dyn FileOps>>> =
     IrqSafeSpinLock::new(TcbMap::new());
 
 /// Register the namespace ioctl handler for block name `name`.
-pub fn register_nvme_namespace(name: &'static str, node: Arc<dyn FileOps>) {
+pub fn register_nvme_namespace(name: &'static str, node: TcbArc<dyn FileOps>) {
     narf_memory::debug_assert_shared(&*node);
     NVME_NS_NODES.lock().insert(name, node);
 }
@@ -1130,14 +1131,14 @@ pub fn nvme_ns_ioctl<'a>(
 /// `/dev/tpm0` route to the TPM2 command/response path.
 ///
 /// Linux ref: `drivers/char/tpm/tpm-dev.c` — per-fd buffer model.
-static TPM0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
+static TPM0_NODE: IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
 
 /// Optional `FileOps` delegate for `/dev/tpmrm0`.  Tracks transient
 /// handles and flushes them on close.
-static TPMRM0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
+static TPMRM0_NODE: IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register both TPM device nodes at once.  Called by `tpm::devfs_bridge::register_dev_nodes()`.
-pub fn register_tpm(tpm0: Arc<dyn FileOps>, tpmrm0: Arc<dyn FileOps>) {
+pub fn register_tpm(tpm0: TcbArc<dyn FileOps>, tpmrm0: TcbArc<dyn FileOps>) {
     narf_memory::debug_assert_shared(&*tpm0);
     narf_memory::debug_assert_shared(&*tpmrm0);
     *TPM0_NODE.lock() = Some(tpm0);
@@ -1174,7 +1175,7 @@ impl FileOps for DevTpm0Proxy {
         })
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         // Forward the per-open clone to the installed delegate
         // (#940): the TPM nodes carry per-fd state (response slot;
         // the RM node's transient-handle set, flushed at close), so
@@ -1245,7 +1246,7 @@ impl FileOps for DevTpmRm0Proxy {
         })
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         // Forward the per-open clone to the installed delegate
         // (#940) — see `DevTpm0Proxy::open_instance`.
         let node = TPMRM0_NODE.lock().clone()?;
@@ -1354,9 +1355,9 @@ impl DevConsole {
 /// `/dev/ttyS0` for the UART's, `/dev/ttyS<n>` for a probed UART's):
 /// what `/dev/tty` opens for a process whose controlling terminal is
 /// that tty.
-pub fn console_tty_node(id: u32) -> Option<Arc<dyn FileOps>> {
+pub fn console_tty_node(id: u32) -> Option<TcbArc<dyn FileOps>> {
     if let Some(n) = crate::vt_of_tty_id(id) {
-        return Some(Arc::new(DevConsole::node(ConsoleNodeKind::Virtual(n))));
+        return Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::Virtual(n))));
     }
     let kind = match id {
         crate::TTY_ID_SERIAL0 => ConsoleNodeKind::Serial(0),
@@ -1367,7 +1368,7 @@ pub fn console_tty_node(id: u32) -> Option<Arc<dyn FileOps>> {
         }
         _ => return None,
     };
-    Some(Arc::new(DevConsole::node(kind)))
+    Some(TcbArc::new(DevConsole::node(kind)))
 }
 
 /// Install the console's signal-character hook. Compatibility shim —
@@ -1396,8 +1397,8 @@ impl FileOps for DevConsole {
     /// name the VT in the foreground at the time of the open, and the open
     /// file keeps it when another VT comes to the foreground. Every open file
     /// counts on its tty.
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(Self {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::new(Self {
             kind: self.kind,
             opened: Some(crate::console_tty::OpenTty::new(self.port())),
         }))
@@ -1488,7 +1489,7 @@ impl FileOps for DevConsole {
     fn tty_write_lock(&self) -> Option<crate::devfs_pty::PtyWriter<'_>> {
         self.port().write_lock()
     }
-    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+    fn tty_redirect(&self) -> Option<TcbArc<dyn FileOps>> {
         matches!(self.kind, ConsoleNodeKind::Console)
             .then(crate::console_tty::redirect)
             .flatten()
@@ -1955,8 +1956,8 @@ struct DevSymlink {
     inode: u64,
 }
 
-pub(crate) fn symlink_file(name: &str, target: String) -> Arc<dyn FileOps> {
-    Arc::new(DevSymlink {
+pub(crate) fn symlink_file(name: &str, target: String) -> TcbArc<dyn FileOps> {
+    TcbArc::new(DevSymlink {
         target: ArenaString::copy_from_str(&target),
         inode: named_inode(name, 2),
     })
@@ -2012,7 +2013,7 @@ impl DirOps for DevEmptyDir {
     fn ino(&self) -> u64 {
         self.inode
     }
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
     fn iter(&self) -> Box<dyn Iterator<Item = crate::DirEntry> + '_> {
@@ -2081,12 +2082,12 @@ struct KernelRoot;
 
 impl KernelRoot {
     /// The node `name` of the kernel.
-    fn kernel_file(name: &str) -> Option<Arc<dyn FileOps>> {
+    fn kernel_file(name: &str) -> Option<TcbArc<dyn FileOps>> {
         if let Some(entry) = entries::find(name) {
             return (entry.file)();
         }
         if let Some(vt) = vt_number(name) {
-            return Some(Arc::new(DevConsole::node(ConsoleNodeKind::Virtual(vt))));
+            return Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::Virtual(vt))));
         }
         // Probed-UART ttys: only when the port exists, so opening a
         // `ttyS<n>` with no such UART is ENOENT, never an alias of
@@ -2094,14 +2095,14 @@ impl KernelRoot {
         // resolve on open but are not enumerated in readdir.)
         if let Some(n) = serial_number(name) {
             if crate::console_tty::serial_port_by_index(n).is_some() {
-                return Some(Arc::new(DevConsole::node(ConsoleNodeKind::Serial(n))));
+                return Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::Serial(n))));
             }
         }
         if let Some(id) = crate::devfs_rtc::secondary_rtc_id(name) {
-            return Some(Arc::new(crate::devfs_rtc::DevRtcSecondary { id }));
+            return Some(TcbArc::new(crate::devfs_rtc::DevRtcSecondary { id }));
         }
         if let Some((kind, vt)) = crate::devfs_vt::parse_vcs(name) {
-            return Some(Arc::new(crate::devfs_vt::DevVcs::new(kind, vt)));
+            return Some(TcbArc::new(crate::devfs_vt::DevVcs::new(kind, vt)));
         }
         providers::lookup(name)
             .or_else(|| crate::devfs_loop::lookup_loop_file(name))
@@ -2110,7 +2111,7 @@ impl KernelRoot {
     }
 
     /// The directory `name` of the kernel.
-    fn kernel_dir(name: &str) -> Option<Arc<dyn DirOps>> {
+    fn kernel_dir(name: &str) -> Option<TcbArc<dyn DirOps>> {
         if let Some(entry) = entries::find(name) {
             return (entry.directory)();
         }
@@ -2123,15 +2124,15 @@ impl DirOps for KernelRoot {
         2
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         Self::kernel_file(name)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         Self::kernel_dir(name)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
     }
 
@@ -2213,7 +2214,7 @@ impl Default for DevFs {
 }
 
 impl FsInstance for DevFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         tree::root()
     }
     fn name(&self) -> &str {
@@ -2835,7 +2836,7 @@ fn smoke_dev_tty0_opens_the_foreground_vt() -> TestResult {
     let on_one = [tty0.open_instance(), console.open_instance()];
     let switched = crate::vt::activate(3).is_ok();
     let on_three = [tty0.open_instance(), console.open_instance()];
-    let ids = |files: &[Option<Arc<dyn FileOps>>; 2]| {
+    let ids = |files: &[Option<TcbArc<dyn FileOps>>; 2]| {
         [0, 1].map(|i| files[i].as_ref().and_then(|file| file.tty_id()))
     };
     let (old, new) = (ids(&on_one), ids(&on_three));
@@ -3263,7 +3264,7 @@ kernel_test_in!("filesystem/devfs", smoke_devfs_reports_devtmpfs_name);
 /// no state; its `open_instance` hands out a pre-made distinct
 /// instance so the test can tell forwarding apart from fallback.
 struct TpmProxyStub {
-    opened: Option<Arc<dyn FileOps>>,
+    opened: Option<TcbArc<dyn FileOps>>,
 }
 
 impl FileOps for TpmProxyStub {
@@ -3284,7 +3285,7 @@ impl FileOps for TpmProxyStub {
             mtime_cycles: 0,
         }
     }
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         self.opened.clone()
     }
 }
@@ -3298,11 +3299,11 @@ impl FileOps for TpmProxyStub {
 fn smoke_dev_tpm_proxy_forwards_open_instance() -> TestResult {
     // tpm0 delegate WITH per-open state; tpmrm0 delegate WITHOUT
     // (the fallback case).
-    let opened0: Arc<dyn FileOps> = Arc::new(TpmProxyStub { opened: None });
-    let proto0: Arc<dyn FileOps> = Arc::new(TpmProxyStub {
+    let opened0: TcbArc<dyn FileOps> = TcbArc::new(TpmProxyStub { opened: None });
+    let proto0: TcbArc<dyn FileOps> = TcbArc::new(TpmProxyStub {
         opened: Some(opened0.clone()),
     });
-    let proto_rm: Arc<dyn FileOps> = Arc::new(TpmProxyStub { opened: None });
+    let proto_rm: TcbArc<dyn FileOps> = TcbArc::new(TpmProxyStub { opened: None });
     register_tpm(proto0, proto_rm.clone());
 
     let dir = tree::root();
@@ -3312,7 +3313,7 @@ fn smoke_dev_tpm_proxy_forwards_open_instance() -> TestResult {
             .open_instance_checked(false)
             .map_err(|_| "tpm0 open_instance_checked errored")?
             .ok_or("tpm0 proxy did not forward open_instance")?;
-        if !Arc::ptr_eq(&fd, &opened0) {
+        if !TcbArc::ptr_eq(&fd, &opened0) {
             return Err("tpm0 fd is not the delegate's per-open instance");
         }
         let rm = dir.lookup("tpmrm0").ok_or("tpmrm0 lookup failed")?;
@@ -3322,7 +3323,7 @@ fn smoke_dev_tpm_proxy_forwards_open_instance() -> TestResult {
             Ok(None) => rm.clone(),
             Err(_) => return Err("tpmrm0 open_instance_checked errored"),
         };
-        if !Arc::ptr_eq(&fd_rm, &proto_rm) {
+        if !TcbArc::ptr_eq(&fd_rm, &proto_rm) {
             return Err("tpmrm0 fd did not fall back to the delegate");
         }
         Ok(())
@@ -3624,7 +3625,7 @@ fn smoke_dev_fb0_preserves_mapping_attributes() -> TestResult {
             })
         }
     }
-    let prior = FB0_NODE.lock().replace(Arc::new(TypedFramebuffer));
+    let prior = FB0_NODE.lock().replace(TcbArc::new(TypedFramebuffer));
     let backing = DevFb0Proxy.mmap_backing(4096, 4096);
     let rejected = DevFb0Proxy.mmap_backing(0, 4096);
     *FB0_NODE.lock() = prior;

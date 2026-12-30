@@ -66,6 +66,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use narf_aml::sleep_mutex::SleepMutex;
 use narf_aml::Value;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// ACPI system states (`ACPI_STATE_S0` …).
@@ -348,7 +349,7 @@ struct Dependent {
 /// The ACPI PM state of one firmware namespace.
 pub struct AcpiPm {
     fw: Arc<dyn AcpiFirmware>,
-    devices: IrqSafeSpinLock<TcbVec<Arc<AcpiDevice>>>,
+    devices: IrqSafeSpinLock<TcbVec<TcbArc<AcpiDevice>>>,
     resources: IrqSafeSpinLock<TcbVec<Resource>>,
     /// `acpi_scan_lock`, for [`AcpiPm::device`].
     scan_lock: SleepMutex,
@@ -476,7 +477,7 @@ impl AcpiPm {
     /// The device at `path` (`acpi_fetch_acpi_dev`), scanned on first use
     /// (`acpi_add_single_object`); `None` when the namespace has no such
     /// object.
-    pub fn device(&self, path: &str) -> Option<Arc<AcpiDevice>> {
+    pub fn device(&self, path: &str) -> Option<TcbArc<AcpiDevice>> {
         if let Some(d) = self.devices.lock().iter().find(|d| d.path.as_str() == path) {
             return Some(d.clone());
         }
@@ -489,7 +490,7 @@ impl AcpiPm {
         if let Some(d) = self.devices.lock().iter().find(|d| d.path.as_str() == path) {
             return Some(d.clone());
         }
-        let dev = Arc::new(self.scan(path));
+        let dev = TcbArc::new(self.scan(path));
         // acpi_bus_attach: `power_manageable = states[D0].valid`, then
         // acpi_bus_init_power (a failure drops ACPI PM for the device).
         let _ = self.acpi_bus_init_power(&dev);
@@ -1720,8 +1721,8 @@ impl AcpiPm {
 
     // ── wakeup.c / sleep.c ────────────────────────────────────────────
 
-    fn wakeup_devices(&self, sleep_state: u8) -> Vec<(Arc<AcpiDevice>, u32)> {
-        let devices: Vec<Arc<AcpiDevice>> = self.devices.lock().iter().cloned().collect();
+    fn wakeup_devices(&self, sleep_state: u8) -> Vec<(TcbArc<AcpiDevice>, u32)> {
+        let devices: Vec<TcbArc<AcpiDevice>> = self.devices.lock().iter().cloned().collect();
         devices
             .into_iter()
             .filter_map(|d| {
@@ -1797,7 +1798,7 @@ fn acpi_pm_notify_handler(target: &str, value: u64) {
 
 /// The machine namespace's ACPI device at `path` if it has been scanned
 /// already (no scan is started; `None` before [`AcpiPm::firmware`] exists).
-pub fn cached_firmware_device(path: &str) -> Option<Arc<AcpiDevice>> {
+pub fn cached_firmware_device(path: &str) -> Option<TcbArc<AcpiDevice>> {
     FIRMWARE
         .get()?
         .devices

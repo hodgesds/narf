@@ -32,9 +32,9 @@ default = []
 kernel-test = ["dep:narf-crypto", "dep:narf-kernel-test"]
 
 [dependencies]
+narf-lib          = { path = "../../../lib" }
 narf-capabilities = { path = "../../../capabilities" }
 narf-firmware     = { path = "../../../firmware" }
-narf-lib          = { path = "../../../lib" }
 narf-scheduler    = { path = "../../../scheduler" }
 narf-time         = { path = "../../../time" }
 narf-crypto       = { path = "../../../crypto", optional = true }

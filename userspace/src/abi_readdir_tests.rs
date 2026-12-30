@@ -21,7 +21,6 @@
 //! `DirOps::readdir_async` level in its own crate.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -29,6 +28,7 @@ use narf_block::ram::RamBlockDevice;
 use narf_filesystem::FsInstance;
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const O_WRONLY: u64 = 0o1;
@@ -151,7 +151,7 @@ fn populate(dirfd: u64, count: usize) -> Result<Vec<String>, &'static str> {
 /// that directory afterwards (its removal is the assertion `rm -r` makes).
 fn in_fresh_dir(
     at: &str,
-    fs: Arc<dyn FsInstance>,
+    fs: TcbArc<dyn FsInstance>,
     body: impl FnOnce(u64) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let handle = registry()
@@ -173,11 +173,11 @@ fn in_fresh_dir(
     result
 }
 
-fn tmpfs() -> Result<Arc<dyn FsInstance>, &'static str> {
-    Ok(Arc::new(MemFs::new("readdir-tmpfs")))
+fn tmpfs() -> Result<TcbArc<dyn FsInstance>, &'static str> {
+    Ok(TcbArc::new(MemFs::new("readdir-tmpfs")))
 }
 
-fn btrfs() -> Result<Arc<dyn FsInstance>, &'static str> {
+fn btrfs() -> Result<TcbArc<dyn FsInstance>, &'static str> {
     let image = crate::abi_fault_write_tests::btrfs_decode_sparse(
         crate::abi_fault_write_tests::BTRFS_FST_FIXTURE_SPARSE,
     );
@@ -188,12 +188,12 @@ fn btrfs() -> Result<Arc<dyn FsInstance>, &'static str> {
         ))
         .and_then(Result::ok)
         .ok_or("mounting the btrfs fixture failed")?;
-    Ok(volume as Arc<dyn FsInstance>)
+    Ok(volume as TcbArc<dyn FsInstance>)
 }
 
 /// The ext2 fixture has twenty free inodes: enough for the case directory
 /// and sixteen files.
-fn ext2() -> Result<Arc<dyn FsInstance>, &'static str> {
+fn ext2() -> Result<TcbArc<dyn FsInstance>, &'static str> {
     let image = narf_drivers_fs_ext2::testing::hard_link_image(b"");
     let volume =
         crate::handlers::poll_io_to_completion(narf_drivers_fs_ext2::volume::Ext2Volume::mount(
@@ -202,7 +202,7 @@ fn ext2() -> Result<Arc<dyn FsInstance>, &'static str> {
         ))
         .and_then(Result::ok)
         .ok_or("mounting the ext2 fixture failed")?;
-    Ok(volume as Arc<dyn FsInstance>)
+    Ok(volume as TcbArc<dyn FsInstance>)
 }
 
 /// An empty FAT12 volume of 1024 sectors: one reserved sector, two
@@ -233,7 +233,7 @@ fn fat12_empty_image() -> Vec<u8> {
     img
 }
 
-fn fat() -> Result<Arc<dyn FsInstance>, &'static str> {
+fn fat() -> Result<TcbArc<dyn FsInstance>, &'static str> {
     let volume =
         crate::handlers::poll_io_to_completion(narf_drivers_fs_fat::volume::FatVolume::mount(
             RamBlockDevice::from_image(512, fat12_empty_image()),
@@ -241,7 +241,7 @@ fn fat() -> Result<Arc<dyn FsInstance>, &'static str> {
         ))
         .and_then(Result::ok)
         .ok_or("mounting the FAT fixture failed")?;
-    Ok(volume as Arc<dyn FsInstance>)
+    Ok(volume as TcbArc<dyn FsInstance>)
 }
 
 /// `rm -r`'s loop: read `dirfd` with `buf_len`-byte `getdents64` calls and
@@ -345,10 +345,10 @@ fn seek_across_unlinks(dirfd: u64, count: usize) -> Result<(), &'static str> {
 }
 
 /// A writable overlay of two empty tmpfs layers.
-fn overlay() -> Result<Arc<dyn FsInstance>, &'static str> {
+fn overlay() -> Result<TcbArc<dyn FsInstance>, &'static str> {
     let upper = FsInstance::root(&MemFs::new("readdir-ovl-upper"));
     let lower = FsInstance::root(&MemFs::new("readdir-ovl-lower"));
-    Ok(Arc::new(narf_filesystem::OverlayFs::new(
+    Ok(TcbArc::new(narf_filesystem::OverlayFs::new(
         "overlay",
         upper,
         vec![lower],
@@ -356,7 +356,7 @@ fn overlay() -> Result<Arc<dyn FsInstance>, &'static str> {
 }
 
 /// The fixture constructor of one filesystem under test.
-type MakeFs = fn() -> Result<Arc<dyn FsInstance>, &'static str>;
+type MakeFs = fn() -> Result<TcbArc<dyn FsInstance>, &'static str>;
 
 /// [`unlink_while_reading`] in a fresh directory, then `rmdir` it — where
 /// `rm -r` reports ENOTEMPTY when names were skipped.
@@ -516,7 +516,7 @@ fn smoke_abi_readdir_unlink_while_reading_overlay_merged() -> TestResult {
             names.push(name);
         }
         let upper = FsInstance::root(&MemFs::new("readdir-ovl-merged-upper"));
-        let fs: Arc<dyn FsInstance> = Arc::new(narf_filesystem::OverlayFs::new(
+        let fs: TcbArc<dyn FsInstance> = TcbArc::new(narf_filesystem::OverlayFs::new(
             "overlay",
             upper,
             vec![lower],

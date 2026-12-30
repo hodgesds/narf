@@ -19,6 +19,7 @@ use core::sync::atomic::Ordering;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use narf_ipc::{Consumer, Producer};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::iface::{HwCaps, WirelessBand, WirelessIfaceInfo, WirelessModes};
 use narf_wireless::{
@@ -84,11 +85,11 @@ pub struct Mt76Iface {
     registration_cap: IrqSafeSpinLock<
         Option<narf_capabilities::Cap<narf_net::NetIface, narf_capabilities::Write>>,
     >,
-    p2p_device: IrqSafeSpinLock<Option<Arc<p2p::P2pDeviceIface>>>,
+    p2p_device: IrqSafeSpinLock<Option<TcbArc<p2p::P2pDeviceIface>>>,
     /// The one concurrent P2P-client group netdev (`NEW_INTERFACE` type 8).
-    p2p_group: IrqSafeSpinLock<Option<Arc<p2p_group::P2pGroupIface>>>,
+    p2p_group: IrqSafeSpinLock<Option<TcbArc<p2p_group::P2pGroupIface>>>,
     /// The concurrent P2P GO netdev (one group netdev: client or GO).
-    p2p_go: IrqSafeSpinLock<Option<Arc<p2p_go::P2pGoIface>>>,
+    p2p_go: IrqSafeSpinLock<Option<TcbArc<p2p_go::P2pGoIface>>>,
     vif_slots: IrqSafeSpinLock<crate::mt7921::vif_slots::Slots>,
     /// cfg80211's BSS table as the driver sees it: results of every scan
     /// merged and aged by `iface_station::merge_scan_results`.
@@ -1063,7 +1064,7 @@ impl WirelessNetIface for Mt76Iface {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         if iftype != 10 {
             return Err(WirelessError::NotSupported);
         }
@@ -1125,14 +1126,14 @@ impl WirelessNetIface for Mt76Iface {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         if iftype == 9 {
             return self
                 .new_p2p_go(name, mac)
-                .map(|go| go as Arc<dyn WirelessNetIface>);
+                .map(|go| go as TcbArc<dyn WirelessNetIface>);
         }
         self.new_p2p_group(name, iftype, mac)
-            .map(|group| group as Arc<dyn WirelessNetIface>)
+            .map(|group| group as TcbArc<dyn WirelessNetIface>)
     }
     fn radio_control_generation(&self) -> Option<core::num::NonZeroU64> {
         self.ap_generation()
@@ -1806,13 +1807,13 @@ impl WirelessNetIface for Mt76Iface {
 
 /// Register one boot-owned radio with both network registries. The same
 /// bounded packet step services executor and synchronous network callers.
-pub(crate) fn register_scan_iface(info: RadioInfo) -> Result<Arc<Mt76Iface>, WirelessError> {
+pub(crate) fn register_scan_iface(info: RadioInfo) -> Result<TcbArc<Mt76Iface>, WirelessError> {
     register_scan_iface_profile(info, None)
 }
 pub(crate) fn register_scan_iface_profile(
     info: RadioInfo,
     profile: Option<crate::mt7921::firmware_transport::P2pProfile>,
-) -> Result<Arc<Mt76Iface>, WirelessError> {
+) -> Result<TcbArc<Mt76Iface>, WirelessError> {
     // Reusing our retained interface grants no new registry access and must
     // not depend on the authority used for its original publication.
     if let Some(existing) = ACTIVE.lock().as_ref() {
@@ -1852,7 +1853,7 @@ pub(crate) fn register_scan_iface_profile(
         bus_info,
     );
     publish_link(&iface.name, false);
-    let iface = Arc::new(iface);
+    let iface = TcbArc::new(iface);
     let cap = match narf_net::registry().register(&authority, RegisteredIface(iface.clone())) {
         Ok(cap) => cap,
         Err(_) => {
@@ -1864,7 +1865,7 @@ pub(crate) fn register_scan_iface_profile(
     *ACTIVE.lock() = Some(iface.clone());
     narf_net::iface::set_device_control(
         &iface.name,
-        Arc::new(EthtoolControl(Arc::downgrade(&iface))),
+        TcbArc::new(EthtoolControl(TcbArc::downgrade(&iface))),
     );
     let version = info.firmware.version;
     let end = version
@@ -1926,7 +1927,7 @@ pub(crate) fn register_scan_iface_profile(
 /// key and control work, so control never waits behind data receive in one
 /// pass; the owner is held only for one packet step at a time.
 async fn data_pump(
-    iface: Arc<Mt76Iface>,
+    iface: TcbArc<Mt76Iface>,
     deferral_task: bool,
     handoff: Arc<narf_net::napi::SoftirqHandoff>,
 ) {
@@ -1971,7 +1972,7 @@ async fn data_pump(
 /// The data queue's deferral task (ksoftirqd): takes the queue over when the
 /// pump's softirq run ends with work left, polls it in bounded runs while
 /// sharing the CPU, and hands it back.
-async fn data_deferral(iface: Arc<Mt76Iface>, handoff: Arc<narf_net::napi::SoftirqHandoff>) {
+async fn data_deferral(iface: TcbArc<Mt76Iface>, handoff: Arc<narf_net::napi::SoftirqHandoff>) {
     while is_active(&iface) {
         handoff.taken().await;
         let mut busy = false;
@@ -1980,7 +1981,7 @@ async fn data_deferral(iface: Arc<Mt76Iface>, handoff: Arc<narf_net::napi::Softi
     }
 }
 
-static ACTIVE: IrqSafeSpinLock<Option<Arc<Mt76Iface>>> = IrqSafeSpinLock::new(None);
+static ACTIVE: IrqSafeSpinLock<Option<TcbArc<Mt76Iface>>> = IrqSafeSpinLock::new(None);
 
 /// The task specs of the station data-queue poll (Linux `napi[MT_RXQ_MAIN]`)
 /// and of its deferral task, on the CPU the function's MSI vector is
@@ -2031,11 +2032,11 @@ pub(crate) fn report_assoc_comeback(bssid: [u8; 6], timeout_tu: u32) {
     narf_wireless::nl80211::notify_assoc_comeback(&iface.name, bssid, timeout_tu);
 }
 
-pub(crate) fn is_active(iface: &Arc<Mt76Iface>) -> bool {
+pub(crate) fn is_active(iface: &TcbArc<Mt76Iface>) -> bool {
     ACTIVE
         .lock()
         .as_ref()
-        .is_some_and(|active| Arc::ptr_eq(active, iface))
+        .is_some_and(|active| TcbArc::ptr_eq(active, iface))
 }
 
 fn send_frame(bytes: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
@@ -2051,7 +2052,7 @@ fn drain_network() -> bool {
 /// Read-only diagnostics retain the exact radio publication, never a name
 /// that could be reused by a reprobed device. No MCU command runs here.
 #[derive(Debug)]
-struct EthtoolControl(alloc::sync::Weak<Mt76Iface>);
+struct EthtoolControl(narf_lib::tcb_arena::TcbWeak<Mt76Iface>);
 impl EthtoolControl {
     fn with_live<T>(
         &self,
@@ -2059,7 +2060,7 @@ impl EthtoolControl {
     ) -> narf_net::nic::Result<T> {
         let iface = self.0.upgrade().ok_or(19)?;
         let active = ACTIVE.lock();
-        if !active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &iface)) {
+        if !active.as_ref().is_some_and(|a| TcbArc::ptr_eq(a, &iface)) {
             return Err(19);
         }
         f(&iface)
@@ -2098,7 +2099,7 @@ impl narf_net::nic::NicControl for EthtoolControl {
     }
 }
 
-struct RegisteredIface(Arc<Mt76Iface>);
+struct RegisteredIface(TcbArc<Mt76Iface>);
 impl Interface for RegisteredIface {
     fn name(&self) -> &str {
         self.0.name()
@@ -2321,7 +2322,7 @@ mod tests {
         REPEAT_ADMIN_CALLS.fetch_add(1, Ordering::AcqRel);
     }
     struct RepeatedRegistration {
-        iface: Arc<Mt76Iface>,
+        iface: TcbArc<Mt76Iface>,
         name: String,
     }
     impl Drop for RepeatedRegistration {
@@ -2330,7 +2331,7 @@ mod tests {
                 let mut active = ACTIVE.lock();
                 if active
                     .as_ref()
-                    .is_some_and(|owner| Arc::ptr_eq(owner, &self.iface))
+                    .is_some_and(|owner| TcbArc::ptr_eq(owner, &self.iface))
                 {
                     *active = None;
                 }
@@ -2345,12 +2346,12 @@ mod tests {
         }
         let info = radio();
         let name = narf_net::iface::register("mt76-ethtool%d", info.capabilities.mac, reject);
-        let iface = Arc::new(Mt76Iface::new(name.clone(), info).unwrap());
+        let iface = TcbArc::new(Mt76Iface::new(name.clone(), info).unwrap());
         let _fixture = RepeatedRegistration {
             iface: iface.clone(),
             name: name.clone(),
         };
-        let control = EthtoolControl(Arc::downgrade(&iface));
+        let control = EthtoolControl(TcbArc::downgrade(&iface));
         {
             let mut active = ACTIVE.lock();
             if active.is_some() {
@@ -2360,7 +2361,7 @@ mod tests {
         }
         narf_net::iface::set_device_control(
             &name,
-            Arc::new(EthtoolControl(Arc::downgrade(&iface))),
+            TcbArc::new(EthtoolControl(TcbArc::downgrade(&iface))),
         );
         let mut perm = [0u8; 14];
         perm[..4].copy_from_slice(&0x20u32.to_ne_bytes());
@@ -2394,7 +2395,7 @@ mod tests {
         let info = radio();
         let name = narf_net::iface::register("mt76-repeat-model%d", info.capabilities.mac, reject);
         let iface = match Mt76Iface::new(name.clone(), info) {
-            Ok(iface) => Arc::new(iface),
+            Ok(iface) => TcbArc::new(iface),
             Err(_) => {
                 narf_net::iface::unregister(&name);
                 return TestResult::Fail("repeat-registration fixture identity");
@@ -2439,7 +2440,7 @@ mod tests {
         let admin_calls = REPEAT_ADMIN_CALLS.load(Ordering::Acquire);
         for _ in 0..2 {
             match register_scan_iface(info) {
-                Ok(existing) if Arc::ptr_eq(&existing, &iface) => {}
+                Ok(existing) if TcbArc::ptr_eq(&existing, &iface) => {}
                 _ => {
                     return TestResult::Fail(
                         "repeat registration replaced/refused the same retained interface",
@@ -2479,7 +2480,7 @@ mod tests {
             || !ACTIVE
                 .lock()
                 .as_ref()
-                .is_some_and(|owner| Arc::ptr_eq(owner, &iface))
+                .is_some_and(|owner| TcbArc::ptr_eq(owner, &iface))
         {
             return TestResult::Fail(
                 "repeat registration changed association/admin/carrier or called admin hook",

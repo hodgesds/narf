@@ -55,7 +55,9 @@ const IGNORE_BITS: u32 = IGNORED_MASK | IGNORE;
 pub fn sys_fanotify_init(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     ctx.set_return(match make_group(args.arg0 as u32, args.arg1 as u32) {
-        Ok((file, status)) => inotify::install(Arc::new(file), fd::O_RDWR, status),
+        Ok((file, status)) => {
+            inotify::install(narf_lib::tcb_arena::TcbArc::new(file), fd::O_RDWR, status)
+        }
         Err(errno) => err(errno),
     });
 }

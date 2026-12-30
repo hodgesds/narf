@@ -57,11 +57,11 @@ fn arrives((_, ipv6): Kind, port: u16, payload: &[u8], right: bool) -> Outcome {
         .ok_or("a datagram came to no socket")
 }
 
-fn receive(socket: &Arc<SocketFile>, buf: &mut [u8], flags: u32) -> SocketOpResult {
+fn receive(socket: &TcbArc<SocketFile>, buf: &mut [u8], flags: u32) -> SocketOpResult {
     socket.dispatch_op(SocketOp::Recv { buf, flags })
 }
 
-fn is_empty(socket: &Arc<SocketFile>) -> bool {
+fn is_empty(socket: &TcbArc<SocketFile>) -> bool {
     let mut buf = [0; 8];
     matches!(
         receive(socket, &mut buf, 0),
@@ -77,7 +77,7 @@ fn charged(socket: &SocketFile) -> u32 {
 }
 
 /// Run `test` with a socket of each kind that is bound to a port from `port` on.
-fn with_each(port: u16, test: impl Fn(Kind, &Arc<SocketFile>, u16) -> Outcome) -> TestResult {
+fn with_each(port: u16, test: impl Fn(Kind, &TcbArc<SocketFile>, u16) -> Outcome) -> TestResult {
     for (kind, port) in KINDS.into_iter().zip(port..) {
         let socket = SocketFile::new(kind.0, SOCK_DGRAM);
         let addr = match kind.0 {

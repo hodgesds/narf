@@ -145,7 +145,11 @@ impl TestIrq {
     }
 
     /// [`Self::fire`] from a waker, where no descriptor table may be locked.
-    fn fire_file(&self, file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>, user: bool) {
+    fn fire_file(
+        &self,
+        file: &narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
+        user: bool,
+    ) {
         let state = Self::state(user);
         narf_lib::sync::without_interrupts(|| {
             assert!(crate::perf_event::expire_clock_of_for_test(file));
@@ -532,15 +536,16 @@ kernel_test_in!(
 // acquire the registry, and another IRQ arriving there must survive the drain.
 #[cfg(feature = "kernel-test")]
 fn smoke_perf_deferred_drain_liveness() -> TestResult {
-    use alloc::sync::{Arc, Weak};
+    use alloc::sync::Arc;
     use alloc::task::Wake;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use narf_filesystem::FileOps;
+    use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
     struct WakeProbe {
         irq: Arc<TestIrq>,
         // The event's readiness cell keeps the waker.
-        file: Weak<dyn FileOps>,
+        file: TcbWeak<dyn FileOps>,
         calls: AtomicUsize,
         registry_free: AtomicBool,
     }
@@ -590,7 +595,7 @@ fn smoke_perf_deferred_drain_liveness() -> TestResult {
         let frames = ring.frames.clone();
         let probe = Arc::new(WakeProbe {
             irq: irq.clone(),
-            file: Arc::downgrade(&ops),
+            file: TcbArc::downgrade(&ops),
             calls: AtomicUsize::new(0),
             registry_free: AtomicBool::new(true),
         });

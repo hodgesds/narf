@@ -23,6 +23,7 @@ use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuff
 use narf_lib::id::DomainId;
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use crate::format::{
     self, le16, le32, le64, Compression, InodeRef, Superblock, BLKDEV_TYPE, CHRDEV_TYPE,
@@ -154,7 +155,7 @@ struct XattrTable {
 pub struct SquashfsVolume<B: BlockDevice> {
     pub device: Arc<B>,
     pub superblock: Superblock,
-    pub self_weak: Weak<SquashfsVolume<B>>,
+    pub self_weak: TcbWeak<SquashfsVolume<B>>,
     io: Mutex<VolumeIo>,
     id_indexes: Vec<u64>,
     fragment_indexes: Vec<u64>,
@@ -233,7 +234,7 @@ impl CacheGenerations {
 }
 
 impl<B: BlockDevice + 'static> SquashfsVolume<B> {
-    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<TcbArc<Self>, FsError> {
         let logical = device.logical_block_size() as usize;
         if !(512..=4096).contains(&logical) || !logical.is_power_of_two() {
             return Err(FsError::Unsupported);
@@ -338,7 +339,7 @@ impl<B: BlockDevice + 'static> SquashfsVolume<B> {
             })
         };
 
-        let volume = Arc::new_cyclic(|weak| Self {
+        let volume = TcbArc::new_cyclic(|weak| Self {
             device,
             superblock: sb,
             self_weak: weak.clone(),

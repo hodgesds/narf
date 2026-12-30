@@ -14,9 +14,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_filesystem::FileOps;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The whole text of a debugfs file, read on until EOF.
-fn read_text(file: &Arc<dyn FileOps>) -> Result<String, narf_filesystem::FsError> {
+fn read_text(file: &TcbArc<dyn FileOps>) -> Result<String, narf_filesystem::FsError> {
     let mut text = alloc::vec::Vec::new();
     let mut buf = alloc::vec![0u8; 1024];
     loop {

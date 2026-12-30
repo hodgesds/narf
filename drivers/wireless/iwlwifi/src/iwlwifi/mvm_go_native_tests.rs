@@ -5,6 +5,7 @@
 //! Original API77 GO9, separate tag9 and actual Qu/NoA/TX9 owner.
 use super::*;
 use crate::iwlwifi::p2p_go_fixture as wire;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Actual GO peer advertises OFDM6/12/24 only. API4 descriptor rate_n_flags
 /// uses rates-v2 legacy OFDM format1/index0 =6Mbps (fw/api/rs.h).
@@ -364,9 +365,9 @@ fn group_sequences(f: &Fixture) -> Result<(), &'static str> {
     // Owner allocation the original Session-to-hardware START owner.
     let wrong_owner = {
         let authority = f.authority()?;
-        let iface: Arc<dyn WirelessNetIface> = f.h.device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = f.h.device.clone();
         crate::iwlwifi::ap_owner::Owner::new(
-            Arc::downgrade(&iface),
+            TcbArc::downgrade(&iface),
             authority
                 .identity()
                 .map_err(|_| "API77 GO foreign owner identity")?,

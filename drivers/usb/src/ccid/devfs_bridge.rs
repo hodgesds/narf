@@ -71,6 +71,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockError;
 use narf_filesystem::{
@@ -406,8 +407,8 @@ impl FileOps for CcidFile {
 
     /// Mint a fresh per-open instance so concurrent consumers
     /// never share an in-flight response or slot selection.
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(CcidFile::new(self.node.clone(), self.index)))
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::new(CcidFile::new(self.node.clone(), self.index)))
     }
 
     /// Drain the pending response (APDU response or ATR) into
@@ -599,10 +600,10 @@ impl FileOps for CcidFile {
 // ── Provider lookup / enumerate ──────────────────────────────────
 
 /// Resolve `ccid<N>` to its (prototype) file operations.
-pub fn lookup_ccid(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_ccid(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let idx: usize = name.strip_prefix("ccid")?.parse().ok()?;
     let node = get_node(idx)?;
-    Some(Arc::new(CcidFile::new(node, idx)) as Arc<dyn FileOps>)
+    Some(TcbArc::new(CcidFile::new(node, idx)) as TcbArc<dyn FileOps>)
 }
 
 /// Enumerate published nodes for the devfs provider directory.
@@ -821,20 +822,20 @@ mod tests {
         narf_filesystem::sysfs::__reset_for_test();
     }
 
-    fn open(name: &str) -> Arc<dyn FileOps> {
+    fn open(name: &str) -> TcbArc<dyn FileOps> {
         let proto = lookup_ccid(name).expect("node published");
         proto.open_instance().expect("clone-on-open")
     }
 
-    fn ioctl(fd: &Arc<dyn FileOps>, cmd: u32, arg: u64) -> Result<u64, FsError> {
+    fn ioctl(fd: &TcbArc<dyn FileOps>, cmd: u32, arg: u64) -> Result<u64, FsError> {
         narf_scheduler::block_on(fd.ioctl_user(cmd, arg, &NullCtx))
     }
 
-    fn write_apdu(fd: &Arc<dyn FileOps>, apdu: &[u8]) -> Result<usize, FsError> {
+    fn write_apdu(fd: &TcbArc<dyn FileOps>, apdu: &[u8]) -> Result<usize, FsError> {
         narf_scheduler::block_on(fd.write(0, apdu))
     }
 
-    fn read_all(fd: &Arc<dyn FileOps>) -> Vec<u8> {
+    fn read_all(fd: &TcbArc<dyn FileOps>) -> Vec<u8> {
         let mut out = Vec::new();
         let mut offset = 0u64;
         loop {

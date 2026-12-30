@@ -4,6 +4,7 @@
 
 //! Linux syscall ABI conformance — mem group.
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, RegionPerms, VirtAddr};
@@ -1965,8 +1966,8 @@ kernel_test_in!(
 /// Install a pidfd for `pid` in the harness task's table.
 fn install_pidfd(pid: u64, alive: bool) -> Result<u32, &'static str> {
     let st = crate::pidfd::mint_for(pid, pid, alive);
-    let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
-        alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(st));
+    let ops: TcbArc<dyn narf_filesystem::FileOps> =
+        narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(st));
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -2000,9 +2001,9 @@ fn smoke_abi_mem_process_mrelease_validation() -> TestResult {
         let not_a_pidfd = match crate::fd::install(
             FAKE_TASK,
             crate::fd::FdEntry {
-                ops: alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(crate::pidfd::mint_for(
-                    4242, 4242, true,
-                ))) as alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+                ops: narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(
+                    crate::pidfd::mint_for(4242, 4242, true),
+                )) as TcbArc<dyn narf_filesystem::FileOps>,
                 offset: 0,
                 flags: 0,
                 status_flags: 0,

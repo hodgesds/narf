@@ -37,7 +37,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_capabilities::{Cap, Grant};
 use narf_filesystem::sysfs::{
@@ -45,6 +44,7 @@ use narf_filesystem::sysfs::{
     Kobject,
 };
 use narf_filesystem::FsError;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power_core::executor::{self, IdleStateUsage};
 use narf_power_core::{IdleEntry, IdleGov, Power};
 
@@ -144,7 +144,7 @@ fn current_governor_store(authority: &Cap<IdleGov, Grant>, data: &[u8]) -> Resul
 }
 
 /// Register `/sys/devices/system/cpu/cpuidle/` under `cpu_dir`.
-pub fn register_global(cpu_dir: &Arc<Kobject>, authority: Cap<IdleGov, Grant>) {
+pub fn register_global(cpu_dir: &TcbArc<Kobject>, authority: Cap<IdleGov, Grant>) {
     let dir = get_or_create_child(cpu_dir, "cpuidle");
     kobject_add_attr(&dir, "available_governors", available_governors_show);
     kobject_add_attr(&dir, "current_driver", current_driver_show);
@@ -226,7 +226,7 @@ fn row(cpu: usize, position: usize) -> Result<IdleStateUsage, FsError> {
 }
 
 fn add_row_attr(
-    dir: &Arc<Kobject>,
+    dir: &TcbArc<Kobject>,
     name: &'static str,
     cpu: usize,
     position: usize,
@@ -240,7 +240,7 @@ fn add_row_attr(
 /// Register `cpuN/cpuidle/stateK/` under `cpu_dir` for every state `cpu`'s
 /// table holds now. Returns the number of states, 0 when the CPU has not
 /// built its table (nothing is registered then).
-pub fn register_cpu(cpu_dir: &Arc<Kobject>, cpu: usize, authority: Cap<Power, Grant>) -> usize {
+pub fn register_cpu(cpu_dir: &TcbArc<Kobject>, cpu: usize, authority: Cap<Power, Grant>) -> usize {
     let Some(rows) = executor::idle_state_usage(cpu) else {
         return 0;
     };

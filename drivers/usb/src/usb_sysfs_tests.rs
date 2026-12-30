@@ -8,6 +8,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::usb_sysfs::{
     self, interface_modalias, minor, publish_device_at, publish_interfaces, publish_root_hub_at,
@@ -18,7 +19,7 @@ use crate::xhci::PortSpeed;
 
 const PCI: &str = "devices/pci0000:c6/0000:c6:00.4";
 
-fn lookup(path: &str) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+fn lookup(path: &str) -> Option<TcbArc<narf_filesystem::sysfs::Kobject>> {
     let mut k = narf_filesystem::sysfs::sysfs_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = k.get_child(part)?;

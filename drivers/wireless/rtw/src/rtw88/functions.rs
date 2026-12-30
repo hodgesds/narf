@@ -8,10 +8,11 @@ use super::pci::Rtw88Device;
 use alloc::{sync::Arc, vec::Vec};
 use narf_bus::{BusAddr, ProbeError};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 struct Entry {
     addr: BusAddr,
-    owner: Option<Arc<Rtw88Device>>,
+    owner: Option<TcbArc<Rtw88Device>>,
     removing: bool,
     resetting: bool,
     remove_requested: bool,
@@ -44,7 +45,7 @@ impl Claim {
         });
         Ok(Some(Self(addr)))
     }
-    pub(super) fn publish(self, owner: Arc<Rtw88Device>) {
+    pub(super) fn publish(self, owner: TcbArc<Rtw88Device>) {
         assert_eq!(self.0, owner.bus_addr);
         let mut registry = FUNCTIONS.lock();
         let entry = registry
@@ -64,7 +65,7 @@ impl Drop for Claim {
             .retain(|entry| entry.addr != self.0 || entry.owner.is_some());
     }
 }
-pub(super) fn sole() -> Option<Arc<Rtw88Device>> {
+pub(super) fn sole() -> Option<TcbArc<Rtw88Device>> {
     let registry = FUNCTIONS.lock();
     let mut owners = registry
         .0
@@ -74,7 +75,7 @@ pub(super) fn sole() -> Option<Arc<Rtw88Device>> {
     let owner = owners.next()?;
     owners.next().is_none().then_some(owner)
 }
-pub(super) fn get(addr: BusAddr) -> Option<Arc<Rtw88Device>> {
+pub(super) fn get(addr: BusAddr) -> Option<TcbArc<Rtw88Device>> {
     FUNCTIONS
         .lock()
         .0
@@ -90,7 +91,7 @@ pub(super) fn any() -> bool {
         .iter()
         .any(|entry| entry.owner.is_some() && !entry.removing)
 }
-pub(super) fn begin_remove(addr: BusAddr) -> Option<Arc<Rtw88Device>> {
+pub(super) fn begin_remove(addr: BusAddr) -> Option<TcbArc<Rtw88Device>> {
     let mut registry = FUNCTIONS.lock();
     if let Some(entry) = registry
         .0
@@ -111,23 +112,26 @@ pub(super) fn begin_remove(addr: BusAddr) -> Option<Arc<Rtw88Device>> {
 /// Retain the exact BDF reservation throughout operating recovery. Cancellation
 /// leaves it quarantined; no ordinary probe can replace an ambiguous owner.
 pub(super) struct ResetClaim {
-    owner: Arc<Rtw88Device>,
+    owner: TcbArc<Rtw88Device>,
 }
 impl ResetClaim {
-    pub(super) fn acquire(owner: &Arc<Rtw88Device>) -> Result<Self, ()> {
+    pub(super) fn acquire(owner: &TcbArc<Rtw88Device>) -> Result<Self, ()> {
         Self::acquire_inner(owner, None)
     }
-    pub(super) fn acquire_system(owner: &Arc<Rtw88Device>, barrier: &Barrier) -> Result<Self, ()> {
+    pub(super) fn acquire_system(
+        owner: &TcbArc<Rtw88Device>,
+        barrier: &Barrier,
+    ) -> Result<Self, ()> {
         Self::acquire_inner(owner, Some(barrier))
     }
-    fn acquire_inner(owner: &Arc<Rtw88Device>, barrier: Option<&Barrier>) -> Result<Self, ()> {
+    fn acquire_inner(owner: &TcbArc<Rtw88Device>, barrier: Option<&Barrier>) -> Result<Self, ()> {
         let mut registry = FUNCTIONS.lock();
         if registry.1 != barrier.is_some()
             || barrier.is_some_and(|barrier| {
                 !barrier
                     .owners
                     .iter()
-                    .any(|original| Arc::ptr_eq(original, owner))
+                    .any(|original| TcbArc::ptr_eq(original, owner))
             })
         {
             return Err(());
@@ -140,7 +144,7 @@ impl ResetClaim {
                     && entry
                         .owner
                         .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, owner))
+                        .is_some_and(|current| TcbArc::ptr_eq(current, owner))
             })
             .ok_or(())?;
         entry.removing = true;
@@ -160,12 +164,12 @@ impl ResetClaim {
                     && entry
                         .owner
                         .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &self.owner))
+                        .is_some_and(|current| TcbArc::ptr_eq(current, &self.owner))
             })
             .then_some(())
             .ok_or(())
     }
-    pub(super) fn publish(self, fresh: Arc<Rtw88Device>) -> Result<(), ()> {
+    pub(super) fn publish(self, fresh: TcbArc<Rtw88Device>) -> Result<(), ()> {
         if fresh.bus_addr != self.owner.bus_addr
             || fresh.mac != self.owner.mac
             || fresh.device_id != self.owner.device_id
@@ -182,7 +186,7 @@ impl ResetClaim {
                     && entry
                         .owner
                         .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &self.owner))
+                        .is_some_and(|current| TcbArc::ptr_eq(current, &self.owner))
             })
             .ok_or(())?;
         entry.owner = Some(fresh);
@@ -194,7 +198,7 @@ impl ResetClaim {
 /// Pins the exact family snapshot and excludes new probe/reset producers
 /// until every durable suspend worker has resumed or reached terminal state.
 pub(super) struct Barrier {
-    owners: Vec<Arc<Rtw88Device>>,
+    owners: Vec<TcbArc<Rtw88Device>>,
 }
 impl Barrier {
     pub(super) fn begin() -> Result<Arc<Self>, ()> {
@@ -216,7 +220,7 @@ impl Barrier {
             .collect();
         Ok(Arc::new(Self { owners }))
     }
-    pub(super) fn owners(&self) -> &[Arc<Rtw88Device>] {
+    pub(super) fn owners(&self) -> &[TcbArc<Rtw88Device>] {
         &self.owners
     }
 }
@@ -231,18 +235,18 @@ impl Drop for ResetClaim {
             entry
                 .owner
                 .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &self.owner))
+                .is_some_and(|current| TcbArc::ptr_eq(current, &self.owner))
         }) {
             entry.resetting = false;
         }
     }
 }
-pub(super) fn reclaimed(owner: &Arc<Rtw88Device>) {
+pub(super) fn reclaimed(owner: &TcbArc<Rtw88Device>) {
     FUNCTIONS.lock().0.retain(|entry| {
         entry
             .owner
             .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, owner))
+            .is_none_or(|current| !TcbArc::ptr_eq(current, owner))
     });
 }
 #[cfg(any(test, feature = "kernel-test"))]

@@ -502,7 +502,7 @@ crate::kfunc! {
 
 /// An arena behind an fd, so userspace can `mmap` it.
 ///
-/// The anon-fd pattern, as `crate::prog::ProgFile` uses: an `Arc<dyn FileOps>`
+/// The anon-fd pattern, as `crate::prog::ProgFile` uses: an `TcbArc<dyn FileOps>`
 /// with no backing file. `read`/`write` are unsupported — an arena is a mapping,
 /// not a stream.
 ///
@@ -581,7 +581,7 @@ impl narf_filesystem::FileOps for ArenaFile {
     /// the arena and still have userspace see it — see the module docs.
     ///
     /// The frame is mapped borrowed: the arena keeps owning it, and the
-    /// mapping's `Arc<dyn FileOps>` is what keeps the arena alive for at least
+    /// mapping's `TcbArc<dyn FileOps>` is what keeps the arena alive for at least
     /// as long as the mapping (see `Arena::drop`).
     fn supports_mmap_fault(&self) -> bool {
         true

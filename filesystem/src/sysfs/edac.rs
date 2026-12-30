@@ -14,7 +14,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_memory::edac::{self, Dimm, Mci};
 
@@ -22,12 +21,13 @@ use super::{
     get_or_create_child, get_root, kobject_add_fallible_attr, kobject_add_writable_attr, Kobject,
 };
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 fn now_ns() -> u64 {
     narf_time::wall::monotonic_ns()
 }
 
-fn mc_dir() -> Arc<Kobject> {
+fn mc_dir() -> TcbArc<Kobject> {
     let root = get_root();
     let system = get_or_create_child(&get_or_create_child(&root, "devices"), "system");
     let edac = get_or_create_child(&system, "edac");
@@ -57,7 +57,7 @@ where
     });
 }
 
-fn add_dimm(mc: &Arc<Kobject>, idx: u32, m: &Mci, d: &Dimm) {
+fn add_dimm(mc: &TcbArc<Kobject>, idx: u32, m: &Mci, d: &Dimm) {
     let name = format!("{}{}", if m.csbased { "rank" } else { "dimm" }, d.idx);
     let dir = get_or_create_child(mc, &name);
     let n = d.idx;

@@ -5,8 +5,8 @@
 
 //! e100 smokes: the encoders, and a live QEMU `i8255x` when there is one.
 
-use alloc::sync::Arc;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_net::nic::{NicControl, LINK_100_FULL, LINK_10_HALF};
@@ -190,7 +190,7 @@ kernel_test_in!("drivers/net/e100", smoke_e100_advertisement);
 
 // ── live ──────────────────────────────────────────────────────────
 
-fn live() -> Option<Arc<Port>> {
+fn live() -> Option<TcbArc<Port>> {
     netdev::ports().first().cloned()
 }
 

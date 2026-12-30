@@ -2106,7 +2106,7 @@ fn native_hda_pm_system_fanout_suspends_and_resumes() -> TestResult {
         dev.clone(),
         0,
     ));
-    narf_power::device_pm::register_device_pm_ops("hda", Arc::new(HdaSystemPm));
+    narf_power::device_pm::register_device_pm_ops("hda", TcbArc::new(HdaSystemPm));
     let report = narf_power::device_pm::suspend_all_devices();
     if !report.ok() || !dev.suspended.load(Ordering::Acquire) {
         narf_console::write_str(&alloc::format!(
@@ -2248,7 +2248,7 @@ fn native_hda_pm_runtime_ops_and_pci_wrapper() -> TestResult {
     });
     let pci = narf_power::runtime_pm_pci::PciRuntimePm::new(
         io.clone(),
-        Some(Arc::new(HdaRuntimePm { dev: dev.clone() })),
+        Some(TcbArc::new(HdaRuntimePm { dev: dev.clone() })),
         None,
     );
     if narf_scheduler::block_on_spin(pci.runtime_suspend()).is_err()

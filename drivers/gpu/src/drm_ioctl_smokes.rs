@@ -61,6 +61,7 @@ use crate::drm_uapi::{
 };
 use alloc::format;
 use alloc::string::String;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Setup helpers ──────────────────────────────────────────────────────
 
@@ -2322,7 +2323,7 @@ fn smoke_fileops_ioctl_default_returns_unsupported() -> TestResult {
             }
         }
     }
-    let f: alloc::sync::Arc<dyn FileOps> = alloc::sync::Arc::new(PlainFile);
+    let f: TcbArc<dyn FileOps> = TcbArc::new(PlainFile);
     match f.ioctl(DRM_IOCTL_VERSION, 0) {
         Err(FsError::Unsupported) => TestResult::Pass,
         _ => TestResult::Fail("default FileOps::ioctl should return Unsupported"),
@@ -3971,18 +3972,18 @@ impl narf_filesystem::DrmFence for PendingTestFence {
 /// fd 7 is a sync_file holding `import`; exports are captured.
 struct DmaBufCtx {
     bytes: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<u8>>,
-    import: Arc<dyn narf_filesystem::DrmFence>,
+    import: TcbArc<dyn narf_filesystem::DrmFence>,
     exported: narf_lib::sync::SharedRegistryLock<
-        Option<alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>>,
+        Option<alloc::vec::Vec<TcbArc<dyn narf_filesystem::DrmFence>>>,
     >,
 }
 
 impl DmaBufCtx {
-    fn new(import: Arc<dyn narf_filesystem::DrmFence>) -> Self {
+    fn new(import: TcbArc<dyn narf_filesystem::DrmFence>) -> Self {
         Self::with_len(64, import)
     }
 
-    fn with_len(len: usize, import: Arc<dyn narf_filesystem::DrmFence>) -> Self {
+    fn with_len(len: usize, import: TcbArc<dyn narf_filesystem::DrmFence>) -> Self {
         Self {
             bytes: narf_lib::sync::SharedRegistryLock::new(vec![0u8; len]),
             import,
@@ -4022,12 +4023,12 @@ impl narf_filesystem::IoctlContext for DmaBufCtx {
     fn sync_file_fences(
         &self,
         fd: i32,
-    ) -> Option<alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>> {
+    ) -> Option<alloc::vec::Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
         (fd == 7).then(|| vec![self.import.clone()])
     }
     fn install_sync_file(
         &self,
-        fences: alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>,
+        fences: alloc::vec::Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         report(5).map_err(narf_filesystem::InstallFdError::Report)?;
@@ -4040,7 +4041,7 @@ const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u32 = 0xc008_6202;
 const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u32 = 0x4008_6203;
 
 fn dma_buf_ioctl(
-    file: &Arc<dyn FileOps>,
+    file: &TcbArc<dyn FileOps>,
     ctx: &DmaBufCtx,
     cmd: u32,
     flags: u32,
@@ -4060,10 +4061,10 @@ fn dma_buf_ioctl(
 /// IMPORT through one export and EXPORT through another must meet on the
 /// shared reservation; an unknown dma-buf ioctl is ENOTTY.
 fn check_shared_reservation(
-    first: &Arc<dyn FileOps>,
-    second: &Arc<dyn FileOps>,
+    first: &TcbArc<dyn FileOps>,
+    second: &TcbArc<dyn FileOps>,
 ) -> Result<(), &'static str> {
-    let fence: Arc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x77));
+    let fence: TcbArc<dyn narf_filesystem::DrmFence> = TcbArc::new(PendingTestFence(0x77));
     let ctx = DmaBufCtx::new(fence.clone());
     if dma_buf_ioctl(first, &ctx, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, 7) != Some(0) {
         return Err("IMPORT_SYNC_FILE(WRITE) on the PRIME dma-buf failed");
@@ -4075,7 +4076,7 @@ fn check_shared_reservation(
         return Err("EXPORT_SYNC_FILE did not report the installed fd");
     }
     let exported = ctx.exported.lock().take().unwrap_or_default();
-    if exported.len() != 1 || !Arc::ptr_eq(&exported[0], &fence) {
+    if exported.len() != 1 || !TcbArc::ptr_eq(&exported[0], &fence) {
         return Err("the second export did not see the fence imported through the first");
     }
     if dma_buf_ioctl(first, &ctx, 0x4008_6204, 0, 0) != Some((-25i64) as u64) {
@@ -4135,7 +4136,7 @@ fn smoke_drm_virtgpu_prime_exports_share_dma_resv() -> TestResult {
     if let Err(message) = check_shared_reservation(&first, &second) {
         return TestResult::Fail(message);
     }
-    let gpu_write: Arc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x99));
+    let gpu_write: TcbArc<dyn narf_filesystem::DrmFence> = TcbArc::new(PendingTestFence(0x99));
     resource.dma_buf.resv.add_fence(
         gpu_write.clone(),
         narf_filesystem::dma_buf::DmaResvUsage::Write,
@@ -4145,7 +4146,10 @@ fn smoke_drm_virtgpu_prime_exports_share_dma_resv() -> TestResult {
         return TestResult::Fail("EXPORT_SYNC_FILE after a GPU write failed");
     }
     let exported = ctx.exported.lock().take().unwrap_or_default();
-    if !exported.iter().any(|fence| Arc::ptr_eq(fence, &gpu_write)) {
+    if !exported
+        .iter()
+        .any(|fence| TcbArc::ptr_eq(fence, &gpu_write))
+    {
         return TestResult::Fail("EXPORT_SYNC_FILE(READ) missed the resource's GPU write fence");
     }
     TestResult::Pass
@@ -4161,7 +4165,7 @@ kernel_test_in!(
 fn smoke_drm_virtgpu_scanout_waits_for_pending_write() -> TestResult {
     let resource = crate::drm_ioctl_bridge::test_virtgpu_resource(0x46, 4096);
     resource.dma_buf.resv.add_fence(
-        Arc::new(PendingTestFence(0xa0)),
+        TcbArc::new(PendingTestFence(0xa0)),
         narf_filesystem::dma_buf::DmaResvUsage::Write,
     );
     match crate::drm_ioctl_bridge::wait_virgl_scanout_writes(&resource) {
@@ -4210,7 +4214,7 @@ fn write_atomic_in_fence(ctx: &DmaBufCtx, flags: u32, fd: i32) {
 /// pending fences hit the bounded kernel-only fallback; TEST_ONLY validates but
 /// does not consume the fence.
 fn smoke_drm_atomic_in_fence_validation_and_wait() -> TestResult {
-    let pending: Arc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0xa1));
+    let pending: TcbArc<dyn narf_filesystem::DrmFence> = TcbArc::new(PendingTestFence(0xa1));
     let ctx = DmaBufCtx::with_len(128, pending);
 
     write_atomic_in_fence(&ctx, 0, 7);
@@ -5272,7 +5276,7 @@ fn smoke_drm_navi48_dumb_buffers_scan_out_of_vram() -> TestResult {
         || handle == a.handle
         || !gem
             .object(handle)
-            .is_some_and(|o| narf_lib::tcb_arena::TcbArc::ptr_eq(&o, &object_a))
+            .is_some_and(|o| TcbArc::ptr_eq(&o, &object_a))
         || u32::from_le_bytes(arg[4..8].try_into().unwrap()) != 200
         || u32::from_le_bytes(arg[36..40].try_into().unwrap()) != 1024
     {

@@ -19,6 +19,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -294,7 +295,7 @@ pub(crate) fn set_config_callback(
         Ok(n) => n,
         Err(e) => return e,
     };
-    let ops = Arc::new(ModuleDeviceControl {
+    let ops = TcbArc::new(ModuleDeviceControl {
         owner,
         callback,
         cookie,
@@ -417,7 +418,7 @@ pub(crate) fn pm_register(
     let _ = narf_power::pci_pm::register_pci_driver_pm(
         &name,
         pci,
-        Arc::new(ModulePmOps {
+        TcbArc::new(ModulePmOps {
             owner,
             callback,
             cookie,

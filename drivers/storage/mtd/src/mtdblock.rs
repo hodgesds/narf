@@ -43,6 +43,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{
     register_block_device, unregister_block_device, BlockCaps, BlockDeviceSync, BlockIoError,
@@ -289,7 +290,7 @@ pub fn wants(mtd: &MtdInfo) -> bool {
 
 struct Disk {
     mtd: Arc<MtdInfo>,
-    dev: Arc<MtdBlock>,
+    dev: TcbArc<MtdBlock>,
     name: &'static str,
 }
 
@@ -309,7 +310,7 @@ pub(crate) fn device_added(mtd: &Arc<MtdInfo>) {
             mtd.name()
         );
     }
-    let dev = narf_lib::sync::shared_arc(MtdBlock::new(mtd.clone()));
+    let dev = TcbArc::new(MtdBlock::new(mtd.clone()));
     // Registry names are 'static; a device index comes back only
     // after its device went, so this leaks one short string per
     // re-registration.

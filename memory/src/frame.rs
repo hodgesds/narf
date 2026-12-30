@@ -2497,6 +2497,7 @@ pub unsafe fn online_memory_range(
         drop(retired_normal);
         crate::reclaim::recompute_watermarks_after_hotplug();
         crate::commit::memory_changed(true);
+        crate::move_room::node_added();
         crate::reclaim::run_kswapd(node);
         notify_memory_hotplug();
         return Ok(());
@@ -5971,7 +5972,7 @@ fn buddy_unreferenced_route(f: PhysFrame) -> Option<(usize, buddy::Zone, u64)> {
 /// touched shard per window) and publishes through `FRAME_RETURN_CHUNK` spills.
 /// Two such windows are on the deepest call path of the kernel, which
 /// `build/frame-worst-path.txt` bounds.
-const FREE_BATCH_WINDOW: usize = 232;
+const FREE_BATCH_WINDOW: usize = 64;
 
 /// Return one window (`<= FREE_BATCH_WINDOW`) of already-filtered final-owner
 /// candidates. No heap allocation occurs: released frames are collected into a
@@ -6917,9 +6918,15 @@ pub mod cow {
     // final free; both are plain atomic swaps.
     static MEMCG_WORDS: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
     static MEMCG_FRAMES: AtomicUsize = AtomicUsize::new(0);
+    /// In the order of the frames.
     type MemcgMap = narf_lib::tcb_arena::TcbVec<(u64, u32)>;
     static SPILL_MEMCG: [IrqSafeSpinLock<Option<MemcgMap>>; REFCOUNT_SHARDS] =
         [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+
+    /// Where the word of `phys` is in `map`, or where it would come.
+    fn spill_place(map: &MemcgMap, phys: PhysAddr) -> Result<usize, usize> {
+        map.binary_search_by_key(&phys.raw(), |&(frame, _)| frame)
+    }
 
     fn memcg_word(key: u64) -> Option<&'static AtomicU32> {
         let ptr = MEMCG_WORDS.load(Ordering::Acquire);
@@ -6956,10 +6963,9 @@ pub mod cow {
         }
         let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
         let map = guard.get_or_insert_with(MemcgMap::new);
-        if let Some(slot) = map.iter_mut().find(|(p, _)| *p == phys.raw()) {
-            slot.1 = id;
-        } else {
-            map.push((phys.raw(), id));
+        match spill_place(map, phys) {
+            Ok(at) => map[at].1 = id,
+            Err(at) => map.insert(at, (phys.raw(), id)),
         }
     }
 
@@ -6972,11 +6978,7 @@ pub mod cow {
         SPILL_MEMCG[ref_shard(phys.raw())]
             .lock()
             .as_mut()
-            .and_then(|map| {
-                map.iter()
-                    .position(|(p, _)| *p == phys.raw())
-                    .map(|at| map.remove(at).1)
-            })
+            .and_then(|map| spill_place(map, phys).ok().map(|at| map.remove(at).1))
             .unwrap_or(0)
     }
 
@@ -6994,11 +6996,7 @@ pub mod cow {
         SPILL_MEMCG[ref_shard(phys.raw())]
             .lock()
             .as_ref()
-            .and_then(|map| {
-                map.iter()
-                    .find(|(p, _)| *p == phys.raw())
-                    .map(|&(_, id)| id)
-            })
+            .and_then(|map| spill_place(map, phys).ok().map(|at| map[at].1))
             .unwrap_or(0)
     }
 
@@ -7013,7 +7011,9 @@ pub mod cow {
                 .ok()?
         } else {
             let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
-            let slot = guard.as_mut()?.iter_mut().find(|(p, _)| *p == phys.raw())?;
+            let map = guard.as_mut()?;
+            let at = spill_place(map, phys).ok()?;
+            let slot = &mut map[at];
             let before = slot.1;
             slot.1 = change(before)?;
             before
@@ -7046,7 +7046,10 @@ pub mod cow {
         }
         let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
         let slot = (guard.as_mut())
-            .and_then(|map| map.iter_mut().find(|(p, _)| *p == phys.raw()))
+            .and_then(|map| {
+                let at = spill_place(map, phys).ok()?;
+                map.get_mut(at)
+            })
             .filter(|(_, word)| *word == before);
         if let Some((_, word)) = slot {
             *word = after;
@@ -7369,6 +7372,25 @@ pub mod cow {
         } else {
             spill_update(phys.raw(), |holds| one_less(&mut holds.gets));
         }
+    }
+
+    /// How many hold the frame beside its mappings, with [`pin_ref`] or [`get_ref`]:
+    /// [`count`] has them too.
+    pub(crate) fn holds(phys: PhysAddr) -> u32 {
+        let (pins, gets) = match flat_entry(phys.raw()) {
+            Some(slot) => {
+                let word = slot.node_plus_one.load(Ordering::Acquire);
+                (
+                    slot.pins.load(Ordering::Acquire),
+                    (word & GET_MASK) / GET_UNIT,
+                )
+            }
+            None => {
+                let holds = spill_holds(phys.raw());
+                (holds.pins, holds.gets)
+            }
+        };
+        pins.saturating_add(gets)
     }
 
     /// Whether anyone holds the frame beside its mappings, with [`pin_ref`] or
@@ -11349,10 +11371,14 @@ fn plugged_node_in(ranges: &[HotplugRange], addr: u64) -> Option<usize> {
 /// Callers step frame-by-frame and re-check [`node_for_phys`] (and free /
 /// movable state), so an over-approximate span only costs a few skipped frames.
 pub fn node_frame_bounds(node: usize) -> Option<(u64, u64)> {
-    // Snapshot the range registries first: `phys_to_node` locks `HOTPLUG_RANGES`,
-    // so we must not hold it (or `BOOT_MEMORY_RANGES`) across the sample.
-    let boot = BOOT_MEMORY_RANGES.lock().clone();
-    let hotplug = HOTPLUG_RANGES.lock().clone();
+    // One range at a time: `phys_to_node` locks `HOTPLUG_RANGES`, so we must not hold it (or
+    // `BOOT_MEMORY_RANGES`) across the sample, and compaction, which asks, must not allocate.
+    let boot = |index: usize| BOOT_MEMORY_RANGES.lock().get(index).copied();
+    let hotplug = |index: usize| {
+        let ranges = HOTPLUG_RANGES.lock();
+        let range = ranges.get(index)?;
+        Some((range.start, if range.online { range.len } else { 0 }))
+    };
 
     let mut lo = u64::MAX;
     let mut hi = 0u64;
@@ -11377,13 +11403,8 @@ pub fn node_frame_bounds(node: usize) -> Option<(u64, u64)> {
         seen = true;
     };
 
-    for (start, len) in &boot {
-        consider(*start, *len);
-    }
-    for range in &hotplug {
-        if range.online {
-            consider(range.start, range.len);
-        }
+    for (start, len) in (0..).map_while(boot).chain((0..).map_while(hotplug)) {
+        consider(start, len);
     }
     seen.then_some((lo, hi))
 }

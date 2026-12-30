@@ -15,7 +15,7 @@ fn fd_file(
     fd: u32,
     allow_path: bool,
 ) -> Option<(
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    TcbArc<dyn narf_filesystem::FileOps>,
     alloc::sync::Arc<fd::OpenFileDescription>,
 )> {
     fd::with_table(current_task_id(), |table| {

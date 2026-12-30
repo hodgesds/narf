@@ -30,6 +30,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::task::Waker;
 
@@ -110,7 +111,7 @@ impl FileOps for DevHwRng {
         Box::pin(async move { Err(FsError::InvalidData) })
     }
 
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         // rng_dev_open: read-only opens only.
         if write {
             return Err(FsError::InvalidData);

@@ -77,6 +77,7 @@ use crate::device::USBDevice;
 use crate::r8152::{find_rtl_endpoints, find_rtl_interrupt_endpoint};
 use crate::usbnet::{self, WAKE_MAGIC, WAKE_PHY};
 use crate::xhci::EndpointConfig;
+use narf_lib::tcb_arena::TcbArc;
 
 // Wire constants/tables/codec shared with ax88179.ko
 // (`narf-drivers-usb-ax88179`); see that crate's codec.
@@ -932,7 +933,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
     let wolopts = Arc::new(AtomicU32::new(0));
     let _ = narf_net::iface::set_device_control(
         &assigned,
-        Arc::new(AxDeviceControl {
+        TcbArc::new(AxDeviceControl {
             device: device.clone(),
             idx,
             wolopts: wolopts.clone(),

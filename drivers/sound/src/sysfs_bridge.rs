@@ -6,12 +6,13 @@
 //! device-number entries are discovery links to those same nodes.
 
 use crate::CardInfo;
-use alloc::{format, string::String, sync::Arc, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use narf_filesystem::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_uevent_attr,
     kobject_emit_uevent, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
+use narf_lib::tcb_arena::TcbArc;
 
 pub const SNDRV_MAJOR: u32 = 116;
 
@@ -37,13 +38,13 @@ pub fn pcm_capture_minor(card: u32, device: u32) -> u32 {
     }
 }
 
-fn virtual_sound() -> Arc<Kobject> {
+fn virtual_sound() -> TcbArc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     let virtual_dir = get_or_create_child(&devices, "virtual");
     get_or_create_child(&virtual_dir, "sound")
 }
 
-fn lookup(path: &str) -> Option<Arc<Kobject>> {
+fn lookup(path: &str) -> Option<TcbArc<Kobject>> {
     let mut node = get_root();
     for part in path.trim_start_matches("/sys/").split('/') {
         node = node.get_child(part)?;
@@ -61,7 +62,7 @@ fn relative_target(from: &Kobject, to: &Kobject) -> String {
     )
 }
 
-fn link(class: &Arc<Kobject>, node: &Arc<Kobject>, minor: Option<u32>) {
+fn link(class: &TcbArc<Kobject>, node: &TcbArc<Kobject>, minor: Option<u32>) {
     class.remove_child(node.name());
     class.add_symlink(node.name(), relative_target(class, node));
     node.add_symlink("subsystem", relative_target(node, class));

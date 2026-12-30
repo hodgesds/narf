@@ -13,9 +13,9 @@
 //! for a timer of its own, which is finer than the timer wheel, or goes with whatever is
 //! sent before.
 
-use alloc::sync::Arc;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time::hrtimer::{
@@ -61,7 +61,7 @@ impl State {
 pub(super) struct Timer {
     hrtimer: HrTimer,
     work: WorkStruct,
-    /// `Arc::as_ptr` of the connection; null until it is published.
+    /// `TcbArc::as_ptr` of the connection; null until it is published.
     owner: AtomicPtr<IrqSafeSpinLock<Tcb>>,
     /// Started, and the work has not run since.
     armed: AtomicBool,
@@ -88,9 +88,9 @@ impl Timer {
         if owner.is_null() || self.armed.swap(true, Ordering::AcqRel) {
             return;
         }
-        // SAFETY: `owner` is a connection's `Arc::as_ptr`, and the caller holds a
+        // SAFETY: `owner` is a connection's `TcbArc::as_ptr`, and the caller holds a
         // reference to it, so the count is not zero.
-        unsafe { Arc::increment_strong_count(owner) };
+        unsafe { TcbArc::increment_strong_count(owner) };
         // SAFETY: the reference just taken keeps the connection, and this timer in its
         // allocation at the same place, until the work ran or `stop` took it off.
         unsafe { hrtimer_start_range_ns(&self.hrtimer, delay_ns, slack_ns, MODE) };
@@ -103,7 +103,7 @@ impl Timer {
             self.armed.store(false, Ordering::Release);
             // SAFETY: the reference `start` took, which the timer did not pass on; not
             // the last, since the caller has its own.
-            unsafe { Arc::decrement_strong_count(self.owner.load(Ordering::Acquire)) };
+            unsafe { TcbArc::decrement_strong_count(self.owner.load(Ordering::Acquire)) };
         }
     }
 }
@@ -145,7 +145,7 @@ fn send_from_work(work: WorkRef) {
     let owner = timer.owner.load(Ordering::Acquire);
     timer.armed.store(false, Ordering::Release);
     // SAFETY: the reference that `start` took. `timer` is not used after it.
-    let arc = unsafe { Arc::from_raw(owner) };
+    let arc = unsafe { TcbArc::from_raw(owner) };
     send(&arc);
 }
 
@@ -195,7 +195,7 @@ pub(super) fn sent(t: &mut Tcb) -> bool {
 
 /// Take the ACKs that wait, one of which is sent now.
 #[inline(never)]
-fn take(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> bool {
+fn take(arc: &TcbArc<IrqSafeSpinLock<Tcb>>) -> bool {
     let mut t = arc.lock();
     let held = core::mem::take(&mut t.sacks.held);
     if held == 0 || t.removed || matches!(t.state, TcpState::Closed | TcpState::Listen) {
@@ -207,7 +207,7 @@ fn take(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> bool {
 }
 
 /// `tcp_sack_compress_send_ack`: the ACK that waits goes out now. Whether there was one.
-pub(super) fn send(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> bool {
+pub(super) fn send(arc: &TcbArc<IrqSafeSpinLock<Tcb>>) -> bool {
     let waits = take(arc);
     if waits {
         tcp_core::send_ack(arc, 0);
@@ -219,7 +219,7 @@ pub(super) fn send(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> bool {
 /// third or fourth position, at least one ACK packet included it in first/second
 /// position."
 pub(super) fn before_queueing(
-    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    arc: &TcbArc<IrqSafeSpinLock<Tcb>>,
     hdr: &TcpHeader,
     payload_len: usize,
 ) {

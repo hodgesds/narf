@@ -15,6 +15,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_filesystem::devfs::{linux_makedev, register_provider, DeviceProvider};
@@ -60,7 +61,7 @@ impl core::fmt::Debug for NbdFile {
 impl NbdFile {
     fn block_file(&self) -> BlockFile {
         let name = self.device.name;
-        let dev = narf_block::find_block_device(name).unwrap_or_else(|| Arc::new(NoDisk));
+        let dev = narf_block::find_block_device(name).unwrap_or_else(|| TcbArc::new(NoDisk));
         let mut file = BlockFile::from_dev(dev);
         file.rdev = self.rdev();
         file.name = Some(name.to_string());
@@ -123,7 +124,7 @@ impl FileOps for NbdFile {
         linux_makedev(major, minor)
     }
 
-    fn swap_device(&self) -> Option<Arc<dyn BlockDeviceSync>> {
+    fn swap_device(&self) -> Option<TcbArc<dyn BlockDeviceSync>> {
         self.block_file().swap_device()
     }
 
@@ -145,8 +146,8 @@ impl FileOps for NbdFile {
         true
     }
 
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        Ok(Some(Arc::new(Self {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        Ok(Some(TcbArc::new(Self {
             device: self.device.clone(),
             opened: Some(self.device.open()?),
         })))
@@ -172,8 +173,8 @@ impl FileOps for NbdFile {
     }
 }
 
-pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
-    Some(Arc::new(NbdFile {
+pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
+    Some(TcbArc::new(NbdFile {
         device: device::by_name(name)?,
         opened: None,
     }))

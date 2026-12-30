@@ -33,7 +33,6 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use alloc::sync::Arc;
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
 use narf_driver_macros::barrier::dma_wmb;
@@ -41,6 +40,7 @@ use narf_io::{alloc_coherent, DmaBuffer};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Frame, RX_RING_N, TX_RING_N};
 
 // ── PCI device IDs ──────────────────────────────────────────────────
@@ -404,7 +404,7 @@ impl Rtl8139 {
         _cap: &Cap<BusDeviceCap, Write>,
         _rx_cons: Consumer<Frame, RX_RING_N>,
         _tx_prod: Producer<Frame, TX_RING_N>,
-    ) -> Result<Arc<Self>, Rtl8139Error> {
+    ) -> Result<TcbArc<Self>, Rtl8139Error> {
         let dma_device = narf_bus::dma::configure_masked(device, RTL8139_DMA_MASK)
             .map_err(|_| Rtl8139Error::NoMemory)?;
 
@@ -446,7 +446,7 @@ impl Rtl8139 {
         let (_rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, _tx_cons) = channel::<Frame, TX_RING_N>();
 
-        let rtl = Arc::new(Self {
+        let rtl = TcbArc::new(Self {
             mmio,
             mac,
             rx_ring,
@@ -802,7 +802,7 @@ impl narf_net::watchdog::NetdevWatchdog for Rtl8139 {
 
 /// One probed port, as the net stack sees it.
 ///
-/// This owns its `Arc<Rtl8139>` rather than looking the controller up
+/// This owns its `TcbArc<Rtl8139>` rather than looking the controller up
 /// in a module-level static. That is what makes multiple ports work:
 /// `Interface::rx_ring` / `tx_ring` return references borrowed from
 /// `&self`, so an interface with no storage of its own has to hand
@@ -812,7 +812,7 @@ impl narf_net::watchdog::NetdevWatchdog for Rtl8139 {
 #[derive(Debug)]
 pub struct Rtl8139Nic {
     /// This port's controller; the rings are borrowed out of it.
-    nic: Arc<Rtl8139>,
+    nic: TcbArc<Rtl8139>,
     /// Pre-publish fallback name, used by [`narf_net::Interface::name`]
     /// before probe publishes the dynamic `eth%d` name.
     name: &'static str,
@@ -898,7 +898,7 @@ pub fn is_probed() -> bool {
 /// The probed controller at `index`, if it exists. The index is the
 /// cookie probe assigned (see `CONTROLLERS`); it is stable for the
 /// kernel lifetime because the vec never shrinks.
-pub fn controller(index: usize) -> Option<Arc<Rtl8139>> {
+pub fn controller(index: usize) -> Option<TcbArc<Rtl8139>> {
     CONTROLLERS.lock().get(index).cloned()
 }
 
@@ -938,7 +938,7 @@ impl Rtl8139 {
 /// traffic instead of being dropped by a singleton slot (issue
 /// #1631). The vec never shrinks, so a live controller's cookie
 /// stays valid for the kernel lifetime.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<Rtl8139>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<Rtl8139>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// `SendCtxFn` registered with `narf_net::iface` at probe time. Routes
@@ -1033,7 +1033,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 }
 
 fn spawn_pumps(
-    device: Arc<Rtl8139>,
+    device: TcbArc<Rtl8139>,
     rx_prod: Producer<Frame, RX_RING_N>,
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
@@ -1049,8 +1049,8 @@ fn spawn_pumps(
     // `dev_watchdog` (issue #796): a timer every `watchdog_timeo`
     // (5 s) that queues the reset when a transmit is stuck; it
     // stops with the device.
-    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
-        alloc::sync::Arc::downgrade(&device) as _;
+    let weak: narf_lib::tcb_arena::TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> =
+        narf_lib::tcb_arena::TcbArc::downgrade(&device) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
 
     let d2 = device;
@@ -1059,7 +1059,7 @@ fn spawn_pumps(
     });
 }
 
-async fn rtl8139_rx_pump(device: Arc<Rtl8139>, mut rx_prod: Producer<Frame, RX_RING_N>) {
+async fn rtl8139_rx_pump(device: TcbArc<Rtl8139>, mut rx_prod: Producer<Frame, RX_RING_N>) {
     let mut buf = [0u8; 2048];
     // Carrier refresh (issue #791): the datapath is polled, so this
     // pump is the family's link observer; `link_up()` is a live MSR
@@ -1104,7 +1104,7 @@ async fn rtl8139_rx_pump(device: Arc<Rtl8139>, mut rx_prod: Producer<Frame, RX_R
     }
 }
 
-async fn rtl8139_tx_pump(device: Arc<Rtl8139>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn rtl8139_tx_pump(device: TcbArc<Rtl8139>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         let _ = device.tx(frame.payload());
     }

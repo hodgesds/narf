@@ -136,7 +136,7 @@ pub(crate) fn unlink_absolute(ctx: &mut dyn TrapContext, path: &str, last: LastC
             // server is not asked to remove a name that it did not have.
             return (was_socket, Some(Err(narf_filesystem::FsError::NotFound)));
         }
-        removed_from = Some(alloc::sync::Arc::clone(&parent));
+        removed_from = Some(narf_lib::tcb_arena::TcbArc::clone(&parent));
         watched = crate::fsnotify::hooks::victim(fs, &*parent, leaf);
         let outcome = match poll_blocking(parent.unlink(leaf)) {
             // `IS_DIRSYNC(dir)`: the removal commits before returning.

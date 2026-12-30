@@ -29,16 +29,13 @@ use super::super::{wireless_error, Device, Fullmac, State};
 use super::{primary, Roles};
 use crate::brcmfmac::{p2p::Notice, p2p_wire, vif_owner::Owner};
 use crate::cyw43439::{fullmac::Family, ioctl::Direction, runtime::Error, station::Station};
-use alloc::{
-    boxed::Box,
-    string::String,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::num::NonZeroU64;
 use narf_capabilities::{Cap, Write};
 use narf_ipc::{Consumer, Producer};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
     ap_control::{
@@ -69,7 +66,7 @@ const EINVAL: i32 = 22;
 const EALREADY: i32 = 114;
 
 /// The published WDEV of each family (one primary per family).
-static WDEVS: IrqSafeSpinLock<Vec<Arc<P2pWdev>>> = IrqSafeSpinLock::new(Vec::new());
+static WDEVS: IrqSafeSpinLock<Vec<TcbArc<P2pWdev>>> = IrqSafeSpinLock::new(Vec::new());
 
 /// One discovery-owner operation under the primary state mutex.
 pub(in crate::cyw43439) enum Operation {
@@ -365,7 +362,7 @@ pub(super) fn connection_address(
 /// The primary's generation ended (`brcmf_detach`): its native discovery
 /// bsscfg ended with it, so only the host metadata is withdrawn.
 pub(super) fn withdraw_family(family: Family) {
-    let retired: Vec<Arc<P2pWdev>> = {
+    let retired: Vec<TcbArc<P2pWdev>> = {
         let mut wdevs = WDEVS.lock();
         let (retired, kept): (Vec<_>, Vec<_>) = core::mem::take(&mut *wdevs)
             .into_iter()
@@ -386,7 +383,7 @@ pub(in crate::cyw43439) async fn create<R: Fullmac + 'static>(
     authority: &RadioControlAuthority,
     name: &str,
     mac: Option<[u8; 6]>,
-) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
     authority.check_for(device)?;
     if !authority.has_reservation() {
         return Err(WirelessError::Denied);
@@ -398,12 +395,12 @@ pub(in crate::cyw43439) async fn create<R: Fullmac + 'static>(
         return Err(WirelessError::InvalidArgs);
     }
     let this = core::ptr::from_ref(device).cast::<()>() as usize;
-    let parent: Arc<dyn WirelessNetIface> = narf_wireless::registry::list()
+    let parent: TcbArc<dyn WirelessNetIface> = narf_wireless::registry::list()
         .into_iter()
-        .find(|iface| Arc::as_ptr(iface).cast::<()>() as usize == this)
+        .find(|iface| TcbArc::as_ptr(iface).cast::<()>() as usize == this)
         .ok_or(WirelessError::Denied)?;
     let roles = primary(device.wiphy_id())
-        .filter(|roles| Arc::as_ptr(roles).cast::<()>() as usize == this)
+        .filter(|roles| TcbArc::as_ptr(roles).cast::<()>() as usize == this)
         .ok_or(WirelessError::Denied)?;
     let metadata = narf_net::iface::lookup(device.name()).ok_or(WirelessError::Denied)?;
     if metadata.ownership_epoch == 0 {
@@ -430,7 +427,7 @@ pub(in crate::cyw43439) async fn create<R: Fullmac + 'static>(
     info.base_name = name.into();
     info.base_mac = address;
     info.modes = narf_wireless::iface::WirelessModes::empty();
-    let wdev = Arc::new(P2pWdev {
+    let wdev = TcbArc::new(P2pWdev {
         name: name.into(),
         family: R::FAMILY,
         namespace: metadata.net_ns_id,
@@ -438,7 +435,7 @@ pub(in crate::cyw43439) async fn create<R: Fullmac + 'static>(
         wiphy: device.wiphy_id(),
         primary_name: device.name().into(),
         parent_epoch: metadata.ownership_epoch,
-        parent: Arc::downgrade(&roles),
+        parent: TcbArc::downgrade(&roles),
         info,
         registration: IrqSafeSpinLock::new(None),
         started: IrqSafeSpinLock::new(None),
@@ -490,7 +487,7 @@ pub struct P2pWdev {
     wiphy: u64,
     primary_name: String,
     parent_epoch: u64,
-    parent: Weak<dyn Roles>,
+    parent: TcbWeak<dyn Roles>,
     info: WirelessIfaceInfo,
     registration: IrqSafeSpinLock<Option<Registration>>,
     /// `BRCMF_VIF_STATUS_READY` with the START request's identity.
@@ -524,13 +521,13 @@ impl narf_capabilities::CapOp<narf_net::NetIface, Write> for Observed {
 }
 
 #[derive(Debug)]
-struct Registered(Arc<P2pWdev>);
+struct Registered(TcbArc<P2pWdev>);
 
 impl P2pWdev {
     fn publish(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         authority: &RadioControlAuthority,
-        parent: &Arc<dyn WirelessNetIface>,
+        parent: &TcbArc<dyn WirelessNetIface>,
         grant: &Cap<narf_net::NetIface, narf_capabilities::Grant>,
         parent_cap: &Cap<narf_net::NetIface, Write>,
     ) -> Result<(), WirelessError> {
@@ -541,7 +538,7 @@ impl P2pWdev {
                 narf_net::ControlRegisterError::DuplicateName => WirelessError::Busy,
                 narf_net::ControlRegisterError::NotControl => WirelessError::InvalidArgs,
             })?;
-        let iface: Arc<dyn WirelessNetIface> = self.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = self.clone();
         let wdev = match narf_wireless::registry::register_control(parent, iface.clone()) {
             Ok(wdev) => wdev,
             Err(_) => {
@@ -564,13 +561,13 @@ impl P2pWdev {
 
     /// The parent, its netdev ownership/namespace and this exact
     /// registration are all current.
-    fn current(&self) -> Result<Arc<dyn Roles>, WirelessError> {
+    fn current(&self) -> Result<TcbArc<dyn Roles>, WirelessError> {
         let parent = self.parent.upgrade().ok_or(WirelessError::Denied)?;
         let registered = { *self.registration.lock() };
         let listed = WDEVS
             .lock()
             .iter()
-            .any(|wdev| core::ptr::eq(Arc::as_ptr(wdev), self));
+            .any(|wdev| core::ptr::eq(TcbArc::as_ptr(wdev), self));
         if !parent.p2p_parent_live()
             || !listed
             || narf_net::iface::lookup(&self.primary_name).is_none_or(|metadata| {
@@ -589,7 +586,7 @@ impl P2pWdev {
     fn request_current(
         &self,
         authority: &RadioControlAuthority,
-    ) -> Result<Arc<dyn Roles>, WirelessError> {
+    ) -> Result<TcbArc<dyn Roles>, WirelessError> {
         let parent = self.current()?;
         authority.check_for(self)?;
         authority.require_mode(10)?;
@@ -610,7 +607,7 @@ impl P2pWdev {
         }
         WDEVS
             .lock()
-            .retain(|wdev| !core::ptr::eq(Arc::as_ptr(wdev), self));
+            .retain(|wdev| !core::ptr::eq(TcbArc::as_ptr(wdev), self));
         let started = { self.started.lock().take() };
         let listens = core::mem::take(&mut *self.listens.lock());
         let filters = core::mem::take(&mut *self.filters.lock());
@@ -672,7 +669,7 @@ impl P2pWdev {
 
     /// `brcmf_cfg80211_update_mgmt_frame_registrations`: the union of the
     /// current subscriptions is the discovery vif's `mgmt_rx_reg`.
-    async fn sync_registrations(&self, parent: &Arc<dyn Roles>) -> Result<(), WirelessError> {
+    async fn sync_registrations(&self, parent: &TcbArc<dyn Roles>) -> Result<(), WirelessError> {
         let (action, probe_req) = {
             let mut filters = self.filters.lock();
             filters.retain(|filter| filter.source.registration_current().is_ok());

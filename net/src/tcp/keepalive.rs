@@ -16,7 +16,7 @@
 //! While something of ours is on its way or waits to be sent there are no probes. The
 //! retransmission and the window probes notice a peer that is gone.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
@@ -123,7 +123,7 @@ fn decide(t: &mut Tcb) -> Due {
 }
 
 /// `tcp_keepalive_timer` of a connection that is open.
-pub(super) fn tick(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+pub(super) fn tick(arc: &TcbArc<IrqSafeSpinLock<Tcb>>) {
     let due = decide(&mut arc.lock());
     match due {
         Due::Nothing => {}

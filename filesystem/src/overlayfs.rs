@@ -13,12 +13,13 @@ use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -31,6 +32,7 @@ use crate::{
     FsIoctlReply, FsMappingRange, FsStatx, InodeAttrs, InodeKey, NewDirAttrs, NewTimes, Stat,
     StatSync, WallNs, FS_PRIVILEGED_FL,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 /// Prefix used by NARF's backing-store whiteout representation.
 pub const WHITEOUT_PREFIX: &str = ".wh.";
@@ -104,11 +106,11 @@ fn probe<T>(result: Result<T, FsError>) -> Result<Option<T>, FsError> {
     }
 }
 
-fn probe_file(dir: &dyn DirOps, name: &str) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+fn probe_file(dir: &dyn DirOps, name: &str) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
     probe(dir.try_lookup(name))
 }
 
-fn probe_dir(dir: &dyn DirOps, name: &str) -> Result<Option<Arc<dyn DirOps>>, FsError> {
+fn probe_dir(dir: &dyn DirOps, name: &str) -> Result<Option<TcbArc<dyn DirOps>>, FsError> {
     probe(dir.try_lookup_dir(name))
 }
 
@@ -119,11 +121,14 @@ fn probe_whiteout(dir: &dyn DirOps, name: &str) -> Result<bool, FsError> {
 async fn probe_file_async(
     dir: &dyn DirOps,
     name: &str,
-) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
     probe(dir.lookup_async(name).await)
 }
 
-async fn probe_dir_async(dir: &dyn DirOps, name: &str) -> Result<Option<Arc<dyn DirOps>>, FsError> {
+async fn probe_dir_async(
+    dir: &dyn DirOps,
+    name: &str,
+) -> Result<Option<TcbArc<dyn DirOps>>, FsError> {
     probe(dir.lookup_dir_async(name).await)
 }
 
@@ -172,7 +177,7 @@ fn wait_layers<T>(mut lookup: FsFuture<'_, T>) -> Result<T, FsError> {
 struct OverlayMount {
     opts: OverlayOpts,
     /// The upper layer's root; `None` in a read-only overlay.
-    upper: Option<Arc<dyn DirOps>>,
+    upper: Option<TcbArc<dyn DirOps>>,
     /// The lower layers' roots, where a [`Redirect::FromRoot`] starts.
     root_lowers: TcbVec<Layer>,
     /// Whether every layer admits the mounter ([`DirOps::admits_caller`]).
@@ -194,7 +199,7 @@ struct OverlayMount {
     /// The lower regular files that were copied up and are still held, by the
     /// key of the copy: Linux's inode hash, which a lookup of the copy by any
     /// name finds the `ovl_inode` in (`ovl_get_inode`).
-    copies: IrqSafeSpinLock<TcbMap<InodeKey, Weak<OverlayFile>>>,
+    copies: IrqSafeSpinLock<TcbMap<InodeKey, TcbWeak<OverlayFile>>>,
     /// Whether there was one yet. Until then a lookup takes no lock.
     has_copies: AtomicBool,
     /// Asked before anything is looked up, read or changed in a layer.
@@ -233,12 +238,12 @@ impl OverlayMount {
 
     /// The file that `upper`, which a lookup found in the upper layer, is the
     /// copy of, if anybody still holds it from before the copy-up.
-    fn copied_from(&self, upper: &dyn FileOps) -> Option<Arc<OverlayFile>> {
+    fn copied_from(&self, upper: &dyn FileOps) -> Option<TcbArc<OverlayFile>> {
         if !self.has_copies.load(Ordering::Acquire) {
             return None;
         }
         let key = upper.inode_key();
-        self.copies.lock().get(&key).and_then(Weak::upgrade)
+        self.copies.lock().get(&key).and_then(TcbWeak::upgrade)
     }
 
     /// The change counter, once no change is under way.
@@ -293,8 +298,8 @@ impl OverlayMount {
         &self,
         dir: &dyn DirOps,
         name: &str,
-        file: Arc<dyn FileOps>,
-    ) -> Result<Arc<dyn FileOps>, FsError> {
+        file: TcbArc<dyn FileOps>,
+    ) -> Result<TcbArc<dyn FileOps>, FsError> {
         if let Some((uid, gid)) = self.access.ids().filter(|ids| *ids != file.owners()) {
             if let Err(error) = file.set_owners(uid, gid).await {
                 let _ = dir.unlink(name).await;
@@ -305,7 +310,11 @@ impl OverlayMount {
     }
 
     /// Make the empty file `name` in the upper directory `dir`.
-    async fn make_file(&self, dir: &dyn DirOps, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    async fn make_file(
+        &self,
+        dir: &dyn DirOps,
+        name: &str,
+    ) -> Result<TcbArc<dyn FileOps>, FsError> {
         let file = match self.access.ids() {
             Some((uid, gid)) => dir.create_with_attrs(name, 0o600, uid, gid).await?,
             None => return dir.create_with_attrs(name, 0o600, 0, 0).await,
@@ -405,7 +414,7 @@ impl OverlayMount {
 struct Layer {
     /// The layer's position in the mount's `lowerdir` list.
     index: usize,
-    dir: Arc<dyn DirOps>,
+    dir: TcbArc<dyn DirOps>,
 }
 
 /// Where an [`UpperDir`] is in the overlay tree.
@@ -413,7 +422,7 @@ struct Layer {
 enum Place {
     Root,
     Child {
-        parent: Arc<UpperDir>,
+        parent: TcbArc<UpperDir>,
         name: ArenaString,
     },
     /// Removed or replaced: nothing can be created under it any more.
@@ -430,25 +439,25 @@ enum Place {
 /// old name.
 struct UpperDir {
     mount: Arc<OverlayMount>,
-    dir: IrqSafeSpinLock<Option<Arc<dyn DirOps>>>,
-    lower_metadata: Option<Arc<dyn DirOps>>,
+    dir: IrqSafeSpinLock<Option<TcbArc<dyn DirOps>>>,
+    lower_metadata: Option<TcbArc<dyn DirOps>>,
     place: IrqSafeSpinLock<Place>,
     /// The redirect stored on `dir` (`ovl_dentry_get_redirect`).
     redirect: IrqSafeSpinLock<Option<Redirect>>,
-    children: IrqSafeSpinLock<TcbMap<ArenaString, Weak<UpperDir>>>,
+    children: IrqSafeSpinLock<TcbMap<ArenaString, TcbWeak<UpperDir>>>,
     /// The lower files looked up here that are still held.
-    files: IrqSafeSpinLock<TcbMap<ArenaString, Weak<OverlayFile>>>,
+    files: IrqSafeSpinLock<TcbMap<ArenaString, TcbWeak<OverlayFile>>>,
 }
 
 impl UpperDir {
     fn new(
         mount: Arc<OverlayMount>,
         place: Place,
-        dir: Option<Arc<dyn DirOps>>,
+        dir: Option<TcbArc<dyn DirOps>>,
         redirect: Option<Redirect>,
-        lower_metadata: Option<Arc<dyn DirOps>>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+        lower_metadata: Option<TcbArc<dyn DirOps>>,
+    ) -> TcbArc<Self> {
+        TcbArc::new(Self {
             mount,
             dir: IrqSafeSpinLock::new(dir),
             lower_metadata,
@@ -463,16 +472,16 @@ impl UpperDir {
     /// found to be `dir` (carrying `redirect`) in the upper layer. `None` when
     /// names changed since the lookup read `seen`.
     fn child(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         name: &str,
-        dir: Option<Arc<dyn DirOps>>,
+        dir: Option<TcbArc<dyn DirOps>>,
         redirect: Option<Redirect>,
-        lower_metadata: Option<Arc<dyn DirOps>>,
+        lower_metadata: Option<TcbArc<dyn DirOps>>,
         seen: Option<u64>,
-    ) -> Option<Arc<Self>> {
+    ) -> Option<TcbArc<Self>> {
         let known = {
             let mut children = self.children.lock();
-            let known = children.get(name).and_then(Weak::upgrade);
+            let known = children.get(name).and_then(TcbWeak::upgrade);
             if !self.mount.still_unchanged(seen) {
                 // `known` may be the last reference, whose drop takes the lock.
                 drop(children);
@@ -482,12 +491,12 @@ impl UpperDir {
                 Some(known) => known,
                 None => {
                     let place = Place::Child {
-                        parent: Arc::clone(self),
+                        parent: TcbArc::clone(self),
                         name: ArenaString::copy_from_str(name),
                     };
                     let mount = Arc::clone(&self.mount);
                     let child = Self::new(mount, place, dir, redirect, lower_metadata);
-                    children.insert(ArenaString::copy_from_str(name), Arc::downgrade(&child));
+                    children.insert(ArenaString::copy_from_str(name), TcbArc::downgrade(&child));
                     return Some(child);
                 }
             }
@@ -510,20 +519,20 @@ impl UpperDir {
     /// held, so all of them see the copy that a write, or a rename, through
     /// one of them makes (Linux keeps it in the one `ovl_inode`).
     fn file(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         dir: InodeKey,
         name: &str,
-        lower: Arc<dyn FileOps>,
-        metacopy: Option<Arc<dyn FileOps>>,
+        lower: TcbArc<dyn FileOps>,
+        metacopy: Option<TcbArc<dyn FileOps>>,
         seen: u64,
-    ) -> Option<Arc<OverlayFile>> {
+    ) -> Option<TcbArc<OverlayFile>> {
         let key = match &self.mount.upper {
             Some(_) => split_key(dir, name, lower.as_ref()),
             // Nothing is ever copied up.
             None => lower_key(lower.inode_key(), lower.inode_attrs().dev),
         };
         let mut files = self.files.lock();
-        let known = files.get(name).and_then(Weak::upgrade);
+        let known = files.get(name).and_then(TcbWeak::upgrade);
         if !self.mount.still_unchanged(Some(seen)) {
             // `known` may be the last reference, whose drop takes the lock.
             drop(files);
@@ -532,15 +541,15 @@ impl UpperDir {
         if known.is_some() {
             return known;
         }
-        let place = (Arc::clone(self), name.to_string());
+        let place = (TcbArc::clone(self), name.to_string());
         let file = OverlayFile::new(key, place, lower, metacopy);
-        files.insert(ArenaString::copy_from_str(name), Arc::downgrade(&file));
+        files.insert(ArenaString::copy_from_str(name), TcbArc::downgrade(&file));
         Some(file)
     }
 
     /// The held lower file `name`, if there is one.
-    fn known_file(&self, name: &str) -> Option<Arc<OverlayFile>> {
-        self.files.lock().get(name).and_then(Weak::upgrade)
+    fn known_file(&self, name: &str) -> Option<TcbArc<OverlayFile>> {
+        self.files.lock().get(name).and_then(TcbWeak::upgrade)
     }
 
     /// Take the lower file `name` out of the tree, as it was removed, moved or
@@ -557,7 +566,7 @@ impl UpperDir {
         matches!(*self.place.lock(), Place::Removed)
     }
 
-    fn get(&self) -> Option<Arc<dyn DirOps>> {
+    fn get(&self) -> Option<TcbArc<dyn DirOps>> {
         self.dir.lock().clone()
     }
 
@@ -565,12 +574,12 @@ impl UpperDir {
         self.place.lock().clone()
     }
 
-    fn publish(&self, candidate: Arc<dyn DirOps>) -> Arc<dyn DirOps> {
+    fn publish(&self, candidate: TcbArc<dyn DirOps>) -> TcbArc<dyn DirOps> {
         let mut slot = self.dir.lock();
         if let Some(existing) = slot.as_ref() {
-            return Arc::clone(existing);
+            return TcbArc::clone(existing);
         }
-        *slot = Some(Arc::clone(&candidate));
+        *slot = Some(TcbArc::clone(&candidate));
         candidate
     }
 
@@ -586,9 +595,9 @@ impl UpperDir {
     }
 
     /// Follow a rename of this directory to `name` in `parent`.
-    fn move_to(self: &Arc<Self>, parent: &Arc<UpperDir>, name: &str) {
+    fn move_to(self: &TcbArc<Self>, parent: &TcbArc<UpperDir>, name: &str) {
         let place = Place::Child {
-            parent: Arc::clone(parent),
+            parent: TcbArc::clone(parent),
             name: ArenaString::copy_from_str(name),
         };
         let old = core::mem::replace(&mut *self.place.lock(), place);
@@ -597,7 +606,7 @@ impl UpperDir {
             // An exchange may have put the other directory here already.
             if children
                 .get(name)
-                .is_some_and(|child| core::ptr::eq(child.as_ptr(), Arc::as_ptr(self)))
+                .is_some_and(|child| core::ptr::eq(child.as_ptr(), TcbArc::as_ptr(self)))
             {
                 children.remove(name);
             }
@@ -605,14 +614,14 @@ impl UpperDir {
         parent
             .children
             .lock()
-            .insert(ArenaString::copy_from_str(name), Arc::downgrade(self));
+            .insert(ArenaString::copy_from_str(name), TcbArc::downgrade(self));
     }
 
     /// Whether this directory is `ancestor` or somewhere below it.
-    fn is_within(self: &Arc<Self>, ancestor: &Arc<UpperDir>) -> bool {
-        let mut cursor = Arc::clone(self);
+    fn is_within(self: &TcbArc<Self>, ancestor: &TcbArc<UpperDir>) -> bool {
+        let mut cursor = TcbArc::clone(self);
         loop {
-            if Arc::ptr_eq(&cursor, ancestor) {
+            if TcbArc::ptr_eq(&cursor, ancestor) {
                 return true;
             }
             match cursor.place() {
@@ -622,7 +631,7 @@ impl UpperDir {
         }
     }
 
-    fn ensure<'a>(self: &'a Arc<Self>) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn ensure<'a>(self: &'a TcbArc<Self>) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             if let Some(dir) = self.get() {
                 return Ok(dir);
@@ -633,10 +642,10 @@ impl UpperDir {
     }
 
     /// [`UpperDir::ensure`] for a caller that holds the mount's `layout`.
-    fn ensure_locked<'a>(self: &'a Arc<Self>) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn ensure_locked<'a>(self: &'a TcbArc<Self>) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
-            let mut missing: Vec<(Arc<UpperDir>, ArenaString)> = Vec::new();
-            let mut cursor = Arc::clone(self);
+            let mut missing: Vec<(TcbArc<UpperDir>, ArenaString)> = Vec::new();
+            let mut cursor = TcbArc::clone(self);
             let mut parent_dir = loop {
                 if let Some(dir) = cursor.get() {
                     break dir;
@@ -704,7 +713,7 @@ impl UpperDir {
     /// the rename stays inside one directory, where the present name is
     /// enough. A redirect the directory already has stays valid, unless it
     /// is a sibling name and the parent now changes.
-    async fn set_redirect(self: &Arc<Self>, samedir: bool) -> Result<(), FsError> {
+    async fn set_redirect(self: &TcbArc<Self>, samedir: bool) -> Result<(), FsError> {
         let present = self.redirect.lock().clone();
         match present {
             Some(Redirect::FromRoot(_)) => return Ok(()),
@@ -740,9 +749,9 @@ impl UpperDir {
     /// The path of this directory's lower part from the layer roots: its own
     /// path with every renamed component replaced by its redirect
     /// (`ovl_get_redirect`).
-    fn lower_path(self: &Arc<Self>) -> Result<Vec<String>, FsError> {
+    fn lower_path(self: &TcbArc<Self>) -> Result<Vec<String>, FsError> {
         let mut reversed = Vec::new();
-        let mut cursor = Arc::clone(self);
+        let mut cursor = TcbArc::clone(self);
         loop {
             let (parent, name) = match cursor.place() {
                 Place::Child { parent, name } => (parent, name),
@@ -772,7 +781,7 @@ impl Drop for UpperDir {
         let mut place = core::mem::replace(&mut *self.place.lock(), Place::Removed);
         while let Place::Child { parent, name } = place {
             forget_dropped(&parent.children, &name);
-            let Some(parent) = Arc::into_inner(parent) else {
+            let Some(parent) = TcbArc::into_inner(parent) else {
                 break;
             };
             place = core::mem::replace(&mut *parent.place.lock(), Place::Removed);
@@ -782,7 +791,7 @@ impl Drop for UpperDir {
 
 /// Remove the entry of something being dropped from its directory's table,
 /// unless the name has been given to something else.
-fn forget_dropped<K, Q, T>(table: &IrqSafeSpinLock<TcbMap<K, Weak<T>>>, name: &Q)
+fn forget_dropped<K, Q, T>(table: &IrqSafeSpinLock<TcbMap<K, TcbWeak<T>>>, name: &Q)
 where
     K: Ord + core::borrow::Borrow<Q>,
     Q: Ord + ?Sized,
@@ -824,10 +833,10 @@ impl DirSearch {
     async fn layer(
         &mut self,
         mount: &OverlayMount,
-        base: &Arc<dyn DirOps>,
+        base: &TcbArc<dyn DirOps>,
         last: bool,
-    ) -> Result<Option<Arc<dyn DirOps>>, FsError> {
-        let mut dir = Arc::clone(base);
+    ) -> Result<Option<TcbArc<dyn DirOps>>, FsError> {
+        let mut dir = TcbArc::clone(base);
         // Counted from the end: a redirect can change what is before it.
         let mut left = self.path.len();
         loop {
@@ -955,15 +964,15 @@ fn copied_owners(owners: (u32, u32)) -> Result<(u32, u32), FsError> {
 pub struct OverlayFs {
     name: &'static str,
     mount: Arc<OverlayMount>,
-    root_upper: Arc<UpperDir>,
+    root_upper: TcbArc<UpperDir>,
     /// Filesystem instances whose directories are layers here. A layer's
     /// `DirOps` need not keep its instance alive (btrfs nodes hold only a
     /// weak volume reference), so an overlay built from `instance.root()`
     /// owns the instance too.
-    pinned: TcbVec<Arc<dyn FsInstance>>,
+    pinned: TcbVec<TcbArc<dyn FsInstance>>,
     /// The superblocks that the layers are on (`clone_private_mount`): an
     /// unmount of one goes ahead, and the overlay has it until its own.
-    layer_mounts: IrqSafeSpinLock<TcbVec<Arc<crate::SuperActive>>>,
+    layer_mounts: IrqSafeSpinLock<TcbVec<TcbArc<crate::SuperActive>>>,
 }
 
 impl fmt::Debug for OverlayFs {
@@ -978,19 +987,23 @@ impl fmt::Debug for OverlayFs {
 
 impl OverlayFs {
     /// Construct a writable overlay. `lowers[0]` has the highest priority.
-    pub fn new(name: &'static str, upper: Arc<dyn DirOps>, lowers: Vec<Arc<dyn DirOps>>) -> Self {
+    pub fn new(
+        name: &'static str,
+        upper: TcbArc<dyn DirOps>,
+        lowers: Vec<TcbArc<dyn DirOps>>,
+    ) -> Self {
         Self::from_layers(name, Some(upper), lowers)
     }
 
     /// Construct a read-only overlay from lower layers.
-    pub fn new_read_only(name: &'static str, lowers: Vec<Arc<dyn DirOps>>) -> Self {
+    pub fn new_read_only(name: &'static str, lowers: Vec<TcbArc<dyn DirOps>>) -> Self {
         Self::from_layers(name, None, lowers)
     }
 
     fn from_layers(
         name: &'static str,
-        upper: Option<Arc<dyn DirOps>>,
-        mut lowers: Vec<Arc<dyn DirOps>>,
+        upper: Option<TcbArc<dyn DirOps>>,
+        mut lowers: Vec<TcbArc<dyn DirOps>>,
     ) -> Self {
         if let Some(opaque) = lowers.iter().position(|lower| is_opaque(lower.as_ref())) {
             lowers.truncate(opaque + 1);
@@ -1016,11 +1029,11 @@ impl OverlayFs {
     }
 
     fn assemble(
-        upper: Option<Arc<dyn DirOps>>,
+        upper: Option<TcbArc<dyn DirOps>>,
         root_lowers: TcbVec<Layer>,
         opts: OverlayOpts,
         access: LayerAccess,
-    ) -> (Arc<OverlayMount>, Arc<UpperDir>) {
+    ) -> (Arc<OverlayMount>, TcbArc<UpperDir>) {
         let admitted = (upper.iter())
             .chain(root_lowers.iter().map(|lower| &lower.dir))
             .all(|dir| dir.admits_caller());
@@ -1064,13 +1077,13 @@ impl OverlayFs {
 
     /// Keep `instance` alive for as long as this overlay: its root (or a
     /// directory in it) is one of the layers.
-    pub fn pin_instance(mut self, instance: Arc<dyn FsInstance>) -> Self {
+    pub fn pin_instance(mut self, instance: TcbArc<dyn FsInstance>) -> Self {
         self.pinned.push(instance);
         self
     }
 
     /// Keep the superblocks of the layers active for as long as this overlay.
-    pub fn on_mounts(mut self, layers: Vec<Arc<crate::SuperActive>>) -> Self {
+    pub fn on_mounts(mut self, layers: Vec<TcbArc<crate::SuperActive>>) -> Self {
         self.layer_mounts = IrqSafeSpinLock::new(layers.into_iter().collect());
         self
     }
@@ -1078,15 +1091,15 @@ impl OverlayFs {
 
 impl FsInstance for OverlayFs {
     /// `ovl_put_super` -> `ovl_free_fs`.
-    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+    fn put_super(&self) -> Vec<TcbArc<crate::SuperActive>> {
         core::mem::take(&mut *self.layer_mounts.lock())
             .into_iter()
             .collect()
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(OverlayDir {
-            upper: Arc::clone(&self.root_upper),
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(OverlayDir {
+            upper: TcbArc::clone(&self.root_upper),
             lowers: self.mount.root_lowers.clone(),
             mount: Arc::clone(&self.mount),
         })
@@ -1142,7 +1155,7 @@ impl FsInstance for OverlayFs {
 }
 
 struct OverlayDir {
-    upper: Arc<UpperDir>,
+    upper: TcbArc<UpperDir>,
     /// The lower directories merged here, topmost first. With an upper one
     /// the directory is Linux's `OVL_TYPE_MERGE`.
     lowers: TcbVec<Layer>,
@@ -1156,11 +1169,11 @@ struct NewName<'a> {
     changing: Option<Changing<'a>>,
     _layout: MutexGuard<'a, ()>,
     /// The upper directory to make it in.
-    upper: Arc<dyn DirOps>,
+    upper: TcbArc<dyn DirOps>,
 }
 
 struct ChildLayers {
-    upper: Option<Arc<dyn DirOps>>,
+    upper: Option<TcbArc<dyn DirOps>>,
     /// The redirect on `upper`.
     redirect: Option<Redirect>,
     lowers: TcbVec<Layer>,
@@ -1168,20 +1181,20 @@ struct ChildLayers {
 
 /// Where a name that is not a directory was found.
 enum FoundFile {
-    Upper(Arc<dyn FileOps>),
-    Lower(Arc<dyn FileOps>),
+    Upper(TcbArc<dyn FileOps>),
+    Lower(TcbArc<dyn FileOps>),
     /// The metadata in the upper layer and the data in a lower one.
     Metacopy {
-        upper: Arc<dyn FileOps>,
-        lower: Arc<dyn FileOps>,
+        upper: TcbArc<dyn FileOps>,
+        lower: TcbArc<dyn FileOps>,
     },
 }
 
 /// What a name in a merged directory is, for a rename.
 enum Entry {
-    Dir(Arc<OverlayDir>),
+    Dir(TcbArc<OverlayDir>),
     /// Anything but a directory.
-    File(Arc<dyn FileOps>),
+    File(TcbArc<dyn FileOps>),
 }
 
 impl fmt::Debug for OverlayDir {
@@ -1194,14 +1207,14 @@ impl fmt::Debug for OverlayDir {
 }
 
 impl OverlayDir {
-    fn upper_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn upper_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         self.upper.get()
     }
 
     /// The directory whose attributes the merged one has.
-    fn top_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn top_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         self.upper_dir()
-            .or_else(|| self.lowers.first().map(|lower| Arc::clone(&lower.dir)))
+            .or_else(|| self.lowers.first().map(|lower| TcbArc::clone(&lower.dir)))
     }
 
     /// Whether the xattr `name` of the real directory is one of this directory
@@ -1214,7 +1227,7 @@ impl OverlayDir {
     /// The upper directory, to change its xattr `name` as the mounter
     /// (`ovl_xattr_set`). LINUX-GAP: the xattrs that a lower directory has are
     /// not copied up with it.
-    async fn upper_for_xattr(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    async fn upper_for_xattr(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         if !self.shows_xattr(name) {
             return Err(FsError::Unsupported);
         }
@@ -1225,7 +1238,7 @@ impl OverlayDir {
 
     /// The upper directory, to make or remove names in, for a caller that
     /// holds the mount's `layout`.
-    async fn upper_to_modify(&self) -> Result<Arc<dyn DirOps>, FsError> {
+    async fn upper_to_modify(&self) -> Result<TcbArc<dyn DirOps>, FsError> {
         let upper = self.upper.ensure_locked().await?;
         self.mount.access.modify(upper.as_ref()).await?;
         Ok(upper)
@@ -1269,7 +1282,7 @@ impl OverlayDir {
         if let Some(upper) = self.upper_dir() {
             layers.push(upper);
         }
-        layers.extend(self.lowers().iter().map(|lower| Arc::clone(&lower.dir)));
+        layers.extend(self.lowers().iter().map(|lower| TcbArc::clone(&lower.dir)));
 
         for layer in layers {
             self.mount.access.list(layer.as_ref()).await?;
@@ -1344,7 +1357,7 @@ impl OverlayDir {
         false
     }
 
-    fn lower_file(&self, name: &str) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn lower_file(&self, name: &str) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         for lower in self.lowers() {
             let lower = lower.dir.as_ref();
             if probe_dir(lower, name)?.is_some() {
@@ -1366,7 +1379,7 @@ impl OverlayDir {
 
     /// Async counterpart of [`lower_file`], for a block-backed (ext4) lower whose
     /// entries only resolve through `lookup_async`.
-    async fn lower_file_async(&self, name: &str) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    async fn lower_file_async(&self, name: &str) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         for lower in self.lowers() {
             let lower = lower.dir.as_ref();
             self.mount.access.search(lower).await?;
@@ -1488,28 +1501,30 @@ impl OverlayDir {
         name: &str,
         found: Result<Option<FoundFile>, FsError>,
         seen: u64,
-    ) -> Option<Result<Arc<dyn FileOps>, FsError>> {
+    ) -> Option<Result<TcbArc<dyn FileOps>, FsError>> {
         let file = match found {
             // An upper file that a copy-up has yet to finish: the lower one is
             // still what the name is, and a rename has to wait for the copy.
             Ok(Some(FoundFile::Upper(file))) => match self.upper.known_file(name) {
-                Some(copying) if copying.copied_up().is_none() => Ok(copying as Arc<dyn FileOps>),
+                Some(copying) if copying.copied_up().is_none() => {
+                    Ok(copying as TcbArc<dyn FileOps>)
+                }
                 // Who holds a file from before its copy-up and who looks it up
                 // now have the same inode.
                 _ => Ok(match self.mount.copied_from(file.as_ref()) {
-                    Some(held) => held as Arc<dyn FileOps>,
+                    Some(held) => held as TcbArc<dyn FileOps>,
                     None => file,
                 }),
             },
             Ok(Some(FoundFile::Lower(lower))) => {
                 let file = self.upper.file(self.inode_key(), name, lower, None, seen)?;
-                return Some(Ok(file as Arc<dyn FileOps>));
+                return Some(Ok(file as TcbArc<dyn FileOps>));
             }
             Ok(Some(FoundFile::Metacopy { upper, lower })) => {
                 let file = self
                     .upper
                     .file(self.inode_key(), name, lower, Some(upper), seen)?;
-                return Some(Ok(file as Arc<dyn FileOps>));
+                return Some(Ok(file as TcbArc<dyn FileOps>));
             }
             Ok(None) => Err(FsError::NotFound),
             Err(error) => Err(error),
@@ -1518,7 +1533,7 @@ impl OverlayDir {
     }
 
     /// [`DirOps::lookup_async`] for a caller that holds the mount's `layout`.
-    async fn lookup_locked(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    async fn lookup_locked(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         loop {
             // Only copies of files can finish meanwhile, one each.
             let seen = self.mount.changes.load(Ordering::Acquire);
@@ -1626,17 +1641,17 @@ impl OverlayDir {
         name: &str,
         found: Result<Option<ChildLayers>, FsError>,
         seen: Option<u64>,
-    ) -> Option<Result<Option<Arc<OverlayDir>>, FsError>> {
+    ) -> Option<Result<Option<TcbArc<OverlayDir>>, FsError>> {
         let child = match found {
             Ok(Some(child)) => child,
             Ok(None) => return self.mount.unchanged(seen).then_some(Ok(None)),
             Err(error) => return self.mount.unchanged(seen).then_some(Err(error)),
         };
-        let metadata = child.lowers.first().map(|lower| Arc::clone(&lower.dir));
+        let metadata = child.lowers.first().map(|lower| TcbArc::clone(&lower.dir));
         let upper = self
             .upper
             .child(name, child.upper, child.redirect, metadata, seen)?;
-        Some(Ok(Some(Arc::new(OverlayDir {
+        Some(Ok(Some(TcbArc::new(OverlayDir {
             upper,
             lowers: child.lowers.into_iter().collect(),
             mount: Arc::clone(&self.mount),
@@ -1645,7 +1660,7 @@ impl OverlayDir {
 
     /// The merged directory at `name`, for a caller that holds the mount's
     /// `layout`.
-    async fn child_dir_locked(&self, name: &str) -> Result<Option<Arc<OverlayDir>>, FsError> {
+    async fn child_dir_locked(&self, name: &str) -> Result<Option<TcbArc<OverlayDir>>, FsError> {
         let found = self.child_layers(name).await;
         self.adopt_dir(name, found, None).unwrap_or(Ok(None))
     }
@@ -1728,7 +1743,7 @@ impl OverlayDir {
             return Err(FsError::InvalidPath);
         }
         let exchange = flags == RENAME_EXCHANGE;
-        let samedir = Arc::ptr_eq(&self.upper, &destination.upper);
+        let samedir = TcbArc::ptr_eq(&self.upper, &destination.upper);
         if exchange && !self.supports_exchange() {
             return Err(FsError::Unsupported);
         }
@@ -1919,7 +1934,7 @@ impl OverlayDir {
         &self,
         upper: &dyn DirOps,
         name: &str,
-    ) -> Result<Option<Arc<dyn DirOps>>, FsError> {
+    ) -> Result<Option<TcbArc<dyn DirOps>>, FsError> {
         if let Some(dir) = probe_dir_async(upper, name).await? {
             self.empty_directory(dir.as_ref()).await?;
             return Ok(Some(dir));
@@ -1959,7 +1974,7 @@ impl OverlayDir {
         &self,
         name: &str,
         attrs: Option<NewDirAttrs>,
-    ) -> Result<Arc<dyn DirOps>, FsError> {
+    ) -> Result<TcbArc<dyn DirOps>, FsError> {
         if !valid_visible_name(name) {
             return Err(FsError::InvalidPath);
         }
@@ -1998,7 +2013,7 @@ impl OverlayDir {
             self.drop_marker(upper.as_ref(), name).await;
         }
         let merged = self.child_dir_locked(name).await?;
-        Ok(merged.ok_or(FsError::NotFound)? as Arc<dyn DirOps>)
+        Ok(merged.ok_or(FsError::NotFound)? as TcbArc<dyn DirOps>)
     }
 
     /// Get ready to make something at `name`, once that is known to be free. A
@@ -2065,7 +2080,7 @@ impl OverlayDir {
         self.copy_up_entry(&source).await?;
         // Once more: the copy may have taken long.
         self.mount.access.modify(at.upper.as_ref()).await?;
-        if Arc::ptr_eq(&self.upper, &destination.upper) {
+        if TcbArc::ptr_eq(&self.upper, &destination.upper) {
             source_upper.link(old_name, new_name).await?;
         } else {
             source_upper
@@ -2230,11 +2245,11 @@ impl DirOps for OverlayDir {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.try_lookup(name).ok()
     }
 
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         if !valid_visible_name(name) {
             return Err(FsError::NotFound);
         }
@@ -2253,7 +2268,7 @@ impl DirOps for OverlayDir {
         wait_layers(self.lookup_async(name))
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             if !valid_visible_name(name) {
                 return Err(FsError::NotFound);
@@ -2270,11 +2285,11 @@ impl DirOps for OverlayDir {
         })
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.try_lookup_dir(name).ok()
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         if !valid_visible_name(name) {
             return Err(FsError::NotFound);
         }
@@ -2282,7 +2297,7 @@ impl DirOps for OverlayDir {
         wait_layers(self.lookup_dir_async(name))
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             if !valid_visible_name(name) {
                 return Err(FsError::NotFound);
@@ -2291,12 +2306,12 @@ impl DirOps for OverlayDir {
                 let seen = self.mount.settled().await;
                 let found = self.child_layers(name).await;
                 if let Some(child) = self.adopt_dir(name, found, Some(seen)) {
-                    return Ok(child?.ok_or(FsError::NotFound)? as Arc<dyn DirOps>);
+                    return Ok(child?.ok_or(FsError::NotFound)? as TcbArc<dyn DirOps>);
                 }
             }
             let _layout = self.mount.layout.lock().await;
             let child = self.child_dir_locked(name).await?;
-            Ok(child.ok_or(FsError::NotFound)? as Arc<dyn DirOps>)
+            Ok(child.ok_or(FsError::NotFound)? as TcbArc<dyn DirOps>)
         })
     }
 
@@ -2314,7 +2329,7 @@ impl DirOps for OverlayDir {
         if let Some(upper) = self.upper_dir() {
             layers.push(upper);
         }
-        layers.extend(self.lowers().iter().map(|lower| Arc::clone(&lower.dir)));
+        layers.extend(self.lowers().iter().map(|lower| TcbArc::clone(&lower.dir)));
 
         for layer in layers {
             let entries = layer.enumerate(0, usize::MAX);
@@ -2388,7 +2403,7 @@ impl DirOps for OverlayDir {
                 // the start keeps the one its earlier positions came from.
                 Some(cache) if first > crate::DIR_POS_FIRST => cache,
                 _ => {
-                    let cache = Arc::new(OverlayDirCache {
+                    let cache = TcbArc::new(OverlayDirCache {
                         entries: self.merged_entries().await?,
                     });
                     stream.set(Some(cache.clone()));
@@ -2597,7 +2612,7 @@ impl DirOps for OverlayDir {
         Box::pin(async move { self.remove_entry(name, false).await })
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let at = self.new_name(name).await?;
             let created = at.upper.create(name).await?;
@@ -2613,7 +2628,7 @@ impl DirOps for OverlayDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let at = self.new_name(name).await?;
             let created = at.upper.create_with_attrs(name, perms, uid, gid).await?;
@@ -2622,7 +2637,7 @@ impl DirOps for OverlayDir {
         })
     }
 
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let at = self.new_name(name).await?;
             let created = at.upper.create_socket(name, perms).await?;
@@ -2637,7 +2652,7 @@ impl DirOps for OverlayDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let at = self.new_name(name).await?;
             let created = at
@@ -2654,7 +2669,7 @@ impl DirOps for OverlayDir {
         name: &'a str,
         file_type: FileType,
         rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             self.mount.access.mknod(file_type, rdev)?;
             let at = self.new_name(name).await?;
@@ -2673,7 +2688,7 @@ impl DirOps for OverlayDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             self.mount.access.mknod(file_type, rdev)?;
             let at = self.new_name(name).await?;
@@ -2684,7 +2699,7 @@ impl DirOps for OverlayDir {
         })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(self.make_directory(name, None))
     }
 
@@ -2693,7 +2708,7 @@ impl DirOps for OverlayDir {
         &'a self,
         name: &'a str,
         attrs: NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(self.make_directory(name, Some(attrs)))
     }
 
@@ -2701,7 +2716,7 @@ impl DirOps for OverlayDir {
         Box::pin(async move { self.remove_entry(name, true).await })
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let at = self.new_name(name).await?;
             let created = at.upper.symlink(name, target).await?;
@@ -2717,7 +2732,7 @@ impl DirOps for OverlayDir {
         target: &'a str,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let at = self.new_name(name).await?;
             let created = at.upper.symlink_with_owner(name, target, uid, gid).await?;
@@ -2772,7 +2787,7 @@ impl DirOps for OverlayDir {
         Some(self)
     }
 
-    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+    fn link_node<'a>(&'a self, name: &'a str, node: TcbArc<dyn FileOps>) -> FsFuture<'a, ()> {
         Box::pin(async move {
             // The upper layer knows its own file, not what the overlay shows it
             // as. Copied before anything is locked, as in `link_entry`.
@@ -2792,7 +2807,7 @@ impl DirOps for OverlayDir {
         })
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let upper = self.upper.ensure().await?;
             self.mount.access.modify(upper.as_ref()).await?;
@@ -2813,18 +2828,18 @@ impl DirOps for OverlayDir {
 /// One is shared by every holder of the name ([`UpperDir::file`]), and once it is
 /// copied up by every holder of the copy ([`OverlayMount::copies`]).
 struct OverlayFile {
-    this: Weak<OverlayFile>,
+    this: TcbWeak<OverlayFile>,
     mount: Arc<OverlayMount>,
     /// The directory and name a copy-up puts it at; `None` once that name was
     /// removed, moved or replaced.
-    place: IrqSafeSpinLock<Option<(Arc<UpperDir>, String)>>,
-    lower: Arc<dyn FileOps>,
+    place: IrqSafeSpinLock<Option<(TcbArc<UpperDir>, String)>>,
+    lower: TcbArc<dyn FileOps>,
     /// What the file is told by if its inode is not the metacopy's.
     key: InodeKey,
     /// The upper file that has the metadata, and gets the data when the file
     /// is copied up (`metacopy=on`).
-    metacopy: Option<Arc<dyn FileOps>>,
-    upper_file: IrqSafeSpinLock<Option<Arc<dyn FileOps>>>,
+    metacopy: Option<TcbArc<dyn FileOps>>,
+    upper_file: IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>>,
     /// Held while the file is copied up, and while its name is taken away.
     /// `layout` is never waited for under it.
     copying: Mutex<()>,
@@ -2854,12 +2869,12 @@ impl Drop for OverlayFile {
 impl OverlayFile {
     fn new(
         key: InodeKey,
-        place: (Arc<UpperDir>, String),
-        lower: Arc<dyn FileOps>,
-        metacopy: Option<Arc<dyn FileOps>>,
-    ) -> Arc<Self> {
-        Arc::new_cyclic(|this| Self {
-            this: Weak::clone(this),
+        place: (TcbArc<UpperDir>, String),
+        lower: TcbArc<dyn FileOps>,
+        metacopy: Option<TcbArc<dyn FileOps>>,
+    ) -> TcbArc<Self> {
+        TcbArc::new_cyclic(|this| Self {
+            this: TcbWeak::clone(this),
             mount: Arc::clone(&place.0.mount),
             place: IrqSafeSpinLock::new(Some(place)),
             lower,
@@ -2873,15 +2888,15 @@ impl OverlayFile {
     /// The copy-up is done: `copy` has the data from now on, and a lookup that
     /// finds it finds this file. It knows it first, so that no lookup takes the
     /// copy for another file.
-    fn publish_copy(&self, copy: &Arc<dyn FileOps>) {
+    fn publish_copy(&self, copy: &TcbArc<dyn FileOps>) {
         let key = copy.inode_key();
         // A special file is its driver's, which every open asks anew.
         if key.ino != 0 && copy.stat().mode.file_type == FileType::File {
-            let this = Weak::clone(&self.this);
+            let this = TcbWeak::clone(&self.this);
             self.mount.copies.lock().insert(key, this);
             self.mount.has_copies.store(true, Ordering::Release);
         }
-        *self.upper_file.lock() = Some(Arc::clone(copy));
+        *self.upper_file.lock() = Some(TcbArc::clone(copy));
     }
 
     /// Whether its name was removed before there was a copy (`i_nlink == 0`).
@@ -2889,26 +2904,27 @@ impl OverlayFile {
         self.place.lock().is_none() && self.copied_up().is_none()
     }
 
-    fn copied_up(&self) -> Option<Arc<dyn FileOps>> {
+    fn copied_up(&self) -> Option<TcbArc<dyn FileOps>> {
         self.upper_file.lock().clone()
     }
 
     /// The file that has the data (`ovl_path_realdata`).
-    fn active(&self) -> Arc<dyn FileOps> {
-        self.copied_up().unwrap_or_else(|| Arc::clone(&self.lower))
+    fn active(&self) -> TcbArc<dyn FileOps> {
+        self.copied_up()
+            .unwrap_or_else(|| TcbArc::clone(&self.lower))
     }
 
     /// The file that has the metadata (`ovl_path_real`).
-    fn inode(&self) -> Arc<dyn FileOps> {
+    fn inode(&self) -> TcbArc<dyn FileOps> {
         match &self.metacopy {
-            Some(upper) => Arc::clone(upper),
+            Some(upper) => TcbArc::clone(upper),
             None => self.active(),
         }
     }
 
     /// The upper file of a metacopy that has yet to get its data. Its size and
     /// blocks are those of the data.
-    fn stub(&self) -> Option<&Arc<dyn FileOps>> {
+    fn stub(&self) -> Option<&TcbArc<dyn FileOps>> {
         let stub = self.metacopy.as_ref()?;
         self.copied_up().is_none().then_some(stub)
     }
@@ -2917,13 +2933,13 @@ impl OverlayFile {
     /// `ovl_file_operations` has no `.unlocked_ioctl`, and a filesystem's own
     /// ioctl could change the lower file. LINUX-GAP: a file that is in the
     /// upper layer, or was copied there, takes that layer's.
-    fn ioctl_file(&self) -> Result<Arc<dyn FileOps>, FsError> {
+    fn ioctl_file(&self) -> Result<TcbArc<dyn FileOps>, FsError> {
         if let Some(copy) = self.copied_up() {
             return Ok(copy);
         }
         match self.lower.stat().mode.file_type {
             FileType::File => Err(FsError::Unsupported),
-            _ => Ok(Arc::clone(&self.lower)),
+            _ => Ok(TcbArc::clone(&self.lower)),
         }
     }
 
@@ -2979,7 +2995,7 @@ impl OverlayFile {
         Ok(())
     }
 
-    async fn ensure_copied_up(&self) -> Result<Arc<dyn FileOps>, FsError> {
+    async fn ensure_copied_up(&self) -> Result<TcbArc<dyn FileOps>, FsError> {
         loop {
             if let Some(file) = self.copied_up() {
                 return Ok(file);
@@ -3003,7 +3019,7 @@ impl OverlayFile {
                 self.fill_metacopy(upper).await?;
                 self.publish_copy(upper);
                 self.mount.copied();
-                return Ok(Arc::clone(upper));
+                return Ok(TcbArc::clone(upper));
             }
             // Before anything is made. The owners are read once: a layer may
             // answer otherwise later.
@@ -3048,7 +3064,7 @@ impl OverlayFile {
     /// Give `upper`, which has the metadata alone, the data as well
     /// (`ovl_copy_up_meta_inode_data`). The mark goes last: until then the
     /// lower file has the data, whatever `upper` holds.
-    async fn fill_metacopy(&self, upper: &Arc<dyn FileOps>) -> Result<(), FsError> {
+    async fn fill_metacopy(&self, upper: &TcbArc<dyn FileOps>) -> Result<(), FsError> {
         let opts = &self.mount.opts;
         let mark = overlay_metacopy_xattr_name(opts.userxattr);
         if optional_xattr(upper.as_ref(), mark).await?.is_none() {
@@ -3063,7 +3079,7 @@ impl OverlayFile {
             }
         }
         self.lower_has_data().await?;
-        let upper = self.adopt(Arc::clone(upper))?;
+        let upper = self.adopt(TcbArc::clone(upper))?;
         self.mount.access.read(self.lower.as_ref()).await?;
 
         // Writing may change what the file has already, also when it fails.
@@ -3093,7 +3109,7 @@ impl OverlayFile {
     }
 
     /// Take a file that is in the upper layer already for the copy.
-    fn adopt(&self, existing: Arc<dyn FileOps>) -> Result<Arc<dyn FileOps>, FsError> {
+    fn adopt(&self, existing: TcbArc<dyn FileOps>) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.mount.access.own(existing.owners())?;
         // `may_delete`, which Linux's rename of the copy to this name asks.
         if self.mount.access.is_checked() && existing.inode_flags() & FS_PRIVILEGED_FL != 0 {
@@ -3110,7 +3126,7 @@ impl OverlayFile {
         upper: &dyn DirOps,
         name: &str,
         owners: (u32, u32),
-    ) -> Result<Arc<dyn FileOps>, FsError> {
+    ) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.mount.access.modify(upper).await?;
         if let Some(existing) = probe_file_async(upper, name).await? {
             return self.adopt(existing);
@@ -3133,7 +3149,7 @@ impl OverlayFile {
 
     /// Copy a file whose name is gone, for a holder that still writes to it:
     /// the copy has no name either (`ovl_copy_up_tmpfile`).
-    async fn copy_unnamed(&self, owners: (u32, u32)) -> Result<Arc<dyn FileOps>, FsError> {
+    async fn copy_unnamed(&self, owners: (u32, u32)) -> Result<TcbArc<dyn FileOps>, FsError> {
         let upper = self.mount.upper.as_ref().ok_or(FsError::ReadOnly)?;
         self.mount.access.modify(upper.as_ref()).await?;
         let stat = self.lower.stat();
@@ -3164,7 +3180,11 @@ impl OverlayFile {
     }
 
     /// Create an empty file of the lower one's type.
-    async fn create_in(&self, upper: &dyn DirOps, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    async fn create_in(
+        &self,
+        upper: &dyn DirOps,
+        name: &str,
+    ) -> Result<TcbArc<dyn FileOps>, FsError> {
         let stat = self.lower.stat();
         let created = match stat.mode.file_type {
             FileType::File => return self.mount.make_file(upper, name).await,
@@ -3731,7 +3751,7 @@ impl FileOps for OverlayFile {
     /// read/write path only; it must not retarget faults in a mapping that
     /// already exists, or one VMA would silently mix lower and upper
     /// pages. Linux `ovl_mmap` pins the real file the same way.
-    fn mmap_pinned_file(&self, _own: Arc<dyn FileOps>) -> Arc<dyn FileOps> {
+    fn mmap_pinned_file(&self, _own: TcbArc<dyn FileOps>) -> TcbArc<dyn FileOps> {
         self.active()
     }
 

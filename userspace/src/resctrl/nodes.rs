@@ -14,11 +14,12 @@ use alloc::{
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 pub(super) struct Mount(pub(super) Arc<Policy>);
 impl FsInstance for Mount {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(Node {
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(Node {
             policy: Arc::downgrade(&self.0),
             kind: Kind::Group(0),
         })
@@ -70,7 +71,7 @@ impl Node {
     fn is_dir(&self) -> bool {
         matches!(self.kind, Kind::Group(_) | Kind::Info | Kind::L3)
     }
-    fn child(&self, name: &str) -> Option<Arc<Self>> {
+    fn child(&self, name: &str) -> Option<TcbArc<Self>> {
         let policy = self.policy.upgrade()?;
         let kind = match (self.kind, name) {
             (Kind::Group(token), _) if policy.class(token).is_err() => return None,
@@ -82,7 +83,7 @@ impl Node {
             (Kind::L3, attr) => Kind::Attribute(ATTRS.iter().position(|&a| a == attr)?),
             _ => return None,
         };
-        Some(Arc::new(Self {
+        Some(TcbArc::new(Self {
             policy: self.policy.clone(),
             kind,
         }))
@@ -110,13 +111,13 @@ impl DirOps for Node {
     fn ino(&self) -> u64 {
         self.inode()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        Some(self.child(name)?)
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
+        self.child(name).map(|node| node as TcbArc<dyn FileOps>)
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let node = self.child(name)?;
         if node.is_dir() {
-            Some(node)
+            Some(node as TcbArc<dyn DirOps>)
         } else {
             None
         }
@@ -165,16 +166,16 @@ impl DirOps for Node {
             narf_filesystem::readdir_by_name_hash(self.enumerate(0, usize::MAX), pos, max);
         Box::pin(async move { Ok(entries) })
     }
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             if !matches!(self.kind, Kind::Group(0)) {
                 return Err(FsError::PermissionDenied);
             }
             let token = self.live()?.create(name)?;
-            Ok(Arc::new(Self {
+            Ok(TcbArc::new(Self {
                 policy: self.policy.clone(),
                 kind: Kind::Group(token),
-            }) as Arc<dyn DirOps>)
+            }) as TcbArc<dyn DirOps>)
         })
     }
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
@@ -191,9 +192,9 @@ impl FileOps for Node {
     fn ino(&self) -> u64 {
         self.inode()
     }
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         self.is_dir()
-            .then(|| Arc::new(self.clone()) as Arc<dyn DirOps>)
+            .then(|| TcbArc::new(self.clone()) as TcbArc<dyn DirOps>)
     }
     fn stat(&self) -> Stat {
         let (file_type, perms) = match self.kind {

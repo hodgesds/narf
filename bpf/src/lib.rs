@@ -169,10 +169,10 @@ pub fn register_initcalls() {
     bench::register();
 }
 
-/// Recover a loaded program from an `Arc<dyn FileOps>`'s `as_any`.
+/// Recover a loaded program from an `TcbArc<dyn FileOps>`'s `as_any`.
 ///
 /// Lives here rather than in `narf-userspace` because the concrete fd type is
-/// `narf-bpf`'s: the caller has an `Arc<dyn FileOps>` and no way to name what it
+/// `narf-bpf`'s: the caller has an `TcbArc<dyn FileOps>` and no way to name what it
 /// might downcast to. The same shape `setns(2)` uses to pull a namespace back
 /// out of a file.
 ///

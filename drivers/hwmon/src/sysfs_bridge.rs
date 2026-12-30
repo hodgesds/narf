@@ -120,6 +120,7 @@ use narf_filesystem::FsError;
 
 use crate::registry::HwmonId;
 use crate::HwmonDevice;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Label classification ──────────────────────────────────────────────
 
@@ -244,7 +245,7 @@ pub(crate) fn publish_device(id: HwmonId, dev: Arc<dyn HwmonDevice + Send + Sync
 }
 
 /// The published `hwmon<id>` node, if the bridge made one.
-pub(crate) fn device_kobject(id: HwmonId) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+pub(crate) fn device_kobject(id: HwmonId) -> Option<TcbArc<narf_filesystem::sysfs::Kobject>> {
     narf_filesystem::sysfs::sysfs_root()
         .get_child("class")?
         .get_child("hwmon")?
@@ -265,7 +266,7 @@ pub(crate) fn unpublish_device(id: HwmonId) {
 
 /// Build `/sys/class/hwmon/hwmon<idx>/` for a single device.
 fn populate_one_device(
-    class_hwmon: Arc<narf_filesystem::sysfs::Kobject>,
+    class_hwmon: TcbArc<narf_filesystem::sysfs::Kobject>,
     idx: usize,
     dev: Arc<dyn HwmonDevice + Send + Sync>,
 ) {

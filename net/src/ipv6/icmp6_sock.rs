@@ -20,9 +20,10 @@ extern crate alloc;
 
 use crate::tcb_map::TcbMap;
 use alloc::collections::VecDeque;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -171,7 +172,7 @@ struct Sock {
     /// `raw6_sk(sk)->checksum`: a message with a wrong checksum is not for it.
     checks: bool,
     /// The socket as IPsec knows it, once it has a policy of its own.
-    owner: Option<Weak<dyn XfrmSock>>,
+    owner: Option<TcbWeak<dyn XfrmSock>>,
     readiness: Arc<Readiness>,
 }
 
@@ -351,7 +352,7 @@ pub fn set_checks(id: u32, checks: bool) {
 
 /// The socket has a policy for IPsec of its own from now on (`IPV6_XFRM_POLICY`), which is kept
 /// under `owner`.
-pub fn set_owner(id: u32, owner: Weak<dyn XfrmSock>) {
+pub fn set_owner(id: u32, owner: TcbWeak<dyn XfrmSock>) {
     let sock = SOCKS.lock().get(&id).cloned();
     if let Some(sock) = sock {
         let _before = sock.lock().owner.replace(owner);

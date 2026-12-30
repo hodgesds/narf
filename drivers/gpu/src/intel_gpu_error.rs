@@ -15,6 +15,7 @@
 use alloc::{string::String, sync::Arc};
 use core::fmt::{self, Write};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{
     intel_gpu_engine::{Engine, EngineSet},
@@ -451,7 +452,7 @@ pub(crate) fn show(index: u32) -> String {
         |report| report.text(),
     )
 }
-pub(crate) fn populate_card(index: u32, node: &Arc<narf_filesystem::sysfs::Kobject>) {
+pub(crate) fn populate_card(index: u32, node: &TcbArc<narf_filesystem::sysfs::Kobject>) {
     narf_filesystem::sysfs::kobject_add_attr(node, "error", move || show(index));
     crate::intel_gpu_eu_stall::register_sysctl();
     crate::intel_gpu_oa::populate_card(index, node);

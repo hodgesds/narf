@@ -16,6 +16,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const DEV: &str = "\\_SB.SCAI";
 
@@ -175,7 +176,7 @@ fn smoke_galaxybook_reply_checks() -> TestResult {
         return TestResult::Fail("feature enable without success code");
     }
     // A device without CSFI: no hook, though the probe itself succeeds.
-    let none = Arc::new(Galaxybook::new(fw.clone(), "\\_SB.NONE"));
+    let none = TcbArc::new(Galaxybook::new(fw.clone(), "\\_SB.NONE"));
     if battery_threshold_init(none).is_some() {
         return TestResult::Fail("no hook without a readable threshold");
     }
@@ -189,7 +190,7 @@ kernel_test_in!(
 /// A battery published for the hook smoke, removed again on drop.
 struct TestBattery {
     name: &'static str,
-    kobj: Arc<Kobject>,
+    kobj: TcbArc<Kobject>,
 }
 
 impl TestBattery {

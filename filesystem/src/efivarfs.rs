@@ -35,6 +35,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockError;
 use narf_efi::runtime::{self, EfiStatus, EfiVariableId, EfiVariableInfo, EfiVariableValue};
@@ -288,8 +289,8 @@ impl EfivarFs {
 }
 
 impl FsInstance for EfivarFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(EfivarRoot {
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(EfivarRoot {
             inner: self.inner.clone(),
         })
     }
@@ -357,13 +358,13 @@ impl DirOps for EfivarRoot {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.entry(name).map(|entry| {
-            Arc::new(EfivarFile {
+            TcbArc::new(EfivarFile {
                 inner: self.inner.clone(),
                 entry,
                 opener: None,
-            }) as Arc<dyn FileOps>
+            }) as TcbArc<dyn FileOps>
         })
     }
 
@@ -386,7 +387,7 @@ impl DirOps for EfivarRoot {
         (self.inner.uid, self.inner.gid)
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             if self.inner.read_only {
                 return Err(FsError::ReadOnly);
@@ -404,11 +405,11 @@ impl DirOps for EfivarRoot {
                 entries.insert(key, entry.clone());
                 entry
             };
-            Ok(Arc::new(EfivarFile {
+            Ok(TcbArc::new(EfivarFile {
                 inner: self.inner.clone(),
                 entry,
                 opener: None,
-            }) as Arc<dyn FileOps>)
+            }) as TcbArc<dyn FileOps>)
         })
     }
 
@@ -515,8 +516,8 @@ impl FileOps for EfivarFile {
         &self,
         _flags: u32,
         context: &dyn IoctlContext,
-    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        Ok(Some(Arc::new(Self {
+    ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        Ok(Some(TcbArc::new(Self {
             inner: self.inner.clone(),
             entry: self.entry.clone(),
             opener: context.uid(),

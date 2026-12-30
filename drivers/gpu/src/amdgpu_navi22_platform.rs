@@ -1229,7 +1229,7 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
 pub unsafe fn register_system_pm() {
     narf_power::system_pm::register_async_system_pm(
         "amdgpu-navi22",
-        narf_lib::sync::shared_arc(SystemPm),
+        narf_lib::tcb_arena::TcbArc::new(SystemPm),
     );
 }
 
@@ -4370,7 +4370,7 @@ mod tests {
                 _: &'a crate::amdgpu_vm::VmState,
                 _: &'a Submission,
                 _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-                _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+                _: &'a [narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>],
             ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
                 Box::pin(async { Err(FsError::NoDevice) })
             }

@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_crypto::api::Dir;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
-use narf_lib::sync::{shared_arc, with_shared_alloc};
+use narf_lib::sync::shared_arc;
 use narf_memory::is_shared;
 use narf_scheduler::domain_scope::BuiltinDomainScope;
 
@@ -46,8 +46,8 @@ fn image() -> Vec<u8> {
 /// driver's buffers are.
 struct ImageDisk(Vec<u8>);
 
-fn image_disk() -> Arc<ImageDisk> {
-    with_shared_alloc(|| Arc::new(ImageDisk(image())))
+fn image_disk() -> narf_lib::tcb_arena::TcbArc<ImageDisk> {
+    narf_lib::tcb_arena::TcbArc::new(ImageDisk(image()))
 }
 
 impl BlockDeviceSync for ImageDisk {
@@ -228,7 +228,10 @@ fn smoke_request_is_finished_elsewhere() -> TestResult {
         own: own.clone(),
         made: made.clone(),
     });
-    crate::register_block_device(DISK, shared_arc(RecorderDisk { queue: recorder }));
+    crate::register_block_device(
+        DISK,
+        narf_lib::tcb_arena::TcbArc::new(RecorderDisk { queue: recorder }),
+    );
     __set_policy_for_test(Some(DiskPolicy::All));
     let requests = {
         // A filesystem's worker.
@@ -277,7 +280,7 @@ fn smoke_mapped_table_of_another_domain() -> TestResult {
     };
     let table = {
         let _control = BuiltinDomainScope::enter(DomainId::DRIVER_1);
-        let lookup = |_: &str| -> Result<Arc<TableDevice>, i32> {
+        let lookup = |_: &str| -> Result<narf_lib::tcb_arena::TcbArc<TableDevice>, i32> {
             Ok(TableDevice::new(
                 entry.dev.clone(),
                 entry.name,

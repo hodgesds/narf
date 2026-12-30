@@ -116,6 +116,12 @@ impl PtFlags {
         self.contains(Self::WRITABLE)
     }
 
+    /// The same for a page that `MADV_FREE` gave up: neither used nor written.
+    #[inline]
+    pub(crate) const fn given_up(self) -> Self {
+        Self(self.0 | Self::LAZYFREE.0).without(Self(Self::DIRTY.0 | Self::ACCESSED.0))
+    }
+
     /// Linux `protval_4k_2_large`: convert flags composed for a 4 KiB PTE
     /// into the encoding a 2 MiB / 1 GiB leaf needs, moving the PAT bit from
     /// 7 to 12 so that `map_2mb`/`map_1gb`'s own `HUGE_PAGE` (also bit 7)
@@ -234,7 +240,7 @@ impl PageTableEntry {
     /// This leaf once MADV_FREE gave the page up: neither used nor written.
     #[inline]
     pub(crate) const fn given_up(self) -> Self {
-        Self((self.0 | PtFlags::LAZYFREE.0) & !(PtFlags::DIRTY.0 | PtFlags::ACCESSED.0))
+        Self(PtFlags(self.0).given_up().0)
     }
 
     #[inline]
@@ -242,12 +248,37 @@ impl PageTableEntry {
         self.0 & PtFlags::LAZYFREE.0 != 0
     }
 
+    #[inline]
+    pub(crate) const fn is_soft_clean(self) -> bool {
+        self.0 & PtFlags::SOFT_CLEAN.0 != 0
+    }
+
+    /// As [`mark_soft_clean_4kb`] leaves it (`clear_soft_dirty`).
+    pub(crate) const fn soft_clean(self) -> Self {
+        Self((self.0 | PtFlags::SOFT_CLEAN.0) & !PtFlags::WRITABLE.0)
+    }
+
     /// `pte_dirty`.
     #[inline]
     pub(crate) const fn is_written(self) -> bool {
         self.0 & PtFlags::DIRTY.0 != 0
     }
+
+    /// This leaf for the page once it lies at `phys` (`remove_migration_pte`). What it allows, and
+    /// what is known of its use, stays: one that several mappings have could not be written to
+    /// through this before either.
+    #[inline]
+    pub(crate) const fn moved_to(self, phys: PhysAddr) -> Self {
+        Self::new(phys, self.flags())
+    }
 }
+
+/// Nothing: the instruction caches of x86 see what was written to memory.
+///
+/// # Safety
+/// As on aarch64, though nothing is touched here.
+#[inline]
+pub(crate) unsafe fn before_user_leaf(_virt: VirtAddr, _leaf: PageTableEntry) {}
 
 /// A swap entry stands in a leaf that is not present, all of whose other bits the CPU
 /// ignores. `crate::swap::SwapPte` has the layout.
@@ -1799,15 +1830,15 @@ pub unsafe fn map_4kb_scatter_range(
     result
 }
 
-/// What a leaf that is rewritten for the frame it already maps carries over.
-/// An access bit the hardware sets between this look and the store is lost,
-/// which makes a page look idle or clean in `/proc/<pid>/smaps` once.
+/// What a leaf that is rewritten for the frame it already maps carries over. The caller stores
+/// the new leaf only if this one is still there, as the hardware may set an access bit
+/// meanwhile.
 #[inline]
 fn kept_by_rewrite(old: PageTableEntry, phys: PhysAddr) -> PtFlags {
     if !old.is_present() || old.addr() != phys {
         return PtFlags::EMPTY;
     }
-    let keep = PtFlags::ACCESSED | PtFlags::DIRTY | PtFlags::SOFT_CLEAN;
+    let keep = PtFlags::ACCESSED | PtFlags::DIRTY | PtFlags::SOFT_CLEAN | PtFlags::LAZYFREE;
     PtFlags::from_bits(old.flags().bits() & keep.bits())
 }
 
@@ -1816,7 +1847,7 @@ fn kept_by_rewrite(old: PageTableEntry, phys: PhysAddr) -> PtFlags {
 ///
 /// Existing leaves are replaced in place while the root mutation lock is held.
 /// A leaf that keeps its frame keeps what `pte_modify` keeps on Linux: the
-/// accessed and dirty bits and the soft-dirty state, and with
+/// accessed and dirty bits, the soft-dirty state and the mark of `MADV_FREE`, and with
 /// [`PtFlags::SOFT_CLEAN`] it stays read-only (`can_change_pte_writable`).
 /// The helper performs per-page INVLPG for runs up to 512 pages and one local
 /// non-global flush for larger runs. A caller whose address space can be active
@@ -1955,12 +1986,25 @@ pub unsafe fn rewrite_4kb_scatter_range(
             if !leaf.is_present() {
                 installed(index);
             }
-            let kept = kept_by_rewrite(*leaf, phys);
-            let mut flags = flags | PtFlags::PRESENT | kept;
-            if kept.contains(PtFlags::SOFT_CLEAN) {
-                flags = flags.without(PtFlags::WRITABLE);
-            }
-            *leaf = PageTableEntry::new(phys, flags);
+            let rewritten = |old: u64| {
+                let kept = kept_by_rewrite(PageTableEntry(old), phys);
+                let mut flags = flags | PtFlags::PRESENT | kept;
+                if kept.contains(PtFlags::SOFT_CLEAN) {
+                    flags = flags.without(PtFlags::WRITABLE);
+                }
+                Some(PageTableEntry::new(phys, flags).0)
+            };
+            // As good as `ptep_modify_prot_start`: a store that another CPU makes through the
+            // old leaf is in the bits that are kept, or finds the new one.
+            // SAFETY: a descriptor is an aligned `u64`, borrowed for as long as this takes.
+            let live = unsafe {
+                core::sync::atomic::AtomicU64::from_ptr(core::ptr::from_mut(leaf).cast::<u64>())
+            };
+            let _ = live.fetch_update(
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+                rewritten,
+            );
             debug_assert_eq!(leaf.addr(), phys);
         }
     }
@@ -3328,6 +3372,23 @@ unsafe fn next_table(
     flags: PtFlags,
     refusable: bool,
 ) -> Result<PhysAddr, MapError> {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        next_table_charged(slot, flags, |phys| {
+            crate::kmem::charge_table(phys, refusable)
+        })
+    }
+}
+
+/// [`ensure_next_table`], where `charge` has somebody charged for a new table of a program.
+///
+/// # Safety
+/// As [`ensure_next_table`].
+unsafe fn next_table_charged(
+    slot: &mut PageTableEntry,
+    flags: PtFlags,
+    charge: impl FnOnce(PhysAddr) -> Result<(), crate::reclaim::ReclaimTicket>,
+) -> Result<PhysAddr, MapError> {
     if slot.is_present() {
         if slot.flags().contains(PtFlags::HUGE_PAGE) {
             return Err(MapError::EncounteredHugePage);
@@ -3338,7 +3399,7 @@ unsafe fn next_table(
     let phys = frame.start_address();
     // `GFP_PGTABLE_USER`, but not `GFP_PGTABLE_KERNEL`.
     if flags.contains(PtFlags::USER) {
-        if let Err(ticket) = crate::kmem::charge_table(phys, refusable) {
+        if let Err(ticket) = charge(phys) {
             crate::frame::free_frame(frame);
             return Err(MapError::TableRefused(ticket));
         }
@@ -3352,17 +3413,23 @@ unsafe fn next_table(
 }
 
 /// [`ensure_next_table`] for a table above the leaf of a user page. The x86_64 half of
-/// `crate::leaf`, whose aarch64 half tells user pages by the address.
+/// `crate::leaf`, whose aarch64 half tells user pages by the address. `space` is charged for
+/// a new one if it is there, and else the current task.
 ///
 /// # Safety
 /// As [`ensure_next_table`].
 pub(crate) unsafe fn ensure_user_table(
     slot: &mut PageTableEntry,
     _virt: VirtAddr,
+    space: Option<&crate::KernelCharge>,
 ) -> Result<PhysAddr, MapError> {
     let table_flags = PtFlags::PRESENT | PtFlags::WRITABLE | PtFlags::USER;
     // SAFETY: forwarded.
-    let table = unsafe { ensure_next_table(slot, table_flags)? };
+    let table = unsafe {
+        next_table_charged(slot, table_flags, |phys| {
+            crate::kmem::charge_table_to(space, phys)
+        })?
+    };
     promote_intermediate_flags(slot, table_flags);
     Ok(table)
 }

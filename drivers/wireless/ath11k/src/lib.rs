@@ -24,6 +24,7 @@
 //! gated tests on both architectures; these do not establish RF acceptance.
 
 #![no_std]
+#![feature(arbitrary_self_types)]
 // The built-in driver uses the kernel harness and its fixture features.
 #![cfg(any(not(test), feature = "kernel-test", feature = "module"))]
 #![allow(dead_code)]

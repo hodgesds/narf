@@ -728,8 +728,8 @@ pub const fn cr_reset_value() -> u8 {
 // ── Live driver state ────────────────────────────────────────────────
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
-use alloc::sync::Arc;
 use narf_driver_macros::barrier::dma_wmb;
 #[cfg(target_arch = "x86_64")]
 use narf_driver_runtime::alloc_coherent;
@@ -2226,7 +2226,7 @@ impl Rtl8127Nic {
 /// traffic instead of being dropped by a singleton slot (issue
 /// #1631). The vec never shrinks, so a live controller's cookie
 /// stays valid for the kernel lifetime.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<Rtl8127Nic>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<Rtl8127Nic>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// `SendCtxFn` registered with `narf_net::iface` at probe time. Routes
@@ -2304,6 +2304,18 @@ fn rtl8127_link_sample_with_phy(device: &Rtl8127Nic, status: u8) -> crate::publi
     match access.read_status() {
         Ok(link) => crate::phy::merge_phy_sample(base, link),
         Err(_) => base,
+    }
+}
+
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct Rtl8127Pm(TcbArc<Rtl8127Nic>);
+
+impl narf_power::device_pm::DevicePmOps for Rtl8127Pm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
     }
 }
 
@@ -2386,7 +2398,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         );
     }
 
-    let dev = Arc::new(dev);
+    let dev = TcbArc::new(dev);
 
     // Retain before any ring DMA address reaches the device; the
     // index is this instance's send-path cookie (see `CONTROLLERS`).
@@ -2441,7 +2453,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // There is no detach path to withdraw the entry from yet —
     // the CONTROLLER slot is never drained either, so the entry
     // lives as long as the device does.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        dev.ifname(),
+        TcbArc::new(Rtl8127Pm(dev.clone())),
+    );
 
     let auth = match narf_net::trusted_net_authority() {
         Some(a) => a.derive().ok(),
@@ -2469,7 +2484,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         let name = ctrl.ifname();
         let _ = narf_net::iface::set_device_control(
             name,
-            Arc::new(Rtl8127MtuControl {
+            TcbArc::new(Rtl8127MtuControl {
                 controller: ctrl.clone(),
                 name,
                 wake: Some(crate::wake::WakeFunction::new(cap, device)),
@@ -2492,7 +2507,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     Ok(())
 }
 
-fn spawn_pumps(device: Arc<Rtl8127Nic>, tx_cons: Consumer<Frame, TX_RING_N>) {
+fn spawn_pumps(device: TcbArc<Rtl8127Nic>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // One RX pump per queue; every pump fans into the single
     // mirror producer installed on the NIC by `probe`. Queue 0
     // keeps the link-sample duty; the other pumps drain only.
@@ -2511,8 +2526,8 @@ fn spawn_pumps(device: Arc<Rtl8127Nic>, tx_cons: Consumer<Frame, TX_RING_N>) {
     // `dev_watchdog`: a timer every `watchdog_timeo` (5 s) that
     // queues the reset when a transmit is stuck; it stops with
     // the device.
-    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
-        Arc::downgrade(&device) as _;
+    let weak: narf_lib::tcb_arena::TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> =
+        TcbArc::downgrade(&device) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
     let d2 = device;
     narf_scheduler::spawn(async move {
@@ -2520,7 +2535,7 @@ fn spawn_pumps(device: Arc<Rtl8127Nic>, tx_cons: Consumer<Frame, TX_RING_N>) {
     });
 }
 
-async fn rtl8127_rx_pump(device: Arc<Rtl8127Nic>, queue: usize) {
+async fn rtl8127_rx_pump(device: TcbArc<Rtl8127Nic>, queue: usize) {
     // Carrier refresh (issue #791): the production datapath is polled
     // (the pumps are polled, so the LinkChg bit in the ISR has no
     // consumer), which makes queue 0's pump the family's link
@@ -2608,7 +2623,7 @@ async fn rtl8127_rx_pump(device: Arc<Rtl8127Nic>, queue: usize) {
     }
 }
 
-async fn rtl8127_tx_pump(device: Arc<Rtl8127Nic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn rtl8127_tx_pump(device: TcbArc<Rtl8127Nic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         let _ = device.transmit(frame.payload(), &TxMeta::plain());
     }
@@ -2641,7 +2656,7 @@ pub fn is_probed() -> bool {
 /// The probed controller at `index`, if it exists. The index is the
 /// cookie probe assigned (see `CONTROLLERS`); it is stable for the
 /// kernel lifetime because the vec never shrinks.
-pub fn controller(index: usize) -> Option<Arc<Rtl8127Nic>> {
+pub fn controller(index: usize) -> Option<TcbArc<Rtl8127Nic>> {
     CONTROLLERS.lock().get(index).cloned()
 }
 
@@ -2656,12 +2671,12 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut Rtl8127Nic) -> R
     CONTROLLERS
         .lock()
         .get_mut(index)
-        .map(|a| f(Arc::get_mut(a).expect("Rtl8127Nic static has multiple owners")))
+        .map(|a| f(TcbArc::get_mut(a).expect("Rtl8127Nic static has multiple owners")))
 }
 
 /// One probed port, as the net stack sees it.
 ///
-/// This owns its `Arc<Rtl8127Nic>` rather than looking the controller
+/// This owns its `TcbArc<Rtl8127Nic>` rather than looking the controller
 /// up in a module-level static. That is what makes multiple ports
 /// work: `Interface::rx_ring` / `tx_ring` return references borrowed
 /// from `&self`, so an interface with no storage of its own has to
@@ -2671,7 +2686,7 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut Rtl8127Nic) -> R
 #[derive(Debug)]
 pub struct Rtl8127NicIface {
     /// This port's controller; the rings are borrowed out of it.
-    nic: Arc<Rtl8127Nic>,
+    nic: TcbArc<Rtl8127Nic>,
     /// Pre-publish fallback name, used by [`narf_net::Interface::name`]
     /// before probe publishes the dynamic `eth%d` name.
     name: &'static str,
@@ -2720,7 +2735,7 @@ const EINVAL: i32 = 22;
 /// the same value.
 #[derive(Debug)]
 pub struct Rtl8127MtuControl {
-    controller: Arc<Rtl8127Nic>,
+    controller: TcbArc<Rtl8127Nic>,
     name: &'static str,
     wake: Option<crate::wake::WakeFunction>,
 }

@@ -7,7 +7,6 @@
 //! drivers/cpuidle/sysfs.c.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::of_cpu::FdtBuilder;
@@ -16,6 +15,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_power_core::{executor, IdleHints};
 
 use super::{cpu_states, probe, publish, DtIdleState, InitError};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `psci_power_state_is_valid` in the original format.
 fn valid(state: u32) -> bool {
@@ -152,16 +152,16 @@ fn smoke_psci_idle_dt_states() -> TestResult {
 }
 kernel_test_in!("power/cpuidle_sysfs", smoke_psci_idle_dt_states);
 
-fn show(dir: &Arc<Kobject>, state: usize, attr: &str) -> Option<String> {
+fn show(dir: &TcbArc<Kobject>, state: usize, attr: &str) -> Option<String> {
     dir.get_child(&alloc::format!("state{state}"))?
         .attr_show(attr)
 }
 
-fn shown_u64(dir: &Arc<Kobject>, state: usize, attr: &str) -> Option<u64> {
+fn shown_u64(dir: &TcbArc<Kobject>, state: usize, attr: &str) -> Option<u64> {
     show(dir, state, attr)?.strip_suffix('\n')?.parse().ok()
 }
 
-fn disable(dir: &Arc<Kobject>, state: usize, on: bool) -> bool {
+fn disable(dir: &TcbArc<Kobject>, state: usize, on: bool) -> bool {
     dir.get_child(&alloc::format!("state{state}"))
         .and_then(|k| k.attr_store("disable", if on { b"1" } else { b"0" }))
         == Some(Ok(()))

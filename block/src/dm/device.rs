@@ -10,8 +10,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-
-use narf_lib::sync::shared_arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::blk_crypto::{CryptoProfile, InlineCrypt};
 use crate::disk_policy::DevId;
@@ -23,7 +22,7 @@ use crate::BlockQueue;
 /// device once however many of its targets use it, so the device's holder
 /// count is the number of tables, not of segments.
 pub struct TableDevice {
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     /// Registry name.
     pub name: &'static str,
     /// Linux `dev_t` (huge encoding).
@@ -55,12 +54,12 @@ pub fn devt_text(devt: u64) -> String {
 impl TableDevice {
     /// A handle on the registered device `dev`.
     pub fn new(
-        dev: Arc<dyn BlockDeviceSync>,
+        dev: TcbArc<dyn BlockDeviceSync>,
         name: &'static str,
         devt: u64,
         id: DevId,
-    ) -> Arc<Self> {
-        shared_arc(Self {
+    ) -> TcbArc<Self> {
+        TcbArc::new(Self {
             _opener: dev.open(),
             dev,
             name,

@@ -141,7 +141,7 @@ fn write_u64(arg: usize, v: u64) -> i64 {
 /// an exec the caller did not arrange — which matters here because the fd
 /// is a capability on a namespace.
 fn publish(task: u64, held: HeldNs) -> i64 {
-    let ops: Arc<dyn narf_filesystem::FileOps> = crate::namespaces::NsFd::new(held);
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = crate::namespaces::NsFd::new(held);
     match fd::install(
         task,
         fd::FdEntry {

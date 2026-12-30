@@ -38,9 +38,10 @@ use narf_filesystem::FsError;
 use crate::mem_sleep::MemSleep;
 use crate::suspend_stats::SuspendStep;
 use crate::system::HibernationMode;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Register the files under `power` (`/sys/power`).
-pub fn populate(power: &Arc<Kobject>) {
+pub fn populate(power: &TcbArc<Kobject>) {
     kobject_add_writable_attr(power, "mem_sleep", mem_sleep_show, mem_sleep_store);
     kobject_add_writable_attr(power, "disk", disk_show, disk_store);
     kobject_add_writable_attr(power, "resume", resume_show, resume_store);
@@ -537,7 +538,7 @@ fn hw_sleep_visible() -> bool {
 }
 
 /// `/sys/power/suspend_stats/` (`suspend_attr_group`).
-fn populate_suspend_stats(power: &Arc<Kobject>) {
+fn populate_suspend_stats(power: &TcbArc<Kobject>) {
     use crate::suspend_stats::snapshot;
     let dir = get_or_create_child(power, "suspend_stats");
     kobject_add_attr(&dir, "success", || format!("{}\n", snapshot().success));

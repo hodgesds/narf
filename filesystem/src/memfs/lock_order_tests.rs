@@ -11,6 +11,7 @@ use crate::{DirOps, FsError, FsFuture};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -23,20 +24,20 @@ fn now<T>(mut op: FsFuture<'_, T>) -> Result<T, FsError> {
     }
 }
 
-fn child(dir: &MemDir, name: &str) -> Option<Arc<MemDir>> {
+fn child(dir: &MemDir, name: &str) -> Option<TcbArc<MemDir>> {
     match dir.entries.lock().get(name)? {
-        Entry::Dir(d) => Some(Arc::clone(d)),
+        Entry::Dir(d) => Some(TcbArc::clone(d)),
         _ => None,
     }
 }
 
 /// Two directories of which the second is in the first, as "c", and at a lower
 /// address: what an order by address alone takes the wrong way around.
-fn low_child(root: &MemDir) -> Option<(Arc<MemDir>, Arc<MemDir>)> {
+fn low_child(root: &MemDir) -> Option<(TcbArc<MemDir>, TcbArc<MemDir>)> {
     now(root.mkdir("a")).ok()?;
     now(root.mkdir("b")).ok()?;
     let (a, b) = (child(root, "a")?, child(root, "b")?);
-    let (name, low, high) = if Arc::as_ptr(&a) < Arc::as_ptr(&b) {
+    let (name, low, high) = if TcbArc::as_ptr(&a) < TcbArc::as_ptr(&b) {
         ("a", a, b)
     } else {
         ("b", b, a)
@@ -53,7 +54,7 @@ fn smoke_memfs_locks_the_directory_above_first() -> TestResult {
     let Some((upper, lower)) = low_child(root) else {
         return TestResult::Fail("no directory below one at a higher address");
     };
-    if Arc::as_ptr(&lower) >= Arc::as_ptr(&upper) {
+    if TcbArc::as_ptr(&lower) >= TcbArc::as_ptr(&upper) {
         return TestResult::Fail("the child is not at the lower address");
     }
     // At any depth.
@@ -150,7 +151,7 @@ fn smoke_memfs_rename_against_rmdir_on_two_cpus() -> TestResult {
         wrong: AtomicU32::new(0),
     });
     let theirs = Arc::clone(&peer);
-    let parent = Arc::clone(&upper);
+    let parent = TcbArc::clone(&upper);
     let spec = narf_scheduler::TaskSpec {
         affinity: narf_scheduler::Affinity::pinned(narf_scheduler::CpuId(other as u32)),
         ..narf_scheduler::TaskSpec::kernel_any()

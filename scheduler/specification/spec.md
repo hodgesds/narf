@@ -123,7 +123,10 @@ migration and direct transfer. Executor/trap FRAME entry is separate.
 FRAME-closed pilot dispatch (`frame_close::dispatch_pilot`) runs one
 bounded work unit on a domain-keyed stack with a domain slab grant,
 copy-typed boundary values and enumerated ABI crossings; a contained
-enforcement fault quarantines the domain until reset. Backends that
+enforcement fault quarantines the domain until reset. FRAME is closed
+around the unit alone (`BuiltinDomainScope::run_closed`): the scope and
+the outcome are moved with FRAME open, since a move may call `memcpy`,
+which the compiler reaches through a table in FRAME memory. Backends that
 cannot express closure (PCID, MTE, inactive) refuse explicitly with
 `BackendCannotClose` and run the unit in the ordinary scope.
 

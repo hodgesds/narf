@@ -19,6 +19,7 @@ use crate::scsi_device::{
     self, changes_nothing, command_allowed, command_size, host_status, Refusal, ScsiData, ScsiInfo,
     ScsiResult, ScsiTransport, SenseHeader,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 /// Peripheral device types.
 const DISK: u8 = 0;
@@ -262,10 +263,10 @@ fn smoke_scsi_registry() -> TestResult {
     );
     let transport = unit(0);
     let device = scsi_device::add(info, transport.clone());
-    let known = scsi_device::of_disk("smoke-scsi").is_some_and(|d| Arc::ptr_eq(&d, &device))
+    let known = scsi_device::of_disk("smoke-scsi").is_some_and(|d| TcbArc::ptr_eq(&d, &device))
         && scsi_device::devices()
             .iter()
-            .any(|d| Arc::ptr_eq(d, &device));
+            .any(|d| TcbArc::ptr_eq(d, &device));
 
     // A protected disk takes no write, not even with every privilege.
     let write = [0x2a, 0, 0, 0, 0, 0, 0, 0, 1, 0];

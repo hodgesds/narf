@@ -12,16 +12,16 @@
 //! runs every hook for each function it publishes, and a hook installed
 //! after a populate is run once for every function already published.
 
-use alloc::sync::Arc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{get_root, pci_host_name, pci_slot_name, Kobject};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Extends the kobject of one PCI function. Must be idempotent: every
 /// populate calls it again.
-pub type PciFunctionHook = fn(&Arc<Kobject>, narf_bus::BusDevice);
+pub type PciFunctionHook = fn(&TcbArc<Kobject>, narf_bus::BusDevice);
 
 static HOOKS: IrqSafeSpinLock<TcbVec<PciFunctionHook>> = IrqSafeSpinLock::new(TcbVec::new());
 
@@ -52,7 +52,7 @@ pub fn install_pci_function_hook(hook: PciFunctionHook) {
 }
 
 /// Run every installed hook for `kobj`, the function `device`'s node.
-pub(super) fn run(kobj: &Arc<Kobject>, device: narf_bus::BusDevice) {
+pub(super) fn run(kobj: &TcbArc<Kobject>, device: narf_bus::BusDevice) {
     let hooks = HOOKS.lock().clone();
     for hook in hooks {
         hook(kobj, device);

@@ -38,6 +38,7 @@ use crate::chunk::{ChunkMap, ChunkProfile};
 use crate::format::{self, BtrfsKey, Superblock};
 use crate::inode::InodeItem;
 use crate::out_of_line::boxed;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// Selects which subvolume a `mount -t btrfs` request roots at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1004,7 +1005,7 @@ enum Request {
 #[derive(Debug)]
 pub struct BtrfsVolume<B: BlockDevice> {
     core: Arc<VolCore<B>>,
-    pub self_weak: Weak<BtrfsVolume<B>>,
+    pub self_weak: TcbWeak<BtrfsVolume<B>>,
     view: IrqSafeSpinLock<ViewState>,
     /// This mount was requested read-only. The core may still be writable
     /// through other mounts, as a Linux `ro` bind of a `rw` superblock is.
@@ -2471,7 +2472,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// extents they retain — survive every later write until a fresh
     /// writable mount. A pending tree-log still refuses the flip in
     /// [`Self::make_writable`]: replaying it is a writable mount's work.
-    pub async fn remount_read_write(self: &Arc<Self>) -> Result<(), FsError> {
+    pub async fn remount_read_write(&self) -> Result<(), FsError> {
         let was_read_only = self.core_read_only();
         self.make_writable()?;
         self.view_read_only
@@ -3759,7 +3760,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     // ── Mount ──────────────────────────────────────────────────────
 
     /// Mount with checksum verification enabled.
-    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<TcbArc<Self>, FsError> {
         Self::mount_opts(device, domain, true).await
     }
 
@@ -3769,7 +3770,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     pub async fn mount_devices(
         devices: Vec<Arc<B>>,
         domain: DomainId,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         Self::mount_devices_opts(devices, domain, true).await
     }
 
@@ -3780,7 +3781,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         domain: DomainId,
         verify_checksums: bool,
         subvol: Option<Subvol>,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         let volume = boxed!(Self::mount_opts(device, domain, verify_checksums)).await?;
         if let Some(sel) = subvol {
             boxed!(volume.switch_to_subvol(&sel)).await?;
@@ -3795,7 +3796,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         domain: DomainId,
         verify_checksums: bool,
         subvol: Option<Subvol>,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         let volume = boxed!(Self::mount_devices_opts(devices, domain, verify_checksums)).await?;
         if let Some(sel) = subvol {
             boxed!(volume.switch_to_subvol(&sel)).await?;
@@ -3988,7 +3989,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         device: Arc<B>,
         domain: DomainId,
         verify_checksums: bool,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         boxed!(Self::mount_devices_opts(
             alloc::vec![device],
             domain,
@@ -4003,7 +4004,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         input: Vec<Arc<B>>,
         domain: DomainId,
         verify_checksums: bool,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         boxed!(Self::mount_devices_with(
             input,
             domain,
@@ -4020,7 +4021,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         input: Vec<Arc<B>>,
         domain: DomainId,
         verify_checksums: bool,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         boxed!(Self::mount_devices_with(
             input,
             domain,
@@ -4037,7 +4038,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         input: Vec<Arc<B>>,
         domain: DomainId,
         verify_checksums: bool,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         boxed!(Self::mount_devices_with(
             input,
             domain,
@@ -4439,7 +4440,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         domain: DomainId,
         verify_checksums: bool,
         request: Request,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         let read_only_requested = request != Request::Writable;
         let source_device = input.first().cloned().ok_or(FsError::NotFound)?;
         let mut scanned = Vec::new();
@@ -4685,8 +4686,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     }
 
     /// A fresh mount over `core`, not yet rooted at any subvolume.
-    fn new_view(core: Arc<VolCore<B>>, read_only: bool) -> Arc<Self> {
-        Arc::new_cyclic(|self_weak| BtrfsVolume {
+    fn new_view(core: Arc<VolCore<B>>, read_only: bool) -> TcbArc<Self> {
+        TcbArc::new_cyclic(|self_weak| BtrfsVolume {
             core,
             self_weak: self_weak.clone(),
             view: IrqSafeSpinLock::new(ViewState {
@@ -4703,7 +4704,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// on behalf of whichever mount opened it: committing a batch staged
     /// through another mount, or the commit timer. `id` must be a tracked
     /// subvolume (every batch's tree is).
-    pub(crate) fn view_for_tree(core: &Arc<VolCore<B>>, id: u64) -> Arc<Self> {
+    pub(crate) fn view_for_tree(core: &Arc<VolCore<B>>, id: u64) -> TcbArc<Self> {
         let volume = Self::new_view(core.clone(), false);
         let mut view = volume.view.lock();
         if let Some(live) = core.state.lock().subvols.get_mut(&id) {
@@ -4846,7 +4847,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// read-only request and mount options: writing
     /// `/mnt/home/file` is the same mount, so its options
     /// (compression, discard) and its `ro` bind apply.
-    pub(crate) fn view_for_nested(&self, id: u64) -> Arc<Self> {
+    pub(crate) fn view_for_nested(&self, id: u64) -> TcbArc<Self> {
         let volume = Self::view_for_tree(&self.core, id);
         volume
             .view_read_only
@@ -5214,7 +5215,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     }
 
     /// Start the core's commit timer and orphan reaper once.
-    fn start_commit_timer(self: &Arc<Self>) {
+    fn start_commit_timer(&self) {
         if !self
             .timer_started
             .swap(true, core::sync::atomic::Ordering::AcqRel)
@@ -5237,7 +5238,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         core: &Arc<VolCore<B>>,
         subvol: Option<Subvol>,
         read_only: bool,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         let volume = Self::new_view(core.clone(), read_only);
         if !read_only {
             boxed!(volume.ensure_sharing_checked()).await?;
@@ -5259,7 +5260,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// it in place — and only a new mount replays it, so the
     /// flip then fails with `InvalidData` (EINVAL), as `btrfs_remount_rw`'s
     /// does ("mount required to replay tree-log, cannot remount read-write").
-    pub(crate) fn make_writable(self: &Arc<Self>) -> Result<(), FsError> {
+    pub(crate) fn make_writable(&self) -> Result<(), FsError> {
         if !self.core_read_only() {
             return Ok(());
         }
@@ -5395,7 +5396,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// The closures hold a `Weak`. A strong reference here would make the
     /// sysfs tree own every filesystem ever mounted, and unmount would never
     /// release one; a dead `Weak` simply makes the attribute inert.
-    fn register_sysfs(self: &Arc<Self>) {
+    fn register_sysfs(&self) {
         use narf_filesystem::sysfs::{get_or_create_child, kobject_add_writable_attr, sysfs_root};
         let fsid = self.state.lock().superblock.fsid;
         let dir = {
@@ -5404,8 +5405,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             let btrfs = get_or_create_child(&fs, "btrfs");
             get_or_create_child(&btrfs, &format_fsid(&fsid))
         };
-        let show_ref = Arc::downgrade(self);
-        let store_ref = Arc::downgrade(self);
+        let show_ref = self.self_weak.clone();
+        let store_ref = self.self_weak.clone();
         kobject_add_writable_attr(
             &dir,
             "quota_override",
@@ -5433,12 +5434,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 Ok(())
             },
         );
-        crate::sysfs::register(self, &dir);
+        if let Some(this) = self.self_weak.upgrade() {
+            crate::sysfs::register(&this, &dir);
+        }
     }
 
     /// Walk the chunk tree to complete the logical→physical map, then read the
     /// root tree to find the default FS tree. Requires the b-tree engine.
-    async fn finish_mount(self: &Arc<Self>, request: Request) -> Result<(), FsError> {
+    async fn finish_mount(&self, request: Request) -> Result<(), FsError> {
         let (chunk_root, root_tree, root_level) = {
             let g = self.state.lock();
             (
@@ -5546,7 +5549,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// Root this mount at the top-level tree, cache its root inode, then honour
     /// the on-disk default subvolume. Steps 3–4 of mount, shared with
     /// [`Self::mount_view`].
-    async fn select_default_root(self: &Arc<Self>) -> Result<(), FsError> {
+    async fn select_default_root(&self) -> Result<(), FsError> {
         // A lock-free read of the root tree, which a concurrent commit may
         // re-pack and reuse (see `switch_to_subvol`): retry from the live
         // root tree when that is what failed.
@@ -5566,7 +5569,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         }
     }
 
-    async fn select_default_root_from(self: &Arc<Self>, root_tree: u64) -> Result<(), FsError> {
+    async fn select_default_root_from(&self, root_tree: u64) -> Result<(), FsError> {
         let (fs_root, fs_level, fs_flags) = boxed!(crate::roots::find_root_with_flags(
             self,
             root_tree,

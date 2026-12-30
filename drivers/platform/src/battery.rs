@@ -33,10 +33,10 @@
 //! field layouts.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::eval::evaluate_method;
 use narf_aml::Value;
@@ -276,10 +276,10 @@ pub fn init() {
     // small fixed table is fine.
     const NAMES: &[&str] = &["BAT0", "BAT1", "BAT2", "BAT3"];
     let devices = narf_power::battery::enumerate();
-    let mut bound: Vec<Arc<AcpiBattery>> = Vec::new();
+    let mut bound: Vec<TcbArc<AcpiBattery>> = Vec::new();
     for (i, dev) in devices.into_iter().enumerate() {
         let name: &'static str = NAMES.get(i).copied().unwrap_or("BATX");
-        let bat = Arc::new(AcpiBattery::new(dev.path, name));
+        let bat = TcbArc::new(AcpiBattery::new(dev.path, name));
         // Linux binds the battery only when its first update succeeds
         // (`acpi_battery_add`: `acpi_battery_update_retry`, then
         // `goto fail`). This runs in the synchronous initcall, so the

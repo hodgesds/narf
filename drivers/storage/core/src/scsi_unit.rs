@@ -20,6 +20,7 @@ use narf_lib::id::DomainId;
 
 use crate::scsi_cmd::{DataDir, HostStatus, ScsiCmd, ScsiResult};
 use crate::scsi_disk::{Attachment, Inquiry, ScsiDisk, ScsiHost};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Most bytes one command moves: its buffer is contiguous.
 const MAX_TRANSFER: u32 = 512 * 1024;
@@ -145,7 +146,7 @@ pub(crate) fn info(
 }
 
 /// Register the unit `disk` is, under the name it has as a block device.
-pub(crate) fn add_disk(disk: &Arc<ScsiDisk>, info: ScsiInfo) -> Arc<ScsiDevice> {
+pub(crate) fn add_disk(disk: &Arc<ScsiDisk>, info: ScsiInfo) -> TcbArc<ScsiDevice> {
     let unit = Unit {
         host: Arc::clone(disk.host()),
         target: disk.target(),
@@ -163,7 +164,7 @@ pub fn publish_other(
     lun: u8,
     inquiry: &Inquiry,
     at: &Attachment,
-) -> Arc<ScsiDevice> {
+) -> TcbArc<ScsiDevice> {
     let info = info(&*host, at, target, lun, inquiry);
     let unit = Unit {
         host,

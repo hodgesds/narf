@@ -1457,7 +1457,7 @@ kernel_test_in!("drivers/storage/ata_piix", smoke_ata_piix_model_shutdown);
 
 /// What this driver published, of QEMU's emulated drives only.
 #[cfg(target_arch = "x86_64")]
-fn live(name: &str, model: &str) -> Option<Arc<dyn BlockDeviceSync>> {
+fn live(name: &str, model: &str) -> Option<narf_lib::tcb_arena::TcbArc<dyn BlockDeviceSync>> {
     crate::is_probed().then_some(())?;
     narf_block::block_devices()
         .into_iter()

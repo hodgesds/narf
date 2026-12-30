@@ -32,6 +32,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -82,15 +83,15 @@ fn parse_name(name: &str) -> Option<usize> {
     Some(nr)
 }
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let nr = parse_name(name)?;
     let bus = crate::registry::list().into_iter().nth(nr)?;
-    Some(Arc::new(SpidevNode { bus, nr }))
+    Some(TcbArc::new(SpidevNode { bus, nr }))
 }
 
 /// Test-only: the node devfs would hand out for `name`.
 #[doc(hidden)]
-pub fn __node_for_test(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn __node_for_test(name: &str) -> Option<TcbArc<dyn FileOps>> {
     lookup(name)
 }
 
@@ -139,7 +140,7 @@ impl FileOps for SpidevNode {
     fn ino(&self) -> u64 {
         narf_filesystem::devfs::char_device_inode(SpidevNode::rdev(self))
     }
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !narf_filesystem::caller_capable(CAP_SYS_RAWIO) {
             return Err(FsError::OperationNotPermitted);
         }
@@ -149,7 +150,7 @@ impl FileOps for SpidevNode {
         if crate::client::find_client(self.bus.name(), 0).is_some_and(|c| c.driver().is_some()) {
             return Err(FsError::Busy);
         }
-        Ok(Some(Arc::new(SpidevFile {
+        Ok(Some(TcbArc::new(SpidevFile {
             bus: self.bus.clone(),
             lock: crate::registry::entry(self.bus.name())
                 .map(|(_, lock)| lock)

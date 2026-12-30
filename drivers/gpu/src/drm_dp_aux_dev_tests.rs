@@ -16,8 +16,9 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use super::*;
 use crate::drm_dp_helper::tests::FakeSink;
 use crate::drm_dp_helper::{DP_AUX_NATIVE_READ, DP_AUX_NATIVE_WRITE};
+use narf_lib::tcb_arena::TcbArc;
 
-fn sys(path: &str) -> Option<Arc<Kobject>> {
+fn sys(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = get_root();
     for c in path.trim_start_matches("/sys/").split('/') {
         k = k.get_child(c)?;

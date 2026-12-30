@@ -94,7 +94,7 @@ impl MacsecOffload for Accept {
 
 struct Lower {
     name: String,
-    ctl: Arc<VidLog>,
+    ctl: TcbArc<VidLog>,
 }
 impl Lower {
     /// A lower Ethernet device with a CTAG filter and the given
@@ -104,7 +104,7 @@ impl Lower {
         crate::iface::set_send_info(&name, cookie, info_send);
         crate::iface::set_mtu(&name, 1500);
         crate::iface::set_link_metadata(&name, true, None, None);
-        let ctl = Arc::new(VidLog {
+        let ctl = TcbArc::new(VidLog {
             calls: IrqSafeSpinLock::new(Vec::new()),
             fail: AtomicU32::new(u32::MAX),
         });
@@ -798,7 +798,7 @@ fn smoke_macsec_busy_lower_gets_the_rx_mode_later() -> TestResult {
     let r = (|| {
         crate::iface::set_link_state(&lower.name, true);
         let d = newlink(&lower, LinkData::default()).map_err(|_| "newlink")?;
-        let driver = Arc::new(crate::rx_mode::BusyDriver::default());
+        let driver = TcbArc::new(crate::rx_mode::BusyDriver::default());
         crate::iface::set_device_control(&lower.name, driver.clone());
         // The lower device refused once, and got the mode after that.
         let passed_on =

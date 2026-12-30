@@ -6,6 +6,7 @@
 //! START/STOP_SCHED_SCAN through the generic-netlink entry point.
 use super::*;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{build_replies_with_context, ReplyOptions};
 
 const NAME: &str = "wlan-wops";
@@ -134,7 +135,7 @@ fn with_ifindex(ifindex: u32, rest: &[(u16, &[u8])]) -> Vec<u8> {
 
 fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
     register();
-    let ops = Arc::new(OpsIface {
+    let ops = TcbArc::new(OpsIface {
         base: InterfaceStub {
             name: NAME,
             rx: IrqSafeSpinLock::new(None),
@@ -146,7 +147,7 @@ fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
         sched_stopped: AtomicU32::new(0),
         txpower: AtomicU32::new(0),
     });
-    let iface: Arc<dyn crate::WirelessNetIface> = ops.clone();
+    let iface: TcbArc<dyn crate::WirelessNetIface> = ops.clone();
     narf_net::iface::register(NAME, iface.mac(), |_, _| Ok(()));
     crate::registry::register(iface);
     let Some(ifindex) = narf_net::netlink_route::ifindex_for_name(NAME) else {

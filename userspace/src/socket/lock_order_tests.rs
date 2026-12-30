@@ -11,8 +11,8 @@
 //! all by what a packet asks a TCP socket. What Linux does under one
 //! `lock_sock` lets no other call on the socket in between.
 
-use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_net::tcp::core::{
@@ -205,11 +205,11 @@ fn loopback(domain: u16, port: u16) -> SockAddr {
     }
 }
 
-fn bind(socket: &Arc<SocketFile>, addr: SockAddr) -> SocketOpResult {
+fn bind(socket: &TcbArc<SocketFile>, addr: SockAddr) -> SocketOpResult {
     socket.dispatch_op(SocketOp::Bind { addr })
 }
 
-fn connect(socket: &Arc<SocketFile>, addr: SockAddr) -> SocketOpResult {
+fn connect(socket: &TcbArc<SocketFile>, addr: SockAddr) -> SocketOpResult {
     socket.dispatch_op(SocketOp::Connect { addr })
 }
 
@@ -442,7 +442,7 @@ const REMOTE: [u8; 4] = [10, 211, 7, 2];
 
 /// A TCP socket and a TCB for it, which it does not know of yet.
 struct Connection {
-    socket: Arc<SocketFile>,
+    socket: TcbArc<SocketFile>,
     tcb: u32,
 }
 
@@ -603,7 +603,7 @@ kernel_test_in!("userspace/socket", smoke_tcb_gets_the_stored_option);
 struct Owner {
     proto: Option<u8>,
     /// The socket whose packet asks, and whether its `state` was locked.
-    sender: Arc<SocketFile>,
+    sender: TcbArc<SocketFile>,
     asked: AtomicBool,
     locked: AtomicBool,
 }
@@ -645,7 +645,7 @@ fn smoke_closing_listener_asks_no_tcp_socket_for_a_policy() -> TestResult {
     let nic = narf_net::iface::register("lockrst%d", [2, 0, 0, 0, 0x4c, 1], |_, _| Ok(()));
     let listener = SocketFile::with_protocol(AF_INET, SOCK_STREAM, super::IPPROTO_TCP);
     let owners = [Some(IPPROTO_TCP), None].map(|proto| {
-        Arc::new(Owner {
+        TcbArc::new(Owner {
             proto,
             sender: listener.clone(),
             asked: AtomicBool::new(false),
@@ -664,8 +664,8 @@ fn smoke_closing_listener_asks_no_tcp_socket_for_a_policy() -> TestResult {
         }
         .write(&mut policy);
         for owner in &owners {
-            let sock: Arc<dyn XfrmSock> = owner.clone();
-            let sock: Weak<dyn XfrmSock> = Arc::downgrade(&sock);
+            let sock: TcbArc<dyn XfrmSock> = owner.clone();
+            let sock: TcbWeak<dyn XfrmSock> = TcbArc::downgrade(&sock);
             user_policy(&sock, TCB_NS, AF_INET, IP_XFRM_POLICY, Some(&policy))
                 .map_err(|_| "setup: the policy was refused")?;
         }
@@ -701,9 +701,9 @@ fn smoke_closing_listener_asks_no_tcp_socket_for_a_policy() -> TestResult {
         Ok(())
     })();
     for owner in &owners {
-        let sock: Arc<dyn XfrmSock> = owner.clone();
+        let sock: TcbArc<dyn XfrmSock> = owner.clone();
         let _ = user_policy(
-            &Arc::downgrade(&sock),
+            &TcbArc::downgrade(&sock),
             TCB_NS,
             AF_INET,
             IP_XFRM_POLICY,

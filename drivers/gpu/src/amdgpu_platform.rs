@@ -2827,7 +2827,7 @@ fn serve_clients(graphics: &mut crate::amdgpu_raphael_boot::ColdBoot) {
     // S3 with graphics up (`GraphicsPm`). Replaced by name on a rebuild.
     narf_power::system_pm::register_async_system_pm(
         "amdgpu-raphael-graphics",
-        narf_lib::sync::shared_arc(GraphicsSystemPm),
+        narf_lib::tcb_arena::TcbArc::new(GraphicsSystemPm),
     );
 }
 /// Publish the native Phoenix submitter after fresh preamble/frame proofs.

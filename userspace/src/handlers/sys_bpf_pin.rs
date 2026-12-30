@@ -65,9 +65,9 @@
 //! for a pin made in between.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
-use alloc::sync::Arc;
 
 use crate::perf_event::bpf_link::PerfEventLinkFile;
 use narf_bpf::link::LinkFile;
@@ -179,7 +179,7 @@ fn common_path(attr: &[u8; ATTR_BUF], size: usize, allowed_flags: u32) -> Result
 /// that list — a BTF blob has no pinned representation on Linux either — so it
 /// falls through to the same `EINVAL` as an ordinary file fd.
 // LINUX-GAP: `BPF_OBJ_PIN` of a BTF fd is `EINVAL` on Linux and here.
-fn is_pinnable(ops: &Arc<dyn narf_filesystem::FileOps>) -> bool {
+fn is_pinnable(ops: &TcbArc<dyn narf_filesystem::FileOps>) -> bool {
     let Some(any) = ops.as_any() else {
         return false;
     };
@@ -253,10 +253,10 @@ pub(crate) fn bpf_obj_pin(attr_uptr: u64, size: usize) -> i64 {
     // IS the pin's reference — the object now outlives `close(fd)`. A map's pin
     // is of the map and not of the file, as in Linux: what goes when the file
     // closes, like the elements of a perf event array, must not wait for it.
-    let pinned: Arc<dyn narf_filesystem::FileOps> =
+    let pinned: TcbArc<dyn narf_filesystem::FileOps> =
         match ops.as_any().and_then(|any| any.downcast_ref::<MapFile>()) {
-            Some(file) => Arc::new(MapFile::with_access(file.map(), file.access())),
-            None => Arc::clone(&ops),
+            Some(file) => TcbArc::new(MapFile::with_access(file.map(), file.access())),
+            None => TcbArc::clone(&ops),
         };
     let made = with_bpf_parent(&path, |dir, leaf| {
         // `filename_create` looks the name up before `vfs_mkobj` asks for the
@@ -265,7 +265,7 @@ pub(crate) fn bpf_obj_pin(attr_uptr: u64, size: usize) -> i64 {
             return Err(-EEXIST);
         }
         may_create_in(dir, current_task_id())
-            .map(|()| dir.pin_object(leaf, Arc::clone(&pinned), current_fs_ids()))
+            .map(|()| dir.pin_object(leaf, TcbArc::clone(&pinned), current_fs_ids()))
     });
     match made.and_then(core::convert::identity) {
         Ok(Ok(_pin)) => 0,

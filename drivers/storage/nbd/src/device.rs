@@ -19,6 +19,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::killable::interruptible;
 use narf_filesystem::stream_socket::KeptSocket;
@@ -77,7 +78,7 @@ pub struct Device {
     pub name: &'static str,
     state: IrqSafeSpinLock<DeviceState>,
     /// Held while a set-up is changed or given up. Whoever takes it may wait.
-    config_lock: Mutex<Option<Arc<Disk>>>,
+    config_lock: Mutex<Option<TcbArc<Disk>>>,
 }
 
 impl core::fmt::Debug for Device {
@@ -208,7 +209,7 @@ pub struct Setup {
     pub server_flags: Option<u32>,
     /// Go when disconnected; disconnect when closed.
     pub client_flags: Option<(bool, bool)>,
-    pub sockets: Vec<Arc<dyn FileOps>>,
+    pub sockets: Vec<TcbArc<dyn FileOps>>,
     pub backend: Option<alloc::string::String>,
     pub pid: u32,
 }
@@ -225,7 +226,7 @@ impl core::fmt::Debug for Setup {
 
 /// `nbd_get_socket`: only a stream socket will do. It is ours from here on,
 /// even if the program that gave it ends.
-fn get_socket(config: &Config, file: &Arc<dyn FileOps>) -> Result<Arc<KeptSocket>, FsError> {
+fn get_socket(config: &Config, file: &TcbArc<dyn FileOps>) -> Result<Arc<KeptSocket>, FsError> {
     let socket = KeptSocket::new(file.clone());
     if socket.is_none() {
         config.say("Unsupported socket: should be TCP or UNIX.");
@@ -473,7 +474,7 @@ impl Device {
     fn connect_locked(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         setup: Setup,
     ) -> Result<(), FsError> {
         config.with(|st, _| st.bound = true);
@@ -495,7 +496,7 @@ impl Device {
     fn reconfigure_locked(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         setup: Setup,
     ) -> Result<(), FsError> {
         let (running, backend) = config.read(|st| (st.bound && st.pid != 0, st.backend.clone()));
@@ -530,7 +531,7 @@ impl Device {
     fn apply(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         setup: &Setup,
     ) -> Result<(), FsError> {
         // `nbd_genl_size_set`.
@@ -567,7 +568,7 @@ impl Device {
     fn set_size(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         bytes: u64,
         block_size: u64,
     ) -> Result<(), FsError> {
@@ -593,7 +594,7 @@ impl Device {
     }
 
     /// Publish the disk, or its new size.
-    fn show(self: &Arc<Self>, config: &Arc<Config>, disk: &mut Option<Arc<Disk>>) {
+    fn show(self: &Arc<Self>, config: &Arc<Config>, disk: &mut Option<TcbArc<Disk>>) {
         let (bytes, block_size) = config.read(|st| (st.bytes, st.block_size));
         match disk {
             Some(disk) if disk.block_size() == block_size => {
@@ -628,7 +629,7 @@ impl Device {
     fn start(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         pid: u32,
     ) -> Result<(), FsError> {
         let sessions = config.with(|st, after| {
@@ -708,7 +709,7 @@ impl Device {
 
     /// `nbd_bdev_reset`: the disk has no size any more, unless someone else is
     /// at it.
-    fn reset(&self, disk: &mut Option<Arc<Disk>>) {
+    fn reset(&self, disk: &mut Option<TcbArc<Disk>>) {
         if self.state.lock().opens > 1 {
             return;
         }

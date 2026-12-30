@@ -5,6 +5,7 @@
 //! Real physical client MAC7 and source-owned CTWindow update receipts.
 use super::*;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 impl Hardware {
     pub(in crate::iwlwifi) fn client_receive_host(
         &mut self,
@@ -62,7 +63,7 @@ impl Hardware {
 
     pub(in crate::iwlwifi) fn p2p_client_native(
         &self,
-    ) -> Option<Arc<super::super::p2p_client::Native>> {
+    ) -> Option<TcbArc<super::super::p2p_client::Native>> {
         self.p2p_client.clone()
     }
 
@@ -70,7 +71,7 @@ impl Hardware {
         &mut self,
         plan: super::super::p2p_client::Plan,
         role: narf_net::native_emission::Lifetime,
-    ) -> Result<Arc<super::super::p2p_client::Native>, &'static str> {
+    ) -> Result<TcbArc<super::super::p2p_client::Native>, &'static str> {
         self.source_fence()?.invoke(|| Ok(()))?;
         if self.p2p_client.is_some()
             || self.ap_owner.is_some()

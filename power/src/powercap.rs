@@ -46,6 +46,7 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::FsError;
 
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 use crate::rapl::{
@@ -426,7 +427,7 @@ fn uw_text(v: Option<u64>) -> Result<String, FsError> {
 /// The device side every powercap device shares: an (empty) `uevent`, its
 /// `subsystem` link, and the `/sys/class/powercap/<name>` link to it.
 /// `rel` is its path below `/sys/devices/virtual/powercap`.
-fn add_device(k: &Arc<Kobject>, class: &Kobject, rel: &str) {
+fn add_device(k: &TcbArc<Kobject>, class: &Kobject, rel: &str) {
     kobject_add_uevent_attr(k, String::new());
     let up = "../".repeat(3 + rel.split('/').count());
     k.add_symlink("subsystem", format!("{up}class/powercap"));
@@ -434,7 +435,7 @@ fn add_device(k: &Arc<Kobject>, class: &Kobject, rel: &str) {
 }
 
 /// `powercap_register_zone` for `d` with id `id` under `parent`.
-fn add_zone(parent: &Arc<Kobject>, class: &Kobject, rel: &str, d: Domain) -> Arc<Kobject> {
+fn add_zone(parent: &TcbArc<Kobject>, class: &Kobject, rel: &str, d: Domain) -> TcbArc<Kobject> {
     let id = rel.rsplit('/').next().unwrap_or(rel);
     let k = get_or_create_child(parent, id);
     add_device(&k, class, rel);
@@ -483,7 +484,7 @@ fn add_zone(parent: &Arc<Kobject>, class: &Kobject, rel: &str, d: Domain) -> Arc
 /// Publish the `intel-rapl` control type and its zones under `root` (a
 /// sysfs root), reading MSRs through `read`. False, with nothing
 /// published, when the unit register or the package counter is missing.
-pub fn publish(root: &Arc<Kobject>, defaults: Defaults, read: ReadMsr) -> bool {
+pub fn publish(root: &TcbArc<Kobject>, defaults: Defaults, read: ReadMsr) -> bool {
     let Some(domains) = detect(defaults, read) else {
         return false;
     };

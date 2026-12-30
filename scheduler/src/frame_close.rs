@@ -355,9 +355,8 @@ pub fn dispatch_pilot_hooked(
 }
 
 /// The on-domain-stack half of [`dispatch_pilot`]: arm the fault
-/// guard, enter the gated scope, run the unit, restore. Runs with
-/// transition rights (seeded fresh context) until `enter_gated`
-/// narrows.
+/// guard, enter the gated scope, run the unit, restore. FRAME is
+/// closed around the unit alone (`BuiltinDomainScope::run_closed`).
 fn dispatch_on_domain_stack(
     domain: DomainId,
     gate: FrameCloseGate,
@@ -415,10 +414,12 @@ fn dispatch_on_domain_stack(
             };
         let frame_closed = decision == FrameCloseDecision::Close;
         let unit = guard.run(|| {
-            if let Some(hook) = hook {
-                hook(grant, hook_context);
-            }
-            run_unit(CopyIn::new(work), grant, frame_closed)
+            scope.run_closed(|| {
+                if let Some(hook) = hook {
+                    hook(grant, hook_context);
+                }
+                run_unit(CopyIn::new(work), grant, frame_closed)
+            })
         });
         // Restore outer rights before disarming: on the fault
         // path the trampoline already widened, so the scope drop

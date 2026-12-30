@@ -49,8 +49,8 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_crypto::api::{self, CryptoError, Dir, HashTfm, SkcipherTfm};
 use narf_crypto::md5::Md5;
@@ -1309,7 +1309,7 @@ impl CryptTableInfo {
 pub fn crypt_ctr<D>(
     params: &str,
     len_sectors: u64,
-    lookup: impl FnOnce(&str) -> Result<(Arc<dyn BlockDeviceSync>, D), CtrError>,
+    lookup: impl FnOnce(&str) -> Result<(TcbArc<dyn BlockDeviceSync>, D), CtrError>,
 ) -> Result<(EncryptedBlockDevice, D), CtrError> {
     let argv: Vec<&str> = params.split_ascii_whitespace().collect();
     if argv.len() < 5 {

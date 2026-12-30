@@ -143,6 +143,9 @@ struct Slot {
     /// The scan that was under way when it came. That one leaves it out, "to
     /// let the area settle down a little" (`__ksm_enter`).
     came_during: Option<u64>,
+    /// Its fork family, 0 for none ([`for_each_place`]). It is known here also once the
+    /// address space has ended (`rmap_item->anon_vma`).
+    family: u64,
 }
 
 /// `get_kpfn_nid` and the contents: where a page is in either tree.
@@ -221,7 +224,7 @@ struct State {
 static ZERO_PAGE: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `phys` is the zero page that KSM maps (`is_ksm_zero_pte`).
-pub(crate) fn is_zero_page(phys: PhysAddr) -> bool {
+pub fn is_zero_page(phys: PhysAddr) -> bool {
     let zero = ZERO_PAGE.load(Ordering::Acquire);
     zero != 0 && zero == phys.raw()
 }
@@ -599,12 +602,14 @@ impl State {
         }
     }
 
-    /// `__ksm_enter`, dropping the slots of address spaces that are gone.
+    /// `__ksm_enter`, dropping the slots of address spaces that are gone. Those in which
+    /// ksmd has seen pages are left to it (`__ksm_exit`): a fork may have the pages still,
+    /// and is found by them ([`for_each_place`]).
     fn enter(&mut self, aspace: &Arc<AddressSpace>) {
         let dead: Vec<u64> = self
             .slots
             .iter()
-            .filter(|(_, s)| s.aspace.strong_count() == 0)
+            .filter(|(_, s)| s.items.is_empty() && s.aspace.strong_count() == 0)
             .map(|(&id, _)| id)
             .collect();
         for id in dead {
@@ -614,11 +619,13 @@ impl State {
             self.remove_slot(id);
         }
         let came_during = self.cursor.map(|_| self.seqnr);
-        self.slots.entry(aspace.identity()).or_insert_with(|| Slot {
+        let slot = self.slots.entry(aspace.identity()).or_insert_with(|| Slot {
             aspace: Arc::downgrade(aspace),
             items: BTreeMap::new(),
             came_during,
+            family: 0,
         });
+        slot.family = aspace.fork_family();
     }
 
     /// `should_skip_rmap_item`.
@@ -991,6 +998,46 @@ fn unmerge(aspace: &AddressSpace, lo: u64, hi: u64) -> Result<(), KsmError> {
     Ok(())
 }
 
+/// Where ksmd had the merged page at `phys` when it last came by: the fork family of each
+/// mapping, and the address there (`rmap_walk_ksm`, which goes by the `anon_vma` and the
+/// address of each `rmap_item`). That of an address space which is in no family is left out,
+/// for no other can have the page through it. Nothing if KSM did not merge the page.
+///
+/// With those that have ended since, there can be many more than the page has now. Nothing is
+/// allocated here, and `each` is called without a lock.
+pub(crate) fn for_each_place(phys: PhysAddr, mut each: impl FnMut(u64, u64)) {
+    /// Mappings under one hold of the lock, which keeps interrupts off.
+    const BATCH: usize = 32;
+
+    let Some(id) = ksm_pages::node_of(phys) else {
+        return;
+    };
+    let mut seen = 0;
+    loop {
+        let mut places = [(0u64, 0u64); BATCH];
+        let looked = {
+            let guard = STATE.lock();
+            let node = guard.as_ref().and_then(|st| Some((st, st.nodes.get(&id)?)));
+            let Some((state, node)) = node else {
+                return;
+            };
+            let rest = node.sharers.get(seen..).unwrap_or_default();
+            let part = &rest[..rest.len().min(BATCH)];
+            for (place, &(sid, va)) in places.iter_mut().zip(part) {
+                *place = (state.slots.get(&sid).map_or(0, |slot| slot.family), va);
+            }
+            part.len()
+        };
+        for &(family, va) in places.iter().filter(|(family, _)| *family != 0) {
+            each(family, va);
+        }
+        seen += looked;
+        if looked < BATCH {
+            return;
+        }
+    }
+}
+
 /// Whether `aspace` has a KSM page in `[base, base + len)`. mremap asks before it moves
 /// them, which is to give the range pages of its own ([`unshare_range`],
 /// `prep_move_vma`).
@@ -1103,15 +1150,18 @@ pub(crate) fn vma_flags(aspace: &AddressSpace, perms: RegionPerms) -> RegionPerm
 
 /// `ksm_fork`: a child of a KSM address space is one too, and inherits
 /// `MMF_VM_MERGE_ANY` (`MMF_INIT_LEGACY_MASK`). Its `VM_MERGEABLE` regions
-/// came with the region table.
+/// came with the region table. The two are in one family already
+/// ([`AddressSpace::join_fork_family`]).
 pub fn fork(parent: &AddressSpace, child: &Arc<AddressSpace>) {
     let pid = parent.identity();
     let registered = with_state(|st| {
-        let r = st.slots.contains_key(&pid);
-        if r {
-            st.enter(child);
-        }
-        r
+        let Some(slot) = st.slots.get_mut(&pid) else {
+            return false;
+        };
+        // The parent may have none before its first fork.
+        slot.family = parent.fork_family();
+        st.enter(child);
+        true
     });
     if registered && merge_any(parent) && merge_any_insert(child.identity()) {
         MERGE_ANY_COUNT.fetch_add(1, Ordering::Relaxed);

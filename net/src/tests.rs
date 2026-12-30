@@ -9304,7 +9304,10 @@ kernel_test_in!("net/raw", smoke_raw_packet_frames_carry_the_ingress_ifindex);
 
 // ── AF_PACKET kernel half (`raw_sock`) and classic BPF (`cbpf`) ──────────
 
-fn packet_open(sock_type: u32, proto: u16) -> alloc::sync::Arc<crate::raw_sock::PacketSock> {
+fn packet_open(
+    sock_type: u32,
+    proto: u16,
+) -> narf_lib::tcb_arena::TcbArc<crate::raw_sock::PacketSock> {
     crate::raw_sock::PacketSock::create(0, sock_type, proto.to_be(), 212_992)
 }
 

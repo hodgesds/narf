@@ -6,13 +6,14 @@
 // transports actual native submissions; no fixture signals a fence or creates
 // Ready. This is not physical PCI/Owner/firmware-file/S3 execution coverage.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use crate::intel_gpu_engine::{Engine, EngineSet};
 use crate::intel_gpu_gt_runtime::recovery::{Coordinator, Publication, Worker};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug)]
 struct RecoveryBackend {
-    mailbox: Arc<Mailbox>,
+    mailbox: TcbArc<Mailbox>,
     publication: Arc<Publication>,
     epoch: Arc<AtomicU64>,
     platform: GtPlatform,
@@ -147,14 +148,14 @@ impl Fixture {
         epoch
     }
 
-    fn backend(&self) -> (Arc<RecoveryBackend>, DeviceInfo) {
+    fn backend(&self) -> (TcbArc<RecoveryBackend>, DeviceInfo) {
         let (backend, info, _) = self.registered_backend();
         (backend, info)
     }
 
-    fn registered_backend(&self) -> (Arc<RecoveryBackend>, DeviceInfo, u32) {
+    fn registered_backend(&self) -> (TcbArc<RecoveryBackend>, DeviceInfo, u32) {
         let (platform, engines, _) = self.gt.recovery_identity().unwrap();
-        let mailbox = Arc::new(Mailbox {
+        let mailbox = TcbArc::new(Mailbox {
             status: IrqSafeSpinLock::new(Some(UserStatus {
                 epoch: self.gt.user_epoch().unwrap(),
                 platform,
@@ -163,7 +164,7 @@ impl Fixture {
             })),
             pending: IrqSafeSpinLock::new(Vec::new()),
         });
-        let backend = Arc::new(RecoveryBackend {
+        let backend = TcbArc::new(RecoveryBackend {
             mailbox,
             publication: self.publication.clone(),
             epoch: self.epoch.clone(),
@@ -445,7 +446,7 @@ fn two_card_recovery_isolation() {
         crate::drm_registry::pci_id(second_index),
         Some((0x8086, 0x56a0))
     );
-    assert!(!Arc::ptr_eq(&first_backend, &second_backend));
+    assert!(!TcbArc::ptr_eq(&first_backend, &second_backend));
     let first_file = RenderFile::new();
     let second_file = RenderFile::new();
     let first_user = User::new();

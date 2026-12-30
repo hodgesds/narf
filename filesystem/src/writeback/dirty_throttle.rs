@@ -31,8 +31,8 @@
 //! counters are per-CPU, the per-task state is three atomics and the limits
 //! are recomputed from atomics.
 
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -928,7 +928,7 @@ pub(crate) fn task_account_dirtied(nr: i64) {
 /// since it was last here. While dirty memory is under the freerun ceiling
 /// this only starts background writeback when due; above it the task sleeps
 /// for as long as it takes its device to write what it dirtied.
-async fn balance_dirty_pages(wb: &Arc<BackingDevInfo>, task: &TaskThrottle, pages_dirtied: u64) {
+async fn balance_dirty_pages(wb: &TcbArc<BackingDevInfo>, task: &TaskThrottle, pages_dirtied: u64) {
     loop {
         let mut now = jiffies();
         let mut dtc = Dtc::default();
@@ -1031,7 +1031,7 @@ async fn balance_dirty_pages(wb: &Arc<BackingDevInfo>, task: &TaskThrottle, page
 /// few atomic reads; every `nr_dirtied_pause` pages it checks the dirty
 /// limits, starts background writeback past the background threshold and
 /// makes the caller wait once dirty memory nears the dirty threshold.
-pub async fn balance_dirty_pages_ratelimited(inode: &Arc<WbInode>) {
+pub async fn balance_dirty_pages_ratelimited(inode: &TcbArc<WbInode>) {
     let wb = inode.bdi();
     let task = current_throttle();
     let mut ratelimit = task.nr_dirtied_pause.load(Ordering::Relaxed);

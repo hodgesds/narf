@@ -14,8 +14,9 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 type Job = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// Run each `(cpu, job)` on its CPU and wait for all of them.
@@ -46,7 +47,7 @@ fn run_parallel(jobs: Vec<(u32, Job)>) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn fresh() -> Result<(Arc<WritableSparseDevice>, Vol), &'static str> {
+fn fresh() -> Result<(TcbArc<WritableSparseDevice>, Vol), &'static str> {
     if narf_lib::smp::cpu_count() < 5 {
         return Err("skip");
     }
@@ -218,7 +219,7 @@ fn rename_across() -> Result<(), &'static str> {
             }
         }
     }
-    let mover = |from: Arc<dyn DirOps>, to: Arc<dyn DirOps>, tag: &'static str| -> Job {
+    let mover = |from: TcbArc<dyn DirOps>, to: TcbArc<dyn DirOps>, tag: &'static str| -> Job {
         Box::pin(async move {
             for _ in 0..ROUNDS {
                 for i in 0..FILES {
@@ -479,7 +480,7 @@ fn quota_two_handles() -> Result<(), &'static str> {
     ) {
         return Err("qgroup limit failed");
     }
-    let files: Vec<Arc<dyn FileOps>> = ["q1", "q2"]
+    let files: Vec<TcbArc<dyn FileOps>> = ["q1", "q2"]
         .iter()
         .map(|n| {
             poll_once(root.create(n))
@@ -550,7 +551,7 @@ fn rm_rf_beside_writers() -> Result<(), &'static str> {
     let tree = poll_once(root.mkdir("tree"))
         .and_then(|r| r.ok())
         .ok_or("mkdir failed")?;
-    let mut held: Vec<Arc<dyn FileOps>> = Vec::new();
+    let mut held: Vec<TcbArc<dyn FileOps>> = Vec::new();
     for d in 0..DIRS {
         let dir = poll_once(tree.mkdir(&format!("d{d}")))
             .and_then(|r| r.ok())
@@ -799,7 +800,7 @@ fn lookups_beside_evictions() -> Result<(), &'static str> {
             Ok(())
         })
     };
-    let looker = |dir: Arc<dyn DirOps>, stop: Arc<AtomicU32>| -> Job {
+    let looker = |dir: TcbArc<dyn DirOps>, stop: Arc<AtomicU32>| -> Job {
         Box::pin(async move {
             let mut rounds = 0u32;
             while stop.load(Ordering::Acquire) == 0 || rounds == 0 {

@@ -745,6 +745,13 @@ pub mod compat {
             }
         }
 
+        /// `narf_lib::tcb_arena`: a module has no arena, and what it
+        /// shares stays with its own domain, so these are on the
+        /// module's heap.
+        pub mod tcb_arena {
+            pub use alloc::sync::{Arc as TcbArc, Weak as TcbWeak};
+        }
+
         pub mod mutex {
             pub use narf_module_rt::sync::Mutex;
         }

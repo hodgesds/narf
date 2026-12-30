@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{find_block_device, BlockDeviceSync};
 use narf_block::{BlockOp, BlockRequest, LbaRange, QosHint, SgRequest, SyncBlock};
@@ -63,13 +64,13 @@ struct End {
     keepers: AtomicU32,
 }
 
-fn pair() -> (Arc<End>, Arc<End>) {
+fn pair() -> (TcbArc<End>, TcbArc<End>) {
     let pair = Arc::new(Pair {
         queues: IrqSafeSpinLock::new(Default::default()),
         waiters: [WaitQueue::new(), WaitQueue::new()],
     });
     let end = |side| {
-        Arc::new(End {
+        TcbArc::new(End {
             pair: pair.clone(),
             side,
             keepers: AtomicU32::new(0),
@@ -149,8 +150,8 @@ impl StreamSocket for End {
         self.keepers.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn let_go(&self, file: &Arc<dyn FileOps>) {
-        assert!(core::ptr::addr_eq(Arc::as_ptr(file), self));
+    fn let_go(&self, file: &TcbArc<dyn FileOps>) {
+        assert!(core::ptr::addr_eq(TcbArc::as_ptr(file), self));
         self.keepers.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -251,7 +252,7 @@ impl Server {
     }
 
     /// Serve one connection in a task of its own. Gives the client's end.
-    fn accept(self: &Arc<Self>) -> Arc<End> {
+    fn accept(self: &Arc<Self>) -> TcbArc<End> {
         let (ours, theirs) = pair();
         let server = self.clone();
         narf_scheduler::spawn(async move {
@@ -261,7 +262,7 @@ impl Server {
         theirs
     }
 
-    async fn serve(&self, end: &Arc<End>) -> Result<(), FsError> {
+    async fn serve(&self, end: &TcbArc<End>) -> Result<(), FsError> {
         let mut held = Vec::new();
         loop {
             let request = wire::decode(&get::<REQUEST_LEN>(end).await?).ok_or(FsError::Protocol)?;
@@ -299,7 +300,7 @@ impl Server {
         }
     }
 
-    async fn reply(&self, end: &Arc<End>, request: wire::Request) -> Result<(), FsError> {
+    async fn reply(&self, end: &TcbArc<End>, request: wire::Request) -> Result<(), FsError> {
         let mut out = wire::reply(0, request.cookie).to_vec();
         if request.code == CODE_READ {
             let from = request.from as usize;
@@ -315,7 +316,7 @@ fn id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-async fn receive(end: &Arc<End>, buf: &mut [u8]) -> Result<(), FsError> {
+async fn receive(end: &TcbArc<End>, buf: &mut [u8]) -> Result<(), FsError> {
     let len = buf.len();
     let mut at = |at: usize, f: &mut dyn FnMut(&mut [u8]) -> usize| {
         f(&mut buf[at..]);
@@ -323,13 +324,13 @@ async fn receive(end: &Arc<End>, buf: &mut [u8]) -> Result<(), FsError> {
     recv_exact(&**end, id(), len, &|| false, &mut at).await
 }
 
-async fn get<const N: usize>(end: &Arc<End>) -> Result<[u8; N], FsError> {
+async fn get<const N: usize>(end: &TcbArc<End>) -> Result<[u8; N], FsError> {
     let mut raw = [0; N];
     receive(end, &mut raw).await?;
     Ok(raw)
 }
 
-async fn transmit(end: &Arc<End>, data: &[u8]) -> Result<(), FsError> {
+async fn transmit(end: &TcbArc<End>, data: &[u8]) -> Result<(), FsError> {
     let at = |at: usize, f: &mut dyn FnMut(&[u8]) -> usize| {
         f(&data[at..]);
     };
@@ -340,7 +341,7 @@ async fn transmit(end: &Arc<End>, data: &[u8]) -> Result<(), FsError> {
 
 /// Who calls the ioctls.
 struct Caller {
-    file: Option<Arc<dyn FileOps>>,
+    file: Option<TcbArc<dyn FileOps>>,
     admin: bool,
 }
 
@@ -359,7 +360,7 @@ impl IoctlContext for Caller {
     fn capable(&self, _: u32) -> bool {
         self.admin
     }
-    fn file(&self, _: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn file(&self, _: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.file.clone().ok_or(FsError::BadFd)
     }
     fn process_id(&self) -> u32 {
@@ -367,11 +368,11 @@ impl IoctlContext for Caller {
     }
 }
 
-fn admin(file: Option<Arc<dyn FileOps>>) -> Caller {
+fn admin(file: Option<TcbArc<dyn FileOps>>) -> Caller {
     Caller { file, admin: true }
 }
 
-fn open(name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn open(name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::node::lookup(name)
         .ok_or("no such device")?
         .open_instance_checked(true)
@@ -380,7 +381,12 @@ fn open(name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
         .ok_or("the device does not open")
 }
 
-async fn ioctl(file: &Arc<dyn FileOps>, cmd: u32, arg: u64, who: &Caller) -> Result<u64, FsError> {
+async fn ioctl(
+    file: &TcbArc<dyn FileOps>,
+    cmd: u32,
+    arg: u64,
+    who: &Caller,
+) -> Result<u64, FsError> {
     file.ioctl_user(cmd, arg, who).await
 }
 
@@ -455,9 +461,9 @@ const ALL_FLAGS: u32 = proto::FLAG_HAS_FLAGS
 // ── generic netlink ─────────────────────────────────────────────────────
 
 /// The sockets that a request may name, by descriptor.
-static SOCKETS: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(Vec::new());
+static SOCKETS: IrqSafeSpinLock<Vec<TcbArc<dyn FileOps>>> = IrqSafeSpinLock::new(Vec::new());
 
-fn socket_by_number(fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+fn socket_by_number(fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
     let sockets = SOCKETS.lock();
     sockets.get(fd as usize).cloned().ok_or(FsError::BadFd)
 }
@@ -519,7 +525,7 @@ impl Netlink {
     fn connect(
         &self,
         index: Option<u32>,
-        sockets: &[Arc<End>],
+        sockets: &[TcbArc<End>],
         more: &[(u16, u64)],
     ) -> Result<u32, i32> {
         let mut attrs = socket_list(sockets);
@@ -563,7 +569,7 @@ impl Netlink {
 }
 
 /// `NBD_ATTR_SOCKETS`, naming `sockets`.
-fn socket_list(sockets: &[Arc<End>]) -> Vec<u8> {
+fn socket_list(sockets: &[TcbArc<End>]) -> Vec<u8> {
     let mut list = Vec::new();
     let mut known = SOCKETS.lock();
     for socket in sockets {
@@ -592,7 +598,7 @@ fn basics() -> [(u16, u64); 3] {
     ]
 }
 
-fn disk_of(name: &str) -> Result<Arc<dyn BlockDeviceSync>, &'static str> {
+fn disk_of(name: &str) -> Result<TcbArc<dyn BlockDeviceSync>, &'static str> {
     find_block_device(name).ok_or("the disk is not there")
 }
 
@@ -724,7 +730,7 @@ async fn by_ioctl() -> Checked {
         refused == Err(FsError::InvalidData),
         "a start without a socket",
     )?;
-    let not = admin(Some(Arc::new(NoSocket)));
+    let not = admin(Some(TcbArc::new(NoSocket)));
     let refused = ioctl(&file, SET_SOCK, 3, &not).await;
     check(
         refused == Err(FsError::InvalidData),

@@ -44,6 +44,8 @@ use crate::tcp::sack::SackBlock;
 use crate::tcp::state_machine::TcpState;
 use crate::tcp::tw;
 use crate::tcp::window::receive_window;
+use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 mod comp_sack;
 mod delack;
@@ -3386,7 +3388,6 @@ kernel_test_in!(
 
 use crate::txq::{TxBackpressure, TxQueue, TxQueueGeometry, TxRefusal};
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
 
 /// Makes the ordinary transmit hook refuse, as a device with no descriptor
 /// left does.
@@ -3427,13 +3428,13 @@ type PeerSegment = ([u8; 4], [u8; 4], Vec<u8>);
 /// driver contract: one descriptor per frame, stop below 2 free, wake at 4.
 #[derive(Debug)]
 struct FakeNic {
-    queue: Arc<TxQueue>,
+    queue: TcbArc<TxQueue>,
     ring: IrqSafeSpinLock<FakeRing>,
     /// A connection to resume from inside the next transmit, the way an
     /// acknowledgement processed during the send re-enters the sender.
     reenter: ::core::sync::atomic::AtomicU32,
     /// The queue object after a resize; `queue` is then the stale one.
-    replacement: IrqSafeSpinLock<Option<Arc<TxQueue>>>,
+    replacement: IrqSafeSpinLock<Option<TcbArc<TxQueue>>>,
     /// Frames offered, accepted or not.
     offers: ::core::sync::atomic::AtomicU32,
     /// Answer `Busy` without stopping the queue: a driver breaking the
@@ -3450,8 +3451,8 @@ struct FakeNic {
 }
 
 impl FakeNic {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             queue: TxQueue::new(TxQueueGeometry {
                 ring_len: FAKE_RING_LEN,
                 max_frame_descs: 2,
@@ -3470,14 +3471,14 @@ impl FakeNic {
         FAKE_RING_LEN - 1 - ring.held.len() as u32
     }
     /// The queue object the driver currently uses.
-    fn current(&self) -> Arc<TxQueue> {
+    fn current(&self) -> TcbArc<TxQueue> {
         self.replacement
             .lock()
             .clone()
             .unwrap_or_else(|| self.queue.clone())
     }
     /// `ethtool -G`: a new queue object for the same ring.
-    fn replace_queue(&self) -> Arc<TxQueue> {
+    fn replace_queue(&self) -> TcbArc<TxQueue> {
         let queue = TxQueue::new(TxQueueGeometry {
             ring_len: FAKE_RING_LEN,
             max_frame_descs: 2,
@@ -3572,7 +3573,7 @@ impl TxBackpressure for FakeNic {
     fn tx_queue_count(&self) -> u16 {
         1
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         (q == 0).then(|| self.current())
     }
     fn tx_select_queue(&self, _frame: &[u8]) -> u16 {
@@ -3606,7 +3607,7 @@ fn backpressure_conn(
     name: &'static str,
     local: [u8; 4],
     port: u16,
-) -> (Arc<FakeNic>, u32, [u8; 4]) {
+) -> (TcbArc<FakeNic>, u32, [u8; 4]) {
     CAPTURE_REFUSES.store(false, ::core::sync::atomic::Ordering::SeqCst);
     tcp_core::__reset_for_test();
     route::__reset_for_test();
@@ -4212,7 +4213,7 @@ fn smoke_tx_sender_parks_and_rebinds_when_its_queue_is_replaced() -> TestResult 
     let rebound = __with_tcb(id, |t| {
         t.tx_bind
             .as_ref()
-            .is_some_and(|bind| Arc::ptr_eq(bind.account.queue(), &new_queue))
+            .is_some_and(|bind| TcbArc::ptr_eq(bind.account.queue(), &new_queue))
     });
     if rebound != Some(true) || nic.held().is_empty() {
         return TestResult::Fail("the connection did not bind to the new queue and resume");
@@ -4754,7 +4755,7 @@ fn txpool_neigh_send(frame: crate::Frame, _meta: crate::TxMeta) -> Result<(), ()
 fn smoke_txpool_unresolved_neighbour_returns_pool_buffer() -> TestResult {
     let local = [10, 0, 127, 1];
     let peer = reset("txpool-neigh", local);
-    let pool = Arc::new(narf_io::pool::DmaPool::new(
+    let pool = TcbArc::new(narf_io::pool::DmaPool::new(
         2048,
         narf_lib::id::DomainId::DRIVER_0,
         4,

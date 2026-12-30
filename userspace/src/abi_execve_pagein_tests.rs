@@ -29,6 +29,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PAGE: u64 = 4096;
 /// The fixture segment's virtual address. Page-congruent with its file
@@ -134,10 +135,10 @@ pub(crate) fn build_exec_elf(
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn try_load(image: alloc::vec::Vec<u8>) -> Result<crate::UserProcess, crate::ProcessLoadError> {
     let file_size = image.len() as u64;
-    let ops: Arc<dyn FileOps> = Arc::new(CountingFile(image));
+    let ops: TcbArc<dyn FileOps> = TcbArc::new(CountingFile(image));
     // The real type `execve` hands the loader, not a test stand-in.
     let source = crate::handlers::ExecSource::File {
-        ops: Arc::clone(&ops),
+        ops: TcbArc::clone(&ops),
         size: file_size,
     };
     READ_BYTES.store(0, Ordering::Relaxed);
@@ -652,10 +653,9 @@ fn smoke_execve_fs_interp_not_relocated_nor_slurped() -> TestResult {
     }
     // A memfs ld.so mounted ONLY in the private namespace.
     let interp = build_interp_elf();
-    let fs: Arc<dyn narf_filesystem::FsInstance> = Arc::new(narf_filesystem::MemFs::with_programs(
-        "pxld",
-        &[("ld.so", interp.as_slice())],
-    ));
+    let fs: TcbArc<dyn narf_filesystem::FsInstance> = TcbArc::new(
+        narf_filesystem::MemFs::with_programs("pxld", &[("ld.so", interp.as_slice())]),
+    );
     let auth = narf_filesystem::bootstrap_mount_authority();
     if crate::handlers::current_mount_arc(&auth, "/pxinterp", fs).is_err() {
         return finish(TestResult::Fail("private mount of /pxinterp failed"));
@@ -717,7 +717,7 @@ kernel_test_in!(
     feature = "container"
 ))]
 struct SyncCountDir {
-    files: Arc<dyn narf_filesystem::DirOps>,
+    files: TcbArc<dyn narf_filesystem::DirOps>,
     syncs: core::sync::atomic::AtomicUsize,
 }
 
@@ -736,7 +736,7 @@ impl core::fmt::Debug for SyncCountDir {
     feature = "container"
 ))]
 impl narf_filesystem::DirOps for SyncCountDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.files.lookup(name)
     }
     fn iter<'a>(
@@ -755,7 +755,7 @@ impl narf_filesystem::DirOps for SyncCountDir {
     feature = "container"
 ))]
 struct SyncCountFs {
-    root: Arc<SyncCountDir>,
+    root: TcbArc<SyncCountDir>,
 }
 
 #[cfg(all(
@@ -763,7 +763,7 @@ struct SyncCountFs {
     feature = "container"
 ))]
 impl narf_filesystem::FsInstance for SyncCountFs {
-    fn root(&self) -> Arc<dyn narf_filesystem::DirOps> {
+    fn root(&self) -> TcbArc<dyn narf_filesystem::DirOps> {
         self.root.clone()
     }
     fn name(&self) -> &str {
@@ -809,15 +809,15 @@ fn smoke_execve_fs_interp_segments_hold_the_mount() -> TestResult {
     }
     let interp = build_interp_elf();
     let files = narf_filesystem::MemFs::with_programs("pxld", &[("ld.so", interp.as_slice())]);
-    let fs = Arc::new(SyncCountFs {
-        root: Arc::new(SyncCountDir {
+    let fs = TcbArc::new(SyncCountFs {
+        root: TcbArc::new(SyncCountDir {
             files: narf_filesystem::FsInstance::root(&files),
             syncs: core::sync::atomic::AtomicUsize::new(0),
         }),
     });
     let syncs = || fs.root.syncs.load(Ordering::Acquire);
     let auth = narf_filesystem::bootstrap_mount_authority();
-    let mounted: Arc<dyn narf_filesystem::FsInstance> = fs.clone();
+    let mounted: TcbArc<dyn narf_filesystem::FsInstance> = fs.clone();
     if crate::handlers::current_mount_arc(&auth, "/pxinterp", mounted).is_err() {
         return finish(TestResult::Fail("private mount of /pxinterp failed"));
     }

@@ -5,8 +5,8 @@
 
 //! What the inbound policies say of packets for raw sockets.
 
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -49,11 +49,11 @@ fn policy(family: u16, action: u8) -> Vec<u8> {
 /// with a policy of its own what that lets in.
 fn raw_sockets_go_by_the_inbound_policy() -> TestResult {
     in_ns(0x74, |ns| {
-        let sockets = [(); 2].map(|()| Arc::new(RawSock) as Arc<dyn XfrmSock>);
-        let [plain, own] = sockets.each_ref().map(Arc::downgrade);
+        let sockets = [(); 2].map(|()| TcbArc::new(RawSock) as TcbArc<dyn XfrmSock>);
+        let [plain, own] = sockets.each_ref().map(TcbArc::downgrade);
         let packet = udp4(A, B, b"raw");
-        let to_ipv4 = |sock: &Weak<dyn XfrmSock>| lets_in4(sock, ns, "", &packet);
-        let to_ipv6 = |sock: &Weak<dyn XfrmSock>| {
+        let to_ipv4 = |sock: &TcbWeak<dyn XfrmSock>| lets_in4(sock, ns, "", &packet);
+        let to_ipv6 = |sock: &TcbWeak<dyn XfrmSock>| {
             let packet = Received {
                 net_ns_id: ns,
                 iface: "",

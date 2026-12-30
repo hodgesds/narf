@@ -41,6 +41,7 @@ use crate::sleep::{
     self, WolFilters, RCTL_BAM, RCTL_EN, RCTL_LPE, RCTL_MPE, RCTL_SECRC, RCTL_UPE, REG_CTRL,
     REG_EIMC, REG_IMC, REG_RCTL, REG_RXDCTL0, REG_TCTL, REG_TXDCTL0, TCTL_PSP,
 };
+use alloc::sync::Arc as TcbArc;
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
@@ -857,7 +858,7 @@ impl platform::wake::WakeOnLan for Igb {
 }
 
 /// Probed controllers, for the exit quiesce.
-static CONTROLLERS: platform::Lock<Vec<Arc<Igb>>> = platform::Lock::new(Vec::new());
+static CONTROLLERS: platform::Lock<Vec<TcbArc<Igb>>> = platform::Lock::new(Vec::new());
 
 fn alloc_pages(device: &BusDevice, count: usize) -> Result<Vec<DmaBuffer>, i32> {
     let mut pages = Vec::new();
@@ -924,7 +925,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
             None
         }
     };
-    let igb = Arc::new(Igb {
+    let igb = TcbArc::new(Igb {
         device,
         mmio,
         mac,

@@ -39,6 +39,7 @@ extern crate alloc;
 
 use alloc::string::{String, ToString};
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -432,8 +433,7 @@ use alloc::vec::Vec;
 /// does not resolve, read errors, a poll goes pending, or the bytes are
 /// not valid UTF-8.
 fn read_root_file(name: &str) -> Option<String> {
-    use alloc::sync::Arc;
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
     let f = root.lookup(name)?;
     let mut out: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
@@ -747,8 +747,7 @@ kernel_test_in!("procsys_e2e/global", e2e_global_cmdline_single_line);
 /// back to pid 0, so the target must be the decimal string of `current_pid`.
 fn e2e_global_self_is_symlink_to_pid() -> TestResult {
     use alloc::string::ToString;
-    use alloc::sync::Arc;
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
     let f = match root.lookup("self") {
         Some(f) => f,
         None => return TestResult::Fail("/proc/self did not resolve"),
@@ -778,8 +777,7 @@ kernel_test_in!("procsys_e2e/global", e2e_global_self_is_symlink_to_pid);
 /// `some avg10=... avg60=... avg300=... total=...` shape, a `some` and a
 /// `full` line each, with the system's cpu `full` line zeroed as in Linux.
 fn e2e_global_pressure_psi_shape() -> TestResult {
-    use alloc::sync::Arc;
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
     let dir = match root.lookup_dir("pressure") {
         Some(d) => d,
         None => return TestResult::Fail("/proc/pressure did not resolve as a directory"),
@@ -925,8 +923,7 @@ kernel_test_in!(
 /// symlink, and `pressure` as a directory — the node-type distinctions
 /// `resolve_async` and readdir rely on.
 fn e2e_global_node_types_file_symlink_dir() -> TestResult {
-    use alloc::sync::Arc;
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
 
     let meminfo = match root.lookup("meminfo") {
         Some(f) => f,
@@ -966,8 +963,7 @@ kernel_test_in!("procsys_e2e/global", e2e_global_node_types_file_symlink_dir);
 /// while direct-path reads worked. The async snapshot must agree with
 /// the sync one, entry for entry.
 fn e2e_global_root_enumerate_async_matches_sync() -> TestResult {
-    use alloc::sync::Arc;
-    let root: Arc<dyn DirOps> = Arc::new(ProcRoot);
+    let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
     let sync_entries = root.enumerate(0, 64);
     let async_entries = match poll_once(root.enumerate_async(0, 64)) {
         Some(Ok(entries)) => entries,

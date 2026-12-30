@@ -7,8 +7,8 @@
 //! receipt and completed net-interface identity are independent owners.
 use super::*;
 use crate::mt7921::firmware_transport::{boot_ap, Error};
-use alloc::sync::Weak;
 use core::num::NonZeroU64;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_wireless::ap_control::{ApControlAuthority, ApEventAuthority, ApInterfaceIdentity};
 
 #[derive(Clone, Debug)]
@@ -29,12 +29,12 @@ impl Mt76Iface {
     pub(super) fn reset_ap_registrations(&self) {
         self.ap_host.lock().registrations.clear();
     }
-    fn active_weak(&self) -> Result<Weak<Self>, WirelessError> {
+    fn active_weak(&self) -> Result<TcbWeak<Self>, WirelessError> {
         ACTIVE
             .lock()
             .as_ref()
-            .filter(|active| core::ptr::eq(Arc::as_ptr(active), self))
-            .map(Arc::downgrade)
+            .filter(|active| core::ptr::eq(TcbArc::as_ptr(active), self))
+            .map(TcbArc::downgrade)
             .ok_or(WirelessError::Denied)
     }
     pub(crate) fn ap_request_current(

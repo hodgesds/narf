@@ -8,8 +8,8 @@
 //! reads through the verified paths; `btrfs_dev_replace` copies through
 //! scrub).
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDeviceSync;
 use narf_filesystem::{FsError, FsInstance};
@@ -23,7 +23,7 @@ use super::{
 use crate::format;
 use crate::volume::BtrfsVolume;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 fn read_phys(dev: &WritableSparseDevice, offset: u64, len: usize) -> Vec<u8> {
     let bs = u64::from(dev.lba_size());
@@ -47,7 +47,10 @@ fn corrupt(dev: &WritableSparseDevice, offset: u64, len: usize) {
 }
 
 /// The member whose superblock names `devid`.
-fn member(devices: &[Arc<WritableSparseDevice>], devid: u64) -> Option<Arc<WritableSparseDevice>> {
+fn member(
+    devices: &[TcbArc<WritableSparseDevice>],
+    devid: u64,
+) -> Option<TcbArc<WritableSparseDevice>> {
     devices
         .iter()
         .find(|dev| {
@@ -80,7 +83,7 @@ fn payload_reads_back(vol: &Vol) -> bool {
 /// Every direct copy of `logical` on `devices` holds `want`.
 fn every_copy_is(
     vol: &Vol,
-    devices: &[Arc<WritableSparseDevice>],
+    devices: &[TcbArc<WritableSparseDevice>],
     logical: u64,
     want: &[u8],
 ) -> Result<(), &'static str> {
@@ -120,7 +123,7 @@ fn balance_does_not_propagate() -> Result<(), &'static str> {
     vol.__test_empty_node_cache();
     let third = blank_writable(devices[0].total);
     let third_async =
-        narf_block::SyncBlock::new(third.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(third.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(third_async)), Some(Ok(3))) {
         return Err("adding the third member failed");
     }
@@ -175,7 +178,7 @@ fn replace_does_not_propagate(fixture: &[&[u8]], redundant: bool) -> Result<(), 
     vol.__test_empty_node_cache();
     let replacement = blank_writable(bad.total);
     let replacement_async =
-        narf_block::SyncBlock::new(replacement.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(replacement.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     let replaced = poll_once(vol.replace_device(bad_devid, replacement_async));
     if !redundant {
         return match replaced {
@@ -193,10 +196,10 @@ fn replace_does_not_propagate(fixture: &[&[u8]], redundant: bool) -> Result<(), 
     if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
         return Err("sync after the replace failed");
     }
-    let members: Vec<Arc<WritableSparseDevice>> = devices
+    let members: Vec<TcbArc<WritableSparseDevice>> = devices
         .iter()
         .map(|dev| {
-            if Arc::ptr_eq(dev, &bad) {
+            if TcbArc::ptr_eq(dev, &bad) {
                 replacement.clone()
             } else {
                 dev.clone()

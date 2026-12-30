@@ -8,12 +8,13 @@ use super::super::super::{engines_param, exec as legacy_exec, make_buffers, set_
 use super::*;
 use crate::intel_gpu_engine::EngineSet;
 use narf_filesystem::{DirOps, DrmFence};
+use narf_lib::tcb_arena::TcbArc;
 
 fn registered(
     gt: &mut GuCGt<Window, Arena>,
     w: &Window,
     platform: GtPlatform,
-) -> (Arc<Mailbox>, DeviceInfo, u32) {
+) -> (TcbArc<Mailbox>, DeviceInfo, u32) {
     let (mailbox, facts) = setup(gt, w, platform);
     let card = Arc::new(crate::drm_devfs_bridge::IntelGpuCard::new(
         alloc::string::String::new(),
@@ -113,7 +114,7 @@ fn non_wb_cache_refusal(file: &RenderFile, card: u32, user: &Cpu, handle: u32) {
     assert!(reservations
         .iter()
         .zip(&after)
-        .all(|(a, b)| Arc::ptr_eq(a, b)));
+        .all(|(a, b)| narf_lib::tcb_arena::TcbArc::ptr_eq(a, b)));
     assert_eq!(object.busy(), 0);
 }
 
@@ -555,10 +556,11 @@ fn smoke_i915_xe_shared_wb_reservations_syncobjs_and_private_vm_lifetimes() -> T
         accepted
     };
     let output = core.fence().unwrap();
-    let exact: Arc<dyn DrmFence> = crate::intel_gpu_fence::CompletionFence::as_drm_fence(&legacy);
+    let exact: TcbArc<dyn DrmFence> =
+        crate::intel_gpu_fence::CompletionFence::as_drm_fence(&legacy);
     assert!(crate::drm::syncobj::to_drm_leaves(&output)
         .iter()
-        .any(|f| Arc::ptr_eq(f, &exact)));
+        .any(|f| TcbArc::ptr_eq(f, &exact)));
     assert!(!output.is_signalled());
     // The Xe dependency path sees the same i915 out-fence. Cancelling its
     // waiter must not cancel the already admitted virtual job or its fence.

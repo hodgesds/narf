@@ -19,7 +19,7 @@ use narf_net::tcp::listeners::Choice;
 use super::*;
 
 /// The sockets that a packet may be for, found under the lock of a table.
-pub(super) type Candidates = TcbChunks<Candidate<Arc<SocketFile>>>;
+pub(super) type Candidates = TcbChunks<Candidate<TcbArc<SocketFile>>>;
 
 /// What a socket is in the hash chain of its port.
 #[derive(Debug)]
@@ -79,7 +79,7 @@ impl SocketFile {
     /// on the same address are `beside` it, the newest first. With SO_REUSEPORT
     /// it joins the group of one of them, or has one of its own
     /// (`inet_reuseport_add_sock`, `udp_reuseport_add_sock`).
-    pub(super) fn enter_chain<'a>(&self, mut beside: impl Iterator<Item = &'a Arc<Self>>) {
+    pub(super) fn enter_chain<'a>(&self, mut beside: impl Iterator<Item = &'a TcbArc<Self>>) {
         let sharing = self.sharing_of_group();
         let at_tail = sharing.reuseport && self.domain == AF_INET6;
         self.in_chain
@@ -91,7 +91,7 @@ impl SocketFile {
         let key = self.group_key();
         let cpu = self.options.lock().ext.incoming_cpu;
         let Some(other) = beside.find(|other| {
-            !core::ptr::eq(Arc::as_ptr(other), self) && other.sharing_of_group() == sharing
+            !core::ptr::eq(TcbArc::as_ptr(other), self) && other.sharing_of_group() == sharing
         }) else {
             // `reuseport_alloc`: one that a program was attached to stays.
             let mut own = self.in_chain.group.lock();
@@ -142,11 +142,11 @@ impl SocketFile {
     /// This socket as one that a packet may be for, with what `compute_score`
     /// has for it but SO_INCOMING_CPU, which counts one point.
     pub(super) fn candidate(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         exact: bool,
         score: u32,
         connected: bool,
-    ) -> Candidate<Arc<Self>> {
+    ) -> Candidate<TcbArc<Self>> {
         let options = self.options.lock();
         let here = narf_lib::percpu::current_cpu() as i32;
         Candidate {

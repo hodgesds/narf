@@ -11,6 +11,7 @@
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 // Linux semantic reference (local reference HEAD
 // b90c984d615e8ce2af96f5b1411a962d83fed2ad): kernel/fork.c
@@ -19,7 +20,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 // by is display data.
 #[derive(Clone)]
 pub(crate) struct ExecutableFile {
-    pub ops: Arc<dyn narf_filesystem::FileOps>,
+    pub ops: TcbArc<dyn narf_filesystem::FileOps>,
     pub mount_id: Option<u64>,
     pub mount_root: bool,
     /// `mm->exe_file` is an open file of its own. Its name follows a rename
@@ -290,7 +291,7 @@ mod tests {
                     return Err("clone copied immutable bytes instead of sharing them");
                 }
             }
-            if !Arc::ptr_eq(
+            if !TcbArc::ptr_eq(
                 &inherited
                     .exe_file
                     .as_ref()

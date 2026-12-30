@@ -16,7 +16,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::devfs::{char_device_inode, linux_makedev};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
@@ -194,14 +194,14 @@ impl FileOps for Node {
         char_device_inode(self.0.rdev())
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(RequestFile::new(self.0)))
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::new(RequestFile::new(self.0)))
     }
 }
 
-fn node(name: &str) -> Option<Arc<dyn FileOps>> {
+fn node(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let device = DEVICES.iter().find(|device| device.name == name)?;
-    Some(Arc::new(Node(device)))
+    Some(TcbArc::new(Node(device)))
 }
 
 /// `cpu_latency_qos_init`: the nodes in `/dev` and their class devices.

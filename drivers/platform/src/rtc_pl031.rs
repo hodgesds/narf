@@ -46,10 +46,10 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::rtc_class::{self, errno::ERANGE, RtcHardware};
 use narf_firmware_fdt::{self as fdt, Cells};
@@ -259,7 +259,7 @@ impl RtcHardware for Pl031 {
 static IRQS: AtomicU64 = AtomicU64::new(0);
 /// The bound PL031: kept for the kernel's lifetime (its address is the
 /// interrupt action's cookie).
-static BOUND: IrqSafeSpinLock<Option<Arc<Pl031>>> = IrqSafeSpinLock::new(None);
+static BOUND: IrqSafeSpinLock<Option<TcbArc<Pl031>>> = IrqSafeSpinLock::new(None);
 /// The requested shared line, kept so the action stays installed.
 static LINE: IrqSafeSpinLock<Option<narf_interrupts::shared_intx::SharedLine>> =
     IrqSafeSpinLock::new(None);
@@ -270,14 +270,14 @@ pub fn irq_count() -> u64 {
 }
 
 /// The PL031 bound at boot, if any.
-pub fn bound() -> Option<Arc<Pl031>> {
+pub fn bound() -> Option<TcbArc<Pl031>> {
     BOUND.lock().clone()
 }
 
 /// The interrupt action (`pl031_interrupt`); `cookie` is the bound
 /// device's address.
 fn pl031_interrupt(cookie: u64) -> IrqStatus {
-    // SAFETY: the cookie is the `Arc<Pl031>` that `BOUND` keeps for the
+    // SAFETY: the cookie is the `TcbArc<Pl031>` that `BOUND` keeps for the
     // kernel's lifetime; the action is never freed.
     let dev = unsafe { &*(cookie as *const Pl031) };
     dev.handle_interrupt()
@@ -474,7 +474,7 @@ pub fn probe(node: &Pl031Node) -> Result<(), ProbeError> {
     let Some((intid, level)) = node.irq else {
         return Err(ProbeError::NoIrq);
     };
-    let dev = Arc::new(Pl031::new(io, &node.bus_id));
+    let dev = TcbArc::new(Pl031::new(io, &node.bus_id));
     dev.enable_counter();
     // SAFETY: the GIC is up before the initcalls run, and the INTID is
     // where this node's interrupt resolves.
@@ -488,7 +488,7 @@ pub fn probe(node: &Pl031Node) -> Result<(), ProbeError> {
         )
     }
     .map_err(|e| ProbeError::Irq(e.errno()))?;
-    let cookie = Arc::as_ptr(&dev) as u64;
+    let cookie = TcbArc::as_ptr(&dev) as u64;
     *BOUND.lock() = Some(dev.clone());
     let action = narf_interrupts::IrqAction {
         name: DRIVER_NAME,

@@ -12,6 +12,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FsError, IoctlContext, POLL_ERR, POLL_HUP};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -48,8 +49,8 @@ struct Model {
 struct FakePipe(IrqSafeSpinLock<Model>);
 
 impl FakePipe {
-    fn new() -> Arc<Self> {
-        Arc::new(Self(IrqSafeSpinLock::new(Model::default())))
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self(IrqSafeSpinLock::new(Model::default())))
     }
 
     fn respond(&self, ep: u8, bytes: &[u8]) {
@@ -272,8 +273,8 @@ fn device() -> Arc<UsbDev> {
 
 struct Fx {
     dev: Arc<UsbDev>,
-    pipe: Arc<FakePipe>,
-    file: Arc<UsbfsFile>,
+    pipe: TcbArc<FakePipe>,
+    file: TcbArc<UsbfsFile>,
     mem: Mem,
 }
 
@@ -288,7 +289,7 @@ fn fixture() -> Fx {
     let pipe = FakePipe::new();
     let file = __open_for_test(
         Target::Device(dev.clone()),
-        Some(pipe.clone() as Arc<dyn Pipe>),
+        Some(pipe.clone() as TcbArc<dyn Pipe>),
         true,
     );
     Fx {
@@ -314,7 +315,7 @@ impl Fx {
         run(self.file.ioctl_user(cmd, arg, &self.mem))
     }
 
-    fn ioctl_on(&self, file: &Arc<UsbfsFile>, cmd: u32, arg: u64) -> Result<u64, FsError> {
+    fn ioctl_on(&self, file: &TcbArc<UsbfsFile>, cmd: u32, arg: u64) -> Result<u64, FsError> {
         run(file.ioctl_user(cmd, arg, &self.mem))
     }
 
@@ -324,10 +325,10 @@ impl Fx {
         self.ioctl(cmd, BASE)
     }
 
-    fn open_another(&self) -> Arc<UsbfsFile> {
+    fn open_another(&self) -> TcbArc<UsbfsFile> {
         __open_for_test(
             Target::Device(self.dev.clone()),
-            Some(self.pipe.clone() as Arc<dyn Pipe>),
+            Some(self.pipe.clone() as TcbArc<dyn Pipe>),
             true,
         )
     }
@@ -384,7 +385,7 @@ fn control(fx: &Fx, rt: u8, req: u8, value: u16, index: u16, len: u16) -> Result
 }
 
 /// A `struct usbdevfs_ioctl` at [`ARG`].
-fn sub_ioctl(fx: &Fx, file: &Arc<UsbfsFile>, ifno: i32, code: u32) -> Result<u64, FsError> {
+fn sub_ioctl(fx: &Fx, file: &TcbArc<UsbfsFile>, ifno: i32, code: u32) -> Result<u64, FsError> {
     let mut b = [0u8; 16];
     b[0..4].copy_from_slice(&ifno.to_le_bytes());
     b[4..8].copy_from_slice(&code.to_le_bytes());
@@ -496,7 +497,7 @@ fn smoke_usbfs_readonly_is_eperm() -> TestResult {
     let dev = device();
     let ro = __open_for_test(
         Target::Device(dev),
-        Some(FakePipe::new() as Arc<dyn Pipe>),
+        Some(FakePipe::new() as TcbArc<dyn Pipe>),
         false,
     );
     let mem = Mem::new();
@@ -1232,7 +1233,7 @@ fn smoke_usbfs_root_hub() -> TestResult {
     let file = __open_for_test(Target::RootHub(hub), None, true);
     let other = __open_for_test(Target::RootHub(hub), None, true);
     let mem = Mem::new();
-    let io = |f: &Arc<UsbfsFile>, cmd: u32, arg: u64| run(f.ioctl_user(cmd, arg, &mem));
+    let io = |f: &TcbArc<UsbfsFile>, cmd: u32, arg: u64| run(f.ioctl_user(cmd, arg, &mem));
     let r = (|| {
         let mut buf = [0u8; 18];
         run(file.read(0, &mut buf)).map_err(|_| "read")?;
@@ -1372,7 +1373,7 @@ fn smoke_usbfs_file_crosses_domains() -> TestResult {
         Ok(())
     })();
     let Fx { file, .. } = fx;
-    let shared = Arc::downgrade(&file.0);
+    let shared = TcbArc::downgrade(&file.0);
     {
         let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
         drop(file);

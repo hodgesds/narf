@@ -18,15 +18,15 @@ impl Endpoint for Sink {
 }
 fn smoke_rtw8852b_endpoint_cookie_cannot_alias_a_rebound_generation() -> TestResult {
     let mut pool = Pool::new();
-    let old = Arc::new(Sink(AtomicUsize::new(0)));
-    let other = Arc::new(Sink(AtomicUsize::new(0)));
+    let old = TcbArc::new(Sink(AtomicUsize::new(0)));
+    let other = TcbArc::new(Sink(AtomicUsize::new(0)));
     let retired = pool.insert("first", old.clone()).unwrap();
     let live = pool.insert("second", other.clone()).unwrap();
     if pool.insert("first", other.clone()).is_ok() {
         return TestResult::Fail("duplicate netdev replaced another endpoint");
     }
-    pool.remove(Arc::as_ptr(&old) as *const ());
-    let replacement = Arc::new(Sink(AtomicUsize::new(0)));
+    pool.remove(TcbArc::as_ptr(&old) as *const ());
+    let replacement = TcbArc::new(Sink(AtomicUsize::new(0)));
     let fresh = pool.insert("first", replacement.clone()).unwrap();
     if retired == fresh || pool.get(retired).is_some() {
         return TestResult::Fail("retired send callback aliased a new generation");
@@ -40,7 +40,7 @@ fn smoke_rtw8852b_endpoint_cookie_cannot_alias_a_rebound_generation() -> TestRes
         .send(&[3], narf_net::TxMeta::plain())
         .unwrap();
     // Late cleanup of an old Arc must leave the replacement registered.
-    pool.remove(Arc::as_ptr(&old) as *const ());
+    pool.remove(TcbArc::as_ptr(&old) as *const ());
     if old.0.load(Ordering::Acquire) != 0
         || other.0.load(Ordering::Acquire) != 2
         || replacement.0.load(Ordering::Acquire) != 1

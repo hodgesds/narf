@@ -14,6 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::Poll;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::procfs::sys_net::{
     RMEM_DEFAULT, RMEM_MAX, UNIX_MAX_DGRAM_QLEN, WMEM_DEFAULT, WMEM_MAX,
@@ -43,7 +44,7 @@ fn check(ok: bool, msg: &'static str) -> Result<(), &'static str> {
     ok.then_some(()).ok_or(msg)
 }
 
-fn send(socket: &Arc<SocketFile>, buf: &[u8], addr: Option<SockAddr>) -> Result<u64, SockError> {
+fn send(socket: &TcbArc<SocketFile>, buf: &[u8], addr: Option<SockAddr>) -> Result<u64, SockError> {
     match socket.dispatch_op(SocketOp::Send {
         buf,
         flags: 0,
@@ -55,7 +56,7 @@ fn send(socket: &Arc<SocketFile>, buf: &[u8], addr: Option<SockAddr>) -> Result<
     }
 }
 
-fn receive(socket: &Arc<SocketFile>, buf: &mut [u8]) -> Result<usize, SockError> {
+fn receive(socket: &TcbArc<SocketFile>, buf: &mut [u8]) -> Result<usize, SockError> {
     match socket.dispatch_op(SocketOp::Recv { buf, flags: 0 }) {
         SocketOpResult::Received { n, .. } => Ok(n),
         SocketOpResult::ReceivedTruncated { full_len, .. } => Ok(full_len),
@@ -73,7 +74,11 @@ fn with_sysctl<T>(key: &AtomicU32, value: u32, run: impl FnOnce() -> T) -> T {
 }
 
 /// Send `buf` until there is no room; how often that went well.
-fn fill(socket: &Arc<SocketFile>, buf: &[u8], addr: Option<&SockAddr>) -> Result<usize, SockError> {
+fn fill(
+    socket: &TcbArc<SocketFile>,
+    buf: &[u8],
+    addr: Option<&SockAddr>,
+) -> Result<usize, SockError> {
     for sent in 0..2000 {
         match send(socket, buf, addr.cloned()) {
             Ok(_) => {}
@@ -218,7 +223,7 @@ kernel_test_in!(
 /// A datagram socket with a name, for as long as `run` takes.
 fn with_receiver(
     name: &[u8],
-    run: impl FnOnce(&Arc<SocketFile>, SockAddr) -> Result<(), &'static str>,
+    run: impl FnOnce(&TcbArc<SocketFile>, SockAddr) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let receiver = SocketFile::new(AF_UNIX, SOCK_DGRAM);
     let addr = SockAddr {
@@ -241,9 +246,9 @@ fn with_receiver(
 fn smoke_unix_datagram_sends_without_room_wake_nobody() -> TestResult {
     const QLEN: u32 = 512;
     const MANY: usize = QLEN as usize + 1;
-    let run = |first: &Arc<SocketFile>,
+    let run = |first: &TcbArc<SocketFile>,
                to_first: SockAddr,
-               second: &Arc<SocketFile>,
+               second: &TcbArc<SocketFile>,
                to_second: SockAddr|
      -> Result<(), &'static str> {
         let filler = SocketFile::new(AF_UNIX, SOCK_DGRAM);
@@ -292,7 +297,7 @@ fn smoke_unix_datagram_sends_without_room_wake_nobody() -> TestResult {
             "the wake is lost to one send when another fails",
         )?;
 
-        let shut = |socket: &Arc<SocketFile>, how| {
+        let shut = |socket: &TcbArc<SocketFile>, how| {
             let done = socket.dispatch_op(SocketOp::Shutdown { how });
             matches!(done, SocketOpResult::Ok(0))
         };
@@ -377,11 +382,11 @@ kernel_test_in!(
 /// which bounds its queue from then on. A datagram of the socket it is connected
 /// to does not wait for it (`unix_dgram_sendmsg`, `unix_dgram_poll`).
 fn smoke_unix_datagram_backlog_is_the_sysctl_at_creation() -> TestResult {
-    let connect = |from: &Arc<SocketFile>, to: SockAddr| {
+    let connect = |from: &TcbArc<SocketFile>, to: SockAddr| {
         let done = from.dispatch_op(SocketOp::Connect { addr: to });
         check(matches!(done, SocketOpResult::Ok(0)), "connect failed")
     };
-    let run = |receiver: &Arc<SocketFile>, to: SockAddr| -> Result<(), &'static str> {
+    let run = |receiver: &TcbArc<SocketFile>, to: SockAddr| -> Result<(), &'static str> {
         with_receiver(b"\0narf-test-dgram-backlog-2", |sender, back| {
             connect(sender, to)?;
             UNIX_MAX_DGRAM_QLEN.store(30, Ordering::Relaxed);
@@ -416,7 +421,7 @@ kernel_test_in!(
 /// `net.core.{w,r}mem_default`, or the `tcp_{w,r}mem` ones if it is TCP, and
 /// asks for `net.core.{w,r}mem_max` at most.
 fn smoke_socket_buffers_follow_their_sysctls() -> TestResult {
-    let get = |socket: &Arc<SocketFile>, name| {
+    let get = |socket: &TcbArc<SocketFile>, name| {
         let mut value = [0u8; 4];
         let done = socket.dispatch_op(SocketOp::GetSockOpt {
             level: SOL_SOCKET,
@@ -425,7 +430,7 @@ fn smoke_socket_buffers_follow_their_sysctls() -> TestResult {
         });
         matches!(done, SocketOpResult::OptValue { n: 4 }).then(|| u32::from_ne_bytes(value))
     };
-    let ask = |socket: &Arc<SocketFile>, name| {
+    let ask = |socket: &TcbArc<SocketFile>, name| {
         let _ = socket.dispatch_op(SocketOp::SetSockOpt {
             level: SOL_SOCKET,
             name,
@@ -475,7 +480,7 @@ kernel_test_in!(
 fn smoke_unix_outq_is_what_waits_to_be_received() -> TestResult {
     // The ioctl stores through a user pointer, here to this stack.
     let _kernel_buffers = crate::handlers::kernel_buffers_guard();
-    let outq = |socket: &Arc<SocketFile>| {
+    let outq = |socket: &TcbArc<SocketFile>| {
         let mut value = -1i32;
         let done = socket.ioctl(super::SIOCOUTQ, &mut value as *mut i32 as usize);
         done.ok().map(|_| value as usize)
@@ -511,7 +516,7 @@ fn smoke_unix_outq_is_what_waits_to_be_received() -> TestResult {
             "what a closed receiver discarded is still in SIOCOUTQ",
         )
     };
-    let named = |receiver: &Arc<SocketFile>, to: SockAddr| {
+    let named = |receiver: &TcbArc<SocketFile>, to: SockAddr| {
         let sender = SocketFile::new(AF_UNIX, SOCK_DGRAM);
         check(
             send(&sender, b"abcd", Some(to)).is_ok() && outq(&sender) == Some(SMALL),
@@ -546,7 +551,7 @@ kernel_test_in!(
     smoke_unix_outq_is_what_waits_to_be_received
 );
 
-fn netlink(protocol: u32, rcvbuf: i32) -> Result<Arc<SocketFile>, &'static str> {
+fn netlink(protocol: u32, rcvbuf: i32) -> Result<TcbArc<SocketFile>, &'static str> {
     let socket = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, protocol);
     let set = socket.dispatch_op(SocketOp::SetSockOpt {
         level: SOL_SOCKET,
@@ -796,7 +801,7 @@ fn smoke_netlink_dump_is_made_as_it_is_read() -> TestResult {
     const DATAGRAM: usize = 4352;
     let held = Arc::new(());
     let request = reply(18, 0x301);
-    let begin = |socket: &Arc<SocketFile>, next, end, result| {
+    let begin = |socket: &TcbArc<SocketFile>, next, end, result| {
         let numbers = Numbers {
             next,
             end,
@@ -806,7 +811,7 @@ fn smoke_netlink_dump_is_made_as_it_is_read() -> TestResult {
         let dump = Dump::new(7, alloc::boxed::Box::new(numbers));
         socket.start_netlink_dump(&request, dump, &CurrentTask::new(socket));
     };
-    let next = |socket: &Arc<SocketFile>, room: usize| -> Result<Vec<u8>, SockError> {
+    let next = |socket: &TcbArc<SocketFile>, room: usize| -> Result<Vec<u8>, SockError> {
         let mut buf = vec![0u8; room];
         let len = receive(socket, &mut buf)?;
         buf.truncate(len);

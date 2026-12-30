@@ -9,12 +9,13 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{BarKind, BusDevice, BusDeviceCap, MmioRegion, PcieAddr, PortRegion};
 use narf_capabilities::{Cap, Write};
 use narf_interrupts::SyncHandler;
 use narf_lib::id::DomainId;
-use narf_lib::sync::{shared_arc, SharedRegistryLock};
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::device_pm::DeviceSuspendError;
 use narf_power::pci_intx::Intx;
 use narf_power::system_pm::{
@@ -255,7 +256,7 @@ impl<T: PciCard, C> Cards<T, C> {
     /// The hook runs with interrupts on, since codecs take up to a second to
     /// wake.
     pub fn add(&self, at: PcieAddr, card: Arc<T>, line: Line<C>) {
-        register_async_system_pm(&self.sleeper(at), shared_arc(Sleeper(card.clone())));
+        register_async_system_pm(&self.sleeper(at), TcbArc::new(Sleeper(card.clone())));
         self.bound.lock().push(Bound { at, card, line });
     }
 

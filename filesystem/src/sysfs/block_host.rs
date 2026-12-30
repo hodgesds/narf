@@ -23,9 +23,9 @@
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::scsi::PDT_CD_DVD;
 use narf_block::scsi_device::{self, ScsiInfo};
@@ -330,13 +330,13 @@ pub(super) fn materialize_controllers() {
 }
 
 /// The kobject at `path` below `/sys/devices`, if it exists.
-pub(super) fn lookup(devices: &Arc<Kobject>, path: &str) -> Option<Arc<Kobject>> {
+pub(super) fn lookup(devices: &TcbArc<Kobject>, path: &str) -> Option<TcbArc<Kobject>> {
     path.split('/')
         .try_fold(devices.clone(), |node, part| node.get_child(part))
 }
 
 /// The kobject at `path` below `/sys/devices`, created as needed.
-pub(super) fn ensure(devices: &Arc<Kobject>, path: &str) -> Arc<Kobject> {
+pub(super) fn ensure(devices: &TcbArc<Kobject>, path: &str) -> TcbArc<Kobject> {
     path.split('/').fold(devices.clone(), |node, part| {
         get_or_create_child(&node, part)
     })
@@ -358,18 +358,18 @@ pub(crate) fn rel_link(from: &str, target: &str) -> String {
     out
 }
 
-fn devices_dir() -> Arc<Kobject> {
+fn devices_dir() -> TcbArc<Kobject> {
     get_or_create_child(&get_root(), "devices")
 }
 
 /// A device directory: `uevent` plus a `subsystem` link to `subsystem`
 /// (a `/sys/bus/<bus>` or `/sys/class/<class>` path), when it has one.
 fn device_node(
-    parent: &Arc<Kobject>,
+    parent: &TcbArc<Kobject>,
     name: &str,
     uevent: String,
     subsystem: Option<&str>,
-) -> Arc<Kobject> {
+) -> TcbArc<Kobject> {
     let node = get_or_create_child(parent, name);
     add_writable_uevent(&node, uevent);
     if let Some(subsystem) = subsystem {
@@ -381,11 +381,11 @@ fn device_node(
 /// A class device of `class` named `name` under `parent`, with the
 /// `/sys/class/<class>/<name>` and `device` links (`device_add`).
 fn class_device(
-    parent: &Arc<Kobject>,
+    parent: &TcbArc<Kobject>,
     class: &'static str,
     name: &str,
     uevent: String,
-) -> Arc<Kobject> {
+) -> TcbArc<Kobject> {
     let glue = get_or_create_child(parent, class);
     let node = device_node(&glue, name, uevent, Some(&format!("/sys/class/{class}")));
     node.add_symlink("device", rel_link(&node.path(), &parent.path()));
@@ -395,7 +395,7 @@ fn class_device(
 
 /// A bus device's `/sys/bus/<bus>/devices/<name>` link and, when bound,
 /// its `driver` link and the driver's back-link.
-fn bus_links(node: &Arc<Kobject>, bus: &str, driver: Option<&str>) {
+fn bus_links(node: &TcbArc<Kobject>, bus: &str, driver: Option<&str>) {
     let root = get_root();
     let bus_dir = get_or_create_child(&get_or_create_child(&root, "bus"), bus);
     let devices = get_or_create_child(&bus_dir, "devices");
@@ -585,7 +585,7 @@ pub fn publish_ata_port(pci: PcieAddr, print_id: u32, port_no: u32) -> String {
 
 /// Build the host, target and device directories of a SCSI device, and return
 /// the last one; `None` if it has no parent to be under.
-pub(crate) fn materialize_scsi(info: &ScsiInfo) -> Option<Arc<Kobject>> {
+pub(crate) fn materialize_scsi(info: &ScsiInfo) -> Option<TcbArc<Kobject>> {
     if info.sysfs_parent.is_empty() {
         return None;
     }
@@ -632,7 +632,7 @@ pub(crate) fn materialize_scsi(info: &ScsiInfo) -> Option<Arc<Kobject>> {
 }
 
 /// The directory of a SCSI device, if it is there.
-pub(crate) fn scsi_kobject(info: &ScsiInfo) -> Option<Arc<Kobject>> {
+pub(crate) fn scsi_kobject(info: &ScsiInfo) -> Option<TcbArc<Kobject>> {
     if info.sysfs_parent.is_empty() {
         return None;
     }
@@ -794,7 +794,7 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
     };
     use narf_kernel_test::TestResult;
     let fixture =
-        || -> Arc<dyn narf_block::BlockDeviceSync> { Arc::new(super::block_queue::TopoDisk) };
+        || -> TcbArc<dyn narf_block::BlockDeviceSync> { TcbArc::new(super::block_queue::TopoDisk) };
     let addr = |bus| PcieAddr {
         segment: 0xfffe,
         bus,
@@ -840,7 +840,7 @@ fn smoke_sysfs_block_host_parents() -> narf_kernel_test::TestResult {
     register_partition_device(
         "smoke-nvme247n1p1",
         "smoke-nvme247n1",
-        Arc::new(narf_block::partition::PartitionBlockDevice::new(
+        TcbArc::new(narf_block::partition::PartitionBlockDevice::new(
             fixture(),
             2048,
             4096,

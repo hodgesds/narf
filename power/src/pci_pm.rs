@@ -73,10 +73,11 @@ use narf_bus::pci_state::{PortPower, SavedPciState};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_lib::shared_alloc::SharedAllocScope;
-use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use crate::device_pm::{DevicePmError, DevicePmOps, HibernationFns, PmFn};
+use narf_lib::tcb_arena::TcbWeak;
 
 /// `-EIO`, `-ENODEV`, `-EINVAL`.
 const EIO: i32 = 5;
@@ -498,9 +499,9 @@ pub struct PciDevPm {
     me: Weak<PciDevPm>,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    io: Arc<dyn PciSleepIo>,
-    platform: Option<Arc<dyn PciPlatformWake>>,
-    /// `pm_cap` / `d1_support` / `d2_support`.
+    io: TcbArc<dyn PciSleepIo>,
+    platform: Option<TcbArc<dyn PciPlatformWake>>,
+    /// `pm_cap` / `pme_support` / `d1_support` / `d2_support`.
     caps: Option<Caps>,
     /// `pme_support`; 0 without `pm_cap`.
     pme_support: AtomicU8,
@@ -530,9 +531,9 @@ pub struct PciDevPm {
     runtime_suspended: AtomicBool,
     /// The runtime-PM owner (`dev->power` of a function whose PCI runtime
     /// PM layer is linked, [`crate::runtime_pm_pci::link_pci_dev_pm`]).
-    runtime: IrqSafeSpinLock<Option<Weak<crate::runtime_pm::RuntimePmDevice>>>,
+    runtime: IrqSafeSpinLock<Option<TcbWeak<crate::runtime_pm::RuntimePmDevice>>>,
     /// `pm_request_resume(&dev->dev)` for a PME the poll list found.
-    resume_request: IrqSafeSpinLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    resume_request: IrqSafeSpinLock<Option<TcbArc<dyn Fn() + Send + Sync>>>,
 }
 
 impl fmt::Debug for PciDevPm {
@@ -574,9 +575,9 @@ impl PciDevPm {
 
     fn build(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self> {
         let _shared = SharedAllocScope::enter();
-        let io: Arc<dyn PciSleepIo> = Arc::new(EcamSleepIo::new(cap, device));
+        let io: TcbArc<dyn PciSleepIo> = TcbArc::new(EcamSleepIo::new(cap, device));
         let bridge = narf_bus::pci::bridge_bus_range(&device).is_some();
-        let platform: Arc<dyn PciPlatformWake> =
+        let platform: TcbArc<dyn PciPlatformWake> =
             crate::pci_acpi::DeferredAcpiPciPlatform::new(cap, device);
         Self::with_io(cap, device, io, Some(platform), !bridge)
     }
@@ -587,8 +588,8 @@ impl PciDevPm {
     pub fn with_io(
         cap: Cap<BusDeviceCap, Write>,
         device: BusDevice,
-        io: Arc<dyn PciSleepIo>,
-        platform: Option<Arc<dyn PciPlatformWake>>,
+        io: TcbArc<dyn PciSleepIo>,
+        platform: Option<TcbArc<dyn PciPlatformWake>>,
         power_manageable: bool,
     ) -> Arc<Self> {
         // The transitions, the PME poll, the ACPI notifiers and sysfs use the
@@ -940,7 +941,7 @@ impl PciDevPm {
     }
 
     /// The function's `pm_request_resume` for a PME found by polling.
-    pub fn set_resume_request(&self, request: Option<Arc<dyn Fn() + Send + Sync>>) {
+    pub fn set_resume_request(&self, request: Option<TcbArc<dyn Fn() + Send + Sync>>) {
         if let Some(request) = &request {
             narf_memory::debug_assert_shared(&**request);
         }
@@ -950,15 +951,15 @@ impl PciDevPm {
     /// Link (or unlink) the function's runtime-PM owner: its status is
     /// `pm_runtime_suspended` from now on, and `pm_request_resume` queues
     /// its resume (`RuntimePmDevice::request_resume`).
-    pub fn set_runtime_pm(&self, rpm: Option<&Arc<crate::runtime_pm::RuntimePmDevice>>) {
-        *self.runtime.lock() = rpm.map(Arc::downgrade);
-        let request: Option<Arc<dyn Fn() + Send + Sync>> = rpm.map(|rpm| {
-            let rpm = Arc::downgrade(rpm);
-            shared_arc(move || {
+    pub fn set_runtime_pm(&self, rpm: Option<&TcbArc<crate::runtime_pm::RuntimePmDevice>>) {
+        *self.runtime.lock() = rpm.map(TcbArc::downgrade);
+        let request: Option<TcbArc<dyn Fn() + Send + Sync>> = rpm.map(|rpm| {
+            let rpm = TcbArc::downgrade(rpm);
+            TcbArc::new(move || {
                 if let Some(rpm) = rpm.upgrade() {
                     let _ = rpm.request_resume();
                 }
-            }) as Arc<dyn Fn() + Send + Sync>
+            }) as TcbArc<dyn Fn() + Send + Sync>
         });
         *self.resume_request.lock() = request;
     }
@@ -966,7 +967,7 @@ impl PciDevPm {
     /// `pm_runtime_suspended(&dev->dev)`: the linked runtime-PM owner's
     /// status is `RPM_SUSPENDED`, else what a fixture set.
     pub fn pm_runtime_suspended(&self) -> bool {
-        let rpm = self.runtime.lock().as_ref().and_then(Weak::upgrade);
+        let rpm = self.runtime.lock().as_ref().and_then(TcbWeak::upgrade);
         match rpm {
             Some(rpm) => rpm.status() == crate::runtime_pm::RpmStatus::Suspended,
             None => self.runtime_suspended.load(Ordering::Acquire),
@@ -1820,7 +1821,7 @@ impl PciDevPm {
 /// Linux `pci_bus_type.pm` around one driver's `dev_pm_ops`.
 pub struct PciSystemPm {
     pci: Arc<PciDevPm>,
-    driver: Arc<dyn DevicePmOps>,
+    driver: TcbArc<dyn DevicePmOps>,
     /// The driver prepared in the async phase ([`AsyncPreparedPm`]) and
     /// may have left the function in a low-power state of its own; the
     /// bus layer still owns PME/_DSW and the target D-state, so the
@@ -1837,14 +1838,14 @@ impl fmt::Debug for PciSystemPm {
 }
 
 impl PciSystemPm {
-    pub fn new(pci: Arc<PciDevPm>, driver: Arc<dyn DevicePmOps>) -> Self {
+    pub fn new(pci: Arc<PciDevPm>, driver: TcbArc<dyn DevicePmOps>) -> Self {
         Self {
             pci,
             driver,
             async_prepared: false,
         }
     }
-    pub fn new_async_prepared(pci: Arc<PciDevPm>, driver: Arc<dyn DevicePmOps>) -> Self {
+    pub fn new_async_prepared(pci: Arc<PciDevPm>, driver: TcbArc<dyn DevicePmOps>) -> Self {
         Self {
             pci,
             driver,
@@ -2023,7 +2024,7 @@ pub struct AsyncPreparedPm {
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
     pci: Arc<PciDevPm>,
-    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+    wow_armed: TcbArc<dyn Fn() -> bool + Send + Sync>,
     sync: Option<(PmFn, PmFn, Option<HibernationFns>)>,
     /// This shim attached the wakeup source (a driver that already ran
     /// `device_set_wakeup_enable` itself, iwlwifi's `.set_wakeup`, keeps
@@ -2116,8 +2117,8 @@ pub fn register_async_prepared_pci_pm(
     name: &str,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Arc<PciSystemPm> {
+    wow_armed: TcbArc<dyn Fn() -> bool + Send + Sync>,
+) -> TcbArc<PciSystemPm> {
     register_prepared_pci_pm(name, cap, device, wow_armed, None)
 }
 
@@ -2131,8 +2132,8 @@ pub fn register_sync_pci_pm(
     device: BusDevice,
     suspend: PmFn,
     resume: PmFn,
-    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Arc<PciSystemPm> {
+    wow_armed: TcbArc<dyn Fn() -> bool + Send + Sync>,
+) -> TcbArc<PciSystemPm> {
     register_prepared_pci_pm(name, cap, device, wow_armed, Some((suspend, resume, None)))
 }
 
@@ -2148,8 +2149,8 @@ pub fn register_sync_pci_pm_hibernation(
     suspend: PmFn,
     resume: PmFn,
     hibernation: HibernationFns,
-    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Arc<PciSystemPm> {
+    wow_armed: TcbArc<dyn Fn() -> bool + Send + Sync>,
+) -> TcbArc<PciSystemPm> {
     register_prepared_pci_pm(
         name,
         cap,
@@ -2163,12 +2164,12 @@ fn register_prepared_pci_pm(
     name: &str,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+    wow_armed: TcbArc<dyn Fn() -> bool + Send + Sync>,
     sync: Option<(PmFn, PmFn, Option<HibernationFns>)>,
-) -> Arc<PciSystemPm> {
+) -> TcbArc<PciSystemPm> {
     let pci = PciDevPm::new(cap, device);
     // The fan-out holds and calls them under its own rights.
-    let shim = shared_arc(AsyncPreparedPm {
+    let shim = TcbArc::new(AsyncPreparedPm {
         cap,
         device,
         pci: pci.clone(),
@@ -2176,7 +2177,7 @@ fn register_prepared_pci_pm(
         sync,
         wake_owned: AtomicBool::new(false),
     });
-    let layer = shared_arc(PciSystemPm::new_async_prepared(pci, shim));
+    let layer = TcbArc::new(PciSystemPm::new_async_prepared(pci, shim));
     crate::device_pm::register_device_pm_ops(name, layer.clone());
     layer
 }
@@ -2187,9 +2188,9 @@ fn register_prepared_pci_pm(
 pub fn register_pci_driver_pm(
     name: &str,
     pci: Arc<PciDevPm>,
-    driver: Arc<dyn DevicePmOps>,
-) -> Arc<PciSystemPm> {
-    let layer = shared_arc(PciSystemPm::new(pci, driver));
+    driver: TcbArc<dyn DevicePmOps>,
+) -> TcbArc<PciSystemPm> {
+    let layer = TcbArc::new(PciSystemPm::new(pci, driver));
     crate::device_pm::register_device_pm_ops(name, layer.clone());
     layer
 }

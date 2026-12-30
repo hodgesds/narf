@@ -24,6 +24,7 @@ use narf_lib::id::DomainId;
 use narf_net::txq::{TxRefusal, TxSkbInfo};
 
 use crate::kabi_data::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The kernel's id: the call gate calls its callbacks straight through.
 const OWNER: u64 = 0;
@@ -232,7 +233,7 @@ fn smoke_kabi_data_owned_frames_cross_and_come_back() -> TestResult {
         bp.tx_uses_picked_queue(),
         bp.tx_queue(0)
             .zip(owner_txq(OWNER, txq))
-            .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)),
+            .is_some_and(|(a, b)| TcbArc::ptr_eq(&a, &b)),
         bp.tx_queue(1).is_none(),
         bp.tx_select_queue_skb(
             &[1, 2, 3],

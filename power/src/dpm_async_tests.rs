@@ -8,6 +8,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::device_link::{self, DL_FLAG_STATELESS};
 use narf_bus::BusAddr;
@@ -120,7 +121,7 @@ impl Drop for Restore {
 fn register(log: &Log, name: &'static str, fail_suspend: bool) {
     register_device_pm_ops(
         name,
-        Arc::new(Dev {
+        TcbArc::new(Dev {
             name,
             log: log.clone(),
             fail_suspend,
@@ -394,7 +395,7 @@ fn smoke_dpm_async_list_order() -> TestResult {
     {
         return TestResult::Fail("superiors must come first, registration order otherwise");
     }
-    let is_async: Vec<bool> = graph.is_async.clone();
+    let is_async: Vec<bool> = graph.is_async.iter().copied().collect();
     if is_async != [true, true, true, false, false, true] {
         return TestResult::Fail("async: bus devices with power/async set and named opt-ins");
     }

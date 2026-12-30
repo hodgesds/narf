@@ -52,8 +52,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{
     register_block_device, unregister_block_device, BlockDeviceSync, BlockIoError,
@@ -204,10 +204,10 @@ impl BlockDeviceSync for RtsxBlockDevice {
 /// Linux ref: `mmc_add_card` → `device_add` in
 /// `drivers/mmc/core/bus.c:mmc_add_card` (GPL-2.0-or-later).
 pub fn register_card(info: SdCardInfo) {
-    let dev = Arc::new(RtsxBlockDevice::new(info));
+    let dev = TcbArc::new(RtsxBlockDevice::new(info));
 
     // Register as the primary MMC block device.
-    register_block_device("mmcblk0", dev.clone() as Arc<dyn BlockDeviceSync>);
+    register_block_device("mmcblk0", dev.clone() as TcbArc<dyn BlockDeviceSync>);
 
     // Scan the card for partitions (MBR / GPT) and register each as
     // `mmcblk0p<N>` — the same publication contract MSC / AHCI /

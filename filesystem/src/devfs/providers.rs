@@ -7,16 +7,17 @@
 //! Lookup and directory enumeration consult the same provider snapshots.
 //! Driver callbacks always run after releasing the registry lock.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
-pub type DeviceLookup = fn(&str) -> Option<Arc<dyn FileOps>>;
+pub type DeviceLookup = fn(&str) -> Option<TcbArc<dyn FileOps>>;
 pub type DeviceEnumeration = fn() -> Vec<(String, FileType)>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceProvider {
     pub name: &'static str,
     pub lookup: DeviceLookup,
-    pub lookup_dir: fn(&str) -> Option<Arc<dyn DirOps>>,
+    pub lookup_dir: fn(&str) -> Option<TcbArc<dyn DirOps>>,
     pub enumerate: DeviceEnumeration,
 }
 
@@ -35,7 +36,7 @@ pub fn unregister_provider(name: &str) {
     PROVIDERS.lock().retain(|provider| provider.name != name);
 }
 
-pub(super) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+pub(super) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let providers = PROVIDERS.lock().clone();
     providers
         .iter()
@@ -50,7 +51,7 @@ pub(super) fn enumerate() -> Vec<(String, FileType)> {
         .collect()
 }
 
-pub(super) fn lookup_dir(name: &str) -> Option<Arc<dyn DirOps>> {
+pub(super) fn lookup_dir(name: &str) -> Option<TcbArc<dyn DirOps>> {
     let providers = PROVIDERS.lock().clone();
     providers
         .iter()

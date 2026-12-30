@@ -11,7 +11,7 @@ use narf_capabilities::{Cap, Write};
 /// can create this one-shot precondition for the card power transition.
 pub(super) struct Retired(());
 pub(super) async fn retire<I: super::firmware_transport::Io + 'static>(
-    interface: &alloc::sync::Arc<super::interface::Device<I>>,
+    interface: &narf_lib::tcb_arena::TcbArc<super::interface::Device<I>>,
     lifecycle: &super::firmware_lifecycle::Lifecycle<I>,
 ) -> Result<Retired, Error> {
     if !core::ptr::eq(interface.lifecycle.as_ref(), lifecycle) {
@@ -75,7 +75,7 @@ pub(super) async fn reset_owner(
     address: BusAddr,
     rebind: bool,
     schedule: bool,
-) -> Result<alloc::sync::Arc<Rtw88Device>, Error> {
+) -> Result<narf_lib::tcb_arena::TcbArc<Rtw88Device>, Error> {
     let old = super::functions::get(address).ok_or(Error::State)?;
     let _provision = old.provisioning.lock().await;
     let origin = old.reset_origin.ok_or(Error::Unsupported)?;
@@ -117,7 +117,7 @@ pub(super) async fn reset_owner(
     }
     origin.current(&old)?;
     claim.current().map_err(|_| Error::Removed)?;
-    let fresh = alloc::sync::Arc::new(fresh);
+    let fresh = narf_lib::tcb_arena::TcbArc::new(fresh);
     let interface = fresh.interface.as_ref().ok_or(Error::Unsupported)?;
     if super::interface::publish(interface.clone()).is_err() {
         interface.withdraw();

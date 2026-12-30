@@ -11,8 +11,8 @@
 //! ([`mark::interested`]).
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::{
     AccessRequest, DirOps, FileOps, FileType, FsInstance, HeldInode, InodeHold, InodeKey,
@@ -25,6 +25,7 @@ use super::{bits, tell, tell_with_parent, Event};
 use crate::fd::names::{self, FileName};
 use crate::fd::{Description, OpenFileDescription, ResolvedFd};
 use crate::handlers::{self, current_task_id, poll_blocking};
+use narf_lib::tcb_arena::TcbArc;
 
 /// What a caller named to have it watched: a `struct path`.
 pub(crate) struct Target {
@@ -33,9 +34,9 @@ pub(crate) struct Target {
     /// `st_dev` and `st_ino`.
     pub(crate) dev: u64,
     pub(crate) ino: u64,
-    pub(crate) file: Arc<dyn FileOps>,
+    pub(crate) file: TcbArc<dyn FileOps>,
     /// `None` for what is on no mount.
-    pub(crate) superblock: Option<Arc<SuperActive>>,
+    pub(crate) superblock: Option<TcbArc<SuperActive>>,
     /// The mount and its id.
     pub(crate) mount: Option<(u64, MountView)>,
 }
@@ -45,12 +46,12 @@ impl Target {
     pub(crate) fn of(file: &ResolvedFd) -> Self {
         let superblock = file.description.mount_reference();
         let mount = file.description.name().and_then(|name| mount_of(&name));
-        Self::new(Arc::clone(&file.ops), superblock, mount)
+        Self::new(TcbArc::clone(&file.ops), superblock, mount)
     }
 
     pub(crate) fn new(
-        file: Arc<dyn FileOps>,
-        superblock: Option<Arc<SuperActive>>,
+        file: TcbArc<dyn FileOps>,
+        superblock: Option<TcbArc<SuperActive>>,
         mount: Option<(u64, MountView)>,
     ) -> Self {
         let kind = file.stat().mode.file_type;
@@ -68,13 +69,13 @@ impl Target {
     /// `ihold`: keep the inode for as long as the mark lives.
     pub(crate) fn hold(&self) -> Option<InodeHold> {
         let superblock = self.superblock.as_ref()?;
-        Some(superblock.hold_inode(HeldInode::of_file(Arc::clone(&self.file))))
+        Some(superblock.hold_inode(HeldInode::of_file(TcbArc::clone(&self.file))))
     }
 
     pub(crate) fn lifetime(&self) -> Lifetime {
         match self.superblock {
             Some(_) => Lifetime::Told,
-            None => Lifetime::File(Arc::downgrade(&self.file)),
+            None => Lifetime::File(TcbArc::downgrade(&self.file)),
         }
     }
 
@@ -85,9 +86,9 @@ impl Target {
         if self.inode.is_numbered() {
             return self.lifetime();
         }
-        match HeldInode::of_file(Arc::clone(&self.file)) {
-            HeldInode::Dir(dir) => Lifetime::Directory(Arc::downgrade(&dir)),
-            HeldInode::File(file) => Lifetime::File(Arc::downgrade(&file)),
+        match HeldInode::of_file(TcbArc::clone(&self.file)) {
+            HeldInode::Dir(dir) => Lifetime::Directory(TcbArc::downgrade(&dir)),
+            HeldInode::File(file) => Lifetime::File(TcbArc::downgrade(&file)),
         }
     }
 }
@@ -180,7 +181,7 @@ pub(crate) fn changed_file(description: &OpenFileDescription, ops: &dyn FileOps,
 #[inline]
 pub(crate) fn may_open(
     task: u64,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     path: &str,
     runs: bool,
 ) -> Result<(), i64> {
@@ -191,12 +192,12 @@ pub(crate) fn may_open(
 }
 
 #[inline(never)]
-fn ask_open(task: u64, ops: &Arc<dyn FileOps>, path: &str, runs: bool) -> Result<(), i64> {
+fn ask_open(task: u64, ops: &TcbArc<dyn FileOps>, path: &str, runs: bool) -> Result<(), i64> {
     may_open_again(&place_at(task, ops, path), runs)
 }
 
 /// The `struct path` of the file `ops`, which `task` found at the host path `path`.
-fn place_at(task: u64, ops: &Arc<dyn FileOps>, path: &str) -> Description {
+fn place_at(task: u64, ops: &TcbArc<dyn FileOps>, path: &str) -> Description {
     let id = handlers::current_mount_id_at(path);
     let (is_root, active) = match crate::mqueue::mount_reference(task, path, id) {
         Some((is_root, active)) => (is_root, Some(active)),
@@ -214,9 +215,9 @@ fn place_at(task: u64, ops: &Arc<dyn FileOps>, path: &str) -> Description {
 #[inline]
 pub(crate) fn may_open_tmpfile(
     task: u64,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     path: &str,
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
 ) -> Result<(), i64> {
     if !mark::interested(bits::OPEN_PERM) {
         return Ok(());
@@ -324,7 +325,7 @@ pub(crate) fn may_resize(description: &OpenFileDescription, len: u64) -> Result<
 #[inline]
 pub(crate) fn may_resize_at(
     task: u64,
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     path: &str,
     len: u64,
 ) -> Result<(), i64> {
@@ -451,7 +452,7 @@ pub(crate) fn closed(name: &FileName, writable: bool, unnotified: bool) {
 
 /// [`closed`] for a file without a name: a pipe or a socket.
 #[inline]
-pub(crate) fn closed_unnamed(file: &Weak<dyn FileOps>, writable: bool) {
+pub(crate) fn closed_unnamed(file: &TcbWeak<dyn FileOps>, writable: bool) {
     let mask = close_event(writable);
     if mark::interested(mask) {
         if let Some(file) = file.upgrade() {

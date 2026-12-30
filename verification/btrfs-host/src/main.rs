@@ -31,9 +31,9 @@ mod workload;
 #[cfg(test)]
 mod file_loading_tests;
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::dev::RecDev;
@@ -199,7 +199,7 @@ fn drop_nested(t: &mut FlatTree, nested: &[String]) {
 
 fn mount_subvolid(
     id: u64,
-) -> Result<Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+) -> Result<TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
     let fstype =
         narf_filesystem::lookup_fstype("btrfs").ok_or(narf_filesystem::FsError::NotFound)?;
     let source = format!("/dev/{}", narf::PART);
@@ -264,7 +264,7 @@ fn run_scenario(sc: &Scenario, seed: u64, args: &Args) -> Result<String, String>
 
     let work = dir.join("work.img");
     linux::clone_file(&pristine, &work);
-    let dev = Arc::new(RecDev::open(&work, sc.lba, fsid, nodesize));
+    let dev = TcbArc::new(RecDev::open(&work, sc.lba, fsid, nodesize));
     dev.set_recording(sc.cuts > 0);
     narf::register_root(dev.clone(), &fsid)?;
     let views = narf::mount_root_rw(&fsid, "@", &["@home"])?;
@@ -360,7 +360,7 @@ fn run_scenario(sc: &Scenario, seed: u64, args: &Args) -> Result<String, String>
     // A fresh NARF boot of the final image sees the model, and reads every
     // snapshot exactly as Linux restores it.
     {
-        let dev2 = Arc::new(RecDev::open(&work, sc.lba, fsid, nodesize));
+        let dev2 = TcbArc::new(RecDev::open(&work, sc.lba, fsid, nodesize));
         narf::register_root(dev2.clone(), &fsid)?;
         let views = narf::mount_root_rw(&fsid, "@", &["@home"])?;
         for (i, v) in views.iter().enumerate() {
@@ -519,7 +519,7 @@ fn run_gate(args: &Args) -> Result<String, String> {
             },
         )?;
         let (fsid, nodesize, _) = dev::image_identity(&img);
-        let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
+        let dev = TcbArc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev.clone(), &fsid)?;
         let r = narf::mount_root_rw(&fsid, "@", &[]);
         let refusal = narf_drivers_fs_btrfs::rw_gate::last_refusal();

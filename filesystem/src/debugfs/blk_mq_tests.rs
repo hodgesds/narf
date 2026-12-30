@@ -9,6 +9,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::queue::{ready_completion, BoxedCancel, BoxedCompletion, BoxedResult};
 use narf_block::registry::BlockDeviceSync;
@@ -146,8 +147,8 @@ fn poll_once<F: core::future::Future>(fut: F) -> Option<F::Output> {
     }
 }
 
-fn read(dir: &Arc<dyn DirOps>, name: &str) -> Option<String> {
-    let file: Arc<dyn FileOps> = dir.lookup(name)?;
+fn read(dir: &TcbArc<dyn DirOps>, name: &str) -> Option<String> {
+    let file: TcbArc<dyn FileOps> = dir.lookup(name)?;
     let mut buf = vec![0u8; 512];
     match poll_once(file.read(0, &mut buf))? {
         Ok(n) => Some(String::from_utf8_lossy(&buf[..n]).into_owned()),
@@ -155,8 +156,8 @@ fn read(dir: &Arc<dyn DirOps>, name: &str) -> Option<String> {
     }
 }
 
-fn write(dir: &Arc<dyn DirOps>, name: &str, text: &str) -> Option<Result<usize, FsError>> {
-    let file: Arc<dyn FileOps> = dir.lookup(name)?;
+fn write(dir: &TcbArc<dyn DirOps>, name: &str, text: &str) -> Option<Result<usize, FsError>> {
+    let file: TcbArc<dyn FileOps> = dir.lookup(name)?;
     poll_once(file.write(0, text.as_bytes()))
 }
 
@@ -164,13 +165,13 @@ fn smoke_blk_mq_debugfs_disk_tree() -> TestResult {
     let snap = narf_block::registry::__snapshot_for_test();
     narf_block::registry::__reset_for_test();
     init();
-    narf_block::registry::register_block_device("dbgmq0", Arc::new(MqDisk(Arc::new(Queues(2)))));
-    narf_block::registry::register_block_device("dbgsync0", Arc::new(SyncDisk));
+    narf_block::registry::register_block_device("dbgmq0", TcbArc::new(MqDisk(Arc::new(Queues(2)))));
+    narf_block::registry::register_block_device("dbgsync0", TcbArc::new(SyncDisk));
     narf_block::registry::register_partition_device(
         "dbgmq0p1",
         "dbgmq0",
-        Arc::new(narf_block::partition::PartitionBlockDevice::new(
-            Arc::new(MqDisk(Arc::new(Queues(2)))),
+        TcbArc::new(narf_block::partition::PartitionBlockDevice::new(
+            TcbArc::new(MqDisk(Arc::new(Queues(2)))),
             2048,
             4096,
         )),
@@ -285,7 +286,7 @@ fn smoke_block_scheduler_files() -> TestResult {
     let snap = narf_block::registry::__snapshot_for_test();
     narf_block::registry::__reset_for_test();
     init();
-    let disk = |queues| Arc::new(MqDisk(Arc::new(Queues(queues))));
+    let disk = |queues| TcbArc::new(MqDisk(Arc::new(Queues(queues))));
     narf_block::registry::register_block_device("dbgsch0", disk(1));
     narf_block::registry::register_block_device("dbgsch1", disk(2));
     crate::sysfs::refresh_block_devices();

@@ -19,6 +19,7 @@ use super::dir::DirEntry as MinixDirEntry;
 use super::inode::Inode;
 use super::superblock::{magic, Superblock};
 use super::{MinixVersion, NameLen};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Pure-logic tests ────────────────────────────────────────────────
 
@@ -999,13 +1000,13 @@ fn unnamed_files() -> Result<(), &'static str> {
         build_minix3_image_writable(),
     ))?;
     let root = volume.root();
-    let free = |volume: &Arc<MinixVolume<RamBlockDevice>>| {
+    let free = |volume: &TcbArc<MinixVolume<RamBlockDevice>>| {
         poll_once(volume.statfs())
             .and_then(|r| r.ok())
             .map(|stat| (stat.blocks_free, stat.files_free))
             .ok_or("statfs failed")
     };
-    let make = |body: &[u8]| -> Result<Arc<dyn FileOps>, &'static str> {
+    let make = |body: &[u8]| -> Result<TcbArc<dyn FileOps>, &'static str> {
         let file = poll_once(root.tmpfile(0o640, 7, 8))
             .and_then(|r| r.ok())
             .ok_or("O_TMPFILE failed")?;
@@ -1014,8 +1015,9 @@ fn unnamed_files() -> Result<(), &'static str> {
             _ => Err("write failed"),
         }
     };
-    let link = |name: &str, file: &Arc<dyn FileOps>| poll_once(root.link_node(name, file.clone()));
-    let holds = |file: &Arc<dyn FileOps>, body: &[u8]| {
+    let link =
+        |name: &str, file: &TcbArc<dyn FileOps>| poll_once(root.link_node(name, file.clone()));
+    let holds = |file: &TcbArc<dyn FileOps>, body: &[u8]| {
         let mut read = vec![0u8; body.len() + 1];
         matches!(poll_once(file.read(0, &mut read)), Some(Ok(n)) if read[..n] == *body)
     };
@@ -1533,7 +1535,7 @@ fn smoke_minix_mmap_identity_is_per_inode() -> TestResult {
         Some(Ok(f)) => f,
         _ => return TestResult::Fail("second lookup failed"),
     };
-    if alloc::sync::Arc::ptr_eq(&first, &second) {
+    if TcbArc::ptr_eq(&first, &second) {
         return TestResult::Fail("expected two distinct opens of hi.txt");
     }
     if first.mmap_backing_identity() != second.mmap_backing_identity() {
@@ -2665,7 +2667,7 @@ const RACE_LBA_B: u64 = 62;
 /// snapshots) and the mounted volume.
 fn mount_deferred_volume() -> Option<(
     alloc::sync::Arc<DeferredDmaDevice>,
-    alloc::sync::Arc<super::volume::MinixVolume<DeferredDmaDevice>>,
+    narf_lib::tcb_arena::TcbArc<super::volume::MinixVolume<DeferredDmaDevice>>,
 )> {
     use narf_lib::id::DomainId;
 
@@ -2972,7 +2974,7 @@ kernel_test_in!(
 /// 4096, so it mounts unchanged.
 fn mount_deferred_volume_lbs4096() -> Option<(
     alloc::sync::Arc<DeferredDmaDevice>,
-    alloc::sync::Arc<super::volume::MinixVolume<DeferredDmaDevice>>,
+    narf_lib::tcb_arena::TcbArc<super::volume::MinixVolume<DeferredDmaDevice>>,
 )> {
     use narf_lib::id::DomainId;
 
@@ -3216,7 +3218,7 @@ kernel_test_in!(
 // used to fall through to the trait defaults (rename refused an
 // existing target outright).
 
-fn mount_minix3() -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+fn mount_minix3() -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;
     use narf_lib::id::DomainId;

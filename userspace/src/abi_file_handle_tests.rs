@@ -112,6 +112,7 @@ fn inode_of(fd: u64) -> u64 {
     u64::from_ne_bytes(ino)
 }
 
+#[cfg(any(feature = "cgroup", feature = "container"))]
 fn mkdir(path: &CStr) -> Step {
     match call_mkdir(path.as_ptr() as u64, 0o755) {
         Some(0) => Ok(()),

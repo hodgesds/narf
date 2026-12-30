@@ -11,6 +11,7 @@
 //! in its own family.
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_net::tcp::within_host;
 use narf_net::tcp_stack::{self, ConnectOptions};
@@ -120,7 +121,7 @@ impl SocketFile {
     /// flag says a port was claimed here, for the caller to give back if the
     /// connect then fails.
     fn tcp_loopback_source(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         to: SocketAddr,
     ) -> Result<(SocketAddr, bool), SockError> {
         let bound = self.tcp_bound_name();
@@ -156,7 +157,7 @@ impl SocketFile {
 
     /// `tcp_v4_connect`, for an AF_INET6 socket to a v4-mapped address
     /// (`tcp_v6_connect` with `ipv6_mapped`).
-    pub(super) fn tcp_connect4(self: &Arc<Self>, ip: u32, port: u16) -> SocketOpResult {
+    pub(super) fn tcp_connect4(self: &TcbArc<Self>, ip: u32, port: u16) -> SocketOpResult {
         // `ip_route_connect` turns INADDR_ANY into loopback.
         let ip = if ip == 0 { INADDR_LOOPBACK } else { ip };
         let ns = self.net_ns_id();
@@ -214,7 +215,7 @@ impl SocketFile {
 
     /// `tcp_v6_connect`.
     pub(super) fn tcp_connect6(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         ip: [u8; 16],
         port: u16,
         scope_id: u32,
@@ -302,7 +303,7 @@ impl SocketFile {
 
     /// The answer to a connect to `to`, an address of this host, where nothing
     /// listens: a reset, if the netfilter hooks let it.
-    fn tcp_refused(self: &Arc<Self>, to: SocketAddr) -> SocketOpResult {
+    fn tcp_refused(self: &TcbArc<Self>, to: SocketAddr) -> SocketOpResult {
         self.forget_error();
         if tcp_stack::loopback_is_hooked(self.net_ns_id(), to.ip()) {
             let (from, claimed) = match self.tcp_loopback_source(to) {
@@ -326,8 +327,8 @@ impl SocketFile {
     /// family (`tcp_v6_mapped_child`). `claimed` says that the port of this end
     /// was taken for the connection, and is given back if there is none.
     fn tcp_join(
-        self: &Arc<Self>,
-        listener: &Arc<Self>,
+        self: &TcbArc<Self>,
+        listener: &TcbArc<Self>,
         conn: Arriving,
         claimed: bool,
     ) -> SocketOpResult {
@@ -386,8 +387,8 @@ impl SocketFile {
     /// writes to and the one it reads, once the listener has the other end: the mirror
     /// image of the four-tuple of this one. `AcceptQueueFull` when it dropped the SYN.
     pub(super) fn tcp_offer(
-        self: &Arc<Self>,
-        listener: &Arc<Self>,
+        self: &TcbArc<Self>,
+        listener: &TcbArc<Self>,
         Arriving { ns, dev, from, to }: Arriving,
         waited: bool,
     ) -> Result<(Arc<RingBuf>, Arc<RingBuf>), SockError> {
@@ -409,7 +410,7 @@ impl SocketFile {
     /// The socket that this listener will accept for a connection within the
     /// host from `client` to `to` that arrives on device `dev` (`sk_clone`): it
     /// starts with the listener's options, timestamping state and device.
-    fn tcp_child_within_host(&self, client: &Self, to: SocketAddr, dev: u32) -> Arc<Self> {
+    fn tcp_child_within_host(&self, client: &Self, to: SocketAddr, dev: u32) -> TcbArc<Self> {
         let child =
             Self::with_protocol_in(self.domain, SOCK_STREAM, 0, self.net_ns_id(), true, None);
         child.child_uid.store(self.sk_uid(), Ordering::Release);
@@ -460,7 +461,7 @@ impl SocketFile {
     /// first.
     fn tcp_enqueue_child(
         &self,
-        child: Arc<Self>,
+        child: TcbArc<Self>,
         ends: &[End; 2],
         half_open: Option<Arc<HalfOpen>>,
         waited: bool,

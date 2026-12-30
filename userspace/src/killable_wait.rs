@@ -30,7 +30,7 @@
 //! a half-staged batch. Dropping it there would release the scratch buffer
 //! under the device and abandon the operation mid-edit. So a killed wait
 //! never drops its future: the future owns everything it touches
-//! (`Arc<dyn FileOps>`, its buffer) and is handed to the scheduler to run to
+//! (`TcbArc<dyn FileOps>`, its buffer) and is handed to the scheduler to run to
 //! its own terminal completion while the task goes on to die. That is the
 //! one shape that is safe for every filesystem, which is why every wait in
 //! this module takes an owned, `'static` future.
@@ -41,6 +41,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FsError, ReadOptions};
 
@@ -435,7 +436,7 @@ fn stores_file_data(ops: &dyn FileOps) -> bool {
 /// `read(2)` returns, as it is on Linux, where both use one folio.
 #[track_caller]
 pub(crate) fn read(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     offset: u64,
     staging: &mut Vec<u8>,
     want: usize,
@@ -489,7 +490,7 @@ pub(crate) const READ_INTO_MAX: usize = 256 << 10;
 /// `dst[..n]`; one call reads at most [`READ_INTO_MAX`] bytes, so the staging
 /// copy stays small and callers loop, as they do for short reads anyway.
 #[track_caller]
-pub(crate) fn read_into(ops: &Arc<dyn FileOps>, offset: u64, dst: &mut [u8]) -> Waited<usize> {
+pub(crate) fn read_into(ops: &TcbArc<dyn FileOps>, offset: u64, dst: &mut [u8]) -> Waited<usize> {
     let file = ops.clone();
     let dst_len = dst.len().min(READ_INTO_MAX);
     let dst = &mut dst[..dst_len];
@@ -593,7 +594,7 @@ impl WriteSync {
 /// killably. `hold` is let go of once the write is over.
 #[track_caller]
 pub(crate) fn write(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     hold: Option<Hold>,
     offset: u64,
     payload: &mut Vec<u8>,
@@ -643,7 +644,7 @@ pub(crate) fn write(
 /// `down_read_killable(&inode->i_rwsem)` around `->iterate_shared`.
 #[track_caller]
 pub(crate) fn readdir(
-    dir: &Arc<dyn DirOps>,
+    dir: &TcbArc<dyn DirOps>,
     stream: &narf_filesystem::DirStream,
     pos: u64,
     max: usize,
@@ -679,7 +680,7 @@ fn durability(op: OwnedWait<Result<(), FsError>>) -> Waited<()> {
 
 /// `fsync(2)`/`fdatasync(2)`'s filesystem commit. See [`durability`].
 #[track_caller]
-pub(crate) fn fsync(ops: &Arc<dyn FileOps>, hold: Option<Hold>, data_only: bool) -> Waited<()> {
+pub(crate) fn fsync(ops: &TcbArc<dyn FileOps>, hold: Option<Hold>, data_only: bool) -> Waited<()> {
     let file = ops.clone();
     durability(Box::pin(async move {
         let result = file.fsync(data_only).await;
@@ -692,7 +693,7 @@ pub(crate) fn fsync(ops: &Arc<dyn FileOps>, hold: Option<Hold>, data_only: bool)
 /// `start..=end` of the file's page cache. See [`durability`].
 #[track_caller]
 pub(crate) fn sync_file_range(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     hold: Hold,
     start: u64,
     end: u64,
@@ -708,7 +709,7 @@ pub(crate) fn sync_file_range(
 
 /// `syncfs(2)`'s filesystem commit. See [`durability`].
 #[track_caller]
-pub(crate) fn syncfs(ops: &Arc<dyn FileOps>, hold: Hold) -> Waited<()> {
+pub(crate) fn syncfs(ops: &TcbArc<dyn FileOps>, hold: Hold) -> Waited<()> {
     let file = ops.clone();
     durability(Box::pin(async move {
         let result = file.syncfs().await;
@@ -732,7 +733,7 @@ pub(crate) fn sync_all() -> Result<Option<narf_filesystem::sync_all::SyncReport>
 /// to is the file's own cache page, so a fill that finishes after its
 /// faulting task died leaves nothing to release.
 #[track_caller]
-pub(crate) fn mmap_fault(ops: &Arc<dyn FileOps>, offset: u64) -> Waited<u64> {
+pub(crate) fn mmap_fault(ops: &TcbArc<dyn FileOps>, offset: u64) -> Waited<u64> {
     let file = ops.clone();
     wait_io(Box::pin(async move { file.mmap_fault_async(offset).await }))
 }
@@ -765,7 +766,7 @@ impl Drop for FilledFrame {
 /// task.
 #[track_caller]
 pub(crate) fn fill_frame(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     offset: u64,
     frame: narf_memory::PhysAddr,
     want: usize,

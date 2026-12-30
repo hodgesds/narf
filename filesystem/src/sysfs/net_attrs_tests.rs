@@ -6,6 +6,7 @@
 //! Test for what a network device's files say and take.
 
 use alloc::string::ToString;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -14,7 +15,7 @@ use crate::sysfs;
 use crate::uevent::UeventAction;
 
 /// What read(2) gives of the file `ifalias` in the directory `dev`.
-fn alias_as_read(dev: &Arc<Kobject>) -> Option<Vec<u8>> {
+fn alias_as_read(dev: &TcbArc<Kobject>) -> Option<Vec<u8>> {
     let file = sysfs::__net_dir_for_test(dev, 0).lookup("ifalias")?;
     let file = file.open_instance().unwrap_or(file);
     let mut text = [0u8; 32];

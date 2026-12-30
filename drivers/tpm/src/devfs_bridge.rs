@@ -61,6 +61,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockError;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN, POLL_OUT};
@@ -201,8 +202,8 @@ impl FileOps for DevTpm0 {
     /// response slot, so one fd's pending response is invisible to
     /// (and unconsumable by) every other fd. The transport is the
     /// global slot, shared by all instances.
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(DevTpm0::new()))
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::new(DevTpm0::new()))
     }
 
     /// Submit a TPM 2.0 command and store the response.
@@ -425,8 +426,8 @@ impl FileOps for DevTpmRm0 {
     /// close, not when some other fd closes or the node is torn
     /// down. This is the per-fd contract Linux's `tpm_common_release`
     /// implements.
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(DevTpmRm0::new()))
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::new(DevTpmRm0::new()))
     }
 
     /// Submit a command; track transient handle allocations in responses.
@@ -552,8 +553,8 @@ impl FileOps for DevTpmRm0 {
 /// (`drivers/char/tpm/tpm-chip.c:319`).
 pub fn register_dev_nodes() {
     narf_filesystem::register_tpm(
-        narf_lib::sync::shared_arc(DevTpm0::new()) as Arc<dyn narf_filesystem::FileOps>,
-        narf_lib::sync::shared_arc(DevTpmRm0::new()) as Arc<dyn narf_filesystem::FileOps>,
+        TcbArc::new(DevTpm0::new()) as TcbArc<dyn narf_filesystem::FileOps>,
+        TcbArc::new(DevTpmRm0::new()) as TcbArc<dyn narf_filesystem::FileOps>,
     );
 }
 

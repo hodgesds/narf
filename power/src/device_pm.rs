@@ -97,7 +97,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::{TcbString, TcbVec};
+use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
 
 /// Suspend / resume handler signature. Driver-supplied,
 /// no-arg, no-state — handlers reach into their own per-device
@@ -115,7 +115,7 @@ pub type PmFn = fn() -> Result<(), DeviceSuspendError>;
 /// default as `SET_SYSTEM_SLEEP_PM_OPS` sets them: freeze and poweroff are
 /// the suspend, thaw and restore the resume.
 ///
-/// Object-safe: `Arc<dyn DevicePmOps>` is what the registry holds.
+/// Object-safe: `TcbArc<dyn DevicePmOps>` is what the registry holds.
 /// Handlers run on the boot CPU with interrupts gated — they MUST
 /// NOT schedule, sleep on the scheduler, or call back into power.
 pub trait DevicePmOps: Send + Sync {
@@ -457,7 +457,7 @@ pub struct DevicePmEntry {
     pub resume: PmFn,
     /// Trait-object form. When present, takes precedence over
     /// the fn-pointer fields above.
-    pub ops: Option<Arc<dyn DevicePmOps>>,
+    pub ops: Option<TcbArc<dyn DevicePmOps>>,
     /// The fn-pointer form's hibernation callbacks, if it has its own.
     pub hibernation: Option<HibernationFns>,
     /// Entered around every callback: [`DevicePmOps::domain`], or what
@@ -675,14 +675,14 @@ fn register_entry(mut entry: DevicePmEntry) {
 /// suspend/resume (e.g. a saved PCI config snapshot, an MMIO
 /// shadow, a controller queue depth). Idempotent on `name`.
 ///
-/// The trait object is stored as `Arc<dyn DevicePmOps>`; the
+/// The trait object is stored as `TcbArc<dyn DevicePmOps>`; the
 /// fan-out clones a fresh `Arc` before invoking the callback so
 /// the registry lock isn't held across the device call.
 ///
 /// The fan-out clones and drops `ops` under its own rights, so a driver that
 /// registers from its own domain builds it with
 /// `narf_lib::sync::shared_arc`.
-pub fn register_device_pm_ops(name: &str, ops: Arc<dyn DevicePmOps>) {
+pub fn register_device_pm_ops(name: &str, ops: TcbArc<dyn DevicePmOps>) {
     narf_memory::debug_assert_shared(&*ops);
     // Stub fn-pointers that should never be called — the trait
     // takes precedence in the fan-out.
@@ -1320,7 +1320,7 @@ fn smoke_device_pm_phases_run_across_all_devices() -> narf_kernel_test::TestResu
     let _isolated = __test_isolate_registry();
     let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     let dev = |name, fail_noirq| {
-        Arc::new(Dev {
+        TcbArc::new(Dev {
             name,
             log: log.clone(),
             fail_noirq,
@@ -1458,7 +1458,7 @@ fn smoke_device_pm_suspend_stops_at_first_failure() -> narf_kernel_test::TestRes
     for (name, fail) in [("first", false), ("failing", true), ("last", false)] {
         register_device_pm_ops(
             name,
-            Arc::new(Dev {
+            TcbArc::new(Dev {
                 name,
                 log: log.clone(),
                 fail,
@@ -1569,7 +1569,7 @@ fn smoke_device_pm_freeze_unwind_recovers() -> narf_kernel_test::TestResult {
     for (name, fail_late) in [("parent", true), ("child", false)] {
         register_device_pm_ops(
             name,
-            Arc::new(Dev {
+            TcbArc::new(Dev {
                 name,
                 log: log.clone(),
                 fail_late,
@@ -1615,7 +1615,7 @@ fn smoke_device_pm_unregister_drops_outside_registry_lock() -> narf_kernel_test:
         }
     }
     DROPPED.store(false, Ordering::Release);
-    register_device_pm_ops("test-igc-detach", Arc::new(Model));
+    register_device_pm_ops("test-igc-detach", TcbArc::new(Model));
     if !unregister_device_pm("test-igc-detach")
         || !DROPPED.load(Ordering::Acquire)
         || unregister_device_pm("test-igc-detach")
@@ -1693,7 +1693,7 @@ fn smoke_device_pm_prepare_direct_complete() -> narf_kernel_test::TestResult {
     let _isolated = __test_isolate_registry();
     let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     let dev = |name, direct, runtime_suspended, may_wakeup| {
-        Arc::new(Dev {
+        TcbArc::new(Dev {
             name,
             log: log.clone(),
             direct,
@@ -1782,7 +1782,7 @@ fn smoke_device_pm_prepare_direct_complete() -> narf_kernel_test::TestResult {
     register_device_pm_ops("ok", dev("ok", false, false, false));
     register_device_pm_ops(
         "failing",
-        Arc::new(Dev {
+        TcbArc::new(Dev {
             name: "failing",
             log: log.clone(),
             direct: false,
@@ -1889,7 +1889,7 @@ fn smoke_device_pm_callbacks_run_in_their_domain() -> narf_kernel_test::TestResu
     let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
     {
         let _driver = BuiltinDomainScope::enter(DRIVER);
-        register_device_pm_ops("in-domain", narf_lib::sync::shared_arc(Dev));
+        register_device_pm_ops("in-domain", TcbArc::new(Dev));
     }
     let suspended = suspend_all_devices().ok();
     let resumed = resume_all_devices().ok();

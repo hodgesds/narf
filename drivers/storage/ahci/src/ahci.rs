@@ -5590,8 +5590,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                 }),
             );
         }
-        let surface = alloc::sync::Arc::new(AhciBlockSync::new(ctrl, planned.port))
-            as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
+        let surface = narf_lib::tcb_arena::TcbArc::new(AhciBlockSync::new(ctrl, planned.port))
+            as narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>;
         narf_block::register_block_device_with_identity(name, surface.clone(), planned.identity);
         let port = AhciPort::new(ctrl, planned.port);
         if let Some(id) = port.identify(satl::ATA_CMD_ID_ATA) {

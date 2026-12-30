@@ -142,7 +142,7 @@ pub fn ext_cap_init(device: &narf_bus::BusDevice, xhci: &Arc<super::Xhci>) {
             },
             Arc::new(crate::roles::intel_xhci::XhciWindow::new(mmio, cap)),
             mmio.phys.raw() + cap,
-            Arc::new(narf_power::runtime_pm::SchedulerEnv),
+            narf_lib::tcb_arena::TcbArc::new(narf_power::runtime_pm::SchedulerEnv),
         );
         if let Err(e) = result {
             let _ = writeln!(

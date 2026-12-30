@@ -22,9 +22,10 @@
 use super::*;
 use crate::mt7921::firmware_transport::{self as transport, boot_ap, State};
 use crate::mt7921::vif_slots::Allocation;
-use alloc::sync::Weak;
 use core::num::NonZeroU64;
 use core::sync::atomic::AtomicU8;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_wireless::ap_control::{ApControlAuthority, ApEventAuthority, ApInterfaceIdentity};
 
 const LIVE: u8 = 0;
@@ -52,7 +53,7 @@ pub(crate) struct P2pGoIface {
     name: String,
     mac: [u8; 6],
     cookie: u64,
-    parent: Weak<Mt76Iface>,
+    parent: TcbWeak<Mt76Iface>,
     physical: u64,
     allocation: Allocation,
     phase: AtomicU8,
@@ -81,7 +82,7 @@ impl Mt76Iface {
         &self,
         name: &str,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<P2pGoIface>, WirelessError> {
+    ) -> Result<TcbArc<P2pGoIface>, WirelessError> {
         if self.p2p_profile.is_none() {
             return Err(WirelessError::NotSupported);
         }
@@ -131,11 +132,11 @@ impl Mt76Iface {
             self.vif_slots.lock().release_retired(allocation);
             return Err(map_error(error));
         }
-        let go = Arc::new(P2pGoIface {
+        let go = TcbArc::new(P2pGoIface {
             name: name.into(),
             mac,
             cookie: NEXT_COOKIE.fetch_add(1, Ordering::Relaxed),
-            parent: Arc::downgrade(&parent),
+            parent: TcbArc::downgrade(&parent),
             physical: self.wiphy_id(),
             allocation,
             phase: AtomicU8::new(LIVE),
@@ -199,7 +200,7 @@ impl Mt76Iface {
                 go.phase.store(GONE, Ordering::Release);
                 self.vif_slots.lock().release_retired(go.allocation);
                 let mut slot = self.p2p_go.lock();
-                if slot.as_ref().is_some_and(|g| Arc::ptr_eq(g, &go)) {
+                if slot.as_ref().is_some_and(|g| TcbArc::ptr_eq(g, &go)) {
                     *slot = None;
                 }
             }
@@ -221,13 +222,13 @@ impl Mt76Iface {
 
 impl P2pGoIface {
     /// The parent while this exact GO netdev is its published child.
-    fn current(&self) -> Result<Arc<Mt76Iface>, WirelessError> {
+    fn current(&self) -> Result<TcbArc<Mt76Iface>, WirelessError> {
         let parent = self.parent.upgrade().ok_or(WirelessError::Denied)?;
         let physical = {
             ACTIVE
                 .lock()
                 .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, &parent))
+                .is_some_and(|active| TcbArc::ptr_eq(active, &parent))
         };
         let child = {
             parent
@@ -661,7 +662,7 @@ impl Interface for P2pGoIface {
     }
 }
 
-struct Registered(Arc<P2pGoIface>);
+struct Registered(TcbArc<P2pGoIface>);
 impl Interface for Registered {
     fn name(&self) -> &str {
         self.0.name()

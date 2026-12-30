@@ -11,6 +11,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -62,26 +63,26 @@ impl OverlayMounter for NamespaceOwner {
     }
 }
 
-fn overlay(upper: &Arc<dyn DirOps>, lowers: &[Arc<dyn DirOps>]) -> Arc<dyn DirOps> {
-    OverlayFs::new("ov-access", Arc::clone(upper), lowers.to_vec())
+fn overlay(upper: &TcbArc<dyn DirOps>, lowers: &[TcbArc<dyn DirOps>]) -> TcbArc<dyn DirOps> {
+    OverlayFs::new("ov-access", TcbArc::clone(upper), lowers.to_vec())
         .mounted_by(Some(Arc::new(NamespaceOwner)))
         .root()
 }
 
 /// Give the directory at `path` an owner and a mode.
-fn own_dir(root: &Arc<dyn DirOps>, path: &str, owner: u32, mode: u16) {
+fn own_dir(root: &TcbArc<dyn DirOps>, path: &str, owner: u32, mode: u16) {
     let dir = dir_at(root, path).expect("directory");
     now(dir.set_dir_owners_async(owner, owner)).expect("directory owner");
     now(dir.set_dir_mode_async(mode)).expect("directory mode");
 }
 
-fn file_at(root: &Arc<dyn DirOps>, path: &str) -> Arc<dyn FileOps> {
+fn file_at(root: &TcbArc<dyn DirOps>, path: &str) -> TcbArc<dyn FileOps> {
     let (parents, leaf) = path.rsplit_once('/').unwrap_or(("", path));
     let dir = dir_at(root, parents).expect("parent directory");
     now(dir.lookup_async(leaf)).expect("file")
 }
 
-fn own_file(root: &Arc<dyn DirOps>, path: &str, owner: u32, mode: u16) {
+fn own_file(root: &TcbArc<dyn DirOps>, path: &str, owner: u32, mode: u16) {
     let file = file_at(root, path);
     now(file.set_owners(owner, owner)).expect("file owner");
     now(file.set_perms(mode)).expect("file mode");
@@ -90,8 +91,8 @@ fn own_file(root: &Arc<dyn DirOps>, path: &str, owner: u32, mode: u16) {
 /// A lower layer that takes its time: at the last of `left` lookups in it
 /// someone else becomes the upper directory's owner.
 struct Late {
-    inner: Arc<dyn DirOps>,
-    upper: Arc<dyn DirOps>,
+    inner: TcbArc<dyn DirOps>,
+    upper: TcbArc<dyn DirOps>,
     left: AtomicUsize,
 }
 
@@ -104,16 +105,16 @@ impl Late {
 }
 
 impl DirOps for Late {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.inner.lookup(name)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.asked();
         self.inner.lookup_async(name)
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         self.asked();
         self.inner.lookup_dir_async(name)
     }
@@ -313,7 +314,7 @@ fn smoke_overlay_mounter_searches_layers() -> TestResult {
     own_dir(&top, "secret", OWNER, 0o755);
     seed(&bottom, &["secret/", "secret/key", "secret/deep/"]);
     own_dir(&bottom, "secret", 0, 0o700);
-    let root = overlay(&upper, &[Arc::clone(&top), Arc::clone(&bottom)]);
+    let root = overlay(&upper, &[TcbArc::clone(&top), TcbArc::clone(&bottom)]);
     let secret = dir_at(&root, "secret").expect("merged directory");
     check!(
         now(secret.lookup_async("key")).err() == Some(FsError::PermissionDenied)
@@ -405,12 +406,12 @@ fn smoke_overlay_mounter_is_asked_last() -> TestResult {
         own_dir(&upper, "", OWNER, 0o755);
         seed(&lower, &["f"]);
         own_file(&lower, "f", OWNER, 0o644);
-        let late = Arc::new(Late {
+        let late = TcbArc::new(Late {
             inner: lower,
-            upper: Arc::clone(&upper),
+            upper: TcbArc::clone(&upper),
             left: AtomicUsize::new(many),
         });
-        let late_layer: Arc<dyn DirOps> = Arc::clone(&late) as Arc<dyn DirOps>;
+        let late_layer: TcbArc<dyn DirOps> = TcbArc::clone(&late) as TcbArc<dyn DirOps>;
         let root = overlay(&upper, core::slice::from_ref(&late_layer));
         // The copy is made before, so that only the move is left.
         check!(

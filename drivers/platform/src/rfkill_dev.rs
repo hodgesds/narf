@@ -26,10 +26,11 @@
 //! - `poll` is readable while the queue holds events, and writable otherwise.
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN, POLL_OUT};
 use narf_lib::readiness::Readiness;
@@ -80,7 +81,7 @@ pub struct RfkillFile {
     max_size: AtomicUsize,
 }
 
-static READERS: SharedRegistryLock<TcbChunks<Weak<RfkillFile>>> =
+static READERS: SharedRegistryLock<TcbChunks<TcbWeak<RfkillFile>>> =
     SharedRegistryLock::new(TcbChunks::new());
 
 impl RfkillFile {
@@ -88,8 +89,8 @@ impl RfkillFile {
     /// the radios registered now), subscribed to every later event.
     /// The caller holds the radio registry lock, so no event is lost or
     /// doubled between the snapshot and the subscription.
-    pub(crate) fn open_with(initial: Vec<[u8; EVENT_SIZE]>) -> Arc<Self> {
-        let file = Arc::new(Self {
+    pub(crate) fn open_with(initial: Vec<[u8; EVENT_SIZE]>) -> TcbArc<Self> {
+        let file = TcbArc::new(Self {
             readiness: Readiness::new(if initial.is_empty() {
                 POLL_OUT
             } else {
@@ -100,7 +101,7 @@ impl RfkillFile {
         });
         let mut readers = READERS.lock();
         readers.retain(|reader| reader.strong_count() > 0);
-        readers.push(Arc::downgrade(&file));
+        readers.push(TcbArc::downgrade(&file));
         file
     }
 
@@ -152,10 +153,10 @@ impl RfkillFile {
 /// Append `event` to every open reader (`rfkill_send_events`).
 /// Called with the radio registry lock held, after the state changed.
 pub(crate) fn broadcast(event: [u8; EVENT_SIZE]) {
-    let readers: TcbChunks<Arc<RfkillFile>> = {
+    let readers: TcbChunks<TcbArc<RfkillFile>> = {
         let mut readers = READERS.lock();
         readers.retain(|reader| reader.strong_count() > 0);
-        readers.iter().filter_map(Weak::upgrade).collect()
+        readers.iter().filter_map(TcbWeak::upgrade).collect()
     };
     for reader in readers {
         reader.push(event);
@@ -314,8 +315,8 @@ impl FileOps for RfkillNode {
     fn ino(&self) -> u64 {
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(crate::rfkill::open_reader() as Arc<dyn FileOps>)
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(crate::rfkill::open_reader() as TcbArc<dyn FileOps>)
     }
 }
 
@@ -323,7 +324,7 @@ impl FileOps for RfkillNode {
 pub fn register() {
     narf_filesystem::devfs::register_provider(narf_filesystem::devfs::DeviceProvider {
         name: "rfkill",
-        lookup: |name| (name == "rfkill").then(|| Arc::new(RfkillNode) as Arc<dyn FileOps>),
+        lookup: |name| (name == "rfkill").then(|| TcbArc::new(RfkillNode) as TcbArc<dyn FileOps>),
         lookup_dir: |_| None,
         enumerate: || alloc::vec![(alloc::string::String::from("rfkill"), FileType::Special)],
     });

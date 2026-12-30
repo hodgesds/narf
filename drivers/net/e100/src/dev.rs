@@ -16,7 +16,6 @@
 //! hand back descriptors without racing it.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -36,6 +35,7 @@ use narf_time::Deadline;
 
 use crate::chip::{self, mii, msleep, udelay, Chip, ChipError};
 use crate::hw::{self, cb, eeprom, rfd, scb, Config, Dump, Loopback, Mac};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Every address the chip takes is 32 bits.
 const DMA_MASK: u64 = 0xFFFF_FFFF;
@@ -343,7 +343,7 @@ impl E100 {
         mmio: narf_bus::MmioRegion,
         revision: u8,
         ich: bool,
-    ) -> Result<Arc<Self>, E100Error> {
+    ) -> Result<TcbArc<Self>, E100Error> {
         let dma_device =
             narf_bus::dma::configure_masked(&device, DMA_MASK).map_err(|_| E100Error::Pci)?;
         let mac = Mac::new(revision, ich);
@@ -362,7 +362,7 @@ impl E100 {
         let wol = mac >= Mac::D101_A4 && eeprom[eeprom::ID] & eeprom::ID_WOL != 0;
         let ucode = Self::ucode(mac, ich)?;
         let e = || E100Error::NoMemory;
-        Ok(Arc::new(Self {
+        Ok(TcbArc::new(Self {
             addr: device.addr,
             device,
             cap,

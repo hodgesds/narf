@@ -59,6 +59,7 @@ use narf_time::Deadline;
 use crate::usb_sysfs::{kobj_lookup, up_to_root};
 use crate::usb_sysfs_ext::kstrtobool;
 use crate::usbdev::{RootHub, UsbDev};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The hub a port belongs to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -345,7 +346,7 @@ fn create_port(
     find_and_link_peer(hub, port1);
 }
 
-fn add_attrs(k: &Arc<Kobject>, hub: HubId, port1: u8, superspeed: bool) {
+fn add_attrs(k: &TcbArc<Kobject>, hub: HubId, port1: u8, superspeed: bool) {
     // usb_of_get_connect_type / usb_acpi_get_connect_type: no firmware
     // data, USB_PORT_CONNECT_TYPE_UNKNOWN.
     kobject_add_attr(k, "connect_type", || String::from("unknown\n"));

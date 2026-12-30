@@ -146,6 +146,7 @@ use crate::control;
 use crate::device::USBDevice;
 use crate::usbnet;
 use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Register map (Linux smsc95xx.h @ cbbddb6, driver-observed) ──
 
@@ -1411,7 +1412,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
     let shared = sleep::Shared::new();
     let _ = narf_net::iface::set_device_control(
         &assigned,
-        Arc::new(Lan95xxDeviceControl {
+        TcbArc::new(Lan95xxDeviceControl {
             device: device.clone(),
             idx,
             shared: shared.clone(),

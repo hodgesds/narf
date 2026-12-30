@@ -12,15 +12,15 @@ use super::{
     SockError, SockOptions, SocketFile, AF_INET, INET6_LISTENERS, INET_LISTENERS, IPPROTO_TCP,
 };
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
 use core::net::{Ipv4Addr, SocketAddr};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_map::TcbChunks;
 use narf_net::reuseport::{self, Packet};
 
 /// The listening sockets by (network namespace, address, port): several with
 /// SO_REUSEPORT, or bound to different devices. That may be any number.
-pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), TcbChunks<Arc<SocketFile>>>;
+pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), TcbChunks<TcbArc<SocketFile>>>;
 
 /// A connection within the host that looks for its listener.
 #[derive(Clone, Copy, Debug)]
@@ -61,7 +61,7 @@ impl Arriving {
     }
 
     /// The one of `found` that takes it, as the SYN that it stands for.
-    fn choose(&self, found: Candidates) -> Option<Arc<SocketFile>> {
+    fn choose(&self, found: Candidates) -> Option<TcbArc<SocketFile>> {
         const SYN: [u8; 2] = [5 << 4, 2];
         let (src, dst) = (self.from.ip().to_canonical(), self.to.ip().to_canonical());
         let mut header = [0; 20];
@@ -86,7 +86,7 @@ impl Arriving {
 /// `__inet_lookup_listener`: the listener for an IPv4 connection to `ip`, of
 /// those on this address or else of those on any. An AF_INET6 one is on a
 /// v4-mapped address, or on `::` without IPV6_V6ONLY.
-pub(super) fn listener4(ip: u32, conn: &Arriving) -> Option<Arc<SocketFile>> {
+pub(super) fn listener4(ip: u32, conn: &Arriving) -> Option<TcbArc<SocketFile>> {
     let mapped = |ip: u32| Ipv4Addr::from(ip).to_ipv6_mapped().octets();
     let serves4 = |options: &SockOptions| !options.ipv6_v6only;
     let mut found = Candidates::new();
@@ -99,7 +99,7 @@ pub(super) fn listener4(ip: u32, conn: &Arriving) -> Option<Arc<SocketFile>> {
 }
 
 /// `inet6_lookup_listener`: the listener for an IPv6 connection to `ip`.
-pub(super) fn listener6(ip: [u8; 16], conn: &Arriving) -> Option<Arc<SocketFile>> {
+pub(super) fn listener6(ip: [u8; 16], conn: &Arriving) -> Option<TcbArc<SocketFile>> {
     let mut found = Candidates::new();
     for on in [(ip, true), ([0; 16], false)] {
         conn.look_on(&INET6_LISTENERS, on, |_| true, &mut found);
@@ -113,7 +113,7 @@ impl SocketFile {
     /// (`inet_csk_listen_start`). The caller holds this socket's state lock
     /// until it is a listener, so a connect that finds it here waits for that.
     pub(super) fn start_listening<A: Ord>(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         listeners: &IrqSafeSpinLock<Option<ListenerMap<A>>>,
         addr: A,
         port: u16,
@@ -146,7 +146,7 @@ impl SocketFile {
         let key = (self.net_ns_id(), addr, port);
         if let Some(group) = map.get_mut(&key) {
             let before = group.len();
-            group.retain(|l| !core::ptr::eq(Arc::as_ptr(l), self));
+            group.retain(|l| !core::ptr::eq(TcbArc::as_ptr(l), self));
             if group.len() < before {
                 self.leave_group();
             }

@@ -24,10 +24,11 @@
 //! Two fixtures: a one-level index at 4 KiB (16 leaves) and a two-level
 //! index at 1 KiB (about 250 leaves).
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use narf_block::{BlockCaps, BlockDeviceSync, BlockIoError};
 use narf_filesystem::{DirOps, FsError, FsInstance};
@@ -153,7 +154,7 @@ fn dir_blocks(image: &Path, dir: &str) -> Result<DirBlocks, String> {
 }
 
 /// One operation on an open `/usr/lib`.
-type DirOp<'a> = dyn Fn(&Arc<dyn DirOps>) -> Result<(), String> + 'a;
+type DirOp<'a> = dyn Fn(&TcbArc<dyn DirOps>) -> Result<(), String> + 'a;
 
 /// A fresh mount of `image` with `/usr/lib` open, reads recorded from
 /// here on; `op` runs on it, then the volume is synced and let go. The
@@ -162,10 +163,10 @@ fn cold(
     image: &Path,
     blocks: &DirBlocks,
     bs: u64,
-    op: impl FnOnce(&Arc<dyn DirOps>) -> Result<(), String>,
+    op: impl FnOnce(&TcbArc<dyn DirOps>) -> Result<(), String>,
 ) -> Result<usize, String> {
-    let dev = Arc::new(ReadLog::new(image));
-    let fs = crate::narf::mount(dev.clone() as Arc<dyn BlockDeviceSync>)?;
+    let dev = TcbArc::new(ReadLog::new(image));
+    let fs = crate::narf::mount(dev.clone() as TcbArc<dyn BlockDeviceSync>)?;
     let result = (|| {
         let lib = run_io("open /usr/lib", crate::narf::dir_at(&fs.root(), "/usr/lib"))?;
         dev.start();
@@ -240,8 +241,8 @@ fn fixture_run(
 
     // Every name, by its inode; the unlinked one and absent ones are not
     // found; the created one is.
-    let dev = Arc::new(ReadLog::new(&fx.image));
-    let fs: Arc<dyn FsInstance> = crate::narf::mount(dev as Arc<dyn BlockDeviceSync>)?;
+    let dev = TcbArc::new(ReadLog::new(&fx.image));
+    let fs: TcbArc<dyn FsInstance> = crate::narf::mount(dev as TcbArc<dyn BlockDeviceSync>)?;
     let swept = (|| -> Result<usize, String> {
         let lib = run_io("open /usr/lib", crate::narf::dir_at(&fs.root(), "/usr/lib"))?;
         let mut n = 0usize;

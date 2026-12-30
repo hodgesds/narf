@@ -56,7 +56,7 @@
 //! write, all single-frame); RPMB is exposed only through those
 //! authenticated methods.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::emmc::{
     ExtCsd, CARD_STATE_TRAN, CARD_STATUS_SWITCH_ERROR, EXT_CSD_PARTITION_CONFIG, MMC_CMD1_ARG,
@@ -305,7 +305,7 @@ pub(crate) fn publish_emmc(card: &EmmcCard) {
     if card.capacity_blocks == 0 {
         return;
     }
-    let user = Arc::new(EmmcBlockDevice {
+    let user = TcbArc::new(EmmcBlockDevice {
         part: EmmcPartition::User,
         capacity_blocks: card.capacity_blocks,
         sector_mode: card.sector_mode,
@@ -316,7 +316,7 @@ pub(crate) fn publish_emmc(card: &EmmcCard) {
     // Boot partitions (BOOT_SIZE_MULT × 128 KiB each).
     if card.boot_blocks() > 0 {
         for part in [EmmcPartition::Boot0, EmmcPartition::Boot1] {
-            let dev = Arc::new(EmmcBlockDevice {
+            let dev = TcbArc::new(EmmcBlockDevice {
                 part,
                 capacity_blocks: card.boot_blocks(),
                 sector_mode: card.sector_mode,
@@ -333,7 +333,7 @@ pub(crate) fn publish_emmc(card: &EmmcCard) {
             let blocks = card.gp_blocks(i);
             if blocks > 0 {
                 let part = EmmcPartition::Gp(i as u8);
-                let dev = Arc::new(EmmcBlockDevice {
+                let dev = TcbArc::new(EmmcBlockDevice {
                     part,
                     capacity_blocks: blocks,
                     sector_mode: card.sector_mode,

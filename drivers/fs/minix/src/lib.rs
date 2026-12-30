@@ -171,7 +171,8 @@ pub fn register_fstypes() {
 fn build_named(
     source: &str,
     options: &str,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     for opt in narf_filesystem::fsopts::iter(options) {
         if !narf_filesystem::fsopts::is_vfs_param(opt.key) {
             return Err(narf_filesystem::FsError::InvalidData);

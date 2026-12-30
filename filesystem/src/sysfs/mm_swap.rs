@@ -6,7 +6,7 @@
 //! `narf_memory::swap_cache`.
 
 use alloc::string::String;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_memory::swap_cache;
 
@@ -26,7 +26,7 @@ fn store_vma_readahead(buf: &[u8]) -> Result<(), FsError> {
     Ok(())
 }
 
-pub(super) fn populate(mm: &Arc<Kobject>) {
+pub(super) fn populate(mm: &TcbArc<Kobject>) {
     let dir = get_or_create_child(mm, "swap");
     kobject_add_writable_attr(
         &dir,

@@ -22,6 +22,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, BlockIoError};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -85,7 +86,8 @@ fn with_fault_fixture(
     if let Err(e) = reinstall(0) {
         return TestResult::Fail(e);
     }
-    let Some(d): Option<Arc<dyn BlockDeviceSync>> = narf_block::find_block_device("nvme0n1") else {
+    let Some(d): Option<TcbArc<dyn BlockDeviceSync>> = narf_block::find_block_device("nvme0n1")
+    else {
         return TestResult::Fail("nvme0n1 not registered");
     };
     let n = SCRATCH_BLOCKS;

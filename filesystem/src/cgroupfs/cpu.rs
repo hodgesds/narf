@@ -55,10 +55,10 @@ use crate::tcb_map::TcbMap;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
@@ -99,7 +99,7 @@ static LEAF_BY_KEY: IrqSafeSpinLock<TcbMap<u64, Leaf>> = IrqSafeSpinLock::new(Tc
 #[derive(Clone)]
 struct Leaf {
     id: u64,
-    level: Weak<CpuState>,
+    level: TcbWeak<CpuState>,
 }
 
 /// Whether the level `id` is the nearest one of `key`.
@@ -147,12 +147,15 @@ impl Controller for CpuController {
         "cpu"
     }
 
-    fn new_state(&self, parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
+    fn new_state(
+        &self,
+        parent: Option<TcbArc<dyn ControllerState>>,
+    ) -> TcbArc<dyn ControllerState> {
         let parent = parent
             .as_ref()
             .and_then(|p| p.as_any().downcast_ref::<CpuState>())
             .and_then(|p| p.me.upgrade());
-        let state = Arc::new_cyclic(|me: &Weak<CpuState>| CpuState {
+        let state = TcbArc::new_cyclic(|me: &TcbWeak<CpuState>| CpuState {
             css: CssRef::new(),
             id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             me: me.clone(),
@@ -169,7 +172,7 @@ impl Controller for CpuController {
             direct: IrqSafeSpinLock::new(crate::tcb_map::TcbSet::new()),
         });
         if let Some(parent) = &state.parent {
-            parent.register_child(Arc::downgrade(&state));
+            parent.register_child(TcbArc::downgrade(&state));
         }
         state
     }
@@ -180,12 +183,12 @@ pub struct CpuState {
     css: CssRef,
     id: u64,
     /// This state, for a child that is made to refer to it.
-    me: Weak<CpuState>,
+    me: TcbWeak<CpuState>,
     /// Parent cgroup's cpu state, for effective-config resolution.
-    parent: Option<Arc<CpuState>>,
+    parent: Option<TcbArc<CpuState>>,
     /// Child cpu states (weak: the tree owns them), for subtree
     /// reapply on a tunable write.
-    children: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Weak<CpuState>>>,
+    children: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<TcbWeak<CpuState>>>,
     weight: IrqSafeSpinLock<u64>,
     quota: IrqSafeSpinLock<Option<u64>>,
     /// The quota group of the `cpu.max` that is set, or was last; 0 before the
@@ -223,7 +226,7 @@ impl Drop for CpuState {
             publish(key);
         }
         publish_quota_group(self.group.load(Ordering::Relaxed), None, 0, 0);
-        super::drop_parents(self.parent.take(), |state| state.parent.take());
+        super::drop_parents_tcb(self.parent.take(), |state| state.parent.take());
     }
 }
 
@@ -274,7 +277,7 @@ struct Level {
 }
 
 impl CpuState {
-    fn register_child(&self, child: Weak<CpuState>) {
+    fn register_child(&self, child: TcbWeak<CpuState>) {
         let mut children = lock_with_spare(|| self.children.lock(), 1);
         children.retain(|c| c.strong_count() > 0);
         children.push(child);
@@ -367,11 +370,11 @@ impl CpuState {
         );
     }
 
-    fn live_children(&self) -> Vec<Arc<CpuState>> {
+    fn live_children(&self) -> Vec<TcbArc<CpuState>> {
         narf_lib::sync::snapshot_pre_reserved(
             || self.children.lock(),
             |children| children.len(),
-            |children, live| live.extend(children.iter().filter_map(Weak::upgrade)),
+            |children, live| live.extend(children.iter().filter_map(TcbWeak::upgrade)),
         )
     }
 
@@ -433,7 +436,7 @@ impl CpuState {
     fn quota_links(&self) -> Vec<(u64, u64)> {
         let mut links = Vec::new();
         // The levels below `state`, each with the nearest group above it.
-        let mut visit = |state: &CpuState, above: u64| -> Vec<(Arc<CpuState>, u64)> {
+        let mut visit = |state: &CpuState, above: u64| -> Vec<(TcbArc<CpuState>, u64)> {
             let own = state.own_quota_group();
             if let Some(group) = own {
                 links.push((group, above));
@@ -543,7 +546,7 @@ pub(super) fn members_usage_usec(pids: &[u64]) -> u64 {
 /// This level's `cpu.max` throttled time in µs, for the core
 /// `cpu.stat.local` file (0 when the state is not a cpu state or no
 /// quota is set).
-pub(super) fn state_throttled_usec(state: &Arc<dyn ControllerState>) -> u64 {
+pub(super) fn state_throttled_usec(state: &TcbArc<dyn ControllerState>) -> u64 {
     let Some(cpu) = state.as_any().downcast_ref::<CpuState>() else {
         return 0;
     };

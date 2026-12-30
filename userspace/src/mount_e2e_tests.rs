@@ -26,6 +26,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::syscall::{SyscallArgs, SyscallReturn, TrapContext};
+use narf_lib::tcb_arena::TcbArc;
 
 // Minimal TrapContext that records the syscall return.
 struct StubCtx {
@@ -290,12 +291,12 @@ fn smoke_mount_overlay_uses_linux_data_argument() -> TestResult {
     }
 
     let authority = narf_filesystem::bootstrap_mount_authority();
-    let lower = Arc::new(MemFs::with_seeds(
+    let lower = TcbArc::new(MemFs::with_seeds(
         "overlay-data-lower",
         &[("base", b"lower")],
     ));
-    let upper = Arc::new(MemFs::new("overlay-data-upper"));
-    let work = Arc::new(MemFs::new("overlay-data-work"));
+    let upper = TcbArc::new(MemFs::new("overlay-data-upper"));
+    let work = TcbArc::new(MemFs::new("overlay-data-work"));
     if narf_filesystem::registry()
         .mount_arc(&authority, LOWER, lower.clone())
         .is_err()
@@ -350,7 +351,7 @@ fn smoke_mount_overlay_uses_linux_data_argument() -> TestResult {
     }
     let layers = || {
         [&lower, &upper, &work].map(|fs| {
-            let fs: Arc<dyn FsInstance> = fs.clone();
+            let fs: TcbArc<dyn FsInstance> = fs.clone();
             narf_filesystem::active_of(&*fs).is_some()
         })
     };
@@ -396,7 +397,7 @@ fn overlay_redirect_steps() -> Result<(), &'static str> {
     use narf_filesystem::{DirOps, FsError, FsInstance, MemFs};
     const TARGET: &str = "/overlay-redir-target";
 
-    let lower: Arc<dyn FsInstance> = Arc::new(MemFs::new("overlay-redir-lower"));
+    let lower: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("overlay-redir-lower"));
     let Some(Ok(dir)) = crate::handlers::poll_blocking(lower.root().mkdir("old")) else {
         return Err("could not seed the lower directory");
     };
@@ -404,8 +405,8 @@ fn overlay_redirect_steps() -> Result<(), &'static str> {
         return Err("could not seed the lower file");
     };
     let authority = narf_filesystem::bootstrap_mount_authority();
-    let upper: Arc<dyn FsInstance> = Arc::new(MemFs::new("overlay-redir-upper"));
-    let work: Arc<dyn FsInstance> = Arc::new(MemFs::new("overlay-redir-work"));
+    let upper: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("overlay-redir-upper"));
+    let work: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("overlay-redir-work"));
     for (path, fs) in [
         ("/overlay-redir-lower", lower),
         ("/overlay-redir-upper", upper),
@@ -416,7 +417,7 @@ fn overlay_redirect_steps() -> Result<(), &'static str> {
             .map_err(|_| "could not mount the overlay layers")?;
     }
 
-    let mount_with = |mode: &str| -> Option<Arc<dyn DirOps>> {
+    let mount_with = |mode: &str| -> Option<TcbArc<dyn DirOps>> {
         let data = alloc::format!(
             "lowerdir=/overlay-redir-lower,upperdir=/overlay-redir-upper,\
              workdir=/overlay-redir-work,redirect_dir={mode}\0"
@@ -438,7 +439,7 @@ fn overlay_redirect_steps() -> Result<(), &'static str> {
         let mounted = narf_filesystem::registry().fs_arc_at(TARGET)?;
         Some(mounted.root())
     };
-    let kept = |root: &Arc<dyn DirOps>| {
+    let kept = |root: &TcbArc<dyn DirOps>| {
         root.lookup_dir("old").is_none()
             && root
                 .lookup_dir("new")
@@ -487,7 +488,7 @@ fn smoke_mount_overlay_accepts_linux_off_options() -> TestResult {
         let _ = unmount_for_test(path);
     }
     let authority = narf_filesystem::bootstrap_mount_authority();
-    let lower = Arc::new(MemFs::with_seeds(
+    let lower = TcbArc::new(MemFs::with_seeds(
         "overlay-opts-lower",
         &[("base", b"lower")],
     ));
@@ -1604,10 +1605,9 @@ fn smoke_execve_resolves_private_ns_binary() -> TestResult {
     // Non-ELF bytes (no \x7fELF magic) so execve rejects at validation without
     // building a user context.
     let junk = [0xAAu8; 128];
-    let fs: Arc<dyn narf_filesystem::FsInstance> = Arc::new(narf_filesystem::MemFs::with_programs(
-        "pxprog",
-        &[("prog", &junk)],
-    ));
+    let fs: TcbArc<dyn narf_filesystem::FsInstance> = TcbArc::new(
+        narf_filesystem::MemFs::with_programs("pxprog", &[("prog", &junk)]),
+    );
     let auth = narf_filesystem::bootstrap_mount_authority();
     if crate::handlers::current_mount_arc(&auth, "/pxns_bin", fs).is_err() {
         crate::handlers::clear_current_mount_namespace_for_test();
@@ -1683,10 +1683,9 @@ fn smoke_interp_read_uses_private_ns() -> TestResult {
 
     // A memfs "ld.so" mounted ONLY in the private namespace.
     let payload = b"\x7fELF-fake-interpreter-bytes";
-    let fs: Arc<dyn narf_filesystem::FsInstance> = Arc::new(narf_filesystem::MemFs::with_seeds(
-        "pxld",
-        &[("ld.so", payload.as_slice())],
-    ));
+    let fs: TcbArc<dyn narf_filesystem::FsInstance> = TcbArc::new(
+        narf_filesystem::MemFs::with_seeds("pxld", &[("ld.so", payload.as_slice())]),
+    );
     let auth = narf_filesystem::bootstrap_mount_authority();
     if crate::handlers::current_mount_arc(&auth, "/pxinterp", fs).is_err() {
         crate::handlers::clear_current_mount_namespace_for_test();
@@ -3038,11 +3037,11 @@ fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
     }
 
     struct SlowDir {
-        file: Arc<SlowFile>,
+        file: TcbArc<SlowFile>,
     }
     impl DirOps for SlowDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-            (name == "prog").then(|| self.file.clone() as Arc<dyn FileOps>)
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
+            (name == "prog").then(|| self.file.clone() as TcbArc<dyn FileOps>)
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
@@ -3050,10 +3049,10 @@ fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
     }
 
     struct SlowFs {
-        root: Arc<SlowDir>,
+        root: TcbArc<SlowDir>,
     }
     impl FsInstance for SlowFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
         fn name(&self) -> &str {
@@ -3071,9 +3070,9 @@ fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
     // 128 junk bytes: >= the loader's 64-byte minimum, not a shebang, not
     // ELF — so a COMPLETED read reaches ELF validation and fails InvalidOp
     // without ever building a user context.
-    let fs: Arc<dyn FsInstance> = Arc::new(SlowFs {
-        root: Arc::new(SlowDir {
-            file: Arc::new(SlowFile {
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(SlowFs {
+        root: TcbArc::new(SlowDir {
+            file: TcbArc::new(SlowFile {
                 data: alloc::vec![0xAAu8; 128],
             }),
         }),
@@ -3520,7 +3519,7 @@ fn _unused_arc_witness() -> Arc<u8> {
 fn smoke_mount_registry_shared_by_legacy_and_fsopen() -> TestResult {
     use narf_filesystem::{FsError, FsInstance, MemFs};
     static BUILDS: AtomicU64 = AtomicU64::new(0);
-    fn build(source: &str, options: &str) -> Result<Arc<dyn FsInstance>, FsError> {
+    fn build(source: &str, options: &str) -> Result<TcbArc<dyn FsInstance>, FsError> {
         if source != "registry-source" || options != "token=ok" {
             return Err(FsError::InvalidData);
         }
@@ -3537,7 +3536,7 @@ fn smoke_mount_registry_shared_by_legacy_and_fsopen() -> TestResult {
             return Err(FsError::InvalidData);
         }
         BUILDS.fetch_add(1, Ordering::Relaxed);
-        Ok(Arc::new(MemFs::with_seeds(
+        Ok(TcbArc::new(MemFs::with_seeds(
             "registry-fixture",
             &[("marker", b"registered")],
         )))

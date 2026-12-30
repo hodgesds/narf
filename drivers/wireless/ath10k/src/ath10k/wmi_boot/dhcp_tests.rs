@@ -7,6 +7,7 @@
 use super::*;
 use crate::ath10k::interface::Device;
 use alloc::{string::String, sync::Arc};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::Interface;
 use narf_wireless::{AssociateRequest, ScanRequest, SecurityConfig, WirelessError};
@@ -59,13 +60,13 @@ fn five_ghz_policy() -> narf_wireless::reg::RegulatoryDomain {
             max_bandwidth_mhz: 20,
             max_power_dbm: 27,
             flags: narf_wireless::reg::RegFlags::empty(),
-                    dfs_cac_ms: 0,
+            dfs_cac_ms: 0,
         });
     }
     domain
 }
 type ModelDevice = Device<RadioModel>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<ModelDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<ModelDevice>>> = IrqSafeSpinLock::new(None);
 /// A rebound generation name (`interface::generation_name`) for the next
 /// Harness, in place of a fresh `wlan%d`.
 static NEXT_NAME: IrqSafeSpinLock<Option<&'static str>> = IrqSafeSpinLock::new(None);
@@ -89,7 +90,7 @@ struct NativeFirmware {
     nlo: bool,
 }
 struct Harness {
-    device: Arc<ModelDevice>,
+    device: TcbArc<ModelDevice>,
     policy: Arc<IrqSafeSpinLock<Option<narf_wireless::reg::RegulatoryDomain>>>,
     name: String,
     secured: bool,
@@ -327,7 +328,7 @@ impl Harness {
             five_ghz_policy()
         })));
         let current = policy.clone();
-        let device = Arc::new(Device::for_test(
+        let device = TcbArc::new(Device::for_test(
             &name,
             OWN,
             Arc::new(Mutex::new(radio)),
@@ -817,7 +818,7 @@ fn smoke_ath10k_5ghz_policy_overlap_and_live_restriction_are_terminal() -> TestR
                     max_bandwidth_mhz: 20,
                     max_power_dbm: 30,
                     flags: RegFlags::NO_IR,
-                                    dfs_cac_ms: 0,
+                    dfs_cac_ms: 0,
                 }),
             }
         }

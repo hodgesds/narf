@@ -22,6 +22,7 @@ use crate::cred::Cred;
 use crate::errno::{to_ret as err, *};
 use crate::handlers::{copy_from_user_vec, current_task_id, task_capable_in_own_ns, CAP_SYS_ADMIN};
 use crate::syscall::{SyscallReturn, TrapContext};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `landlock_abi_version` of Linux 7.1.
 const ABI_VERSION: u64 = 9;
@@ -155,7 +156,7 @@ fn create_ruleset(attr: u64, size: u64, flags: u32) -> Result<u64, i64> {
         rules: IrqSafeSpinLock::new(Arc::new(Rules::default())),
     });
     let entry = crate::fd::FdEntry {
-        ops: Arc::new(RulesetFile { ruleset }),
+        ops: TcbArc::new(RulesetFile { ruleset }),
         offset: 0,
         flags: crate::fd::FD_CLOEXEC,
         status_flags: crate::fd::O_RDWR,
@@ -314,7 +315,7 @@ fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Object, bool), i64> {
         None if kind != FileType::File => {
             path::in_filesystem(&name.path, &*file).map(HeldInode::File)
         }
-        _ => Some(HeldInode::of_file(Arc::clone(&file))),
+        _ => Some(HeldInode::of_file(TcbArc::clone(&file))),
     };
     let found = match &inode {
         Some(HeldInode::Dir(dir)) => Found::Dir(&**dir),
@@ -329,7 +330,7 @@ fn node_from_fd(task: u64, fd: i32) -> Result<(Node, Object, bool), i64> {
             .ok_or(EBADFD)?
     } else {
         Node::Inode {
-            superblock: Arc::as_ptr(&superblock) as usize,
+            superblock: TcbArc::as_ptr(&superblock) as usize,
             key,
         }
     };

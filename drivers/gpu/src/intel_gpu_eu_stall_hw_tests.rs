@@ -20,6 +20,7 @@ use core::{
 };
 use narf_filesystem::{FileOps, FsError, FsFuture, IoctlContext, ReadOptions};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 fn lnl_gt(did: u16) -> (EuStallWindow, Arena, GuCGt<EuStallWindow, Arena>, u32) {
     let platform = GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake);
@@ -194,7 +195,7 @@ impl UserBackend for Mailbox {
 }
 struct Cpu {
     wire: User,
-    file: SharedRegistryLock<Option<Arc<dyn FileOps>>>,
+    file: SharedRegistryLock<Option<TcbArc<dyn FileOps>>>,
     install: AtomicBool,
 }
 impl Cpu {
@@ -227,7 +228,7 @@ impl IoctlContext for Cpu {
         narf_lib::context::might_fault();
         self.wire.write(address, bytes)
     }
-    fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+    fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
         assert!(!cloexec);
         if !self.install.load(Ordering::Acquire) {
             return Err(FsError::OutOfMemory);
@@ -268,7 +269,7 @@ fn smoke_lnl_eu_stall_raw_query_open_cancel_reopen_and_full_reset_owner() -> Tes
     ALLOWED.store(true, Ordering::Release);
     for did in [0x6420, 0x64a0, 0x64b0] {
         let (io, arena, mut gt, base) = lnl_gt(did);
-        let backend = Arc::new(Mailbox {
+        let backend = TcbArc::new(Mailbox {
             status: SharedRegistryLock::new(Some(UserStatus {
                 epoch: gt.user_epoch().unwrap(),
                 platform: GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake),

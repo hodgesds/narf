@@ -27,6 +27,7 @@ use crate::typec::devices::{
 };
 use crate::typec::PortDataCaps;
 use crate::typec_class::{typec_register, typec_unregister};
+use narf_lib::tcb_arena::TcbArc;
 
 fn reset() {
     crate::typec_class::__reset_for_test();
@@ -41,7 +42,7 @@ fn finish(r: Result<(), &'static str>) -> TestResult {
     }
 }
 
-fn node(parts: &[&str]) -> Option<Arc<Kobject>> {
+fn node(parts: &[&str]) -> Option<TcbArc<Kobject>> {
     let mut cur = get_root();
     for p in parts {
         cur = cur.get_child(p)?;
@@ -54,7 +55,7 @@ fn show(n: &Kobject, attr: &str) -> Option<String> {
 }
 
 /// Every attribute of `n` and its value, sorted by name.
-fn attrs(n: &Arc<Kobject>) -> Vec<(String, String)> {
+fn attrs(n: &TcbArc<Kobject>) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = n
         .attr_names()
         .into_iter()
@@ -198,7 +199,7 @@ fn smoke_pd_capabilities_and_pdos() -> TestResult {
             .kobject()
             .get_child("source-capabilities")
             .ok_or("source-capabilities missing")?;
-        if !Arc::ptr_eq(&caps, src.kobject())
+        if !TcbArc::ptr_eq(&caps, src.kobject())
             || show(&caps, "uevent").as_deref() != Some("")
             || !events.drain(8).is_empty()
         {
@@ -218,7 +219,7 @@ fn smoke_pd_capabilities_and_pdos() -> TestResult {
         {
             return Err("PDO directories wrong");
         }
-        let pdo = |name: &str| -> Result<Arc<Kobject>, &'static str> {
+        let pdo = |name: &str| -> Result<TcbArc<Kobject>, &'static str> {
             caps.get_child(name).ok_or("PDO missing")
         };
         let first = pdo("1:fixed_supply")?;
@@ -302,7 +303,7 @@ fn smoke_pd_capabilities_and_pdos() -> TestResult {
         if names != ["1:fixed_supply", "2:variable_supply"] {
             return Err("a 0 PDO must end the sink list");
         }
-        let sink = |name: &str| -> Result<Arc<Kobject>, &'static str> {
+        let sink = |name: &str| -> Result<TcbArc<Kobject>, &'static str> {
             snk.kobject().get_child(name).ok_or("sink PDO missing")
         };
         if attrs(&sink("1:fixed_supply")?)
@@ -401,7 +402,7 @@ fn smoke_typec_pd_links() -> TestResult {
         if ppd.name() != "pd1"
             || !partner
                 .get_child("pd1")
-                .is_some_and(|n| Arc::ptr_eq(&n, ppd.kobject()))
+                .is_some_and(|n| TcbArc::ptr_eq(&n, ppd.kobject()))
         {
             return Err("partner object not pd1 under the partner");
         }

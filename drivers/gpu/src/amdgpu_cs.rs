@@ -97,6 +97,7 @@ use crate::amdgpu_uapi as uapi;
 use crate::amdgpu_vm::{self, VmState};
 use crate::drm_ioctl_bridge::{copy_in, copy_out};
 use crate::drm_uapi;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// `AMDGPU_GFX_SDMA_IB_PACKET_SIZE_MAX_DW`.
 const IB_PACKET_SIZE_MAX_DW: u64 = 0xF_FFFF;
@@ -555,7 +556,7 @@ pub trait Submitter: Send + Sync {
         vm: &'a VmState,
         submission: &'a Submission,
         health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        deps: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>>;
     /// Refuse unsupported entity combinations before dependency waits or BO
     /// placement changes; actual submission rechecks its live admission.
@@ -637,7 +638,7 @@ impl<T: Submitter> Submitter for ArenaSubmitter<T> {
         vm: &'a VmState,
         submission: &'a Submission,
         health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        deps: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         self.0.submit(vm, submission, health, deps)
     }
@@ -765,8 +766,8 @@ pub(crate) struct QueuedJob {
     pub vm: VmState,
     pub submission: Submission,
     pub health: narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-    pub deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
-    pub update: Option<Arc<crate::amdgpu_vm::Update>>,
+    pub deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
+    pub update: Option<TcbArc<crate::amdgpu_vm::Update>>,
     pub ticket: u64,
 }
 impl core::fmt::Debug for QueuedJob {
@@ -788,7 +789,7 @@ impl SchedJob for QueuedJob {
     fn health(&self) -> &narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health> {
         &self.health
     }
-    fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
+    fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>] {
         &self.deps
     }
     fn update(&self) -> Option<&crate::amdgpu_vm::Update> {
@@ -816,8 +817,8 @@ pub(crate) fn dep_deadline() -> u64 {
 pub(crate) fn elide_ordered_deps(
     context: u64,
     ticket: u64,
-    deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
-) -> Vec<Arc<dyn narf_filesystem::DrmFence>> {
+    deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
+) -> Vec<TcbArc<dyn narf_filesystem::DrmFence>> {
     deps.into_iter()
         .filter(|f| {
             !(f.context() == Some(context)
@@ -912,7 +913,7 @@ fn resolve_job(
     ip: (u32, u32, u32),
     handle: u64,
     owner: u64,
-) -> Result<Option<Arc<JobFence>>, FsError> {
+) -> Result<Option<TcbArc<JobFence>>, FsError> {
     if ctx.get(ctx_id).is_none() {
         return Err(FsError::InvalidData);
     }
@@ -934,6 +935,7 @@ pub struct JobFence {
     /// fence owner (`amdgpu_sync_get_owner`).
     owner: u64,
     timeline: Option<u64>,
+    self_weak: TcbWeak<Self>,
 }
 impl core::fmt::Debug for JobFence {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -945,12 +947,13 @@ impl core::fmt::Debug for JobFence {
 }
 impl crate::drm::syncobj::DmaFence for JobFence {
     fn completion_hint(
-        self: Arc<Self>,
+        &self,
+        _this: &TcbArc<dyn crate::drm::syncobj::DmaFence>,
         deadline_ns: u64,
     ) -> Option<narf_filesystem::FsFuture<'static, bool>> {
-        Some(Box::pin(async move {
-            self.engine.wait(self.seq, deadline_ns).await
-        }))
+        let engine = self.engine.clone();
+        let seq = self.seq;
+        Some(Box::pin(async move { engine.wait(seq, deadline_ns).await }))
     }
 
     fn is_signalled(&self) -> bool {
@@ -983,12 +986,17 @@ impl crate::drm::syncobj::DmaFence for JobFence {
         "amdgpu"
     }
     /// A sync_file of a job holds the job itself.
-    fn drm_leaves(self: Arc<Self>) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
-        Some(alloc::vec![self as Arc<dyn narf_filesystem::DrmFence>])
+    fn drm_leaves(
+        &self,
+        _this: &TcbArc<dyn crate::drm::syncobj::DmaFence>,
+    ) -> Option<Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
+        Some(alloc::vec![
+            self.self_weak.upgrade()? as TcbArc<dyn narf_filesystem::DrmFence>
+        ])
     }
 }
 impl JobFence {
-    fn new(engine: &Arc<dyn Submitter>, card: u32, seq: u64, owner: u64) -> Arc<Self> {
+    fn new(engine: &Arc<dyn Submitter>, card: u32, seq: u64, owner: u64) -> TcbArc<Self> {
         Self::on_timeline(engine, card, seq, owner, None)
     }
     pub(crate) fn on_timeline(
@@ -997,25 +1005,28 @@ impl JobFence {
         seq: u64,
         owner: u64,
         timeline: Option<u64>,
-    ) -> Arc<Self> {
-        Arc::new(JobFence {
+    ) -> TcbArc<Self> {
+        TcbArc::new_cyclic(|self_weak| JobFence {
             timeline,
             engine: engine.clone(),
             card,
             seq,
             owner,
+            self_weak: self_weak.clone(),
         })
     }
 }
 /// A job as a reservation fence (implicit sync on shared buffers).
 impl narf_filesystem::DrmFence for JobFence {
     fn completion_hint(
-        self: Arc<Self>,
+        &self,
+        _this: &TcbArc<dyn narf_filesystem::DrmFence>,
         deadline_ns: u64,
     ) -> Option<narf_filesystem::FsFuture<'static, bool>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let __inner = { crate::drm::syncobj::DmaFence::completion_hint(self, deadline_ns) };
+        let this: TcbArc<dyn crate::drm::syncobj::DmaFence> = self.self_weak.upgrade()?;
+        let __inner = { crate::drm::syncobj::DmaFence::completion_hint(self, &this, deadline_ns) };
         __inner.map(|__fut| {
             narf_filesystem::ioctl_domain::scope_future(narf_lib::id::DomainId::DRIVER_2, __fut)
         })
@@ -1061,7 +1072,7 @@ impl narf_filesystem::DrmFence for JobFence {
 }
 
 /// Linux scheduled dependencies observe dispatch before the completion fence.
-struct Scheduled(Arc<JobFence>);
+struct Scheduled(TcbArc<JobFence>);
 impl narf_filesystem::DrmFence for Scheduled {
     fn is_signalled(&self) -> bool {
         let _instance_scope =
@@ -1315,7 +1326,7 @@ pub struct CsOpen<'a> {
     pub vm: &'a VmState,
     pub gem: &'a crate::amdgpu_gem::GemState,
     pub ctx: &'a crate::amdgpu_ctx::CtxState,
-    pub syncobjs: &'a IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+    pub syncobjs: &'a narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
     pub bo_lists: &'a crate::amdgpu_bo_list::BoListTable,
     /// The caller's descriptor table (FENCE_TO_HANDLE's fd forms); `None`
     /// for a kernel caller.
@@ -1350,7 +1361,7 @@ async fn nap() {
 /// (placement) stops with `Canceled` once a reset waits for it.
 pub(crate) async fn wait_kernel(
     card: u32,
-    fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
     started: u64,
     holds_gate: bool,
 ) -> Result<(), FsError> {
@@ -1376,7 +1387,7 @@ struct SubmissionAdmission<'a> {
     // Drop the guard before the sampled foreign fence references.
     guard: crate::amdgpu_gem::PlacementGuard,
     snapshots: Vec<DmaResvSnapshot<'a>>,
-    implicit: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    implicit: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
 }
 
 /// `amdgpu_sync_test_fence`: whether a job of the space `own` waits for a fence
@@ -1581,7 +1592,7 @@ async fn dispatch_on(
     };
     // amdgpu_cs_p2_syncobj_in / _timeline_wait: drm_syncobj_find_fence,
     // waiting up to 5 s for an unsubmitted point under WAIT_FOR_SUBMIT.
-    let mut waits: Vec<Arc<dyn crate::drm::syncobj::DmaFence>> = Vec::new();
+    let mut waits: Vec<TcbArc<dyn crate::drm::syncobj::DmaFence>> = Vec::new();
     for p in &submission.in_syncobjs {
         let core = open
             .syncobjs
@@ -1623,8 +1634,8 @@ async fn dispatch_on(
             vm.owner(),
         )?;
         if let Some(job) = job {
-            let dep: Arc<dyn narf_filesystem::DrmFence> = if d.scheduled {
-                Arc::new(Scheduled(job))
+            let dep: TcbArc<dyn narf_filesystem::DrmFence> = if d.scheduled {
+                TcbArc::new(Scheduled(job))
             } else {
                 job
             };
@@ -1764,7 +1775,7 @@ async fn dispatch_on(
     // amdgpu_cs_post_dependencies: a timeline point for a non-zero point,
     // the payload otherwise.
     for (core, point) in out {
-        let fence = job.clone() as Arc<dyn crate::drm::syncobj::DmaFence>;
+        let fence = job.clone() as TcbArc<dyn crate::drm::syncobj::DmaFence>;
         if point != 0 {
             core.add_point(fence, point);
         } else {
@@ -1912,7 +1923,7 @@ fn fence_to_handle(
     let b = unsafe { copy_in(arg, 32)? };
     let (ctx_id, ip, seq) = fence_entry(&b[0..FENCE_SIZE]);
     let what = u32::from_le_bytes(b[24..28].try_into().unwrap());
-    let fence: Arc<dyn crate::drm::syncobj::DmaFence> =
+    let fence: TcbArc<dyn crate::drm::syncobj::DmaFence> =
         match resolve_job(card, engine, open.ctx, ctx_id, ip, seq, open.vm.owner())? {
             Some(job) => job,
             None => crate::drm::syncobj::stub(),

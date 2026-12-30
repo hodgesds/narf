@@ -6,6 +6,7 @@
 //! Linux nl80211_get_key/get_key_callback: NEW_KEY reply with top-level and
 //! nested cipher/sequence/index, and no temporal key bytes.
 use super::*;
+use alloc::sync::Arc;
 use alloc::{boxed::Box, vec};
 use core::future::Future;
 use narf_net::netlink_generic::DeferredRequest;

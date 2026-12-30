@@ -875,7 +875,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         vm: &'a crate::amdgpu_vm::VmState,
         submission: &'a crate::amdgpu_cs::Submission,
         health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
+        deps: &'a [narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
             if health.lost_vram() {

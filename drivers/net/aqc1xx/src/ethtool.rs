@@ -29,7 +29,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::os::{narf_bus, narf_net};
@@ -52,6 +51,7 @@ use crate::hw::{
 };
 use crate::netdev::AqNetIf;
 use crate::nic::{link_mode, AqDuplex, AqLinkKsettings, AqNic, AqNicInner, AqPort};
+use crate::os::narf_lib::tcb_arena::TcbArc;
 use crate::ring::AtlRingType;
 
 type R<T> = narf_net::nic::Result<T>;
@@ -607,7 +607,7 @@ const fn align(x: u32, a: u32) -> u32 {
 /// `aq_set_ringparam`: `-EOPNOTSUPP` for mini / jumbo rings; close a
 /// running device, clamp both ring sizes to the caps and round up to
 /// the descriptor multiple, reallocate the vectors, reopen.
-pub fn aq_set_ringparam(nic: &Arc<AqNic>, ring: &RingParam) -> AqResult {
+pub fn aq_set_ringparam(nic: &TcbArc<AqNic>, ring: &RingParam) -> AqResult {
     if ring.rx_mini_pending != 0 || ring.rx_jumbo_pending != 0 {
         return Err(NicError::NotSupported);
     }
@@ -734,7 +734,7 @@ pub fn aq_ethtool_set_coalesce(nic: &mut AqNicInner, coal: &Coalesce) -> AqResul
 /// flags, `-EINVAL` when the old and new flags together name more than
 /// one loopback; a DMA-network loopback change restarts a running
 /// device, any other loopback change goes to `aq_nic_set_loopback`.
-pub fn aq_ethtool_set_priv_flags(nic: &Arc<AqNic>, flags: u32) -> AqResult {
+pub fn aq_ethtool_set_priv_flags(nic: &TcbArc<AqNic>, flags: u32) -> AqResult {
     let priv_flags = {
         let mut g = nic.lock();
         let priv_flags = g.hw.cfg.priv_flags;
@@ -991,7 +991,7 @@ fn netif_mapped_mask() -> u64 {
 /// netdev's driver-owned `hw_features` / `features`
 /// (`iface::set_hw_features`). `n_stats` / `regdump_len` follow
 /// `statistics()` / `registers_len()` on every call.
-pub fn aq_ethtool_init(nic: &Arc<AqNic>) {
+pub fn aq_ethtool_init(nic: &TcbArc<AqNic>) {
     let name = nic.ifname();
     if name.is_empty() {
         return;
@@ -1091,7 +1091,7 @@ fn aq_mqprio_opt_error(nic: &AqNicInner, mqprio: &Mqprio, num_tc: u32) -> Option
 /// is the netdev's view: `num_tc` (`netdev_set_num_tc` in
 /// `aq_nic_setup_tc_mqprio`) and `tc_to_txq` as `aq_nic_start` last set it
 /// (`netdev_set_tc_queue`; `netdev_set_num_tc` does not clear it in 7.4).
-pub fn aq_ndo_setup_tc_mqprio(nic: &Arc<AqNic>, mqprio: &mut Mqprio) -> AqResult {
+pub fn aq_ndo_setup_tc_mqprio(nic: &TcbArc<AqNic>, mqprio: &mut Mqprio) -> AqResult {
     let has_min_rate = mqprio.flags & narf_net::nic::TC_MQPRIO_F_MIN_RATE != 0;
     let has_max_rate = mqprio.flags & narf_net::nic::TC_MQPRIO_F_MAX_RATE != 0;
     let num_tc = u32::from(mqprio.num_tc);

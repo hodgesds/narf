@@ -161,13 +161,14 @@ mod tests {
     use super::*;
     use crate::namespaces::NetNamespace;
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::tcb_arena::TcbArc;
     use narf_net::netlink_route::link_ops::{LinkNets, NetNsRef};
 
     /// `RTNLGRP_LINK` as a mask.
     const LINK: u32 = 1;
 
     /// The message and the id that `socket` receives with it.
-    fn received(socket: &Arc<SocketFile>) -> Option<(usize, Option<i32>)> {
+    fn received(socket: &TcbArc<SocketFile>) -> Option<(usize, Option<i32>)> {
         let mut buf = [0u8; 32];
         let got = socket.dispatch_op(SocketOp::Recv {
             buf: &mut buf,

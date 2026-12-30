@@ -44,8 +44,8 @@
 //! `/sys/class/rtc/rtc0/`.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 
@@ -288,8 +288,8 @@ impl FileOps for DevRtc {
     /// `rtc_dev_open`: the exclusive per-open file (EBUSY while another
     /// open holds `/dev/rtc0`), which carries the event `read`, `poll` and
     /// the release that stops the update and periodic interrupts.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        let file: Arc<dyn FileOps> = crate::rtc_class::open(Arc::new(DevRtc))?;
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        let file: TcbArc<dyn FileOps> = crate::rtc_class::open(TcbArc::new(DevRtc))?;
         Ok(Some(file))
     }
 

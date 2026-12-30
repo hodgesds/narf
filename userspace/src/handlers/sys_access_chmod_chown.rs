@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 const AT_EACCESS: u64 = 0x200;
@@ -151,7 +152,7 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
         let creds = access_creds(eaccess);
         match proc_namespace_fd_from_path(task, &walked, &proc_prefix, creds) {
             Ok(Some(nsfd)) => {
-                let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> = nsfd;
+                let file: TcbArc<dyn narf_filesystem::FileOps> = nsfd;
                 access_file(ctx, &file, mode, eaccess);
                 return;
             }
@@ -329,7 +330,7 @@ fn access_dir(
 /// whether it is allowed.
 fn access_file(
     ctx: &mut dyn TrapContext,
-    file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    file: &TcbArc<dyn narf_filesystem::FileOps>,
     mode: u32,
     eaccess: bool,
 ) -> bool {

@@ -205,6 +205,12 @@ impl PtFlags {
     pub const fn may_write(self) -> bool {
         self.0 & Self::ACCESS.0 == Self::AP_RW_EL0.0
     }
+
+    /// The same for a page that `MADV_FREE` gave up: neither used nor written.
+    #[inline]
+    pub(crate) const fn given_up(self) -> Self {
+        Self(self.0 | Self::LAZYFREE.0 | Self::READ_ONLY.0).without(Self::AF)
+    }
 }
 
 impl core::ops::BitOr for PtFlags {
@@ -280,7 +286,7 @@ impl PageTableEntry {
     /// This leaf once MADV_FREE gave the page up: neither used nor written.
     #[inline]
     pub(crate) const fn given_up(self) -> Self {
-        Self((self.0 | PtFlags::LAZYFREE.0 | PtFlags::READ_ONLY.0) & !PtFlags::AF.0)
+        Self(PtFlags(self.0).given_up().0)
     }
 
     #[inline]
@@ -288,11 +294,47 @@ impl PageTableEntry {
         self.0 & PtFlags::LAZYFREE.0 != 0
     }
 
+    /// Never: Linux has no soft-dirty bit on this architecture (`HAVE_ARCH_SOFT_DIRTY`).
+    #[inline]
+    pub(crate) const fn is_soft_clean(self) -> bool {
+        false
+    }
+
+    /// Itself: see [`Self::is_soft_clean`].
+    #[inline]
+    pub(crate) const fn soft_clean(self) -> Self {
+        self
+    }
+
     /// `pte_dirty`: a page counts as written once it can be.
     #[inline]
     pub(crate) const fn is_written(self) -> bool {
         PtFlags(self.0).may_write()
     }
+
+    /// This leaf for the page once it lies at `phys` (`remove_migration_pte`). What it allows, and
+    /// what is known of its use, stays: one that several mappings have could not be written to
+    /// through this before either.
+    #[inline]
+    pub(crate) const fn moved_to(self, phys: PhysAddr) -> Self {
+        Self((self.0 & !PTE_ADDR_MASK) | phys.raw())
+    }
+}
+
+/// `leaf` is about to map user page `virt`: see [`sync_user_exec`].
+///
+/// # Safety
+/// `leaf` names a live 4 KiB frame that the kernel's map of memory covers.
+pub(crate) unsafe fn before_user_leaf(virt: VirtAddr, leaf: PageTableEntry) {
+    // SAFETY: forwarded.
+    unsafe {
+        sync_user_exec(
+            virt,
+            leaf.addr(),
+            4096,
+            PtFlags(leaf.raw() & !PTE_ADDR_MASK),
+        )
+    };
 }
 
 /// What every 4 KiB leaf has: valid, a page, accessed and inner-shareable. The first use of a
@@ -878,6 +920,23 @@ unsafe fn next_table(
     virt: VirtAddr,
     refusable: bool,
 ) -> Result<PhysAddr, MapError> {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        next_table_charged(entry, virt, |phys| {
+            crate::kmem::charge_table(phys, refusable)
+        })
+    }
+}
+
+/// [`ensure_next_table`], where `charge` has somebody charged for a new table of a program.
+///
+/// # Safety
+/// As [`ensure_next_table`].
+unsafe fn next_table_charged(
+    entry: &mut PageTableEntry,
+    virt: VirtAddr,
+    charge: impl FnOnce(PhysAddr) -> Result<(), crate::reclaim::ReclaimTicket>,
+) -> Result<PhysAddr, MapError> {
     if entry.is_valid() {
         // Must be a TABLE (bit 1 = 1) — BLOCK entries stop the walk.
         if (entry.0 & 0b11) != 0b11 {
@@ -888,7 +947,7 @@ unsafe fn next_table(
     let frame = crate::frame::alloc_frame().map_err(|_| MapError::NoFrame)?;
     let next = frame.start_address();
     if virt.as_u64() >> 48 == 0 {
-        if let Err(ticket) = crate::kmem::charge_table(next, refusable) {
+        if let Err(ticket) = charge(next) {
             crate::frame::free_frame(frame);
             return Err(MapError::TableRefused(ticket));
         }
@@ -1352,7 +1411,8 @@ pub unsafe fn map_4kb_scatter_range(
 /// descriptor is installed. Non-zero backing entries are subsequently mapped
 /// under the same root lock and published with one descriptor barrier. Zero
 /// entries remain lazy holes. A page that stays where it is and was not used yet still counts
-/// as unused.
+/// as unused, and one that `MADV_FREE` gave up and nobody has written to since still as given
+/// up.
 ///
 /// This is the batched permission-rewrite primitive used by `mprotect` and the
 /// parent-side COW write-protect pass after `fork`. On failure, descriptors
@@ -1405,15 +1465,20 @@ pub unsafe fn rewrite_4kb_scatter_range(
     }
 
     let _guard = pt_lock_for(root).lock();
-    // `pte_modify`: a leaf that keeps its frame keeps its access flag. A block of a
-    // mapping's backing, which is what callers pass, is 64 pages.
+    // `pte_modify`: a leaf that keeps its frame keeps its access flag, and the mark of
+    // `MADV_FREE`, with which it is read-only. A block of a mapping's backing, which is what
+    // callers pass, is 64 pages.
     let mut unused = [0u64; 8];
+    let mut given_up = [0u64; 8];
     let note = |page: u64, leaf: PageTableEntry| {
-        if leaf.raw() & PtFlags::AF.bits() == 0 && backing[page as usize] == leaf.addr() {
-            if let Some(word) = unused.get_mut((page / 64) as usize) {
-                *word |= 1 << (page % 64);
+        let same = backing[page as usize] == leaf.addr();
+        let add = |pages: &mut [u64; 8], says: bool| {
+            if let Some(word) = pages.get_mut((page / 64) as usize) {
+                *word |= u64::from(same && says) << (page % 64);
             }
-        }
+        };
+        add(&mut unused, leaf.raw() & PtFlags::AF.bits() == 0);
+        add(&mut given_up, leaf.is_given_up() && !leaf.is_written());
         cleared(page as usize);
     };
     // SAFETY: complete range validation and the held root lock are above.
@@ -1426,11 +1491,18 @@ pub unsafe fn rewrite_4kb_scatter_range(
     clear_result?;
 
     let mut flags_for = |index: usize, phys| {
-        let flags = flags_for(index, phys);
-        match unused.get(index / 64) {
-            Some(word) if *word & (1 << (index % 64)) != 0 => flags | PtFlags::OLD,
-            _ => flags,
+        let is_in = |pages: &[u64; 8]| {
+            let word = pages.get(index / 64);
+            word.is_some_and(|word| (word >> (index % 64)) & 1 != 0)
+        };
+        let mut flags = flags_for(index, phys);
+        if is_in(&given_up) {
+            flags = flags.given_up();
         }
+        if is_in(&unused) {
+            flags = flags | PtFlags::OLD;
+        }
+        flags
     };
     // SAFETY: validated backing stays live and the root lock is held.
     let (attempted, result) = unsafe {
@@ -1732,15 +1804,21 @@ pub(crate) unsafe fn set_access_flags(
 const PTE_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 
 /// [`ensure_next_table`] for a table above the leaf of a user page.
+/// `space` is charged for a new one if it is there, and else the current task.
 ///
 /// # Safety
 /// `entry` is a live slot of a table whose lock ([`pt_lock_for`]) the caller holds.
 pub(crate) unsafe fn ensure_user_table(
     entry: &mut PageTableEntry,
     virt: VirtAddr,
+    space: Option<&crate::KernelCharge>,
 ) -> Result<PhysAddr, MapError> {
     // SAFETY: forwarded.
-    unsafe { ensure_next_table(entry, virt) }
+    unsafe {
+        next_table_charged(entry, virt, |phys| {
+            crate::kmem::charge_table_to(space, phys)
+        })
+    }
 }
 
 /// Tear down a 4 KiB mapping at `virt` under `root`. Returns the
@@ -1943,6 +2021,111 @@ pub unsafe fn protect_4kb(root: PhysAddr, virt: VirtAddr, flags: PtFlags) -> Res
         tlb_invalidate_va_all_asids_inner_shareable(virt);
     }
     Ok(())
+}
+
+/// Retype the 2 MiB block descriptor covering `virt` to Tagged
+/// Normal (`ATTR_TAGGED`), break-before-make: clear the L2
+/// descriptor, broadcast-invalidate, then install the same
+/// block with only the AttrIndx field changed. This is the
+/// alias-closure mechanism for whole-block owners (the TCB
+/// arena's superchunks and its adopted early pool): the direct
+/// -map alias of a tagged window page must itself be Tagged
+/// Normal, or an untagged pointer through the alias reaches
+/// the bytes unchecked and the window tagging is decorative.
+///
+/// Refuses (false, nothing changed) unless `virt` is 2 MiB
+/// aligned and covered by a valid L2 block descriptor whose
+/// output address is the block `virt` names in the direct map
+/// shape the caller established. Idempotent when the block is
+/// already Tagged Normal.
+///
+/// # Safety
+/// `root` is the live kernel root and the caller exclusively
+/// owns every page of the 2 MiB block: during the break half
+/// the block is unmapped on every CPU, so no other code may
+/// access any neighbour page in it, and no pointer into it may
+/// be published until this returns. The caller stores the
+/// allocation tags (`stg`) after this returns and before
+/// publishing tagged pointers.
+pub unsafe fn retag_block_2mb_tagged(root: PhysAddr, virt: VirtAddr) -> bool {
+    let va = virt.as_u64();
+    if va & ((1 << 21) - 1) != 0 {
+        return false;
+    }
+    let _guard = pt_lock_for(root).lock();
+    let idx = WalkIndices::from_virt(virt);
+    // SAFETY: root is kernel-reachable and the mutation lock
+    // is held; table descriptors name kernel-reachable tables.
+    let l0 = unsafe { &*root.kernel_mut_ptr::<PageTable>() };
+    let l0e = l0.entries[idx.l0];
+    if !entry_is_table(l0e) {
+        return false;
+    }
+    // SAFETY: as above.
+    let l1 = unsafe { &*l0e.addr().kernel_mut_ptr::<PageTable>() };
+    let l1e = l1.entries[idx.l1];
+    if !entry_is_table(l1e) {
+        return false;
+    }
+    // SAFETY: as above.
+    let l2 = unsafe { &mut *l1e.addr().kernel_mut_ptr::<PageTable>() };
+    let block = l2.entries[idx.l2];
+    // Valid block: bit0 set, bit1 clear. A table descriptor
+    // here means the block was split; retyping per-page is a
+    // different operation and this helper refuses it.
+    if !block.is_valid() || (block.raw() & 0b10) != 0 {
+        return false;
+    }
+    if block.raw() & PtFlags::ATTR_MASK.bits() == PtFlags::ATTR_TAGGED.bits() {
+        return true;
+    }
+    // Break: clear the descriptor and retire every cached
+    // translation of the block before the make half. The
+    // caller owns the whole block, so the transient hole is
+    // unobservable to any legitimate access.
+    l2.entries[idx.l2] = PageTableEntry::EMPTY;
+    // SAFETY: descriptor cleared above; broadcast TLBI is
+    // unconditional at EL1.
+    unsafe {
+        publish_table_write();
+        narf_arch::aarch64::sysreg::tlbi_all_inner_shareable();
+    }
+    // Make: same block, Tagged Normal attribute.
+    let tagged = (block.raw() & !PtFlags::ATTR_MASK.bits()) | PtFlags::ATTR_TAGGED.bits();
+    l2.entries[idx.l2] = PageTableEntry::from_raw(tagged);
+    // SAFETY: publish the new descriptor before any access
+    // through the block.
+    unsafe { publish_table_write() };
+    true
+}
+
+/// AttrIndx field of the L2 block descriptor covering `virt`,
+/// or `None` when it is not a valid block. Read-only census
+/// for alias-closure smokes.
+///
+/// # Safety
+/// `root` is a live kernel-reachable root.
+pub unsafe fn block_2mb_attr(root: PhysAddr, virt: VirtAddr) -> Option<u64> {
+    let idx = WalkIndices::from_virt(virt);
+    // SAFETY: caller contract; read-only walk.
+    let l0 = unsafe { &*root.kernel_mut_ptr::<PageTable>() };
+    let l0e = l0.entries[idx.l0];
+    if !entry_is_table(l0e) {
+        return None;
+    }
+    // SAFETY: as above.
+    let l1 = unsafe { &*l0e.addr().kernel_mut_ptr::<PageTable>() };
+    let l1e = l1.entries[idx.l1];
+    if !entry_is_table(l1e) {
+        return None;
+    }
+    // SAFETY: as above.
+    let l2 = unsafe { &*l1e.addr().kernel_mut_ptr::<PageTable>() };
+    let block = l2.entries[idx.l2];
+    if !block.is_valid() || (block.raw() & 0b10) != 0 {
+        return None;
+    }
+    Some(block.raw() & PtFlags::ATTR_MASK.bits())
 }
 
 /// If the last-level (L3) table covering `virt` in `root` holds no valid

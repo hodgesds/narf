@@ -50,6 +50,7 @@ use narf_lib::errno::{EEXIST, EOPNOTSUPP, EPROBE_DEFER};
 use narf_lib::mutex::Mutex;
 use narf_lib::shared_alloc::SharedAllocScope;
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::fwnode::{
     fwnode_connection_find_match, fwnode_device_is_compatible, fwnode_get_parent,
@@ -143,7 +144,7 @@ pub enum SysfsParent {
     /// No parent device: `/sys/devices/virtual/usb_role/<name>`.
     Virtual,
     /// Under this parent device node, in its `usb_role/` class directory.
-    Device(Arc<Kobject>),
+    Device(TcbArc<Kobject>),
     /// The parent device node does not exist yet; the provider calls
     /// [`UsbRoleSwitch::publish_under`] once it does.
     Deferred,
@@ -193,9 +194,9 @@ pub struct UsbRoleSwitch {
     /// with no CPU spinning or masked for the lock's sake.
     lock: Mutex<()>,
     /// The device node, once published.
-    kobj: IrqSafeSpinLock<Option<Arc<Kobject>>>,
+    kobj: IrqSafeSpinLock<Option<TcbArc<Kobject>>>,
     /// The parent device node, once published under one.
-    parent: IrqSafeSpinLock<Option<Arc<Kobject>>>,
+    parent: IrqSafeSpinLock<Option<TcbArc<Kobject>>>,
 }
 
 impl core::fmt::Debug for UsbRoleSwitch {
@@ -225,7 +226,7 @@ impl UsbRoleSwitch {
         self.registered.load(Ordering::Acquire)
     }
     /// The switch's sysfs node, once published.
-    pub fn kobject(&self) -> Option<Arc<Kobject>> {
+    pub fn kobject(&self) -> Option<TcbArc<Kobject>> {
         self.kobj.lock().clone()
     }
 
@@ -267,7 +268,7 @@ impl UsbRoleSwitch {
 
     /// Publish a [`SysfsParent::Deferred`] switch under its parent device
     /// node. Idempotent.
-    pub fn publish_under(self: &Arc<Self>, parent: &Arc<Kobject>) {
+    pub fn publish_under(self: &Arc<Self>, parent: &TcbArc<Kobject>) {
         if self.is_registered() {
             sysfs::publish(self, Some(parent));
         }

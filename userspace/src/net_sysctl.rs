@@ -14,6 +14,7 @@ use alloc::sync::Arc;
 #[cfg(feature = "container")]
 use alloc::sync::Weak;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::procfs::{register_proc, ProcFile};
 use narf_filesystem::{FileOps, FsError};
@@ -203,7 +204,7 @@ impl ProcFile for NamespaceKey {
         }
     }
 
-    fn open(&self, _ino: u64, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open(&self, _ino: u64, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if write && !self.writable() {
             return Err(FsError::PermissionDenied);
         }

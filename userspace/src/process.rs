@@ -20,6 +20,7 @@
 //!    running user program routes into the kernel.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::handlers::CheckedPath;
 use crate::new_frames::NewFrames;
@@ -298,7 +299,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     aux: &[AuxEntry],
     root: Option<&str>,
     pid: crate::ProcessId,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
     execfn: Option<&str>,
 ) -> Result<UserProcess, ProcessLoadError> {
     // SAFETY: forwarding this function's contract.
@@ -321,7 +322,7 @@ pub(crate) unsafe fn load_user_process_past<S: crate::elf::ExecBytes + ?Sized>(
     aux: &[AuxEntry],
     root: Option<&str>,
     pid: crate::ProcessId,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
     execfn: Option<&str>,
     no_return: &dyn Fn(),
 ) -> Result<UserProcess, ProcessLoadError> {
@@ -1681,20 +1682,20 @@ fn aux_pair(e: &AuxEntry) -> (u32, u64) {
 /// read here: the loader reads its headers through [`OpenInterpreter::source`] and
 /// pages the rest in on demand, as for the program.
 struct OpenInterpreter {
-    file: Arc<dyn narf_filesystem::FileOps>,
+    file: TcbArc<dyn narf_filesystem::FileOps>,
     size: u64,
     /// The mount it was opened through, which its segments hold as `vma->vm_file`
     /// does.
-    mount: Option<Arc<narf_filesystem::SuperActive>>,
+    mount: Option<TcbArc<narf_filesystem::SuperActive>>,
     executable: crate::proc_identity::ExecutableFile,
     /// Nobody writes to it until it is loaded.
-    _run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
+    _run: Option<TcbArc<narf_filesystem::write_count::WriteCount>>,
 }
 
 impl OpenInterpreter {
     fn source(&self) -> crate::handlers::ExecSource {
         crate::handlers::ExecSource::File {
-            ops: Arc::clone(&self.file),
+            ops: TcbArc::clone(&self.file),
             size: self.size,
         }
     }
@@ -1754,7 +1755,7 @@ fn open_interpreter(path: &CheckedPath, is_own: bool) -> Result<Option<OpenInter
     let mount = crate::handlers::mount_active_at(task, path);
     let file = crate::handlers::open_served_file(file, crate::handlers::FMODE_EXEC, false)?;
     let run = crate::fd::deny_write_access(&file, mount.as_deref())?;
-    let executable = crate::handlers::executable_running(Arc::clone(&file), path, None);
+    let executable = crate::handlers::executable_running(TcbArc::clone(&file), path, None);
     executable.opened_to_run();
     // A helper waits for nobody's answer: who starts it may be no task that can,
     // or one that is about to end.
@@ -1785,9 +1786,7 @@ fn open_interpreter(path: &CheckedPath, is_own: bool) -> Result<Option<OpenInter
 /// resolving globally instead returns `None` for a binary reachable only through
 /// a task's private mount table, which is how a pivot_rooted service sandbox
 /// presents its own rootfs.
-pub fn resolve_exec_file(
-    abs_path: &str,
-) -> Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> {
+pub fn resolve_exec_file(abs_path: &str) -> Option<(TcbArc<dyn narf_filesystem::FileOps>, u64)> {
     use crate::handlers::poll_io_to_completion;
 
     let walked = crate::handlers::is_walked(abs_path);
@@ -1846,7 +1845,7 @@ pub unsafe fn load_user_process_from_path(
         LoadBytesError::Elf(crate::ElfError::TooShort),
     ))?;
     let source = crate::handlers::ExecSource::File {
-        ops: alloc::sync::Arc::clone(&file),
+        ops: TcbArc::clone(&file),
         size,
     };
     crate::handlers::accessed_at(&*file, abs_path);
@@ -1867,10 +1866,7 @@ pub unsafe fn load_user_process_from_path(
 
 fn read_path_and_file_from_vfs(
     abs_path: &str,
-) -> Option<(
-    alloc::vec::Vec<u8>,
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
-)> {
+) -> Option<(alloc::vec::Vec<u8>, TcbArc<dyn narf_filesystem::FileOps>)> {
     use crate::handlers::poll_io_to_completion;
 
     // 1. Walk the VFS to a FileOps for `abs_path`, through the CALLER'S mount

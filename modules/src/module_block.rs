@@ -34,6 +34,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{BlockCaps, BlockDeviceSync, BlockIoError, HeldBack};
 use narf_lib::readiness::WaitQueue;
@@ -218,10 +219,7 @@ pub(crate) fn register_unchecked(owner: u64, token: u64, name: &[u8], spec: Disk
     };
     // Outside the lock: registration may read the disk (disk policy), which
     // re-enters this module's request callback.
-    narf_block::register_block_device(
-        disk.name,
-        narf_lib::sync::shared_arc(ModuleDisk(disk.clone())),
-    );
+    narf_block::register_block_device(disk.name, TcbArc::new(ModuleDisk(disk.clone())));
     0
 }
 

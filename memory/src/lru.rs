@@ -140,7 +140,7 @@ pub(crate) struct PageLinks {
     pages: AtomicU32,
     /// Another number for each page that is in the frame one after the other.
     stamp: AtomicU32,
-    /// Set by the owner of the page.
+    /// Set by the owner of the page, or for a private one by [`note_fork`].
     key: [AtomicU64; 3],
 }
 
@@ -1114,13 +1114,17 @@ pub(crate) fn remove(phys: PhysAddr, word: u32) -> FileKey {
 pub(crate) fn remove_all(pages: impl IntoIterator<Item = (PhysAddr, u32)>) {
     let mut held: Option<Held> = None;
     for (phys, word) in pages {
-        // The heap has other things in the descriptors of its frames.
-        if word & KIND_BITS == 0 {
-            continue;
-        }
         let Some((pfn, links)) = links_of(phys) else {
             continue;
         };
+        if word & KIND_BITS == 0 {
+            // One of the kernel, which has emptied its part of the descriptor; or a page moved
+            // out of the frame just when a fork left its note there ([`note_fork`]).
+            if links.key[0].load(Ordering::Relaxed) != 0 {
+                links.set_key([0; 3]);
+            }
+            continue;
+        }
         if let Some(lru) = Lru::of_word(word).filter(|_| word & LRU != 0) {
             if let Some(Held { lists, guard, .. }) = Held::relock(&mut held, word, phys) {
                 lists.unlink(guard, lru, pfn, links);
@@ -1137,6 +1141,69 @@ pub fn set_file_key(phys: PhysAddr, key: FileKey) {
     if let Some((_, links)) = links_of(phys) {
         links.set_key(key);
     }
+}
+
+/// What a fork said of a page that it left to its child ([`note_fork`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ForkNote {
+    /// The fork family that has it (`folio->mapping`).
+    pub(crate) family: u64,
+    /// The address where it belongs in all of these (`folio->index`). See
+    /// [`crate::region_backing::RegionBacking::home_offset`].
+    pub(crate) home: u64,
+    /// [`crate::AddressSpace::identity`] of the first of the family that left it to a child. A
+    /// page goes to children only, and these have larger numbers. So whoever has it, and is not
+    /// known to the reverse map, has none that is smaller. 0 if that is not certain.
+    pub(crate) oldest: u64,
+}
+
+/// A fork of the address space `own`, which is in the fork family `family`, leaves the private
+/// page at `phys` to its child, where nothing but a reference tells of it until the child
+/// touches the page. Say so where reclaim finds the page, for
+/// [`crate::address_space::fork_family`]. It belongs at `home` in both. `alone`: the parent
+/// alone had it until now.
+///
+/// A page that KSM merged can belong at several places. Then the first stays, since ksmd knows
+/// them all.
+///
+/// The caller has the page, whose word is `word`. Takes no lock and allocates nothing. Who
+/// frees the frame clears the note, also if the page has just moved to another one.
+#[inline]
+pub(crate) fn note_fork(phys: PhysAddr, word: u32, family: u64, home: u64, alone: bool, own: u64) {
+    if !matches!(split_frame_word(word), Some((_, PageKind::Anon))) {
+        return;
+    }
+    let Some((_, links)) = links_of(phys) else {
+        return;
+    };
+    if alone {
+        links.set_key([family, home, own]);
+    } else if links.key[0].load(Ordering::Relaxed) != family {
+        // It came from swap, or another family has it too. Somebody else may have left it to a
+        // child already.
+        links.set_key([family, home, 0]);
+    } else if links.key[2].load(Ordering::Relaxed) > own {
+        links.key[2].fetch_min(own, Ordering::Relaxed);
+    }
+}
+
+/// Whether a page with the word `word` is one that its program gave up with `MADV_FREE`
+/// (`!folio_test_swapbacked`). It may have been written to since.
+#[inline]
+pub(crate) fn is_given_up(word: u32) -> bool {
+    word & LAZYFREE != 0 && matches!(split_frame_word(word), Some((_, PageKind::Anon)))
+}
+
+/// What [`note_fork`] said of the page at `phys`. A hint: the page may be another one by now.
+pub(crate) fn fork_note(phys: PhysAddr) -> Option<ForkNote> {
+    let word = cow::frame_memcg_word(phys);
+    split_frame_word(word).filter(|&(_, kind)| kind == PageKind::Anon)?;
+    let [family, home, oldest] = links_of(phys)?.1.key();
+    (family != 0).then_some(ForkNote {
+        family,
+        home,
+        oldest,
+    })
 }
 
 /// Whether reclaim leaves the page at `phys` alone from now on, because it is locked in

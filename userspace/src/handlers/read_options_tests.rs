@@ -7,10 +7,11 @@
 //! stream threshold policy must never be copied into a numeric fd or FileOps.
 use super::CurrentTtyFile;
 use crate::abi_test_support::*;
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{DirOps, FileOps, FileType, FsError, FsFuture, Mode, ReadOptions, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 struct OptionsFile {
     seen: IrqSafeSpinLock<Vec<ReadOptions>>,
@@ -20,8 +21,8 @@ struct OptionsFile {
     change: IrqSafeSpinLock<Option<(u32, u32)>>,
 }
 impl OptionsFile {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             seen: IrqSafeSpinLock::new(Vec::new()),
             blocked: AtomicBool::new(false),
             change: IrqSafeSpinLock::new(None),
@@ -61,7 +62,7 @@ impl FileOps for OptionsFile {
             mtime_cycles: 0,
         }
     }
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         let change = self.change.lock().take();
         if let Some((fd, flags)) = change {
             assert_eq!(set_flags(fd, flags), Some(0));
@@ -75,7 +76,7 @@ impl FileOps for OptionsFile {
         true
     }
 }
-fn install(file: Arc<dyn FileOps>) -> u32 {
+fn install(file: TcbArc<dyn FileOps>) -> u32 {
     fd::install(
         FAKE_TASK,
         fd::FdEntry {
@@ -121,8 +122,8 @@ fn smoke_abi_read_options_scalar_vector_dup_and_current_tty_forwarding() -> Test
     with_setup(|| {
         for wrapped in [false, true] {
             let source = OptionsFile::new();
-            let file: Arc<dyn FileOps> = if wrapped {
-                Arc::new(CurrentTtyFile {
+            let file: TcbArc<dyn FileOps> = if wrapped {
+                TcbArc::new(CurrentTtyFile {
                     inner: source.clone(),
                     inode: 0x9123,
                 })

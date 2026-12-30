@@ -22,9 +22,9 @@
 
 use super::*;
 use crate::txq::{QdiscKind, QdiscStats, RootQdisc, TxBackpressure};
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 const TCA_STATS: u16 = 3;
 const TCA_XSTATS: u16 = 4;
@@ -405,7 +405,7 @@ fn fill_qdisc(
     frame_message(event, flags, seq, pid, &body)
 }
 
-fn queues(driver: &Arc<dyn TxBackpressure>) -> Vec<Arc<crate::txq::TxQueue>> {
+fn queues(driver: &TcbArc<dyn TxBackpressure>) -> Vec<TcbArc<crate::txq::TxQueue>> {
     (0..driver.tx_queue_count())
         .filter_map(|q| driver.tx_queue(q))
         .collect()
@@ -508,8 +508,8 @@ impl Node {
 
 struct Tree {
     dev: crate::iface::NetIfaceSnapshot,
-    driver: Arc<dyn TxBackpressure>,
-    txqs: Vec<Arc<crate::txq::TxQueue>>,
+    driver: TcbArc<dyn TxBackpressure>,
+    txqs: Vec<TcbArc<crate::txq::TxQueue>>,
     root: RootQdisc,
     /// Who changes it or asks for it, whom the messages about it name.
     sender: Sender,

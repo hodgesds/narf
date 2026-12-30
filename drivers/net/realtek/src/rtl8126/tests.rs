@@ -405,7 +405,6 @@ kernel_test_in!("drivers/net/rtl8126", smoke_rtl8126_mtu_switch);
 // ── NicModel mapping (#2447) ───────────────────────────────────────
 
 fn smoke_rtl8126_model() -> TestResult {
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicU64};
 
     use super::{
@@ -474,7 +473,7 @@ fn smoke_rtl8126_model() -> TestResult {
         tx_ipc_ring: IrqSafeSpinLock::new(None),
     };
     let iface = Rtl8126NicIface {
-        nic: Arc::new(nic),
+        nic: narf_lib::tcb_arena::TcbArc::new(nic),
         name: "rtl8126",
     };
     if iface.model() != NicModel::RealtekRtl8126 {

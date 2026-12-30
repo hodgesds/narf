@@ -35,8 +35,8 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::registry::{BlockDeviceSync, BlockIoError};
 
@@ -94,7 +94,7 @@ impl From<BlockIoError> for DetectError {
 /// FAT / exFAT / squashfs; LBA 2-3 covers ext; LBA 16 covers
 /// ISO9660; LBA 128 covers btrfs). The function returns at the
 /// first hit so cheap matches don't pay for the deeper reads.
-pub fn detect_filesystem(dev: &Arc<dyn BlockDeviceSync>) -> Result<Option<FsType>, DetectError> {
+pub fn detect_filesystem(dev: &TcbArc<dyn BlockDeviceSync>) -> Result<Option<FsType>, DetectError> {
     detect_filesystem_sync(dev.as_ref())
 }
 

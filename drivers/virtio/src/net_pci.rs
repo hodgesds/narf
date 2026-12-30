@@ -152,6 +152,7 @@ use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::cpumask::CpuMask;
 use narf_lib::id::DomainId;
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::device_pm::DevicePmError;
 use narf_scheduler::device_lock::DeviceGate;
 
@@ -569,7 +570,7 @@ struct QueuePair {
     /// Recycled TX DMA buffers owned solely by this queue pair. A completion
     /// returns to the same pool its submission acquired from, so multi-queue
     /// traffic never serializes on an interface-wide recycler lock.
-    tx_pool: Arc<DmaPool>,
+    tx_pool: TcbArc<DmaPool>,
     /// Recycled RX DMA buffers for this queue pair. A forwarder consumes and
     /// replenishes only its own pool, retaining queue/CPU locality.
     rx_pool: DmaPool,
@@ -1771,7 +1772,7 @@ impl VirtioNetPci {
             // One fixed-capacity recycler per hardware queue pair. Preparation
             // and allocation happen before the queues are exposed; RX/TX and
             // completion paths only pop/push their own queue-local pool.
-            let tx_pool = Arc::new(DmaPool::new_for(
+            let tx_pool = TcbArc::new(DmaPool::new_for(
                 dma.clone(),
                 TX_BUF_LEN,
                 DomainId::DRIVER_0,
@@ -3952,7 +3953,7 @@ pub(crate) fn virtnet_affinity_masks(online: &CpuMask, curr_queue_pairs: usize) 
 //
 // `pub(crate)` so the e2e re-entrancy regression test can assert the lock
 // is released while a `with_*` closure runs (`smoke_e2e_net_with_at_*`).
-pub(crate) static CONTROLLERS: SharedRegistryLock<alloc::vec::Vec<Option<Arc<VirtioNetPci>>>> =
+pub(crate) static CONTROLLERS: SharedRegistryLock<alloc::vec::Vec<Option<TcbArc<VirtioNetPci>>>> =
     SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Symmetric per-flow hash of an Ethernet frame → TX pair index in
@@ -4047,7 +4048,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let idx = {
         let mut g = CONTROLLERS.lock();
         let i = g.len();
-        g.push(Some(Arc::new(dev)));
+        g.push(Some(TcbArc::new(dev)));
         i
     };
     let bound_name = alloc::format!("vnet{}", idx);
@@ -4183,7 +4184,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
             (
                 c.pairs
                     .iter()
-                    .map(|pair| Arc::clone(&pair.tx_pool))
+                    .map(|pair| TcbArc::clone(&pair.tx_pool))
                     .collect(),
                 c.flow_affine,
                 c.tx_hdr_len(),
@@ -4239,9 +4240,9 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
             // netdev (`register_netdevice`).
             let _ = narf_net::bypass::classifier::register_xdp_device(
                 &name,
-                Arc::new(VirtnetXdp(Arc::downgrade(&ctrl))),
+                Arc::new(VirtnetXdp(TcbArc::downgrade(&ctrl))),
             );
-            let ops: Arc<dyn narf_net::iface::DeviceControl> = ctrl;
+            let ops: TcbArc<dyn narf_net::iface::DeviceControl> = ctrl;
             let _ = narf_net::iface::set_device_control(&name, ops);
         }
     }
@@ -5435,7 +5436,7 @@ impl VirtioNetPci {
 /// (`virtnet_xdp_xmit`), registered with its netdev and dropped at detach.
 /// Holds the controller weakly.
 #[derive(Debug)]
-struct VirtnetXdp(alloc::sync::Weak<VirtioNetPci>);
+struct VirtnetXdp(narf_lib::tcb_arena::TcbWeak<VirtioNetPci>);
 
 impl narf_net::bypass::classifier::XdpDevice for VirtnetXdp {
     /// `virtnet_xdp` → `virtnet_xdp_set` for `XDP_SETUP_PROG`.
@@ -5515,7 +5516,7 @@ pub fn with_controller<R>(f: impl FnOnce(&VirtioNetPci) -> R) -> Option<R> {
 pub fn with_each(mut f: impl FnMut(&VirtioNetPci)) {
     // Snapshot the Arc handles, drop the lock, then run `f` (see the
     // CONTROLLERS doc comment).
-    let ctrls: alloc::vec::Vec<Arc<VirtioNetPci>> =
+    let ctrls: alloc::vec::Vec<TcbArc<VirtioNetPci>> =
         CONTROLLERS.lock().iter().flatten().cloned().collect();
     for c in &ctrls {
         f(c);
@@ -5558,7 +5559,7 @@ pub fn virtio_net_detach(idx: usize) {
         // into the posted RX buffers and rings. Keep the controller
         // (and every DMA page it owns) alive for good rather than free
         // memory a device can still write.
-        core::mem::forget(Arc::clone(&device));
+        core::mem::forget(TcbArc::clone(&device));
     }
     let name: Option<alloc::string::String> = device.ifname.lock().as_ref().map(|s| s.clone());
     let Some(name) = name else {
@@ -5633,7 +5634,7 @@ mod tx_tests {
                 // SAFETY: tx owns a coherent page containing this entire layout.
                 let mut queue = unsafe { Virtqueue::new(layout) };
                 queue.set_event_idx(true);
-                let pool = Arc::new(DmaPool::new(TX_BUF_LEN, DomainId::DRIVER_0, TX_POOL_CAP));
+                let pool = TcbArc::new(DmaPool::new(TX_BUF_LEN, DomainId::DRIVER_0, TX_POOL_CAP));
                 if pool.prefill(TX_POOL_CAP) != TX_POOL_CAP {
                     return Err("TX pool prefill");
                 }
@@ -6905,7 +6906,7 @@ mod tx_tests {
                 tx_queue: IrqSafeSpinLock::new(None),
                 rx_buffers: IrqSafeSpinLock::new(rx_buffers),
                 tx_buffers: IrqSafeSpinLock::new(Vec::new()),
-                tx_pool: Arc::new(DmaPool::new(TX_BUF_LEN, DomainId::DRIVER_0, 0)),
+                tx_pool: TcbArc::new(DmaPool::new(TX_BUF_LEN, DomainId::DRIVER_0, 0)),
                 rx_pool,
                 _rx_q_buf: rx_page,
                 _tx_q_buf: tx_page,

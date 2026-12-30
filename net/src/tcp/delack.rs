@@ -20,7 +20,7 @@
 //! ("ping-pong mode"), which has no quick mode, since the answer is on its way. One that
 //! only reads has the ACK sent with the read that empties the buffer.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
@@ -307,7 +307,7 @@ fn is_due(t: &mut Tcb) -> bool {
 }
 
 /// `tcp_ack_snd_check`, after a segment was processed and what it let go was sent.
-pub(super) fn check(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+pub(super) fn check(arc: &TcbArc<IrqSafeSpinLock<Tcb>>) {
     let due = {
         let mut t = arc.lock();
         t.ack.scheduled && is_due(&mut t)
@@ -318,7 +318,7 @@ pub(super) fn check(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 }
 
 /// `tcp_delack_timer_handler`.
-pub(super) fn tick(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
+pub(super) fn tick(arc: &TcbArc<IrqSafeSpinLock<Tcb>>) {
     {
         let mut t = arc.lock();
         let deadline = t.delayed_ack_deadline_cycles;

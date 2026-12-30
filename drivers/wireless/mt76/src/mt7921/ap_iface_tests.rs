@@ -7,6 +7,7 @@
 use super::super::super::boot_ap::{self, Reply, Request};
 use super::*;
 use crate::iface::ap_tests::Binding as Concrete;
+use narf_lib::tcb_arena::TcbArc;
 
 fn concrete() -> Result<(NativeSession, Concrete, Arc<Source>), &'static str> {
     let (session, fixture, authority) = idle()?;
@@ -22,7 +23,7 @@ fn bound(
     binding: &Concrete,
     source: &Arc<Source>,
 ) -> Result<Arc<ApControlAuthority>, &'static str> {
-    let iface: Arc<dyn WirelessNetIface> = binding.iface.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = binding.iface.clone();
     let index = narf_net::iface::lookup(binding.iface.name())
         .ok_or("concrete link registration")?
         .ifindex;
@@ -40,7 +41,7 @@ fn execute(
     binding.iface.ap_work_started();
     run(Box::pin(boot_ap::run_session(
         session,
-        Arc::downgrade(&binding.iface),
+        TcbArc::downgrade(&binding.iface),
         authority,
         request,
         Arc::new(AtomicBool::new(true)),
@@ -155,7 +156,7 @@ fn cancelled() -> Result<(), &'static str> {
         binding.iface.ap_work_started();
         let mut operation = Box::pin(boot_ap::run_session(
             &mut *session,
-            Arc::downgrade(&binding.iface),
+            TcbArc::downgrade(&binding.iface),
             authority.clone(),
             Request::Start(Box::new((
                 config(own),

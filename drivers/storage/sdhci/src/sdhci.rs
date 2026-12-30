@@ -2966,7 +2966,7 @@ fn publish_card(capacity_blocks: u64) {
     if capacity_blocks == 0 {
         return;
     }
-    let block_dev = alloc::sync::Arc::new(SdhciBlockDevice { capacity_blocks });
+    let block_dev = narf_lib::tcb_arena::TcbArc::new(SdhciBlockDevice { capacity_blocks });
     narf_block::registry::register_block_device("sdhci0", block_dev.clone());
     let _ = narf_block::partition::scan_and_register_partitions(block_dev, "sdhci0");
 }

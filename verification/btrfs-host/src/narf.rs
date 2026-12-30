@@ -14,6 +14,7 @@
 //! constructor, which hands back views over one shared core. This module
 //! does exactly those calls, minus attaching the result to a VFS mount tree.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -52,10 +53,10 @@ fn register_fstypes() {
 /// production root: creating snapshots, and mounting a snapshotted
 /// subvolume writable. Host images only.
 pub fn mount_default(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     fsid: &[u8; 16],
     subvol: &str,
-) -> Result<Arc<dyn FsInstance>, String> {
+) -> Result<TcbArc<dyn FsInstance>, String> {
     register_fstypes();
     narf_block::registry::__reset_for_test();
     disk_policy::__reset_root_for_test();
@@ -97,7 +98,7 @@ pub fn mount_default(
 }
 
 /// Register `dev` as the root partition and designate it (`root=UUID=`).
-pub fn register_root(dev: Arc<dyn BlockDeviceSync>, fsid: &[u8; 16]) -> Result<(), String> {
+pub fn register_root(dev: TcbArc<dyn BlockDeviceSync>, fsid: &[u8; 16]) -> Result<(), String> {
     register_fstypes();
     reset();
     let uuid = uuid_string(fsid);
@@ -123,7 +124,7 @@ pub fn mount_root_rw(
     fsid: &[u8; 16],
     root_subvol: &str,
     others: &[&str],
-) -> Result<Vec<Arc<dyn FsInstance>>, String> {
+) -> Result<Vec<TcbArc<dyn FsInstance>>, String> {
     mount_root_with(fsid, root_subvol, others, "")
 }
 
@@ -134,7 +135,7 @@ pub fn mount_root_rw_notreelog(
     fsid: &[u8; 16],
     root_subvol: &str,
     others: &[&str],
-) -> Result<Vec<Arc<dyn FsInstance>>, String> {
+) -> Result<Vec<TcbArc<dyn FsInstance>>, String> {
     mount_root_with(fsid, root_subvol, others, ",notreelog")
 }
 
@@ -143,7 +144,7 @@ fn mount_root_with(
     root_subvol: &str,
     others: &[&str],
     extra: &str,
-) -> Result<Vec<Arc<dyn FsInstance>>, String> {
+) -> Result<Vec<TcbArc<dyn FsInstance>>, String> {
     let uuid = uuid_string(fsid);
     let cmdline =
         format!("root=UUID={uuid} rootflags=subvol=/{root_subvol},{FSTAB_OPTS}{extra} rw");
@@ -187,7 +188,7 @@ fn mount_root_with(
 }
 
 /// Resolve the directory at `path` (relative to `root`).
-pub async fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError> {
+pub async fn dir_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
     let mut d = root.clone();
     for c in path.split('/').filter(|c| !c.is_empty()) {
         d = d.lookup_dir_async(c).await?;
@@ -203,12 +204,15 @@ pub fn split(path: &str) -> (&str, &str) {
     }
 }
 
-pub async fn file_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn FileOps>, FsError> {
+pub async fn file_at(
+    root: &TcbArc<dyn DirOps>,
+    path: &str,
+) -> Result<TcbArc<dyn FileOps>, FsError> {
     let (p, n) = split(path);
     dir_at(root, p).await?.lookup_async(n).await
 }
 
-pub async fn read_all(f: &Arc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
+pub async fn read_all(f: &TcbArc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
     let size = f.stat_async().await?.size as usize;
     let mut buf = vec![0u8; size + 4096];
     let mut done = 0;
@@ -223,7 +227,7 @@ pub async fn read_all(f: &Arc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
     Ok(buf)
 }
 
-pub async fn xattrs_of(f: &Arc<dyn FileOps>) -> Result<BTreeMap<String, Vec<u8>>, FsError> {
+pub async fn xattrs_of(f: &TcbArc<dyn FileOps>) -> Result<BTreeMap<String, Vec<u8>>, FsError> {
     let mut out = BTreeMap::new();
     let names = f.list_xattr().await?;
     for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
@@ -246,11 +250,11 @@ const SUBVOL_ROOT_INO: u64 = 256;
 
 /// Read the whole tree under `root` (nested subvolumes excluded: their names
 /// are returned separately).
-pub fn walk(root: &Arc<dyn DirOps>) -> Result<(FlatTree, Vec<String>), String> {
+pub fn walk(root: &TcbArc<dyn DirOps>) -> Result<(FlatTree, Vec<String>), String> {
     block_on(async {
         let mut tree = FlatTree::new();
         let mut nested = Vec::new();
-        let mut stack: Vec<(String, Arc<dyn DirOps>)> = vec![(String::new(), root.clone())];
+        let mut stack: Vec<(String, TcbArc<dyn DirOps>)> = vec![(String::new(), root.clone())];
         while let Some((path, dir)) = stack.pop() {
             let entries = dir
                 .enumerate_async(0, usize::MAX)

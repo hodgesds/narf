@@ -2549,17 +2549,18 @@ fn fixture_emmc_identify_publish_partitions() -> TestResult {
         // Reads land in the partition they name: user, boot 1/2,
         // GP1 (first and last block), GP2, GP4.
         let mut buf = [0u8; 512];
-        let mut read_pat = |dev: &alloc::sync::Arc<dyn narf_block::registry::BlockDeviceSync>,
-                            lba: u64,
-                            want: u8|
-         -> Result<(), &'static str> {
-            dev.read(lba, 1, &mut buf)
-                .map_err(|_| "partition read failed")?;
-            if buf != partition_pattern(want) {
-                return Err("partition read returned the wrong block");
-            }
-            Ok(())
-        };
+        let mut read_pat =
+            |dev: &narf_lib::tcb_arena::TcbArc<dyn narf_block::registry::BlockDeviceSync>,
+             lba: u64,
+             want: u8|
+             -> Result<(), &'static str> {
+                dev.read(lba, 1, &mut buf)
+                    .map_err(|_| "partition read failed")?;
+                if buf != partition_pattern(want) {
+                    return Err("partition read returned the wrong block");
+                }
+                Ok(())
+            };
         read_pat(&p1, 0, 0xA1)?;
         let boot0 =
             narf_block::registry::find_block_device("emmc0boot0").ok_or("emmc0boot0 missing")?;

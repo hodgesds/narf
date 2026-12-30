@@ -31,6 +31,7 @@ use crate::hw_atl::utils::AQ_FW_1X_OPS;
 use crate::hw_atl2::fw::AQ_A2_FW_OPS;
 use crate::netdev::AqNetIf;
 use crate::nic::AqNic;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Linux literals ──────────────────────────────────────────────────
 
@@ -1086,7 +1087,7 @@ kernel_test_in!(
 pub(crate) fn fake_netif(fake: &Arc<FwFake>, did: u16) -> Option<AqNetIf> {
     let regs: Arc<dyn RegIo + Send + Sync> = fake.clone();
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, did, 0)?;
-    let nic = Arc::new(AqNic::new(board, AqHw::new(regs, board.caps), None, 1));
+    let nic = TcbArc::new(AqNic::new(board, AqHw::new(regs, board.caps), None, 1));
     nic.disable_timer_tasks();
     nic.aq_nic_cfg_start();
     nic.aq_nic_ndev_init();

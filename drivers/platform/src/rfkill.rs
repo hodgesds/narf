@@ -48,6 +48,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sysfs::class_glue::sysfs_create_link;
 use narf_filesystem::sysfs::{
@@ -57,7 +58,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
 use narf_lib::shared_alloc::SharedAllocScope;
-use narf_lib::sync::{shared_arc, SharedRegistryLock};
+use narf_lib::sync::SharedRegistryLock;
 
 // ── Radio identity ────────────────────────────────────────────────────
 
@@ -474,7 +475,7 @@ pub fn toggle_all() {
 
 /// A new `/dev/rfkill` reader, its queue holding one `ADD` per live radio
 /// (`rfkill_fop_open`), subscribed under the registry lock.
-pub(crate) fn open_reader() -> alloc::sync::Arc<crate::rfkill_dev::RfkillFile> {
+pub(crate) fn open_reader() -> TcbArc<crate::rfkill_dev::RfkillFile> {
     for idx in 0..radio_count() {
         sync(idx);
     }
@@ -573,7 +574,7 @@ fn store_soft_block(idx: usize, blocked: bool) {
 }
 
 /// The radio's directory.
-fn published(idx: usize) -> Option<alloc::sync::Arc<Kobject>> {
+fn published(idx: usize) -> Option<TcbArc<Kobject>> {
     class_register("rfkill").get_child(&alloc::format!("rfkill{idx}"))
 }
 
@@ -677,7 +678,7 @@ fn publish_one(idx: usize) {
 pub fn publish_sysfs() {
     SYSFS_PUBLISHED.store(true, Ordering::Release);
     crate::rfkill_dev::register();
-    narf_power::system_pm::register_async_system_pm("rfkill", shared_arc(Pm));
+    narf_power::system_pm::register_async_system_pm("rfkill", TcbArc::new(Pm));
     for i in 0..radio_count() {
         publish_one(i);
     }

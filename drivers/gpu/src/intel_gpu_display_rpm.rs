@@ -78,9 +78,9 @@
 //! may ask, and only while runtime-suspended, not wakeup-enabled and
 //! holding no unsaved local memory ([`direct_complete`]).
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::runtime_pm::{RpmStatus, RuntimePmDevice};
 
 use crate::intel_gpu::Generation;
@@ -262,7 +262,7 @@ pub(crate) fn park_refusal(
 /// device. Dropping it marks the function busy and puts it with autosuspend
 /// (`xe_pm_runtime_put`).
 #[derive(Debug)]
-pub(crate) struct Wakeref(Arc<RuntimePmDevice>);
+pub(crate) struct Wakeref(TcbArc<RuntimePmDevice>);
 
 impl Drop for Wakeref {
     fn drop(&mut self) {
@@ -279,7 +279,7 @@ pub(crate) struct Suspended;
 struct Entry {
     bar: u64,
     lit: u32,
-    device: Option<Arc<RuntimePmDevice>>,
+    device: Option<TcbArc<RuntimePmDevice>>,
 }
 
 /// Per-function display wakeref state, keyed by BAR0 physical address.
@@ -360,12 +360,12 @@ impl Registry {
     /// Bind the function's runtime-PM device: every pipe already lit takes
     /// its usage reference now. A different device bound earlier gives its
     /// references back. Returns the number of references taken.
-    pub(crate) fn bind(&self, bar: u64, device: Arc<RuntimePmDevice>) -> u32 {
+    pub(crate) fn bind(&self, bar: u64, device: TcbArc<RuntimePmDevice>) -> u32 {
         let (taken, old) = self.with_entry(bar, |entry| {
             if entry
                 .device
                 .as_ref()
-                .is_some_and(|old| Arc::ptr_eq(old, &device))
+                .is_some_and(|old| TcbArc::ptr_eq(old, &device))
             {
                 return (0, None);
             }
@@ -446,7 +446,7 @@ pub(crate) fn pipe_dark(bar: u64, pipe: u32) {
     REGISTRY.pipe_dark(bar, pipe);
 }
 /// [`Registry::bind`] on the production registry.
-pub(crate) fn bind(bar: u64, device: Arc<RuntimePmDevice>) -> u32 {
+pub(crate) fn bind(bar: u64, device: TcbArc<RuntimePmDevice>) -> u32 {
     REGISTRY.bind(bar, device)
 }
 /// [`Registry::wakeref_if_active`] on the production registry.

@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_drivers_net_core::dim::{Dim, Sample, RX_USECS};
 use narf_io::DmaDevice;
@@ -356,7 +357,7 @@ fn adapter(model: &Arc<Model>, cpus: u16) -> Result<Adapter, ComError> {
 /// A port on a model, taken apart when dropped.
 struct Rig {
     model: Arc<Model>,
-    port: Arc<Port>,
+    port: TcbArc<Port>,
     pollers: Vec<IrqSafeSpinLock<Poller>>,
 }
 
@@ -1155,7 +1156,7 @@ fn smoke_ena_model_interface() -> TestResult {
     kt_assert_eq!(r.sent().pop().map(|s| s.bytes), Some(frame));
 
     // Installing a program gives every receive queue a transmit queue.
-    let xdp = EnaXdp(Arc::downgrade(port));
+    let xdp = EnaXdp(TcbArc::downgrade(port));
     let program = Arc::new(Program(AtomicU32::new(0)));
     let info = || XdpProgInfo {
         prog: program.clone(),
