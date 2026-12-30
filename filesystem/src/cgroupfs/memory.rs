@@ -108,7 +108,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
 use narf_memory::kmem::KernelItem;
 use narf_memory::lru::Lru;
-use narf_memory::memcg::{FileUse, MemcgOps, MemcgUsage, ReclaimRounds};
+use narf_memory::memcg::{FileUse, MemcgOps, MemcgUsage, MAX_RECLAIM_RETRIES};
 use narf_memory::vmstat::VmEvent;
 use narf_memory::MemcgPageKind;
 
@@ -274,9 +274,8 @@ static BYPASS_CHARGE: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
 /// unbounded kswapd debt.
 const BACKGROUND_RECLAIM_MAX_PAGES: usize = 4096;
 
-/// How often, and how many milliseconds apart, a `memory.max` write looks
-/// whether the process it had killed has gone.
-const OOM_LOOKS: usize = 100;
+/// How many milliseconds apart a `memory.max` write looks whether the process
+/// it had killed has gone.
 const OOM_PAUSE_MS: u64 = 10;
 /// How long a cgroup's OOM killer waits for its victim to exit before it takes
 /// another process. Linux gives up on a victim after the OOM reaper has tried
@@ -606,6 +605,7 @@ pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>, css: Option<Arc<Cs
     memory.set_protection(LOW, 0);
     // Its pages are on the lists of its parent from now on (`memcg_reparent_objcgs`).
     narf_memory::lru::memcg_offline(id);
+    crate::pathwalk::reparent_names(id);
     // Not before: the number may be another cgroup's from then on.
     if let Some(entry) = slots[id as usize - 1].entry.lock().as_mut() {
         entry.unlisted = true;
@@ -1687,16 +1687,12 @@ fn parse_limit(buf: &[u8]) -> Result<Option<u64>, FsError> {
     }
 }
 
-/// A round of reclaim for a task that writes a limit file, see
-/// [`ReclaimRounds::round`]. Lets other tasks have the CPU after it, and waits a
-/// moment when nothing was freed.
-fn reclaim_round(rounds: &mut ReclaimRounds, pages: usize) -> Option<usize> {
-    let freed = rounds.round(pages)?;
-    if freed == 0 {
-        crate::wait_sync(narf_time::sleep_ms(rounds.pause_ms()));
-    } else {
-        crate::wait_sync(narf_scheduler::yield_now());
-    }
+/// A round of reclaim for a task that lowered a limit of cgroup `id`, which has `pages` pages
+/// more than that: all of them are asked for. Returns how many went, and `None` if the cgroup
+/// is gone. Lets other tasks have the CPU after it.
+fn reclaim_round(id: u32, pages: usize) -> Option<usize> {
+    let freed = narf_memory::memcg::reclaim_over_limit(id, pages)?;
+    crate::wait_sync(narf_scheduler::yield_now());
     Some(freed)
 }
 
@@ -1945,8 +1941,9 @@ impl MemoryState {
             });
     }
 
-    /// `memory_max_write`: set the limit, then reclaim, and at last kill, until
-    /// the usage is below it, another limit is written or a signal arrives.
+    /// `memory_max_write`: set the limit, then reclaim, and once [`MAX_RECLAIM_RETRIES`] rounds
+    /// freed nothing kill, until the usage is below it, another limit is written or a signal
+    /// arrives.
     fn write_max(&self, max: Option<u64>) {
         *self.max.lock() = max;
         let id = self.memcg_id();
@@ -1964,27 +1961,31 @@ impl MemoryState {
             let go_on = over != 0 && now == max && !stops;
             go_on.then(|| over.div_ceil(narf_memory::PAGE_SIZE) as usize)
         };
-        let mut rounds = ReclaimRounds::new(id);
+        let mut retries = MAX_RECLAIM_RETRIES;
         while let Some(pages) = over() {
-            if reclaim_round(&mut rounds, pages).is_some() {
+            if retries != 0 {
+                if retries == 1 {
+                    // Nobody is killed for what is in the batches of the CPUs.
+                    narf_memory::lru::drain_all();
+                }
+                match reclaim_round(id, pages) {
+                    Some(0) => retries -= 1,
+                    Some(_) => {}
+                    None => return,
+                }
                 continue;
             }
+            // While the last victim exits this says yes and kills no other one. The reaper
+            // frees its memory.
             if !memcg_oom_hook(id, 0) {
                 return;
             }
-            // The reaper frees the victim's memory.
-            for _ in 0..OOM_LOOKS {
-                if over().is_none() {
-                    return;
-                }
-                crate::wait_sync(narf_time::sleep_ms(OOM_PAUSE_MS));
-            }
-            rounds = ReclaimRounds::new(id);
+            crate::wait_sync(narf_time::sleep_ms(OOM_PAUSE_MS));
         }
     }
 
-    /// `memory_high_write`: set the mark, then reclaim until the usage is below
-    /// it, or that gets nowhere.
+    /// `memory_high_write`: set the mark, then reclaim until the usage is below it, or
+    /// [`MAX_RECLAIM_RETRIES`] rounds and one more freed nothing.
     fn write_high(&self, high: Option<u64>) {
         *self.high.lock() = high;
         let id = self.memcg_id();
@@ -1995,7 +1996,7 @@ impl MemoryState {
             narf_memory::sock_memcg::drain(id);
         }
         let signals = SignalWatch::new();
-        let mut rounds = ReclaimRounds::new(id);
+        let mut retries = MAX_RECLAIM_RETRIES;
         loop {
             let over = self.current_bytes().saturating_sub(mark);
             let now = *self.high.lock();
@@ -2004,8 +2005,11 @@ impl MemoryState {
                 return;
             }
             let pages = over.div_ceil(narf_memory::PAGE_SIZE) as usize;
-            if reclaim_round(&mut rounds, pages).is_none() {
-                return;
+            match reclaim_round(id, pages) {
+                Some(0) if retries == 0 => return,
+                Some(0) => retries -= 1,
+                Some(_) => {}
+                None => return,
             }
         }
     }
@@ -2344,6 +2348,17 @@ impl ControllerState for MemoryState {
             "memory.numa_stat" => self.numa_stat_block(),
             _ => String::new(),
         }
+    }
+
+    /// With `O_NONBLOCK` a limit is only set: neither `memory_high_write` nor
+    /// `memory_max_write` reclaims then.
+    fn write_nonblocking(&self, file: &str, buf: &[u8]) -> Result<(), FsError> {
+        match file {
+            "memory.high" => *self.high.lock() = parse_limit(buf)?,
+            "memory.max" => *self.max.lock() = parse_limit(buf)?,
+            _ => return self.write(file, buf),
+        }
+        Ok(())
     }
 
     fn write(&self, file: &str, buf: &[u8]) -> Result<(), FsError> {

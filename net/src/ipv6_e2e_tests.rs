@@ -3429,7 +3429,7 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
         if !segments(&drain_v6()).is_empty() || ipv6_stack::path_mtus_held_in(0) != 0 {
             return Err("a message that is not to be believed set the path MTU");
         }
-        let window = tcp::__with_tcb(id, |t| t.cong.cwnd / t.cong.mss).unwrap_or(0);
+        let window = tcp::__with_tcb(id, |t| t.cong.cwnd).unwrap_or(0);
         hosts.too_big(1300, &sent[0][ETH_HDR_LEN..]);
         let again = segments(&drain_v6());
         if again != [(first, 1240), (first.wrapping_add(1240), 760)] {
@@ -3443,7 +3443,7 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
                 t.loss.ca_state,
                 t.rto_count,
                 t.loss.undo_marker,
-                t.cong.cwnd / t.cong.mss,
+                t.cong.cwnd,
                 t.snd_nxt.wrapping_sub(first),
             )
         });

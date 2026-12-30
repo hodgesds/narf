@@ -58,7 +58,7 @@ use crate::netlink_route::{Told6, NLM_F_REPLACE, RTM_DELROUTE, RTM_NEWROUTE, RTN
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
-use crate::route::metrics::Held;
+use crate::route::metrics::{Held, Metric, Metrics};
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
 use crate::tcb_map::TcbMap;
 
@@ -1554,10 +1554,17 @@ fn forget_orphaned_redirects() {
     forget_redirects(|ns, _, r| place(ns, &r.iface, &r.router).is_some_and(|at| !has_route[at]));
 }
 
-/// A destination that a route does not treat like the others, as a route of its
-/// own (`RTF_CACHE`), with its path MTU if that is known, the number of its table, and
-/// the source that the route prefers.
-type Exception = (u32, Route, Option<u32>, Option<[u8; 16]>);
+/// A destination that a route does not treat like the others (`RTF_CACHE`).
+pub(crate) struct Exception {
+    /// The number of its route's table.
+    pub(crate) table: u32,
+    /// As a route of its own.
+    pub(crate) route: Route,
+    /// Those of its route (`ip6_rt_copy_init`), with its path MTU if that is known.
+    pub(crate) metrics: Metrics,
+    /// The source that its route prefers.
+    pub(crate) prefsrc: Option<[u8; 16]>,
+}
 
 /// `rt6_nh_dump_exceptions`: the next few destinations of `net_ns_id` behind
 /// `last`, or the first ones, each with its exceptions, which may be none. No
@@ -1633,7 +1640,7 @@ impl Tables {
                     let mut held = routes.items(node).iter();
                     let route = held.find_map(|r| {
                         let route = r.through(&redirect.iface, &redirect.router)?;
-                        Some((route, r.prefsrc))
+                        Some((route, r.metrics.get(), r.prefsrc))
                     });
                     if route.is_some() {
                         return route;
@@ -1645,27 +1652,40 @@ impl Tables {
             let from = self
                 .all()
                 .find_map(|(id, table)| Some((id, of_router(table)?)));
-            if let Some((id, (from, prefsrc))) = from {
+            if let Some((table, (from, metrics, prefsrc))) = from {
                 let gateway = (redirect.target != *dst).then_some(redirect.target);
-                found.push((from.gateway, (id, cached(&from, gateway, 0), None, prefsrc)));
+                let exception = Exception {
+                    table,
+                    route: cached(&from, gateway, 0),
+                    metrics,
+                    prefsrc,
+                };
+                found.push((from.gateway, exception));
             }
         }
         if let Some((mtu, expires_ns)) = mtu {
             let flow = Flow6::default();
             let place = self.lookup(net_ns_id, dst, Oif::Any, &flow, ask);
             if let Some(Ok((id, node, at))) = place {
-                let route = self.table(id).map(|table| &table.items(node)[at]);
-                let prefsrc = route.and_then(|r| r.prefsrc);
-                if let Some(from) = route.and_then(|r| r.taken(dst, Oif::Any, &flow)) {
-                    let same = found.iter_mut().find(|(router, (_, route, ..))| {
-                        *router == from.gateway && route.iface == from.iface
+                let whole = self.table(id).map(|table| &table.items(node)[at]);
+                let from = whole.and_then(|r| Some((r, r.taken(dst, Oif::Any, &flow)?)));
+                if let Some((whole, from)) = from {
+                    let same = found.iter_mut().find(|(router, exception)| {
+                        *router == from.gateway && exception.route.iface == from.iface
                     });
-                    if let Some((_, (_, route, known, _))) = same {
-                        route.valid_deadline_ns = expires_ns;
-                        *known = Some(mtu);
+                    if let Some((_, exception)) = same {
+                        exception.route.valid_deadline_ns = expires_ns;
+                        exception.metrics.set(Metric::Mtu, mtu);
                     } else {
-                        let route = cached(&from, from.gateway, expires_ns);
-                        found.push((from.gateway, (id, route, Some(mtu), prefsrc)));
+                        let mut metrics = whole.metrics.get();
+                        metrics.set(Metric::Mtu, mtu);
+                        let exception = Exception {
+                            table: id,
+                            route: cached(&from, from.gateway, expires_ns),
+                            metrics,
+                            prefsrc: whole.prefsrc,
+                        };
+                        found.push((from.gateway, exception));
                     }
                 }
             }

@@ -694,7 +694,7 @@ mod charged {
         }
 
         /// The cgroup that is charged, 0 for none, and the node that it is charged for.
-        pub(crate) fn place(&self) -> (u32, usize) {
+        pub fn place(&self) -> (u32, usize) {
             (self.id, self.node.into())
         }
 
@@ -869,7 +869,7 @@ mod uncharged {
             Self::NONE
         }
 
-        pub(crate) fn place(&self) -> (u32, usize) {
+        pub fn place(&self) -> (u32, usize) {
             (0, 0)
         }
 

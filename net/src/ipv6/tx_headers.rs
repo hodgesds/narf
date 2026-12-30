@@ -55,6 +55,15 @@ pub(crate) struct Packet<'a> {
     pub payload: Cow<'a, [u8]>,
 }
 
+/// The headers between that of IPv6 and another one, in a packet that is never cut.
+pub(crate) struct Front {
+    /// The destination in the IPv6 header.
+    pub(crate) first_hop: [u8; 16],
+    /// The protocol of the first of them.
+    pub(crate) next_header: u8,
+    pub(crate) bytes: Vec<u8>,
+}
+
 impl TxHeaders {
     /// Where the address of the node is in a routing header that the packet is to be
     /// sent to first. The final destination takes the place of the first address.
@@ -133,6 +142,17 @@ impl TxHeaders {
             }
         }
         packet
+    }
+
+    /// What is before a header of `protocol` in a packet to `destination`.
+    pub(crate) fn front(&self, destination: &[u8; 16], protocol: u8) -> Front {
+        let packet = self.packet(destination, protocol, &[]);
+        let (next_header, bytes) = packet.body();
+        Front {
+            first_hop: packet.first_hop,
+            next_header,
+            bytes: bytes.into_owned(),
+        }
     }
 
     /// The whole packet from `source` to `destination`, with `l4` of `protocol`.

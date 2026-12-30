@@ -524,7 +524,14 @@ msg_type)` builds the current ifinfo of a device that comes or goes and publishe
 it to `RTNLGRP_LINK`; `rtmsg_ifinfo_change(net_ns_id, name, changed)` does for one
 whose flags `changed`, or 0. `iface` calls that for a driver's carrier change on an
 up device, after `NETDEV_CHANGE` (Linux `netif_state_change`), so a listener
-such as NetworkManager sees `IFF_LOWER_UP` follow the PHY. A carrier change
+such as NetworkManager sees `IFF_LOWER_UP` follow the PHY. The link watch
+(`iface_linkwatch.rs`, `net/core/link_watch.c`) says when. A device that can send again, one
+on top of another device, and a bond and its slaves are told of at once. So is any other
+change when none was for a second; else it waits until that second is over, and a device that
+changed several times is told of once, as it is then. `iface::linkwatch_sync_dev(name)` has
+it told of before: RTM_GETLINK, ETHTOOL_GLINK and a read of `carrier` do that.
+`iface::linkwatch_run_queue()` does it for every device. The carrier itself, the counters and
+the routes out of the device follow the driver at once. A carrier change
 on a down device is not announced; it shows when the device opens. The counters
 (`carrier_changes`, `IFLA_CARRIER_UP_COUNT`, `IFLA_CARRIER_DOWN_COUNT`) count changes
 alone: a software device has carrier from its registration, which is none
@@ -2045,8 +2052,10 @@ one if it is not. The `RTM_DELLINK` in the old namespace has the new number in
 `IFLA_NEW_IFINDEX`.
 
 The peer of a `veth` device takes its name, address, MTU, namespace, index and
-`IFF_UP` from `VETH_INFO_PEER`; one that names no namespace is in that of the link
-(`IFLA_LINK_NETNSID`, else the sender's). Both ends have carrier while both are up. The lower device of a `macvlan` is an Ethernet
+flags from `VETH_INFO_PEER`; one that names no namespace is in that of the link
+(`IFLA_LINK_NETNSID`, else the sender's). The peer is made and told of first. It does not
+have the other end yet, so with `IFF_UP` the request is `ENOTCONN` (`veth_open`) and makes
+no device. Both ends have carrier while both are up. The lower device of a `macvlan` is an Ethernet
 device (`EINVAL` for `lo`), or the lower device of the macvlan that `IFLA_LINK`
 names; stacks are limited to `MAX_NEST_DEV` (`EMLINK`). Its name is checked by
 `dev_valid_name` and its MTU is at most that of the lower device (`EINVAL`),
@@ -2219,8 +2228,9 @@ RTA_PREF (low/high, else medium) and, without RTA_PRIORITY, metric 1024
 (`ip6_route_info_create`). Dumps report the protocol, RTA_PREF on every
 route and an expiring route's remaining lifetime in RTA_CACHEINFO
 (`rt6_fill_node`). Destinations that were redirected or have a learned path
-MTU follow as /128 routes with `RTM_F_CLONED`, the target as RTA_GATEWAY and
-the MTU in RTA_METRICS (`rt6_nh_dump_exceptions`); a strict request gets them
+MTU follow as /128 routes with `RTM_F_CLONED`, the target as RTA_GATEWAY and the
+metrics of their route in RTA_METRICS, with the path MTU in place of its MTU
+(`rt6_nh_dump_exceptions`, `ip6_rt_copy_init`); a strict request gets them
 only, and nothing else, when it sets `RTM_F_CLONED`.
 Address dumps honor `ifa_family`, and `ifa_index` only under strict checking;
 route dumps honor `rtm_family`, and under strict checking `rtm_table` /
@@ -3354,7 +3364,8 @@ RTO, how long an ACK waits (`icsk_ack.ato`), quick and ping-pong mode,
 congestion window, and slow-start threshold.
 `tcp_info(id)` snapshots the authoritative live TCB fields used by Linux
 `TCP_INFO`: state, congestion state, negotiated options/scales, timer and RTT
-metrics, MSS/window values, queue depth, and retransmission state. Metrics the
+metrics, MSS/window values, queue depth, and retransmission state. `snd_cwnd`, `snd_ssthresh`
+and `unacked` count segments (`tp->packets_out`). Metrics the
 stack does not track are omitted and the socket ABI reports them as zero.
 Per-TCB transport controls are effective, not passive metadata:
 `TCP_SYNCNT` selects the SYN retransmit limit and blocking-connect deadline
@@ -4079,7 +4090,8 @@ pub fn bound_device(id: u32) -> u32;
 pub fn set_bound_device(id: u32, oif: u32);
 pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32>;
 pub fn send_errno_more(id: u32, buf: &[u8], more: bool) -> Result<usize, i32>; // MSG_MORE
-pub fn push_pending(id: u32); // `tcp_push_pending_frames`, after TCP_NODELAY or TCP_CORK
+// `tcp_push_pending_frames`, after TCP_NODELAY or TCP_CORK, and `tcp_splice_eof`.
+pub fn push_pending(id: u32);
 // `tcp_sendmsg_locked`'s `sockc`: `tcp_tx_timestamp` keys on the last byte.
 pub fn send_errno_sockc(id: u32, buf: &[u8], more: bool,
                         tstamp: Option<(&Arc<SockTstamp>, &Sockcm)>) -> Result<usize, i32>;
@@ -4207,6 +4219,24 @@ IPv4 segments are numbered one after another from a random start (`inet_id`), on
 number for each segment that the device makes of a large one, and only
 `IP_PMTUDISC_DO` and `IP_PMTUDISC_WANT` set DF. The SYN-ACK of a
 listener has DF and no number.
+
+#### Extension headers of TCP segments (`tcp::ext_headers`)
+
+The extension headers of an AF_INET6 socket (`ipv6::tx_headers::TxHeaders`) are in every
+segment of its connection, SYN and FIN included, and take the place of data in it
+(`icsk_ext_hdr_len`). `connect6_start_with` has them for the SYN, `ext_headers::set` for the
+segments after a `setsockopt` (`ipv6_update_options`), and a listener's are those of its
+SYN-ACKs and of the connections that it accepts (`tcp_v6_syn_recv_sock`); `ext_headers::of`
+gives them to the socket that accept(2) makes. With a routing header the segments are routed
+to the node that it names first, and the checksum is for the peer. A device neither computes
+the checksum nor cuts super-frames for such a connection. A reset that answers a segment, and
+an ACK that a request or TIME-WAIT sends, have none and go straight to the peer. An
+IPv4 connection of such a socket has less data in a segment and sends no header, as in Linux.
+An accepted connection counts headers that are set on it later, which Linux does not: its full
+segments would be longer than the way takes. Between two sockets of the host
+`OwnHeaders { ip, extension }` is what each side's segments have: the extension headers count
+in the MSS and in the octets of `/proc/net/snmp6`, and go through the checks of a packet that
+arrives (`ipv6::exthdrs::reaches_tcp`).
 
 Each connection has a transmit hash, a random number (`net/src/tcp/txhash.rs`,
 `sk_txhash`). A SYN-ACK and its connection have the same one, a SYN cookie is its own,
@@ -4519,9 +4549,13 @@ is in flight, so that more may join it, but never with a FIN or urgent data
 `MSG_MORE`, it waits with nothing in flight too, until the timer that asks for a
 window sends it, after a timeout and 200 ms at least (`tcp_check_probe_timer`).
 `setsockopt_int` sends nothing: `push_pending` after it does, for TCP_NODELAY and the
-end of TCP_CORK (`__tcp_sock_set_nodelay`, `__tcp_sock_set_cork`). The congestion
-window has room for whole segments, and always for one with nothing in flight
-(`tcp_cwnd_test`). A segment has at most half of the largest window that the peer has
+end of TCP_CORK (`__tcp_sock_set_nodelay`, `__tcp_sock_set_cork`). TCP_NODELAY sends what
+is queued by then even with TCP_CORK on, up to the end of the last buffer that Linux would
+have for it, with what still goes into that buffer (`TCP_NAGLE_PUSH`, `rate::queued`,
+`tcp_xmit_size_goal`). The congestion window, `ssthresh` and what is in flight count
+segments: each takes one unit, however short it is, and a retransmission too
+(`LossState::packets_out`). One piece takes half of the window at most, and there is always
+room for a segment with nothing in flight (`tcp_cwnd_test`). A segment has at most half of the largest window that the peer has
 offered (`tcp_bound_to_half_wnd`). One that does not fit the peer's window, with the FIN
 that goes with it, waits as a whole (`tcp_snd_wnd_test`); a larger piece, which the device
 cuts, goes up to the end of the window (`tcp_mss_split_point`, `rate::fitting`). The timer
@@ -4533,8 +4567,12 @@ Congestion states are Linux's (`recovery::CaState`, reported as
 `tcp_fastretrans_alert` moves between them. The sender remembers every range
 the peer SACKed, at most 128, until SND.UNA passes it. The window comes down
 over a round trip (`tcp_cwnd_reduction`), to 717/1024 with CUBIC and to a half
-with NewReno. Past the threshold CUBIC opens it by at most half of what is
-acknowledged (`bictcp_update`).
+with NewReno. In slow start an ACK opens it by the segments that it acknowledges
+(`tcp_slow_start`), and past the threshold NewReno by one in each window of them
+(`tcp_cong_avoid_ai`). CUBIC (`net/src/tcp/cubic.rs`) follows its curve there, by at most
+half of what is acknowledged (`bictcp_update`), and ends slow start when the ACKs of a round
+come in over half of the shortest round trip or their round trip grows (`hystart_update`;
+`TcpExtTCPHystart*` count that).
 
 Every outstanding segment carries Linux's marks (`retransmit::OutSeg`: SACKed,
 lost, resent, ever resent). `recovery::in_flight` is `tcp_packets_in_flight`:
@@ -4629,8 +4667,8 @@ ACK or reset that it is (`tcp_v4_send_ack`).
 A connection between two sockets of the host counts the segments that it takes on `lo`
 (`tcp::within_host`), each as sent and as received: a SYN, a SYN-ACK and an ACK, or the
 reset that refuses it, and the SYNs that a listener without room drops; data in segments
-of the MSS that the MTU of `lo`, `TCP_MAXSEG` of both ends and half of the window
-(`tcp_bound_to_half_wnd`) leave; a FIN and its ACK where an end shuts down or closes. The
+of the MSS that the MTU of `lo`, `TCP_MAXSEG` of both ends, the extension headers of the
+sender and half of the window (`tcp_bound_to_half_wnd`) leave; a FIN and its ACK where an end shuts down or closes. The
 first segments that a side gets are acknowledged at once (`tcp_in_quickack_mode`). After
 those, and at a side that answers, the ACK goes with its data, once the reader has taken
 all, or more than one segment, when half a window waits for it, or after 40 ms. The end of
@@ -6194,7 +6232,8 @@ References (public-only, all IETF documents):
   raw ICMPv6 sockets read a Destination Unreachable code 3 about an ICMPv6
   message, and the sender of a forwarded packet gets one. The packets of a
   neighbour that makes room for another are freed without a word
-  (`neigh_destroy`). `connect6_start_in` to an address of this host is
+  (`neigh_destroy`). An error to a sender without a route is not sent, and counts in
+  `Ip6OutNoRoutes` (`icmp6_send`). `connect6_start_in` to an address of this host is
   `ECONNREFUSED`: its caller has looked for a listener there.
 - ICMPv6 errors that quote a UDP datagram reach the AF_INET6 socket that sent
   it (`install_udp6_error_hook`, `__udp6_lib_err`) with the errno of

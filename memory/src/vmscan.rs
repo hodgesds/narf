@@ -709,6 +709,8 @@ struct Pass<'a> {
     taken: u64,
     /// It may sleep: the caller holds no lock, and nobody waits for it.
     may_wait: bool,
+    /// When it last let others have the CPU (`CLOCK_MONOTONIC`, ns).
+    since: u64,
     full_walk: bool,
     force_deactivate: bool,
     skipped_deactivate: bool,
@@ -784,6 +786,7 @@ impl<'a> Pass<'a> {
                     Some(Reclaimer::Kswapd) => ctx.memcg == 0,
                     by => by.is_some(),
                 },
+            since: crate::slowpath::now(),
             full_walk: false,
             force_deactivate: false,
             skipped_deactivate: false,
@@ -939,6 +942,7 @@ impl<'a> Pass<'a> {
         let mut freed = 0;
         let [inactive_anon, active_anon, inactive_file, active_file] = [0, 1, 2, 3];
         while left[inactive_anon] != 0 || left[active_file] != 0 || left[inactive_file] != 0 {
+            self.give_way();
             for (lru, left) in EVICTABLE.into_iter().zip(&mut left) {
                 if *left != 0 {
                     let scan = (*left).min(CLUSTER as u64);
@@ -974,6 +978,16 @@ impl<'a> Pass<'a> {
         self.freed += freed;
         if Self::can_age() && inactive_is_low(id, node, false) {
             self.shrink_active(id, node, Lru::ActiveAnon, CLUSTER);
+        }
+    }
+
+    /// `cond_resched`: once in a tick a pass that may wait lets others have the CPU, however
+    /// much it was asked for.
+    fn give_way(&mut self) {
+        const TICK_NS: u64 = 4_000_000;
+        if self.may_wait && crate::slowpath::now().saturating_sub(self.since) >= TICK_NS {
+            crate::address_space::swap_pause(0);
+            self.since = crate::slowpath::now();
         }
     }
 

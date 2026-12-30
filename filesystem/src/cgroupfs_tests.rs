@@ -6181,6 +6181,73 @@ impl narf_memory::oom::OomKiller for PickingOomKiller {
     }
 }
 
+/// A write to `memory.max` or `memory.high` asks for all that is over the limit at once, however
+/// much that is, and with `O_NONBLOCK` only sets the limit.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_limit_writes_reclaim_all_at_once() -> TestResult {
+    use crate::cgroupfs::{memory, with_chain_states};
+    const PAGES: usize = 1200;
+
+    fn run(cg: &Arc<dyn DirOps>, pid: u64) -> Result<(), &'static str> {
+        let given_up = GivenUp::new()?;
+        set_test_pid(pid);
+        given_up.fill(pid, PAGES)?;
+        let set_only = |file: &str| {
+            let options = crate::WriteOptions {
+                nonblocking: true,
+                ..Default::default()
+            };
+            let file = cg.lookup(file).ok_or("no file for the limit")?;
+            match poll_once(file.write_with_options(0, b"64K", options)) {
+                Some(Ok(3)) => Ok(()),
+                _ => Err("a limit was not set with O_NONBLOCK"),
+            }
+        };
+        for file in ["memory.high", "memory.max"] {
+            set_only(file)?;
+            if read_attr(cg, file).as_deref().map(str::trim) != Some("65536") {
+                return Err("O_NONBLOCK set another limit");
+            }
+            if read_current(cg) < PAGES as u64 * 4096 {
+                return Err("a write with O_NONBLOCK reclaimed");
+            }
+        }
+        let mut id = 0;
+        with_chain_states(pid, "memory", |state| {
+            let state = state.as_any().downcast_ref::<memory::MemoryState>();
+            if id == 0 {
+                id = state.map_or(0, memory::MemoryState::memcg_id);
+            }
+        });
+        let over = PAGES - 16;
+        let freed = narf_memory::memcg::reclaim_over_limit(id, over);
+        if freed.is_none_or(|freed| freed < over) || read_current(cg) > 64 * 1024 {
+            return Err("one pass does not reclaim all that is over the limit");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    narf_memory::memcg::__run_requests_for_test();
+    with_root_controller("memory", "t_memcg_limits", |cg| {
+        let pid: u64 = 4_200_000_134;
+        if attach_pid(cg, pid).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let outcome = with_test_pid_provider(|| run(cg, pid));
+        task_exited(pid);
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_limit_writes_reclaim_all_at_once
+);
+
 /// While the process that the OOM killer took is still exiting, no other one is
 /// killed for the same shortage.
 #[cfg(feature = "cgroup-memory")]

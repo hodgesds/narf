@@ -112,7 +112,7 @@ unsafe fn publish_shared_mremap_alias_locked(
         return Err(early(narf_memory::AddressSpaceError::Overlap));
     }
 
-    let shm_plan = {
+    let mut shm_plan = {
         let task = current_task_id();
         let lpid = task_to_pid_raw(task).unwrap_or(task);
         let as_key = shm_as_key_ref(as_ref);
@@ -121,6 +121,14 @@ unsafe fn publish_shared_mremap_alias_locked(
         unsafe { shm_prepare_mremap_shared_alias_locked(as_key, old_addr, len, new_addr, lpid) }
             .map_err(|error| early(shm_mremap_prepare_error(error)))?
     };
+    // A mapping that is duplicated makes one, wherever it was cut.
+    let source = match mode {
+        narf_memory::SharedMremapMode::Duplicate => 0,
+        narf_memory::SharedMremapMode::DontUnmap => len,
+    };
+    shm_plan
+        .look_around(as_ref, old_addr, source)
+        .map_err(|error| early(shm_mremap_prepare_error(error)))?;
 
     let result =
         crate::mapped_file::publish_current_owner_alias(old_addr, new_addr, len, fixed, || {
@@ -179,7 +187,7 @@ unsafe fn publish_shared_mremap_relocation_locked(
         source_shrunk: false,
     };
 
-    let shm_plan = {
+    let mut shm_plan = {
         let task = current_task_id();
         let lpid = task_to_pid_raw(task).unwrap_or(task);
         let as_key = shm_as_key_ref(as_ref);
@@ -192,6 +200,9 @@ unsafe fn publish_shared_mremap_relocation_locked(
         }
         .map_err(|error| early(shm_mremap_prepare_error(error)))?
     };
+    shm_plan
+        .look_around(as_ref, old_addr, old_len)
+        .map_err(|error| early(shm_mremap_prepare_error(error)))?;
 
     let result = crate::mapped_file::publish_current_owner_relocation(
         old_addr,
@@ -332,7 +343,11 @@ fn check_mremap_params(
 /// ```
 ///
 /// for any growth, a zero-length duplication included. Shrink and same-size
-/// moves proceed. The caller holds the VMA transaction.
+/// moves proceed.
+///
+/// `EFAULT` too for what is more than one mapping of a System V segment ("We can't remap
+/// across the end of VMAs"), but for a `MREMAP_FIXED` move that keeps the length
+/// (`remap_move`). The caller holds the VMA transaction.
 fn dont_expand_refusal(
     as_ref: &AddressSpace,
     old_addr: u64,
@@ -351,6 +366,11 @@ fn dont_expand_refusal(
         } else {
             EFAULT
         });
+    }
+    let maps_new = new_len > old_len || flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0;
+    let only_moves = flags & MREMAP_FIXED != 0 && new_len == old_len;
+    if maps_new && !only_moves && shm_is_cut(as_ref, old_addr, old_len.min(new_len)) {
+        return Err(EFAULT);
     }
     Ok(())
 }
@@ -464,9 +484,7 @@ fn align_hugetlb(
             .ok_or(EINVAL)
     };
     let (old_len, new_len) = (whole_pages(old_len)?, whole_pages(new_len)?);
-    if (old_addr | new_addr) & (page - 1) != 0
-        || new_len > old_len
-        || flags & MREMAP_DONTUNMAP != 0
+    if (old_addr | new_addr) & (page - 1) != 0 || new_len > old_len || flags & MREMAP_DONTUNMAP != 0
     {
         return Err(EINVAL);
     }
@@ -1256,7 +1274,9 @@ fn next_to_move(
     };
     // That it is sealed is asked after this.
     let region = as_ref.first_mapping_in(VirtAddr::new(sealed), end - sealed);
-    let sealed_end = region.map_or(end, |region| region.base.as_u64().saturating_add(region.len));
+    let sealed_end = region.map_or(end, |region| {
+        region.base.as_u64().saturating_add(region.len)
+    });
     alone(sealed, sealed_end)?;
     Err(EPERM)
 }
@@ -1289,9 +1309,7 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
     // shorter stays where it is and needs none of that.
     let may_move = new_len > old_len || args.arg3 & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0;
     let tables = (old_len.min(new_len) >> 21) + 3;
-    if may_move
-        && !narf_memory::kmem::charge_first(3 * narf_memory::VMA_BYTES + tables * 4096)
-    {
+    if may_move && !narf_memory::kmem::charge_first(3 * narf_memory::VMA_BYTES + tables * 4096) {
         ctx.set_return(errno_ret(ENOMEM));
         return;
     }
@@ -1447,10 +1465,24 @@ mod tests {
             let all = PAGES as u64 * PAGE;
             for (what, old, old_len, new_len, flags, new) in [
                 ("it grew", HERE, all, all + 4096, 0, 0),
-                ("it grew where it may move", HERE, all, 2 * all, MREMAP_MAYMOVE, 0),
+                (
+                    "it grew where it may move",
+                    HERE,
+                    all,
+                    2 * all,
+                    MREMAP_MAYMOVE,
+                    0,
+                ),
                 ("it was copied", HERE, 0, PAGE, MREMAP_MAYMOVE, 0),
                 ("a page was cut", HERE + 4096, PAGE, PAGE, 0, 0),
-                ("it moved to the middle of a page", HERE, all, all, MOVE, THERE + 4096),
+                (
+                    "it moved to the middle of a page",
+                    HERE,
+                    all,
+                    all,
+                    MOVE,
+                    THERE + 4096,
+                ),
                 (
                     "it stayed behind",
                     HERE,

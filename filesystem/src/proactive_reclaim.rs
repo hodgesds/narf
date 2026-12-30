@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use narf_memory::direct_reclaim::reclaim_proactively;
+use narf_memory::memcg::MAX_RECLAIM_RETRIES;
 use narf_memory::reclaim::SWAPPINESS_ANON_ONLY;
 
 use crate::killable::SignalWatch;
@@ -17,9 +18,6 @@ use crate::memfs::memparse_exact;
 use crate::sysfs::attr_mode::kobject_set_attr_mode;
 use crate::sysfs::{kobject_add_writable_attr, Kobject};
 use crate::FsError;
-
-/// Rounds that may free nothing (`MAX_RECLAIM_RETRIES`).
-const RETRIES: u32 = 16;
 
 /// "<size>[ swappiness=<0..=200>|max]": the pages, and the swappiness if there is one.
 pub(crate) fn parse(buf: &[u8]) -> Result<(usize, Option<u64>), FsError> {
@@ -43,15 +41,16 @@ pub(crate) fn parse(buf: &[u8]) -> Result<(usize, Option<u64>), FsError> {
 
 /// The loop of `user_proactive_reclaim`: have `round` free a quarter of the pages that are left
 /// of `pages`, which it takes for a batch if that is more, until all are free. It returns how
-/// many went. `EAGAIN` once [`RETRIES`] rounds and one more freed nothing, whatever the ones in
-/// between did. For a signal or the freezer it stops, and the write is made again after it.
+/// many went. `EAGAIN` once [`MAX_RECLAIM_RETRIES`] rounds and one more freed nothing, whatever
+/// the ones in between did. For a signal or the freezer it stops, and the write is made again
+/// after it.
 pub(crate) fn reclaim_in_portions(
     pages: usize,
     mut round: impl FnMut(usize) -> Result<usize, FsError>,
 ) -> Result<(), FsError> {
     let mut left = pages;
     let signals = SignalWatch::new();
-    let mut retries = RETRIES;
+    let mut retries = MAX_RECLAIM_RETRIES;
     while left != 0 {
         if signals.interrupted() || signals.freezing() {
             return Err(FsError::Restart);
@@ -61,14 +60,11 @@ pub(crate) fn reclaim_in_portions(
             narf_memory::lru::drain_all();
         }
         let freed = round(left / 4)?;
-        if freed != 0 {
-            crate::wait_sync(narf_scheduler::yield_now());
-        } else if retries == 0 {
-            return Err(FsError::TryAgain);
-        } else {
-            retries -= 1;
-            crate::wait_sync(narf_time::sleep_ms(1));
+        if freed == 0 {
+            retries = retries.checked_sub(1).ok_or(FsError::TryAgain)?;
         }
+        // `cond_resched`.
+        crate::wait_sync(narf_scheduler::yield_now());
         left = left.saturating_sub(freed);
     }
     Ok(())
@@ -183,7 +179,7 @@ mod tests {
             empty += rounds % 2;
             Ok((rounds + 1) % 2)
         });
-        if done != Err(FsError::TryAgain) || empty != RETRIES as usize + 1 {
+        if done != Err(FsError::TryAgain) || empty != MAX_RECLAIM_RETRIES as usize + 1 {
             return TestResult::Fail("rounds that free nothing are not counted together");
         }
         if reclaim_in_portions(1, |_| Err(FsError::Busy)) != Err(FsError::Busy) {

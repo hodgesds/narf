@@ -1575,9 +1575,12 @@ pub(crate) fn build_get_in(
             });
             if let Some(link) = selected {
                 let ext_mask = tb[dump::IFLA_EXT_MASK].map_or(0, |attr| dump::attr_u32(req, attr));
+                let brief = ext_mask & RTEXT_FILTER_NAME_ONLY != 0;
+                if !brief {
+                    crate::iface::linkwatch_sync_dev(&link.name);
+                }
                 let mut message = build_newlink(link, seq, pid, net_admin, ext_mask);
                 clear_multipart(&mut message);
-                let brief = ext_mask & RTEXT_FILTER_NAME_ONLY != 0;
                 if let Some((_, id)) = target.as_ref().filter(|_| !brief) {
                     let kind = link_ops::IFLA_TARGET_NETNSID;
                     prepend_attr(&mut message, 16, kind, &id.to_ne_bytes());

@@ -2313,11 +2313,13 @@ pub struct ReadOptions {
     pub nonblocking: bool,
 }
 
-/// Per-write options (`kiocb` flags): RWF_DSYNC / RWF_SYNC.
+/// Per-write options (`kiocb` flags): RWF_DSYNC / RWF_SYNC, and O_NONBLOCK of the open
+/// description.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WriteOptions {
     pub sync_data: bool,
     pub sync_full: bool,
+    pub nonblocking: bool,
 }
 
 /// Per-file async op surface. Methods take `&self` because a file

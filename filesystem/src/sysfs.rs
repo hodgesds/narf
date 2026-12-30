@@ -476,6 +476,17 @@ pub fn install_net_iflink_hook(f: NetIflinkFn) {
     *NET_IFLINK_HOOK.lock() = Some(f);
 }
 
+/// `linkwatch_sync_dev` of the interface of a [`NetIfaceInfo::key`].
+type NetLinkSyncFn = fn(&str);
+
+static NET_LINK_SYNC_HOOK: IrqSafeSpinLock<Option<NetLinkSyncFn>> = IrqSafeSpinLock::new(None);
+
+/// Install the hook that a read of `carrier` calls, after [`install_net_snapshot_hook`]:
+/// others are told of the carrier that the read shows, if they were not yet.
+pub fn install_net_link_sync_hook(f: NetLinkSyncFn) {
+    *NET_LINK_SYNC_HOOK.lock() = Some(f);
+}
+
 /// Hook type: returns a Vec of `NetIfaceInfo` for all registered interfaces.
 type NetSnapshotFn = fn() -> Vec<NetIfaceInfo>;
 
@@ -487,6 +498,7 @@ pub fn install_net_snapshot_hook(f: NetSnapshotFn) {
     // Those tell of the devices of the hook before.
     *NET_DEVICE_HOOK.lock() = None;
     *NET_IFLINK_HOOK.lock() = None;
+    *NET_LINK_SYNC_HOOK.lock() = None;
     NET_SNAPSHOT_HOOK.store(f as usize, Ordering::Release);
 }
 

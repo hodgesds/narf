@@ -43,6 +43,8 @@ pub mod flags;
 mod index;
 #[path = "iface_link_settings.rs"]
 mod link_settings;
+#[path = "iface_linkwatch.rs"]
+mod linkwatch;
 #[path = "iface_monitor.rs"]
 mod monitor;
 #[path = "iface_names.rs"]
@@ -59,6 +61,7 @@ pub use dev_type::{
 pub use driver_setup::DriverSetup;
 pub use index::{lookup_port, lookup_uid, port_of, redirect_port, stable_ifindex, uid_of, DevUid};
 pub use link_settings::{link_settings, LinkSettings};
+pub use linkwatch::{linkwatch_run_queue, linkwatch_sync_dev};
 pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
     set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,
@@ -365,6 +368,8 @@ pub struct NetIfaceEntry {
     /// device counts as having carrier for the link watch (Linux's
     /// `__LINK_STATE_NOCARRIER` starts clear).
     pub carrier_known: bool,
+    /// Whether others are still to be told of its carrier.
+    pub(crate) link_watch: linkwatch::LinkWatch,
     pub carrier_changes: u32,
     pub carrier_up_count: u32,
     pub carrier_down_count: u32,
@@ -1793,6 +1798,7 @@ fn register_inner(
         .is_some_and(|old| old.carrier && old.link_layer == LinkLayer::Ethernet)
         || name == "lo";
     let carrier_known = old.as_ref().is_some_and(|old| old.carrier_known);
+    let link_watch = old.as_ref().map(|old| old.link_watch);
     let carrier_changes = old.as_ref().map_or(0, |old| old.carrier_changes);
     let carrier_up_count = old.as_ref().map_or(0, |old| old.carrier_up_count);
     let carrier_down_count = old.as_ref().map_or(0, |old| old.carrier_down_count);
@@ -1880,6 +1886,7 @@ fn register_inner(
         threaded,
         carrier,
         carrier_known,
+        link_watch: link_watch.unwrap_or_else(|| linkwatch::LinkWatch::new(carrier)),
         carrier_changes,
         carrier_up_count,
         carrier_down_count,
@@ -3398,6 +3405,7 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         threaded: false,
         carrier: true,
         carrier_known: true,
+        link_watch: linkwatch::LinkWatch::new(true),
         carrier_changes: 0,
         carrier_up_count: 0,
         carrier_down_count: 0,
@@ -5584,8 +5592,7 @@ pub(crate) fn registration_owner_matches(
 /// A device whose carrier is another one than before, or known only now.
 struct CarrierChange {
     dev: NetIfaceSnapshot,
-    /// Whether it is one of an up device, which others hear of
-    /// (`linkwatch_do_dev` → `netif_state_change`).
+    /// Whether it is one of an up device, which others hear of ([`linkwatch`]).
     notify: bool,
 }
 
@@ -5627,18 +5634,11 @@ fn tell_routes(change: Option<&CarrierChange>) {
     }
 }
 
-/// `linkwatch_do_dev` for a carrier change [`update_link_metadata`]
-/// reported on an up device: `dev_activate` / `dev_deactivate`, then
-/// `netif_state_change`: NETDEV_CHANGE and the `RTM_NEWLINK` multicast
-/// (`rtmsg_ifinfo`) that tells netlink listeners the new carrier.
+/// The link watch hears of a carrier change that [`update_link_metadata`]
+/// reported on an up device.
 fn notify_state_change(change: Option<CarrierChange>) {
     if let Some(CarrierChange { dev, notify: true }) = change {
-        crate::txq::linkwatch_do_dev(&dev);
-        crate::netdev_notifier::call_netdevice_notifiers(
-            crate::netdev_notifier::NETDEV_CHANGE,
-            &dev,
-        );
-        crate::netlink_route::rtmsg_ifinfo_change(dev.net_ns_id, &dev.name, 0);
+        linkwatch::fire_event(&dev);
     }
 }
 

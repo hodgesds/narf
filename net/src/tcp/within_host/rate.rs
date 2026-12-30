@@ -186,8 +186,9 @@ impl Rate {
     #[inline(never)]
     fn feed(&self, acked: u64, rtt_us: u32, now: u64) {
         if let Some(state) = self.model.0.lock().as_mut() {
+            let segments = acked.div_ceil(state.mss.into());
             let sample = AckSample {
-                acked_bytes: u32::try_from(acked).unwrap_or(u32::MAX),
+                acked: u32::try_from(segments).unwrap_or(u32::MAX),
                 rtt_ns: Some(u64::from(rtt_us) * 1000),
                 inflight: 0,
                 now_ns: now,

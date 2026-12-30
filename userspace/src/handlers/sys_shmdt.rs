@@ -66,7 +66,7 @@ pub(crate) fn sys_shmdt(ctx: &mut dyn TrapContext) {
 /// would be, at `addr` goes as a whole, also what `mremap` added past the end of the segment.
 /// After it go those of the same `shmat` that fit in the same way and end no later than the
 /// segment does. Of an attachment that was made longer and then cut (`mprotect`), the parts
-/// past the end of the segment stay.
+/// past the end of the segment stay. The mappings are those of [`ShmAttachment::fragments`].
 ///
 /// `None`: there is none. Otherwise the backing to be destroyed, if this was the last
 /// attachment of a removed segment.
@@ -97,7 +97,7 @@ fn detach_locked(space: &AddressSpace, as_key: u64, addr: u64) -> Option<Option<
     let size = size.checked_next_multiple_of(4096)?;
     // Where the segment ends if all of it is attached at `addr`.
     let limit = addr.saturating_add(size);
-    (space.mapping_at(VirtAddr::new(lowest))).filter(|mapping| mapping.base.as_u64() == lowest)?;
+    space.mapping_at(VirtAddr::new(lowest))?;
 
     // What is attached there by the same `shmat`, by the key of its row.
     let mut parts = narf_lib::tcb_map::TcbChunks::new();
@@ -116,31 +116,17 @@ fn detach_locked(space: &AddressSpace, as_key: u64, addr: u64) -> Option<Option<
     // Each mapping goes on its own, as one that is sealed stays, and that is no error.
     let mut gone = narf_lib::tcb_map::TcbChunks::<(u64, u64, u64)>::new();
     for &(key, start, end) in &parts {
-        let mut at = start;
-        while at < end {
-            let Some(mapping) = space.mapping_at(VirtAddr::new(at)) else {
-                break;
-            };
-            let next = mapping.base.as_u64().saturating_add(mapping.len);
-            if mapping.base.as_u64() != at || next <= at {
-                break;
-            }
-            let goes = at == lowest || (at > lowest && next <= limit);
-            if goes
-                && !handler_sys_mseal::range_is_sealed(space.identity(), at, mapping.len)
-                && super::handler_sys_munmap::munmap_current_locked(
-                    space,
-                    VirtAddr::new(at),
-                    mapping.len,
-                )
-                .is_ok()
-            {
-                match gone.last_mut().filter(|last| last.0 == key && last.2 == at) {
-                    Some(last) => last.2 = next,
-                    None => gone.push((key, at, next)),
-                }
-            }
-            at = next;
+        let goes = start == lowest || (start > lowest && end <= limit);
+        if goes
+            && !handler_sys_mseal::range_is_sealed(space.identity(), start, end - start)
+            && super::handler_sys_munmap::munmap_current_locked(
+                space,
+                VirtAddr::new(start),
+                end - start,
+            )
+            .is_ok()
+        {
+            gone.push((key, start, end));
         }
     }
     let mut closed = 0u64;
@@ -154,11 +140,11 @@ fn detach_locked(space: &AddressSpace, as_key: u64, addr: u64) -> Option<Option<
             entries.retain_mut(|attachment| {
                 let is_it = attachment.file == file && attachment.detach_address() == Some(addr);
                 if is_it {
+                    let before = attachment.fragments.len();
                     shm_punch_fragments(&mut attachment.fragments, start, end);
+                    closed += (before - attachment.fragments.len()) as u64;
                 }
-                let stays = !attachment.fragments.is_empty();
-                closed += u64::from(!stays);
-                stays
+                !attachment.fragments.is_empty()
             });
             if entries.is_empty() {
                 map.remove(&(as_key, key));

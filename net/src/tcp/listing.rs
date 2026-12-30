@@ -113,7 +113,6 @@ impl<A> TcbSnapshot<A> {
             (0, now)
         };
         let listens = t.state == TcpState::Listen;
-        let mss = t.cong.mss.max(1);
         Self {
             id,
             kind,
@@ -139,10 +138,10 @@ impl<A> TcbSnapshot<A> {
             rto: user_hz(t.rtt.current_rto()),
             ack_timeout: user_hz(u64::from(t.ack.ato_us()) * 1_000),
             ack_mode: AckState::column(t),
-            snd_cwnd: t.cong.cwnd / mss,
+            snd_cwnd: t.cong.cwnd,
             snd_ssthresh: match t.cong.ssthresh {
                 u32::MAX => -1,
-                bytes => (bytes / mss).min(i32::MAX as u32) as i32,
+                segments => segments.min(i32::MAX as u32) as i32,
             },
             total_retrans: t.total_retrans,
             backlog: match listens {

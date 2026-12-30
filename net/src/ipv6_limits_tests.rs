@@ -34,6 +34,7 @@ use crate::pkt_ipv6::{
     NA_FLAG_OVERRIDE, NA_FLAG_ROUTER, NA_FLAG_SOLICITED, NEXT_HEADER_FRAGMENT, NEXT_HEADER_HBH,
     NEXT_HEADER_ICMPV6, NEXT_HEADER_TCP, NEXT_HEADER_UDP,
 };
+use crate::route::metrics::Metric;
 
 type Outcome = Result<(), &'static str>;
 
@@ -1695,13 +1696,12 @@ fn smoke_v6_path_mtu_only_for_own_traffic() -> TestResult {
             return Err("the path MTU of our own traffic was not taken");
         }
         // `rt6_nh_dump_exceptions`: it is a route of its own.
-        let own_route = route::exceptions_in(0)
-            .into_iter()
-            .any(|(_, route, mtu, _)| {
-                (route.prefix, route.prefix_len, route.gateway) == (dst, 128, Some(router))
-                    && (mtu, route.iface.as_str()) == (Some(1400), iface)
-                    && route.valid_deadline_ns > monotonic_ns()
-            });
+        let own_route = route::exceptions_in(0).into_iter().any(|own| {
+            let (route, mtu) = (&own.route, own.metrics.get(Metric::Mtu));
+            (route.prefix, route.prefix_len, route.gateway) == (dst, 128, Some(router))
+                && (mtu, route.iface.as_str()) == (1400, iface)
+                && route.valid_deadline_ns > monotonic_ns()
+        });
         if !own_route {
             return Err("the destination is not listed with its path MTU");
         }

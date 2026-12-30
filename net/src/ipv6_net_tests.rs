@@ -427,13 +427,13 @@ fn packets_within_the_host_are_counted() -> TestResult {
         }
         // SYN, SYN-ACK and ACK.
         let end = |port| SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
-        let says = crate::tcp::ip_fields::IpFields::default();
-        if !crate::tcp_stack::loopback_handshake_passes(net, end(1), end(2), says, Some(says))
+        let says = crate::tcp_stack::OwnHeaders::default();
+        if !crate::tcp_stack::loopback_handshake_passes(net, end(1), end(2), &says, Some(&says))
             || lo() != [5, 5, 428, 5, 428, 5, 4, 1]
         {
             return Err("the handshake of a connection is not counted");
         }
-        mib::stream_within_host(net, &own, 0, 1000);
+        mib::stream_within_host(net, &own, 0, 1000, 0);
         if lo() != [6, 6, 1500, 6, 1500, 6, 5, 1] {
             return Err("the data of a connection is not counted");
         }
@@ -623,6 +623,45 @@ kernel_test_in!(
     "net/ipv6_net",
     packets_have_the_source_that_their_route_prefers
 );
+
+/// `icmp6_send`, `icmpv6_route_lookup`: whoever sent a packet from where no route leads
+/// hears of no error about it, and hears again once there is a route.
+fn an_error_needs_a_route_to_the_sender() -> TestResult {
+    const NAME: &str = "v6net-noway";
+    with_net(0x7636_0034, &[NAME], |net| {
+        let far = global(9, 9);
+        let errors = || {
+            crate::icmp_limit::__reset_for_test();
+            let about = packet(far, global(0, 1), 17, &[7; 20]);
+            let kind = Icmp6ErrorKind::DestinationUnreachable(4);
+            let told = ipv6_stack::send_icmp6_error_in(net, NAME, global(0, 1), kind, &about);
+            (told, sent_to())
+        };
+        let lost = || counter(net, None, "Ip6OutNoRoutes");
+        let before = lost();
+        let unreachable = Err(ipv6_stack::Icmp6SendError::NetworkUnreachable);
+        if errors() != (unreachable, Vec::new()) || lost() != before + 1 {
+            return Err("an error left without a route");
+        }
+        let way = route::Route {
+            prefix: global(9, 0),
+            prefix_len: 64,
+            gateway: Some(global(0, 2)),
+            iface: NAME.into(),
+            metric: 1024,
+            valid_deadline_ns: 0,
+            protocol: route::RTPROT_BOOT,
+            pref: route::PREF_MEDIUM,
+        };
+        route::add_in(net, way);
+        let (told, frames) = errors();
+        if told.is_err() || !matches!(&frames[..], [(PEER_MAC, error)] if error[24..40] == far) {
+            return Err("an error does not take the route to the sender");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_net", an_error_needs_a_route_to_the_sender);
 
 /// `ip6_default_advmss`: the offered MSS is what the device has room for, and no less
 /// than `min_adv_mss`.

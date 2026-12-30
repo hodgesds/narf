@@ -147,7 +147,7 @@ pub(crate) fn sys_sendfile(ctx: &mut dyn TrapContext) {
                 return;
             }
         },
-        None => copy_fd_to_fd(&input, &output, transfer_offset, None, count),
+        None => copy_fd_to_fd(&input, &output, transfer_offset, None, count, false),
     };
     let (result, advanced) = match copied {
         Ok(total) => {

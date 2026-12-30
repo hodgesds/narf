@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_output.c (tcp_cwnd_validate, tcp_cwnd_restart,
 // tcp_tso_autosize, tcp_tso_should_defer, tcp_nagle_test, tcp_minshall_update,
-// tcp_snd_wnd_test, tcp_mss_split_point), net/ipv4/tcp_input.c (tcp_update_pacing_rate,
-// tcp_update_rtt_min), net/ipv4/tcp.c (tcp_should_autocork, tcp_skb_entail,
+// tcp_cwnd_test, tcp_snd_wnd_test, tcp_mss_split_point), net/ipv4/tcp_input.c
+// (tcp_update_pacing_rate, tcp_update_rtt_min), net/ipv4/tcp_cubic.c (hystart_ack_delay),
+// net/ipv4/tcp.c (tcp_should_autocork, tcp_xmit_size_goal, tcp_skb_entail,
 // __tcp_sock_set_cork, __tcp_sock_set_nodelay) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
@@ -13,23 +14,27 @@
 
 use narf_scheduler::narf_time::{monotonic_ns, now_cycles, ns_to_cycles};
 
-use super::congestion::{seq_gt, seq_lt};
-use super::core::{send_mss, tso_max, Tcb};
+use super::congestion::{seq_gt, seq_lt, AckTime};
+use super::core::{bound_to_half_window, send_mss, tso_max, Tcb};
+use super::cubic::Full;
 use super::dst;
 use super::mib::{self, Mib};
 use super::mtu_probe::{self, Cut};
 use super::recovery::{self, CaState};
 
-/// How far a connection fills its congestion window. Sizes are in bytes.
+/// How far a connection fills its congestion window, and what waits to be sent.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
     /// `is_cwnd_limited`: the window held data back in the last round trip.
     limited: bool,
-    /// `max_packets_out`: the most that was unacknowledged in it.
+    /// `*is_cwnd_limited` of `tcp_tso_should_defer`: the data waits for the next ACK because
+    /// the window has room for a part of it only.
+    defers: bool,
+    /// `max_packets_out`: the most segments that were unacknowledged in it.
     most_out: u32,
     /// `cwnd_usage_seq`: the sequence number that ends the round trip.
     round_end: u32,
-    /// `snd_cwnd_used`: the most that was unacknowledged since `full_ns`.
+    /// `snd_cwnd_used`: the most segments that were unacknowledged since `full_ns`.
     used: u32,
     /// `snd_cwnd_stamp`: when the window last was full, or was brought down to what is
     /// used of it. 0 is never.
@@ -40,6 +45,9 @@ pub struct Usage {
     short_end: Option<u32>,
     /// `TCP_NAGLE_PUSH`: what is queued goes, whatever TCP_CORK says.
     pushed: bool,
+    /// Where the last buffer that waits to be sent begins (`tcp_write_queue_tail`), or
+    /// began before a part of it was sent.
+    tail: u32,
 }
 
 impl Usage {
@@ -53,12 +61,11 @@ impl Usage {
 pub(super) fn sent(t: &mut Tcb, first: bool) {
     let now = monotonic_ns();
     let last = core::mem::replace(&mut t.usage.sent_ns, now);
-    // `cubictcp_cwnd_event`, CA_EVENT_TX_START: "Shift epoch_start to keep cwnd growth
-    // to cubic curve."
-    if first && last != 0 && t.cong.epoch_start_cycles != 0 {
-        let pause = ns_to_cycles(now.saturating_sub(last));
-        let start = t.cong.epoch_start_cycles.saturating_add(pause);
-        t.cong.epoch_start_cycles = start.min(now_cycles());
+    // CA_EVENT_TX_START.
+    if first && last != 0 {
+        let pause_ms = now.saturating_sub(last) / 1_000_000;
+        let jiffies = t.cong.jiffies(now_cycles());
+        t.cong.cubic.paused(pause_ms as u32, jiffies);
     }
 }
 
@@ -79,7 +86,7 @@ pub(super) fn restart_after_idle(t: &mut Tcb) {
         return;
     }
     t.cong.ssthresh = recovery::current_ssthresh(t);
-    let least = initial_window(t).min(t.cong.cwnd);
+    let least = dst::init_cwnd(t).min(t.cong.cwnd);
     let mut cwnd = t.cong.cwnd;
     while pause > timeout && cwnd > least {
         pause -= timeout;
@@ -90,22 +97,17 @@ pub(super) fn restart_after_idle(t: &mut Tcb) {
     t.usage.used = 0;
 }
 
-/// `tcp_init_cwnd`, in bytes.
-fn initial_window(t: &Tcb) -> u32 {
-    dst::init_cwnd(t).saturating_mul(t.cong.mss)
-}
-
 /// `tcp_cwnd_validate`: the sender stops for now, after it `sent` something or not. A
 /// window that was not filled for the time of a timeout comes half way down to what was
 /// used of it (`tcp_cwnd_application_limited`).
 pub(super) fn validate(t: &mut Tcb, sent: bool) {
-    let room = t.cong.cwnd.saturating_sub(recovery::in_flight(t));
-    let limited = room < send_mss(t);
+    let defers = core::mem::take(&mut t.usage.defers);
+    let limited = defers || recovery::in_flight(t) >= t.cong.cwnd;
     if !sent && !limited {
         return;
     }
     let now = monotonic_ns();
-    let out = t.snd_nxt.wrapping_sub(t.snd_una);
+    let out = t.loss.packets_out;
     let usage = &mut t.usage;
     let round_ends = t.snd_una.wrapping_sub(usage.round_end) as i32 >= 0;
     if round_ends || limited || (!usage.limited && out > usage.most_out) {
@@ -128,7 +130,7 @@ pub(super) fn validate(t: &mut Tcb, sent: bool) {
     {
         // Not while a writer waits for room: then the buffer is what limits it.
         if t.loss.ca_state == CaState::Open && t.user_can_write() {
-            let used = t.usage.used.max(initial_window(t));
+            let used = t.usage.used.max(dst::init_cwnd(t));
             if used < t.cong.cwnd {
                 t.cong.ssthresh = recovery::current_ssthresh(t);
                 t.cong.cwnd = used + (t.cong.cwnd - used) / 2;
@@ -142,8 +144,35 @@ pub(super) fn validate(t: &mut Tcb, sent: bool) {
 /// `tcp_is_cwnd_limited`: whether the window is what holds the connection back. Only
 /// then does an ACK make it larger; in slow start up to twice what was in flight.
 pub(super) fn is_limited(t: &Tcb) -> bool {
-    let slow_start = t.cong.cwnd < t.cong.ssthresh;
-    t.usage.limited || (slow_start && t.cong.cwnd < t.usage.most_out.saturating_mul(2))
+    let few = t.cong.cwnd < t.usage.most_out.saturating_mul(2);
+    t.usage.limited || (t.cong.in_slow_start() && few)
+}
+
+/// `tcp_clean_rtx_queue`: an ACK came at `now` for segments of which the last was sent
+/// `rtt_ns` before. The congestion control may end slow start because of that.
+pub(super) fn pkts_acked(t: &mut Tcb, rtt_ns: u64, now: u64) {
+    let microseconds = |ns: u64| u32::try_from(ns / 1000).unwrap_or(u32::MAX);
+    // `hystart_ack_delay`: four of the longest frames.
+    let longest = u64::from(gso_max(t)) * 4_000_000;
+    let ack_delay_us = longest.checked_div(pacing_rate(t)).unwrap_or(0).min(1000);
+    let time = AckTime {
+        rtt_us: microseconds(rtt_ns),
+        now_ns: monotonic_ns(),
+        now_cycles: now,
+        snd_una: t.snd_una,
+        snd_nxt: t.snd_nxt,
+        ack_delay_us: ack_delay_us as u32,
+        paces: t.max_pacing_rate != u64::MAX,
+    };
+    let before = t.cong.cubic.found;
+    t.cc.pkts_acked(&mut t.cong, &time);
+    let (times, windows) = match t.cong.cubic.found.filter(|_| before.is_none()) {
+        Some(Full::AckTrain) => (Mib::HystartTrainDetect, Mib::HystartTrainCwnd),
+        Some(Full::Delay) => (Mib::HystartDelayDetect, Mib::HystartDelayCwnd),
+        None => return,
+    };
+    mib::count(t, times, 1);
+    mib::count(t, windows, t.cong.cwnd);
 }
 
 /// `tcp_update_rtt_min`: a round trip was measured, by an ACK that the peer may have
@@ -162,7 +191,7 @@ pub(super) fn pacing_rate(t: &Tcb) -> u64 {
     if let Some(rate) = t.cc.pacing_rate(&t.cong) {
         return rate.min(t.max_pacing_rate);
     }
-    let window = t.cong.cwnd.max(t.snd_nxt.wrapping_sub(t.snd_una));
+    let window = u64::from(t.cong.cwnd.max(t.loss.packets_out)) * u64::from(t.cong.mss);
     let ratio = match t.cong.cwnd < t.cong.ssthresh / 2 {
         true => &t.ctl.pacing_ss_ratio,
         false => &t.ctl.pacing_ca_ratio,
@@ -201,12 +230,16 @@ fn piece(t: &Tcb, max_tso_bytes: u32, mss: u32) -> u32 {
 }
 
 /// `tcp_tso_should_defer`: whether data that makes more than one segment waits for the
-/// next ACK, because `room`, what may be sent now, is little and that ACK makes a
-/// larger piece of it ([`piece`]).
-fn waits_for_ack(t: &Tcb, room: u32, piece: u32, mss: u32) -> bool {
+/// next ACK, because what may be sent now is little and that ACK makes a larger piece of
+/// it ([`piece`]).
+fn waits_for_ack(t: &mut Tcb, piece: u32, mss: u32) -> bool {
     const MILLISECOND: u64 = 1_000_000;
     let unsent = t.send_buf.unsent_len().min(piece as usize) as u32;
     let now = monotonic_ns();
+    let receiver = recovery::receiver_room(t, t.snd_nxt);
+    let segments = t.cong.cwnd.saturating_sub(recovery::in_flight(t));
+    let window = segments.saturating_mul(mss);
+    let room = receiver.min(window);
     if unsent <= mss
         || t.loss.ca_state >= CaState::Recovery
         || now.saturating_sub(t.usage.sent_ns.max(t.wstamp_ns)) > MILLISECOND
@@ -220,7 +253,7 @@ fn waits_for_ack(t: &Tcb, room: u32, piece: u32, mss: u32) -> bool {
         // so if we have space for more than 3 frames then send now."
         0 if room > 3 * mss => return false,
         0 => {}
-        parts if room >= t.snd_wnd.min(t.cong.cwnd) / parts => return false,
+        parts if room >= t.snd_wnd.min(t.cong.cwnd.saturating_mul(mss)) / parts => return false,
         _ => {}
     }
     let Some(head) = t.retx_queue.front() else {
@@ -233,8 +266,12 @@ fn waits_for_ack(t: &Tcb, room: u32, piece: u32, mss: u32) -> bool {
     if age < ns_to_cycles(t.rtt.srtt_ns - soon) {
         return false;
     }
+    if room <= unsent {
+        t.usage.defers = window < receiver;
+        return true;
+    }
     // "If this packet won't get more data, do not wait."
-    room <= unsent || !t.fin_sent
+    !t.fin_sent
 }
 
 /// `tcp_minshall_update`: `len` bytes that end at SND.NXT go out in segments of `mss`.
@@ -269,21 +306,55 @@ pub(super) fn set_cork(t: &mut Tcb, on: bool) {
     t.usage.pushed |= !on && !t.nagle_enabled;
 }
 
-/// `tcp_skb_entail`: `len` bytes were queued behind `before` that wait already. Once they
-/// begin a buffer of their own, what TCP_NODELAY pushed is not the end of the data any
-/// more.
+/// `sk_gso_max_size`: the most data and headers in one buffer. A device that cuts no
+/// frames has them cut before it (`sk_setup_caps`), and the longest headers are left out
+/// (`sk_trim_gso_size`).
+fn gso_max(t: &Tcb) -> u32 {
+    /// `GSO_LEGACY_MAX_SIZE`.
+    const WITHOUT_DEVICE: u32 = 65_536;
+    /// `MAX_TCP_HEADER + 1`.
+    const HEADERS: u32 = 321;
+    let device = t.egress.as_ref();
+    let most = match device.map_or(0, |egress| tso_max(&egress.dev, t.is_ipv6)) {
+        0 => WITHOUT_DEVICE,
+        most => most,
+    };
+    most.saturating_sub(HEADERS)
+}
+
+/// `tcp_xmit_size_goal`: how much of the data one buffer takes that waits to be sent.
+fn size_goal(t: &Tcb) -> u32 {
+    let mss = send_mss(t);
+    let options = super::options::data_options_len(&t.opts, 0) as u32;
+    let most = bound_to_half_window(t, gso_max(t), options);
+    (most / mss).max(1).saturating_mul(mss)
+}
+
+/// `tcp_sendmsg_locked`: `len` bytes were queued behind `before` that wait already. They
+/// fill the last buffer, and what has no room there begins others. From then on
+/// TCP_CORK holds the end again that TCP_NODELAY has pushed (`tcp_skb_entail`).
 pub(super) fn queued(t: &mut Tcb, before: usize, len: usize) {
-    if !t.usage.pushed || len == 0 {
+    if len == 0 {
         return;
     }
-    let mss = send_mss(t);
-    // `tcp_xmit_size_goal`.
-    let device = t.egress.as_ref();
-    let most = device.map_or(0, |egress| tso_max(&egress.dev, t.is_ipv6));
-    let goal = (most.saturating_sub(HEADROOM) / mss).max(1) * mss;
-    if before == 0 || before + len > goal as usize {
-        t.usage.pushed = false;
-    }
+    let goal = size_goal(t) as usize;
+    let first = t.send_buf.seq_at_sent_offset();
+    // What was sent of the last buffer is no part of it any more (`tso_fragment`).
+    let ahead = (t.usage.tail.wrapping_sub(first) as i32).max(0) as usize;
+    let last = before.saturating_sub(ahead.min(before));
+    let room = match before {
+        0 => 0,
+        _ => goal.saturating_sub(last),
+    };
+    let Some(rest) = len.checked_sub(room).filter(|rest| *rest != 0) else {
+        return;
+    };
+    let last = match rest % goal {
+        0 => goal,
+        last => last,
+    };
+    t.usage.tail = first.wrapping_add((before + len - last) as u32);
+    t.usage.pushed = false;
 }
 
 /// `tcp_nagle_test`, `tcp_nagle_check`: whether the end of the data waits if it fills no
@@ -338,8 +409,9 @@ pub(super) fn fitting(t: &Tcb, most: u32, piece: u32, mss: u32, holds: bool) -> 
 
 /// What `tcp_write_xmit` sends next of the data that is queued: `room` bytes at most, in
 /// pieces for a device that cuts frames of up to `max_tso_bytes`, or one larger segment
-/// to see whether it gets through. `None` if it waits for an ACK, which a tail loss
-/// `probe` does not.
+/// to see whether it gets through. A piece is half of the congestion window at most
+/// (`tcp_cwnd_test`: "For better scheduling, ensure we have at least 2 GSO packets in
+/// flight."). `None` if it waits for an ACK, which a tail loss `probe` does not.
 pub(super) fn next_cut(
     t: &mut Tcb,
     room: u32,
@@ -347,16 +419,18 @@ pub(super) fn next_cut(
     mss: u32,
     probe: bool,
 ) -> Option<Cut> {
+    let whole = piece(t, max_tso_bytes, mss);
+    let half = (t.cong.cwnd / 2).max(1).saturating_mul(mss);
     let plain = Cut {
         room,
-        piece: piece(t, max_tso_bytes, mss),
+        piece: whole.min(half),
         probes: false,
     };
     if probe {
         return Some(plain);
     }
     let cut = mtu_probe::next(t, plain)?;
-    let waits = !t.loss.nagle_off && !cut.probes && waits_for_ack(t, room, plain.piece, mss);
+    let waits = !t.loss.nagle_off && !cut.probes && waits_for_ack(t, whole, mss);
     (!waits).then_some(cut)
 }
 
@@ -397,6 +471,7 @@ mod tests {
 
     use super::super::core::{__install_test_tcb, __with_tcb_mut, remove_tcb, TxBinding};
     use super::super::retransmit::OutSeg;
+    use super::super::sack::SackBlock;
     use super::super::state_machine::TcpState;
     use super::*;
     use crate::txq::{TxAccount, TxQueue, TxQueueGeometry};
@@ -411,8 +486,8 @@ mod tests {
             t.cc = alloc::boxed::Box::new(super::super::congestion::Reno);
             t.opts.peer_mss = 1000;
             t.cong.mss = 1000;
-            t.cong.cwnd = 160_000;
-            t.cong.ssthresh = 40_000;
+            t.cong.cwnd = 160;
+            t.cong.ssthresh = 40;
             t.snd_wnd = 1 << 20;
             t.rtt.rto_ns = 1_000_000;
             f(t)
@@ -422,25 +497,103 @@ mod tests {
         result
     }
 
-    /// `tcp_cwnd_test`: the congestion window has room for whole segments, and always for
-    /// one with nothing in flight.
-    fn the_window_has_room_for_whole_segments() -> TestResult {
-        let room = |cwnd: u32, out: u32| {
+    /// `tcp_cwnd_test`: a segment takes one unit of the congestion window, whatever its
+    /// length is, and a piece for a device has half of the window at most.
+    fn a_short_segment_takes_as_much_window_as_a_long_one() -> TestResult {
+        // What may be sent, and in what pieces, with `out` segments of `len` bytes in flight.
+        let room = |cwnd: u32, out: u32, len: u32| {
             with_connection(|t| {
                 t.cong.cwnd = cwnd;
-                t.snd_nxt = t.snd_una.wrapping_add(out);
-                t.usable_send_window()
+                t.send_buf.push(&[0; 20_000]);
+                for nr in 0..out {
+                    let mut segment = one_segment(t, 0);
+                    segment.seq = t.snd_una.wrapping_add(nr * len);
+                    segment.len = len;
+                    t.retx_queue.push_back(segment);
+                }
+                t.snd_nxt = t.snd_una.wrapping_add(out * len);
+                recovery::packets_sent(t, out);
+                let room = t.usable_send_window();
+                let piece = next_cut(t, room, 65_536, 1000, true).map(|cut| cut.piece);
+                (room, piece)
             })
         };
-        kt_assert_eq!(room(2500, 0), Some(2000));
-        kt_assert_eq!(room(2500, 1000), Some(1000));
-        kt_assert_eq!(room(2500, 2000), Some(0));
-        kt_assert_eq!(room(500, 0), Some(1000));
-        // The segments in flight had shorter options.
-        kt_assert_eq!(room(3000, 2012), Some(1000));
+        kt_assert_eq!(room(10, 0, 0), Some((10_000, Some(5000))));
+        kt_assert_eq!(room(10, 4, 1000), Some((6000, Some(5000))));
+        kt_assert_eq!(room(10, 4, 1), Some((6000, Some(5000))));
+        kt_assert_eq!(room(10, 10, 1), Some((0, Some(5000))));
+        kt_assert_eq!(room(1, 0, 0), Some((1000, Some(1000))));
         TestResult::Pass
     }
-    kernel_test_in!("net/tcp/rate", the_window_has_room_for_whole_segments);
+    kernel_test_in!(
+        "net/tcp/rate",
+        a_short_segment_takes_as_much_window_as_a_long_one
+    );
+
+    /// `tcp_packets_in_flight`: what the peer has and what is lost is not in flight, and
+    /// what was resent is again.
+    fn marked_segments_leave_the_window() -> TestResult {
+        let seen = with_connection(|t| {
+            for nr in 0..4 {
+                let mut segment = one_segment(t, 0);
+                // Each is a frame that the device cut into three.
+                segment.seq = t.snd_una.wrapping_add(nr * 3000);
+                (segment.len, segment.segs) = (3000, 3);
+                t.retx_queue.push_back(segment);
+            }
+            recovery::packets_sent(t, 12);
+            let all = recovery::in_flight(t);
+            let start = t.snd_una;
+            let blocks = [SackBlock {
+                left: start.wrapping_add(5000),
+                right: start.wrapping_add(9000),
+            }];
+            t.snd_nxt = start.wrapping_add(12_000);
+            let mut flags = Default::default();
+            let mut delivered = Default::default();
+            recovery::sacktag(t, &blocks, now_cycles(), &mut flags, &mut delivered);
+            let sacked = (recovery::in_flight(t), t.loss.delivered);
+            // The ACK of a segment and a half.
+            t.snd_una = start.wrapping_add(1500);
+            let was = (start, start);
+            recovery::clean_rtx_queue(t, now_cycles(), was, &mut flags, &mut delivered);
+            (all, sacked, recovery::in_flight(t), t.loss.delivered)
+        });
+        kt_assert_eq!(seen, Some((12, (8, 5), 7, 6)));
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/rate", marked_segments_leave_the_window);
+
+    /// `tcp_skb_entail`, `tcp_xmit_size_goal`: what joins the last buffer goes out with what
+    /// TCP_NODELAY has pushed, up to 65 segments of 1000 bytes, and what begins another one
+    /// waits for the end of TCP_CORK.
+    fn a_push_ends_with_the_last_buffer() -> TestResult {
+        let holds = with_connection(|t| {
+            let write = |t: &mut Tcb, len: usize| {
+                let before = t.send_buf.unsent_len();
+                t.send_buf.push(&alloc::vec![0; len]);
+                queued(t, before, len);
+                nagle_holds(t, Push::Pending)
+            };
+            set_cork(t, true);
+            let corked = write(t, 700);
+            set_nodelay(t, true);
+            let pushed = nagle_holds(t, Push::Pending);
+            let joined = [write(t, 100), write(t, 64_200)];
+            let next = write(t, 1);
+            // A part of the next buffer has left, so that it has room again.
+            t.send_buf.mark_sent(65_000);
+            write(t, 60_999);
+            set_nodelay(t, true);
+            t.send_buf.mark_sent(60_000);
+            let refilled = [write(t, 64_000), write(t, 1)];
+            (corked, pushed, joined, next, refilled)
+        });
+        let wanted = (true, false, [false, false], true, [false, true]);
+        kt_assert_eq!(holds, Some(wanted));
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/rate", a_push_ends_with_the_last_buffer);
 
     /// `tcp_snd_wnd_test`, `tcp_mss_split_point`: a segment by itself waits for a window
     /// that it fits in, with its FIN. A piece that a device cuts goes up to the end of the
@@ -490,9 +643,17 @@ mod tests {
 
     /// The first segment is in flight, sent `ago_ns` before now.
     fn send_one(t: &mut Tcb, ago_ns: u64) {
-        t.retx_queue.push_back(OutSeg {
+        let segment = one_segment(t, ago_ns);
+        t.retx_queue.push_back(segment);
+        recovery::packets_sent(t, 1);
+    }
+
+    /// The record of that.
+    fn one_segment(t: &Tcb, ago_ns: u64) -> OutSeg {
+        OutSeg {
             seq: t.snd_una,
             len: 1000,
+            segs: 1,
             seglen: 1000,
             sent_at_cycles: now_cycles().saturating_sub(ns_to_cycles(ago_ns)),
             spread_cycles: 0,
@@ -503,7 +664,7 @@ mod tests {
             flags: 0,
             delivered: 0,
             mark: Default::default(),
-        });
+        }
     }
 
     /// `net.ipv4.tcp_slow_start_after_idle`: after a pause the window is that of a new
@@ -520,9 +681,9 @@ mod tests {
                 (t.cong.cwnd, t.cong.ssthresh)
             })
         };
-        kt_assert_eq!(after(1, false), Some((10_000, 120_000)));
-        kt_assert_eq!(after(1, true), Some((160_000, 40_000)));
-        kt_assert_eq!(after(0, false), Some((160_000, 40_000)));
+        kt_assert_eq!(after(1, false), Some((10, 120)));
+        kt_assert_eq!(after(1, true), Some((160, 40)));
+        kt_assert_eq!(after(0, false), Some((160, 40)));
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/rate", the_window_shrinks_in_a_pause);
@@ -533,28 +694,28 @@ mod tests {
         let after = |out: u32, on: i64| {
             with_connection(|t| {
                 INITIAL.slow_start_after_idle.set(on);
-                t.snd_nxt = t.snd_una.wrapping_add(out);
+                recovery::packets_sent(t, out);
                 t.usage.full_ns = monotonic_ns().saturating_sub(1_000_000_000).max(1);
                 validate(t, true);
                 (t.cong.cwnd, t.cong.ssthresh, is_limited(t))
             })
         };
         // As much as a new connection may have, 10 segments, counts as used.
-        kt_assert_eq!(after(2000, 1), Some((85_000, 120_000, false)));
-        kt_assert_eq!(after(20_000, 1), Some((90_000, 120_000, false)));
-        kt_assert_eq!(after(2000, 0), Some((160_000, 40_000, false)));
-        kt_assert_eq!(after(160_000, 1), Some((160_000, 40_000, true)));
+        kt_assert_eq!(after(2, 1), Some((85, 120, false)));
+        kt_assert_eq!(after(20, 1), Some((90, 120, false)));
+        kt_assert_eq!(after(2, 0), Some((160, 40, false)));
+        kt_assert_eq!(after(160, 1), Some((160, 40, true)));
         // In slow start it may grow to twice what is in flight.
         let starting = |out: u32| {
             with_connection(|t| {
                 t.cong.ssthresh = u32::MAX;
-                t.snd_nxt = t.snd_una.wrapping_add(out);
+                recovery::packets_sent(t, out);
                 validate(t, true);
                 is_limited(t)
             })
         };
-        kt_assert_eq!(starting(81_000), Some(true));
-        kt_assert_eq!(starting(80_000), Some(false));
+        kt_assert_eq!(starting(81), Some(true));
+        kt_assert_eq!(starting(80), Some(false));
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/rate", a_window_follows_its_use);
@@ -592,24 +753,25 @@ mod tests {
                 INITIAL.tso_win_divisor.set(divisor);
                 t.send_buf.push(&[0; 20_000]);
                 send_one(t, ago_ns);
+                t.loss.packets_out = t.cong.cwnd - room;
                 t.rtt.srtt_ns = srtt_ns;
                 // Data leaves just now.
                 t.wstamp_ns = monotonic_ns().saturating_add(1_000_000_000);
-                waits_for_ack(t, room, 10_000, 1000)
+                waits_for_ack(t, 10_000, 1000)
             })
         };
         let waits = |room, divisor, srtt_ns| waits_since(room, divisor, srtt_ns, MS);
-        kt_assert_eq!(waits(2000, 3, 0), Some(true));
-        kt_assert_eq!(waits(10_000, 3, 0), Some(false), "a whole piece fits");
-        kt_assert_eq!(waits(2000, 80, 0), Some(false), "an 80th of the window");
-        kt_assert_eq!(waits(3000, 0, 0), Some(true));
-        kt_assert_eq!(waits(4000, 0, 0), Some(false), "more than three segments");
+        kt_assert_eq!(waits(2, 3, 0), Some(true));
+        kt_assert_eq!(waits(10, 3, 0), Some(false), "a whole piece fits");
+        kt_assert_eq!(waits(2, 80, 0), Some(false), "an 80th of the window");
+        kt_assert_eq!(waits(3, 0, 0), Some(true));
+        kt_assert_eq!(waits(4, 0, 0), Some(false), "more than three segments");
         let far = 1_000_000_000_000;
-        kt_assert_eq!(waits(2000, 3, far), Some(false), "the ACK is far");
+        kt_assert_eq!(waits(2, 3, far), Some(false), "the ACK is far");
         // Not for more than a millisecond, though half of the round trip is over.
-        let late = waits_since(2000, 3, 1000 * MS, 600 * MS);
+        let late = waits_since(2, 3, 1000 * MS, 600 * MS);
         kt_assert_eq!(late, Some(false), "the ACK is 400 ms away");
-        kt_assert_eq!(waits_since(2000, 3, 10 * MS, 10 * MS), Some(true));
+        kt_assert_eq!(waits_since(2, 3, 10 * MS, 10 * MS), Some(true));
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/rate", little_room_waits_for_the_next_ack);

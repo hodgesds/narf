@@ -2559,11 +2559,12 @@ to nobody, as with the DMA API of Linux; `SecPageTables` of `/proc/meminfo` has 
 `slab_reclaimable` has the cached names and what a filesystem makes of an inode for
 them (`FileOps::inode_is_charged` is true where the filesystem pays for the inode itself,
 as tmpfs does, whose inodes are unreclaimable, and `ENOSPC` without room). Every name in the
-cache is listed for the cgroup that is charged, or if that is gone for the nearest one above
-it, and for the root without one, on its node (`narf_memory::memcg::list_object`). Reclaim
-asks for them by cgroup and node, in objects (`super_cache_scan`): those that nobody uses go,
-and one that was looked up again since the last look stays for one more. They do not count as
-pages reclaimed (`flush_reclaim_state`). A `fork` whose kernel stack or page tables
+cache is on a list by its superblock, its node, and the cgroup that is charged, or if that is
+gone the nearest one above it, or the root without one (`pathwalk::name_lists`). Reclaim
+asks each list for a part of its names (`super_cache_count` by `vm.vfs_cache_pressure`,
+`super_cache_scan`), the oldest first: one that nobody uses goes, one that was looked up again
+since the last look stays for one more, and one in use is taken off until a pass finds that
+nobody uses it any more. They do not count as pages reclaimed (`flush_reclaim_state`). A `fork` whose kernel stack or page tables
 find no room below `memory.max` is `ENOMEM`; a page fault past it gets no page table,
 waits for room and is tried again. Every memory cgroup has a
 `MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
@@ -2602,8 +2603,10 @@ its cgroups.
 
 Crossing `memory.high` commits the charge, bumps `high` and requests reclaim from
 the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
-`memory.high` below the usage reclaims before the write returns, and
-`memory.max` kills when that is not enough. `memory.reclaim` takes a size and an
+`memory.high` below the usage reclaims before the write returns, all that is over at once,
+until 16 rounds freed nothing (17 for `memory.high`). `memory.max` then kills, one process
+after the other. Through a description with `O_NONBLOCK` (`WriteOptions::nonblocking`)
+either is only set. `memory.reclaim` takes a size and an
 optional `swappiness=` (0 to 200, or `max` for anonymous memory alone). It asks for a quarter
 of the rest in each round (`user_proactive_reclaim`), and is
 `EAGAIN` when less could be reclaimed, once 17 rounds freed nothing
@@ -5321,7 +5324,8 @@ event is heard, and `drain_heard` gives it once for each with the id of the
 namespace. What was unread before goes into its queue, up to 512 events; the reader is
 told of a loss. `install_net_device_hook(fn(&str) -> Option<NetIfaceInfo>)` tells of one
 device by its key, and `install_net_iflink_hook(fn(&str) -> Option<u32>)` of the
-number that `iflink` shows. `bonding_masters` is an attribute that every namespace has for
+number that `iflink` shows. `install_net_link_sync_hook(fn(&str))` has the network stack
+tell of the carrier that a read of `carrier` is about to show, if it has not yet. `bonding_masters` is an attribute that every namespace has for
 itself: its functions get the namespace of the sysfs that the file is in.
 What a program writes to a `uevent` file is an action, and after it a UUID, and after
 that `KEY=value` pairs of letters and digits, as `kobject_synth_uevent` has it: the

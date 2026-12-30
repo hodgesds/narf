@@ -2857,9 +2857,9 @@ pub(crate) fn error_source(net_ns_id: u64, iface: &str, sender: &[u8; 16]) -> [u
 
 /// `icmpv6_route_lookup`: the device that an error from `source` about `invoking`, which came
 /// in on `iface`, leaves by to `destination`, its first hop, and its source: with `::` the
-/// one that the route says (`ip6_route_get_saddr`). Without a route, or for an address of
-/// the link alone, it goes back where the packet came from. `None` if a rule wants no such
-/// packets, or there is no source.
+/// one that the route says (`ip6_route_get_saddr`). To an address of the link alone it goes
+/// back where the packet came from. `None` without a route, which is counted, if a rule wants
+/// no such packets, or if there is no source.
 fn error_way(
     net_ns_id: u64,
     iface: &str,
@@ -2869,12 +2869,9 @@ fn error_way(
 ) -> Option<(String, Option<[u8; 16]>, [u8; 16])> {
     use crate::ipv6::route::{find_in, source_in, Flow6, NextHop};
     let given = Some(*source).filter(|source| *source != [0; 16]);
-    let back = || {
-        let own = || crate::ipv6::addrs::source_for(net_ns_id, iface, destination);
-        Some((String::from(iface), None, given.or_else(own)?))
-    };
     if is_link_local(destination) || crate::ipv6::addrs::is_local_in(net_ns_id, destination) {
-        return back();
+        let own = || crate::ipv6::addrs::source_for(net_ns_id, iface, destination);
+        return Some((String::from(iface), None, given.or_else(own)?));
     }
     let flow = Flow6 {
         by,
@@ -2886,7 +2883,10 @@ fn error_way(
     let (out, nexthop) = match find_in(net_ns_id, destination, None, &flow) {
         Ok(NextHop::Direct(out)) => (out, *destination),
         Ok(NextHop::Gateway { iface, gateway }) => (iface, gateway),
-        Ok(NextHop::Unreachable) | Err(None) => return back(),
+        Ok(NextHop::Unreachable) | Err(None) => {
+            mib::no_route(net_ns_id);
+            return None;
+        }
         Err(Some(_)) => return None,
     };
     let source = given.or_else(|| source_in(net_ns_id, destination, &out, &flow))?;

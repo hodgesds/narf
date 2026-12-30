@@ -609,38 +609,6 @@ fn smoke_lru_partial_walks_take_turns() -> TestResult {
 }
 kernel_test_in!("memory/lru", smoke_lru_partial_walks_take_turns);
 
-/// The objects of a cgroup are counted for it by node, and those of one that is removed for the
-/// one above it, as is what passes still have to ask for.
-fn smoke_lru_objects_go_to_the_cgroup_above() -> TestResult {
-    result((|| {
-        let groups = Groups::new(&[None, Some(0)])?;
-        let (above, below) = (groups.id(0), groups.id(1));
-        for _ in 0..3 {
-            count_object(below, 0, true);
-        }
-        count_object(above, 0, true);
-        lruvec(below, 0).deferred.store(5, Ordering::Relaxed);
-        lruvec(above, 0).deferred.store(2, Ordering::Relaxed);
-        check(
-            (objects_of(above, 0), objects_of(below, 0)) == (1, 3),
-            "an object does not count for its cgroup alone",
-        )?;
-        memcg_offline(below);
-        count_object(below, 0, false);
-        check(
-            (objects_of(above, 0), objects_of(below, 0)) == (3, 0)
-                && lruvec(above, 0).deferred.load(Ordering::Relaxed) == 7,
-            "the objects of a removed cgroup are not those of the one above it",
-        )?;
-        for _ in 0..2 {
-            count_object(below, 0, false);
-        }
-        count_object(above, 0, false);
-        check(objects_of(above, 0) == 0, "an object is still counted")
-    })())
-}
-kernel_test_in!("memory/lru", smoke_lru_objects_go_to_the_cgroup_above);
-
 /// A folio is one entry on its list, and counts with all its pages.
 fn smoke_lru_folio_counts_with_all_pages() -> TestResult {
     result((|| {

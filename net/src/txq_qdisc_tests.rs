@@ -664,6 +664,7 @@ fn txq_linkwatch_follows_carrier_and_admin_state() -> TestResult {
     let _ = send(&dev, 1, 0);
     let held = q.qdisc_len();
     iface::set_link_metadata(&name, false, None, None);
+    iface::linkwatch_run_queue();
     let (off, purged) = (!q.is_active(), q.qdisc_len());
     let drops_before = iface::lookup(&name).map_or(0, |d| d.stats.tx_drop);
     let dev = iface::lookup(&name).expect("registered");
@@ -720,6 +721,7 @@ fn txq_linkwatch_new_contract_takes_the_device_state() -> TestResult {
     let name = iface::register("lwatch%d", [2, 0, 0, 0, 0, 3], hook);
     iface::set_link_state(&name, true);
     iface::set_link_metadata(&name, false, None, None);
+    iface::linkwatch_run_queue();
     let nic = QdiscNic::new();
     let _ = iface::set_tx_backpressure(&name, nic.clone());
     let inactive = !nic.q().is_active();
@@ -757,6 +759,7 @@ fn txq_default_qdisc_sysctl_is_honoured_at_activation() -> TestResult {
     let sent = send(&dev, 1, 0);
     narf_lib::sysctl::core::set_default_qdisc("pfifo");
     iface::set_link_metadata(&name, false, None, None);
+    iface::linkwatch_run_queue();
     iface::set_link_metadata(&name, true, Some(1000), None);
     let (kind2, limit2) = (q.qdisc_kind(), q.qdisc_limit());
     narf_lib::sysctl::core::set_default_qdisc("pfifo_fast");

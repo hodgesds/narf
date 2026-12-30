@@ -110,7 +110,7 @@ fn connection(peer: [u8; 4]) -> u32 {
         t.nagle_enabled = false;
         t.opts.peer_mss = 1460;
         t.cong.set_mss(1460);
-        t.cong.cwnd = 40 * 1460;
+        t.cong.cwnd = 40;
     });
     id
 }

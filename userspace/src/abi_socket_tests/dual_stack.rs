@@ -20,6 +20,7 @@ mod alt_proto;
 mod confirm;
 mod diag;
 mod error_queue;
+mod ext_headers;
 mod headers;
 mod listener;
 mod original_dst;

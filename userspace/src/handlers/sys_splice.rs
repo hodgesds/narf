@@ -26,6 +26,7 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
     let requested = a.arg4 as usize;
     let flags = a.arg5 as u32 as u64;
     const SPLICE_F_NONBLOCK: u64 = 0x2;
+    const SPLICE_F_MORE: u64 = 0x4;
     const SPLICE_F_ALL: u64 = 0xf; // MOVE | NONBLOCK | MORE | GIFT
 
     // fs/splice.c::splice returns 0 before validating flags, fds, or offset
@@ -235,6 +236,7 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
             return;
         }
     }
+    let more = flags & SPLICE_F_MORE != 0;
     // Use the established copy core for both directions. A destructive
     // pipe-take fast path used to publish source capacity before the sink had
     // accepted the bytes; a concurrent writer could refill that capacity and
@@ -243,7 +245,9 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
     let outcome = if in_is_pipe && out_is_pipe {
         crate::pipe::transfer(input.ops.as_ref(), output.ops.as_ref(), requested, false)
             .map(|result| result.map_err(CopyFdError::Fs))
-            .unwrap_or_else(|| copy_fd_to_fd(&input, &output, explicit_in, explicit_out, requested))
+            .unwrap_or_else(|| {
+                copy_fd_to_fd(&input, &output, explicit_in, explicit_out, requested, more)
+            })
     } else if let Some(lock) = output.ops.tty_write_lock() {
         match copy_fd_to_tty(ctx, &input, &output, lock, explicit_in, requested) {
             Some(copied) => copied,
@@ -253,7 +257,7 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
             }
         }
     } else {
-        copy_fd_to_fd(&input, &output, explicit_in, explicit_out, requested)
+        copy_fd_to_fd(&input, &output, explicit_in, explicit_out, requested, more)
     };
     match outcome {
         Err(CopyFdError::Fs(narf_filesystem::FsError::WouldBlock)) => {

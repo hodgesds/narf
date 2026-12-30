@@ -617,6 +617,7 @@ fn smoke_macvlan_follows_the_lower_device() -> TestResult {
             return Err("a macvlan device's MTU is not at least 68");
         }
         iface::set_link_metadata(&below.0, false, None, None);
+        iface::linkwatch_run_queue();
         if of(A)?.carrier {
             return Err("the carrier did not go with the lower device's");
         }

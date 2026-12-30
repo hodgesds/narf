@@ -7160,8 +7160,8 @@ kernel_test_in!("net/tcp", smoke_tcp_retries_are_a_time_bound);
 fn smoke_tcp_cong_starts_with_iw10() -> TestResult {
     use crate::tcp::congestion::CcState;
     let c = CcState::new(1460);
-    if c.cwnd != 14_600 {
-        return TestResult::Fail("IW10 initial cwnd should be 10 x MSS");
+    if c.cwnd != 10 {
+        return TestResult::Fail("IW10 initial cwnd should be 10 segments");
     }
     if c.ssthresh != u32::MAX {
         return TestResult::Fail("initial ssthresh should be unbounded");
@@ -7173,12 +7173,12 @@ kernel_test_in!("net/tcp", smoke_tcp_cong_starts_with_iw10);
 fn smoke_tcp_cong_slow_start_grows_per_ack() -> TestResult {
     use crate::tcp::congestion::{CcState, CongestionControl, Reno};
     let mut c = CcState::new(1000);
-    c.cwnd = 1000;
+    c.cwnd = 1;
     let cc = Reno;
-    cc.on_ack(&mut c, 1000, 0);
-    cc.on_ack(&mut c, 1000, 0);
-    if c.cwnd != 3000 {
-        return TestResult::Fail("slow-start should grow cwnd by MSS per ACK");
+    cc.on_ack(&mut c, 1, 0);
+    cc.on_ack(&mut c, 1, 0);
+    if c.cwnd != 3 {
+        return TestResult::Fail("slow-start should grow cwnd by a segment for each that arrived");
     }
     TestResult::Pass
 }
@@ -7187,21 +7187,14 @@ kernel_test_in!("net/tcp", smoke_tcp_cong_slow_start_grows_per_ack);
 fn smoke_tcp_cong_fast_recovery_halves_cwnd() -> TestResult {
     use crate::tcp::congestion::{CcState, CongestionControl, LossEvent, Reno};
     let mut c = CcState::new(1000);
-    c.cwnd = 10_000;
+    c.cwnd = 10;
     c.ssthresh = u32::MAX;
-    Reno.on_loss(
-        &mut c,
-        LossEvent::FastRetransmit {
-            snd_nxt: 50_000,
-            now_cycles: 0,
-            cycles_per_ms: 1_000_000,
-        },
-    );
-    if c.ssthresh != 5000 {
-        return TestResult::Fail("ssthresh should be cwnd/2 = 5000");
+    Reno.on_loss(&mut c, LossEvent::FastRetransmit { snd_nxt: 50_000 });
+    if c.ssthresh != 5 {
+        return TestResult::Fail("ssthresh should be cwnd/2 = 5");
     }
-    if c.cwnd != 8000 {
-        return TestResult::Fail("cwnd should be ssthresh + 3*MSS = 8000");
+    if c.cwnd != 8 {
+        return TestResult::Fail("cwnd should be ssthresh + 3 segments = 8");
     }
     if !c.in_recovery {
         return TestResult::Fail("in_recovery should be set");
@@ -7229,13 +7222,13 @@ kernel_test_in!("net/tcp", smoke_tcp_cong_three_dup_acks_trigger_retransmit);
 fn smoke_tcp_cong_rto_resets_cwnd() -> TestResult {
     use crate::tcp::congestion::{CcState, CongestionControl, Cubic};
     let mut c = CcState::new(1000);
-    c.cwnd = 20_000;
-    Cubic.on_rto(&mut c, 20_000, 0, 1);
-    if c.cwnd != 1000 {
-        return TestResult::Fail("RTO should reset cwnd to 1 MSS");
+    c.cwnd = 20;
+    Cubic.on_rto(&mut c, 20);
+    if c.cwnd != 1 {
+        return TestResult::Fail("RTO should reset cwnd to 1 segment");
     }
-    if c.ssthresh < 2000 {
-        return TestResult::Fail("ssthresh should be >= 2*MSS after RTO");
+    if c.ssthresh < 2 {
+        return TestResult::Fail("ssthresh should be >= 2 segments after RTO");
     }
     TestResult::Pass
 }
@@ -7244,25 +7237,17 @@ kernel_test_in!("net/tcp", smoke_tcp_cong_rto_resets_cwnd);
 fn smoke_tcp_cubic_grows_after_loss() -> TestResult {
     use crate::tcp::congestion::{CcState, CongestionControl, Cubic, LossEvent};
     let mut c = CcState::new(1000);
-    c.cwnd = 10_000;
-    c.ssthresh = 5_000;
+    c.cwnd = 10;
+    c.ssthresh = 5;
     let cc = Cubic;
-    cc.on_loss(
-        &mut c,
-        LossEvent::FastRetransmit {
-            snd_nxt: 100_000,
-            now_cycles: 0,
-            cycles_per_ms: 1_000_000,
-        },
-    );
+    cc.on_loss(&mut c, LossEvent::FastRetransmit { snd_nxt: 100_000 });
     c.in_recovery = false;
     c.cwnd = c.ssthresh;
     let initial = c.cwnd;
-    let mss = c.mss;
     for i in 0..50 {
-        cc.on_ack(&mut c, mss, i * 100_000_000);
+        cc.on_ack(&mut c, 1, i * 100_000_000);
     }
-    if c.cwnd < initial {
+    if c.cwnd <= initial {
         return TestResult::Fail("CUBIC should grow cwnd above ssthresh");
     }
     TestResult::Pass
@@ -7290,34 +7275,26 @@ fn smoke_pluggable_tcp_cc() -> TestResult {
         return TestResult::Fail("installed Reno but name() != \"reno\"");
     }
 
-    // Reno math: slow-start adds 1 MSS per ack; loss halves cwnd.
-    let mss = 1000u32;
-    let mut s = CcState::new(mss);
-    s.cwnd = mss; // 1 MSS, well below ssthresh
-    reno.on_ack(&mut s, mss, 0);
-    if s.cwnd != 2 * mss {
-        return TestResult::Fail("Reno slow-start: 1 ack of MSS bytes should add 1 MSS");
+    // Reno math: slow-start adds a segment for each that arrived; loss halves cwnd.
+    let mut s = CcState::new(1000);
+    s.cwnd = 1; // well below ssthresh
+    reno.on_ack(&mut s, 1, 0);
+    if s.cwnd != 2 {
+        return TestResult::Fail("Reno slow-start: 1 ack of a segment should add 1");
     }
-    reno.on_ack(&mut s, mss, 0);
-    if s.cwnd != 3 * mss {
+    reno.on_ack(&mut s, 1, 0);
+    if s.cwnd != 3 {
         return TestResult::Fail("Reno slow-start: cumulative cwnd should track ack count");
     }
-    // Loss: ssthresh ← cwnd/2; cwnd ← ssthresh + 3*MSS.
-    s.cwnd = 10_000;
+    // Loss: ssthresh ← cwnd/2; cwnd ← ssthresh + 3.
+    s.cwnd = 10;
     s.ssthresh = u32::MAX;
-    reno.on_loss(
-        &mut s,
-        LossEvent::FastRetransmit {
-            snd_nxt: 50_000,
-            now_cycles: 0,
-            cycles_per_ms: 1_000_000,
-        },
-    );
-    if s.ssthresh != 5_000 {
+    reno.on_loss(&mut s, LossEvent::FastRetransmit { snd_nxt: 50_000 });
+    if s.ssthresh != 5 {
         return TestResult::Fail("Reno on_loss: ssthresh should be cwnd/2");
     }
-    if s.cwnd != 8_000 {
-        return TestResult::Fail("Reno on_loss: cwnd should be ssthresh + 3*MSS");
+    if s.cwnd != 8 {
+        return TestResult::Fail("Reno on_loss: cwnd should be ssthresh + 3 segments");
     }
     if !s.in_recovery {
         return TestResult::Fail("Reno on_loss: should mark in_recovery");

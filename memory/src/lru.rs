@@ -6,8 +6,7 @@
 // `lru_activate`, `lru_deactivate`, `lru_deactivate_file`, `lru_lazyfree`, `lru_move_tail`,
 // `folio_batch_move_lru`, `lru_add_drain`), mm/vmscan.c (`isolate_lru_folios`,
 // `move_folios_to_lru`), mm/memcontrol.c (`mem_cgroup_update_lru_size`,
-// `lru_reparent_memcg`, `mem_cgroup_iter`), mm/list_lru.c (`list_lru_add`),
-// kernel/cgroup/cgroup.c (`css_next_descendant_pre`).
+// `lru_reparent_memcg`, `mem_cgroup_iter`), kernel/cgroup/cgroup.c (`css_next_descendant_pre`).
 
 //! The pages of programs and of files, in the order of their last use.
 //!
@@ -240,11 +239,6 @@ pub(crate) struct Lruvec {
     /// of `mem_cgroup_reclaim_iter`), and how often they came to the end ([`Turns`]).
     cursor: AtomicU32,
     cycle: AtomicU32,
-    /// The objects in caches that are charged to the cgroup, or to one below it that is gone
-    /// (`nr_items` of a `list_lru_one`). Changes with `lists` locked.
-    objects: AtomicU64,
-    /// `nr_deferred` of these objects.
-    pub(crate) deferred: AtomicU64,
     /// `LRUVEC_CGROUP_CONGESTED`: reclaim for the cgroup met no dirty page that is not being
     /// written already.
     pub(crate) congested: AtomicBool,
@@ -274,8 +268,6 @@ impl Lruvec {
             cost: IrqSafeSpinLock::new([NO_COST; 2]),
             cursor: AtomicU32::new(Self::START),
             cycle: AtomicU32::new(0),
-            objects: AtomicU64::new(0),
-            deferred: AtomicU64::new(0),
             congested: AtomicBool::new(false),
         }
     }
@@ -764,8 +756,6 @@ pub fn memcg_online(id: u32, parent: u32) -> bool {
             count.store(0, Ordering::Relaxed);
         }
         *lists.cost.lock() = [Cost::default(); 2];
-        lists.deferred.store(0, Ordering::Relaxed);
-        lists.objects.store(0, Ordering::Relaxed);
         lists.cursor.store(Lruvec::START, Ordering::Relaxed);
     }
     group.join(id, parent, siblings);
@@ -782,7 +772,7 @@ pub(crate) fn node_added(node: usize) -> bool {
 }
 
 /// The cgroup above `id`, 0 for the root and for what is right below it.
-pub(crate) fn parent_of(id: u32) -> u32 {
+pub fn parent_of(id: u32) -> u32 {
     group(id).map_or(0, |group| group.parent.load(Ordering::Acquire))
 }
 
@@ -905,7 +895,7 @@ pub(crate) fn now(id: u32, node: usize) -> u64 {
 }
 
 /// Cgroup `id`, or if it is gone the nearest one above it that is not.
-pub(crate) fn nearest_online(mut id: u32) -> u32 {
+pub fn nearest_online(mut id: u32) -> u32 {
     while id != 0 && !is_online(id) {
         id = parent_of(id);
     }
@@ -974,32 +964,9 @@ fn move_all(from: &'static Lruvec, to: &'static Lruvec) -> bool {
     for (from, to) in from.counted.iter().zip(&to.counted) {
         to.fetch_add(from.swap(0, Ordering::Relaxed), Ordering::Relaxed);
     }
-    // `memcg_reparent_list_lrus`, `reparent_shrinker_deferred`.
-    for (from, to) in [(&from.objects, &to.objects), (&from.deferred, &to.deferred)] {
-        to.fetch_add(from.swap(0, Ordering::Relaxed), Ordering::Relaxed);
-    }
     let to = core::ptr::from_ref(to).cast_mut();
     from.moved_to.store(to, Ordering::Release);
     true
-}
-
-/// `list_lru_add`, or with `added` false `list_lru_del`: an object that is charged to cgroup
-/// `id` on `node` came into a cache, or left it. For any context.
-pub(crate) fn count_object(id: u32, node: usize, added: bool) {
-    let held = Held::lock(id, node.min(MAX_NUMA_NODES - 1));
-    let objects = &held.lists.objects;
-    let now = objects.load(Ordering::Relaxed);
-    let now = if added {
-        now + 1
-    } else {
-        now.saturating_sub(1)
-    };
-    objects.store(now, Ordering::Relaxed);
-}
-
-/// `list_lru_count_one`: what [`count_object`] has of cgroup `id` on `node`.
-pub(crate) fn objects_of(id: u32, node: usize) -> u64 {
-    lruvec(id, node).objects.load(Ordering::Relaxed)
 }
 
 /// The lists that a page belongs to, locked.

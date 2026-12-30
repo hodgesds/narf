@@ -9,6 +9,7 @@
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
+use core::net::IpAddr;
 
 use narf_lib::sysctl::ipv6::{self as conf6, Key};
 use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
@@ -19,6 +20,7 @@ use super::mib::{self, Ip6};
 use super::{anycast, ioam6, rpl, seg6};
 use crate::ipv6_stack::{self, Icmp6ErrorKind, L2Dst};
 use crate::netfilter::{self, HookPoint};
+use crate::pkt::IP_PROTO_TCP;
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::xfrm::{self, input::SecPath};
 
@@ -595,6 +597,33 @@ pub(crate) fn hop_by_hop<'a>(
         return None;
     }
     Some(chain.packet)
+}
+
+/// Whether the TCP segment for `destination` in `packet`, which this host sends to itself on
+/// `lo`, gets to its socket: the extension headers are looked at as those of any packet are.
+pub(crate) fn reaches_tcp(net_ns_id: u64, packet: &[u8], destination: IpAddr) -> bool {
+    const LO: &str = "lo";
+    let Some(packet) = hop_by_hop(net_ns_id, LO, packet, L2Dst::Unicast) else {
+        return false;
+    };
+    let mut chain = Chain::new(net_ns_id, LO, packet, L2Dst::Unicast);
+    loop {
+        let step = match chain.next_header() {
+            NEXTHDR_HOP => match chain.header_len() {
+                Some(len) => {
+                    chain.pass(len);
+                    Step::Next
+                }
+                None => Step::Done,
+            },
+            NEXTHDR_DEST => chain.destination_options(),
+            NEXTHDR_ROUTING => chain.routing(),
+            next => return next == IP_PROTO_TCP && destination == IpAddr::from(chain.dst()),
+        };
+        if step == Step::Done {
+            return false;
+        }
+    }
 }
 
 /// `find_prev_fhdr`: where the number and the header of the Fragment header of `packet`

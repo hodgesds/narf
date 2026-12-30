@@ -2203,7 +2203,7 @@ static DEFERRED: [[AtomicU64; MAX_SHRINKERS]; crate::frame::MAX_NUMA_NODES] =
 /// `priority`. It asks for twice the part that it looks at of a list, and for its part of what
 /// `deferred` has from before, by `batch` at a time. `scan` looks at so many, and says how many
 /// of them went, or `None` if it can do nothing now (`SHRINK_STOP`). Returns how many went.
-pub(crate) fn shrink_objects(
+pub fn shrink_objects(
     freeable: u64,
     batch: u64,
     deferred: &AtomicU64,

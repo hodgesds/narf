@@ -1446,7 +1446,7 @@ fn smoke_initial_window_after_resent_synacks() -> TestResult {
             if tcp_core::accept(listener) != Ok(Some(child)) {
                 return Err("setup: the handshake did not complete");
             }
-            if __with_tcb(child, |t| t.cong.cwnd) != Some(segs * 1_300) {
+            if __with_tcb(child, |t| t.cong.cwnd) != Some(segs) {
                 return Err("the connection starts with another window");
             }
             tcp_core::remove_tcb(child);
@@ -4415,6 +4415,7 @@ fn smoke_tx_ack_before_record_leaves_no_stale_retransmit_timer() -> TestResult {
             sacked: false,
             flags: FLAG_ACK,
             delivered: 1,
+            segs: 1,
             seglen: 300,
             mark: Default::default(),
         });
@@ -4964,7 +4965,7 @@ kernel_test_in!(
 fn smoke_loss_probe_prefers_new_data() -> TestResult {
     let (id, _, mss) = sack_conn("tlpnew", [10, 85, 0, 1], 40_214);
     let start = 0x10000u32;
-    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 2 * mss as u32);
+    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 2);
     let _ = send(id, &pattern(5 * mss));
     if data_sent().len() != 2 {
         return TestResult::Fail("setup: the congestion window did not hold");
@@ -5051,7 +5052,7 @@ fn smoke_repairing_loss_probe_reduces_cwnd() -> TestResult {
     let local = [10, 87, 0, 1];
     let probed = || {
         let (id, peer, mss) = sack_conn("tlpack", local, PORT);
-        let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 20 * mss as u32);
+        let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 20);
         let _ = send(id, &pattern(2 * mss));
         force_rto(id);
         let high = __with_tcb(id, |t| t.snd_nxt).unwrap_or(0);
@@ -5065,7 +5066,7 @@ fn smoke_repairing_loss_probe_reduces_cwnd() -> TestResult {
             ..syn(local, PORT, peer, 80, 0x20000)
         });
     };
-    let (id, peer, mss, high) = probed();
+    let (id, peer, _, high) = probed();
     // Up to the probe: it may still have been a duplicate.
     ack(peer, high, Vec::new());
     if __with_tcb(id, |t| (t.loss.tlp_high_seq, t.cong.ssthresh)) != Some((Some(high), u32::MAX)) {
@@ -5078,7 +5079,7 @@ fn smoke_repairing_loss_probe_reduces_cwnd() -> TestResult {
     else {
         return TestResult::Fail("connection vanished");
     };
-    if pending.is_some() || state != CaState::Open || !(9 * mss..12 * mss).contains(&cwnd) {
+    if pending.is_some() || state != CaState::Open || !(9..12).contains(&cwnd) {
         return TestResult::Fail("a probe that repaired a loss did not reduce the window");
     }
 
@@ -5349,7 +5350,7 @@ kernel_test_in!("net/tcp/robust", smoke_orphan_gives_up_sooner);
 /// of 10 ms ago, and SACK; `(id, MSS)`. Sequence numbers start at 0x10000.
 fn five_in_flight(name: &'static str, local: [u8; 4], port: u16) -> (u32, u32) {
     let (id, _, mss) = sack_conn(name, local, port);
-    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 5 * mss as u32);
+    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 5);
     let _ = send(id, &pattern(5 * mss));
     let _ = drain();
     let _ = __with_tcb_mut(id, |t| age(t, 5, 10));
@@ -5461,8 +5462,8 @@ fn smoke_frto_undoes_a_spurious_timeout() -> TestResult {
     let spurious = mib::get(0, Mib::SpuriousRtos);
     let _ = __with_tcb_mut(id, |t| t.loss.timer = XmitTimer::Rto);
     force_rto(id);
-    let cut = __with_tcb(id, |t| (t.cong.cwnd, t.cong.ssthresh < 5 * mss));
-    if cut != Some((mss, true)) || data_sent().len() != 1 {
+    let cut = __with_tcb(id, |t| (t.cong.cwnd, t.cong.ssthresh < 5));
+    if cut != Some((1, true)) || data_sent().len() != 1 {
         return TestResult::Fail("setup: the timeout did not reduce the window");
     }
     // The ACK of the first segment: two segments of new data.
@@ -5483,7 +5484,7 @@ fn smoke_frto_undoes_a_spurious_timeout() -> TestResult {
     }) else {
         return TestResult::Fail("connection vanished");
     };
-    if state != CaState::Open || cwnd < 5 * mss || ssthresh != u32::MAX {
+    if state != CaState::Open || cwnd < 5 || ssthresh != u32::MAX {
         return TestResult::Fail("the spurious timeout was not undone");
     }
     if resends != 1 || data_sent().iter().any(|(seq, _)| *seq < 0x10000 + 5 * mss) {
@@ -5566,7 +5567,7 @@ fn smoke_undo_by_timestamp_and_dsack() -> TestResult {
     else {
         return TestResult::Fail("connection vanished");
     };
-    if state != CaState::Open || cwnd < 5 * mss || ssthresh != u32::MAX {
+    if state != CaState::Open || cwnd < 5 || ssthresh != u32::MAX {
         return TestResult::Fail("a D-SACK for the only retransmission did not undo recovery");
     }
     TestResult::Pass
@@ -5585,7 +5586,7 @@ fn smoke_local_drop_enters_cwr_once() -> TestResult {
     iface::register("tcpcwr", [0x02, 0, 0, 0, 0, 0x31], refusable_send);
     iface::set_link_state("tcpcwr", true);
     CAPTURE.lock().clear();
-    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 20 * mss);
+    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 20);
     // One segment is in flight when the queue drops the next two.
     let _ = send(id, &pattern(mss as usize));
     CAPTURE_REFUSES.store(true, Ordering::SeqCst);
@@ -5594,7 +5595,7 @@ fn smoke_local_drop_enters_cwr_once() -> TestResult {
     let _ = send(id, &pattern(mss as usize));
     CAPTURE_REFUSES.store(false, Ordering::SeqCst);
     let second = __with_tcb(id, |t| (t.loss.ca_state, t.cong.ssthresh));
-    if first != Some((CaState::Cwr, 10 * mss)) || second != first {
+    if first != Some((CaState::Cwr, 10)) || second != first {
         return TestResult::Fail("local drops: want CWR and a single reduction");
     }
     if tcp_core::tcp_info(id).map(|i| i.ca_state) != Some(2) {
@@ -5614,7 +5615,7 @@ fn smoke_local_drop_enters_cwr_once() -> TestResult {
     let end = __with_tcb(id, |t| t.snd_nxt).unwrap_or(0) - 0x10000;
     ack_of(id, end, Vec::new());
     match __with_tcb(id, |t| (t.loss.ca_state, t.cong.cwnd)) {
-        Some((CaState::Open, cwnd)) if (10 * mss..12 * mss).contains(&cwnd) => TestResult::Pass,
+        Some((CaState::Open, cwnd)) if (10..12).contains(&cwnd) => TestResult::Pass,
         _ => TestResult::Fail("CWR did not end at the reduced window"),
     }
 }
@@ -5639,7 +5640,7 @@ fn two_losses_in_a_hundred(name: &'static str, port: u16, data: bool) -> Option<
     let _ = __with_tcb_mut(id, |t| {
         t.opts.peer_mss = 536;
         t.cong.mss = 536;
-        t.cong.cwnd = 100 * 536;
+        t.cong.cwnd = 100;
     });
     let mss = __with_tcb(id, tcp_core::send_mss)?;
     if send(id, &pattern(100 * mss as usize)).is_err() || data_sent().len() != 100 {
@@ -6057,7 +6058,7 @@ fn smoke_retransmission_leaves_sacked_marks_alone() -> TestResult {
     if marks != Some(vec![resent, sacked, resent, fresh, fresh]) {
         return TestResult::Fail("want the SACKed segment left as it was");
     }
-    if __with_tcb(id, crate::tcp::recovery::in_flight) != Some(4 * mss) {
+    if __with_tcb(id, crate::tcp::recovery::in_flight) != Some(4) {
         return TestResult::Fail("want all but the SACKed segment in flight");
     }
     TestResult::Pass
@@ -6078,7 +6079,7 @@ fn smoke_smaller_path_mtu_resends_only_what_is_too_long() -> TestResult {
     if mss <= SMALLER {
         return TestResult::Fail("setup: the segments are small already");
     }
-    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 6 * t.cong.mss);
+    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 6);
     if send(id, &pattern(100)) != Ok(100) || data_sent().len() != 1 {
         return TestResult::Fail("setup: the short segment was not sent");
     }
@@ -6086,7 +6087,7 @@ fn smoke_smaller_path_mtu_resends_only_what_is_too_long() -> TestResult {
         t.loss.mtup_mss = SMALLER;
         let resend = crate::tcp::recovery::simple_retransmit(t, SMALLER);
         let lost: Vec<bool> = t.retx_queue.iter().map(|r| r.lost).collect();
-        (resend, lost, t.loss.ca_state, t.cong.cwnd / t.cong.mss)
+        (resend, lost, t.loss.ca_state, t.cong.cwnd)
     });
     let lost = vec![true, true, true, true, true, false];
     if found != Some((true, lost, CaState::Loss, 6)) {
@@ -6368,7 +6369,7 @@ fn smoke_closing_sends_the_rest_of_its_data() -> TestResult {
     const PORT: u16 = 40_238;
     let local = [10, 117, 0, 1];
     let (id, peer, mss) = sack_conn("tcpclosing", local, PORT);
-    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 2 * mss as u32);
+    let _ = __with_tcb_mut(id, |t| t.cong.cwnd = 2);
     let _ = send(id, &pattern(5 * mss));
     if close(id).is_err() || data_sent().len() != 2 {
         return TestResult::Fail("setup: want two segments sent and three waiting");

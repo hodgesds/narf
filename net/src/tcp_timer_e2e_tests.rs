@@ -671,27 +671,25 @@ fn smoke_gives_up_after_the_time_of_retries2() -> TestResult {
 kernel_test_in!("net/tcp/timer", smoke_gives_up_after_the_time_of_retries2);
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Smoke 9 — Slow start: cwnd grows by ~1 MSS per ACK'd MSS
+// Smoke 9 — Slow start: cwnd grows by one segment for each that arrived
 // ═══════════════════════════════════════════════════════════════════════════
 //
-// RFC 5681 §3.1: during slow start, cwnd increases by min(N, SMSS) for
-// each ACK that newly ACKs N bytes. We drive this through the congestion
-// state machine directly (unit-level), then verify at the TCB level.
+// `tcp_slow_start`. We drive this through the congestion state machine
+// directly (unit-level).
 
 fn smoke_slow_start_cwnd_growth() -> TestResult {
-    let mss = 1460u32;
-    let mut c = CcState::new(mss);
+    let mut c = CcState::new(1460);
     // Start below ssthresh (ssthresh = MAX initially → always slow start).
-    c.cwnd = mss; // 1 MSS
+    c.cwnd = 1;
 
     let cc = Reno;
     let initial = c.cwnd;
-    // Feed 3 ACKs of 1 MSS each — cwnd should grow by 3 MSS.
+    // Feed 3 ACKs of a segment each — cwnd should grow by 3.
     for _ in 0..3 {
-        cc.on_ack(&mut c, mss, 0);
+        cc.on_ack(&mut c, 1, 0);
     }
-    if c.cwnd != initial + 3 * mss {
-        return TestResult::Fail("slow start: cwnd did not grow by 3 MSS after 3 ACKs");
+    if c.cwnd != initial + 3 {
+        return TestResult::Fail("slow start: cwnd did not grow by 3 segments after 3 ACKs");
     }
     TestResult::Pass
 }
@@ -704,24 +702,16 @@ kernel_test_in!("net/tcp/timer", smoke_slow_start_cwnd_growth);
 // Linux: `tcp_enter_loss` / `tcp_enter_fast_retrans_state`.
 
 fn smoke_ssthresh_halves_on_loss() -> TestResult {
-    let mss = 1460u32;
-    let mut c = CcState::new(mss);
-    c.cwnd = 20 * mss; // well above ssthresh
+    let mut c = CcState::new(1460);
+    c.cwnd = 20;
     c.ssthresh = u32::MAX;
 
     // Trigger fast retransmit (loss).
     let snd_nxt: u32 = 100_000;
-    Reno.on_loss(
-        &mut c,
-        LossEvent::FastRetransmit {
-            snd_nxt,
-            now_cycles: 0,
-            cycles_per_ms: 1_000_000,
-        },
-    );
+    Reno.on_loss(&mut c, LossEvent::FastRetransmit { snd_nxt });
 
-    // ssthresh ← cwnd / 2 = 10 MSS.
-    let expected_ssth = 10 * mss;
+    // ssthresh ← cwnd / 2.
+    let expected_ssth = 10;
     if c.ssthresh != expected_ssth {
         return TestResult::Fail("ssthresh not halved on fast-retransmit loss");
     }
@@ -729,9 +719,9 @@ fn smoke_ssthresh_halves_on_loss() -> TestResult {
     if !c.in_recovery {
         return TestResult::Fail("not in recovery after enter_fast_recovery");
     }
-    // cwnd ← ssthresh + 3*MSS = 13 MSS.
-    if c.cwnd != expected_ssth + 3 * mss {
-        return TestResult::Fail("cwnd not ssthresh+3*MSS after enter_fast_recovery");
+    // cwnd ← ssthresh + 3.
+    if c.cwnd != expected_ssth + 3 {
+        return TestResult::Fail("cwnd not ssthresh + 3 after enter_fast_recovery");
     }
     TestResult::Pass
 }
@@ -745,20 +735,12 @@ kernel_test_in!("net/tcp/timer", smoke_ssthresh_halves_on_loss);
 // We verify the curve shape is non-shrinking over successive time steps.
 
 fn smoke_cubic_curve_grows_after_loss() -> TestResult {
-    let mss = 1460u32;
-    let mut c = CcState::new(mss);
+    let mut c = CcState::new(1460);
     let cc = Cubic;
-    c.cwnd = 50 * mss;
-    c.ssthresh = 25 * mss;
-    // Record a loss event at t=0 with one cycle per ns (1e6 per ms).
-    cc.on_loss(
-        &mut c,
-        LossEvent::FastRetransmit {
-            snd_nxt: 200_000u32,
-            now_cycles: 1_000_000,
-            cycles_per_ms: 1_000_000,
-        },
-    );
+    c.cwnd = 50;
+    c.ssthresh = 25;
+    // Record a loss event at t=0; a fresh state counts one cycle per ns.
+    cc.on_loss(&mut c, LossEvent::FastRetransmit { snd_nxt: 200_000 });
     c.in_recovery = false; // manually exit recovery to test CA path
     c.cwnd = c.ssthresh;
 
@@ -766,7 +748,7 @@ fn smoke_cubic_curve_grows_after_loss() -> TestResult {
     // Advance time in 1-billion-cycle steps (= 1 second at 1e6 cycles/ms).
     for i in 1..=5 {
         let now = (i as u64) * 1_000_000_000u64 + 1_000_000;
-        cc.on_ack(&mut c, mss, now);
+        cc.on_ack(&mut c, prev_cwnd, now);
         // cwnd must be non-decreasing in CUBIC CA.
         if c.cwnd < prev_cwnd {
             return TestResult::Fail("CUBIC cwnd decreased during congestion avoidance");
@@ -774,7 +756,7 @@ fn smoke_cubic_curve_grows_after_loss() -> TestResult {
         prev_cwnd = c.cwnd;
     }
     // After 5 RTTs, cwnd should have grown appreciably.
-    if c.cwnd <= 25 * mss {
+    if c.cwnd <= c.ssthresh {
         return TestResult::Fail("CUBIC cwnd did not grow beyond ssthresh after 5 RTTs");
     }
     TestResult::Pass
@@ -846,21 +828,15 @@ fn smoke_three_dup_acks_fast_retransmit() -> TestResult {
         return TestResult::Fail("no fast retransmit frame after 3 dup-ACKs");
     }
 
-    // cwnd must have been halved (ssthresh = cwnd/2; cwnd = ssthresh + 3*MSS).
+    // cwnd must have been reduced.
     let in_recovery = __with_tcb(child_id, |t| t.cong.in_recovery).unwrap_or(false);
     if !in_recovery {
         return TestResult::Fail("not in fast recovery after 3 dup-ACKs");
     }
     let cwnd_after = __with_tcb(child_id, |t| t.cong.cwnd).unwrap_or(0);
-    // cwnd should be strictly less than before (halved + inflation, but still lower
-    // than unbounded slow-start cwnd from Wave 27).
+    // It comes down as segments leave the network (`tcp_cwnd_reduction`).
     if cwnd_after >= cwnd_before {
-        // This is only a failure if cwnd_before was significantly above 2*ssthresh.
-        // The IW10 start means cwnd_before = 10*MSS. After loss, ssthresh = 5*MSS,
-        // cwnd = 5*MSS + 3*MSS = 8*MSS < 10*MSS.
-        if cwnd_before > 8 * mss as u32 {
-            return TestResult::Fail("cwnd not reduced after fast retransmit loss event");
-        }
+        return TestResult::Fail("cwnd not reduced after fast retransmit loss event");
     }
 
     let _ = close(child_id);
@@ -877,19 +853,14 @@ kernel_test_in!("net/tcp/timer", smoke_three_dup_acks_fast_retransmit);
 // Linux: `tcp_fastretrans_alert` → `TCP_CA_Open`.
 
 fn smoke_fast_recovery_exit_on_ack_above_recover_point() -> TestResult {
-    let mss = 1460u32;
-    let mut c = CcState::new(mss);
-    c.cwnd = 10 * mss;
+    let mut c = CcState::new(1460);
+    c.cwnd = 10;
     let recover_snd_nxt: u32 = 50_000;
 
-    Reno.on_loss(
-        &mut c,
-        LossEvent::FastRetransmit {
-            snd_nxt: recover_snd_nxt,
-            now_cycles: 0,
-            cycles_per_ms: 1_000_000,
-        },
-    );
+    let ev = LossEvent::FastRetransmit {
+        snd_nxt: recover_snd_nxt,
+    };
+    Reno.on_loss(&mut c, ev);
     if !c.in_recovery {
         return TestResult::Fail("not in recovery after enter_fast_recovery");
     }
@@ -906,7 +877,7 @@ fn smoke_fast_recovery_exit_on_ack_above_recover_point() -> TestResult {
         return TestResult::Fail("still in recovery after snd_una reached recover_point");
     }
     // cwnd must deflate to ssthresh.
-    if c.cwnd > c.ssthresh.saturating_add(mss) {
+    if c.cwnd != c.ssthresh {
         return TestResult::Fail("cwnd not deflated to ssthresh on recovery exit");
     }
     TestResult::Pass

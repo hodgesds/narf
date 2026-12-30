@@ -201,6 +201,177 @@ kernel_test_in!(
     smoke_abi_shared_object_nattch_counts_mappings
 );
 
+/// What `shmctl` tells of a segment since the last look: `shm_nattch`, and whether a mapping of
+/// it was opened (`shm_atime`) or closed (`shm_dtime`). `shm_lpid` is told with either.
+fn segment_told(id: u64) -> Option<(u64, bool, bool)> {
+    const IPC_STAT: u64 = 2;
+    // `shmid64_ds`.
+    let mut stat = [0u64; 14];
+    let args = a2(id, IPC_STAT, stat.as_mut_ptr() as u64);
+    if call(Syscall::Shmctl.raw(), args) != Some(0) {
+        return None;
+    }
+    crate::handlers::__test_shm_forget_last(id);
+    let (opened, closed) = (stat[7] != u64::MAX, stat[8] != u64::MAX);
+    let has_pid = stat[10] >> 32 != 0;
+    (opened || closed || !has_pid).then_some((stat[11], opened, closed))
+}
+
+/// `mbind` with `MPOL_LOCAL`.
+fn bind_local(addr: u64, pages: u64) -> Option<i64> {
+    const MPOL_LOCAL: u64 = 4;
+    call(Syscall::Mbind.raw(), a2(addr, pages * PAGE, MPOL_LOCAL))
+}
+
+/// `vma_modify`: a call that changes a part of an attachment makes mappings, and each new one
+/// is an attach of the caller (`shm_open`). A part that is like its neighbour then goes to it,
+/// and no mapping ends by being like the ones beside it.
+fn smoke_abi_shared_object_cuts_of_a_segment_are_told() -> TestResult {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const PROT_READ: u64 = 1;
+    const PROT_RW: u64 = 3;
+    const MADV_DONTDUMP: u64 = 16;
+    with_space(|_| {
+        let id = call(Syscall::Shmget.raw(), a2(0, 6 * PAGE, IPC_CREAT | 0o600))
+            .filter(|id| *id > 0)
+            .ok_or("setup: shmget failed")? as u64;
+        let verdict = (|| -> Result<(), &'static str> {
+            let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .ok_or("setup: shmat failed")? as u64;
+            if segment_told(id).map(|told| told.0) != Some(1) {
+                return Err("a new attachment is not one mapping");
+            }
+            let protect = |page: u64, pages: u64, prot| {
+                call(
+                    Syscall::MProtect.raw(),
+                    a2(base + page * PAGE, pages * PAGE, prot),
+                )
+            };
+            if protect(2, 1, PROT_READ) != Some(0) || segment_told(id) != Some((3, true, false)) {
+                return Err("mprotect did not attach the mappings that it made");
+            }
+            if protect(3, 1, PROT_READ) != Some(0) || segment_told(id) != Some((3, false, false)) {
+                return Err("a part did not go to the mapping before it");
+            }
+            if protect(1, 1, PROT_READ) != Some(0) || segment_told(id) != Some((3, false, false)) {
+                return Err("a part did not go to the mapping after it");
+            }
+            // Pages 0, 1 to 3, and 4 to 5.
+            if protect(1, 3, PROT_RW) != Some(0) || segment_told(id) != Some((3, false, false)) {
+                return Err("mappings that became alike do not count each");
+            }
+            let advice = a2(base + 4 * PAGE, PAGE, MADV_DONTDUMP);
+            if call(Syscall::Madvise.raw(), advice) != Some(0)
+                || segment_told(id) != Some((4, true, false))
+            {
+                return Err("madvise did not attach the mapping that it made");
+            }
+            if bind_local(base + 2 * PAGE, 1) != Some(0)
+                || segment_told(id) != Some((6, true, false))
+            {
+                return Err("mbind did not attach the mappings that it made");
+            }
+            if bind_local(base + 2 * PAGE, 1) != Some(0)
+                || segment_told(id) != Some((6, false, false))
+            {
+                return Err("mbind with the policy that is there changed something");
+            }
+            if unmap(base, 1) != Some(0) || segment_told(id) != Some((5, false, true)) {
+                return Err("a mapping that went did not detach");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+        verdict
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shared_object",
+    smoke_abi_shared_object_cuts_of_a_segment_are_told
+);
+
+/// `munmap` of a part cuts the mapping first (`vms_gather_munmap_vmas`), which is an attach. A
+/// part that `mremap` brings back is one mapping with what stayed, if that is before it
+/// (`vma_merge_new_range`). It moves each of several mappings, and lengthens only one.
+fn smoke_abi_shared_object_moves_of_a_segment_are_told() -> TestResult {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const EFAULT: i64 = -14;
+    with_space(|_| {
+        let id = call(Syscall::Shmget.raw(), a2(0, 4 * PAGE, IPC_CREAT | 0o600))
+            .filter(|id| *id > 0)
+            .ok_or("setup: shmget failed")? as u64;
+        let move_pages = |from: u64, to: u64, pages: u64| {
+            let args = SyscallArgs {
+                arg0: from,
+                arg1: pages * PAGE,
+                arg2: pages * PAGE,
+                arg3: 3,
+                arg4: to,
+                ..Default::default()
+            };
+            (call(Syscall::Mremap.raw(), args) == Some(to as i64))
+                .then_some(())
+                .ok_or("moving pages of an attachment failed")
+        };
+        let verdict = (|| -> Result<(), &'static str> {
+            let attach = || {
+                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                    .filter(|base| *base > 0)
+                    .map(|base| base as u64)
+                    .ok_or("setup: shmat failed")
+            };
+            let base = attach()?;
+            let _ = segment_told(id);
+            if unmap(base + 3 * PAGE, 1) != Some(0) || segment_told(id) != Some((1, true, true)) {
+                return Err("munmap of the end of a mapping did not cut it first");
+            }
+            let away = base + 64 * PAGE;
+            move_pages(base + PAGE, away, 1)?;
+            if segment_told(id) != Some((3, true, true)) {
+                return Err("a part that moved is not a mapping of its own");
+            }
+            move_pages(away, base + PAGE, 1)?;
+            if segment_told(id) != Some((2, false, true)) {
+                return Err("a part that came back is not one with what stayed before it");
+            }
+            move_pages(base, away, 1)?;
+            move_pages(away, base, 1)?;
+            // Pages 0 to 1, and 2.
+            if segment_told(id) != Some((2, true, true)) {
+                return Err("a part that came back is not one with what stayed after it");
+            }
+            if call(Syscall::Shmdt.raw(), a0(base)) != Some(0)
+                || segment_told(id) != Some((0, false, true))
+            {
+                return Err("shmdt left something attached");
+            }
+
+            let base = attach()?;
+            if bind_local(base, 1) != Some(0) || segment_told(id) != Some((2, true, false)) {
+                return Err("mbind did not attach the mapping that it made");
+            }
+            let longer = a3(base, 4 * PAGE, 5 * PAGE, MREMAP_MAYMOVE);
+            if call(Syscall::Mremap.raw(), longer) != Some(EFAULT) {
+                return Err("mremap made two mappings longer");
+            }
+            move_pages(base, base + 64 * PAGE, 4)?;
+            if segment_told(id) != Some((2, true, true)) {
+                return Err("two mappings are not two after they moved");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+        verdict
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shared_object",
+    smoke_abi_shared_object_moves_of_a_segment_are_told
+);
+
 /// `ksys_shmdt` goes by the mappings: the one at the address, whatever its length, and then
 /// those that end no later than the segment does. What `mremap` added past the end of the
 /// segment stays if `mprotect` made mappings of its own of it, each for another `shmdt`.

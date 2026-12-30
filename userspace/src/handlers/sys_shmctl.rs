@@ -231,7 +231,11 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
             };
             // `shm_get_stat`.
             let (resident_pages, swapped_pages) = (shmem_vtable().into_iter())
-                .flat_map(|vtable| handles.iter().map(|handle| (vtable.usage)(*handle, 0, u64::MAX)))
+                .flat_map(|vtable| {
+                    handles
+                        .iter()
+                        .map(|handle| (vtable.usage)(*handle, 0, u64::MAX))
+                })
                 .fold((0, 0), |sum, more| (sum.0 + more.0, sum.1 + more.1));
             let mut out = [0u8; SHM_INFO_SIZE];
             shm_put_u32(&mut out, 0, used_ids);
@@ -252,7 +256,7 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
         IPC_STAT | SHM_STAT | SHM_STAT_ANY => {
             // Linux resolves the id and checks read permission before the
             // final full-structure copy_to_user.
-            let mut snapshot = {
+            let snapshot = {
                 let segments = SHM_SEGMENTS.lock();
                 let Some(seg) = segments
                     .as_ref()
@@ -288,8 +292,6 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
                     seg.nattch,
                 )
             };
-            let more = shm_more_mappings(|of| *of == object);
-            snapshot.12 += more.get(&object).unwrap_or(&0);
             let out = encode_shm_stat(snapshot);
             // `buf` is the shmid64_ds output pointer (compat_shmid64_ds for an
             // i386 caller); the guarded helper copies the complete structure.

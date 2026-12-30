@@ -426,6 +426,66 @@ pub(crate) fn splice_to_sink(
     Ok(total)
 }
 
+/// `splice_to_socket`: `send` up to `len` bytes of the pipe `input`, those of 16 buffers as
+/// one message. It is told with each whether another one follows at once, or that `more` says
+/// so.
+pub(crate) fn splice_to_socket(
+    input: &dyn FileOps,
+    len: usize,
+    more: bool,
+    mut send: impl FnMut(&[u8], bool) -> Result<usize, narf_filesystem::FsError>,
+) -> Result<usize, narf_filesystem::FsError> {
+    use narf_filesystem::FsError;
+    const BUFFERS: usize = 16;
+    let input = Endpoint::from_file(input).ok_or(FsError::InvalidData)?;
+    let mut q = lock_queue(input.queue());
+    if q.is_empty() {
+        return if input.writer_closed() {
+            Ok(0)
+        } else {
+            Err(FsError::WouldBlock)
+        };
+    }
+    let was_full = q.is_full();
+    let mut message = alloc::vec::Vec::new();
+    let mut total = 0;
+    let mut ended = Ok(0);
+    while total < len && !q.is_empty() {
+        let (size, behind) = q.front_span(BUFFERS, len - total);
+        let more = more || (behind && size < len - total);
+        ended = if q.front_len(size) == size {
+            q.with_front(size, |bytes| send(bytes, more))
+        } else {
+            message.clear();
+            if message.try_reserve_exact(size).is_ok() {
+                message.resize(size, 0);
+                q.copy_out(0, &mut message);
+                send(&message, more)
+            } else {
+                Err(FsError::OutOfMemory)
+            }
+        };
+        let Ok(sent) = ended else {
+            break;
+        };
+        let sent = sent.min(size);
+        q.commit(sent);
+        total += sent;
+        if sent < size {
+            break;
+        }
+    }
+    let freed_room = was_full && !q.is_full();
+    let now_empty = q.is_empty();
+    drop(q);
+    if total == 0 {
+        return ended;
+    }
+    // splice may have re-executed after a park: relay conservatively.
+    input.publish(queue::Transfer::read(freed_room, now_empty, true));
+    Ok(total)
+}
+
 /// Retain native file pages, or read a buffered provider directly into fresh
 /// nonmergeable pipe pages (Linux's copy_splice_read fallback).
 pub(crate) fn splice_from_source(

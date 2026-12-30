@@ -3,8 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The `madvise(2)` advice a mapping keeps: Linux `VM_DONTCOPY`,
-//! `VM_WIPEONFORK`, `VM_DONTDUMP`, `VM_SEQ_READ` and `VM_RAND_READ`
-//! (`mm/madvise.c`, `madvise_vma_behavior`).
+//! `VM_WIPEONFORK`, `VM_DONTDUMP`, `VM_SEQ_READ`, `VM_RAND_READ`, `VM_HUGEPAGE` and
+//! `VM_NOHUGEPAGE` (`mm/madvise.c`, `madvise_vma_behavior`; `mm/khugepaged.c`,
+//! `hugepage_madvise`).
 //!
 //! They are flags of the mapping, so they go where it goes: a split leaves
 //! them on every piece, `mremap` and `fork` copy them, an unmap ends them, and
@@ -36,6 +37,10 @@ pub enum VmaAdvice {
     Random,
     /// `MADV_SEQUENTIAL`: the pages are used once, one after the other.
     Sequential,
+    /// `MADV_HUGEPAGE`.
+    HugePage,
+    /// `MADV_NOHUGEPAGE`.
+    NoHugePage,
 }
 
 impl VmaAdvice {
@@ -43,6 +48,8 @@ impl VmaAdvice {
     pub const fn flags(self) -> &'static [(RegionPerms, bool)] {
         const SEQ: RegionPerms = RegionPerms::SEQ_READ;
         const RAND: RegionPerms = RegionPerms::RAND_READ;
+        const HUGE: RegionPerms = RegionPerms::HUGEPAGE;
+        const NO_HUGE: RegionPerms = RegionPerms::NO_HUGEPAGE;
         match self {
             Self::DontFork => &[(RegionPerms::DONT_FORK, true)],
             Self::DoFork => &[(RegionPerms::DONT_FORK, false)],
@@ -53,6 +60,8 @@ impl VmaAdvice {
             Self::Normal => &[(RAND, false), (SEQ, false)],
             Self::Random => &[(SEQ, false), (RAND, true)],
             Self::Sequential => &[(RAND, false), (SEQ, true)],
+            Self::HugePage => &[(NO_HUGE, false), (HUGE, true)],
+            Self::NoHugePage => &[(HUGE, false), (NO_HUGE, true)],
         }
     }
 
@@ -315,7 +324,7 @@ mod tests {
     kernel_test_in!("memory", smoke_memory_vma_advice_goes_with_the_mapping);
 
     /// A mapping is read in order, in none, or neither: each of the three pieces of advice
-    /// ends the one before it, on the pages of its range alone.
+    /// ends the one before it, on the pages of its range alone. So do the two about huge pages.
     fn smoke_memory_vma_advice_about_the_order_of_use() -> TestResult {
         let space = match space(4) {
             Ok(space) => space,
@@ -333,6 +342,14 @@ mod tests {
         }
         if !advise(&space, 0, 4, VmaAdvice::Normal) || [0, 1, 2, 3].map(flags) != [[false; 2]; 4] {
             return TestResult::Fail("MADV_NORMAL does not end the advice");
+        }
+        let huge =
+            |page| [RegionPerms::HUGEPAGE, RegionPerms::NO_HUGEPAGE].map(|f| has(&space, page, f));
+        if !advise(&space, 0, 2, VmaAdvice::HugePage)
+            || !advise(&space, 1, 1, VmaAdvice::NoHugePage)
+            || [0, 1, 2].map(huge) != [[true, false], [false, true], [false; 2]]
+        {
+            return TestResult::Fail("the advice about huge pages is not on its pages");
         }
         TestResult::Pass
     }

@@ -7988,7 +7988,8 @@ fn copy_batch_to_tty(
             });
         }
         let at = explicit_in.map(|start| start.saturating_add(*total as u64));
-        match copy_fd_to_fd(input, output, at, None, TTY_CHUNK.min(batch - *total)) {
+        let count = TTY_CHUNK.min(batch - *total);
+        match copy_fd_to_fd(input, output, at, None, count, false) {
             Ok(0) => return Ok(false),
             Ok(moved) => {
                 *total += moved;
@@ -8231,12 +8232,16 @@ fn copy_fd_endpoints(
     .flatten()
 }
 
+/// Move up to `count` bytes. A socket is told with each piece whether the next one follows
+/// at once (`splice_direct_to_actor`, `splice_to_socket`), and with the last one what `more`
+/// says (`SPLICE_F_MORE`).
 fn copy_fd_to_fd(
     input: &CopyFdEndpoint,
     output: &CopyFdEndpoint,
     explicit_in_off: Option<u64>,
     explicit_out_off: Option<u64>,
     count: usize,
+    more: bool,
 ) -> Result<usize, CopyFdError> {
     let use_off_ptr = explicit_in_off.is_some();
     let use_out_off_ptr = explicit_out_off.is_some();
@@ -8316,6 +8321,9 @@ fn copy_fd_to_fd(
     });
     let input_ops = &input.ops;
     let output_ops = &output.ops;
+    let socket = socket_from_file_ops(output.ops.clone());
+    // The input had less than was asked for, and the output took it all.
+    let mut at_end = false;
     // Where the output range starts, for the synchronous-write commit
     // below (`generic_write_sync` over the bytes this transfer moved).
     let output_start = out_off;
@@ -8327,11 +8335,17 @@ fn copy_fd_to_fd(
     // acquisitions — instead of 16 four-KiB round trips.
     const CHUNK: usize = 65536;
     while total < count {
-        let want = core::cmp::min(CHUNK, count - total);
+        let left = count - total;
+        let mut want = core::cmp::min(CHUNK, left);
         let step_out_off = out_off;
         handler_sys_read::read_ahead_of(input, in_off, want);
         let moved = if crate::pipe::is_pipe(input_ops.as_ref()) {
-            if let Some(result) =
+            if let Some(socket) = &socket {
+                want = left;
+                crate::pipe::splice_to_socket(input_ops.as_ref(), left, more, |bytes, more| {
+                    socket.splice_send(bytes, more)
+                })
+            } else if let Some(result) =
                 crate::pipe::transfer(input_ops.as_ref(), output_ops.as_ref(), want, false)
             {
                 result
@@ -8377,6 +8391,7 @@ fn copy_fd_to_fd(
             };
             kbuf.truncate(n);
             if n == 0 {
+                at_end = true;
                 break;
             }
             if let Err(error) = endpoint_remove_privs(output, task) {
@@ -8386,10 +8401,14 @@ fn copy_fd_to_fd(
                 break;
             }
             let stamp = crate::mapped_file::write_stamp_for(output_ops.as_ref());
-            match poll_blocking(output_ops.write(step_out_off, &kbuf))
-                .unwrap_or(Err(narf_filesystem::FsError::WouldBlock))
-            {
+            let result = match &socket {
+                Some(socket) => socket.splice_send(&kbuf, more || n < left),
+                None => poll_blocking(output_ops.write(step_out_off, &kbuf))
+                    .unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
+            };
+            match result {
                 Ok(written) if written <= n => {
+                    at_end = written == n && n < want;
                     if written != 0 {
                         crate::mapped_file::note_file_written(
                             output_ops,
@@ -8442,6 +8461,11 @@ fn copy_fd_to_fd(
         if moved < want {
             break;
         }
+    }
+
+    // `do_splice_eof`: what the pieces said would follow does not.
+    if let (true, Some(socket)) = (at_end && total != 0 && !more, &socket) {
+        socket.splice_eof();
     }
 
     // `filemap_splice_read`; `pipe_read` where it gave something.
@@ -14917,6 +14941,7 @@ fn write_step(
         offset,
         payload,
         sync,
+        endpoint.read_options().nonblocking,
     )
 }
 
@@ -26109,8 +26134,8 @@ struct ShmSegment {
     atime: i64,
     dtime: i64,
     ctime: i64,
-    /// The attachments, and the calls of `shmat` that are about to make one. `shm_nattch` has
-    /// more where they were cut ([`shm_more_mappings`]).
+    /// The mappings of it ([`ShmAttachment::fragments`]), and the calls of `shmat` that are
+    /// about to make one.
     nattch: u64,
     /// Linux SHM_LOCKED state. The shmem vtable keeps the pages out of swap and
     /// blocks explicit frame migration while this is set.
@@ -26124,18 +26149,42 @@ struct ShmSegment {
     _memory: alloc::sync::Arc<narf_memory::KernelCharge>,
 }
 
+impl ShmSegment {
+    /// `shm_open`, once for each of `count` new mappings, by the process `lpid`.
+    fn opened(&mut self, count: u64, lpid: u64, now: i64) {
+        if count != 0 {
+            self.nattch = self.nattch.saturating_add(count);
+            self.lpid = lpid;
+            self.atime = now;
+        }
+    }
+
+    /// The process `lpid` unmapped a part of an attachment, which had `before` mappings and has
+    /// `after` now. With `cut`, some were cut for it first, and the new ones were opened
+    /// (`vms_gather_munmap_vmas`). Then `shm_close`.
+    fn unmapped(&mut self, (before, after): (usize, usize), cut: bool, lpid: u64, now: i64) {
+        self.nattch = (self.nattch.saturating_add(after as u64)).saturating_sub(before as u64);
+        self.lpid = lpid;
+        self.dtime = now;
+        if cut {
+            self.atime = now;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ShmAttachment {
     ipc_ns: u64,
     shmid: u64,
     /// `vm_file`: which `shmat` it comes from. `fork` and `mremap` hand it on.
     file: u64,
-    /// Where it began when it was made. `SHM_REMAP` may punch this mapping
-    /// into fragments, which remain one logical attachment.
+    /// Where it began when it was made. No fragment is below that.
     base: u64,
     /// The byte of the segment that is mapped at `base` (`vm_pgoff`): not 0 for
     /// an attachment that `mremap` made of the middle of another.
     offset: u64,
+    /// Its mappings, by address, as Linux has them. A hole, `mprotect`, `mlock`, `madvise`,
+    /// `mseal` or `mbind` makes several of one ([`ShmModify`]), and `shm_nattch` counts each.
     fragments: ShmFragments,
     /// A destination record prepared before a shared `MREMAP_DONTUNMAP`
     /// transaction, or `shmat`, mutates page tables. The per-address-space SysV mapping
@@ -26144,10 +26193,29 @@ struct ShmAttachment {
     pending_mremap: Option<u64>,
 }
 
-/// `(base, length)`. Holes make as many as a process may have mappings.
+/// `(base, length)`. They are as many as a process may have mappings.
 type ShmFragments = narf_lib::tcb_map::TcbChunks<(u64, u64)>;
 
+/// Where a mapping of an attachment is in the registry, and what it is.
+#[derive(Clone, Copy)]
+struct ShmPlace {
+    /// The address of its row, and its places in the row and in the attachment.
+    row: u64,
+    entry: usize,
+    at: usize,
+    start: u64,
+    end: u64,
+    /// [`ShmAttachment::identity`].
+    of: (u64, u64),
+}
+
 impl ShmAttachment {
+    /// The `shmat` it comes from, and where the segment would begin with it. Mappings that lie
+    /// side by side and have the same show the segment without a break (`can_vma_merge_after`).
+    fn identity(&self) -> (u64, u64) {
+        (self.file, self.base.wrapping_sub(self.offset))
+    }
+
     /// The address that `shmdt` knows it by: where the first byte of the segment is, or would
     /// be, as `ksys_shmdt` has it from `vm_start` and `vm_pgoff`. `None` for one that a
     /// running call has not made yet.
@@ -26232,6 +26300,49 @@ impl ShmAttachmentRegistry {
                 .filter_map(move |at| rows.get(at))
                 .flat_map(|(_, entries)| entries)
         })
+    }
+
+    /// The mapping at `va` in the address space `as_key`. One that a running call has not made
+    /// yet is none.
+    fn mapping_at(&self, as_key: u64, va: u64) -> Option<ShmPlace> {
+        self.rows(as_key).find_map(|((_, row), entries)| {
+            entries.iter().enumerate().find_map(|(entry, attachment)| {
+                let fragments = &attachment.fragments;
+                let at = fragments.partition_point(|&(base, len)| base.saturating_add(len) <= va);
+                let &(start, len) = fragments.get(at).filter(|fragment| fragment.0 <= va)?;
+                attachment.pending_mremap.is_none().then(|| ShmPlace {
+                    row: *row,
+                    entry,
+                    at,
+                    start,
+                    end: start.saturating_add(len),
+                    of: attachment.identity(),
+                })
+            })
+        })
+    }
+
+    /// The mappings of the attachment that has the one at `place`.
+    fn fragments_at(&mut self, as_key: u64, place: &ShmPlace) -> Option<&mut ShmFragments> {
+        let entries = self.get_mut(&(as_key, place.row))?;
+        Some(&mut entries.get_mut(place.entry)?.fragments)
+    }
+
+    /// Take the mapping at `place` out, and its attachment if that has no other.
+    fn take_mapping(&mut self, as_key: u64, place: &ShmPlace) {
+        let key = (as_key, place.row);
+        let Some(entries) = self.get_mut(&key) else {
+            return;
+        };
+        if let Some(attachment) = entries.get_mut(place.entry) {
+            attachment.fragments.remove(place.at);
+            if attachment.fragments.is_empty() {
+                entries.remove(place.entry);
+            }
+        }
+        if entries.is_empty() {
+            self.remove(&key);
+        }
     }
 
     /// Ensure a key exists and its value Vec can accept `additional` records.
@@ -26364,76 +26475,213 @@ fn current_shm_ipc_ns_id() -> u64 {
     0
 }
 
-/// A part of an attachment: the segment, the address space, `(base, length)`, and whether it is
-/// the first one of its attachment.
-type ShmPart = (ShmObjectKey, u64, (u64, u64), bool);
-
-/// The parts of all attachments of the segments that are `wanted`.
-fn shm_parts<'a>(
-    attachments: &'a Option<ShmAttachmentRegistry>,
-    wanted: &'a impl Fn(&ShmObjectKey) -> bool,
-) -> impl Iterator<Item = ShmPart> + 'a {
-    let spaces = attachments.iter().flat_map(|map| map.spaces.iter());
-    spaces.flat_map(move |(&as_key, rows)| {
-        let entries = rows.iter().flat_map(|(_, entries)| entries.iter());
-        entries
-            .filter(|entry| entry.pending_mremap.is_none())
-            .map(|entry| ((entry.ipc_ns, entry.shmid), &entry.fragments))
-            .filter(move |(object, _)| wanted(object))
-            .flat_map(move |(object, fragments)| {
-                let parts = fragments.iter().enumerate();
-                parts.map(move |(at, &part)| (object, as_key, part, at == 0))
-            })
-    })
+/// What Linux keeps in a mapping of a segment and compares before it joins two
+/// (`is_mergeable_vma`), besides the file and the place in it.
+#[derive(Clone, Copy)]
+struct ShmVmaKind {
+    perms: u64,
+    sealed: bool,
+    policy: Option<StoredPolicy>,
 }
 
-/// How many mappings lie in `[start, end)` of an attachment in `space`, one at least.
-fn shm_mappings_in(space: &AddressSpace, start: u64, end: u64) -> u64 {
-    let (mut at, mut mappings) = (start, 0);
-    while at < end {
-        let Some(mapping) = space.mapping_at(VirtAddr::new(at)) else {
-            break;
+impl ShmVmaKind {
+    /// That of the mapping at `va` in `space`.
+    fn at(space: &AddressSpace, va: u64) -> Option<Self> {
+        // Not `VMA_IGNORE_MERGE_FLAGS`, and not what no mapping has in Linux.
+        const IGNORED: u64 =
+            RegionPerms::SOFT_CLEAN.0 | RegionPerms::COW.0 | RegionPerms::HAD_PAGES.0;
+        let id = space.identity();
+        let mapping = space.mapping_at(VirtAddr::new(va))?;
+        let policies = MBIND_TABLE.lock();
+        let policy = (policies.as_ref())
+            .and_then(|spaces| spaces.get(&id))
+            .and_then(|ranges| ranges.at(va));
+        drop(policies);
+        Some(Self {
+            perms: mapping.perms.0 & !IGNORED,
+            sealed: handler_sys_mseal::range_is_sealed(id, va, 1),
+            policy,
+        })
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        self.perms == other.perms
+            && self.sealed == other.sealed
+            && (self.policy == other.policy
+                || mpol_equal(
+                    self.policy,
+                    other.policy,
+                    online_mems_allowed(current_task_id()),
+                ))
+    }
+
+    /// Whether the mappings at `a` and `b` in `space` are of the same kind.
+    fn same_at(space: &AddressSpace, a: u64, b: u64) -> bool {
+        let both = Self::at(space, a).zip(Self::at(space, b));
+        both.is_some_and(|(a, b)| a.is_same(&b))
+    }
+}
+
+/// `vma_modify` for the attachments in `[start, end)`, whose flags or policy a call changes. A
+/// mapping that the range cuts is two from then on, and the new one is opened (`shm_open`). But
+/// if the changed part is like its neighbour now, that becomes longer instead. No mapping of a
+/// segment goes when it is like the ones beside it, as it has a `close`
+/// (`can_merge_remove_vma`): so cut once, it stays cut.
+#[must_use = "the change is to be told with `finish`"]
+struct ShmModify {
+    start: u64,
+    end: u64,
+    /// The process that makes the change.
+    lpid: u64,
+    /// What came after the mapping at `start` before the change, and where.
+    next: Option<(u64, ShmVmaKind)>,
+}
+
+impl ShmModify {
+    /// To be asked before the change. `None` if neither end of the range is in an attachment.
+    #[inline(never)]
+    fn begin(space: &AddressSpace, start: u64, end: u64) -> Option<Self> {
+        let attached = |va| {
+            let mapping = space.mapping_at(VirtAddr::new(va));
+            mapping.is_some_and(|mapping| mapping.perms.contains(RegionPerms::SYSV_SHM))
         };
-        mappings += 1;
-        let mapping_end = mapping.base.as_u64().saturating_add(mapping.len);
-        at = mapping_end.max(at + 1);
+        if start >= end || !(attached(start) || attached(end - 1)) {
+            return None;
+        }
+        let first = (SHM_ATTACHMENTS.lock().as_ref())
+            .and_then(|map| map.mapping_at(shm_as_key_ref(space), start));
+        let next = first.and_then(|first| Some((first.end, ShmVmaKind::at(space, first.end)?)));
+        let caller = current_task_id();
+        Some(Self {
+            start,
+            end,
+            lpid: task_to_pid_raw(caller).unwrap_or(caller),
+            next,
+        })
     }
-    mappings.max(1)
+
+    /// The change is made, or stopped somewhere before the end of the range.
+    #[inline(never)]
+    fn finish(self, space: &AddressSpace) {
+        let as_key = shm_as_key_ref(space);
+        let transaction = shm_mapping_transaction(as_key);
+        let _held = transaction.lock();
+        space.with_vma_transaction(|| {
+            self.cut_at_start(space, as_key);
+            self.cut_at_end(space, as_key);
+        });
+    }
+
+    /// The mapping that has a byte on either side of `at`, if these differ now.
+    fn cut_mapping(space: &AddressSpace, as_key: u64, at: u64) -> Option<ShmPlace> {
+        let place = (SHM_ATTACHMENTS.lock().as_ref())?.mapping_at(as_key, at)?;
+        (place.start < at && !ShmVmaKind::same_at(space, at - 1, at)).then_some(place)
+    }
+
+    fn cut_at_start(&self, space: &AddressSpace, as_key: u64) {
+        let at = self.start;
+        let Some(cut) = Self::cut_mapping(space, as_key, at) else {
+            return;
+        };
+        // The next one goes by what it was: it is changed after this one.
+        let joins = self.end >= cut.end
+            && (self.next.filter(|next| next.0 == cut.end))
+                .zip(ShmVmaKind::at(space, at))
+                .is_some_and(|((_, next), changed)| next.is_same(&changed));
+        let mut attachments = SHM_ATTACHMENTS.lock();
+        let Some(map) = attachments.as_mut() else {
+            return;
+        };
+        let next = (map.mapping_at(as_key, cut.end)).filter(|next| joins && next.of == cut.of);
+        let Some(next) = next else {
+            return shm_split(map, as_key, &cut, at, self.lpid);
+        };
+        // The part goes to the attachment that begins below it, with all of the next mapping.
+        let Some(fragments) = map.fragments_at(as_key, &cut) else {
+            return;
+        };
+        if fragments.try_reserve(1).is_err() {
+            return;
+        }
+        fragments[cut.at] = (cut.start, at - cut.start);
+        fragments.insert(cut.at + 1, (at, next.end - at));
+        // It moved up by one if it is in the same attachment.
+        let is_own = (next.row, next.entry) == (cut.row, cut.entry);
+        let at = next.at + usize::from(is_own);
+        map.take_mapping(as_key, &ShmPlace { at, ..next });
+    }
+
+    fn cut_at_end(&self, space: &AddressSpace, as_key: u64) {
+        let at = self.end;
+        let Some(cut) = Self::cut_mapping(space, as_key, at) else {
+            return;
+        };
+        let ahead = cut.start.wrapping_sub(1);
+        let joins = self.start <= cut.start && ShmVmaKind::same_at(space, ahead, cut.start);
+        let mut attachments = SHM_ATTACHMENTS.lock();
+        let Some(map) = attachments.as_mut() else {
+            return;
+        };
+        let before = map.mapping_at(as_key, ahead);
+        let before = before.filter(|before| joins && before.of == cut.of);
+        let Some(before) = before else {
+            return shm_split(map, as_key, &cut, at, self.lpid);
+        };
+        if let Some(fragments) = map.fragments_at(as_key, &before) {
+            fragments[before.at] = (before.start, at - before.start);
+        }
+        if let Some(fragments) = map.fragments_at(as_key, &cut) {
+            fragments[cut.at] = (at, cut.end - at);
+        }
+    }
 }
 
-/// What `shm_nattch` has besides [`ShmSegment::nattch`], for the segments that are `wanted`.
-/// That counts an attachment once, however it was cut since. Linux counts each mapping
-/// (`shm_open`, `shm_close`): a hole, `mprotect` or `mlock` makes several of one. An address
-/// space that is just ending has those that its holes made.
-fn shm_more_mappings(
-    wanted: impl Fn(&ShmObjectKey) -> bool,
-) -> alloc::collections::BTreeMap<ShmObjectKey, u64> {
-    let parts: alloc::vec::Vec<ShmPart> = narf_lib::sync::snapshot_pre_reserved(
-        || SHM_ATTACHMENTS.lock(),
-        |attachments| shm_parts(attachments, &wanted).count(),
-        |attachments, parts| parts.extend(shm_parts(attachments, &wanted)),
-    );
-    let own = current_address_space();
-    let mut others: Option<alloc::collections::BTreeMap<u64, Arc<AddressSpace>>> = None;
-    let mut space: Option<(u64, Option<Arc<AddressSpace>>)> = None;
-    let mut more = alloc::collections::BTreeMap::new();
-    for (object, as_key, (base, len), is_first) in parts {
-        if space.as_ref().is_none_or(|(key, _)| *key != as_key) {
-            let found = own.clone().filter(|own| shm_as_key(own) == as_key);
-            let found = found.or_else(|| {
-                let others = others.get_or_insert_with(|| {
-                    let all = all_address_spaces().into_iter();
-                    all.map(|space| (shm_as_key(&space), space)).collect()
-                });
-                others.get(&as_key).cloned()
-            });
-            space = Some((as_key, found));
-        }
-        let found = space.as_ref().and_then(|(_, space)| space.as_ref());
-        let mappings = found.map_or(1, |space| shm_mappings_in(space, base, base + len));
-        *more.entry(object).or_insert(0) += mappings - u64::from(is_first);
+/// `__split_vma`: make two mappings of the one at `cut`, and open the new one. Without memory
+/// for the entry it stays one here.
+fn shm_split(map: &mut ShmAttachmentRegistry, as_key: u64, cut: &ShmPlace, at: u64, lpid: u64) {
+    let object = map
+        .get(&(as_key, cut.row))
+        .and_then(|entries| entries.get(cut.entry))
+        .map(|attachment| (attachment.ipc_ns, attachment.shmid));
+    let (Some(object), Some(fragments)) = (object, map.fragments_at(as_key, cut)) else {
+        return;
+    };
+    if fragments.try_reserve(1).is_err() {
+        return;
     }
-    more
+    fragments[cut.at] = (cut.start, at - cut.start);
+    fragments.insert(cut.at + 1, (at, cut.end - at));
+    let mut segments = SHM_SEGMENTS.lock();
+    if let Some(segment) = segments.as_mut().and_then(|map| map.get_mut(&object)) {
+        segment.opened(1, lpid, shm_now_seconds());
+    }
+}
+
+/// Run `change`, which gives `[start, end)` other flags or another policy, and count the
+/// mappings of segments that it cuts ([`ShmModify`]). Called with none of the locks of the
+/// address space held.
+pub(crate) fn with_shm_modify<R>(
+    space: &AddressSpace,
+    start: u64,
+    end: u64,
+    change: impl FnOnce() -> R,
+) -> R {
+    let modify = ShmModify::begin(space, start, end);
+    let result = change();
+    if let Some(modify) = modify {
+        modify.finish(space);
+    }
+    result
+}
+
+/// Whether `[start, start + len)` begins in an attachment and has parts of more than one of its
+/// mappings. The caller holds `shm_mapping_transaction` and the VMA transaction of `space`.
+pub(crate) fn shm_is_cut(space: &AddressSpace, start: u64, len: u64) -> bool {
+    let mapping = space.mapping_at(VirtAddr::new(start));
+    mapping.is_some_and(|mapping| mapping.perms.contains(RegionPerms::SYSV_SHM))
+        && (SHM_ATTACHMENTS.lock().as_ref())
+            .and_then(|map| map.mapping_at(shm_as_key_ref(space), start))
+            .is_some_and(|first| first.end < start.saturating_add(len))
 }
 
 /// `sysvipc_shm_proc_show`:
@@ -26463,7 +26711,6 @@ pub fn proc_sysvipc_shm() -> alloc::string::String {
             );
         },
     );
-    let more = shm_more_mappings(|object| object.0 == ns);
     for (id, seg) in rows {
         // `shm_add_rss_swap`.
         let (resident, swapped) =
@@ -26477,7 +26724,7 @@ pub fn proc_sysvipc_shm() -> alloc::string::String {
             seg.len,
             report_pid_to(reader, seg.cpid),
             report_pid_to(reader, seg.lpid),
-            seg.nattch + more.get(&(ns, id)).unwrap_or(&0),
+            seg.nattch,
             seg.uid,
             seg.gid,
             seg.cuid,
@@ -26620,12 +26867,15 @@ fn shm_fragments_in(
     let mut kept = ShmFragments::new();
     for &(base, len) in fragments {
         let end = base.saturating_add(len);
+        let before = kept.len();
         let mut next = mapped.partition_point(|&(at, size)| at.saturating_add(size) <= base);
         while let Some(&(at, size)) = mapped.get(next).filter(|range| range.0 < end) {
             next += 1;
             let (start, stop) = (at.max(base), at.saturating_add(size).min(end));
-            if let Some(last) = kept.last_mut().filter(|last| last.0 + last.1 == start) {
-                // `mprotect` cut the mapping, not the attachment.
+            let of_this = kept.len() > before;
+            let last = kept.last_mut().filter(|last| of_this && last.0 + last.1 == start);
+            if let Some(last) = last {
+                // `mapped` has it in more parts than Linux has mappings.
                 last.1 += stop - start;
             } else {
                 kept.try_reserve(1)?;
@@ -26637,7 +26887,7 @@ fn shm_fragments_in(
 }
 
 /// Linux `dup_mmap` -> `shm_open`: `child` gets one logical attachment for each that it
-/// has a mapping of, and `shm_nattch` counts it. What `MADV_DONTFORK` kept out of the
+/// has a mapping of, and `shm_nattch` counts these mappings. What `MADV_DONTFORK` kept out of the
 /// child is not attached there.
 ///
 /// Part of memory's fork hook, which runs in the parent's VMA transaction. So the
@@ -26690,6 +26940,7 @@ pub(crate) fn fork_address_space_shm(
         let Some(seg) = segment.filter(|_| there) else {
             continue;
         };
+        let mappings = fragments.len() as u64;
         let inherited = ShmAttachment {
             ipc_ns: entry.ipc_ns,
             shmid: entry.shmid,
@@ -26701,9 +26952,7 @@ pub(crate) fn fork_address_space_shm(
         };
         let key = (child_key, *base);
         map.try_push(key, inherited).map_err(|_| no_memory)?;
-        seg.nattch = seg.nattch.saturating_add(1);
-        seg.lpid = lpid;
-        seg.atime = now;
+        seg.opened(mappings, lpid, now);
     }
     Ok(())
 }
@@ -26789,7 +27038,10 @@ fn shm_close_address_spaces(closing_keys: &[u64], pid: u64) {
             .iter()
             .flat_map(|&key| map.remove_space(key))
             .flat_map(|(_, entries)| entries)
-            .map(|attachment| (attachment.ipc_ns, attachment.shmid))
+            .map(|attachment| {
+                let object = (attachment.ipc_ns, attachment.shmid);
+                (object, attachment.fragments.len() as u64)
+            })
             .collect::<narf_lib::tcb_map::TcbChunks<_>>()
     };
     let now = shm_now_seconds();
@@ -26797,11 +27049,11 @@ fn shm_close_address_spaces(closing_keys: &[u64], pid: u64) {
     {
         let mut segments = SHM_SEGMENTS.lock();
         let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
-        for object in detached {
+        for (object, mappings) in detached {
             let Some(seg) = map.get_mut(&object) else {
                 continue;
             };
-            seg.nattch = seg.nattch.saturating_sub(1);
+            seg.nattch = seg.nattch.saturating_sub(mappings);
             if pid != 0 {
                 seg.lpid = pid;
             }
@@ -26919,6 +27171,9 @@ pub(crate) struct PreparedShmMremapAlias {
     len: u64,
     lpid: u64,
     pending: Option<(u64, ShmObjectKey)>,
+    /// Whether the mapping that ends where the new one begins is like it, and the one that
+    /// begins where it ends ([`Self::look_around`]).
+    joins: (bool, bool),
     /// Capacity is reserved before memory mutation for every removed segment
     /// handle that a fixed target punch can make destroyable.
     destroy_after_punch: alloc::vec::Vec<u64>,
@@ -26986,6 +27241,20 @@ pub(crate) fn __test_shm_handle(shmid: u64) -> Option<u64> {
     let object = (ns, shmid);
     let segments = SHM_SEGMENTS.lock();
     segments.as_ref()?.get(&object).map(|segment| segment.handle)
+}
+
+/// Test-only: give the segment that [`__test_shm_handle`] knows the time -1 for its last attach
+/// and detach, and the process 0 for both.
+#[doc(hidden)]
+pub(crate) fn __test_shm_forget_last(shmid: u64) {
+    #[cfg(feature = "container")]
+    let ns = current_shm_ipc_ns().id();
+    #[cfg(not(feature = "container"))]
+    let ns = current_shm_ipc_ns_id();
+    let mut segments = SHM_SEGMENTS.lock();
+    if let Some(segment) = segments.as_mut().and_then(|map| map.get_mut(&(ns, shmid))) {
+        (segment.atime, segment.dtime, segment.lpid) = (-1, -1, 0);
+    }
 }
 
 /// How many of the `pages` pages from `va` on, of the segment that the address space `as_key`
@@ -27145,29 +27414,29 @@ fn shm_prepare_fixed_punch_capacity(
     shm_prepare_punch_capacity(as_key, &[(lo, hi)])
 }
 
-fn shm_clip_attachment_prepared(attachment: &mut ShmAttachment, lo: u64, hi: u64) {
-    let mut index = 0usize;
-    while index < attachment.fragments.len() {
-        let (base, len) = attachment.fragments[index];
+/// Take `[lo, hi)` out of an attachment's mappings. Returns whether one was cut for that. A hole
+/// in the middle of one needs room for one more, which [`shm_prepare_punch_capacity`] made.
+fn shm_punch_fragments(fragments: &mut ShmFragments, lo: u64, hi: u64) -> bool {
+    let mut from = fragments.partition_point(|&(base, len)| base.saturating_add(len) <= lo);
+    let mut cut = false;
+    if let Some(&(base, len)) = fragments.get(from).filter(|fragment| fragment.0 < lo) {
+        cut = true;
+        fragments[from] = (base, lo - base);
+        from += 1;
         let end = base.saturating_add(len);
-        if end <= lo || base >= hi {
-            index += 1;
-        } else if base < lo && end > hi {
-            // Capacity for this one additional suffix was reserved by
-            // shm_prepare_fixed_punch_capacity before memory mutation.
-            attachment.fragments[index] = (base, lo - base);
-            attachment.fragments.insert(index + 1, (hi, end - hi));
-            index += 2;
-        } else if base < lo {
-            attachment.fragments[index] = (base, lo - base);
-            index += 1;
-        } else if end > hi {
-            attachment.fragments[index] = (hi, end - hi);
-            index += 1;
-        } else {
-            attachment.fragments.remove(index);
+        if end > hi {
+            fragments.insert(from, (hi, end - hi));
+            return true;
         }
     }
+    let to = fragments.partition_point(|&(base, len)| base.saturating_add(len) <= hi);
+    fragments.remove_range(from, to, |_| {});
+    if let Some((base, len)) = fragments.get_mut(from).filter(|fragment| fragment.0 < hi) {
+        cut = true;
+        *len -= hi - *base;
+        *base = hi;
+    }
+    cut
 }
 
 /// Prepare the SysV attachment half of a shared `MREMAP_DONTUNMAP` operation.
@@ -27236,6 +27505,7 @@ pub(crate) unsafe fn shm_prepare_mremap_punch_locked(
         len,
         lpid,
         pending: None,
+        joins: (false, false),
         destroy_after_punch: shm_prepare_fixed_punch_capacity(as_key, base, hi)?,
     })
 }
@@ -27317,6 +27587,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
             len: new_len,
             lpid,
             pending: None,
+            joins: (false, false),
             destroy_after_punch,
         });
     };
@@ -27397,11 +27668,74 @@ fn shm_prepare_attachment(
         len: new_len,
         lpid,
         pending: Some((token, object)),
+        joins: (false, false),
         destroy_after_punch,
     })
 }
 
 impl PreparedShmMremapAlias {
+    /// What `copy_vma` looks at for the `source` bytes from `old_base` on, which move or are
+    /// mapped a second time: the new place has as many mappings as they are of, and the first
+    /// or the last one may continue a mapping that is there already (`vma_merge_new_range`),
+    /// as when a part comes back. 0 bytes are one mapping, as long as the new place.
+    ///
+    /// To be called before memory changes. The caller holds the VMA transaction of `space`.
+    pub(crate) fn look_around(
+        &mut self,
+        space: &AddressSpace,
+        old_base: u64,
+        source: u64,
+    ) -> Result<(), ShmMremapPrepareError> {
+        if self.pending.is_none() {
+            return Ok(());
+        }
+        let source_end = old_base + source.min(self.len);
+        let mut at = old_base;
+        while at < source_end {
+            let mapping = (SHM_ATTACHMENTS.lock().as_ref())
+                .and_then(|map| map.mapping_at(self.as_key, at))
+                .filter(|mapping| mapping.end < source_end);
+            let Some(mapping) = mapping else {
+                break;
+            };
+            at = mapping.end;
+            if !ShmVmaKind::same_at(space, at - 1, at) {
+                self.split_pending(self.new_base + (at - old_base))?;
+            }
+        }
+        let last = source_end.max(old_base + 1) - 1;
+        let before = self.new_base.wrapping_sub(1);
+        self.joins = (
+            ShmVmaKind::same_at(space, before, old_base),
+            ShmVmaKind::same_at(space, last, self.new_base + self.len),
+        );
+        Ok(())
+    }
+
+    /// The hidden attachment gets another mapping from `at` on, behind those that it has.
+    fn split_pending(&mut self, at: u64) -> Result<(), ShmMremapPrepareError> {
+        let mut attachments = SHM_ATTACHMENTS.lock();
+        let fragments = attachments
+            .as_mut()
+            .and_then(|map| map.get_mut(&(self.as_key, self.new_base)))
+            .and_then(|entries| {
+                (entries.iter_mut()).find(|attachment| attachment.pending_mremap.is_some())
+            })
+            .map(|attachment| &mut attachment.fragments);
+        let Some(fragments) = fragments else {
+            return Ok(());
+        };
+        fragments
+            .try_reserve(1)
+            .map_err(|()| ShmMremapPrepareError::AllocationFailed)?;
+        if let Some(last) = fragments.last_mut() {
+            let end = last.0 + last.1;
+            last.1 = at - last.0;
+            fragments.push((at, end - at));
+        }
+        Ok(())
+    }
+
     fn remove_pending(&mut self) {
         let Some((token, _)) = self.pending.take() else {
             return;
@@ -27444,19 +27778,15 @@ impl PreparedShmMremapAlias {
                 {
                     return true;
                 }
-                shm_clip_attachment_prepared(attachment, lo, hi);
-                let stays = !attachment.fragments.is_empty();
+                let before = attachment.fragments.len();
+                let cut = shm_punch_fragments(&mut attachment.fragments, lo, hi);
+                let after = attachment.fragments.len();
+                let stays = after != 0;
                 let object = (attachment.ipc_ns, attachment.shmid);
                 let Some(segment) = segment_map.get_mut(&object) else {
                     return stays;
                 };
-                // `shm_close`, also for a part.
-                segment.lpid = self.lpid;
-                segment.dtime = now;
-                if stays {
-                    return true;
-                }
-                segment.nattch = segment.nattch.saturating_sub(1);
+                segment.unmapped((before, after), cut, self.lpid, now);
                 if segment.nattch == 0 && (segment.removed || shm_forced_rmid(object.0)) {
                     if let Some(segment) = shm_rmid(segment_map, &object) {
                         // Capacity was reserved for every possibly detached
@@ -27486,7 +27816,7 @@ impl PreparedShmMremapAlias {
         if target_punched {
             self.apply_prepared_punch(self.new_base, self.new_base + self.len);
         }
-        self.commit_pending(1);
+        self.commit_pending(0);
     }
 
     /// [`Self::commit`] for `shmat`, which has counted its attachment in `shm_nattch` since
@@ -27495,37 +27825,62 @@ impl PreparedShmMremapAlias {
         if target_punched {
             self.apply_prepared_punch(self.new_base, self.new_base + self.len);
         }
-        self.commit_pending(0);
+        self.commit_pending(1);
     }
 
-    /// Publish the hidden attachment, which adds `count` to `shm_nattch`.
-    fn commit_pending(&mut self, count: u64) {
+    /// Publish the hidden attachment. `shm_nattch` counts `counted` of its mappings already.
+    fn commit_pending(&mut self, counted: u64) {
         let Some((token, object)) = self.pending else {
             return;
         };
-        let now = shm_now_seconds();
+        let key = (self.as_key, self.new_base);
+        let new_end = self.new_base + self.len;
         {
             let mut attachments = SHM_ATTACHMENTS.lock();
             let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
             let attachment = map
-                .get_mut(&(self.as_key, self.new_base))
+                .get_mut(&key)
                 .and_then(|entries| {
                     entries
                         .iter_mut()
                         .find(|attachment| attachment.pending_mremap == Some(token))
                 })
                 .expect("prepared SysV mremap alias disappeared under its transaction");
+            attachment.pending_mremap = None;
+            let mut opened = attachment.fragments.len() as u64;
+            // The mapping before the new one is made longer rather than the one after it.
+            if self.joins.0 && Self::join_at(map, self.as_key, self.new_base) {
+                opened -= 1;
+            }
+            if self.joins.1 && opened != 0 && Self::join_at(map, self.as_key, new_end) {
+                opened -= 1;
+            }
             let mut segments = SHM_SEGMENTS.lock();
             let segment = segments
                 .as_mut()
                 .and_then(|segments| segments.get_mut(&object))
                 .expect("live SysV mremap source lost its backing segment");
-            segment.nattch = segment.nattch.saturating_add(count);
-            segment.lpid = self.lpid;
-            segment.atime = now;
-            attachment.pending_mremap = None;
+            segment.opened(opened, self.lpid, shm_now_seconds());
+            segment.nattch = segment.nattch.saturating_sub(counted);
         }
         self.pending = None;
+    }
+
+    /// Make the mapping that begins at `at` a part of the one that ends there, if they show the
+    /// same segment without a break.
+    fn join_at(map: &mut ShmAttachmentRegistry, as_key: u64, at: u64) -> bool {
+        let (Some(before), Some(new)) = (map.mapping_at(as_key, at - 1), map.mapping_at(as_key, at))
+        else {
+            return false;
+        };
+        if before.of != new.of || before.end != at {
+            return false;
+        }
+        if let Some(fragments) = map.fragments_at(as_key, &before) {
+            fragments[before.at].1 = new.end - before.start;
+        }
+        map.take_mapping(as_key, &new);
+        true
     }
 
     /// Commit an ordinary move: fixed-target retirement, complete source
@@ -27534,7 +27889,7 @@ impl PreparedShmMremapAlias {
         if target_punched {
             self.apply_prepared_punch(self.new_base, self.new_base + self.len);
         }
-        self.commit_pending(1);
+        self.commit_pending(0);
         self.apply_prepared_punch(old_base, old_base + old_len);
     }
 
@@ -27578,25 +27933,6 @@ impl Drop for PreparedShmMremapAlias {
     }
 }
 
-/// Take `[lo, hi)` out of an attachment's `(base, length)` fragments.
-fn shm_punch_fragments(fragments: &mut ShmFragments, lo: u64, hi: u64) {
-    let mut kept = ShmFragments::new();
-    for &(base, len) in fragments.iter() {
-        let end = base.saturating_add(len);
-        if end <= lo || base >= hi {
-            kept.push((base, len));
-            continue;
-        }
-        if base < lo {
-            kept.push((base, lo - base));
-        }
-        if end > hi {
-            kept.push((hi, end - hi));
-        }
-    }
-    *fragments = kept;
-}
-
 /// `mremap` made the mapping over `base` longer where it is: it ended at `end` and ends at
 /// `new_end` now. If it is of a System V segment, the attachment ends there too, past the end
 /// of the segment or not, as one that is moved does. `shm_open` and `shm_close` are not called,
@@ -27624,8 +27960,9 @@ fn shm_record_growth(as_key: u64, base: u64, end: u64, new_end: u64) {
 /// so a later `shmdt(original_base)` still finds and removes them. Either way
 /// a mapping went, which the segment is told (`shm_close`).
 fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
-    // With whether the attachment went.
-    let mut closed = narf_lib::tcb_map::TcbChunks::<(ShmObjectKey, bool)>::new();
+    // With how many mappings the attachment had and has, and whether one was cut.
+    let mut closed =
+        narf_lib::tcb_map::TcbChunks::<(ShmObjectKey, (usize, usize), bool)>::new();
     {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
@@ -27640,9 +27977,10 @@ fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
                     continue;
                 }
                 if shm_attachment_intersects(&attachment, lo, hi) {
-                    shm_punch_fragments(&mut attachment.fragments, lo, hi);
+                    let before = attachment.fragments.len();
+                    let cut = shm_punch_fragments(&mut attachment.fragments, lo, hi);
                     let object = (attachment.ipc_ns, attachment.shmid);
-                    closed.push((object, attachment.fragments.is_empty()));
+                    closed.push((object, (before, attachment.fragments.len()), cut));
                 }
                 if !attachment.fragments.is_empty() {
                     surviving.push(attachment);
@@ -27660,16 +27998,11 @@ fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
     {
         let mut segments = SHM_SEGMENTS.lock();
         let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
-        for (object, is_gone) in closed {
+        for (object, mappings, cut) in closed {
             let Some(seg) = map.get_mut(&object) else {
                 continue;
             };
-            seg.lpid = lpid;
-            seg.dtime = now;
-            if !is_gone {
-                continue;
-            }
-            seg.nattch = seg.nattch.saturating_sub(1);
+            seg.unmapped(mappings, cut, lpid, now);
             if seg.nattch == 0 && (seg.removed || shm_forced_rmid(object.0)) {
                 if let Some(seg) = shm_rmid(map, &object) {
                     destroy.push(seg.handle);

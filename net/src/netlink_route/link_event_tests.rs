@@ -12,9 +12,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     build_replies_with_options, clear_event_sink, find_attr, frame_message, install_event_sink,
-    link_ops, parse_hdr, push_rtattr, ReplyOptions, IFF_RUNNING, IFF_UP, IFLA_EVENT, IFLA_GROUP,
-    IFLA_IFNAME, IFLA_MASTER, IFLA_MTU, IFLA_TXQLEN, NLMSG_ERROR, NLM_F_ACK, NLM_F_CREATE,
-    NLM_F_ECHO, NLM_F_EXCL, NLM_F_REQUEST, RTM_DELLINK, RTM_NEWLINK, RTM_SETLINK,
+    link_ops, parse_hdr, push_rtattr, ReplyOptions, IFF_LOWER_UP, IFF_RUNNING, IFF_UP, IFLA_EVENT,
+    IFLA_GROUP, IFLA_IFNAME, IFLA_MASTER, IFLA_MTU, IFLA_TXQLEN, NLMSG_ERROR, NLM_F_ACK,
+    NLM_F_CREATE, NLM_F_ECHO, NLM_F_EXCL, NLM_F_REQUEST, RTM_DELLINK, RTM_GETLINK, RTM_NEWLINK,
+    RTM_SETLINK,
 };
 use crate::iface;
 
@@ -38,11 +39,13 @@ fn hear(net_ns_id: u64, group_mask: u32, message: &[u8]) {
 /// meanwhile.
 pub(crate) fn heard<R>(name: &str, f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
     let (result, mut messages) = heard_all(f);
-    messages.retain(|message| {
-        let shown = find_attr(message, 16, IFLA_IFNAME).unwrap_or_default();
-        shown.strip_suffix(&[0]) == Some(name.as_bytes())
-    });
+    messages.retain(|message| is_about(message, name));
     (result, messages)
+}
+
+fn is_about(message: &[u8], name: &str) -> bool {
+    let shown = find_attr(message, 16, IFLA_IFNAME).unwrap_or_default();
+    shown.strip_suffix(&[0]) == Some(name.as_bytes())
 }
 
 /// [`heard`] of all devices.
@@ -442,3 +445,85 @@ kernel_test_in!(
     "net/netlink_route",
     smoke_link_events_of_a_new_link_with_a_master
 );
+
+/// `linkwatch_fire_event`, `linkwatch_urgent_event` and `linkwatch_event`: the listeners hear
+/// of a lost carrier when a second has gone by since they last did, once for what happened
+/// meanwhile, or before when somebody asks for it. They hear at once that a device can send
+/// again, and of what a device on top of another one lost.
+fn a_lost_carrier_is_told_of_once_a_second() -> TestResult {
+    const ENDS: [&str; 2] = ["lnevveth0", "lnevveth1"];
+    const SECOND_NS: u64 = 1_000_000_000;
+    let now = narf_scheduler::narf_time::monotonic_ns;
+    // Whether the device has a carrier in each message.
+    let carriers = |name: &str, f: &mut dyn FnMut()| -> Vec<bool> {
+        let ((), messages) = heard(name, f);
+        let has = |message: &Vec<u8>| word(message, 24) & IFF_LOWER_UP != 0;
+        messages.iter().map(has).collect()
+    };
+    let set = |on: bool| {
+        iface::set_link_metadata(DEV, on, None, None);
+    };
+    iface::register(DEV, MAC, discard);
+    iface::set_link_state(DEV, true);
+    set(true);
+    let veth = link_ops::rtnl_link_ops_get("veth");
+    let result = (|| {
+        let index = iface::ifindex_of(DEV).ok_or("no device")?;
+        // Whatever is not urgent waits for a second from here on.
+        iface::linkwatch_run_queue();
+        if !carriers(DEV, &mut || set(false)).is_empty() {
+            return Err("a second lost carrier within a second was told of at once");
+        }
+        if !carriers(DEV, &mut || set(true)).is_empty() {
+            return Err("a carrier that came back was told of before its loss");
+        }
+        if carriers(DEV, &mut iface::linkwatch_run_queue) != [true] {
+            return Err("not one message for a carrier that went and came back");
+        }
+        set(false);
+        let get = &mut || send(RTM_GETLINK, 0, index, false, &[]);
+        if carriers(DEV, get) != [false] || !carriers(DEV, get).is_empty() {
+            return Err("RTM_GETLINK did not have the listeners told of a lost carrier");
+        }
+        if carriers(DEV, &mut || set(true)) != [true] {
+            return Err("a device that can send again was not told of at once");
+        }
+        let start = now();
+        iface::linkwatch_run_queue();
+        let by_itself = carriers(DEV, &mut || {
+            set(false);
+            let is_told = || HEARD.lock().iter().any(|m| is_about(m, DEV)).then_some(());
+            let _ = crate::rtnl::wait_for(10_000, is_told);
+        });
+        if by_itself != [false] || now() - start < SECOND_NS {
+            return Err("a lost carrier was not told of when the second was over");
+        }
+
+        let req = link_ops::LinkReq {
+            ifname: Some(ENDS[0]),
+            ..link_ops::LinkReq::default()
+        };
+        let peer = crate::veth_tests::peer_data(ENDS[1]);
+        (veth.ok_or("no veth kind")?.newlink)(&req, Some(&peer)).map_err(|_| "no veth pair")?;
+        for end in ENDS {
+            iface::set_link_state(end, true);
+        }
+        iface::linkwatch_run_queue();
+        let close = &mut || {
+            iface::set_link_state(ENDS[0], false);
+        };
+        if carriers(ENDS[1], close) != [false] {
+            return Err("the peer of a device that was set down was not told of at once");
+        }
+        Ok(())
+    })();
+    iface::unregister(DEV);
+    if let Some(dellink) = veth.and_then(|ops| ops.dellink) {
+        let _ = dellink(ENDS[0]);
+    }
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("net/link_events", a_lost_carrier_is_told_of_once_a_second);

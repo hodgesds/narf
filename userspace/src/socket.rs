@@ -44,8 +44,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 use narf_memory::SockMemcg;
 use narf_net::sk_mem::{SkMem, UdpRmem, Want, TCP_MEM};
-use narf_net::tcp::ip_fields::IpFields;
 use narf_net::tcp::within_host::End;
+use narf_net::tcp_stack::OwnHeaders;
 
 mod accept_queue;
 pub(crate) mod af_alg;
@@ -106,6 +106,7 @@ pub(crate) mod pfkey;
 pub(crate) mod ping;
 pub(crate) mod proc_sockets;
 mod sockopt;
+mod splice;
 mod syn_wait;
 mod tcp_diag;
 pub(crate) mod tcp_port;
@@ -134,9 +135,10 @@ pub use proc_sockets::{
 };
 pub(crate) use recv_ctl::push_ip6_cmsgs;
 pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
-pub(crate) use send_ctl::SendIpCmsg;
+pub(crate) use send_ctl::{SendIpCmsg, PKTOPTIONS_MAX};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use sockopt::FILTER_HEADER;
+pub(crate) use sockopt::IPV6_2292PKTOPTIONS;
 pub use sockopt::{timeo_ns, SockOptExt};
 use tcp_port::TcpAddr;
 pub(crate) use tstamp::{ErrQueueEntry, SendTsCmsg};
@@ -2003,6 +2005,20 @@ impl SockOptions {
         }
     }
 
+    /// `opt_flen + opt_nflen` of `np->opt`: what the extension headers take of each packet.
+    fn sticky_headers_len(&self) -> usize {
+        let headers = self.ext.ipv6_headers.as_ref();
+        headers.map_or(0, |headers| headers.len())
+    }
+
+    /// What a handshake within the host has of them.
+    fn own_headers(&self) -> OwnHeaders {
+        OwnHeaders {
+            ip: self.ip_fields(),
+            extension: self.ext.ipv6_headers.clone(),
+        }
+    }
+
     /// `sk_clone`, `inet_csk_clone_lock`: those that a socket has which this listener
     /// accepts. The cookie and the multicast groups stay with the listener.
     fn of_accepted(&self) -> Self {
@@ -2925,6 +2941,7 @@ impl SocketFile {
             end.set_nodelay(nodelay);
             end.set_cork(cork);
             end.set_port_bound(self.tcp_port_is_bound());
+            end.set_extension(self.options.lock().sticky_headers_len(), true);
         }
         self.ip_fields_within_host();
         self.window_within_host(true);
@@ -3088,6 +3105,7 @@ impl SocketFile {
         let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
         let _ = narf_net::tcp::core::set_route_by(id, self.route_by(&opts));
         narf_net::tcp::core::set_ip_fields(id, opts.ip_fields());
+        narf_net::tcp::ext_headers::begin(id, opts.ext.ipv6_headers.as_deref());
         narf_net::tcp_stack::set_oobinline(id, opts.ext.oobinline);
         // `sk->sk_max_pacing_rate` (`SO_MAX_PACING_RATE` set before
         // connect): the EDT pacing ceiling.
@@ -3107,6 +3125,8 @@ impl SocketFile {
             options.ip_tos = u32::from(fields.tos);
             options.ext.ipv6_tclass = i32::from(fields.tclass);
         }
+        // Those of the listener, but for a connection over IPv4 (`tcp_v6_mapped_child_init`).
+        self.options.lock().ext.ipv6_headers = narf_net::tcp::ext_headers::of(id);
     }
 
     /// Give the TCB of this connection or listener, if there is one, what
@@ -3844,7 +3864,13 @@ impl SocketFile {
             ETHTOOL_GLINK => {
                 // `ethtool_get_link`: netif_running && the driver's carrier;
                 // `lo` is always on.
-                let on = |nic: &narf_net::iface::NetIfaceSnapshot| nic.link_up && nic.carrier;
+                // `ethtool_op_get_link` tells others of it first.
+                let on = |nic: &narf_net::iface::NetIfaceSnapshot| {
+                    if nic.link_up {
+                        narf_net::iface::linkwatch_sync_dev(&nic.name);
+                    }
+                    nic.link_up && nic.carrier
+                };
                 let link = u32::from(name == "lo" || iface.as_ref().is_some_and(on));
                 let mut value = [0u8; 8];
                 value[0..4].copy_from_slice(&ETHTOOL_GLINK.to_ne_bytes());
@@ -5778,19 +5804,7 @@ impl FileOps for SocketFile {
             let Some(me) = self.self_weak.upgrade() else {
                 return Err(FsError::Unsupported);
             };
-            match me.dispatch_op(SocketOp::Send {
-                buf,
-                flags: 0,
-                addr: None,
-            }) {
-                SocketOpResult::Ok(n) => Ok(n as usize),
-                SocketOpResult::Err(SockError::WouldBlock) => Err(FsError::WouldBlock),
-                SocketOpResult::Err(SockError::Pipe) => Err(FsError::BrokenPipe),
-                SocketOpResult::Err(e) if e.is_reset() => Err(FsError::ConnectionReset),
-                SocketOpResult::Err(SockError::PermDenied) => Err(FsError::OperationNotPermitted),
-                SocketOpResult::Err(_) => Err(FsError::Unsupported),
-                _ => Err(FsError::Unsupported),
-            }
+            me.send_from_file(buf, 0)
         })
     }
 
@@ -13648,7 +13662,8 @@ impl SocketFile {
         let passes = self
             .tcp_handshake_fields(to, listener)
             .is_some_and(|(ours, theirs)| {
-                narf_net::tcp_stack::loopback_handshake_passes(ns, from, to, ours, theirs)
+                let theirs = theirs.as_ref();
+                narf_net::tcp_stack::loopback_handshake_passes(ns, from, to, &ours, theirs)
             });
         if passes {
             return None;
@@ -13673,12 +13688,12 @@ impl SocketFile {
         &self,
         to: core::net::SocketAddr,
         listener: Option<&Self>,
-    ) -> Option<(IpFields, Option<IpFields>)> {
+    ) -> Option<(OwnHeaders, Option<OwnHeaders>)> {
         let (ns, v6) = (self.net_ns_id(), to.is_ipv6());
-        let ours = self.options.lock().ip_fields();
-        let theirs = listener.map(|listener| listener.options.lock().ip_fields());
-        let taken = theirs.is_none_or(|theirs| {
-            theirs.takes_from(ns, v6, &ours) && ours.takes_from(ns, v6, &theirs)
+        let ours = self.options.lock().own_headers();
+        let theirs = listener.map(|listener| listener.options.lock().own_headers());
+        let taken = theirs.as_ref().is_none_or(|theirs| {
+            theirs.ip.takes_from(ns, v6, &ours.ip) && ours.ip.takes_from(ns, v6, &theirs.ip)
         });
         taken.then_some((ours, theirs))
     }
@@ -15103,10 +15118,14 @@ impl SocketFile {
         if self.domain == AF_UNIX && flags & MSG_OOB != 0 {
             return Err(SockError::NotSupported);
         }
-        let (sndbuf, (tclass, tos)) = {
+        let (sndbuf, (tclass, tos), extension) = {
             let options = self.options.lock();
             let classes = (options.ext.ipv6_tclass as u8, options.ip_tos as u8);
-            (options.sndbuf as usize, classes)
+            (
+                options.sndbuf as usize,
+                classes,
+                options.sticky_headers_len(),
+            )
         };
         let state = self.state.lock();
         // InetWired sockets route through the kernel TCP-over-NIC stack.
@@ -15243,7 +15262,8 @@ impl SocketFile {
                     tstamp::LoopbackFlow::V6 { dst, .. } => {
                         let mapped = inet6_dgram::mapped_v4(&dst);
                         if mapped.is_none() {
-                            narf_net::ipv6::mib::stream_within_host(ns, &dst, tclass, n);
+                            use narf_net::ipv6::mib::stream_within_host;
+                            stream_within_host(ns, &dst, tclass, n, extension);
                         }
                         mapped
                     }

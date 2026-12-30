@@ -5240,7 +5240,8 @@ pub(crate) fn dont_expand_at(address_space_id: u64, va: u64) -> bool {
 
 /// `madvise_vma_behavior` for the advice a mapping keeps
 /// (`MADV_DONTFORK`, `MADV_WIPEONFORK`, `MADV_DONTDUMP` and their opposites, and
-/// `MADV_NORMAL`, `MADV_RANDOM` and `MADV_SEQUENTIAL`) on `[start, end)`. `AlignmentMismatch` is `EINVAL`, `MappingLimit` and
+/// `MADV_NORMAL`, `MADV_RANDOM`, `MADV_SEQUENTIAL`, `MADV_HUGEPAGE` and `MADV_NOHUGEPAGE`) on
+/// `[start, end)`. `AlignmentMismatch` is `EINVAL`, `MappingLimit` and
 /// `AllocationFailed` are `EAGAIN`; holes are the caller's to report.
 ///
 /// A driver's `VM_DONTCOPY`, `VM_DONTDUMP`, `VM_IO` and the like are in its
@@ -5253,7 +5254,7 @@ pub(crate) fn madvise_vma_flag(
     end: u64,
     advice: VmaAdvice,
 ) -> Result<(), AddressSpaceError> {
-    space.with_vma_transaction(|| {
+    let advise = || -> Result<(), AddressSpaceError> {
         let mut from = start;
         while from < end {
             let (stop, resume) = next_row_for_advice(space.identity(), from, end, advice);
@@ -5264,7 +5265,8 @@ pub(crate) fn madvise_vma_flag(
             from = resume.ok_or(AddressSpaceError::AlignmentMismatch)?;
         }
         Ok(())
-    })
+    };
+    crate::handlers::with_shm_modify(space, start, end, || space.with_vma_transaction(advise))
 }
 
 /// The first owner row in `[from, end)` that [`madvise_vma_flag`] may not pass
@@ -5292,9 +5294,11 @@ fn next_row_for_advice(
             VmaAdvice::DontDump => (flags.dont_dump, false),
             VmaAdvice::DoDump => (false, flags.io || flags.pfn_map || flags.dont_expand),
             // [`madvise_unsplittable`] did it.
-            VmaAdvice::Normal | VmaAdvice::Random | VmaAdvice::Sequential => {
-                (flags.no_split, false)
-            }
+            VmaAdvice::Normal
+            | VmaAdvice::Random
+            | VmaAdvice::Sequential
+            | VmaAdvice::HugePage
+            | VmaAdvice::NoHugePage => (flags.no_split, false),
         };
         if refused {
             return (m.base.max(from), None);

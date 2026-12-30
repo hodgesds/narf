@@ -2405,6 +2405,8 @@ fn carrier_change_multicasts_newlink() -> narf_kernel_test::TestResult {
             return Err("an unchanged carrier was multicast");
         }
         crate::iface::set_link_metadata(name, false, None, None);
+        // One within a second of another is told of when that second is over.
+        crate::iface::linkwatch_run_queue();
         let events = take();
         let [(_, _, message)] = events.as_slice() else {
             return Err("carrier off: not exactly one RTM_NEWLINK");
@@ -2494,6 +2496,7 @@ fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
     const PEER: &str = "nsveth1";
     const MOVED: &str = "nsdummy0";
     const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x6e, 0x73];
+    const ENOTCONN: i32 = 107;
     const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
     let (one, two, three) = (1u32.to_ne_bytes(), 2u32.to_ne_bytes(), 3u32.to_ne_bytes());
     let kind = |kind: &[u8], data: Option<&[u8]>| {
@@ -2508,25 +2511,29 @@ fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
     let result = (|| {
         crate::create_network_namespace(NET_BY_FD);
         crate::create_network_namespace(NET_BY_PID);
-        let peer = ifinfo_with(
-            0,
-            IFF_UP,
-            &[
-                (IFLA_IFNAME, b"nsveth1\0"),
-                (IFLA_ADDRESS, &PEER_MAC),
-                (IFLA_MTU, &1400u32.to_ne_bytes()),
-                (NET_NS_PID, &one),
-            ],
-        );
-        let mut data = Vec::new();
-        push_rtattr(&mut data, 1, &peer); // VETH_INFO_PEER
-        let info = kind(b"veth\0", Some(&data));
+        let with_peer = |flags: u32| {
+            let peer = ifinfo_with(
+                0,
+                flags,
+                &[
+                    (IFLA_IFNAME, b"nsveth1\0"),
+                    (IFLA_ADDRESS, &PEER_MAC),
+                    (IFLA_MTU, &1400u32.to_ne_bytes()),
+                    (NET_NS_PID, &one),
+                ],
+            );
+            let mut data = Vec::new();
+            push_rtattr(&mut data, 1, &peer); // VETH_INFO_PEER
+            kind(b"veth\0", Some(&data))
+        };
+        let (info, up) = (with_peer(0), with_peer(IFF_UP));
         let name: (u16, &[u8]) = (IFLA_IFNAME, b"nsveth0\0");
-        let new = |attrs: &[(u16, &[u8])]| {
-            let mut all = vec![name, (IFLA_LINKINFO, info.as_slice())];
+        let new_by = |info: &[u8], attrs: &[(u16, &[u8])]| {
+            let mut all = vec![name, (IFLA_LINKINFO, info)];
             all.extend_from_slice(attrs);
             link_request(RTM_NEWLINK, CREATE, &ifinfo_with(0, 0, &all))
         };
+        let new = |attrs: &[(u16, &[u8])]| new_by(&info, attrs);
         if new(&[(NET_NS_FD, &two)]) != -EPERM {
             return Err("a namespace the sender does not administer not -EPERM");
         }
@@ -2538,6 +2545,10 @@ fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
         {
             return Err("two namespaces, or an id that names none, not -EINVAL");
         }
+        // `veth_open`: the peer is set up before it has the other end.
+        if new_by(&up, &[(NET_NS_FD, &one)]) != -ENOTCONN {
+            return Err("a peer that is to be up at once not -ENOTCONN");
+        }
         if ns_of(DEV).is_some() || ns_of(PEER).is_some() {
             return Err("a refused request made a device");
         }
@@ -2548,8 +2559,8 @@ fn link_requests_name_a_network_namespace() -> narf_kernel_test::TestResult {
         if ns_of(DEV) != Some(NET_BY_FD) || peer.net_ns_id != NET_BY_PID {
             return Err("an end of the pair is not in the namespace named for it");
         }
-        if peer.mac != PEER_MAC || peer.mtu != 1400 || !peer.link_up {
-            return Err("the peer's address, MTU or IFF_UP not applied");
+        if peer.mac != PEER_MAC || peer.mtu != 1400 || peer.link_up {
+            return Err("the peer's address or MTU not applied, or it is up");
         }
         if peer.name_assign_type != crate::iface::NET_NAME_USER {
             return Err("the peer's name is not one that user space gave");

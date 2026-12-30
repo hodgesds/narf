@@ -220,7 +220,9 @@ fn smoke_attrs_carrier_and_proto_down() -> TestResult {
         if set(OTHER, "proto_down", b"0") != Ok(()) || !carrier(OTHER) {
             return Err("the carrier did not come back");
         }
-        if set(LOWER, "carrier", b"0") != Ok(()) || carrier(LOWER) || carrier(OTHER) {
+        let lost = set(LOWER, "carrier", b"0");
+        iface::linkwatch_run_queue();
+        if lost != Ok(()) || carrier(LOWER) || carrier(OTHER) {
             return Err("a dummy device kept its carrier");
         }
         if set(OTHER, "proto_down", b"0") != Ok(()) || carrier(OTHER) {

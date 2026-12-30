@@ -78,8 +78,8 @@ use threadgroup::{rest, Attach, Change, Left};
 use dying::{css_of, Css, Refs, SUBSYS};
 
 use crate::{
-    simple_xattr, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN,
-    POLL_PRI,
+    simple_xattr, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, WriteOptions,
+    POLL_IN, POLL_PRI,
 };
 
 pub use controller::{register_controller, Controller, ControllerState, ForkCharge};
@@ -3566,7 +3566,16 @@ impl FileOps for CgroupAttrFile {
         })
     }
 
-    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        self.write_with_options(offset, buf, WriteOptions::default())
+    }
+
+    fn write_with_options<'a>(
+        &'a self,
+        _offset: u64,
+        buf: &'a [u8],
+        options: WriteOptions,
+    ) -> FsFuture<'a, usize> {
         let name = match &self.kind {
             FileKind::Core(f) => f.file_name(),
             FileKind::Ctrl(_, file) => file,
@@ -3592,7 +3601,11 @@ impl FileOps for CgroupAttrFile {
                 FileKind::Core(f) => store_core(&self.cg, *f, buf, &opener),
                 FileKind::Ctrl(ctrl, file) => {
                     let state = snapshot_ctrl_state(&self.cg, ctrl).ok_or(FsError::NoDevice)?;
-                    state.write(file, buf)?;
+                    if options.nonblocking {
+                        state.write_nonblocking(file, buf)?;
+                    } else {
+                        state.write(file, buf)?;
+                    }
                     Ok(buf.len())
                 }
                 FileKind::CpuStatBase => Err(FsError::ReadOnly),

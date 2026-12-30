@@ -13,7 +13,8 @@
 //! `IFLA_INFO_DATA` (an `ifinfomsg` followed by link attributes);
 //! without it both ends take `veth%d` names. Of the peer's attributes
 //! its name, address, MTU and network namespace count, and of its
-//! `ifinfomsg` the index and the flags.
+//! `ifinfomsg` the index and the flags. The peer is there first, and is set
+//! up before it has the other end, so it can not be asked to be up at once.
 //!
 //! Not here: XDP/gro offload flags, and per-peer queue counts.
 //! Both ends have carrier while both are up ([`OpenStop`]), and a
@@ -34,6 +35,7 @@ use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
 const EADDRNOTAVAIL: i32 = 99;
+const ENOTCONN: i32 = 107;
 
 /// `VETH_INFO_PEER` (include/uapi/linux/veth.h).
 const VETH_INFO_PEER: u16 = 1;
@@ -48,7 +50,14 @@ const IFLA_MTU: u16 = 4;
 struct VethEnd {
     id: u64,
     name: narf_lib::tcb_arena::TcbString,
-    peer: narf_lib::tcb_arena::TcbString,
+    /// `priv->peer`, which the first end of a new pair does not have yet.
+    peer: Option<narf_lib::tcb_arena::TcbString>,
+}
+
+impl VethEnd {
+    fn peer(&self) -> Option<String> {
+        self.peer.as_ref().map(|peer| String::from(peer.as_str()))
+    }
 }
 
 static ENDS: IrqSafeSpinLock<TcbVec<VethEnd>> = IrqSafeSpinLock::new(TcbVec::new());
@@ -72,7 +81,7 @@ pub fn peer_of(name: &str) -> Option<String> {
     ENDS.lock()
         .iter()
         .find(|e| e.name == name)
-        .map(|e| String::from(e.peer.as_str()))
+        .and_then(VethEnd::peer)
 }
 
 fn valid_ether_addr(mac: &[u8]) -> bool {
@@ -157,6 +166,7 @@ fn veth_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
     Ok(())
 }
 
+/// Register the end `id`, which has no peer yet.
 fn register_end(
     pattern: &str,
     mac: [u8; 6],
@@ -180,7 +190,30 @@ fn register_end(
     if let Some(dev) = iface::lookup(&name) {
         iface::set_open_stop_target(&dev, shared_arc(OpenStop { id }));
     }
+    let end = VethEnd {
+        id,
+        name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
+        peer: None,
+    };
+    let mut ends = lock_with_spare(|| ENDS.lock(), 1);
+    ends.push(end);
+    NR_ENDS.store(ends.len(), Ordering::Release);
+    drop(ends);
     Ok(name)
+}
+
+/// `rcu_assign_pointer(priv->peer, ..)` of both ends.
+fn tie(a: (u64, &str), b: (u64, &str)) {
+    let (name_a, name_b) = (
+        narf_lib::tcb_arena::TcbString::copy_from_str(a.1),
+        narf_lib::tcb_arena::TcbString::copy_from_str(b.1),
+    );
+    let mut ends = ENDS.lock();
+    for (id, peer) in [(a.0, name_b), (b.0, name_a)] {
+        if let Some(end) = ends.iter_mut().find(|end| end.id == id) {
+            end.peer = Some(peer);
+        }
+    }
 }
 
 /// `veth_open` and `veth_close` of the end `id`: both ends have carrier while both are up.
@@ -194,10 +227,7 @@ impl OpenStop {
     fn names(&self) -> Option<(String, String)> {
         let ends = ENDS.lock();
         let end = ends.iter().find(|end| end.id == self.id)?;
-        Some((
-            String::from(end.name.as_str()),
-            String::from(end.peer.as_str()),
-        ))
+        Some((String::from(end.name.as_str()), end.peer()?))
     }
 }
 
@@ -208,7 +238,8 @@ fn is_up(name: &str) -> bool {
 impl iface::OpenStopTarget for OpenStop {
     /// Before the device is up, so that nobody is told of the carrier it comes up with.
     fn open(&self, dev: &iface::NetIfaceSnapshot) -> Result<(), i32> {
-        if self.names().is_some_and(|(_, peer)| is_up(&peer)) {
+        let (_, peer) = self.names().ok_or(ENOTCONN)?;
+        if is_up(&peer) {
             iface::set_link_metadata(&dev.name, true, None, None);
         }
         Ok(())
@@ -263,31 +294,18 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
             dev.name_assign_type = iface::NET_NAME_USER;
         });
     }
+    if let Err(e) = crate::netlink_route::rtnl_configure_link(&name_b, peer.flags) {
+        let _ = veth_dellink(&name_b);
+        return Err(e);
+    }
     let name_a = match register_end(pattern, mac_a, id_a, req.ifindex, req.mtu, req.dev_net()) {
         Ok(name) => name,
         Err(e) => {
-            iface::unregister(&name_b);
+            let _ = veth_dellink(&name_b);
             return Err(e);
         }
     };
-    {
-        let mut g = lock_with_spare(|| ENDS.lock(), 2);
-        g.push(VethEnd {
-            id: id_a,
-            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name_a),
-            peer: narf_lib::tcb_arena::TcbString::copy_from_str(&name_b),
-        });
-        g.push(VethEnd {
-            id: id_b,
-            name: narf_lib::tcb_arena::TcbString::copy_from_str(&name_b),
-            peer: narf_lib::tcb_arena::TcbString::copy_from_str(&name_a),
-        });
-        NR_ENDS.store(g.len(), Ordering::Release);
-    }
-    if let Err(e) = crate::netlink_route::rtnl_configure_link(&name_b, peer.flags) {
-        let _ = veth_dellink(&name_a);
-        return Err(e);
-    }
+    tie((id_a, &name_a), (id_b, &name_b));
     Ok(name_a)
 }
 
@@ -312,7 +330,7 @@ fn veth_hard_start_xmit(
         .lock()
         .iter()
         .find(|e| e.id == cookie)
-        .map(|e| String::from(e.peer.as_str()))
+        .and_then(VethEnd::peer)
         .ok_or(())?;
     let Some(dev) = iface::lookup(&peer) else {
         return Ok(());
@@ -329,13 +347,15 @@ fn veth_dellink(name: &str) -> Result<(), i32> {
     let peer = {
         let mut g = ENDS.lock();
         let at = g.iter().position(|e| e.name == name).ok_or(ENODEV)?;
-        let peer = String::from(g[at].peer.as_str());
-        g.retain(|e| e.name != name && e.name != peer);
+        let peer = g[at].peer();
+        g.retain(|e| e.name != name && peer.as_deref().is_none_or(|peer| e.name != peer));
         NR_ENDS.store(g.len(), Ordering::Release);
         peer
     };
     iface::unregister(name);
-    iface::unregister(&peer);
+    if let Some(peer) = peer {
+        iface::unregister(&peer);
+    }
     Ok(())
 }
 
@@ -356,7 +376,8 @@ pub static VETH_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     dellink: Some(veth_dellink),
     owns: veth_owns,
     fill_info: |_| None,
-    get_iflink: |name| link_ops::iflink_of(veth_link(name)),
+    // `veth_get_iflink`: 0 for the end of a new pair that has no peer yet.
+    get_iflink: |name| Some(link_ops::iflink_of(veth_link(name)).unwrap_or(0)),
     get_link_net: |name| link_ops::net_of_link(veth_link(name)),
 };
 
