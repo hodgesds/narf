@@ -64,7 +64,7 @@ pub fn install_test_address_space() -> Result<(), &'static str> {
         unsafe { AddressSpace::new_for_user() }.map_err(|_| "AddressSpace::new_for_user failed")?;
     // The harness task runs in it (`mm_users`): mmget finds it alive.
     address_space.scheduler_attach_user_task();
-    *TEST_AS.lock() = Some(Arc::new(address_space));
+    drop(TEST_AS.replace(Some(Arc::new(address_space))));
     crate::handlers::install_address_space_lookup(test_as_lookup);
     Ok(())
 }
@@ -126,7 +126,7 @@ pub fn setup() {
     narf_net::tcp::tw::__clear();
     TASK_SLOT.store(FAKE_TASK, Ordering::Relaxed);
     TASK_CPU.store(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
-    *TEST_AS.lock() = None;
+    drop(TEST_AS.replace(None));
     // The kernel-test registry shares one image, and process/VM tests install
     // a global scheduler bridge. ABI smokes promise a no-AS baseline unless
     // their own body installs one, so save and clear that bridge explicitly
@@ -297,7 +297,7 @@ pub fn teardown() {
     crate::handlers::__test_reset_task_id_lookup();
     __test_clear_global();
     fd::__test_reset();
-    *TEST_AS.lock() = None;
+    drop(TEST_AS.replace(None));
     crate::handlers::restore_address_space_lookup(*SAVED_AS_LOOKUP.lock());
 }
 

@@ -667,7 +667,7 @@ kernel_test_in!(
 );
 
 fn dcn401_otg_requires_retired_consumers_and_matching_clocks() -> TestResult {
-    for (at, mask) in engine().layout.idle {
+    for (at, mask) in engine().layout.idle() {
         for bit in (0..32).map(|i| 1u32 << i).filter(|b| mask & b != 0) {
             let mut e = engine();
             e.io.regs.insert(at, bit);
@@ -924,7 +924,7 @@ fn dcn401_otg_retirement_faults_and_cancel_never_release_resources() -> TestResu
     assert_eq!(e.status.retired, 0);
     assert_eq!(run(e.retire(0)), Err(Error::Busy));
     // Live stream preflight must reject even a request to retire timing.
-    for (at, mask) in engine().layout.idle {
+    for (at, mask) in engine().layout.idle() {
         if (0..4)
             .any(|p| at == BASE + (0x1b43 + 0x80 * p) * 4 || at == BASE + (0x1b84 + 0x80 * p) * 4)
         {
@@ -1105,7 +1105,7 @@ fn dcn401_opp_rejects_stale_timing_pending_transactions_and_live_consumers() -> 
         assert!(e.io.writes.is_empty());
         assert_eq!(e.status.state, State::Prepared);
     }
-    for (at, mask) in engine().layout.idle {
+    for (at, mask) in engine().layout.idle() {
         let mut e = blank_engine(0);
         e.io.regs.insert(at, mask);
         assert_eq!(

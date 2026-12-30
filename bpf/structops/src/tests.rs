@@ -116,15 +116,9 @@ narf_bpf::kfunc! {
     /// Multi-poll kfunc used to prove struct-ops cancellation and confinement.
     pub async fn narf_structops_test_suspend(n: u32) -> u64 {
         let _guard = SleepableCallGuard;
-        SLEEPABLE_ENTERED_BPF.store(
-            narf_lib::assert::current_domain() == narf_lib::id::DomainId::BPF,
-            Ordering::Release,
-        );
+        SLEEPABLE_ENTERED_BPF.store(narf_bpf::domain::is_open(), Ordering::Release);
         narf_bpf::interp::yield_now().await;
-        SLEEPABLE_RESUMED_BPF.store(
-            narf_lib::assert::current_domain() == narf_lib::id::DomainId::BPF,
-            Ordering::Release,
-        );
+        SLEEPABLE_RESUMED_BPF.store(narf_bpf::domain::is_open(), Ordering::Release);
         narf_bpf::interp::yield_now().await;
         u64::from(n)
     }
@@ -863,14 +857,11 @@ fn smoke_bpf_sleepable_structops_detach_preserves_inflight() -> TestResult {
 
     let mut future: crate::StructOpsFuture<'_, u32> = ops.compute(99);
     assert_send(&future);
-    let neutral = narf_lib::assert::current_domain();
     let mut cx = TaskContext::from_waker(Waker::noop());
     if future.as_mut().poll(&mut cx) != Poll::Pending {
         return TestResult::Fail("multi-poll struct op completed on its first poll");
     }
-    if narf_lib::assert::current_domain() != neutral
-        || !SLEEPABLE_ENTERED_BPF.load(Ordering::Acquire)
-    {
+    if narf_bpf::domain::is_open() || !SLEEPABLE_ENTERED_BPF.load(Ordering::Acquire) {
         return TestResult::Fail("first pending leaked or skipped BPF confinement");
     }
 
@@ -884,15 +875,13 @@ fn smoke_bpf_sleepable_structops_detach_preserves_inflight() -> TestResult {
     if future.as_mut().poll(&mut cx) != Poll::Pending {
         return TestResult::Fail("in-flight invocation did not reach its second suspension");
     }
-    if narf_lib::assert::current_domain() != neutral
-        || !SLEEPABLE_RESUMED_BPF.load(Ordering::Acquire)
-    {
+    if narf_bpf::domain::is_open() || !SLEEPABLE_RESUMED_BPF.load(Ordering::Acquire) {
         return TestResult::Fail("resume leaked or skipped BPF confinement");
     }
     if future.as_mut().poll(&mut cx) != Poll::Ready(2) {
         return TestResult::Fail("detached in-flight invocation did not finish normally");
     }
-    if narf_lib::assert::current_domain() != neutral {
+    if narf_bpf::domain::is_open() {
         return TestResult::Fail("completed invocation leaked BPF confinement");
     }
     TestResult::Pass

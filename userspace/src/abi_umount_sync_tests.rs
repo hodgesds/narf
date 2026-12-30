@@ -325,7 +325,7 @@ fn smoke_abi_lazy_umount_waits_for_a_mapping() -> TestResult {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *MAP_AS.lock() = Some(aspace);
+        drop(MAP_AS.replace(Some(aspace)));
         crate::handlers::install_address_space_lookup(lookup_map_as);
         let result = (|| {
             let fd = match call(
@@ -371,7 +371,7 @@ fn smoke_abi_lazy_umount_waits_for_a_mapping() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *MAP_AS.lock() = None;
+        drop(MAP_AS.replace(None));
         result
     })
 }
@@ -393,7 +393,7 @@ fn smoke_abi_lazy_umount_waits_for_a_populated_mapping() -> TestResult {
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *MAP_AS.lock() = Some(aspace);
+        drop(MAP_AS.replace(Some(aspace)));
         crate::handlers::install_address_space_lookup(lookup_map_as);
         let result = (|| {
             let fd = match call(
@@ -439,7 +439,7 @@ fn smoke_abi_lazy_umount_waits_for_a_populated_mapping() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *MAP_AS.lock() = None;
+        drop(MAP_AS.replace(None));
         result
     })
 }

@@ -2242,7 +2242,7 @@ jobs:
   # `--kernel-tests-only`: phase 2 + postflight live in the
   # kernel-test aggregate / standalone boot-smoke job.
   kernel-test-gpu:
-    name: kernel-test (gpu) / ${{ matrix.arch }}
+    name: kernel-test (gpu) / ${{ matrix.arch }} / ${{ matrix.part }}
     needs: [changes, lint-gate, kernel-test-build]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.kernel-test-build.result == 'success' && needs.changes.outputs.run_gpu_tests == 'true' }}
     runs-on: ubuntu-latest
@@ -2250,17 +2250,23 @@ jobs:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
-    # The GPU group is ~2300 tests; measured on main run 42434596939
-    # (2cd8320a) the x86_64 test phase ran ~159 tests/min (970 OK in
-    # ~6 min before the kill), so the suite needs ~15 min of QEMU
-    # time — 1200s per boot still carries real headroom while halving
-    # the worst-case cost of a #879 hang versus the primary job's
-    # 2400s cap.
+        part: [media, boards, rest]
+        # aarch64 does all of it in one boot.
+        exclude:
+          - {arch: aarch64, part: media}
+          - {arch: aarch64, part: boards}
+    # The GPU group is ~5100 tests. In one boot they take 10 minutes on
+    # aarch64 and several times that on x86_64: main 7a414c6566 was killed
+    # at 1200s with 1437 of them done. So x86_64 runs them in three boots,
+    # split by how long they take on aarch64. The step below names two of the
+    # parts; the third is everything else, so a new subsystem is always in
+    # exactly one.
+    # A #879 hang prints nothing and ends after XTASK_QEMU_SILENCE_SECS, so
+    # the cap per boot is for slow parts and not for hangs.
     # timeout-minutes is the second backstop (download + fixture
     # staging + boot + slack). The build is no longer paid here:
     # this job boots the shared kernel-test-build artifact with
-    # --prebuilt (fan-out L3), so 45 min covers the ~15 min suite
-    # plus staging/download slack. No split: one subsystem group.
+    # --prebuilt (fan-out L3).
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -2300,10 +2306,26 @@ jobs:
 
       - name: cargo narf test test — GPU fixtures only
         env:
-          XTASK_QEMU_TIMEOUT_SECS: "1200"
+          XTASK_QEMU_TIMEOUT_SECS: "1800"
+          PART: ${{ matrix.part }}
+          MEDIA: drivers/gpu/vcn-navi48
+          BOARDS: "drivers/gpu/amdgpu,drivers/gpu/gfx12,drivers/gpu/vram,\
+            drivers/gpu/gddr6,drivers/gpu/dmub-navi48,drivers/gpu/sdma-navi48,\
+            drivers/gpu/navi48,drivers/gpu/psp-ring"
         run: |
+          case "${{ matrix.arch }}/$PART" in
+            aarch64/*) tests=(--subsystem drivers/gpu) ;;
+            */media) tests=(--subsystem "$MEDIA") ;;
+            */boards) tests=(--subsystem "$BOARDS") ;;
+            */rest) tests=(--subsystem drivers/gpu --exclude-subsystem "$MEDIA,$BOARDS") ;;
+          esac
+          # As for btrfs in kernel-test-groups: the runner has 4 CPUs, and no
+          # GPU test needs more, or a second NUMA node (aarch64 has 2 CPUs).
+          case "${{ matrix.arch }}" in
+            x86_64) export NARF_QEMU_SMP=4 ;;
+          esac
           cargo narf test test --arch=${{ matrix.arch }} --features cgroup-all,container \
-            --subsystem drivers/gpu --kernel-tests-only \
+            "${tests[@]}" --kernel-tests-only \
             --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
   feature-matrix:

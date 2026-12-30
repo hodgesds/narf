@@ -264,8 +264,19 @@ fn traffic(a: &Side, b: &Side, ta: u32, tb: u32, aport: u16) -> R {
         Default::default(),
     )
     .map_err(|_| "bind")?;
-    let out = output_one(&xa, udp4(a.addr, b.addr, b"ESP in TCP"));
+    // In the middle of a round of received frames TCP gets it afterwards
+    // (`xfrm_trans_queue_net`).
+    let (mut out, mut early) = (Err(Mib::OutError), true);
+    crate::softnet::poll_devices(|| {
+        out = output_one(&xa, udp4(a.addr, b.addr, b"ESP in TCP"));
+        early = !WIRE.lock().is_empty();
+        true
+    });
     pump(a, b);
+    if early {
+        crate::udp_sock::udp_close(&sock);
+        return Err("TCP sent the packet within the round");
+    }
     if !out.as_ref().is_ok_and(Vec::is_empty) {
         crate::udp_sock::udp_close(&sock);
         return Err("the packet did not go to the connection");
