@@ -5065,7 +5065,7 @@ pub fn new_pci(
         finish_delete: pci_finish_virtual_delete,
         recover: pci_radio_recover,
     };
-    let (dev, tx_cons) = Ath11kNetdev::new_on_vdev_with_lifecycle(
+    Ath11kNetdev::new_arc_on_vdev_with_lifecycle(
         narf_net::iface::reserve_name("wlan%d"),
         shared,
         mac(),
@@ -5074,8 +5074,7 @@ pub fn new_pci(
         vdev_id,
         2,
         Some(lifecycle),
-    );
-    (Arc::new(dev), tx_cons)
+    )
 }
 
 /// `ieee80211_register_hw` + `ieee80211_if_add("wlan%d")`: name the
