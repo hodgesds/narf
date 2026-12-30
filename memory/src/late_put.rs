@@ -56,7 +56,15 @@ impl LateUser {
             })
         })
         .ok()?;
-        held.user = Some(space.mmget_not_zero()?);
+        let Some(user) = space.mmget_not_zero() else {
+            // Taken apart, so that this is not a way into `exit_mmap`: whoever
+            // reclaims memory comes by here, deep in its stack.
+            let Held { user, next: _ } = *held;
+            core::mem::forget(user);
+            return None;
+        };
+        // It replaces nothing, and the same goes for that.
+        core::mem::forget(held.user.replace(user));
         Some(Self(Some(held)))
     }
 }
