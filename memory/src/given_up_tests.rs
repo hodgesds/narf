@@ -306,7 +306,15 @@ fn smoke_given_up_by_a_child_without_page_tables() -> TestResult {
             !child.gave_up_leafless(page(BASE, 1)) && !lazy(&child, BASE)[1],
             "a page that the child wrote to is given up",
         )?;
-        check(lazy(&parent, BASE) == TWO, "the parent wants a page now")
+        check(lazy(&parent, BASE) == TWO, "the parent wants a page now")?;
+        // All leaves at once.
+        let other = fork(&parent)?;
+        // SAFETY: the fixture's live root, which no CPU has loaded.
+        unsafe { other.rematerialize() }.map_err(|_| TestResult::Fail("rematerialize"))?;
+        check(
+            hidden(&other) == [false; PAGES as usize] && lazy(&other, BASE) == TWO,
+            "the leaves of the second child do not say it alone",
+        )
     })
 }
 kernel_test_in!(
