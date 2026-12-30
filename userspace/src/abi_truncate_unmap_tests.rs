@@ -111,7 +111,7 @@ fn with_file(
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *TRUNC_AS.lock() = None;
+        crate::tests::set_parent_as(&TRUNC_AS, None);
         result
     })
 }

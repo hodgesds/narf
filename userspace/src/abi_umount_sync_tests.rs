@@ -371,7 +371,7 @@ fn smoke_abi_lazy_umount_waits_for_a_mapping() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *MAP_AS.lock() = None;
+        crate::tests::set_parent_as(&MAP_AS, None);
         result
     })
 }
@@ -439,7 +439,7 @@ fn smoke_abi_lazy_umount_waits_for_a_populated_mapping() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *MAP_AS.lock() = None;
+        crate::tests::set_parent_as(&MAP_AS, None);
         result
     })
 }

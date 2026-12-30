@@ -105,7 +105,7 @@ fn with_9p(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static str>)
             body(&Fixture { aspace, ops, fd })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *NINEP_AS.lock() = None;
+        crate::tests::set_parent_as(&NINEP_AS, None);
         result
     })
 }

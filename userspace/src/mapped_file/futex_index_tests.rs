@@ -103,8 +103,10 @@ fn smoke_futex_key_warm_lookup_avoids_owner_locks_and_callbacks() -> TestResult 
     let owner = existing_mapping_owners(SPACE).unwrap();
     let shard = mapping_owner_shard(SPACE);
     {
-        let _directory_lock = shard.buckets.lock();
+        // In this order: the lock of the index is taken by callbacks that memory calls with
+        // the rows and its own tables locked, and nothing is locked with it held.
         let _owner_lock = owner.lock();
+        let _directory_lock = shard.buckets.lock();
         // Directly require the fast-path answer: falling back would deadlock
         // under these locks, so test failure remains bounded instead.
         for _ in 0..32 {

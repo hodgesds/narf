@@ -194,7 +194,7 @@ fn with_fat_file(
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *BR_AS.lock() = None;
+        crate::tests::set_parent_as(&BR_AS, None);
         result
     })
 }

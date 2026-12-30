@@ -27490,6 +27490,28 @@ fn shm_punch_fragments(fragments: &mut ShmFragments, lo: u64, hi: u64) {
     *fragments = kept;
 }
 
+/// `mremap` made the mapping over `base` longer where it is: it ended at `end` and ends at
+/// `new_end` now. If it is of a System V segment, the attachment ends there too, past the end
+/// of the segment or not, as one that is moved does. `shm_open` and `shm_close` are not called,
+/// so the segment is told nothing.
+///
+/// The caller holds `shm_mapping_transaction(as_key)`.
+fn shm_record_growth(as_key: u64, base: u64, end: u64, new_end: u64) {
+    let mut attachments = SHM_ATTACHMENTS.lock();
+    let Some(map) = attachments.as_mut() else {
+        return;
+    };
+    let grown = map
+        .rows_mut(as_key)
+        .flat_map(|(_, entries)| entries.iter_mut())
+        .filter(|attachment| attachment.pending_mremap.is_none())
+        .flat_map(|attachment| attachment.fragments.iter_mut())
+        .find(|(at, len)| *at <= base && at.saturating_add(*len) == end);
+    if let Some((at, len)) = grown {
+        *len = new_end - *at;
+    }
+}
+
 /// Account for mappings displaced by `SHM_REMAP`. Fully covered logical
 /// attachments detach; partially covered ones retain the surviving fragments
 /// so a later `shmdt(original_base)` still finds and removes them.

@@ -285,6 +285,8 @@ impl AddressSpace {
         if page_out.is_some() && taken.try_reserve_exact(PAGE_OUT).is_err() {
             return Err(AddressSpaceError::AllocationFailed);
         }
+        // A page that was touched just now may still be on its way to its list.
+        lru::drain();
         let (stop, walked) = {
             let huge = self.huge_regions.lock();
             let regions = self.regions.lock();

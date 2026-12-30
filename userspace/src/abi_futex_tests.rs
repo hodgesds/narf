@@ -80,12 +80,12 @@ fn new_as() -> Result<Arc<AddressSpace>, &'static str> {
 }
 
 fn switch_to(space: &Arc<AddressSpace>) {
-    *CUR_AS.lock() = Some(Arc::clone(space));
+    crate::tests::set_parent_as(&CUR_AS, Some(Arc::clone(space)));
     crate::handlers::install_address_space_lookup(cur_as_lookup);
 }
 
 fn release_as() {
-    *CUR_AS.lock() = None;
+    crate::tests::set_parent_as(&CUR_AS, None);
 }
 
 fn mmap(addr: u64, len: u64, flags: u64, fd: u64) -> Result<u64, &'static str> {

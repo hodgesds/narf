@@ -87,7 +87,7 @@ fn with_two_opens<S>(
             body(&TwoOpens { aspace, fd1, fd2 })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *FW_AS.lock() = None;
+        crate::tests::set_parent_as(&FW_AS, None);
         result
     })
 }

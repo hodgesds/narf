@@ -937,7 +937,10 @@ fn mremap_once(
                         },
                     );
                     match in_place {
-                        Ok(eager) => return Ok((old_addr, eager)),
+                        Ok(eager) => {
+                            shm_record_growth(as_key, old_addr, old_end, old_addr + new_len);
+                            return Ok((old_addr, eager));
+                        }
                         Err(narf_memory::AddressSpaceError::LockLimit) => return Err(EAGAIN),
                         Err(narf_memory::AddressSpaceError::MappingLimit)
                         | Err(narf_memory::AddressSpaceError::AllocationFailed) => {

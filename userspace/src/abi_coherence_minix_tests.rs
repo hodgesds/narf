@@ -95,7 +95,7 @@ fn with_minix(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             body(&Fixture { aspace, fd1, fd2 })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *COH_AS.lock() = None;
+        crate::tests::set_parent_as(&COH_AS, None);
         result
     })
 }

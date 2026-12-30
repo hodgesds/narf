@@ -357,7 +357,7 @@ fn with_mseal_as(
         }
     };
     crate::handlers::restore_address_space_lookup(None);
-    *MSEAL_AS.lock() = None;
+    crate::tests::set_parent_as(&MSEAL_AS, None);
     result
 }
 
@@ -1334,7 +1334,7 @@ fn smoke_abi_mem2_mseal_is_inherited_by_a_fork_child() -> TestResult {
             // SAFETY: paging is live and `parent` is a well-formed address space.
             let child =
                 unsafe { parent.clone_for_fork() }.map_err(|_| "forking the address space")?;
-            *MSEAL_AS.lock() = Some(alloc::sync::Arc::new(child));
+            crate::tests::set_parent_as(&MSEAL_AS, Some(alloc::sync::Arc::new(child)));
             if call(Syscall::Munmap.raw(), a1(base + PAGE, PAGE)) != Some(EPERM) {
                 return Err("the child's copy of a sealed page is not sealed");
             }

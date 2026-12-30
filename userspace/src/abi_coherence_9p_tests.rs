@@ -110,7 +110,7 @@ fn with_9p(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static str>)
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *COH9P_AS.lock() = None;
+        crate::tests::set_parent_as(&COH9P_AS, None);
         result
     })
 }

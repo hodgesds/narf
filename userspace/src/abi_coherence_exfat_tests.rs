@@ -101,7 +101,7 @@ fn with_exfat(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *COHEX_AS.lock() = None;
+        crate::tests::set_parent_as(&COHEX_AS, None);
         result
     })
 }

@@ -14579,6 +14579,8 @@ impl AddressSpace {
         let refuses =
             |perms: RegionPerms| perms.contains(RegionPerms::LOCKED) || !perms.is_anonymous();
         let _quiesced = self.quiesce_swap();
+        // `madvise_free_single_vma`: pages that are on no list yet come on theirs.
+        crate::lru::drain();
         let mut marked = 0u64;
         let (stop, walked) = {
             let huge = self.huge_regions.lock();

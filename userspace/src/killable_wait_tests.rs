@@ -906,7 +906,7 @@ fn smoke_killable_msync_commit_ends_on_sigkill_within_one_pass() -> TestResult {
         crate::handlers::install_address_space_lookup(lookup_msync_as);
         let outcome = msync_case();
         crate::handlers::restore_address_space_lookup(None);
-        *MSYNC_AS.lock() = None;
+        crate::tests::set_parent_as(&MSYNC_AS, None);
         outcome
     })
 }

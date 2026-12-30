@@ -98,7 +98,7 @@ fn with_btrfs(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *COH_AS.lock() = None;
+        crate::tests::set_parent_as(&COH_AS, None);
         result
     })
 }

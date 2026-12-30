@@ -101,6 +101,58 @@ kernel_test_in!(
     smoke_abi_shared_object_grown_shm_mapping_ends_with_the_segment
 );
 
+/// An attachment that `mremap` made longer than its segment stays attached until the last
+/// part of its mapping goes, and `shmdt` takes all of it away.
+fn smoke_abi_shared_object_grown_shm_mapping_is_one_attachment() -> TestResult {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const IPC_STAT: u64 = 2;
+    with_space(|space| {
+        let id = call(Syscall::Shmget.raw(), a2(0, PAGE, IPC_CREAT | 0o600))
+            .filter(|id| *id > 0)
+            .ok_or("setup: shmget failed")? as u64;
+        // `shmid64_ds::shm_nattch`.
+        let attached = || {
+            let mut stat = [0u64; 14];
+            let args = a2(id, IPC_STAT, stat.as_mut_ptr() as u64);
+            (call(Syscall::Shmctl.raw(), args) == Some(0)).then_some(stat[11])
+        };
+        let attach_and_grow = || -> Result<u64, &'static str> {
+            let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .ok_or("setup: shmat failed")? as u64;
+            let args = a3(base, PAGE, 3 * PAGE, MREMAP_MAYMOVE);
+            call(Syscall::Mremap.raw(), args)
+                .filter(|grown| *grown > 0)
+                .map(|grown| grown as u64)
+                .ok_or("growing an attachment failed")
+        };
+        let verdict = (|| -> Result<(), &'static str> {
+            let grown = attach_and_grow()?;
+            if unmap(grown, 1) != Some(0) || attached() != Some(1) {
+                return Err("an attachment went with the first part of its mapping");
+            }
+            if unmap(grown + PAGE, 2) != Some(0) || attached() != Some(0) {
+                return Err("an attachment outlasts its mapping");
+            }
+            let grown = attach_and_grow()?;
+            if call(Syscall::Shmdt.raw(), a0(grown)) != Some(0) || attached() != Some(0) {
+                return Err("shmdt did not detach a grown attachment");
+            }
+            if (0..3).any(|page| space.lookup(VirtAddr::new(grown + page * PAGE)).is_some()) {
+                return Err("shmdt left a part of a grown attachment mapped");
+            }
+            Ok(())
+        })();
+        let _ = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+        verdict
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shared_object",
+    smoke_abi_shared_object_grown_shm_mapping_is_one_attachment
+);
+
 /// A device with one page of memory for two of its file.
 struct HalfDevice(u64);
 impl FileOps for HalfDevice {
