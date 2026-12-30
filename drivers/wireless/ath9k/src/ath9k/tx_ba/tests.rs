@@ -228,8 +228,11 @@ fn smoke_ar9285_tx_ba_all_mcs_two_native_maps_duration_pad_fcs_and_tail_only_rel
                     "literal two-map native aggregate/duration or independently opened originals",
                 );
             }
-            let dma = f.model.dma_transmitted.borrow();
-            let copies = &dma[dma.len() - 2..];
+            // Copied, since `word` locks another cell of the model.
+            let copies = {
+                let dma = f.model.dma_transmitted.borrow();
+                dma[dma.len() - 2..].to_vec()
+            };
             for (i, original) in [first, last].into_iter().enumerate() {
                 let d = if i == 0 { head } else { tail };
                 if copies[i][..26] != original[..26]
@@ -241,7 +244,6 @@ fn smoke_ar9285_tx_ba_all_mcs_two_native_maps_duration_pad_fcs_and_tail_only_rel
                     return TestResult::Fail("per-MPDU FCS/DMA padding altered original CCMP");
                 }
             }
-            drop(dma);
             if protected {
                 let (pn0, _) =
                     narf_wireless::ccmp::decode_ccmp_header(first[26..34].try_into().unwrap())

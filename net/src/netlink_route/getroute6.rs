@@ -140,9 +140,10 @@ pub(super) fn answer(
         return Err(narf_lib::errno::EMSGSIZE as i32);
     }
     // `ip6_route_get_saddr`.
+    let preferred = taken.whole.prefsrc;
     let prefsrc = match (iif, kind) {
         (0, RTN_LOCAL) => Some(dst),
-        (0, _) => source_for(net_ns_id, &taken.own.iface, &dst),
+        (0, _) => preferred.or_else(|| source_for(net_ns_id, &taken.own.iface, &dst)),
         _ => None,
     };
     let packets = Packets {
@@ -162,6 +163,7 @@ pub(super) fn answer(
         },
         metrics: taken.whole.metrics,
         mtu: taken.mtu.filter(|_| !whole),
+        prefsrc: preferred,
         hops: &hops,
         nh: None,
         packets: Some(packets).filter(|_| !whole),

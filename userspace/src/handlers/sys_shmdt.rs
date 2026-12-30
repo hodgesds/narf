@@ -5,8 +5,8 @@
 #[allow(unused_imports)]
 use super::*;
 
-/// `shmdt(shmaddr)` — detach the logical System V attachment whose original
-/// attach address is exactly `shmaddr`.
+/// `shmdt(shmaddr)` — detach the System V attachment whose segment begins at
+/// `shmaddr`: where `shmat` put it, or `mremap` moved it since.
 ///
 /// `ipc/shm.c::ksys_shmdt` has exactly one failure code, and it is reached
 /// two ways:
@@ -42,116 +42,135 @@ pub(crate) fn sys_shmdt(ctx: &mut dyn TrapContext) {
         return;
     };
     let as_key = shm_as_key(&as_ref);
-    let _quiesced = as_ref.quiesce_swap();
+    let quiesced = as_ref.quiesce_swap();
     let mapping_transaction = shm_mapping_transaction(as_key);
-    let _mapping_guard = mapping_transaction.lock();
-    let attachment = {
-        let mut attachments = SHM_ATTACHMENTS.lock();
-        attachments
-            .get_or_insert_with(ShmAttachmentRegistry::new)
-            .get(&(as_key, addr))
-            .and_then(|entries| {
-                // Linux scans VMAs upward from `addr`; if SHM_REMAP left an
-                // older attachment's suffix behind the new mapping, detach
-                // the logical attachment owning the lowest matching VMA.
-                entries
-                    .iter()
-                    .min_by_key(|entry| {
-                        entry
-                            .fragments
-                            .iter()
-                            .map(|(base, _)| *base)
-                            .min()
-                            .unwrap_or(u64::MAX)
-                    })
-                    .cloned()
-            })
-    };
-    let Some(attachment) = attachment else {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    };
-    debug_assert_eq!(attachment.base, addr);
-
-    // Resolve each logical fragment into its current VMAs before changing the
-    // first one. `mprotect` may split a SysV VMA without changing the logical
-    // attachment; Linux shmdt removes every such fragment in one call.
-    let mut live_regions = alloc::vec::Vec::new();
-    for &(base, len) in &attachment.fragments {
-        let Some(end) = base.checked_add(len) else {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
-        };
-        let mut cursor = base;
-        while cursor < end {
-            let Some(region) = as_ref.mapping_at(VirtAddr::new(cursor)) else {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            };
-            let Some(region_end) = cursor.checked_add(region.len) else {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
-            };
-            if region.base.as_u64() != cursor || region.len == 0 || region_end > end {
-                ctx.set_return(errno_ret(EINVAL));
-                return;
+    let mapping_guard = mapping_transaction.lock();
+    let detached = as_ref.with_vma_transaction(|| detach_locked(&as_ref, as_key, addr));
+    drop(mapping_guard);
+    drop(quiesced);
+    crate::mapped_file::release_retired(as_ref.identity());
+    ctx.set_return(match detached {
+        Some(destroy) => {
+            if let (Some(handle), Some(vtable)) = (destroy, shmem_vtable()) {
+                if handle != 0 {
+                    (vtable.destroy)(handle);
+                }
             }
-            live_regions.push((cursor, region.len));
-            cursor = region_end;
+            SyscallReturn::ok(0)
+        }
+        None => errno_ret(EINVAL),
+    });
+}
+
+/// The two loops of `ksys_shmdt`. The lowest mapping of a segment whose first byte is, or
+/// would be, at `addr` goes as a whole, also what `mremap` added past the end of the segment.
+/// After it go those of the same `shmat` that fit in the same way and end no later than the
+/// segment does. Of an attachment that was made longer and then cut (`mprotect`), the parts
+/// past the end of the segment stay. The mappings are those of [`ShmAttachment::fragments`].
+///
+/// `None`: there is none. Otherwise the backing to be destroyed, if this was the last
+/// attachment of a removed segment.
+///
+/// The caller holds `shm_mapping_transaction(as_key)` and the VMA transaction of `space`.
+fn detach_locked(space: &AddressSpace, as_key: u64, addr: u64) -> Option<Option<u64>> {
+    let (object, file, lowest) = {
+        let attachments = SHM_ATTACHMENTS.lock();
+        let mut found: Option<(ShmObjectKey, u64, u64)> = None;
+        for attachment in attachments.as_ref()?.attachments_from((as_key, addr)) {
+            // Nothing of an attachment is below where it begins.
+            if found.is_some_and(|(_, _, lowest)| attachment.base > lowest) {
+                break;
+            }
+            let Some(&(at, _)) = attachment.fragments.first() else {
+                continue;
+            };
+            if attachment.detach_address() == Some(addr)
+                && found.is_none_or(|(_, _, lowest)| at < lowest)
+            {
+                let object = (attachment.ipc_ns, attachment.shmid);
+                found = Some((object, attachment.file, at));
+            }
+        }
+        found?
+    };
+    let size = SHM_SEGMENTS.lock().as_ref()?.get(&object)?.len;
+    let size = size.checked_next_multiple_of(4096)?;
+    // Where the segment ends if all of it is attached at `addr`.
+    let limit = addr.saturating_add(size);
+    space.mapping_at(VirtAddr::new(lowest))?;
+
+    // What is attached there by the same `shmat`, by the key of its row.
+    let mut parts = narf_lib::tcb_map::TcbChunks::new();
+    {
+        let attachments = SHM_ATTACHMENTS.lock();
+        let there = attachments.as_ref()?.attachments_from((as_key, addr));
+        for attachment in there.take_while(|attachment| attachment.base < limit.max(lowest + 1)) {
+            if attachment.file == file && attachment.detach_address() == Some(addr) {
+                for &(at, len) in &attachment.fragments {
+                    parts.push((attachment.base, at, at + len));
+                }
+            }
         }
     }
-    for &(base, len) in &live_regions {
-        if as_ref.unmap_region(VirtAddr::new(base)).is_err() {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
+
+    // Each mapping goes on its own, as one that is sealed stays, and that is no error.
+    let mut gone = narf_lib::tcb_map::TcbChunks::<(u64, u64, u64)>::new();
+    for &(key, start, end) in &parts {
+        let goes = start == lowest || (start > lowest && end <= limit);
+        if goes
+            && !handler_sys_mseal::range_is_sealed(space.identity(), start, end - start)
+            && super::handler_sys_munmap::munmap_current_locked(
+                space,
+                VirtAddr::new(start),
+                end - start,
+            )
+            .is_ok()
+        {
+            gone.push((key, start, end));
         }
-        // The closed VMA's policy goes with it.
-        drop_mbind_range(as_ref.identity(), base, len);
     }
+    let mut closed = 0u64;
     {
         let mut attachments = SHM_ATTACHMENTS.lock();
-        let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        let remove_key = if let Some(entries) = map.get_mut(&(as_key, addr)) {
-            if let Some(index) = entries.iter().position(|entry| {
-                entry.shmid == attachment.shmid && entry.fragments == attachment.fragments
-            }) {
-                entries.remove(index);
+        let map = attachments.as_mut()?;
+        for &(key, start, end) in &gone {
+            let Some(entries) = map.get_mut(&(as_key, key)) else {
+                continue;
+            };
+            entries.retain_mut(|attachment| {
+                let is_it = attachment.file == file && attachment.detach_address() == Some(addr);
+                if is_it {
+                    let before = attachment.fragments.len();
+                    shm_punch_fragments(&mut attachment.fragments, start, end);
+                    closed += (before - attachment.fragments.len()) as u64;
+                }
+                !attachment.fragments.is_empty()
+            });
+            if entries.is_empty() {
+                map.remove(&(as_key, key));
             }
-            entries.is_empty()
-        } else {
-            false
-        };
-        if remove_key {
-            map.remove(&(as_key, addr));
         }
     }
 
-    let caller = current_task_id();
-    let lpid = task_to_pid_raw(caller).unwrap_or(caller);
-    let now = shm_now_seconds();
-    let destroy = {
-        let mut segments = SHM_SEGMENTS.lock();
-        let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
-        let object = (attachment.ipc_ns, attachment.shmid);
-        let Some(seg) = map.get_mut(&object) else {
-            ctx.set_return(errno_ret(EINVAL));
-            return;
-        };
-        seg.nattch = seg.nattch.saturating_sub(1);
-        seg.lpid = lpid;
-        seg.dtime = now;
-        // `shm_close`: the last detach destroys a removed segment, and —
-        // under `shm_rmid_forced` — an unremoved one too.
-        if seg.nattch == 0 && (seg.removed || shm_forced_rmid(object.0)) {
-            shm_rmid(map, &object).map(|seg| seg.handle)
-        } else {
-            None
-        }
-    };
-    if let (Some(handle), Some(vtable)) = (destroy, shmem_vtable()) {
-        if handle != 0 {
-            (vtable.destroy)(handle);
-        }
+    if gone.is_empty() {
+        // All of it is sealed, and `ksys_shmdt` does not tell.
+        return Some(None);
     }
-    ctx.set_return(SyscallReturn::ok(0));
+    // `shm_close`, for which each mapping that goes is an operation on the segment.
+    let caller = current_task_id();
+    let mut segments = SHM_SEGMENTS.lock();
+    let map = segments.as_mut()?;
+    let Some(seg) = map.get_mut(&object) else {
+        return Some(None);
+    };
+    seg.nattch = seg.nattch.saturating_sub(closed);
+    seg.lpid = task_to_pid_raw(caller).unwrap_or(caller);
+    seg.dtime = shm_now_seconds();
+    // The last detach destroys a removed segment, and - under `shm_rmid_forced` - an
+    // unremoved one too.
+    if seg.nattch == 0 && (seg.removed || shm_forced_rmid(object.0)) {
+        Some(shm_rmid(map, &object).map(|seg| seg.handle))
+    } else {
+        Some(None)
+    }
 }

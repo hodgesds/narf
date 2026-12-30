@@ -2055,7 +2055,7 @@ fn smoke_abi_mem_process_mrelease_only_dying() -> TestResult {
             Err(_) => return Err("could not build a victim address space"),
         };
         let prev = crate::handlers::__test_swap_as_for_task_lookup(Some(victim_as_lookup));
-        VICTIM_AS.lock().replace(as_arc.clone());
+        crate::tests::set_parent_as(&VICTIM_AS, Some(as_arc.clone()));
         let live = call(Syscall::ProcessMrelease.raw(), a1(fd as u64, 0));
 
         // Now mark it dying, exactly as `exit_group(2)` would.

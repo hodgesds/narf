@@ -72,6 +72,6 @@ pub(super) fn follow_mtu(t: &mut Tcb, before: Option<u32>) {
     }
     let mss = path_mss(t);
     if mss != t.cong.mss {
-        t.cong.scale_mss(mss);
+        t.cong.set_mss(mss);
     }
 }

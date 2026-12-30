@@ -993,6 +993,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
 
     crate::sysfs::__reset_for_test();
     crate::uevent::__reset_for_test();
+    /// All of them are up, as only then `carrier` can be read (`carrier_show`).
     fn three_devices() -> Vec<NetIfaceInfo> {
         let mut devices = alloc::vec![
             NetIfaceInfo {
@@ -1015,13 +1016,13 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 name: "eth0".to_string(),
                 mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
                 mtu: 1500,
-                link_up: false,
+                link_up: true,
                 carrier: true,
                 ifindex: 2,
                 arphrd: 1,
                 addr_len: 6,
                 broadcast: [0xff; 6],
-                flags: 0x1002,
+                flags: 0x1003,
                 name_assign_type: 1,
                 tx_queue_len: 1000,
                 pci_parent: Some(NetPciParent {

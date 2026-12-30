@@ -1600,6 +1600,7 @@ fn smoke_write_past_eof_zeroes_stores_in_the_gap() -> TestResult {
         300,
         &mut payload,
         crate::killable_wait::WriteSync::None,
+        false,
     );
     if !matches!(wrote, Ok(Some(Ok(1)))) {
         return TestResult::Fail("the extending write failed");

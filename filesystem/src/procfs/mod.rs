@@ -5750,33 +5750,30 @@ fn smoke_non_comm_write_is_einval() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs", smoke_non_comm_write_is_einval);
 
-/// /proc/thread-self readlink returns "<pid>/task/<pid>" shape (digit/task/digit).
+/// `proc_thread_self_get_link`: /proc/thread-self points to "<pid>/task/<tid>" of who reads
+/// it, and to nothing (`ENOENT`) for who is no process.
 fn smoke_thread_self_readlink_shape() -> TestResult {
-    // current_pid() returns 0 when no hook is installed; target is "0/task/0".
-    let ts = ProcThreadSelf;
-    let mut buf = [0u8; 64];
-    let res = poll_once(ts.read(0, &mut buf));
-    match res {
-        Some(Ok(n)) if n > 0 => {
-            let s = match core::str::from_utf8(&buf[..n]) {
-                Ok(s) => s,
-                Err(_) => return TestResult::Fail("thread-self readlink not utf-8"),
-            };
-            // Shape: "<digits>/task/<digits>", no leading slash.
-            let parts: Vec<&str> = s.split('/').collect();
-            if parts.len() == 3
-                && parts[0].chars().all(|c| c.is_ascii_digit())
-                && parts[1] == "task"
-                && parts[2].chars().all(|c| c.is_ascii_digit())
-            {
-                TestResult::Pass
-            } else {
-                TestResult::Fail("thread-self readlink shape wrong")
-            }
+    let read = |pid: CurrentPidFn, tid: CurrentTidFn| {
+        let hooks = [&CURRENT_PID_HOOK, &CURRENT_TID_HOOK];
+        let before = hooks.map(|hook| hook.load(Ordering::Acquire));
+        CURRENT_PID_HOOK.store(pid as usize, Ordering::Release);
+        CURRENT_TID_HOOK.store(tid as usize, Ordering::Release);
+        let mut buf = [0u8; 64];
+        let result = poll_once(ProcThreadSelf.read(0, &mut buf));
+        for (hook, before) in hooks.into_iter().zip(before) {
+            hook.store(before, Ordering::Release);
         }
-        Some(Ok(_)) => TestResult::Fail("thread-self readlink returned 0 bytes"),
-        Some(Err(_)) => TestResult::Fail("thread-self readlink returned error"),
-        None => TestResult::Fail("thread-self readlink future not ready"),
+        result.map(|read| read.map(|n| buf[..n].to_vec()))
+    };
+    match read(|| 7, || 9) {
+        Some(Ok(link)) if link == b"7/task/9" => {}
+        Some(Ok(_)) => return TestResult::Fail("thread-self readlink shape wrong"),
+        Some(Err(_)) => return TestResult::Fail("thread-self readlink returned error"),
+        None => return TestResult::Fail("thread-self readlink future not ready"),
+    }
+    match read(|| 0, || 0) {
+        Some(Err(FsError::NotFound)) => TestResult::Pass,
+        _ => TestResult::Fail("thread-self of no process points somewhere"),
     }
 }
 kernel_test_in!("filesystem/procfs", smoke_thread_self_readlink_shape);

@@ -2199,15 +2199,16 @@ const SHRINK_BATCH: u64 = 8;
 static DEFERRED: [[AtomicU64; MAX_SHRINKERS]; crate::frame::MAX_NUMA_NODES] =
     [const { [const { AtomicU64::new(0) }; MAX_SHRINKERS] }; crate::frame::MAX_NUMA_NODES];
 
-/// `do_shrink_slab`: a cache has `freeable` pages, and a pass is at `priority`. It asks for
-/// twice the part that it looks at of a list, and for its part of what `deferred` has from
-/// before, in batches. `scan` gives back up to so many pages and says how many. Returns how
-/// many that were.
-pub(crate) fn shrink_objects(
+/// `do_shrink_slab`: a cache has `freeable` objects, or pages of them, and a pass is at
+/// `priority`. It asks for twice the part that it looks at of a list, and for its part of what
+/// `deferred` has from before, by `batch` at a time. `scan` looks at so many, and says how many
+/// of them went, or `None` if it can do nothing now (`SHRINK_STOP`). Returns how many went.
+pub fn shrink_objects(
     freeable: u64,
+    batch: u64,
     deferred: &AtomicU64,
     priority: u32,
-    mut scan: impl FnMut(usize) -> usize,
+    mut scan: impl FnMut(usize) -> Option<usize>,
 ) -> u64 {
     if freeable == 0 {
         return 0;
@@ -2219,16 +2220,14 @@ pub(crate) fn shrink_objects(
     let mut left = (before >> priority).saturating_add(more).min(most);
     let mut scanned = 0;
     let mut freed = 0;
-    while left >= SHRINK_BATCH || left >= freeable {
-        let part = left.min(SHRINK_BATCH);
-        let gone = (scan(part as usize) as u64).min(part);
+    while left >= batch || left >= freeable {
+        let part = left.min(batch);
+        let Some(gone) = scan(part as usize) else {
+            break;
+        };
         left -= part;
         scanned += part;
-        freed += gone;
-        if gone == 0 {
-            // `SHRINK_STOP`: it is busy, or has only what is in use.
-            break;
-        }
+        freed += (gone as u64).min(part);
     }
     count_event(VmEvent::SlabsScanned, scanned);
     let rest = before.saturating_add(more).saturating_sub(scanned);
@@ -2236,9 +2235,9 @@ pub(crate) fn shrink_objects(
     freed
 }
 
-/// `shrink_slab` for all cgroups: put the pressure of a pass at `priority` for `ctx` on each
-/// shrinker but those of files' pages, as far as it has something of `node`. Returns the base
-/// pages that went.
+/// `shrink_slab` for the root, but for what knows cgroups: put the pressure of a pass at
+/// `priority` for `ctx` on each shrinker but those of files' pages, as far as it has something
+/// of `node`. Returns the base pages that went.
 ///
 /// One that a pass on another CPU asks just now is left out, and what it would have been asked
 /// for is deferred. Nothing is allocated, and no lock is held when a shrinker runs.
@@ -2261,8 +2260,9 @@ pub(crate) fn shrink_slab(ctx: &ReclaimCtx, node: usize, priority: u32) -> u64 {
             deferred.fetch_add(later, Ordering::Relaxed);
             continue;
         }
-        freed += shrink_objects(freeable, deferred, priority, |pages| {
-            (shrinker.scan)(&ctx.with_target(pages), pages)
+        freed += shrink_objects(freeable, SHRINK_BATCH, deferred, priority, |pages| {
+            // One that gives nothing is busy, or has only what is in use.
+            Some((shrinker.scan)(&ctx.with_target(pages), pages)).filter(|gone| *gone != 0)
         });
         release_scan_token(slot);
     }
@@ -2302,6 +2302,7 @@ pub fn drop_caches(what: u64) -> usize {
 /// Sleepable task context with no locks held: the shrinkers take their own
 /// locks and the slab release calls the buddy.
 pub fn drop_slab() -> usize {
+    crate::memcg::drop_objects();
     drop_all_that(|holds| holds != Holds::File).saturating_add(crate::slab::shrink())
 }
 
@@ -2992,20 +2993,17 @@ mod shrinker_tests {
 
     /// A cache gives twice the part that a pass looks at of a list, and what is less than a
     /// batch is asked for with the next pass. The last ones ask for all of it, however little
-    /// that is, and one that gives nothing is not asked again in the same pass.
+    /// that is, and one that can do nothing now is not asked again in the same pass, but for
+    /// all of it later.
     fn smoke_reclaim_shrinker_pressure_by_priority() -> TestResult {
         use super::{shrink_objects, AtomicU64, SHRINK_BATCH};
 
         let deferred = AtomicU64::new(0);
         let pass = |freeable, priority, gives: bool| {
             let mut calls = 0;
-            let freed = shrink_objects(freeable, &deferred, priority, |pages| {
+            let freed = shrink_objects(freeable, SHRINK_BATCH, &deferred, priority, |pages| {
                 calls += 1;
-                if gives {
-                    pages
-                } else {
-                    0
-                }
+                gives.then_some(pages)
             });
             (freed, calls, deferred.load(Ordering::Relaxed))
         };
@@ -3027,7 +3025,7 @@ mod shrinker_tests {
             return TestResult::Fail("the last pass does not ask a small cache for all it has");
         }
         deferred.store(0, Ordering::Relaxed);
-        if pass(LARGE, 12, false) != (0, 1, 128 - SHRINK_BATCH) {
+        if pass(LARGE, 12, false) != (0, 1, 128) {
             return TestResult::Fail("a cache that gives nothing is asked again and again");
         }
         TestResult::Pass

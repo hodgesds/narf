@@ -13,6 +13,7 @@ use super::*;
 /// same route, which then ends no sooner.
 pub(crate) fn learn_info_in(net_ns_id: u64, route: Route) -> bool {
     let limit = learned_limit(&route.iface);
+    let mut flags = 0;
     let known = {
         let routes = ROUTES.of_mut(net_ns_id);
         let mut tables = routes.lock();
@@ -44,6 +45,7 @@ pub(crate) fn learn_info_in(net_ns_id: u64, route: Route) -> bool {
             if g.inner_first().filter(same_kind).count() >= limit {
                 return false;
             }
+            flags = change::flags_of_new(g, &route);
             insert_sorted(g, NamespacedRoute::new(net_ns_id, route.clone(), true));
             tables.changed();
         }
@@ -53,7 +55,7 @@ pub(crate) fn learn_info_in(net_ns_id: u64, route: Route) -> bool {
         crate::ipv6::timer::arm_gc();
     }
     if !known {
-        tell(net_ns_id, RTM_NEWROUTE, route);
+        tell(net_ns_id, Told6::with_flags(RTM_NEWROUTE, flags), route);
     }
     true
 }

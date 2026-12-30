@@ -81,7 +81,6 @@ pub fn opt_stats(t: &Tcb, reported: Reported) -> TcpOptStats {
         .send_buf
         .unacked_head_seq
         .wrapping_add(t.send_buf.len() as u32);
-    let mss = t.cong.mss.max(1);
     let seen = super::traffic::of(t);
     TcpOptStats {
         busy_us: seen.waited_us[0],
@@ -100,14 +99,14 @@ pub fn opt_stats(t: &Tcb, reported: Reported) -> TcpOptStats {
         rehash: seen.rehash,
         total_retrans: u64::from(t.total_retrans),
         pacing_rate: t.pacing_rate,
-        snd_cwnd: t.cong.cwnd / mss,
+        snd_cwnd: t.cong.cwnd,
         reordering: t.rack.reordering,
         recur_retrans: t.rto_count.min(u32::from(u8::MAX)) as u8,
         snd_ssthresh: if t.cong.ssthresh == u32::MAX {
             // `TCP_INFINITE_SSTHRESH`.
             0x7fff_ffff
         } else {
-            t.cong.ssthresh / mss
+            t.cong.ssthresh
         },
         sndq_size: (write_seq.wrapping_sub(t.snd_una) as i32).max(0) as u32,
         ca_state: t.loss.ca_state as u8,

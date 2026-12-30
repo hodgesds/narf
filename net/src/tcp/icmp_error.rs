@@ -15,7 +15,7 @@ use super::ip_fields::is_request;
 use super::state_machine::TcpState;
 use crate::icmp_err::{tell_opening4, tell_opening6, ErrorRx, Quoted};
 use crate::pkt::{IPV4_HDR_LEN, IP_PROTO_TCP};
-use crate::pkt_ipv6::{Ipv6Header, IPV6_HDR_LEN};
+use crate::pkt_ipv6::Ipv6Header;
 
 /// What an error is worth to a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +117,9 @@ pub(super) fn next_hop_failed(net_ns_id: u64, id: u32, packet: &[u8]) {
             let Ok(header) = Ipv6Header::decode(packet) else {
                 return;
             };
+            let Some((_, transport, _)) = crate::ipv6::exthdrs::skip(packet) else {
+                return;
+            };
             tell_opening6(
                 id,
                 &Quoted {
@@ -126,7 +129,7 @@ pub(super) fn next_hop_failed(net_ns_id: u64, id: u32, packet: &[u8]) {
                     icmp_code: ADDR_UNREACH,
                     info: 0,
                     packet,
-                    transport: IPV6_HDR_LEN,
+                    transport,
                     protocol: IP_PROTO_TCP,
                     local: header.src_ip,
                     peer: header.dst_ip,

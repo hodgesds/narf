@@ -1074,17 +1074,19 @@ fn smoke_ktls_splice() -> TestResult {
         if call(Syscall::Write.raw(), a2(pw.0, mem.as_ptr() as u64, 1000)) != Some(1000) {
             return Err("pipe write failed");
         }
-        let splice = |fd_in: u64, fd_out: u64, len: u64| {
+        let splice_with = |fd_in: u64, fd_out: u64, len: u64, flags: u64| {
             call(
                 Syscall::Splice.raw(),
                 SyscallArgs {
                     arg0: fd_in,
                     arg2: fd_out,
                     arg4: len,
+                    arg5: flags,
                     ..Default::default()
                 },
             )
         };
+        let splice = |fd_in: u64, fd_out: u64, len: u64| splice_with(fd_in, fd_out, len, 0);
         if splice(pr.0, c.0, 1000) != Some(1000) {
             return Err("splice(pipe -> TLS) failed");
         }
@@ -1099,6 +1101,16 @@ fn smoke_ktls_splice() -> TestResult {
             || back != mem
         {
             return Err("the spliced data differs");
+        }
+        // With SPLICE_F_MORE the record stays open for the next call.
+        const SPLICE_F_MORE: u64 = 4;
+        if call(Syscall::Write.raw(), a2(pw.0, mem.as_ptr() as u64, 1000)) != Some(1000)
+            || splice_with(pr.0, c.0, 400, SPLICE_F_MORE) != Some(400)
+            || recv(&s, &mut back, MSG_DONTWAIT) != Some(EAGAIN)
+            || splice(pr.0, c.0, 600) != Some(600)
+            || recv(&s, &mut back, MSG_DONTWAIT) != Some(1000)
+        {
+            return Err("SPLICE_F_MORE did not keep the record open");
         }
         // A control record cannot be spliced; it stays for recvmsg.
         let _ = send_typed(&c, 100, b"test_read\0", 0);

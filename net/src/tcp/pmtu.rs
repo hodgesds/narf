@@ -54,15 +54,15 @@ pub(super) fn mtu_by(t: &Tcb, link: Option<u32>) -> Option<u32> {
 /// `net.ipv4.tcp_min_snd_mss`.
 const MIN_SND_MSS: u32 = 48;
 
-/// `tcp_mtu_to_mss`: what a segment of `t` holds where packets are at most `mtu`, options
-/// included.
+/// `tcp_mtu_to_mss`: what a segment of `t` holds where packets are at most `mtu`, the
+/// options of TCP included and the extension headers not.
 pub(super) fn mss_of(t: &Tcb, mtu: u32) -> u32 {
     let header = if t.is_ipv6 {
         IPV6_HDR_LEN
     } else {
         IPV4_HDR_LEN
     };
-    mtu.saturating_sub((header + TCP_HDR_MIN) as u32)
+    mtu.saturating_sub((header + TCP_HDR_MIN) as u32 + t.ext_headers.len())
         .max(MIN_SND_MSS)
 }
 
@@ -103,7 +103,7 @@ pub(super) fn refresh(t: &mut Tcb) {
     look(t);
     let mss = path_mss(t);
     if mss < t.cong.mss {
-        t.cong.scale_mss(mss);
+        t.cong.set_mss(mss);
     }
 }
 

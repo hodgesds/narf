@@ -125,13 +125,16 @@ pub(crate) fn sys_mlock(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    match as_ref.mlock_range_limited_interruptible(
-        VirtAddr::new(start),
-        len,
-        authority.limit_bytes,
-        authority.bypass_limit,
-        current_task_fatal_signal_pending,
-    ) {
+    let locked = with_shm_modify(&as_ref, start, start + len, || {
+        as_ref.mlock_range_limited_interruptible(
+            VirtAddr::new(start),
+            len,
+            authority.limit_bytes,
+            authority.bypass_limit,
+            current_task_fatal_signal_pending,
+        )
+    });
+    match locked {
         Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
         // Linux: EINVAL for malformed/range-overflow input, ENOMEM for a VMA
         // coverage hole, and EAGAIN when eager population cannot complete.

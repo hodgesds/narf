@@ -20,12 +20,17 @@ fn search_in_a_transfer() -> Result<(), &'static str> {
     if first >= largest {
         return Err("a connection that searches does not begin with small segments");
     }
-    transfer(c.client, c.server, &pattern(400_000, 77), BUDGET_BULK)?;
-    let (found, _) = sizes()?;
-    if largest - found >= INITIAL.probe_threshold.unsigned() {
-        return Err("the largest size that gets through was not found");
+    // Six steps halve what is between the two until it is below the threshold, each with a
+    // segment of its own that is acknowledged before the next one goes. In one long transfer
+    // the congestion window soon takes all that is left.
+    for _ in 0..16 {
+        transfer(c.client, c.server, &pattern(50_000, 77), BUDGET_BULK)?;
+        let (found, _) = sizes()?;
+        if largest - found < INITIAL.probe_threshold.unsigned() {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err("the largest size that gets through was not found")
 }
 
 /// `net.ipv4.tcp_mtu_probing` 2: a connection begins with segments of `tcp_base_mss` and

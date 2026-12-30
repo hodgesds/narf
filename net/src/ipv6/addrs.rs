@@ -1617,6 +1617,15 @@ pub fn is_local_in(net_ns_id: u64, addr: &[u8; 16]) -> bool {
         .any(|e| &e.addr.addr == addr && e.in_use())
 }
 
+/// `ipv6_chk_addr` with a device: an address that counts on its link alone has to be one of
+/// `iface`.
+pub(crate) fn is_local_for(net_ns_id: u64, iface: &str, addr: &[u8; 16]) -> bool {
+    match ipv6_addr_scope(addr) {
+        IFA_HOST | IFA_LINK => has_in_use(net_ns_id, iface, addr),
+        _ => is_local_in(net_ns_id, addr),
+    }
+}
+
 /// `ipv6_chk_home_addr`: whether `addr` is the home address of this host, a mobile node.
 pub(super) fn is_home_address(net_ns_id: u64, addr: &[u8; 16]) -> bool {
     let table = ADDRS.of(net_ns_id);

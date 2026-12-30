@@ -554,10 +554,10 @@ fn with_device(
     let (oif, onlink) = (Some(dev.name.as_str()), info.onlink);
     let iface: String = match info.gateway {
         Some(Gateway::V6(ip)) => {
-            next_hop::check6(net_ns_id, TABLE_MAIN, Some(ip), oif, onlink, msg)?
+            next_hop::check6(net_ns_id, TABLE_MAIN, Some(ip), None, oif, onlink, msg)?
         }
         None if info.family == AF_INET6 => {
-            next_hop::check6(net_ns_id, TABLE_MAIN, None, oif, onlink, msg)?
+            next_hop::check6(net_ns_id, TABLE_MAIN, None, None, oif, onlink, msg)?
         }
         gateway => {
             let universe = Scope::Universe;

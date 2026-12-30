@@ -126,14 +126,6 @@ fn install_console_signal_hook() {
     // The privileged tty ioctls test POSIX capabilities, which live in the
     // process tables rather than the filesystem layer.
     narf_filesystem::devfs_pty::install_pty_cap_hook(narf_userspace::handlers::pty_capable);
-    // AF_INET datagram sockets keep their port table in the userspace
-    // crate, so the UDP RX demux has to ask it before dropping a datagram
-    // no in-kernel socket claimed.
-    narf_net::udp_sock::install_user_deliver_hook(narf_userspace::socket::deliver_wire_datagram);
-    // ... and before it takes a path MTU from a Packet Too Big.
-    narf_net::ipv6_stack::install_udp6_socket_hook(narf_userspace::socket::udp6_socket_sends);
-    // ICMPv6 errors about their datagrams reach the same sockets.
-    narf_net::ipv6_stack::install_udp6_error_hook(narf_userspace::socket::deliver_udp6_icmp_error);
     // `/proc/<pid>/io` reads the per-task accounting, which lives with the
     // other per-task tables in the userspace crate.
     narf_filesystem::procfs::install_io_accounting_hook(
@@ -233,6 +225,11 @@ fn install_proc_ext_hooks() {
     narf_filesystem::sysfs::install_net_iflink_hook(|key| {
         let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
         Some(narf_net::netlink_route::link_ops::dev_get_iflink(&nic))
+    });
+    narf_filesystem::sysfs::install_net_link_sync_hook(|key| {
+        if let Some(nic) = narf_net::iface::snapshot_by_sysfs_key(key) {
+            narf_net::iface::linkwatch_sync_dev(&nic.name);
+        }
     });
     // /sys/bus/pci/devices/<PF>/sriov_numvfs: resolve the function
     // to its netdev (the driver_info bus_info match the snapshot

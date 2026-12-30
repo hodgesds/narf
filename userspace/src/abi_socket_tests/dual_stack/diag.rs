@@ -385,6 +385,25 @@ fn smoke_abi_sock_diag_tells_what_is_asked() -> TestResult {
         let mut told = attributes(&answer[0]);
         // INET_DIAG_MARK, for who may know it, and INET_DIAG_CGROUP_ID.
         told.retain(|(kind, _)| !matches!(kind, 15 | 21));
+        // `tcpi_last_data_sent`, `tcpi_last_data_recv` and `tcpi_last_ack_recv` count the
+        // milliseconds since, and grow from one question to the next.
+        for (kind, later) in &mut told {
+            if *kind != 2 {
+                continue;
+            }
+            for at in [44, 52, 56] {
+                let ago = |info: &[u8]| {
+                    let field = <[u8; 4]>::try_from(info.get(at..at + 4)?).ok()?;
+                    Some(u32::from_ne_bytes(field))
+                };
+                if ago(later) < ago(&info) {
+                    return Err("less time has passed at the later question");
+                }
+                if let Some(field) = later.get_mut(at..at + 4) {
+                    field.copy_from_slice(&info[at..at + 4]);
+                }
+            }
+        }
         let expected = [
             // SEND_SHUTDOWN.
             (8, Vec::from([2])),

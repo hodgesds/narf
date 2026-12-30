@@ -11888,7 +11888,14 @@ fn smoke_node_of_a_frame_without_a_wait() -> narf_kernel_test::TestResult {
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_node_of_a_frame_without_a_wait);
 
 fn smoke_boot_ranges_can_grow_under_their_lock() -> narf_kernel_test::TestResult {
-    crate::tcb_arena::grows_under(|| (BOOT_MEMORY_RANGES.lock(), BOOT_KNOWN_RAM.lock()))
+    // One lock at a time, as in the kernel: of two guards the first one to go
+    // would turn interrupts on with the other lock still held.
+    match crate::tcb_arena::grows_under(|| BOOT_MEMORY_RANGES.lock()) {
+        narf_kernel_test::TestResult::Pass => {
+            crate::tcb_arena::grows_under(|| BOOT_KNOWN_RAM.lock())
+        }
+        other => other,
+    }
 }
 narf_kernel_test::kernel_test_in!(
     "memory/tcb_arena",

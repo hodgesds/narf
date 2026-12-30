@@ -1101,6 +1101,7 @@ fn lower_events(lower: &Lower, dev: &TcbArc<MacsecDev>) -> core::result::Result<
         return Err("NETDEV_UP did not stack the lower device's carrier");
     }
     crate::iface::set_link_metadata(&lower.name, false, None, None);
+    crate::iface::linkwatch_run_queue();
     if snap(&dev.name)?.carrier {
         return Err("carrier loss not stacked");
     }

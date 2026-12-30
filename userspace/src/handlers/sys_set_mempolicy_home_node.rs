@@ -36,11 +36,17 @@ pub(crate) fn sys_set_mempolicy_home_node(ctx: &mut dyn TrapContext) {
     let scope = mbind_scope();
     let start = a.arg0;
     let home_node = a.arg2 as u32;
-    let (errno, shared) = in_vma_transaction(current_address_space().as_deref(), || {
+    let space = current_address_space();
+    // `mbind_range` cuts the first and last mapping, which counts for a System V segment.
+    let modify = (space.as_deref()).and_then(|space| ShmModify::begin(space, start, end));
+    let (errno, shared) = in_vma_transaction(space.as_deref(), || {
         let mut changed = alloc::vec::Vec::new();
         let errno = set_home_node(scope, start, end, home_node, &mut changed);
         (errno, changed_files(scope, &changed))
     });
+    if let Some((space, modify)) = space.as_deref().zip(modify) {
+        modify.finish(space);
+    }
     // `mbind_range` also hands the changed policy to `vm_ops->set_policy`,
     // which can run out of memory. With the transaction let go, as in `mbind`.
     let done = shared.map(|shared| {

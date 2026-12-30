@@ -293,7 +293,10 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         };
         let plan = retired
             .and_then(|retired| {
-                shm_prepare_attachment(as_key, object, 0, (base, reserve_len), lpid, retired)
+                // `alloc_file_clone`: a file of its own for each attachment.
+                let file = SHM_NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+                let place = (base, reserve_len);
+                shm_prepare_attachment(as_key, object, (file, 0), place, lpid, retired)
             })
             .map_err(|_| narf_memory::AddressSpaceError::AllocationFailed)?;
         let id = as_ref.identity();

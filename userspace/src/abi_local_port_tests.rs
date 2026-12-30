@@ -65,7 +65,7 @@ fn sysctl_write(fd: u64, value: &str) -> Result<(), &'static str> {
 }
 
 /// Run `body` with the sysctl `key` set to `value`, and put the old value
-/// back, which `body` may no longer have the right to.
+/// back as root, which the task may not be any more after `body`.
 fn with_sysctl(
     key: &str,
     value: &str,
@@ -75,6 +75,9 @@ fn with_sysctl(
     let restore = sysctl_open(key)?;
     sysctl_write(sysctl_open(key)?, value)?;
     let result = body();
+    // `proc_sys_call_handler` asks who writes, not who has opened the file.
+    crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
+    crate::handlers::__test_set_all_ids(FAKE_TASK, 0, 0);
     sysctl_write(restore, &before)?;
     result
 }

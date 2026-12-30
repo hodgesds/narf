@@ -54,11 +54,11 @@ use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 use super::addrs::AddrScope;
 use super::exception::ExceptionTable;
 use crate::fib_rules::{FibRule, RuleSet, Shown};
-use crate::netlink_route::{RTM_DELROUTE, RTM_NEWROUTE, RTN_UNICAST};
+use crate::netlink_route::{Told6, NLM_F_REPLACE, RTM_DELROUTE, RTM_NEWROUTE, RTN_UNICAST};
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
-use crate::route::metrics::Held;
+use crate::route::metrics::{Held, Metric, Metrics};
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
 use crate::tcb_map::TcbMap;
 
@@ -70,18 +70,18 @@ mod query;
 
 pub use change::Flow6;
 pub(crate) use change::{
-    add_own_in, delete_in, device_of_in, gateway_device_in, groups_from, insert_share_in,
-    own_prefix_route_in, Group, RouteKey, Share,
+    add_own_in, device_of_in, forget_source_in, gateway_device_in, groups_from, insert_share_in,
+    own_prefix_route_in, siblings_of_in, take_in, Added, Group, RouteKey, Share,
 };
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) use change::{insert_in, list_groups_in};
+pub(crate) use change::{delete_in, insert_in, list_groups_in};
 pub(crate) use info::learn_info_in;
 pub(crate) use object::{
     any_through, forget_objects, insert_via_in, objects_changed, take_objects, take_through_in,
     tell_gone,
 };
-pub use query::{hop_limit_in, packet_metrics_in};
-pub(crate) use query::{metrics_in, taken_in};
+pub use query::{hop_limit_in, packet_metrics_in, source_in};
+pub(crate) use query::{metrics_in, preferred_source_in, taken_in};
 
 /// Next-hop classification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +170,8 @@ struct NamespacedRoute {
     linkdown: bool,
     /// `fib6_metrics`.
     metrics: Held,
+    /// `fib6_prefsrc`: the source of its packets where their sender names none.
+    prefsrc: Option<[u8; 16]>,
     /// The object that has the next hops (`f6i->nh`): `route` has then no device and
     /// no gateway.
     nh: Option<TcbArc<crate::nexthop::Nexthop>>,
@@ -196,6 +198,7 @@ impl NamespacedRoute {
             dead: false,
             linkdown: false,
             metrics: Held::default(),
+            prefsrc: None,
             nh: None,
             added: 0,
             _memory: ObjMemory::default(),
@@ -434,6 +437,9 @@ pub(crate) fn changes_in(net_ns_id: u64) -> u64 {
 pub(crate) fn cache_flush(net_ns_id: u64) {
     ROUTES.of(net_ns_id).lock().changed();
 }
+/// Whether a route has ever preferred a source: until then none is looked for.
+static SOURCED: AtomicBool = AtomicBool::new(false);
+
 /// Whether some route's gateway may be silent: an answer looks for its routes
 /// only then.
 static SILENT: AtomicBool = AtomicBool::new(false);
@@ -600,6 +606,7 @@ fn learned_limit(iface: &str) -> usize {
 pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
     let limit = learned_limit(&route.iface);
     let replaced;
+    let flags;
     {
         let routes = ROUTES.of_mut(net_ns_id);
         let mut tables = routes.lock();
@@ -623,7 +630,8 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
             }
             drop(tables);
             if old != route.pref {
-                tell(net_ns_id, RTM_NEWROUTE, route);
+                let told = Told6::with_flags(RTM_NEWROUTE, NLM_F_REPLACE);
+                tell(net_ns_id, told, route);
             }
             return true;
         }
@@ -645,21 +653,22 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
         if held >= limit {
             return false;
         }
+        flags = change::flags_of_new(g, &route);
         insert_sorted(g, NamespacedRoute::new(net_ns_id, route.clone(), true));
         tables.changed();
     }
     if let Some(replaced) = replaced {
-        tell(net_ns_id, RTM_DELROUTE, replaced);
+        tell(net_ns_id, Told6::of(RTM_DELROUTE), replaced);
     }
-    tell(net_ns_id, RTM_NEWROUTE, route);
+    tell(net_ns_id, Told6::with_flags(RTM_NEWROUTE, flags), route);
     super::timer::arm_gc();
     true
 }
 
 /// `inet6_rt_notify` for a route that a router advertised.
-fn tell(net_ns_id: u64, msg_type: u16, route: Route) {
+fn tell(net_ns_id: u64, told: Told6, route: Route) {
     let group = Group::of_one(TABLE_MAIN, RTN_UNICAST, route);
-    crate::netlink_route::rtmsg_routes6(net_ns_id, msg_type, &[group]);
+    crate::netlink_route::rtmsg_routes6(net_ns_id, told, &[group]);
 }
 
 /// The neighbours `failed` did not answer. A route through one is used only
@@ -749,7 +758,8 @@ fn ask_silent_routers(_: WorkRef) {
 /// `rt6_clean_tohost`: the neighbour `addr` is a router no longer. The default
 /// route it advertised ends, and so does every redirect to it as a router.
 pub(crate) fn clean_tohost_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
-    forget_learned_in(net_ns_id, &[0; 16], 0, iface, Some(*addr));
+    let told = Told6::of(RTM_DELROUTE);
+    forget_learned_in(net_ns_id, &[0; 16], 0, iface, Some(*addr), told);
     forget_redirects(|ns, dst, r| {
         ns == net_ns_id && r.iface == iface && &r.target == addr && dst != addr
     });
@@ -791,19 +801,21 @@ pub(crate) fn purge_learned_in(net_ns_id: u64, listens: impl Fn(&str) -> bool) {
         gone
     };
     for route in gone {
-        tell(net_ns_id, RTM_DELROUTE, route);
+        tell(net_ns_id, Told6::of(RTM_DELROUTE), route);
     }
     forget_orphaned_redirects();
 }
 
 /// Remove the route [`learn_in`] installed, and what its router redirected:
-/// its router or prefix was advertised with a lifetime of 0.
+/// its router or prefix was advertised with a lifetime of 0 ([`Told6::withdrawn`]), or its
+/// router is none any more. The listeners hear what `told` says.
 pub(crate) fn forget_learned_in(
     net_ns_id: u64,
     prefix: &[u8; 16],
     prefix_len: u8,
     iface: &str,
     gateway: Option<[u8; 16]>,
+    told: Told6,
 ) {
     let is_it = |r: &NamespacedRoute| r.is_learned(net_ns_id, prefix, prefix_len, iface, gateway);
     let gone = {
@@ -820,7 +832,7 @@ pub(crate) fn forget_learned_in(
         gone
     };
     if let Some(gone) = gone {
-        tell(net_ns_id, RTM_DELROUTE, gone);
+        tell(net_ns_id, told, gone);
     }
     forget_orphaned_redirects();
 }
@@ -1010,7 +1022,8 @@ pub fn age_tick(now_ns: u64) -> bool {
     });
     forget_orphaned_redirects();
     for (net_ns_id, group) in &gone {
-        crate::netlink_route::rtmsg_routes6(*net_ns_id, RTM_DELROUTE, core::slice::from_ref(group));
+        let group = core::slice::from_ref(group);
+        crate::netlink_route::rtmsg_routes6(*net_ns_id, Told6::expired(), group);
     }
     left
 }
@@ -1541,10 +1554,17 @@ fn forget_orphaned_redirects() {
     forget_redirects(|ns, _, r| place(ns, &r.iface, &r.router).is_some_and(|at| !has_route[at]));
 }
 
-/// A destination that a route does not treat like the others, as a route of its
-/// own (`RTF_CACHE`), with its path MTU if that is known, and the number of its
-/// table.
-type Exception = (u32, Route, Option<u32>);
+/// A destination that a route does not treat like the others (`RTF_CACHE`).
+pub(crate) struct Exception {
+    /// The number of its route's table.
+    pub(crate) table: u32,
+    /// As a route of its own.
+    pub(crate) route: Route,
+    /// Those of its route (`ip6_rt_copy_init`), with its path MTU if that is known.
+    pub(crate) metrics: Metrics,
+    /// The source that its route prefers.
+    pub(crate) prefsrc: Option<[u8; 16]>,
+}
 
 /// `rt6_nh_dump_exceptions`: the next few destinations of `net_ns_id` behind
 /// `last`, or the first ones, each with its exceptions, which may be none. No
@@ -1618,7 +1638,10 @@ impl Tables {
                 let mut up = routes.longest(key(dst));
                 while let Some(node) = up {
                     let mut held = routes.items(node).iter();
-                    let route = held.find_map(|r| r.through(&redirect.iface, &redirect.router));
+                    let route = held.find_map(|r| {
+                        let route = r.through(&redirect.iface, &redirect.router)?;
+                        Some((route, r.metrics.get(), r.prefsrc))
+                    });
                     if route.is_some() {
                         return route;
                     }
@@ -1629,26 +1652,40 @@ impl Tables {
             let from = self
                 .all()
                 .find_map(|(id, table)| Some((id, of_router(table)?)));
-            if let Some((id, from)) = from {
+            if let Some((table, (from, metrics, prefsrc))) = from {
                 let gateway = (redirect.target != *dst).then_some(redirect.target);
-                found.push((from.gateway, (id, cached(&from, gateway, 0), None)));
+                let exception = Exception {
+                    table,
+                    route: cached(&from, gateway, 0),
+                    metrics,
+                    prefsrc,
+                };
+                found.push((from.gateway, exception));
             }
         }
         if let Some((mtu, expires_ns)) = mtu {
             let flow = Flow6::default();
             let place = self.lookup(net_ns_id, dst, Oif::Any, &flow, ask);
             if let Some(Ok((id, node, at))) = place {
-                let route = self.table(id).map(|table| &table.items(node)[at]);
-                if let Some(from) = route.and_then(|r| r.taken(dst, Oif::Any, &flow)) {
-                    let same = found.iter_mut().find(|(router, (_, route, _))| {
-                        *router == from.gateway && route.iface == from.iface
+                let whole = self.table(id).map(|table| &table.items(node)[at]);
+                let from = whole.and_then(|r| Some((r, r.taken(dst, Oif::Any, &flow)?)));
+                if let Some((whole, from)) = from {
+                    let same = found.iter_mut().find(|(router, exception)| {
+                        *router == from.gateway && exception.route.iface == from.iface
                     });
-                    if let Some((_, (_, route, known))) = same {
-                        route.valid_deadline_ns = expires_ns;
-                        *known = Some(mtu);
+                    if let Some((_, exception)) = same {
+                        exception.route.valid_deadline_ns = expires_ns;
+                        exception.metrics.set(Metric::Mtu, mtu);
                     } else {
-                        let route = cached(&from, from.gateway, expires_ns);
-                        found.push((from.gateway, (id, route, Some(mtu))));
+                        let mut metrics = whole.metrics.get();
+                        metrics.set(Metric::Mtu, mtu);
+                        let exception = Exception {
+                            table: id,
+                            route: cached(&from, from.gateway, expires_ns),
+                            metrics,
+                            prefsrc: whole.prefsrc,
+                        };
+                        found.push((from.gateway, exception));
                     }
                 }
             }
@@ -1697,7 +1734,7 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     // `fib6_clean_all_skip_notify`.
     if !net6::is_on(net_ns_id, NetKey::RouteSkipNotifyOnDevDown) {
         let gone: Vec<Group> = gone.into_iter().collect();
-        crate::netlink_route::rtmsg_routes6(net_ns_id, RTM_DELROUTE, &gone);
+        crate::netlink_route::rtmsg_routes6(net_ns_id, Told6::of(RTM_DELROUTE), &gone);
     }
 }
 

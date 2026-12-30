@@ -588,7 +588,8 @@ impl WriteSync {
 /// `sync` is `generic_write_sync`: a write through a description opened
 /// `O_DSYNC`/`O_SYNC`, or made with `RWF_DSYNC`/`RWF_SYNC`, returns once the
 /// bytes it wrote are on stable storage (`vfs_fsync_range(file, pos - count,
-/// pos - 1, datasync)`). A failed sync is the write's result.
+/// pos - 1, datasync)`). A failed sync is the write's result. `nonblocking` is `O_NONBLOCK` of
+/// the description, for the few files that look at it.
 ///
 /// Anything but stored file data ([`stores_file_data`]) is not waited for
 /// killably. `hold` is let go of once the write is over.
@@ -599,6 +600,7 @@ pub(crate) fn write(
     offset: u64,
     payload: &mut Vec<u8>,
     sync: WriteSync,
+    nonblocking: bool,
 ) -> Waited<usize> {
     let bytes = core::mem::take(payload);
     let file = ops.clone();
@@ -610,6 +612,7 @@ pub(crate) fn write(
             narf_filesystem::WriteOptions {
                 sync_data: sync == WriteSync::Data,
                 sync_full: sync == WriteSync::Full,
+                nonblocking,
             },
         )
         .await;

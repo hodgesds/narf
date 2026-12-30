@@ -314,6 +314,7 @@ mod tests {
                 t.retx_queue.push_back(OutSeg {
                     seq: t.snd_una.wrapping_add(100 * nr as u32),
                     len: 100,
+                    segs: 1,
                     seglen: 100,
                     sent_at_cycles: now_cycles(),
                     spread_cycles: 0,

@@ -980,7 +980,7 @@ kernel_test_in!("net/ipv6_e2e", smoke_v6_neigh_stale_delay_probe);
 // ipv6_stack::rx_frame. The stack must:
 //  (a) deliver the request to the icmp6_sock queue (type 128),
 //  (b) When we inject an Echo Reply (type 129) with matching id+seq,
-//      icmp6_sock::next_msg returns the reply.
+//      icmp6_sock::next_msg returns the reply behind it.
 //
 // Linux ref: `ndisc.c` / `icmp6.c icmp6_echo_reply()` → socket delivery.
 
@@ -1000,7 +1000,7 @@ fn smoke_v6_ping6_echo_loopback() -> TestResult {
     let echo_seq: u16 = 1;
     let payload = b"narf-v6";
 
-    // Open a socket to receive Echo Replies.
+    // Open a socket to receive the messages.
     let sock_id = icmp6_sock::open(echo_id);
 
     // Build an Echo Request body.
@@ -1032,33 +1032,31 @@ fn smoke_v6_ping6_echo_loopback() -> TestResult {
     );
     ipv6_stack::rx_frame(IFACE, &reply_frame[ETH_HDR_LEN..]);
 
-    // The socket should have the Echo Reply.
-    let msg = match icmp6_sock::next_msg(sock_id) {
-        Some(m) => m,
-        None => {
-            icmp6_sock::close(sock_id);
-            return TestResult::Fail("no ICMPv6 msg in socket queue after Echo Reply injection");
-        }
-    };
-
+    // A raw socket without ICMP6_FILTER has the request too, and before any
+    // reply (`raw6_local_deliver`): the stack's own, if it came back here,
+    // and the one from above.
+    let heard: Vec<_> = core::iter::from_fn(|| icmp6_sock::next_msg(sock_id)).collect();
     icmp6_sock::close(sock_id);
 
-    use crate::pkt_ipv6::ICMPV6_ECHO_REPLY;
-    if msg.typ != ICMPV6_ECHO_REPLY {
+    use crate::pkt_ipv6::{ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST};
+    let Some((request, replies)) = heard.split_first() else {
+        return TestResult::Fail("no ICMPv6 msg in socket queue after the injections");
+    };
+    if request.typ != ICMPV6_ECHO_REQUEST {
+        return TestResult::Fail("the first message is not the Echo Request (128)");
+    }
+    if replies.is_empty() || replies.iter().any(|msg| msg.typ != ICMPV6_ECHO_REPLY) {
         return TestResult::Fail("socket received wrong ICMPv6 type (expected 129 Echo Reply)");
     }
 
     // Verify id and seq in the body (bytes 4..8).
-    if msg.body.len() < 8 {
-        return TestResult::Fail("Echo Reply body too short");
-    }
-    let rx_id = u16::from_be_bytes([msg.body[4], msg.body[5]]);
-    let rx_seq = u16::from_be_bytes([msg.body[6], msg.body[7]]);
-    if rx_id != echo_id {
-        return TestResult::Fail("Echo Reply id mismatch");
-    }
-    if rx_seq != echo_seq {
-        return TestResult::Fail("Echo Reply seq mismatch");
+    for msg in &heard {
+        if msg.body.get(4..6) != Some(&echo_id.to_be_bytes()[..]) {
+            return TestResult::Fail("Echo id mismatch");
+        }
+        if msg.body.get(6..8) != Some(&echo_seq.to_be_bytes()[..]) {
+            return TestResult::Fail("Echo seq mismatch");
+        }
     }
 
     TestResult::Pass
@@ -2603,8 +2601,11 @@ kernel_test_in!("net/ipv6_e2e", smoke_v6_dispatch_l3_routes_ipv6_echo);
 // The destination-ownership gate in the IPv6 arm (#2036): an Echo
 // Request addressed to an address this node does not own must go
 // unanswered — and must not even reach `rx_frame` (nothing queued
-// pending resolution). Mirrors the IPv4 precedent
-// `smoke_icmp_echo_foreign_destination_not_answered` in e2e_tests.rs.
+// pending resolution). Without a route to that address its sender
+// hears so (`ip6_pkt_discard`: ICMPV6_NOROUTE); with one, a host that
+// is no router drops the request (`ip6_forward`). Mirrors the IPv4
+// precedent `smoke_icmp_echo_foreign_destination_not_answered` in
+// e2e_tests.rs.
 
 fn smoke_v6_dispatch_l3_drops_foreign_unicast_echo() -> TestResult {
     const IFACE: &str = "v6e2e-29";
@@ -2617,18 +2618,37 @@ fn smoke_v6_dispatch_l3_drops_foreign_unicast_echo() -> TestResult {
     ];
 
     reset_v6(IFACE, MAC);
+    narf_lib::sysctl::ipv6::__reset_for_test();
     let ll = addrs::link_local_from_mac(MAC);
     slaac::link_local(IFACE, MAC, 0);
     slaac::dad_passed(IFACE, &ll);
     seed_peer(IFACE, PEER_IP, PEER_MAC);
+    let _ = drain_v6();
 
     let req_body = crate::ipv6::icmp6_sock::build_echo_request(0xBEEF, 7, b"narf-v6");
-    let mut frame = build_icmpv6_frame(PEER_MAC, MAC, PEER_IP, FOREIGN_IP, &req_body);
-    crate::tcp_stack::rx_handler(IFACE, &mut frame);
+    let request = build_icmpv6_frame(PEER_MAC, MAC, PEER_IP, FOREIGN_IP, &req_body);
+    crate::tcp_stack::rx_handler(IFACE, &mut request.clone());
 
     let frames = drain_v6();
-    if !frames.is_empty() {
-        return TestResult::Fail("echo request for a foreign address was answered");
+    let no_route = |frame: &Vec<u8>| {
+        decode_v6_frame(frame).is_some_and(|(dst_mac, _, ip, body)| {
+            dst_mac == PEER_MAC
+                && ip.dst_ip == PEER_IP
+                && ip.next_header == NEXT_HEADER_ICMPV6
+                // Destination Unreachable, no route to destination.
+                && body[..2] == [1, 0]
+                && body.get(8..) == Some(&request[ETH_HDR_LEN..])
+        })
+    };
+    if !matches!(frames.as_slice(), [error] if no_route(error)) {
+        return TestResult::Fail("want one ICMPV6_NOROUTE about an echo request for elsewhere");
+    }
+    let mut prefix = FOREIGN_IP;
+    prefix[8..].fill(0);
+    add_onlink_route(IFACE, prefix);
+    crate::tcp_stack::rx_handler(IFACE, &mut request.clone());
+    if !drain_v6().is_empty() {
+        return TestResult::Fail("a host that is no router handled a packet for elsewhere");
     }
     if ipv6_stack::__pending_icmp6_test_count(0) != 0 {
         return TestResult::Fail("foreign echo request left a queued reply pending resolution");
@@ -3341,6 +3361,9 @@ fn smoke_v6_tcp_long_frames() -> TestResult {
     let run = |offloads| -> Result<Vec<usize>, &'static str> {
         iface::set_offloads(hosts.iface, offloads);
         let id = tcp6_connection(&hosts)?;
+        // As over a short way, however long the handshake took here: the frames are
+        // as long as the device takes them (`tcp_tso_autosize`).
+        tcp::__with_tcb_mut(id, |t| t.rtt.min_rtt_ns = 0);
         let sent = tcp::send(id, &[0x5a; 5000]);
         let lengths = tcp6_segments(&drain_v6()).iter().map(|s| s.1).collect();
         tcp::remove_tcb(id);
@@ -3358,6 +3381,7 @@ fn smoke_v6_tcp_long_frames() -> TestResult {
     let v6 = crate::OffloadCapabilities {
         tx_checksum: true,
         max_tso6_bytes: 65_549,
+        tso6_apart: true,
         ..Default::default()
     };
     match (run(v4), run(v6)) {
@@ -3405,7 +3429,7 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
         if !segments(&drain_v6()).is_empty() || ipv6_stack::path_mtus_held_in(0) != 0 {
             return Err("a message that is not to be believed set the path MTU");
         }
-        let window = tcp::__with_tcb(id, |t| t.cong.cwnd / t.cong.mss).unwrap_or(0);
+        let window = tcp::__with_tcb(id, |t| t.cong.cwnd).unwrap_or(0);
         hosts.too_big(1300, &sent[0][ETH_HDR_LEN..]);
         let again = segments(&drain_v6());
         if again != [(first, 1240), (first.wrapping_add(1240), 760)] {
@@ -3419,7 +3443,7 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
                 t.loss.ca_state,
                 t.rto_count,
                 t.loss.undo_marker,
-                t.cong.cwnd / t.cong.mss,
+                t.cong.cwnd,
                 t.snd_nxt.wrapping_sub(first),
             )
         });
@@ -3504,9 +3528,10 @@ fn smoke_v6_large_echo_follows_the_path_mtu() -> TestResult {
 }
 kernel_test_in!("net/ipv6_e2e", smoke_v6_large_echo_follows_the_path_mtu);
 
-/// A large echo reply goes where the request says and repeats what it says, so
-/// a Packet Too Big about it does not show that this host sent anything.
-fn smoke_v6_large_echo_reply_teaches_no_path_mtu() -> TestResult {
+/// `icmpv6_err`: a Packet Too Big about any ICMPv6 message sets the path MTU of its
+/// destination, one about an echo reply too. The next large reply goes there in
+/// fragments that fit.
+fn smoke_v6_large_echo_reply_follows_the_path_mtu() -> TestResult {
     let hosts = Routed::new("v6e2e-pmtu-rep");
     let mut request = crate::ipv6::icmp6_sock::build_echo_request(0x78, 1, &[0x5a; 1400]);
     let sum = pseudo_checksum(hosts.remote, hosts.local, NEXT_HEADER_ICMPV6, &request);
@@ -3534,14 +3559,25 @@ fn smoke_v6_large_echo_reply_teaches_no_path_mtu() -> TestResult {
         return TestResult::Fail("the answer is no echo reply of the same size");
     }
     hosts.too_big(1300, &reply[ETH_HDR_LEN..]);
-    if ipv6_stack::path_mtus_held_in(0) != 0 {
-        return TestResult::Fail("a message about an echo reply set the path MTU");
+    if ipv6_stack::path_mtu_to(0, &hosts.remote).map(|(mtu, _)| mtu) != Some(1300) {
+        return TestResult::Fail("a message about an echo reply did not set the path MTU");
+    }
+    let _ = drain_v6();
+    ipv6_stack::rx_frame(hosts.iface, &packet);
+    let fragments = drain_v6();
+    let fits = |frame: &Vec<u8>| {
+        frame.len() <= ETH_HDR_LEN + 1300
+            && decode_v6_frame(frame)
+                .is_some_and(|(_, _, ip, _)| ip.next_header == NEXT_HEADER_FRAGMENT)
+    };
+    if fragments.len() != 2 || !fragments.iter().all(fits) {
+        return TestResult::Fail("the next echo reply is not in two fragments that fit the path");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "net/ipv6_e2e",
-    smoke_v6_large_echo_reply_teaches_no_path_mtu
+    smoke_v6_large_echo_reply_follows_the_path_mtu
 );
 
 /// NetworkManager sets a managed device's `accept_ra` to 0 and handles RAs

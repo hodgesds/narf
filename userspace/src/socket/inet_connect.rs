@@ -240,13 +240,21 @@ impl SocketFile {
         }
         let ns = self.net_ns_id();
         let to = SocketAddr::from((ip, port));
+        // `fl6_update_dst`: with a routing header the first node is what it is routed to.
+        let headers = self.options.lock().ext.ipv6_headers.clone();
+        let first_hop = headers
+            .as_ref()
+            .map_or(ip, |headers| headers.first_hop(&ip));
         // As for IPv4, only a connection to an address of this host looks for a
         // listener here, so that a wildcard `[::]` one never takes a connection
         // to a remote destination.
-        if let Some(dev) = self.inet6_local_device(&ip, oif) {
+        if let Some(dev) = self.inet6_local_device(&first_hop, oif) {
             // `ip6_dst_lookup_tail`: an IPv4 source reaches no IPv6 address.
             if bound_to_ipv4 {
                 return SocketOpResult::Err(SockError::AfNoSupport);
+            }
+            if first_hop != ip && self.inet6_local_device(&ip, oif).is_none() {
+                return self.tcp_connect_past_lo(to, first_hop);
             }
             // As for IPv4.
             let (from, claimed) = match self.tcp_loopback_source(to) {
@@ -272,10 +280,36 @@ impl SocketFile {
             ..self.tcp_connect_options(bound)
         };
         self.forget_error();
-        match tcp_stack::connect6_start_in(ns, ip, port, options) {
+        match tcp_stack::connect6_start_with(ns, ip, port, options, headers.as_deref()) {
             Ok(tcb_id) => self.inet_connect_begun(tcb_id, self.wired_to(tcb_id, to)),
             Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
         }
+    }
+
+    /// `ipv6_rthdr_rcv`: a connect to `to` whose routing header names `first_hop`, an
+    /// address of this host, first. This host does not send on what came through `lo`, so
+    /// that nobody hears the SYN.
+    fn tcp_connect_past_lo(
+        self: &TcbArc<Self>,
+        to: SocketAddr,
+        first_hop: [u8; 16],
+    ) -> SocketOpResult {
+        self.forget_error();
+        let through = SocketAddr::from((first_hop, to.port()));
+        let (from, claimed) = match self.tcp_loopback_source(through) {
+            Ok(source) => source,
+            Err(e) => return SocketOpResult::Err(e),
+        };
+        let options = self.tcp_unheard_options();
+        let begun = match tcp_stack::connect_unheard_in(self.net_ns_id(), from, to, options) {
+            Ok(tcb_id) => self.inet_connect_begun(tcb_id, self.wired_to(tcb_id, to)),
+            Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
+        };
+        if claimed {
+            // The connection has it now, if there is one.
+            self.tcp_unclaim_port(from.port());
+        }
+        begun
     }
 
     /// What the connection of this socket, which is `bound`, is opened by.
@@ -305,7 +339,8 @@ impl SocketFile {
     /// listens: a reset, if the netfilter hooks let it.
     fn tcp_refused(self: &TcbArc<Self>, to: SocketAddr) -> SocketOpResult {
         self.forget_error();
-        if tcp_stack::loopback_is_hooked(self.net_ns_id(), to.ip()) {
+        let has_headers = to.is_ipv6() && self.options.lock().sticky_headers_len() != 0;
+        if has_headers || tcp_stack::loopback_is_hooked(self.net_ns_id(), to.ip()) {
             let (from, claimed) = match self.tcp_loopback_source(to) {
                 Ok(source) => source,
                 Err(e) => return SocketOpResult::Err(e),
@@ -418,7 +453,7 @@ impl SocketFile {
         child.inherit_cgroup(self);
         let (syn, mark) = {
             let client = client.options.lock();
-            (client.ip_fields(), client.ext.mark)
+            (client.own_headers(), client.ext.mark)
         };
         let mut options = self.options.lock().of_accepted();
         // `inet_request_mark`.
@@ -431,7 +466,12 @@ impl SocketFile {
         // `net.ipv4.tcp_reflect_tos`.
         let v6 = to.is_ipv6();
         let fields = options.ip_fields();
-        let fields = fields.of_child(self.net_ns_id(), v6, if v6 { syn.tclass } else { syn.tos });
+        let syn_tos = if v6 { syn.ip.tclass } else { syn.ip.tos };
+        let fields = fields.of_child(self.net_ns_id(), v6, syn_tos);
+        if !v6 {
+            // `tcp_v6_mapped_child_init`.
+            options.ext.ipv6_headers = None;
+        }
         *child.packets_within_host.lock() = Some(pkt_options::of_accepted(
             self.net_ns_id(),
             &syn,

@@ -166,6 +166,7 @@ fn enqueue6(target: &SocketFile, mut pkt: DgramPacket6) {
         };
         pkt.payload.truncate(kept);
     }
+    target.udp_save_rxhash();
     let rcvbuf = target.options.lock().rcvbuf as usize;
     pkt.dropcount = target.dropcount();
     let mut state = target.state.lock();
@@ -356,8 +357,8 @@ pub(super) fn select_source_v6(
         }
         iface
     };
-    let src = narf_net::ipv6::addrs::source_preferring(ns, &iface, &dst, sent.prefs)
-        .ok_or(SockError::NetUnreach)?;
+    let src =
+        narf_net::ipv6::route::source_in(ns, &dst, &iface, sent).ok_or(SockError::NetUnreach)?;
     let src_scope =
         if narf_net::ipv6::addrs::scope_of(&src) == narf_net::ipv6::addrs::AddrScope::LinkLocal {
             narf_net::iface::ifindex_of(&iface).unwrap_or(0)
@@ -1692,7 +1693,6 @@ pub(super) fn deliver_wire(
         TcbChunks::from_iter(lookup6(&arrival, Some((meta, payload))))
     };
     for target in &targets {
-        target.udp_save_rxhash();
         enqueue6(
             target,
             DgramPacket6 {

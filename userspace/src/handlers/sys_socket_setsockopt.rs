@@ -64,6 +64,9 @@ pub(crate) fn sys_socket_setsockopt(ctx: &mut dyn TrapContext) {
     } else if level == crate::socket::IPPROTO_IPV6 && name == crate::socket::IPV6_FLOWLABEL_MGR {
         // The options of the label are behind the request.
         val_len = val_len.min(crate::socket::FLOW_LABEL_REQUEST_MAX);
+    } else if level == crate::socket::IPPROTO_IPV6 && name == crate::socket::IPV6_2292PKTOPTIONS {
+        // Control messages, whose length has a limit of its own.
+        val_len = val_len.min(crate::socket::PKTOPTIONS_MAX + 1);
     } else {
         val_len = val_len.min(SETSOCKOPT_MAX_COPY);
     }

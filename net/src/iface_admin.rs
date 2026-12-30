@@ -435,7 +435,9 @@ pub(crate) fn mutate(name: &str, binding: Binding, change: Change) -> Option<Eff
                     effects.native.push(entry.retire_native());
                 }
                 entry.link_up = up;
-                if !up {
+                if up {
+                    entry.link_watch.opened(entry.carrier);
+                } else {
                     entry.ownership_epoch = next_ownership_epoch();
                     entry.monitor_epoch = 0;
                     if entry.link_layer == LinkLayer::Ieee80211Radiotap {

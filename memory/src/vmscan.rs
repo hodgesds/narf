@@ -822,6 +822,8 @@ struct Pass<'a> {
     taken: u64,
     /// It may sleep: the caller holds no lock, and nobody waits for it.
     may_wait: bool,
+    /// When it last let others have the CPU (`CLOCK_MONOTONIC`, ns).
+    since: u64,
     full_walk: bool,
     force_deactivate: bool,
     skipped_deactivate: bool,
@@ -897,6 +899,7 @@ impl<'a> Pass<'a> {
                     Some(Reclaimer::Kswapd) => ctx.memcg == 0,
                     by => by.is_some(),
                 },
+            since: crate::slowpath::now(),
             full_walk: false,
             force_deactivate: false,
             skipped_deactivate: false,
@@ -1052,6 +1055,7 @@ impl<'a> Pass<'a> {
         let mut freed = 0;
         let [inactive_anon, active_anon, inactive_file, active_file] = [0, 1, 2, 3];
         while left[inactive_anon] != 0 || left[active_file] != 0 || left[inactive_file] != 0 {
+            self.give_way();
             for (lru, left) in EVICTABLE.into_iter().zip(&mut left) {
                 if *left != 0 {
                     let scan = (*left).min(CLUSTER as u64);
@@ -1087,6 +1091,16 @@ impl<'a> Pass<'a> {
         self.freed += freed;
         if Self::can_age() && inactive_is_low(id, node, false) {
             self.shrink_active(id, node, Lru::ActiveAnon, CLUSTER);
+        }
+    }
+
+    /// `cond_resched`: once in a tick a pass that may wait lets others have the CPU, however
+    /// much it was asked for.
+    fn give_way(&mut self) {
+        const TICK_NS: u64 = 4_000_000;
+        if self.may_wait && crate::slowpath::now().saturating_sub(self.since) >= TICK_NS {
+            crate::address_space::swap_pause(0);
+            self.since = crate::slowpath::now();
         }
     }
 
@@ -1242,42 +1256,20 @@ impl<'a> Pass<'a> {
         lru::count_state(id, node, rotate_kind, rotated);
     }
 
-    /// `shrink_node_memcgs`, but for the caches of objects ([`Self::shrink_slab`]).
+    /// `shrink_node_memcgs`.
     fn shrink_memcgs(&mut self, node: usize) {
-        let cursor = &lru::lruvec(self.memcg, node).cursor;
-        let partial = !(self.kswapd || self.full_walk);
-        // A part goes on where the last one stopped, and once around at most.
-        let start = if partial {
-            let at = cursor.load(Ordering::Relaxed);
-            if at != 0 && lru::is_online(at) && lru::is_within(at, self.memcg) {
-                at
-            } else {
-                self.memcg
+        if self.kswapd || self.full_walk {
+            self.shrink_memcg(self.memcg, node);
+            for id in lru::Walk::below(self.memcg) {
+                self.shrink_memcg(id, node);
             }
-        } else {
-            self.memcg
-        };
-        let mut id = start;
-        let mut wrapped = false;
-        loop {
+            return;
+        }
+        for id in lru::Turns::new(self.memcg, node) {
             self.shrink_memcg(id, node);
-            let (next, ends) = match lru::next_within(self.memcg, id) {
-                Some(next) => (next, wrapped && next >= start),
-                None => {
-                    let again = core::mem::replace(&mut wrapped, true);
-                    (self.memcg, again || start == self.memcg)
-                }
-            };
-            if partial {
-                cursor.store(next, Ordering::Relaxed);
-                if self.freed >= self.goal {
-                    break;
-                }
-            }
-            if ends {
+            if self.freed >= self.goal {
                 break;
             }
-            id = next;
         }
     }
 
@@ -1299,6 +1291,7 @@ impl<'a> Pass<'a> {
             }
         }
         self.shrink_lists(id, node);
+        self.freed += self.shrink_slab(id, node);
     }
 
     /// `shrink_node`.
@@ -1308,7 +1301,6 @@ impl<'a> Pass<'a> {
         self.taken = 0;
         self.prepare(node);
         self.shrink_memcgs(node);
-        self.freed += self.shrink_slab(node);
         self.throttle(node);
         if self.freed == before && self.cache_trim {
             self.cache_trim_failed = true;
@@ -1367,13 +1359,18 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// `shrink_slab`: the objects feel the pressure of the pass as the lists do. Those of the
-    /// cgroup that it is for and of all below it are asked for together.
-    fn shrink_slab(&self, node: usize) -> u64 {
-        if self.memcg == 0 {
+    /// `shrink_slab`: the objects that cgroup `id` is charged for feel the pressure of the pass
+    /// as its lists do, and with the root those of nobody. Returns the pages that went.
+    ///
+    /// Only for the whole machine they count as taken back (`flush_reclaim_state`): a page of
+    /// objects can hold those of several cgroups, and is free when all of them went. What a
+    /// cache lets go of when no lookup can see it any more is not told at all.
+    fn shrink_slab(&self, id: u32, node: usize) -> u64 {
+        crate::memcg::shrink_slab(self.ctx, id, node, self.priority);
+        if id == 0 {
             crate::reclaim::shrink_slab(self.ctx, node, self.priority)
         } else {
-            crate::memcg::shrink_slab(self.memcg, node, self.priority)
+            0
         }
     }
 
@@ -1439,8 +1436,8 @@ const fn isolated(file: bool) -> NodeItem {
 /// what the pass asks of it.
 ///
 /// With [`ReclaimFlags::NO_UNMAP`] only pages go that nobody has mapped, and the pass neither
-/// allocates, waits nor writes, so the caller may hold locks that sleep. Without it the caller
-/// holds no lock.
+/// allocates (but for names of a cgroup, [`crate::memcg::shrink_slab`]), waits nor writes, so
+/// the caller may hold locks that sleep. Without it the caller holds no lock.
 pub(crate) fn shrink(ctx: &ReclaimCtx, swappiness: u64) -> Reclaimed {
     if ctx.target_pages == 0 {
         return Reclaimed::default();

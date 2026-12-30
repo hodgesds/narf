@@ -186,8 +186,9 @@ impl Rate {
     #[inline(never)]
     fn feed(&self, acked: u64, rtt_us: u32, now: u64) {
         if let Some(state) = self.model.0.lock().as_mut() {
+            let segments = acked.div_ceil(state.mss.into());
             let sample = AckSample {
-                acked_bytes: u32::try_from(acked).unwrap_or(u32::MAX),
+                acked: u32::try_from(segments).unwrap_or(u32::MAX),
                 rtt_ns: Some(u64::from(rtt_us) * 1000),
                 inflight: 0,
                 now_ns: now,
@@ -248,9 +249,9 @@ mod tests {
 
     use super::*;
 
-    fn connected() -> [End; 2] {
+    fn connected(window: usize) -> [End; 2] {
         const NET: u64 = 0x7261_7465;
-        let ends = End::pair(NET, Ipv4Addr::LOCALHOST.into(), 65_536, [0; 2]);
+        let ends = End::pair(NET, Ipv4Addr::LOCALHOST.into(), window, [0; 2]);
         ends[0].opened();
         ends[1].established();
         ends[1].accepted();
@@ -261,7 +262,8 @@ mod tests {
     /// delivered in a round trip. The fastest one stays while the program sends little, and
     /// not when it has more to send than there is room for.
     fn an_end_within_the_host_has_a_delivery_rate() -> TestResult {
-        let [end, other] = connected();
+        // Three segments, and more than half of it is acknowledged at once.
+        let [end, other] = connected(3 * 65_536);
         let now = monotonic_ns();
         let (info, theirs) = (end.info(now), other.info(now));
         let (mss, rtt) = (u64::from(info.tcb.snd_mss), u64::from(info.tcb.rtt_us));
@@ -270,19 +272,19 @@ mod tests {
         kt_assert_eq!(theirs.delivery_rate, 0);
         kt_assert!(info.is_app_limited && theirs.is_app_limited);
 
-        end.sent(2 * mss as usize, false);
-        kt_assert_eq!(end.info(now).delivery_rate, in_a_round_trip(2));
+        end.sent(3 * mss as usize, false);
+        kt_assert_eq!(end.info(now).delivery_rate, in_a_round_trip(3));
         end.sent(mss as usize, false);
         let info = end.info(now);
-        kt_assert_eq!(info.delivery_rate, in_a_round_trip(2));
+        kt_assert_eq!(info.delivery_rate, in_a_round_trip(3));
         kt_assert!(info.is_app_limited, "a small write filled the way");
 
         end.stalled();
         end.was_read(true);
-        end.sent(mss as usize, false);
+        end.sent(2 * mss as usize, false);
         let info = end.info(now);
         kt_assert!(!info.is_app_limited, "a writer that waits for room idles");
-        kt_assert_eq!(info.delivery_rate, in_a_round_trip(1));
+        kt_assert_eq!(info.delivery_rate, in_a_round_trip(2));
         // The ACK of a FIN is for no data.
         other.finish(None);
         let after = end.info(now);
@@ -298,7 +300,7 @@ mod tests {
     /// `tcp_get_info_chrono_stats`: an end is busy while something waits to be sent or
     /// acknowledged, and limited by the window while the other one has no room for it.
     fn an_end_within_the_host_tells_how_long_it_was_busy() -> TestResult {
-        let [end, _other] = connected();
+        let [end, _other] = connected(65_536);
         let times = |at: u64| {
             let info = end.info(at);
             [info.busy_us, info.rwnd_limited_us]
@@ -338,7 +340,7 @@ mod tests {
     /// `bbr_get_info`: there are figures while the socket has BBR, and what is delivered
     /// changes them.
     fn an_end_within_the_host_has_estimates_of_bbr() -> TestResult {
-        let [end, other] = connected();
+        let [end, other] = connected(65_536);
         kt_assert_eq!(end.congestion_control_info(), None);
         end.set_congestion_control("bbr");
         // The gains of STARTUP, and no estimate.

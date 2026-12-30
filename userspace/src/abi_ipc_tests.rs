@@ -4863,7 +4863,9 @@ fn smoke_abi_ipc_shmat_address_modes_and_remap() -> TestResult {
             {
                 return Err("IPC_STAT after SHM_REMAP failed");
             }
-            if u64::from_ne_bytes(stat1[88..96].try_into().unwrap()) != 2
+            // Each mapping counts (`shm_open`, `shm_close`): what is left at `rounded`, and the
+            // two that `mprotect` made at `exec_base`.
+            if u64::from_ne_bytes(stat1[88..96].try_into().unwrap()) != 3
                 || u64::from_ne_bytes(stat2[88..96].try_into().unwrap()) != 1
             {
                 return Err("SHM_REMAP did not update shm_nattch exactly");

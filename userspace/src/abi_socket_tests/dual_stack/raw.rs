@@ -308,8 +308,18 @@ fn raw6_checksum_and_header() -> Result<(), &'static str> {
     packet.extend_from_slice(&NODE6);
     packet.extend_from_slice(&PEER6);
     packet.extend_from_slice(b"mine");
+    // Whatever address of whose it says that it comes from.
+    let left = || -> Vec<Vec<u8>> {
+        let frames = core::mem::take(&mut *TX.lock());
+        let to_peer = frames
+            .iter()
+            .filter(|f| f.len() >= 54 && f[12..14] == [0x86, 0xdd] && f[38..54] == PEER6);
+        to_peer.map(|f| f[14..].to_vec()).collect()
+    };
     for socket in [whole, fd] {
-        if send_raw(socket, &packet, At::Inet6(PEER6)) != Some(44) || one_left6()? != packet {
+        if send_raw(socket, &packet, At::Inet6(PEER6)) != Some(44)
+            || left() != core::slice::from_ref(&packet)
+        {
             return Err("a packet with a header of its own did not leave as it is");
         }
         if send_raw(socket, &packet[..39], At::Inet6(PEER6)) != Some(EINVAL) {

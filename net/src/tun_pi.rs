@@ -580,7 +580,8 @@ mod kernel_smoke {
     fn smoke_tun_transmit_filters() -> TestResult {
         const TAP: &str = "tunfilt0";
         const TUN: &str = "tunfilt1";
-        with_taps(&[TAP, TUN], || {
+        const PLAIN: &str = "tunfilt2";
+        with_taps(&[TAP, TUN, PLAIN], || {
             let framed = IFF_TAP | IFF_NO_PI;
             let (file, _) = tun_set_iff(TAP, framed, &admin()).map_err(|_| "no tap device")?;
             let send = |dest: [u8; 6], tag: u8| {
@@ -634,14 +635,24 @@ mod kernel_smoke {
             ]
             .concat();
             let header = [4u8; 16];
-            let nofilter = || tun_flags(file).map(|flags| flags & IFF_NOFILTER != 0);
-            if nofilter() != Some(true)
-                || tun_attach_filter(file, header, &[0xff; 8]) != Err(EINVAL)
+            let nofilter = |file| tun_flags(file).map(|flags| flags & IFF_NOFILTER != 0);
+            if tun_attach_filter(file, header, &[0xff; 8]) != Err(EINVAL)
                 || tun_attach_filter(file, header, &only_three) != Ok(())
                 || tun_get_filter(file) != Ok(header)
-                || nofilter() != Some(false)
             {
-                return Err("TUNATTACHFILTER, TUNGETFILTER or TUNGETIFF");
+                return Err("TUNATTACHFILTER or TUNGETFILTER");
+            }
+            // The flags of a device with IFF_NO_PI have the bit whatever its files run, and
+            // those of any other have it while its file runs no program.
+            let (plain, _) = tun_set_iff(PLAIN, IFF_TAP, &admin()).map_err(|_| "no tap device")?;
+            let before = nofilter(plain);
+            tun_attach_filter(plain, header, &only_three).map_err(|_| "TUNATTACHFILTER")?;
+            let runs = nofilter(plain);
+            tun_detach_filter(plain).map_err(|_| "TUNDETACHFILTER")?;
+            if [nofilter(file), before, runs, nofilter(plain)]
+                != [Some(true), Some(true), Some(false), Some(true)]
+            {
+                return Err("IFF_NOFILTER of TUNGETIFF");
             }
             let mut buf = [0u8; 128];
             send(TO_ALL, 2);
@@ -1562,6 +1573,7 @@ pub fn tun_set_iff(
     // `tun_setup`: "We prefer our own queue length".
     let _ = iface::change_tx_queue_len(&name, TUN_READQ_SIZE);
     let carrier = flags & IFF_NO_CARRIER == 0;
+    iface::starts_with_carrier(&name);
     set_carrier(&name, carrier);
     dev::set_control(&name, id);
     let txq = new_txq();
@@ -2491,11 +2503,12 @@ pub fn tun_poll(id: u64) -> Option<(bool, bool)> {
 /// Chardev write: inject one packet as a received frame
 /// (`tun_get_user` → `netif_receive_skb`).
 pub fn tun_write(id: u64, packet: &[u8]) -> Result<usize, i32> {
-    let (at, gap) = tun_write_layout(id)?;
-    let at = at.min(packet.len());
-    let end = at.saturating_add(gap).min(packet.len());
+    let layout = tun_write_layout(id)?;
+    // A write that ends before the gap has nothing to leave out.
+    let at = layout.0.min(packet.len());
+    let end = at.saturating_add(layout.1).min(packet.len());
     let known = [&packet[..at], &packet[end..]].concat();
-    tun_write_parts(id, (at, gap), &known, &[packet.len()])
+    tun_write_parts(id, layout, &known, &[packet.len()])
 }
 
 /// Where in what the file `id` writes the bytes start that mean nothing, the end

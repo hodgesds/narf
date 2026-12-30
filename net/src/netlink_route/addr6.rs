@@ -209,15 +209,15 @@ pub(super) fn deladdr(
     let (addr, _) = extract(req, &tb);
     let addr = addr.ok_or(EINVAL)?;
     let prefix_len = req[NLMSG_HDRLEN + 1];
+    if prefix_len > 128 {
+        return refuse(msg, EINVAL, "ipv6: Invalid prefix length");
+    }
     let iface = device(req, authority, msg)?;
     let net_ns_id = authority.net_ns_id;
     let admin = match authority.own_loopback(&iface)? {
         Some(_) => None,
         None => Some(authority.for_iface(&iface)?),
     };
-    if prefix_len > 128 {
-        return refuse(msg, EINVAL, "ipv6: Invalid prefix length");
-    }
     if conf::may_have_addresses(net_ns_id, &iface) == Err(EINVAL) {
         return refuse(msg, ENXIO, "ipv6: IPv6 is disabled on this device");
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp.c (__tcp_close, tcp_disconnect, tcp_shutdown,
-// __tcp_cleanup_rbuf, __tcp_sock_set_cork, __tcp_sock_set_nodelay,
+// tcp_splice_eof, __tcp_cleanup_rbuf, __tcp_sock_set_cork, __tcp_sock_set_nodelay,
 // __tcp_sock_set_quickack), net/ipv4/tcp_input.c (tcp_event_data_recv,
 // tcp_measure_rcv_mss, __tcp_ack_snd_check, tcp_fin, tcp_reset), net/ipv4/tcp_output.c
 // (tcp_nagle_test, tcp_event_data_sent, tcp_send_delayed_ack, tcp_send_fin,
@@ -73,6 +73,9 @@ const MS: u64 = 1_000_000;
 
 /// `TCP_MSS_DEFAULT`.
 const MSS_DEFAULT: u32 = 536;
+
+/// `TCP_MIN_SND_MSS`.
+const MIN_SND_MSS: u32 = 48;
 
 /// `TCP_ATO_MIN`, `TCP_DELACK_MIN`: how long an ACK waits for data to go with. The round
 /// trip on `lo` allows no more.
@@ -152,6 +155,8 @@ struct Side {
     port_bound: AtomicBool,
     /// `inet->uc_ttl` or `np->hop_limit` and one more, 0 for that of the namespace.
     ttl: AtomicU32,
+    /// `icsk_ext_hdr_len`: what the extension headers of its socket take of each segment.
+    extension: AtomicU32,
     traffic: info::Traffic,
     rest: RestLock,
 }
@@ -272,8 +277,7 @@ fn mtu_of_lo(net_ns_id: u64, is_ipv6: bool) -> u32 {
 fn mss_of_lo(net_ns_id: u64, is_ipv6: bool, mss_clamp: u32) -> u32 {
     let headers = if is_ipv6 { 60 } else { 40 };
     let mtu = mtu_of_lo(net_ns_id, is_ipv6);
-    // `TCP_MIN_SND_MSS`.
-    mtu.saturating_sub(headers).min(mss_clamp).max(48)
+    mtu.saturating_sub(headers).min(mss_clamp).max(MIN_SND_MSS)
 }
 
 /// What the options of a segment with data take.
@@ -319,7 +323,15 @@ impl Connection {
             self.mtu_changes.store(changes, Relaxed);
         }
         let window = self.sides[1 - at].window.load(Relaxed);
-        bound_to_half(window, self.mss.load(Relaxed))
+        let mss = match self.sides[at].extension.load(Relaxed) {
+            0 => self.mss.load(Relaxed),
+            taken => {
+                let options = options_len(self.timestamps);
+                let all = self.mss.load(Relaxed) + options;
+                all.saturating_sub(taken).max(MIN_SND_MSS) - options
+            }
+        };
+        bound_to_half(window, mss)
     }
 
     /// `icsk_pmtu_cookie`.
@@ -818,10 +830,22 @@ impl End {
     /// Nagle's algorithm still holds it.
     pub fn set_cork(&self, on: bool) {
         self.run_timers();
+        self.side().corked.store(on, Relaxed);
+        self.push_unheld();
+    }
+
+    /// `tcp_splice_eof`: what MSG_MORE announced does not come. What waited for it is sent,
+    /// unless TCP_CORK or Nagle's algorithm holds it.
+    pub fn no_more(&self) {
+        self.run_timers();
+        self.push_unheld();
+    }
+
+    /// `tcp_push` as the options of this end say.
+    fn push_unheld(&self) {
         let side = self.side();
-        side.corked.store(on, Relaxed);
         let nagle = !side.nodelay.load(Relaxed) && side.small.load(Relaxed);
-        if !on && !nagle && self.connection.is_open() {
+        if !side.corked.load(Relaxed) && !nagle && self.connection.is_open() {
             self.connection.push(self.at, 0, monotonic_ns());
         }
     }
@@ -882,6 +906,14 @@ impl End {
         };
         let ttl = own.map_or(0, |ttl| u32::from(ttl) + 1);
         self.side().ttl.store(ttl, Relaxed);
+    }
+
+    /// `ipv6_update_options`: the packets of this end have extension headers of `len` bytes in
+    /// all, from now on or since the connection `begins`. One over IPv4 begins without any.
+    pub fn set_extension(&self, len: usize, begins: bool) {
+        if !begins || self.connection.is_ipv6 {
+            self.side().extension.store(len as u32, Relaxed);
+        }
     }
 
     /// `ip_select_ttl`, `tcp_v6_xmit`: the TTL or hop limit of what the other end sends.

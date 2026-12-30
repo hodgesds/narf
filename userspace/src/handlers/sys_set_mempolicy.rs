@@ -37,25 +37,29 @@ pub(crate) fn sys_set_mempolicy(ctx: &mut dyn TrapContext) {
     // the syscall returns.
     CUSTOM_MEMPOLICY_POSSIBLE.store(true, core::sync::atomic::Ordering::Release);
     install_mempolicy_hooks();
-    let mut g = MEMPOLICY_TABLE.lock();
-    g.get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(
-            task,
-            if mode & !MPOL_MODE_FLAGS == narf_memory::MPOL_DEFAULT {
-                // `mpol_new` returns no policy, whatever the flags.
-                StoredPolicy::DEFAULT
-            } else {
-                StoredPolicy {
-                    mode,
-                    nodemask,
-                    home_node: u32::MAX,
-                }
-            },
-        );
-    INTERLEAVE_INDEX_TABLE
-        .lock()
-        .get_or_insert_with(alloc::collections::BTreeMap::new)
-        .insert(task, 0);
+    let policy = if mode & !MPOL_MODE_FLAGS == narf_memory::MPOL_DEFAULT {
+        // `mpol_new` returns no policy, whatever the flags.
+        StoredPolicy::DEFAULT
+    } else {
+        StoredPolicy {
+            mode,
+            nodemask,
+            home_node: u32::MAX,
+        }
+    };
+    {
+        // The policy and where its interleave cycle begins change together. The rest looks
+        // the address space up, which is not for a lock that page faults take
+        // (`do_set_mempolicy` holds `task_lock` for no more either).
+        let mut policies = MEMPOLICY_TABLE.lock();
+        policies
+            .get_or_insert_with(alloc::collections::BTreeMap::new)
+            .insert(task, policy);
+        INTERLEAVE_INDEX_TABLE
+            .lock()
+            .get_or_insert_with(alloc::collections::BTreeMap::new)
+            .insert(task, 0);
+    }
     ensure_numa_balance_state(task);
     ctx.set_return(SyscallReturn::ok(0));
 }
