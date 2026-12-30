@@ -7,9 +7,9 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::{
     pagemap, AddressSpace, ClearRefs, MemSizeStats, PageView, RegionPerms, VirtAddr,
 };
@@ -61,10 +61,10 @@ impl FileOps for PagemapNode {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let mm = BoundMm::new();
         mm.open(self.task)?;
-        Ok(Some(Arc::new(Pagemap {
+        Ok(Some(TcbArc::new(Pagemap {
             node: PagemapNode { ..*self },
             mm,
             show_pfn: ops()?.sys_admin(),
@@ -182,7 +182,7 @@ pub(super) fn smaps_of<'a>(mm: &AddressSpace, vmas: &'a [ProcVma]) -> Vec<Smap<'
                 .checked_sub(1)
                 .map(|index| &regions[index])
                 .filter(|region| vma.end <= region.base.as_u64().saturating_add(region.len));
-            let stats = region.map_or_else(MemSizeStats::default, |region| {
+            let mut stats = region.map_or_else(MemSizeStats::default, |region| {
                 mm.mem_size_stats(&narf_memory::RegionMetadata {
                     base: VirtAddr::new(vma.start),
                     len: vma.end - vma.start,
@@ -190,6 +190,8 @@ pub(super) fn smaps_of<'a>(mm: &AddressSpace, vmas: &'a [ProcVma]) -> Vec<Smap<'
                     kernel_page_kb: region.kernel_page_kb,
                 })
             });
+            // `smap_gather_stats` leaves them out of `SwapPss`.
+            stats.swap += vma.shmem_swapped * PAGE;
             Smap {
                 vma,
                 perms: region.map_or(RegionPerms(0), |region| region.perms),
@@ -245,6 +247,7 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
     let shared = perms.contains(RegionPerms::SHARED);
     let device = perms.contains(RegionPerms::LOCK_EXEMPT)
         && !perms.contains(RegionPerms::PINNABLE_RAM)
+        && !perms.contains(RegionPerms::BPF_RAM)
         && !perms.contains(RegionPerms::SYSV_SHM);
     let vm_flags = smap.vma.vm_flags;
     let advised = |bit: u8| smap.vma.advice & (1 << bit) != 0;
@@ -262,18 +265,16 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
         ("pf", device || vm_flags.pfn_map),
         ("lo", perms.contains(RegionPerms::LOCKED)),
         ("io", vm_flags.io),
-        ("sr", advised(0)),
-        ("rr", advised(1)),
+        ("sr", advised(0) || perms.contains(RegionPerms::SEQ_READ)),
+        ("rr", advised(1) || perms.contains(RegionPerms::RAND_READ)),
         (
             "dc",
             vm_flags.dont_copy || perms.contains(RegionPerms::DONT_FORK),
         ),
         ("de", vm_flags.dont_expand),
         ("lf", perms.contains(RegionPerms::LOCK_ONFAULT)),
-        (
-            "ac",
-            !shared && perms.contains(RegionPerms::WRITE) && !device,
-        ),
+        ("ac", perms.contains(RegionPerms::ACCOUNT)),
+        ("nr", perms.contains(RegionPerms::NORESERVE)),
         ("ht", smap.vma.kernel_page_kb > 4),
         (
             "bt",
@@ -291,6 +292,7 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
             cfg!(target_arch = "x86_64")
                 && (!perms.contains(RegionPerms::SOFT_CLEAN) || vm_flags.pfn_map),
         ),
+        ("mm", perms.contains(RegionPerms::BPF_RAM)),
         ("hg", advised(2)),
         ("nh", advised(3)),
         ("mg", perms.contains(RegionPerms::MERGEABLE)),

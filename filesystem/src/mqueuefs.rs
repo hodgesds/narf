@@ -10,14 +10,18 @@
 //! queue descriptions retain the queue after unlink, and [`MqueueFs`] exposes
 //! the same live names and queue-status files through the VFS.
 
-use crate::tcb_map::{ArenaString, TcbMap};
+use crate::tcb_map::{list_locked, ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::TcbWeak;
+use narf_memory::kmem::{KernelCharge, KernelItem};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -126,6 +130,8 @@ pub enum MqueueError {
     MessageTooLarge,
     WouldBlock,
     Busy,
+    /// No room below the `memory.max` of the caller's cgroup.
+    NoMemory,
 }
 
 /// Creation and open-file-description inputs for [`open`].
@@ -175,11 +181,18 @@ pub struct MqueueNotification {
 struct Message {
     priority: u32,
     bytes: TcbVec<u8>,
+    /// `load_msg`: the memory cgroup of the task that sent it.
+    _memory: KernelCharge,
 }
 
 #[derive(Debug)]
 struct QueueState {
-    messages: TcbVec<Message>,
+    /// By priority, the highest first, and then by the order they came in: the
+    /// tree of `struct mqueue_inode_info`, so that neither a send nor a receive
+    /// walks the queue, which holds up to `mq_maxmsg` messages.
+    messages: TcbMap<(Reverse<u32>, u64), Message>,
+    /// The number of the next message.
+    sent: u64,
     queued_bytes: usize,
     notification: Option<MqueueNotification>,
 }
@@ -204,6 +217,8 @@ struct Queue {
     /// publishes and `notify`s POLL_OUT. `notify` fires the wait-queue
     /// unconditionally so an EPOLLET consumer re-fires even at the same level.
     readiness: narf_lib::readiness::Readiness,
+    /// `mqueue_inode_cachep`: the memory cgroup of the task that made it.
+    _memory: KernelCharge,
 }
 
 impl Queue {
@@ -216,13 +231,15 @@ impl Queue {
             maxmsg: attr.maxmsg,
             msgsize: attr.msgsize,
             state: IrqSafeSpinLock::new(QueueState {
-                messages: TcbVec::new(),
+                messages: TcbMap::new(),
+                sent: 0,
                 queued_bytes: 0,
                 notification: None,
             }),
             // A fresh queue is empty: has room (writable), no message (not
             // readable).
             readiness: narf_lib::readiness::Readiness::new(POLL_OUT),
+            _memory: KernelCharge::current_anyway(size_of::<Self>() as u64),
         }
     }
 
@@ -355,7 +372,7 @@ impl FileOps for MqueueFile {
 #[derive(Debug)]
 struct Registry {
     names: TcbMap<(u64, ArenaString), Arc<Queue>>,
-    handles: TcbMap<u64, Weak<MqueueFile>>,
+    handles: TcbMap<u64, TcbWeak<MqueueFile>>,
     next_id: u64,
 }
 
@@ -376,12 +393,12 @@ impl Registry {
         self.next_id
     }
 
-    fn register_handle(&mut self, queue: Arc<Queue>, flags: u32) -> Arc<MqueueFile> {
+    fn register_handle(&mut self, queue: Arc<Queue>, flags: u32) -> TcbArc<MqueueFile> {
         // Bound stale weak entries without needing close hooks in the fd layer.
         self.handles.retain(|_, weak| weak.strong_count() != 0);
         let id = self.alloc_id();
-        let file = Arc::new(MqueueFile::new(id, queue, flags));
-        self.handles.insert(id, Arc::downgrade(&file));
+        let file = TcbArc::new(MqueueFile::new(id, queue, flags));
+        self.handles.insert(id, TcbArc::downgrade(&file));
         file
     }
 }
@@ -482,7 +499,7 @@ pub fn open(
     namespace: u64,
     name: &str,
     options: MqueueOpenOptions,
-) -> Result<Arc<dyn FileOps>, MqueueError> {
+) -> Result<TcbArc<dyn FileOps>, MqueueError> {
     let MqueueOpenOptions {
         flags,
         mode,
@@ -552,7 +569,7 @@ pub fn open(
             registry.names.insert(key, queue.clone());
             queue
         };
-        Ok(registry.register_handle(queue, flags) as Arc<dyn FileOps>)
+        Ok(registry.register_handle(queue, flags) as TcbArc<dyn FileOps>)
     })
 }
 
@@ -613,12 +630,12 @@ pub fn unlink(
     })
 }
 
-fn handle(handle_id: u64) -> Result<Arc<MqueueFile>, MqueueError> {
+fn handle(handle_id: u64) -> Result<TcbArc<MqueueFile>, MqueueError> {
     with_registry(|registry| {
         registry
             .handles
             .get(&handle_id)
-            .and_then(Weak::upgrade)
+            .and_then(TcbWeak::upgrade)
             .ok_or(MqueueError::BadDescriptor)
     })
 }
@@ -656,16 +673,25 @@ pub fn send(
     if bytes.len() > file.queue.msgsize as usize {
         return Err(MqueueError::MessageTooLarge);
     }
+    let size = (size_of::<Message>() + bytes.len()) as u64;
+    let memory =
+        KernelCharge::waiting(KernelItem::SlabUnreclaimable, size).ok_or(MqueueError::NoMemory)?;
+    // Up to `mq_msgsize`: copied before the lock is taken.
+    let bytes = TcbVec::from(bytes);
     let mut state = file.queue.state.lock();
     if state.messages.len() >= file.queue.maxmsg as usize {
         return Err(MqueueError::WouldBlock);
     }
     let was_empty = state.messages.is_empty();
     state.queued_bytes += bytes.len();
-    state.messages.push(Message {
+    let place = (Reverse(priority), state.sent);
+    state.sent += 1;
+    let message = Message {
         priority,
-        bytes: bytes.into_iter().collect(),
-    });
+        bytes,
+        _memory: memory,
+    };
+    state.messages.insert(place, message);
     let notification = if was_empty {
         state.notification.take()
     } else {
@@ -725,16 +751,9 @@ pub fn receive(handle_id: u64, buffer_len: usize) -> Result<(Vec<u8>, u32), Mque
         return Err(MqueueError::MessageTooLarge);
     }
     let mut state = file.queue.state.lock();
-    if state.messages.is_empty() {
+    let Some((_, message)) = state.messages.pop_first() else {
         return Err(MqueueError::WouldBlock);
-    }
-    let mut best = 0;
-    for index in 1..state.messages.len() {
-        if state.messages[index].priority > state.messages[best].priority {
-            best = index;
-        }
-    }
-    let message = state.messages.remove(best);
+    };
     state.queued_bytes -= message.bytes.len();
     drop(state);
     // Draining a message makes the queue writable (and possibly empties it);
@@ -766,7 +785,7 @@ impl DirOps for MqueueDir {
         1
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         with_registry(|registry| {
             let queue = registry
                 .names
@@ -774,7 +793,7 @@ impl DirOps for MqueueDir {
                 .clone();
             // The open file says which of the two it was opened for, and the
             // system calls ask it.
-            Some(registry.register_handle(queue, O_RDWR) as Arc<dyn FileOps>)
+            Some(registry.register_handle(queue, O_RDWR) as TcbArc<dyn FileOps>)
         })
     }
 
@@ -783,16 +802,21 @@ impl DirOps for MqueueDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        with_registry(|registry| {
-            registry
-                .names
-                .keys()
-                .filter(|(namespace, _)| *namespace == self.namespace)
-                .skip(cursor)
-                .take(max)
-                .map(|(_, name)| (String::from(name.as_str()), FileType::File))
-                .collect()
-        })
+        list_locked(
+            &REGISTRY,
+            |registry| registry.as_ref().map_or(0, |r| r.names.len()),
+            |registry, out| {
+                let names = registry.iter().flat_map(|r| r.names.keys());
+                out.extend(
+                    names
+                        .filter(|(namespace, _)| *namespace == self.namespace)
+                        .skip(cursor)
+                        .take(max)
+                        .map(|(_, name)| (String::from(name.as_str()), FileType::File)),
+                );
+            },
+        )
+        .unwrap_or_default()
     }
 
     fn dir_mode(&self) -> u16 {
@@ -811,7 +835,7 @@ impl DirOps for MqueueDir {
         })
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create_with_attrs(name, 0o644, 0, 0)
     }
 
@@ -823,7 +847,7 @@ impl DirOps for MqueueDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             open(
                 self.namespace,
@@ -853,8 +877,8 @@ impl DirOps for MqueueDir {
 }
 
 impl FsInstance for MqueueFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(MqueueDir {
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(MqueueDir {
             namespace: self.namespace,
         })
     }
@@ -865,6 +889,11 @@ impl FsInstance for MqueueFs {
 
     fn inode_identity(&self) -> usize {
         crate::shared_inodes::MQUEUE
+    }
+
+    /// `mqueue_get_tree`: one for each IPC namespace.
+    fn superblock_identity(&self) -> (usize, u64) {
+        (self.inode_identity(), self.namespace)
     }
 
     fn statfs<'a>(&'a self) -> FsFuture<'a, FsStat> {

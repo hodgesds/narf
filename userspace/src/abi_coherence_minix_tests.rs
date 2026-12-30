@@ -19,6 +19,7 @@
 //!   `read(2)` serves afterwards.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::ram::RamBlockDevice;
 use narf_filesystem::{FileOps, FsInstance};
@@ -46,11 +47,11 @@ struct Fixture {
     fd2: u64,
 }
 
-fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_fd(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
-            ops: Arc::clone(ops),
+            ops: TcbArc::clone(ops),
             offset: 0,
             flags: 0,
             status_flags: O_RDWR,
@@ -70,7 +71,7 @@ fn with_minix(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *COH_AS.lock() = Some(Arc::clone(&aspace));
+        drop(COH_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_coh_as);
         let result = (|| {
             let image = crate::abi_fault_write_tests::minix3_image(seed);
@@ -95,7 +96,7 @@ fn with_minix(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             body(&Fixture { aspace, fd1, fd2 })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *COH_AS.lock() = None;
+        drop(COH_AS.replace(None));
         result
     })
 }

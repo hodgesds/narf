@@ -23,9 +23,9 @@
 //! Everything here may run in an NMI. It takes no lock, allocates nothing and
 //! drops no last reference.
 
-use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bpf_verifier::kfunc::{ArgDesc, ArgFlags, Context, PtrKind, TypeKey, TypeKind};
 use narf_bpf_verifier::{KfuncCallSite, ValidityDomain};
@@ -98,7 +98,7 @@ pub trait Site {
 pub trait PerfOps: Sync {
     /// `perf_event_fd_array_get_ptr`: whether `file` is an event that a perf
     /// event array can hold.
-    fn admit(&self, file: &Arc<dyn FileOps>) -> Result<(), i64>;
+    fn admit(&self, file: &TcbArc<dyn FileOps>) -> Result<(), i64>;
 
     /// `perf_event_read_local` of a file that [`Self::admit`] took: the count,
     /// and the times it was enabled and ran.

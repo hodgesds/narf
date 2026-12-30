@@ -16,8 +16,6 @@ use crate::mt7921::{packet_tx, registers, regs::*};
 use crate::platform::bus::{BusDevice, DeviceCap, MmioRegion};
 use crate::platform::dma::DmaBuffer;
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
-#[cfg(not(target_arch = "aarch64"))]
-use core::sync::atomic::fence;
 use core::sync::atomic::Ordering;
 
 #[path = "ap_timing.rs"]
@@ -37,17 +35,7 @@ mod wake;
 // A CPU atomic fence is inner-shareable on ARM. Device ownership also needs
 // the outer-shareable domain used by PCI DMA (Linux dma_rmb/dma_wmb).
 fn dma_barrier() {
-    #[cfg(target_arch = "aarch64")]
-    {
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        // SAFETY: DMB only orders accesses; no register or memory operand.
-        unsafe {
-            core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-        }
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    fence(Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 
 #[derive(Clone, Copy)]
@@ -2108,7 +2096,7 @@ impl Transport {
     #[cfg(feature = "builtin")]
     pub(crate) async fn transmit_p2p_management(
         &mut self,
-        iface: alloc::sync::Weak<crate::iface::p2p::P2pDeviceIface>,
+        iface: narf_lib::tcb_arena::TcbWeak<crate::iface::p2p::P2pDeviceIface>,
         authority: Arc<crate::platform::ap_control::RadioControlAuthority>,
         cookie: u64,
         request: narf_wireless::MgmtTxRequest,
@@ -2129,7 +2117,7 @@ impl Transport {
     #[cfg(feature = "builtin")]
     pub(crate) fn register_p2p_management(
         &mut self,
-        iface: alloc::sync::Weak<crate::iface::p2p::P2pDeviceIface>,
+        iface: narf_lib::tcb_arena::TcbWeak<crate::iface::p2p::P2pDeviceIface>,
         authority: Arc<crate::platform::ap_control::RadioControlAuthority>,
         frame_type: u16,
         prefix: &[u8],
@@ -2152,7 +2140,7 @@ impl Transport {
     #[cfg(feature = "builtin")]
     pub(crate) async fn run_p2p_request(
         &mut self,
-        iface: alloc::sync::Weak<crate::iface::p2p::P2pDeviceIface>,
+        iface: narf_lib::tcb_arena::TcbWeak<crate::iface::p2p::P2pDeviceIface>,
         authority: Arc<crate::platform::ap_control::RadioControlAuthority>,
         operation: super::boot_p2p::Request,
         alive: Arc<core::sync::atomic::AtomicBool>,
@@ -2171,7 +2159,7 @@ impl Transport {
     #[cfg(feature = "builtin")]
     pub(crate) async fn maintain_p2p_device(
         &mut self,
-        iface: alloc::sync::Weak<crate::iface::p2p::P2pDeviceIface>,
+        iface: narf_lib::tcb_arena::TcbWeak<crate::iface::p2p::P2pDeviceIface>,
         expected_mac: [u8; 6],
     ) -> Result<(), Error> {
         super::boot_p2p::maintain_session(&mut self.session, iface, expected_mac).await
@@ -2179,7 +2167,7 @@ impl Transport {
     #[cfg(feature = "builtin")]
     pub(crate) async fn run_p2p_delete(
         &mut self,
-        iface: alloc::sync::Weak<crate::iface::p2p::P2pDeviceIface>,
+        iface: narf_lib::tcb_arena::TcbWeak<crate::iface::p2p::P2pDeviceIface>,
         authority: Arc<crate::platform::ap_control::RadioControlAuthority>,
         alive: Arc<core::sync::atomic::AtomicBool>,
         expected_mac: [u8; 6],
@@ -2238,7 +2226,7 @@ impl Transport {
     #[cfg(feature = "builtin")]
     pub(crate) async fn run_ap_request(
         &mut self,
-        iface: alloc::sync::Weak<crate::iface::Mt76Iface>,
+        iface: narf_lib::tcb_arena::TcbWeak<crate::iface::Mt76Iface>,
         authority: Arc<crate::platform::ap_control::ApControlAuthority>,
         request: super::boot_ap::Request,
         alive: Arc<core::sync::atomic::AtomicBool>,

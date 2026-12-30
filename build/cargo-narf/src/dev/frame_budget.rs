@@ -65,7 +65,9 @@
 //!   verdict against the 16 KiB IRQ and 64 KiB task stacks. Indirect
 //!   calls and async poll chains are invisible to it, so the path is
 //!   a floor, not a bound — but a floor that already exceeds a stack
-//!   size is a bug found before hardware finds it. Both layers
+//!   size is a bug found before hardware finds it. What begins on a
+//!   stack of its own ([`OWN_STACKS`]) is reached through a pointer,
+//!   and its longest path is held against that stack. Both layers
 //!   ratchet (#4035 census, taken from kernel-test images on both
 //!   arches): `build/frame-recursion.txt` lists every demangled
 //!   function group with a truly self-recursive instantiation and
@@ -105,9 +107,21 @@ use std::path::Path;
 /// Largest frame a kernel function may have without an allowlist entry.
 pub const BUDGET: u64 = 8 * 1024;
 
+/// How many of the functions that a large generic shim calls are named, to
+/// tell whose state it holds.
+const SHIM_CALLEES: usize = 8;
+
 /// How far under its ceiling the worst path may be before the ceiling has to
 /// be lowered.
 const CEILING_SLACK: u64 = 256;
+
+/// The functions that begin on a stack of their own, and its size. No direct
+/// call leads to them, so that the longest path counts one stack at a time, and
+/// what they call is held against that size here.
+const OWN_STACKS: &[(&str, u64)] = &[
+    // `SOFTIRQ_STACK_BYTES`
+    ("narf_memory::softirq_stack::softirq_entry", 128 * 1024),
+];
 
 /// Environment variable with the file that takes the verdict of an enforced
 /// check, which then does not fail the build. Every build adds its own.
@@ -124,9 +138,11 @@ fn u64_at(b: &[u8], off: usize) -> u64 {
 }
 
 /// Test code runs on the same stacks but is not shipped behaviour; it is
-/// left out of the budget.
+/// left out of the budget. So is the checker of lock orders, which only checked
+/// kernels have: every lock calls it there.
 fn is_test(name: &str) -> bool {
     name.contains("::tests::")
+        || name.contains("narf_lib::lockdep::")
         || name.contains("_tests::")
         || name.contains("::test::")
         || name.contains("smoke_")
@@ -464,13 +480,37 @@ fn read_image(elf: &Path) -> Result<Image> {
 }
 
 /// Generic shims from `core`/`alloc` carry whatever the compiler
-/// inlined into them from their caller. Reported, not listed.
+/// inlined into them from their caller. Reported, not listed. So does the
+/// scheduler's own, through which it polls every task: it has taken the place
+/// of `Pin<Box<F>>::poll` there, and holds the poll of the task's future.
 fn is_generic_shim(name: &str) -> bool {
     name.starts_with("core::")
         || name.starts_with("alloc::")
         || name.starts_with("<core::")
         || name.starts_with("<alloc::")
         || name.starts_with("<&")
+        || name == "narf_scheduler::tcb::poll_erased"
+}
+
+/// What the largest instance of the shim `name` calls directly, by name and
+/// without other shims: which caller's state it holds.
+fn shim_callees(
+    name: &str,
+    frames: &BTreeMap<String, u64>,
+    calls: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
+    let largest = frames
+        .iter()
+        .filter(|(symbol, _)| demangle(symbol) == name)
+        .max_by_key(|(_, size)| **size);
+    let Some(callees) = largest.and_then(|(symbol, _)| calls.get(symbol)) else {
+        return Vec::new();
+    };
+    let names: BTreeSet<String> = callees.iter().map(|callee| demangle(callee)).collect();
+    names
+        .into_iter()
+        .filter(|callee| !is_generic_shim(callee))
+        .collect()
 }
 
 /// Arch an allowlist entry applies to. An unscoped entry applies to
@@ -688,14 +728,17 @@ fn parse_worst_path_ceilings(text: &str) -> Result<BTreeMap<(String, Option<Stri
     Ok(ceilings)
 }
 
-/// Longest acyclic direct-call path by summed frame bytes. Iterative
-/// DFS with memoisation; back edges (recursion cycles) contribute
-/// nothing, so the estimate is a floor. Returns `(bytes, path)`.
-fn worst_path(
+/// The bytes of the longest path from a function, and the next one on it.
+type Longest<'a> = HashMap<&'a str, (u64, Option<&'a str>)>;
+
+/// Longest acyclic direct-call path from every function by summed frame bytes.
+/// Iterative DFS with memoisation; back edges (recursion cycles) contribute
+/// nothing, so the estimate is a floor.
+fn longest_paths<'a>(
     frames: &BTreeMap<String, u64>,
-    calls: &BTreeMap<String, BTreeSet<String>>,
-) -> (u64, Vec<String>) {
-    let mut best: HashMap<&str, (u64, Option<&str>)> = HashMap::new();
+    calls: &'a BTreeMap<String, BTreeSet<String>>,
+) -> Longest<'a> {
+    let mut best: Longest<'a> = HashMap::new();
     let mut visiting: BTreeSet<&str> = BTreeSet::new();
     for root in calls.keys() {
         if best.contains_key(root.as_str()) {
@@ -735,7 +778,17 @@ fn worst_path(
             }
         }
     }
-    let Some((start, (bytes, _))) = best.iter().max_by_key(|(_, (bytes, _))| *bytes) else {
+    best
+}
+
+/// The longest of the paths from the functions that `from` picks, as
+/// `(bytes, path)`; `(0, [])` if there is none.
+fn worst_path(best: &Longest<'_>, from: impl Fn(&str) -> bool) -> (u64, Vec<String>) {
+    let Some((start, (bytes, _))) = best
+        .iter()
+        .filter(|(name, _)| from(name))
+        .max_by_key(|(_, (bytes, _))| *bytes)
+    else {
         return (0, Vec::new());
     };
     let mut path = vec![(*start).to_string()];
@@ -743,9 +796,6 @@ fn worst_path(
     while let Some((_, Some(next))) = best.get(cur) {
         path.push((*next).to_string());
         cur = next;
-        if path.len() > 64 {
-            break;
-        }
     }
     (*bytes, path)
 }
@@ -876,11 +926,15 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
     let big_shims: Vec<String> = shims
         .iter()
         .filter(|(_, size)| **size > BUDGET)
-        .map(|(name, size)| format!("  {size:>7}  {name}"))
+        .map(|(name, size)| {
+            let callees = shim_callees(name, &image.raw_frames, &image.calls);
+            let shown = &callees[..callees.len().min(SHIM_CALLEES)];
+            format!("  {size:>7}  {name}  (calls {})", shown.join(", "))
+        })
         .collect();
     if !big_shims.is_empty() {
         println!(
-            "cargo narf: frame budget: {} core/alloc generic shim(s) over {BUDGET} bytes \
+            "cargo narf: frame budget: {} generic shim(s) over {BUDGET} bytes \
              (their callers' inlined state, not listed):\n{}",
             big_shims.len(),
             big_shims.join("\n")
@@ -903,7 +957,8 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
         }
     }
     let recursive_instantiations: usize = recursive_groups.values().sum();
-    let (path_bytes, path) = worst_path(&image.raw_frames, &image.calls);
+    let longest = longest_paths(&image.raw_frames, &image.calls);
+    let (path_bytes, path) = worst_path(&longest, |_| true);
     println!(
         "cargo narf: frame budget ({arch}): {} function(s) over {BUDGET} bytes, {} listed; \
          {} self-recursive group(s) ({} instantiation(s)); \
@@ -977,6 +1032,26 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
             },
         }
     }
+    let mut own_stack_paths = Vec::new();
+    for (entry, size) in OWN_STACKS {
+        let (bytes, path) = worst_path(&longest, |name| demangle(name) == *entry);
+        if path.is_empty() {
+            continue;
+        }
+        println!(
+            "cargo narf: frame budget: longest path on the stack of {entry}: \
+             {bytes} of {size} bytes"
+        );
+        if bytes > *size {
+            problems.push(format!(
+                "  the longest path on the stack of {entry} takes {bytes} bytes of its {size}: \
+                 shrink the path"
+            ));
+        }
+        if report || bytes > *size {
+            own_stack_paths.push(path);
+        }
+    }
     if report {
         for (name, count) in &recursive_groups {
             println!("  self-recursive: {name} ({count} instantiation(s))");
@@ -986,7 +1061,10 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
     // frame grew, or the exact new ceiling after a shrink), so print
     // it without needing a report-mode rebuild.
     if report || ceiling_mismatch {
-        for name in &path {
+        own_stack_paths.push(path);
+    }
+    for path in &own_stack_paths {
+        for name in path {
             println!(
                 "  path {:>7}  {}",
                 image.raw_frames.get(name).copied().unwrap_or(0),
@@ -1033,9 +1111,9 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
 #[cfg(test)]
 mod tests {
     use super::{
-        applicable, judge_worst_path, parse_allowlist, parse_stack_sizes,
-        parse_worst_path_ceilings, record_verdict, recursion_findings, worst_path, ArchScope,
-        VariantScope, CEILING_SLACK,
+        applicable, judge_worst_path, longest_paths, parse_allowlist, parse_stack_sizes,
+        parse_worst_path_ceilings, record_verdict, recursion_findings, shim_callees, worst_path,
+        ArchScope, VariantScope, CEILING_SLACK,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1051,6 +1129,22 @@ mod tests {
             vec![(0x1000, 0x48), (0x2000, 16384)]
         );
         assert!(parse_stack_sizes(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn names_what_the_largest_instance_of_a_shim_calls() {
+        const SMALL: &str = "_ZN14narf_scheduler3tcb11poll_erased17h0000000000000001E";
+        const LARGE: &str = "_ZN14narf_scheduler3tcb11poll_erased17h0000000000000002E";
+        const SHIM: &str = "_ZN4core3ptr13drop_in_place17h0000000000000003E";
+        let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let frames = BTreeMap::from([(SMALL.to_string(), 64), (LARGE.to_string(), 9000)]);
+        let calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::from([
+            (SMALL.to_string(), set(&["small_task"])),
+            (LARGE.to_string(), set(&["large_task", SHIM])),
+        ]);
+        let name = "narf_scheduler::tcb::poll_erased";
+        assert_eq!(shim_callees(name, &frames, &calls), ["large_task"]);
+        assert!(shim_callees("core::other", &frames, &calls).is_empty());
     }
 
     #[test]
@@ -1220,8 +1314,13 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let (bytes, path) = worst_path(&frames, &calls);
+        let longest = longest_paths(&frames, &calls);
+        let (bytes, path) = worst_path(&longest, |_| true);
         assert_eq!(bytes, 700);
         assert_eq!(path, vec!["a", "b", "c"]);
+        // From one function only, as for a stack that begins with it.
+        let (bytes, path) = worst_path(&longest, |name| name == "d");
+        assert_eq!((bytes, path), (50, vec!["d".to_string()]));
+        assert_eq!(worst_path(&longest, |name| name == "e"), (0, vec![]));
     }
 }

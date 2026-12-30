@@ -8,6 +8,7 @@
 use super::*;
 use crate::{drm::syncobj as so, intel_gpu_xe_uapi as xe};
 use narf_filesystem::{IoctlContext, MmapBacking};
+use narf_lib::tcb_arena::TcbArc;
 
 struct Cpu {
     wire: User,
@@ -140,9 +141,11 @@ impl Cpu {
 }
 impl IoctlContext for Cpu {
     fn read(&self, address: u64, data: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.wire.read(address, data)
     }
     fn write(&self, address: u64, data: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address == 64 && self.fail_report.load(core::sync::atomic::Ordering::Relaxed) {
             return Err(FsError::BadAddress);
         }
@@ -190,6 +193,9 @@ impl IoctlContext for Cpu {
     fn address_space_identity(&self) -> Option<u64> {
         Some(self.space.identity())
     }
+    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        self.space.next_mapped(start, end)
+    }
     fn remote_mm(&self) -> Option<Arc<dyn narf_filesystem::RemoteMm>> {
         self.remote.lock().clone()
     }
@@ -216,7 +222,7 @@ impl IoctlContext for Cpu {
 }
 #[derive(Debug)]
 struct Native {
-    mailbox: Arc<Mailbox>,
+    mailbox: TcbArc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
     /// A published standalone media GT (native Xe gt_id 1), if any.
     media: Option<crate::intel_gpu_user::MediaGtStatus>,
@@ -267,7 +273,7 @@ fn setup<M: MmioWindow, A: BootAllocator>(
     gt: &mut GuCGt<M, A>,
     w: &Window,
     platform: GtPlatform,
-) -> (Arc<Mailbox>, DeviceInfo) {
+) -> (TcbArc<Mailbox>, DeviceInfo) {
     setup_media(gt, w, platform, None)
 }
 fn setup_media<M: MmioWindow, A: BootAllocator>(
@@ -275,11 +281,11 @@ fn setup_media<M: MmioWindow, A: BootAllocator>(
     w: &Window,
     platform: GtPlatform,
     media: Option<crate::intel_gpu_user::MediaGtStatus>,
-) -> (Arc<Mailbox>, DeviceInfo) {
+) -> (TcbArc<Mailbox>, DeviceInfo) {
     w.0.borrow_mut().regs.insert(0xd00, 0x1e); // 25MHz crystal, timestamp /1
     let facts = gt.device_facts().unwrap();
     assert_eq!(facts.reference_clock, 25_000_000);
-    let mailbox = Arc::new(Mailbox {
+    let mailbox = TcbArc::new(Mailbox {
         status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
@@ -309,7 +315,7 @@ fn setup_media<M: MmioWindow, A: BootAllocator>(
         }),
         topology: gt.topology().cloned().map(Arc::new),
         vram: None,
-        backend: Some(Arc::new(Native {
+        backend: Some(TcbArc::new(Native {
             mailbox: mailbox.clone(),
             facts,
             media,
@@ -743,10 +749,10 @@ fn smoke_xe_native_exec_user_fence_close_and_retirement() -> TestResult {
             Poll::Ready(Some(Ok(0)))
         );
         let payload = core.find_fence(9).unwrap();
-        let exact: Arc<dyn narf_filesystem::DrmFence> = CompletionFence::as_drm_fence(&fence);
+        let exact: TcbArc<dyn narf_filesystem::DrmFence> = CompletionFence::as_drm_fence(&fence);
         assert!(so::to_drm_leaves(&payload)
             .iter()
-            .any(|leaf| Arc::ptr_eq(leaf, &exact)));
+            .any(|leaf| TcbArc::ptr_eq(leaf, &exact)));
         assert!(!payload.is_signalled());
         for handle in handles {
             assert_eq!(close(&file, &info, &user, abi::GEM_CLOSE, handle), Ok(0));
@@ -1228,7 +1234,7 @@ fn smoke_xe_vram_placement_queries_mmap_execution_and_reuse() -> TestResult {
         ],
         [bytes as u64, 0, bytes as u64]
     );
-    assert_eq!(u64_at(&xe_query(&file, &info, &user, 2), 16), 11);
+    assert_eq!(u64_at(&xe_query(&file, &info, &user, 2), 16), 43);
     let gt_list = xe_query(&file, &info, &user, 3);
     assert_eq!((u64_at(&gt_list, 24), u64_at(&gt_list, 32)), (2, 1));
     // xe_gem_create_ioctl EINVAL classes.
@@ -1652,7 +1658,7 @@ impl UserBackend for CcsBackend {
 fn smoke_xe2_compressed_binds_clear_flat_ccs_once() -> TestResult {
     use core::sync::atomic::Ordering;
     let platform = GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake);
-    let backend = Arc::new(CcsBackend {
+    let backend = TcbArc::new(CcsBackend {
         platform,
         clears: core::sync::atomic::AtomicU32::new(0),
     });
@@ -1737,7 +1743,7 @@ fn smoke_xe_bind_keeps_i915_read_only_userptr_read_only() -> TestResult {
         hwconfig: None,
         topology: None,
         vram: None,
-        backend: Some(Arc::new(CcsBackend {
+        backend: Some(TcbArc::new(CcsBackend {
             platform,
             clears: core::sync::atomic::AtomicU32::new(0),
         })),
@@ -1935,7 +1941,7 @@ fn smoke_xe_queries_abi_identity_and_clock_facts() -> TestResult {
             }
             2 => {
                 assert_eq!(u64_at(&reply, 8) & 65535, 0xe20b);
-                assert_eq!(u64_at(&reply, 16), 10);
+                assert_eq!(u64_at(&reply, 16), 42);
                 assert_eq!(
                     u64_at(&reply, 40),
                     if narf_filesystem::caller_capable(23) {
@@ -2485,7 +2491,7 @@ fn smoke_xe3_native_xe_all_skus_ips_engines_private_vm_cancel_and_completion() -
             let config = xe_query(&query_file, &info, &query_user, 2);
             // Low latency and, as on every graphics 20+ part, the
             // NO_COMPRESSION hint; no VRAM/USM.
-            assert_eq!(u64_at(&config, 16), 10);
+            assert_eq!(u64_at(&config, 16), 42);
             assert_eq!(
                 create_placed(&query_file, &info, &query_user, 4096, 1, 2, 1),
                 Err(FsError::InvalidData)
@@ -2790,7 +2796,8 @@ fn smoke_xe_mtl_media_gt1_published_queries_queues_and_exec() -> TestResult {
         .submit_user(now, pending.context.clone(), pending.batch, None)
         .unwrap();
     *pending.reply.result.lock() = Some(Ok(fence.clone()));
-    if let Some(waker) = pending.reply.waker.lock().take() {
+    let waker = pending.reply.waker.lock().take();
+    if let Some(waker) = waker {
         waker.wake();
     }
     assert_eq!(

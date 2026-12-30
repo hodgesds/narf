@@ -72,6 +72,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{
     bootstrap_mount_authority, registry, resolve, DirOps, FileType, FsError, FsInstance, Initramfs,
@@ -299,7 +300,7 @@ struct OwnerFs {
 }
 
 impl FsInstance for OwnerFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.inner.root()
     }
 
@@ -329,7 +330,7 @@ fn smoke_mount_pin_hooks_pin_and_release_inner() -> TestResult {
     let handle = match registry().mount_arc_with_source(
         &auth,
         "/fme-pin-disk",
-        Arc::new(MemFs::new("pin-disk-fs")),
+        TcbArc::new(MemFs::new("pin-disk-fs")),
         0,
         Some("/dev/stub_disk"),
     ) {
@@ -648,7 +649,11 @@ fn smoke_mount_lookup_identity_survives_callback_overmount() -> TestResult {
         }
         let selected = ns.resolve_absolute_with_root_identity(FILE, |fs, root, rel, identity| {
             let mounted = ns
-                .mount_arc(&auth, BASE, Arc::new(MemFs::new("identity-namespace-top")))
+                .mount_arc(
+                    &auth,
+                    BASE,
+                    TcbArc::new(MemFs::new("identity-namespace-top")),
+                )
                 .is_ok();
             let inode = crate::resolve_dentry(root, rel).ok();
             mounted
@@ -891,13 +896,13 @@ fn smoke_ns_overmount_stacks() -> TestResult {
     const PATH: &str = "/ns-stack";
 
     if ns
-        .mount_arc(&auth, PATH, alloc::sync::Arc::new(MemFs::new("ns-bottom")))
+        .mount_arc(&auth, PATH, TcbArc::new(MemFs::new("ns-bottom")))
         .is_err()
     {
         return TestResult::Fail("ns bottom mount failed");
     }
     if ns
-        .mount_arc(&auth, PATH, alloc::sync::Arc::new(MemFs::new("ns-top")))
+        .mount_arc(&auth, PATH, TcbArc::new(MemFs::new("ns-top")))
         .is_err()
     {
         return TestResult::Fail("ns overmount rejected — namespace lacks stacking");
@@ -1653,6 +1658,127 @@ fn smoke_vfs_flat_multi_file_read() -> TestResult {
 }
 kernel_test_in!("filesystem/e2e/mount", smoke_vfs_flat_multi_file_read);
 
+// ── Smoke 7b: symlinks of an archive ─────────────────────────────────
+//
+// `bin/uname` -> `busybox` and `sbin` -> `bin`, as BusyBox images have them.
+// They used to be regular files that held their target's name: execve of
+// `/bin/uname` was ENOEXEC, and a shell then ran the text "busybox" as a
+// script, which printed BusyBox's list of programs.
+//
+// References:
+//   Linux v7.4 `init/initramfs.c::do_symlink`.
+
+fn smoke_vfs_initramfs_symlinks() -> TestResult {
+    let entry = |name, mode, data| CpioEntry { name, mode, data };
+    let Some(fs) = make_initramfs(
+        "fme7b",
+        &[
+            entry("bin", 0o040755, b"".as_slice()),
+            entry("bin/busybox", 0o100755, b"the program"),
+            entry("bin/uname", 0o120777, b"busybox"),
+            entry("sbin", 0o120777, b"bin"),
+        ],
+    ) else {
+        return TestResult::Fail("CPIO build failed");
+    };
+
+    let Some(Ok(link)) = poll_once(crate::resolve_async_nofollow(fs.root(), "bin/uname")) else {
+        return TestResult::Fail("the link was not found");
+    };
+    if link.stat().mode.file_type != FileType::Symlink {
+        return TestResult::Fail("a symlink of the archive is not a symlink");
+    }
+    let mut buf = [0u8; 32];
+    if poll_once(link.read(0, &mut buf)) != Some(Ok(7)) || &buf[..7] != b"busybox" {
+        return TestResult::Fail("the link does not hold its target");
+    }
+
+    for path in ["bin/uname", "sbin/busybox", "sbin/uname"] {
+        let Some(Ok(file)) = poll_once(crate::resolve_async(fs.root(), path)) else {
+            return TestResult::Fail("a path through a symlink was not found");
+        };
+        if file.stat().mode.file_type != FileType::File
+            || poll_once(file.read(0, &mut buf)) != Some(Ok(11))
+            || &buf[..11] != b"the program"
+        {
+            return TestResult::Fail("a path through a symlink led to the wrong file");
+        }
+    }
+
+    // `d_type` of getdents64, in the root and below it.
+    let kind_of = |list: Vec<(alloc::string::String, FileType)>, name: &str| {
+        list.into_iter().find(|(n, _)| n == name).map(|(_, k)| k)
+    };
+    let Some(bin) = fs.root().lookup_dir("bin") else {
+        return TestResult::Fail("no bin directory");
+    };
+    if kind_of(fs.root().enumerate(0, 16), "sbin") != Some(FileType::Symlink)
+        || kind_of(fs.root().enumerate(0, 16), "bin") != Some(FileType::Dir)
+        || kind_of(bin.enumerate(0, 16), "uname") != Some(FileType::Symlink)
+        || kind_of(bin.enumerate(0, 16), "busybox") != Some(FileType::File)
+    {
+        return TestResult::Fail("a directory lists an entry with the wrong type");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/e2e/mount", smoke_vfs_initramfs_symlinks);
+
+/// `do_name` makes a device node, a FIFO or a socket with `init_mknod`.
+/// `do_header` passes over an entry of another kind than a file that has
+/// data, and over a symlink with a target longer than PATH_MAX.
+fn smoke_vfs_initramfs_special_files() -> TestResult {
+    let entry = |name, mode, data| CpioEntry { name, mode, data };
+    let long = [b'a'; 4097];
+    let mut archive = build_cpio_archive(&[
+        entry("null", 0o020666, b"".as_slice()),
+        entry("disk", 0o060660, b""),
+        entry("pipe", 0o010600, b""),
+        entry("sock", 0o140700, b""),
+        entry("odd", 0o020600, b"data"),
+        entry("long", 0o120777, &long),
+        entry("last", 0o100644, b"end"),
+    ]);
+    // c_rdevmajor and c_rdevminor of the first entry: /dev/null is 1:3.
+    archive[78..94].copy_from_slice(b"0000000100000003");
+    let Ok(fs) = Initramfs::from_cpio("fme7c", Vec::leak(archive)) else {
+        return TestResult::Fail("the archive was refused");
+    };
+    let root = fs.root();
+    for (name, kind) in [
+        ("null", FileType::Special),
+        ("disk", FileType::Block),
+        ("pipe", FileType::Fifo),
+        ("sock", FileType::Socket),
+        ("last", FileType::File),
+    ] {
+        let Some(file) = root.lookup(name) else {
+            return TestResult::Fail("an entry is missing");
+        };
+        if file.stat().mode.file_type != kind {
+            return TestResult::Fail("an entry has the wrong type");
+        }
+        let opens = !matches!(
+            file.open_instance_checked(false),
+            Err(FsError::NoDeviceAddress)
+        );
+        if opens != matches!(kind, FileType::Fifo | FileType::File) {
+            return TestResult::Fail("a node with no driver opened, or another did not");
+        }
+    }
+    if root.lookup("null").map(|f| f.rdev()) != Some(crate::devfs::linux_makedev(1, 3)) {
+        return TestResult::Fail("the device number is wrong");
+    }
+    let pipe = || root.lookup("pipe").and_then(|f| f.fifo_shared());
+    if !matches!((pipe(), pipe()), (Some(a), Some(b)) if Arc::ptr_eq(&a, &b)) {
+        return TestResult::Fail("two opens of a FIFO do not meet");
+    }
+    if root.lookup("odd").is_some() || root.lookup("long").is_some() {
+        return TestResult::Fail("an entry that Linux passes over was made");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/e2e/mount", smoke_vfs_initramfs_special_files);
+
 // ── Smoke 8: multiple simultaneous mounts ────────────────────────────
 //
 // Mount two independent FSes on "/fme8a" and "/fme8b".
@@ -1916,7 +2042,7 @@ kernel_test_in!(
 // Callers pass BLOCKING closures (block-I/O resolvers busy-spin in
 // `poll_blocking`), so holding the IRQ-disabling lock across the closure
 // deadlocked the box under an SMP statx storm. The fix clones the
-// `Arc<dyn FsInstance>` + relative path out, DROPS the lock, THEN runs the
+// `TcbArc<dyn FsInstance>` + relative path out, DROPS the lock, THEN runs the
 // closure.
 //
 // To prove the lock is no longer held across the closure, we perform a
@@ -2131,15 +2257,15 @@ kernel_test_in!(
 // can strand its owner and leave every CPU spinning in path resolution. These
 // wrappers deliberately re-enter the registry from both callback sites.
 struct ReentrantLookupDir {
-    inner: Arc<dyn DirOps>,
+    inner: TcbArc<dyn DirOps>,
 }
 
 impl DirOps for ReentrantLookupDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn crate::FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         self.inner.lookup(name)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let _ = registry().len();
         self.inner.lookup_dir(name)
     }
@@ -2150,11 +2276,11 @@ impl DirOps for ReentrantLookupDir {
 }
 
 struct ReentrantRootFs {
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
 }
 
 impl FsInstance for ReentrantRootFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let _ = registry().len();
         self.root.clone()
     }
@@ -2172,7 +2298,7 @@ fn smoke_vfs_mount_and_parent_callbacks_run_unlocked() -> TestResult {
         return TestResult::Fail("mkdir failed");
     }
     let fs = ReentrantRootFs {
-        root: Arc::new(ReentrantLookupDir {
+        root: TcbArc::new(ReentrantLookupDir {
             inner: backing_root,
         }),
     };
@@ -2202,11 +2328,11 @@ kernel_test_in!(
 static REENTRANT_DROP_RAN: AtomicUsize = AtomicUsize::new(0);
 
 struct ReentrantDropFs {
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
 }
 
 impl FsInstance for ReentrantDropFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
 
@@ -2223,7 +2349,7 @@ impl Drop for ReentrantDropFs {
 }
 
 struct CountingDir {
-    inner: Arc<dyn DirOps>,
+    inner: TcbArc<dyn DirOps>,
     callbacks: Arc<AtomicUsize>,
 }
 
@@ -2236,18 +2362,18 @@ impl DirOps for CountingDir {
         true
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn crate::FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         self.callbacks.fetch_add(1, Ordering::Relaxed);
         self.inner.lookup(name)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.callbacks.fetch_add(1, Ordering::Relaxed);
         self.inner.lookup_dir(name).map(|inner| {
-            Arc::new(Self {
+            TcbArc::new(Self {
                 inner,
                 callbacks: self.callbacks.clone(),
-            }) as Arc<dyn DirOps>
+            }) as TcbArc<dyn DirOps>
         })
     }
 
@@ -2255,7 +2381,7 @@ impl DirOps for CountingDir {
         self.inner.iter()
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> crate::FsFuture<'a, Arc<dyn crate::FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> crate::FsFuture<'a, TcbArc<dyn crate::FileOps>> {
         Box::pin(async move {
             let _path_mutation = crate::begin_path_mutation(self, &[name]);
             self.inner.create(name).await
@@ -2271,11 +2397,11 @@ impl DirOps for CountingDir {
 }
 
 struct CountingFs {
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
 }
 
 impl FsInstance for CountingFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.root.clone()
     }
 
@@ -2288,9 +2414,9 @@ fn smoke_mount_namespace_unmount_drops_after_unlock() -> TestResult {
     const PATH: &str = "/fme11-drop";
     REENTRANT_DROP_RAN.store(0, Ordering::Relaxed);
     let backing = MemFs::new("fme11-drop-backing");
-    let fs = Arc::new(ReentrantDropFs {
+    let fs = TcbArc::new(ReentrantDropFs {
         root: FsInstance::root(&backing),
-    }) as Arc<dyn FsInstance>;
+    }) as TcbArc<dyn FsInstance>;
     let auth = bootstrap_mount_authority();
     let ns = crate::initial_mount_ns();
     if ns.mount_arc(&auth, PATH, fs).is_err() {
@@ -2323,7 +2449,7 @@ fn smoke_vfs_rcu_walk_hits_and_invalidates_on_rename() -> TestResult {
     }
     let callbacks = Arc::new(AtomicUsize::new(0));
     let fs = CountingFs {
-        root: Arc::new(CountingDir {
+        root: TcbArc::new(CountingDir {
             inner: root,
             callbacks: callbacks.clone(),
         }),

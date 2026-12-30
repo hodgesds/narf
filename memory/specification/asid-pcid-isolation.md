@@ -72,8 +72,9 @@ pub unsafe fn switch_to(root: &PerDomainRoot);
 ```
 
 x86_64: writes `CR3 = (root.root_phys & PML4_MASK) | (pcid_for(root) as u64) | NOFLUSH`.
-aarch64: writes `TTBR0_EL1 = (root.root_phys & BADDR_MASK) | ((asid_for(root) as u64) << 48)`,
-then `DSB ISH; ISB`.
+aarch64: `context::activate_domain` writes
+`(root.root_phys & BADDR_MASK) | ((asid_for(root) as u64) << 48)`: `DSB ISH`, the write, `ISB`.
+It never sets CnP (§2.4).
 
 `pcid_for(root)` / `asid_for(root)` consult the allocator
 (§2). Both paths are non-flushing — TLB entries from the
@@ -86,7 +87,7 @@ destination tag stay live.
 | arch    | width | reserved   | usable                          |
 |---------|-------|------------|---------------------------------|
 | x86_64  | 12 bits | 0 (flushing fallback), 1..16 (domain roots) | 17..4095 for process roots |
-| aarch64 | 8 / 16 bits (per `ID_AA64MMFR0_EL1.ASIDBits`) | 0 (flushing fallback), 1..16 (domain roots) | 17..(2^N - 1) for process roots |
+| aarch64 | 8 / 16 bits (per `ID_AA64MMFR0_EL1.ASIDBits`) | 0 (the kernel's low root), 1..16 (domain roots) | 17..(2^N - 1) for process roots |
 
 ### 2.2 Allocation policy
 
@@ -136,15 +137,22 @@ ASID left, the next begins:
 A dead address space gives nothing back. Its ASID is invalidated (`ASIDE1IS`)
 before its frames are freed, because table walks may be cached as well.
 
-ASID 0 is the boot root's. If more CPUs run processes than there are ASIDs, a
-process root runs under ASID 0 too, and so does the root an executor goes back
-to when a rollover has given its ASID away. A CPU drops its TLB when it loads
-such a root and when it leaves it for the boot root.
+An executor that ran another task's address space goes back to the root it found
+(`context::save`, `context::restore`). If a rollover has given that root's ASID away
+meanwhile, the root gets a free one of the new generation. So a root may be cached
+under two ASIDs, and an ASID never names two roots in one generation.
 
-The leaves of a process carry `nG`, which the paging layer sets on every leaf in
-the low half: without it a translation is global and hits under every ASID.
-`TCR_EL1.AS` is set, so that all 16 bits count. All CPUs must have as many ASID
-bits as the boot CPU. One with fewer stays offline (`verify_cpu_asid_bits`).
+ASID 0 belongs to the kernel's low root and to `reserved_pg_dir`, which have no leaves,
+so nothing is cached under it. `TTBR0_EL1` is loaded in `context.rs` only, except at boot,
+at a resume from hibernation and while a CPU turns CnP on (§2.4), which invalidate
+everything themselves.
+
+Every CPU has `TCR_EL1.AS` set and so compares all 16 bits of an ASID where it has
+them. The boot CPU's width decides which ASIDs are given out (`context::init`), and a
+CPU with fewer bits does not come online (`context::verify_cpu`, Linux
+`verify_cpu_asid_bits`). Neither does one for which no ASID would be left if all CPUs
+ran an address space each, so an address space always finds one. A CPU invalidates its
+TLB before it turns the MMU on.
 
 ### 2.3 API
 
@@ -155,7 +163,60 @@ pub fn asid_for(domain: DomainId) -> u16;     // aarch64 (1..=16)
 pub fn current_generation() -> u64;
 pub fn invalidate_tag(domain: DomainId);      // arch-dispatched
 pub fn rollover_now();                         // generation += 1, full flush
+
+pub mod aarch64::context {
+    pub fn init();                             // on the boot CPU
+    pub fn verify_cpu(cpu: usize) -> Result<(), &'static str>; // on each other CPU
+    pub unsafe fn save() -> SavedRoot;
+    pub unsafe fn restore(saved: SavedRoot);
+}
+
+pub mod aarch64::cnp {
+    pub fn start_cpu() -> Result<(), &'static str>; // on each CPU, before it is online
+    pub fn settle(kdump: bool) -> bool;        // once, when they are; whether CnP is used
+    pub fn catch_up();                         // on a CPU that `settle` may not have reached
+}
 ```
+
+### 2.4 Common translations (aarch64 CnP)
+
+`TTBRn_EL1.CnP` (FEAT_TTCNP) lets CPUs that have it set, in practice the threads of one
+core, share what they have cached of the tables there. All of them must then find the same
+tables under the same ASID. `memory/src/aarch64/cnp.rs` decides on it as Linux v7.4 does:
+
+  * It is used if every CPU that is started at boot has it (`ID_AA64MMFR2_EL1.CnP`). NVIDIA
+    Carmel and HiSilicon HIP09 count as having none (`ARM64_WORKAROUND_DISABLE_CNP`).
+  * It is not used in a kernel that is started after a crash (`linux,elfcorehdr` in
+    `/chosen`, or `elfcorehdr=`), since CPUs of the kernel before may still run.
+  * A CPU that comes later and has none does not come online if the others use it.
+
+Which roots have the bit:
+
+| root | CnP | why |
+|---|---|---|
+| kernel, `TTBR1_EL1` | yes | one root for all CPUs, whose leaves are global |
+| address space | yes | an ASID names one root in a generation (§2.2) |
+| ASID 0: the kernel's low root, `reserved_pg_dir`, the identity map | no | several roots have this ASID |
+| domain | no | its fixed ASID can get another root while a CPU runs on the old one |
+
+`TTBR1_EL1` gets the bit on each CPU once the decision is made (`__cpu_replace_ttbr1`). For
+that the CPU runs a few instructions at their physical address, with an empty kernel half
+and a flushed TLB, so that no private translation is left beside a common one. The boot
+CPU calls every other one for it. A CPU that comes online at that moment looks for itself
+afterwards, and one that has interrupts masked for too long to answer does it in the
+interrupt that it then takes (`catch_up`). Until then it goes on without the bit, which the
+architecture allows.
+
+Before a CPU takes another context id as its active one, it loads `reserved_pg_dir`
+(`check_and_switch_context`). Otherwise it would still have the old ASID loaded with CnP
+when a rollover on another CPU gives that ASID away. An address space that is active and
+loaded already is left as it is.
+
+`VMALLE1` also drops common translations that another CPU has made, for the CPU that issues
+it, so the flush after a rollover is the same with CnP. No other invalidation is local.
+
+The bit is no part of a root's address: reads of a root mask it. A resume from hibernation
+loads both registers as they were saved, the bit included.
 
 ## 3. Selective TLB invalidation
 
@@ -196,6 +257,7 @@ Wrapper module `arch::aarch64::sysreg::tlbi`:
 
 ```rust
 pub unsafe fn tlbi_all_inner_shareable();
+pub unsafe fn tlbi_all_local();
 pub unsafe fn tlbi_asid_inner_shareable(asid: u16);
 pub unsafe fn tlbi_va_asid_inner_shareable(asid: u16, va: u64);
 ```
@@ -208,11 +270,13 @@ use the old translation (`ARM64_WORKAROUND_REPEAT_TLBI_SYNC` of Linux v7.4, by
 
 Address-space page-table mutation uses `VAAE1IS` (or last-level
 `VAALE1IS`) because the modified root may not be active on the issuing CPU, and
-because an address space can have entries under more than one ASID.
-Teardown uses `ASIDE1IS`; a context switch invalidates only after a rollover.
+because it can have entries under more than one ASID.
+Teardown uses `ASIDE1IS`; a context switch invalidates only after a rollover. Every leaf of the low half has nG, so its translations are cached
+under the ASID, and `ASIDE1IS` and `VAE1IS` reach all of them. Kernel leaves are
+global and are invalidated with `VAAE1IS`, `VAALE1IS` or `VMALLE1IS`.
 
-A task may issue a `TLBI` on one CPU and its `DSB` on another. `kernel_switch`
-therefore runs a `DSB ISH`, as Linux `__switch_to`.
+A task may issue a `TLBI` or cache maintenance on one CPU and its `DSB` on another.
+`kernel_switch` therefore runs a `DSB ISH`, as Linux `__switch_to`.
 
 ## 4. Cross-CPU TLB shootdown
 
@@ -321,13 +385,12 @@ on the writer CPU; frame ownership is never released before completion.
 On aarch64, every request uses an Inner Shareable TLBI operation
 (`VMALLE1IS` for an untagged one, as Linux `flush_tlb_all`). The architecture
 propagates it across the shareability domain, so the software SGI half is
-omitted, and it does not matter which CPU issues it. The local flushes are the
-`VMALLE1` that a CPU owes after a rollover and the one around ASID 0 (§2.2).
-They run with interrupts masked together with the TTBR0 write, so all stay on
-one CPU.
+omitted, and it does not matter which CPU issues it. The one local flush is the
+`VMALLE1` that a CPU owes after a rollover (§2.2). It runs with interrupts masked
+together with the TTBR0 write, so both stay on one CPU.
 
-New page tables are zeroed before their descriptor is visible (`pmd_install`),
-since another thread's CPU may walk through them at once.
+A new page table is filled before its descriptor is visible (`paging::link_table`,
+Linux `pmd_install`), since another thread's CPU may walk through it at once.
 
 ## 5. Test surface
 
@@ -336,11 +399,16 @@ since another thread's CPU may walk through them at once.
 | `pcid_alloc_per_domain_unique`     | distinct domains get distinct PCIDs |
 | `asid_alloc_per_domain_unique`     | aarch64 mirror                 |
 | `process_contexts_are_unique_and_retired_before_reuse` | x86_64: live process tags are disjoint; retirement clears ownership only after tag-wide invalidation; x86 fallback issues no tag before the all-CPU gate |
-| `asid_rollover` | running address spaces keep their ASID, others get free ones, each CPU flushes once |
-| `asid_resume_and_shortage` | an id is resumed only in its generation; the CPU without an ASID gets none |
-| `ttbr0_carries_the_asid` | `TCR_EL1.AS`, root and ASID in TTBR0_EL1, save and restore |
-| `aarch64_user_leaves_are_not_global` | `nG` on low-half leaves of every size, none on kernel ones |
-| `aarch64_unmap_reaches_a_thread_on_another_cpu` | the other CPU loses the translation, and its ASID stays |
+| `asid_rollover` | aarch64: what runs keeps its ASID, others get free ones, each CPU flushes once |
+| `asid_resume_and_limit` | an old id is resumed with an ASID of its own; as many CPUs as may be online find one each |
+| `translations_are_found_under_their_asid_alone` | switches between address spaces, and to the kernel's root |
+| `rollover_keeps_address_spaces_apart` | the same on the live allocator, across generations |
+| `saved_root_is_restored_with_an_asid` | save and restore, before and after a rollover |
+| `cnp_is_used_if_all_cpus_have_it` | the decision of §2.4 with made-up registers, and late CPUs |
+| `ttbr0_has_cnp_with_an_asid_only` | the value for `TTBR0_EL1`; root and ASID read the same with CnP |
+| `cnp_goes_with_address_spaces` | both registers of this CPU, also after a second load and a restore |
+| `cnp_is_made_up_for` | a CPU without CnP for the kernel's root turns it on and goes on with its address space |
+| `asid_has_all_its_bits` | `TCR_EL1.AS`, and `verify_cpu` of a CPU that is online |
 | `pcid_rollover_bumps_generation`   | rollover_now() bumps generation + invalidates |
 | `invpcid_single_compiles`          | INVPCID type-1 wrapper assembles cleanly |
 | `tlbi_aside1is_compiles`           | aarch64 ASIDE1IS wrapper assembles cleanly |

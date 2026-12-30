@@ -5,10 +5,11 @@
 //! Ordered SDMA5.2 kernel VRAM work. A reset never completes a clear:
 //! the whole front request is replayed before any later recycled-range clear.
 use crate::amdgpu_navi22_submit::{KernelOp, MAX_PACKET_BYTES};
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{DrmFence, FsError};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug)]
 struct Completion(AtomicBool);
@@ -43,7 +44,7 @@ impl DrmFence for Completion {
 }
 struct Request {
     op: KernelOp,
-    done: Arc<Completion>,
+    done: TcbArc<Completion>,
     held: Option<Arc<dyn Send + Sync>>,
     upload: Option<(
         narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
@@ -60,7 +61,7 @@ impl core::fmt::Debug for Request {
 }
 #[derive(Debug, Default)]
 struct State {
-    queued: VecDeque<Request>,
+    queued: narf_lib::tcb_map::TcbQueue<Request>,
     draining: bool,
     /// Enqueues and recovery publication wake a failed drain without losing
     /// a kick that raced its final error check.
@@ -104,7 +105,7 @@ struct Binding {
     card: u32,
     stage: crate::amdgpu_gart::Stage,
     access: narf_lib::mutex::SharedMutex<()>,
-    last: SharedRegistryLock<Option<Arc<dyn DrmFence>>>,
+    last: SharedRegistryLock<Option<TcbArc<dyn DrmFence>>>,
 }
 static BINDING: SharedRegistryLock<Option<Arc<Binding>>> = SharedRegistryLock::new(None);
 
@@ -183,7 +184,7 @@ impl Engine {
             state.kick()
         };
         if start {
-            narf_scheduler::spawn(self.clone().drain());
+            crate::domain::spawn(self.clone().drain());
         }
     }
     fn enqueue(
@@ -194,17 +195,20 @@ impl Engine {
             narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemPlacement>,
             u64,
         )>,
-    ) -> Result<Arc<dyn DrmFence>, FsError> {
+    ) -> Result<TcbArc<dyn DrmFence>, FsError> {
         if !self.active.load(Ordering::Acquire) {
             return Err(FsError::NoDevice);
         }
         if !valid(op) {
             return Err(FsError::InvalidData);
         }
-        let done = Arc::new(Completion(AtomicBool::new(false)));
+        let done = TcbArc::new(Completion(AtomicBool::new(false)));
         {
             let mut state = self.state.lock();
-            state.queued.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+            state
+                .queued
+                .try_reserve_one()
+                .map_err(|()| FsError::NoSpace)?;
             state.queued.push_back(Request {
                 op,
                 done: done.clone(),
@@ -261,7 +265,7 @@ impl crate::amdgpu_gem::VramClear for Clearer {
         address: u64,
         bytes: u64,
         held: Arc<dyn Send + Sync>,
-    ) -> Result<Arc<dyn DrmFence>, FsError> {
+    ) -> Result<TcbArc<dyn DrmFence>, FsError> {
         self.0.enqueue(
             KernelOp::Fill {
                 dst: address,
@@ -344,7 +348,7 @@ async fn readback(
     Ok(())
 }
 
-async fn await_done(done: &Arc<dyn DrmFence>) -> Result<(), FsError> {
+async fn await_done(done: &TcbArc<dyn DrmFence>) -> Result<(), FsError> {
     let deadline = narf_time::monotonic_ns().saturating_add(5_000_000_000);
     loop {
         // Sequence before the sample: a completion between them still wakes.
@@ -619,13 +623,13 @@ mod tests {
     kernel_test_in!("drivers/gpu/amdgpu/navi22", rdna2_vram_blit_plans_rows);
 
     fn rdna2_cancelled_copy_retains_backing_until_completion() -> TestResult {
-        struct Held(Arc<AtomicBool>, Arc<Completion>);
+        struct Held(Arc<AtomicBool>, TcbArc<Completion>);
         impl Drop for Held {
             fn drop(&mut self) {
                 self.0.store(!self.1.is_signalled(), Ordering::Release);
             }
         }
-        let done = Arc::new(Completion(AtomicBool::new(false)));
+        let done = TcbArc::new(Completion(AtomicBool::new(false)));
         let retired = Arc::new(AtomicBool::new(false));
         let held = Arc::new(Held(retired.clone(), done.clone()));
         let mut state = State::default();
@@ -658,8 +662,8 @@ mod tests {
     );
 
     fn rdna2_vram_queue_orders_recycled_ranges_across_recovery() -> TestResult {
-        let first = Arc::new(Completion(AtomicBool::new(false)));
-        let recycled = Arc::new(Completion(AtomicBool::new(false)));
+        let first = TcbArc::new(Completion(AtomicBool::new(false)));
+        let recycled = TcbArc::new(Completion(AtomicBool::new(false)));
         let op = KernelOp::Fill {
             dst: 0x9_0000_0000,
             bytes: MAX_PACKET_BYTES + 4096,

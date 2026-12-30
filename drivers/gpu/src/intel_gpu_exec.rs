@@ -182,8 +182,10 @@ impl ExecRequest {
             return Err(FsError::InvalidData);
         }
         let space = self.address_space_inner(format, pat_index, table_pat)?;
-        if platform.is_some_and(|p| !space.within_dma_bits(p)) {
-            return Err(FsError::InvalidData);
+        if let Some(platform) = platform {
+            if !space.within_dma_bits(platform)? {
+                return Err(FsError::InvalidData);
+            }
         }
         Ok(ResidentBatch {
             space,
@@ -216,7 +218,7 @@ impl ExecRequest {
         user: &dyn IoctlContext,
         address: u64,
         gem: &GemState,
-        syncobjs: &narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+        syncobjs: &narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
     ) -> Result<(Self, crate::intel_gpu_exec_sync::SyncRequest), FsError> {
         let wire = ExecWire::read(user, address, true)?;
         let sync = crate::intel_gpu_exec_sync::SyncRequest::read(user, &wire.request, syncobjs)?;
@@ -467,12 +469,14 @@ impl ExecRequest {
             dumpable: Vec::new(),
             dma_leaves: BTreeMap::new(),
             dma_mappings: Vec::new(),
+            placement: Vec::new(),
         };
         space
             .dumpable
             .try_reserve_exact(self.objects.iter().filter(|entry| entry.capture).count())
             .map_err(|_| FsError::OutOfMemory)?;
         for entry in &self.objects {
+            space.pin(&entry.object)?;
             // A purged object has no pages to bind (i915_vma_pin: EFAULT).
             if entry.object.is_purged() {
                 return Err(FsError::BadAddress);
@@ -499,20 +503,31 @@ impl ExecRequest {
                     writable: entry.writable,
                     pat: pat_index,
                     dumpable: true,
+                    dontneed: false,
                 });
             }
-            space
-                .tables
-                .as_mut()
-                .expect("owned tables")
-                .map_pages_with_pat(
-                    &mut space.memory,
-                    entry.va,
-                    entry.object.pages(),
-                    pat_index,
-                    entry.writable,
-                )
-                .map_err(map_error)?;
+            let mut done = 0;
+            while done < entry.object.size() / PAGE {
+                let left = entry.object.size() / PAGE - done;
+                let pages = entry.object.page_range(done, left.min(VmJob::STEP))?;
+                if pages.is_empty() {
+                    break;
+                }
+                let found = pages.len() as u64;
+                space
+                    .tables
+                    .as_mut()
+                    .expect("owned tables")
+                    .map_pages_with_pat(
+                        &mut space.memory,
+                        entry.va + done * PAGE,
+                        pages.into_iter(),
+                        pat_index,
+                        entry.writable,
+                    )
+                    .map_err(map_error)?;
+                done += found;
+            }
         }
         Ok(space)
     }
@@ -542,13 +557,11 @@ pub struct ResidentBatch {
 }
 
 /// A job's VM as the GPU page-fault service sees it: the ASID its LRC
-/// carries (`CTX_ASID`), whether unmapped pages read scratch, and the bytes
-/// its tables map against the 512 MiB job budget.
+/// carries (`CTX_ASID`), and whether unmapped pages read scratch.
 #[derive(Clone, Copy, Debug)]
 struct FaultVm {
     asid: u32,
     scratch: bool,
-    bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -561,6 +574,9 @@ pub(crate) struct VmMapping {
     pub pat: u8,
     /// DRM_XE_VM_BIND_FLAG_DUMPABLE; copied with every split/replacement.
     pub dumpable: bool,
+    /// Advised DRM_XE_VMA_PURGEABLE_STATE_DONTNEED (`vma->attr.purgeable_state`);
+    /// copied likewise. The object counts the published ones that are not.
+    pub dontneed: bool,
 }
 
 /// Whether `[address, address + size)` is fully covered by writable VM
@@ -622,6 +638,157 @@ pub(crate) struct DiagnosticVm<'a> {
     pub mappings: &'a [VmMapping],
 }
 
+/// The job of a VM while its tables are built. How much a VM maps is up to the
+/// program, so they are built in steps, between which others can have the CPU.
+#[derive(Debug)]
+struct VmJob<'a> {
+    batch: ResidentBatch,
+    /// Of a program's VM. A purged object is nothing there: scratch pages, or a
+    /// fault of the GPU (`xe_pt_stage_bind`). The kernel's own jobs need all pages.
+    user: bool,
+    mappings: &'a [VmMapping],
+    scratch: bool,
+    /// The mapping to go on with, and how many of its pages are in the tables.
+    next: usize,
+    done: u64,
+    /// Where each object, by its address, is among those of the job: a set, not
+    /// a linear scan per mapping (O(n^2) at the mapping bound).
+    resident: BTreeMap<usize, usize>,
+}
+
+impl VmJob<'_> {
+    /// Pages mapped in one step, a multiple of the 16 that Alchemist maps
+    /// together. The list of them is the largest piece of memory a job takes.
+    const STEP: u64 = 8192;
+
+    /// Map some more pages. Returns whether there are others left.
+    fn step(&mut self) -> Result<bool, FsError> {
+        let mappings = self.mappings;
+        let mut room = Self::STEP;
+        while room != 0 {
+            let Some(mapping) = mappings.get(self.next) else {
+                return Ok(false);
+            };
+            let count = if let Some(object) = &mapping.object {
+                if self.done == 0 {
+                    self.retain(object, mapping.writable)?;
+                }
+                let count = (mapping.length / PAGE - self.done).min(Self::STEP);
+                self.map_object_pages(object, mapping, count)?;
+                count
+            } else {
+                if !self.scratch {
+                    let space = &mut self.batch.space;
+                    space
+                        .tables
+                        .as_mut()
+                        .expect("owned tables")
+                        .map_null_pages(
+                            &mut space.memory,
+                            mapping.va,
+                            mapping.length / PAGE,
+                            mapping.pat,
+                        )
+                        .map_err(map_error)?;
+                }
+                mapping.length / PAGE - self.done
+            };
+            self.done += count;
+            if self.done == mapping.length / PAGE {
+                self.next += 1;
+                self.done = 0;
+            }
+            room = room.saturating_sub(count);
+        }
+        Ok(self.next < mappings.len())
+    }
+
+    /// The job keeps `object`, and until it is reserved for the job its pages
+    /// stay where they are.
+    fn retain(
+        &mut self,
+        object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+        writable: bool,
+    ) -> Result<(), FsError> {
+        let space = &mut self.batch.space;
+        let key = &**object as *const GemObject as usize;
+        if let Some(&at) = self.resident.get(&key) {
+            space.objects[at].1 |= writable;
+            return Ok(());
+        }
+        space.pin(object)?;
+        if !self.user && object.is_purged() {
+            return Err(FsError::BadAddress);
+        }
+        self.resident.insert(key, space.objects.len());
+        space.objects.push((object.clone(), writable));
+        Ok(())
+    }
+
+    /// Map `count` pages of `mapping`, which names `object`, after those done.
+    fn map_object_pages(
+        &mut self,
+        object: &GemObject,
+        mapping: &VmMapping,
+        count: u64,
+    ) -> Result<(), FsError> {
+        // The tables are allocated while this is walked.
+        let pages = object.page_range(mapping.offset / PAGE + self.done, count)?;
+        let va = mapping.va + self.done * PAGE;
+        let found = pages.len() as u64;
+        let space = &mut self.batch.space;
+        let tables = space.tables.as_mut().expect("owned tables");
+        if !object.is_vram() {
+            tables
+                .map_pages_with_pat(
+                    &mut space.memory,
+                    va,
+                    pages.into_iter(),
+                    mapping.pat,
+                    mapping.writable,
+                )
+                .map_err(map_error)?;
+        } else if object.vram_page_size() == 65536 {
+            for (i, phys) in pages.into_iter().enumerate().step_by(16) {
+                tables
+                    .map_device_64k_with_pat(
+                        &mut space.memory,
+                        va + i as u64 * PAGE,
+                        phys,
+                        mapping.pat,
+                        mapping.writable,
+                    )
+                    .map_err(map_error)?;
+            }
+        } else {
+            for (i, phys) in pages.into_iter().enumerate() {
+                tables
+                    .map_device_with_pat(
+                        &mut space.memory,
+                        va + i as u64 * PAGE,
+                        phys,
+                        mapping.pat,
+                        mapping.writable,
+                    )
+                    .map_err(map_error)?;
+            }
+        }
+        // A foreign import whose exporter moved since its pages were
+        // installed has none: never submit tables with holes. The
+        // exec maps it again and retries (`intel_gpu_prime`).
+        if object.is_imported() && found != count {
+            return Err(FsError::WouldBlock);
+        }
+        Ok(())
+    }
+
+    /// The job, once [`Self::step`] has nothing left to do.
+    fn finish(self) -> Result<ResidentBatch, FsError> {
+        self.batch.check_dma_bits()?;
+        Ok(self.batch)
+    }
+}
+
 impl ResidentBatch {
     pub(crate) fn from_vm(
         platform: GtPlatform,
@@ -630,6 +797,49 @@ impl ResidentBatch {
         scratch: bool,
         user_fence: Option<(u64, u64)>,
     ) -> Result<Self, FsError> {
+        let mut job = Self::begin_vm(platform, mappings, address, scratch, user_fence)?;
+        while job.step()? {}
+        job.finish()
+    }
+
+    /// [`Self::from_vm`] for a VM of any size: others get the CPU in between.
+    /// With a `width` it is the job of a parallel queue, whose `addresses` have one
+    /// batch per lane.
+    pub(crate) async fn from_user_vm(
+        platform: GtPlatform,
+        mappings: &[VmMapping],
+        addresses: Option<&[u64]>,
+        width: Option<usize>,
+        scratch: bool,
+        user_fence: Option<(u64, u64)>,
+    ) -> Result<Self, FsError> {
+        let parallel = width
+            .map(|width| Self::parallel_children(mappings, addresses, width))
+            .transpose()?;
+        let mut job = Self::begin_vm(
+            platform,
+            mappings,
+            addresses.map(|addresses| addresses[0]),
+            scratch,
+            user_fence,
+        )?;
+        job.user = true;
+        while job.step()? {
+            narf_scheduler::yield_now().await;
+        }
+        let mut batch = job.finish()?;
+        batch.parallel = parallel;
+        Ok(batch)
+    }
+
+    /// Check a VM's job and make its empty tables.
+    fn begin_vm(
+        platform: GtPlatform,
+        mappings: &[VmMapping],
+        address: Option<u64>,
+        scratch: bool,
+        user_fence: Option<(u64, u64)>,
+    ) -> Result<VmJob<'_>, FsError> {
         let (format, leaf_pat, table_pat) = match platform {
             GtPlatform::Integrated(crate::intel_gpu::Generation::MeteorLake) => {
                 (PteFormat::XeLpg, 3, 2)
@@ -645,7 +855,6 @@ impl ResidentBatch {
             _ if platform.is_headless_integrated() => (PteFormat::Xe2, 2, 2),
             _ => return Err(FsError::NotImplemented),
         };
-        let mut bytes = 0u64;
         for m in mappings {
             if m.va % PAGE != 0
                 || m.length == 0
@@ -678,12 +887,6 @@ impl ResidentBatch {
                     return Err(FsError::InvalidData);
                 }
             }
-            if m.object.is_some() || !scratch {
-                bytes = bytes.checked_add(m.length).ok_or(FsError::OutOfMemory)?;
-            }
-        }
-        if bytes > 512 * 1024 * 1024 {
-            return Err(FsError::OutOfMemory);
         }
         let length = if let Some(address) = address {
             if address & 7 != 0 {
@@ -742,6 +945,7 @@ impl ResidentBatch {
             dumpable: Vec::new(),
             dma_leaves: BTreeMap::new(),
             dma_mappings: Vec::new(),
+            placement: Vec::new(),
         };
         space
             .dumpable
@@ -750,115 +954,35 @@ impl ResidentBatch {
         space
             .dumpable
             .extend(mappings.iter().filter(|m| m.dumpable).cloned());
-        // Residency dedup by object identity: a set, not a linear scan
-        // per mapping (O(n^2) at the mapping bound).
-        let mut resident: BTreeSet<usize> = BTreeSet::new();
-        for mapping in mappings {
-            if let Some(object) = &mapping.object {
-                if resident.insert(&**object as *const _ as usize) {
-                    space.objects.push((object.clone(), mapping.writable));
-                } else if let Some((_, writable)) = space
-                    .objects
-                    .iter_mut()
-                    .find(|(old, _)| narf_lib::tcb_arena::TcbArc::ptr_eq(old, object))
-                {
-                    *writable |= mapping.writable;
-                }
-                let pages = || {
-                    object
-                        .pages()
-                        .skip((mapping.offset / PAGE) as usize)
-                        .take((mapping.length / PAGE) as usize)
-                };
-                let mapped = if object.is_vram() {
-                    let mut mapped = 0u64;
-                    for (i, phys) in pages().enumerate() {
-                        mapped += 1;
-                        let tables = space.tables.as_mut().expect("owned tables");
-                        let va = mapping.va + i as u64 * PAGE;
-                        if object.vram_page_size() == 65536 {
-                            if i % 16 != 0 {
-                                continue;
-                            }
-                            tables.map_device_64k_with_pat(
-                                &mut space.memory,
-                                va,
-                                phys,
-                                mapping.pat,
-                                mapping.writable,
-                            )
-                        } else {
-                            tables.map_device_with_pat(
-                                &mut space.memory,
-                                va,
-                                phys,
-                                mapping.pat,
-                                mapping.writable,
-                            )
-                        }
-                        .map_err(map_error)?;
-                    }
-                    mapped
-                } else {
-                    space
-                        .tables
-                        .as_mut()
-                        .expect("owned tables")
-                        .map_pages_with_pat(
-                            &mut space.memory,
-                            mapping.va,
-                            pages(),
-                            mapping.pat,
-                            mapping.writable,
-                        )
-                        .map_err(map_error)?
-                };
-                // A foreign import whose exporter moved since its pages were
-                // installed has none: never submit tables with holes. The
-                // exec maps it again and retries (`intel_gpu_prime`).
-                if object.is_imported() && mapped != mapping.length / PAGE {
-                    return Err(FsError::WouldBlock);
-                }
-            } else if !scratch {
-                space
-                    .tables
-                    .as_mut()
-                    .expect("owned tables")
-                    .map_null_pages(
-                        &mut space.memory,
-                        mapping.va,
-                        mapping.length / PAGE,
-                        mapping.pat,
-                    )
-                    .map_err(map_error)?;
-            }
-        }
-        if !space.within_dma_bits(platform) {
-            return Err(FsError::InvalidData);
-        }
-        Ok(Self {
-            space,
-            format,
-            platform: Some(platform),
-            no_preempt: false,
-            address: address.unwrap_or(0),
-            length,
-            user_fence,
-            skip_batch: address.is_none(),
-            implicit_sync: false,
-            parallel: None,
-            fault_vm: None,
+        Ok(VmJob {
+            batch: Self {
+                space,
+                format,
+                platform: Some(platform),
+                no_preempt: false,
+                address: address.unwrap_or(0),
+                length,
+                user_fence,
+                skip_batch: address.is_none(),
+                implicit_sync: false,
+                parallel: None,
+                fault_vm: None,
+            },
+            user: false,
+            mappings,
+            scratch,
+            next: 0,
+            done: 0,
+            resident: BTreeMap::new(),
         })
     }
 
-    pub(crate) fn from_vm_parallel(
-        platform: GtPlatform,
+    /// The batches of the lanes after the first of a parallel job.
+    fn parallel_children(
         mappings: &[VmMapping],
         addresses: Option<&[u64]>,
         width: usize,
-        scratch: bool,
-        user_fence: Option<(u64, u64)>,
-    ) -> Result<Self, FsError> {
+    ) -> Result<Vec<u64>, FsError> {
         if !(2..=crate::intel_gpu_user::MAX_PARALLEL_WIDTH).contains(&width)
             || addresses.is_some_and(|a| a.len() != width)
         {
@@ -887,36 +1011,16 @@ impl ResidentBatch {
         } else {
             children.resize(width - 1, 0);
         }
-        let mut batch = Self::from_vm(
-            platform,
-            mappings,
-            addresses.map(|a| a[0]),
-            scratch,
-            user_fence,
-        )?;
-        batch.parallel = Some(children);
-        Ok(batch)
+        Ok(children)
     }
     pub(crate) fn parallel(&self) -> Option<&[u64]> {
         self.parallel.as_deref()
     }
 
-    /// Tag the job with its VM's ASID (`xe_lrc_init`'s `CTX_ASID`), built
-    /// from `mappings` on a VM with `scratch` pages; 0 leaves it untagged.
-    pub(crate) fn set_fault_vm(&mut self, asid: u32, scratch: bool, mappings: &[VmMapping]) {
-        if asid == 0 {
-            return;
-        }
-        let bytes = mappings
-            .iter()
-            .filter(|m| m.object.is_some() || !scratch)
-            .map(|m| m.length)
-            .fold(0, u64::saturating_add);
-        self.fault_vm = Some(FaultVm {
-            asid,
-            scratch,
-            bytes,
-        });
+    /// Tag the job with its VM's ASID (`xe_lrc_init`'s `CTX_ASID`), of a VM
+    /// with `scratch` pages or without; 0 leaves it untagged.
+    pub(crate) fn set_fault_vm(&mut self, asid: u32, scratch: bool) {
+        self.fault_vm = (asid != 0).then_some(FaultVm { asid, scratch });
     }
 
     /// The ASID the job's LRC carries, or 0 for none.
@@ -932,14 +1036,13 @@ impl ResidentBatch {
     /// written, so the job keeps every page it can reach until it retires and
     /// no eviction moves one meanwhile. Returns whether any leaf changed; the
     /// caller publishes the tables and invalidates the TLB before the GPU
-    /// retries. The job budget still holds: past 512 MiB of mapped bytes is
-    /// ENOMEM.
+    /// retries.
     pub(crate) fn fault_map(
         &mut self,
         mappings: &[VmMapping],
         completion: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
     ) -> Result<bool, FsError> {
-        let mut vm = self.fault_vm.ok_or(FsError::InvalidData)?;
+        let vm = self.fault_vm.ok_or(FsError::InvalidData)?;
         let platform = self.platform.ok_or(FsError::InvalidData)?;
         let bits = platform.physical_bits();
         let mut changed = false;
@@ -952,37 +1055,18 @@ impl ResidentBatch {
             {
                 return Err(FsError::InvalidData);
             }
-            let counted = m.object.is_some() || !vm.scratch;
-            if counted
-                && vm
-                    .bytes
-                    .checked_add(m.length)
-                    .is_none_or(|bytes| bytes > 512 * 1024 * 1024)
-            {
-                return Err(FsError::OutOfMemory);
-            }
-            let mut written = 0u64;
             if let Some(object) = &m.object {
                 if let Some(dma) = self.space.memory.requester().cloned() {
                     self.space.map_object(object, &dma)?;
                 }
                 // A 64 KiB VRAM page (DG2 only, no USM) is never rebound in
-                // place, nor VRAM on an iGPU; every page must fit the DMA mask.
+                // place, nor VRAM on an iGPU.
                 if m.offset
                     .checked_add(m.length)
                     .is_none_or(|end| end > object.size())
                     || (m.writable && object.is_read_only())
                     || (object.is_vram()
                         && (object.vram_page_size() == 65536 || platform.is_headless_integrated()))
-                    || object
-                        .pages()
-                        .skip((m.offset / PAGE) as usize)
-                        .take((m.length / PAGE) as usize)
-                        .any(|physical| {
-                            self.space
-                                .device_page(object, physical)
-                                .is_none_or(|address| address >> bits != 0)
-                        })
                 {
                     return Err(FsError::InvalidData);
                 }
@@ -1009,66 +1093,66 @@ impl ResidentBatch {
                         completion,
                     );
                 }
+                // The fence is on it, so it stays what it is now. A purged object
+                // is mapped nowhere, and scratch pages answer in its place.
+                if object.is_purged() {
+                    continue;
+                }
+                let count = m.length / PAGE;
                 let mut pages = 0u64;
-                for (i, phys) in object
-                    .pages()
-                    .skip((m.offset / PAGE) as usize)
-                    .take((m.length / PAGE) as usize)
-                    .enumerate()
-                {
-                    pages += 1;
-                    let phys = self
-                        .space
-                        .device_page(object, phys)
-                        .ok_or(FsError::NoDevice)?;
-                    let page = if object.is_vram() {
-                        crate::intel_gpu_ppgtt::Rebind::Device(phys)
-                    } else {
-                        crate::intel_gpu_ppgtt::Rebind::System(phys)
-                    };
-                    let tables = self.space.tables.as_mut().expect("owned tables");
-                    if tables
-                        .rebind(
-                            &mut self.space.memory,
-                            m.va + i as u64 * PAGE,
-                            page,
-                            m.pat,
-                            m.writable,
-                        )
-                        .map_err(map_error)?
-                    {
-                        written += 1;
+                while pages < count {
+                    let mut list = object
+                        .page_range(m.offset / PAGE + pages, (count - pages).min(VmJob::STEP))?;
+                    if list.is_empty() {
+                        break;
+                    }
+                    // Every page must fit the DMA mask before a running job can
+                    // reach it.
+                    for page in &mut list {
+                        *page = self
+                            .space
+                            .device_page(object, *page)
+                            .filter(|address| address >> bits == 0)
+                            .ok_or(FsError::InvalidData)?;
+                    }
+                    for address in list {
+                        let page = if object.is_vram() {
+                            crate::intel_gpu_ppgtt::Rebind::Device(address)
+                        } else {
+                            crate::intel_gpu_ppgtt::Rebind::System(address)
+                        };
+                        changed |= self
+                            .space
+                            .tables
+                            .as_mut()
+                            .expect("owned tables")
+                            .rebind(
+                                &mut self.space.memory,
+                                m.va + pages * PAGE,
+                                page,
+                                m.pat,
+                                m.writable,
+                            )
+                            .map_err(map_error)?;
+                        pages += 1;
                     }
                 }
                 // An import whose exporter moved has no pages: the GPU faults
                 // again once it is mapped (`intel_gpu_prime`).
-                if pages != m.length / PAGE {
+                if pages != count {
                     return Err(FsError::WouldBlock);
                 }
             } else if !vm.scratch {
-                for page in 0..m.length / PAGE {
-                    let tables = self.space.tables.as_mut().expect("owned tables");
-                    if tables
-                        .rebind(
-                            &mut self.space.memory,
-                            m.va + page * PAGE,
-                            crate::intel_gpu_ppgtt::Rebind::Null,
-                            m.pat,
-                            true,
-                        )
-                        .map_err(map_error)?
-                    {
-                        written += 1;
-                    }
-                }
+                changed |= self
+                    .space
+                    .tables
+                    .as_mut()
+                    .expect("owned tables")
+                    .rebind_null_pages(&mut self.space.memory, m.va, m.length / PAGE, m.pat)
+                    .map_err(map_error)?;
             }
-            if counted {
-                vm.bytes += written * PAGE;
-                self.fault_vm = Some(vm);
-            }
-            changed |= written != 0;
         }
-        if !self.space.within_dma_bits(platform) {
+        if !self.space.within_dma_bits(platform)? {
             return Err(FsError::InvalidData);
         }
         Ok(changed)
@@ -1100,8 +1184,10 @@ impl ResidentBatch {
         self.platform
     }
 
+    /// Put `completion` on the objects of the job. From then on it is what keeps
+    /// their pages in place.
     pub(crate) fn reserve(
-        &self,
+        &mut self,
         completion: &narf_lib::tcb_arena::TcbArc<crate::intel_gpu_fence::CompletionFence>,
     ) -> Result<(), FsError> {
         if self.implicit_sync && self.space.asynchronous.iter().any(|value| *value) {
@@ -1109,13 +1195,14 @@ impl ResidentBatch {
                 &self.space.objects,
                 &self.space.asynchronous,
                 completion,
-            )
+            )?;
         } else if self.implicit_sync {
-            crate::intel_gpu_gem::reserve_gpu(&self.space.objects, completion)
+            crate::intel_gpu_gem::reserve_gpu(&self.space.objects, completion)?;
         } else {
             crate::intel_gpu_gem::reserve_gpu_explicit(&self.space.objects, completion);
-            Ok(())
         }
+        self.space.placement = Vec::new();
+        Ok(())
     }
 
     /// Bind the complete private graph before root/context publication. This
@@ -1161,11 +1248,15 @@ impl ResidentBatch {
                 &self.space.dma_leaves,
             )
             .map_err(map_error)?;
-        if self
-            .platform
-            .is_some_and(|platform| !self.space.within_dma_bits(platform))
-        {
-            return Err(FsError::InvalidData);
+        self.check_dma_bits()
+    }
+
+    /// The device can address everything that the job names.
+    fn check_dma_bits(&self) -> Result<(), FsError> {
+        if let Some(platform) = self.platform {
+            if !self.space.within_dma_bits(platform)? {
+                return Err(FsError::InvalidData);
+            }
         }
         Ok(())
     }
@@ -1341,33 +1432,64 @@ pub struct AddressSpace {
     dumpable: Vec<VmMapping>,
     dma_leaves: BTreeMap<u64, u64>,
     dma_mappings: Vec<Arc<narf_io::sg::PageList>>,
+    /// Holds the pages of `objects` in place from before the tables name them
+    /// until the fence of the job does ([`ResidentBatch::reserve`]).
+    placement: Vec<crate::intel_gpu_gem::PlacementPin>,
 }
 
 impl AddressSpace {
+    /// Keep the pages of `object` where they are; see [`Self::placement`].
+    fn pin(&mut self, object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> Result<(), FsError> {
+        self.placement
+            .try_reserve(1)
+            .map_err(|_| FsError::OutOfMemory)?;
+        self.placement.push(GemObject::pin_placement(object));
+        Ok(())
+    }
+
     // The common PTE format admits more bits than the Gen12 PCI DMA mask.
     // Validate the entire owned graph before publishing its root to GuC.
-    fn within_dma_bits(&self, platform: GtPlatform) -> bool {
+    fn within_dma_bits(&self, platform: GtPlatform) -> Result<bool, FsError> {
         let bits = platform.physical_bits();
         let translated = narf_io::iommu::mode() == narf_io::iommu::IommuMode::PerDomain;
         // CPU physical backing is not limited by the requester's address mask.
         // Private unbound graphs are checked again after requester binding.
-        ((translated && self.memory.requester().is_none()) || self.memory.addresses_fit(bits))
-            && self.objects.iter().all(|(object, _)| {
-                (!platform.is_gen12()
-                    || platform == GtPlatform::Gen12(crate::intel_gpu_gt::Gen12Platform::Dg1)
-                    || !object.is_vram())
-                    && object.pages().all(|physical| {
-                        if object.is_vram() || !translated {
-                            physical >> bits == 0
-                        } else if self.memory.requester().is_some() {
-                            self.dma_leaves
-                                .get(&physical)
-                                .is_some_and(|address| address >> bits == 0)
-                        } else {
-                            true
-                        }
-                    })
-            })
+        if !((translated && self.memory.requester().is_none()) || self.memory.addresses_fit(bits)) {
+            return Ok(false);
+        }
+        for (object, _) in &self.objects {
+            if platform.is_gen12()
+                && platform != GtPlatform::Gen12(crate::intel_gpu_gt::Gen12Platform::Dg1)
+                && object.is_vram()
+            {
+                return Ok(false);
+            }
+            let fits = |physical: u64| {
+                if object.is_vram() || !translated {
+                    physical >> bits == 0
+                } else if self.memory.requester().is_some() {
+                    self.dma_leaves
+                        .get(&physical)
+                        .is_some_and(|address| address >> bits == 0)
+                } else {
+                    true
+                }
+            };
+            // Page by page under the object's lock would keep interrupts off for
+            // as long as the program made the object.
+            let mut done = 0;
+            while done < object.size() / PAGE {
+                let pages = object.page_range(done, VmJob::STEP)?;
+                if pages.is_empty() {
+                    break;
+                }
+                done += pages.len() as u64;
+                if !pages.into_iter().all(fits) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn map_object(
@@ -1375,11 +1497,15 @@ impl AddressSpace {
         object: &narf_lib::tcb_arena::TcbArc<GemObject>,
         dma: &narf_io::DmaDevice,
     ) -> Result<(), FsError> {
-        if object.is_vram() {
+        if object.is_vram() || object.is_purged() {
             return Ok(());
         }
         let mapping = crate::intel_gpu_gem::GemObject::map_system_for_device(object, dma)?;
         for index in 0..mapping.page_count() {
+            // The map cannot refuse to grow, and the program chooses how far.
+            if index % 4096 == 4095 {
+                crate::intel_gpu_gem::pages::check_reserve()?;
+            }
             let physical = mapping.page(index).ok_or(FsError::BadAddress)?.raw();
             let address = mapping.dma_addr(index).ok_or(FsError::NoDevice)?;
             self.dma_leaves.entry(physical).or_insert(address);
@@ -1450,6 +1576,7 @@ pub mod tests {
                 writable: true,
                 pat: 0,
                 dumpable: false,
+                dontneed: false,
             }];
             let platform = GtPlatform::Gen12(crate::intel_gpu_gt::Gen12Platform::TigerLake);
             let mut batch =
@@ -1500,7 +1627,7 @@ pub mod tests {
                 return Err("graph was retargeted to a foreign requester");
             }
             let old_tables = batch.space.memory.diagnostic_tables().len();
-            batch.set_fault_vm(7, false, &mappings);
+            batch.set_fault_vm(7, false);
             let fault_object = GemObject::private_system(4096).map_err(|_| "fault backing")?;
             let fault_physical = fault_object.pages().next().ok_or("fault page")?;
             let completion =
@@ -1515,6 +1642,7 @@ pub mod tests {
                         writable: true,
                         pat: 0,
                         dumpable: false,
+                        dontneed: false,
                     }],
                     &completion,
                 )
@@ -1622,6 +1750,7 @@ pub mod tests {
                 writable: false,
                 pat: 0,
                 dumpable: false,
+                dontneed: false,
             })
             .collect();
         if ResidentBatch::from_vm(
@@ -1640,5 +1769,75 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_exec",
         smoke_gen9_gen11_exec_maps_to_gen8_and_gen12_unchanged
+    );
+
+    /// A job maps whatever its VM does. More than 512 MiB was ENOMEM.
+    fn smoke_xe_job_maps_more_than_512_mib() -> TestResult {
+        const PIECE: u64 = 2 << 20;
+        const PIECES: u64 = 300;
+        const SPARSE: u64 = 1 << 40;
+        let object = match GemObject::private_system(PIECE) {
+            Ok(object) => object,
+            Err(_) => return TestResult::Skip("frame allocator unavailable"),
+        };
+        let first = object.pages().next().unwrap();
+        let last = object.pages().last().unwrap();
+        let mapping =
+            |object: Option<&narf_lib::tcb_arena::TcbArc<GemObject>>, va, length| VmMapping {
+                object: object.cloned(),
+                va,
+                offset: 0,
+                length,
+                writable: true,
+                pat: 0,
+                dumpable: false,
+                dontneed: false,
+            };
+        // The same memory over and over, and a sparse terabyte.
+        let mut mappings: Vec<VmMapping> = (1..=PIECES)
+            .map(|i| mapping(Some(&object), i * PIECE, PIECE))
+            .collect();
+        mappings.push(mapping(None, SPARSE, SPARSE));
+        let platform = GtPlatform::Integrated(crate::intel_gpu::Generation::MeteorLake);
+        let job = |scratch| {
+            narf_scheduler::block_on_spin(ResidentBatch::from_user_vm(
+                platform,
+                &mappings,
+                Some(&[PIECE]),
+                None,
+                scratch,
+                None,
+            ))
+            .unwrap()
+        };
+        for scratch in [false, true] {
+            let mut batch = job(scratch);
+            assert_eq!(batch.space.objects.len(), 1);
+            assert_eq!(
+                batch.space().translate(PIECE),
+                Ok(WalkOutcome::Mapped(first))
+            );
+            assert_eq!(
+                batch.space().translate((PIECES + 1) * PIECE - 1),
+                Ok(WalkOutcome::Mapped(last + PAGE - 1))
+            );
+            for va in [SPARSE, SPARSE + SPARSE / 2 + 12345, 2 * SPARSE - 1] {
+                assert_eq!(batch.space().translate(va), Ok(WalkOutcome::Null));
+            }
+            // One table for each piece, and a few above them.
+            assert!(batch.space.memory.diagnostic_tables().len() < PIECES as usize + 20);
+            // Its pages stay in place until the job has its fence on them.
+            assert!(object.externally_pinned());
+            let completion =
+                narf_lib::tcb_arena::TcbArc::new(crate::intel_gpu_fence::CompletionFence::new());
+            batch.reserve(&completion).unwrap();
+            assert!(!object.externally_pinned() && !object.idle(false));
+            completion.signal(Ok(()));
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_exec",
+        smoke_xe_job_maps_more_than_512_mib
     );
 }

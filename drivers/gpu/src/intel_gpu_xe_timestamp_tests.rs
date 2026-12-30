@@ -12,7 +12,7 @@ struct StampReply {
 }
 #[derive(Debug)]
 struct Timestamps {
-    backend: Arc<dyn UserBackend>,
+    backend: TcbArc<dyn UserBackend>,
     pending: SharedRegistryLock<Vec<(Engine, i32, Arc<StampReply>)>>,
 }
 impl UserBackend for Timestamps {
@@ -81,7 +81,7 @@ fn smoke_xe_engine_cycles_live_owner_and_query_snapshot() -> TestResult {
         assert_eq!(gt.engine_cycles(Engine::Rcs0, 1), Err(GtError::State));
         prime(&mut gt, &w, ack);
         let (mailbox, mut info) = setup(&mut gt, &w, platform);
-        let sampler = Arc::new(Timestamps {
+        let sampler = TcbArc::new(Timestamps {
             backend: info.backend.take().unwrap(),
             pending: SharedRegistryLock::new(Vec::new()),
         });
@@ -148,7 +148,8 @@ fn smoke_xe_engine_cycles_live_owner_and_query_snapshot() -> TestResult {
             assert_eq!(stamp.engine_cycles, expected);
             assert_eq!(stamp.width, width);
             *reply.result.lock() = Some(Ok(stamp));
-            if let Some(waker) = reply.waker.lock().take() {
+            let waker = reply.waker.lock().take();
+            if let Some(waker) = waker {
                 waker.wake();
             }
             // Copyout uses the retained destination and touches only outputs.
@@ -232,7 +233,7 @@ kernel_test_in!(
 /// so a gt_id 1 query routed to GT0 cannot pass.
 #[derive(Debug)]
 struct MediaStamps {
-    backend: Arc<dyn UserBackend>,
+    backend: TcbArc<dyn UserBackend>,
     pending: SharedRegistryLock<Vec<(Engine, i32, Arc<StampReply>)>>,
 }
 impl UserBackend for MediaStamps {
@@ -351,7 +352,7 @@ fn smoke_xe_mtl_media_gt1_engine_cycles_and_topology() -> TestResult {
         topology: publication.topology,
     };
     let (_, mut info) = setup_media(&mut gt, &w, platform, Some(status));
-    let sampler = Arc::new(MediaStamps {
+    let sampler = TcbArc::new(MediaStamps {
         backend: info.backend.take().unwrap(),
         pending: SharedRegistryLock::new(Vec::new()),
     });
@@ -403,7 +404,8 @@ fn smoke_xe_mtl_media_gt1_engine_cycles_and_topology() -> TestResult {
             assert_eq!(stamp.engine_cycles, expected);
             assert_eq!(stamp.width, 36, "GRAPHICS_VER < 20");
             *reply.result.lock() = Some(Ok(stamp));
-            if let Some(waker) = reply.waker.lock().take() {
+            let waker = reply.waker.lock().take();
+            if let Some(waker) = waker {
                 waker.wake();
             }
             user.wire.store(0x2008, &[0x5a; 4]);

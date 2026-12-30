@@ -20,8 +20,9 @@ use narf_lib::id::DomainId;
 use super::mount_opts::{ErrorsPolicy, ExfatOpts};
 use super::tests::{build_exfat_image, poll_once};
 use super::volume::ExfatVolume;
+use narf_lib::tcb_arena::TcbArc;
 
-type Volume = Arc<ExfatVolume<RamBlockDevice>>;
+type Volume = TcbArc<ExfatVolume<RamBlockDevice>>;
 
 /// Clusters of one sector.
 const CLUSTER: usize = 512;
@@ -46,7 +47,7 @@ fn mounted() -> Option<(Arc<RamBlockDevice>, Volume)> {
 }
 
 /// A new file of `len` times `byte`.
-fn write_new(dir: &dyn DirOps, name: &str, len: usize, byte: u8) -> Option<Arc<dyn FileOps>> {
+fn write_new(dir: &dyn DirOps, name: &str, len: usize, byte: u8) -> Option<TcbArc<dyn FileOps>> {
     let file = poll_once(dir.create(name))?.ok()?;
     let wrote = poll_once(file.write(0, &vec![byte; len]))?.ok()?;
     (wrote == len).then_some(file)
@@ -592,7 +593,7 @@ kernel_test_in!(
 /// Syncs a file when it is dropped, as the last of a filesystem does that is
 /// mounted from an image.
 struct SyncAtEnd {
-    image: Arc<dyn FileOps>,
+    image: TcbArc<dyn FileOps>,
     synced: Arc<AtomicBool>,
 }
 

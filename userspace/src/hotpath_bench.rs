@@ -43,6 +43,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 const SAMPLES: usize = 30;
 
@@ -525,7 +526,7 @@ fn fsnotify_parent_watched_bench() {
 
 /// Read a procfs file the way a monitor does: a fresh offset-0 read into a
 /// page-sized buffer.
-fn proc_read(file: &Arc<dyn narf_filesystem::FileOps>, buf: &mut [u8]) -> usize {
+fn proc_read(file: &TcbArc<dyn narf_filesystem::FileOps>, buf: &mut [u8]) -> usize {
     crate::handlers::poll_blocking(file.read(0, buf))
         .and_then(Result::ok)
         .unwrap_or(0)

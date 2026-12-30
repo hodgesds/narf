@@ -8,6 +8,7 @@
 use super::*;
 use crate::intel_gpu_error::{coredump, Reason};
 use narf_filesystem::FileOps;
+use narf_lib::tcb_arena::TcbArc;
 
 fn node(file: &dyn FileOps, user: &dyn IoctlContext, cmd: u32) -> Result<u64, FsError> {
     let mut call = core::pin::pin!(file.ioctl_user(cmd, 64, user));
@@ -788,8 +789,15 @@ fn smoke_i915_capture_protected_bundle_includes_real_native_parallel_sources() -
         EngineSet::of(&[Engine::Ccs3])
     ])
     .unwrap();
-    let batch =
-        ResidentBatch::from_vm_parallel(GtPlatform::Battlemage, &[], None, 2, false, None).unwrap();
+    let batch = narf_scheduler::block_on_spin(ResidentBatch::from_user_vm(
+        GtPlatform::Battlemage,
+        &[],
+        None,
+        Some(2),
+        false,
+        None,
+    ))
+    .unwrap();
     let (native_id, native_fence) = gt
         .submit_user_batch(600, native.clone(), UserBatch(batch))
         .unwrap();
@@ -881,7 +889,7 @@ fn raw_reader() -> bool {
 fn raw_admin() -> bool {
     RAW_ADMIN.load(core::sync::atomic::Ordering::Acquire)
 }
-fn open_dump(write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+fn open_dump(write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
     coredump::open_for_test(59, raw_enabled, raw_reader, raw_admin, write)
 }
 fn dump_read(file: &dyn FileOps, offset: u64, out: &mut [u8]) -> Result<usize, FsError> {
@@ -1150,14 +1158,16 @@ kernel_test_in!(
 
 struct Output {
     wire: User,
-    fences: SharedRegistryLock<Vec<Arc<dyn DrmFence>>>,
+    fences: SharedRegistryLock<Vec<TcbArc<dyn DrmFence>>>,
     fail: core::sync::atomic::AtomicBool,
 }
 impl IoctlContext for Output {
     fn read(&self, at: u64, out: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.wire.read(at, out)
     }
     fn write(&self, at: u64, data: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if at == 120 && self.fail.load(core::sync::atomic::Ordering::Acquire) {
             return Err(FsError::BadAddress);
         }
@@ -1168,7 +1178,7 @@ impl IoctlContext for Output {
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         report(17).map_err(narf_filesystem::InstallFdError::Report)?;
@@ -1247,8 +1257,8 @@ fn smoke_i915_capture_faultable_output_rollback_and_exact_native_fence() -> Test
         (17u64 << 32) | 0x12345678
     );
     let exported = user.fences.lock().pop().unwrap();
-    let exact: Arc<dyn DrmFence> = CompletionFence::as_drm_fence(&fence);
-    assert!(Arc::ptr_eq(&exported, &exact));
+    let exact: TcbArc<dyn DrmFence> = CompletionFence::as_drm_fence(&fence);
+    assert!(TcbArc::ptr_eq(&exported, &exact));
     armed(&mut gt, &w, &fence, 601);
     let bytes = capture(&gt, &w, 59);
     let range = &vm(&bytes)[0x101c0..];

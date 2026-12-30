@@ -15,6 +15,7 @@
 //! its place afterwards is not it.
 
 use core::ffi::CStr;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::abi_test_support::*;
 use crate::handlers::{current_resolve_parent_absolute, walk_path, WalkStart};
@@ -593,7 +594,7 @@ fn smoke_abi_path_search_starts_at_a_dropped_directory() -> TestResult {
         let Some(above) = above else {
             return Err("fixture: no directory above the working directory");
         };
-        let targets = [alloc::sync::Arc::as_ptr(&dir) as *const () as usize];
+        let targets = [narf_lib::tcb_arena::TcbArc::as_ptr(&dir) as *const () as usize];
         {
             // The first poll evicts what it may. Nobody waits for the memory.
             let mut evicted = core::pin::pin!(narf_filesystem::evict_inode_dentries(&targets));
@@ -749,7 +750,6 @@ kernel_test_in!(
 /// and nothing is reached by the name.
 fn smoke_abi_path_search_bind_needs_the_node() -> TestResult {
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use narf_filesystem::{
         bootstrap_mount_authority, registry, DirEntry, DirOps, FileOps, FsError, FsFuture,
         FsInstance,
@@ -760,14 +760,14 @@ fn smoke_abi_path_search_bind_needs_the_node() -> TestResult {
         fn ino(&self) -> u64 {
             1
         }
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn create_socket<'a>(
             &'a self,
             _name: &'a str,
             _perms: u16,
-        ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
             Box::pin(async move { Err(self.0) })
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -775,9 +775,9 @@ fn smoke_abi_path_search_bind_needs_the_node() -> TestResult {
         }
     }
 
-    struct Fs(Arc<Root>);
+    struct Fs(TcbArc<Root>);
     impl FsInstance for Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.0.clone()
         }
         fn name(&self) -> &str {
@@ -794,7 +794,7 @@ fn smoke_abi_path_search_bind_needs_the_node() -> TestResult {
         ] {
             let auth = bootstrap_mount_authority();
             let made = narf_filesystem::__test_ensure_mount_target_tracked(MOUNT);
-            let mounted = registry().mount(&auth, MOUNT, Fs(Arc::new(Root(error))));
+            let mounted = registry().mount(&auth, MOUNT, Fs(TcbArc::new(Root(error))));
             let results = mounted.ok().map(|handle| {
                 let results = (bind_new(c"/pn/s"), connect(c"/pn/s"));
                 let _ = registry().unmount(&handle, MOUNT);
@@ -886,7 +886,6 @@ kernel_test_in!("syscall_abi", smoke_abi_path_search_bound_before_listening);
 /// subvolumes of btrfs number theirs alike.
 fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use narf_filesystem::{
         bootstrap_mount_authority, registry, DirEntry, DirOps, FileOps, FileType, FsError,
         FsFuture, FsInstance, InodeKey, Mode, Stat,
@@ -932,11 +931,11 @@ fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
     /// A subvolume with room for the name `s`.
     struct Subvolume {
         space: u64,
-        socket: IrqSafeSpinLock<Option<Arc<Node>>>,
+        socket: IrqSafeSpinLock<Option<TcbArc<Node>>>,
     }
     impl Subvolume {
-        fn new(space: u64) -> Arc<Self> {
-            Arc::new(Self {
+        fn new(space: u64) -> TcbArc<Self> {
+            TcbArc::new(Self {
                 space,
                 socket: IrqSafeSpinLock::new(None),
             })
@@ -946,7 +945,7 @@ fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
         fn ino(&self) -> u64 {
             256
         }
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             let socket = self.socket.lock().clone().filter(|_| name == "s")?;
             Some(socket)
         }
@@ -954,10 +953,10 @@ fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
             &'a self,
             _name: &'a str,
             _perms: u16,
-        ) -> FsFuture<'a, Arc<dyn FileOps>> {
-            let node = Arc::new(Node { space: self.space });
-            *self.socket.lock() = Some(Arc::clone(&node));
-            Box::pin(async move { Ok(node as Arc<dyn FileOps>) })
+        ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+            let node = TcbArc::new(Node { space: self.space });
+            *self.socket.lock() = Some(TcbArc::clone(&node));
+            Box::pin(async move { Ok(node as TcbArc<dyn FileOps>) })
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
@@ -965,17 +964,17 @@ fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
     }
 
     struct Root {
-        a: Arc<Subvolume>,
-        b: Arc<Subvolume>,
+        a: TcbArc<Subvolume>,
+        b: TcbArc<Subvolume>,
     }
     impl DirOps for Root {
         fn ino(&self) -> u64 {
             1
         }
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
-        fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+        fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
             match name {
                 "a" => Some(self.a.clone()),
                 "b" => Some(self.b.clone()),
@@ -987,9 +986,9 @@ fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
         }
     }
 
-    struct Fs(Arc<Root>);
+    struct Fs(TcbArc<Root>);
     impl FsInstance for Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.0.clone()
         }
         fn name(&self) -> &str {
@@ -1001,7 +1000,7 @@ fn smoke_abi_path_search_sockets_with_one_inode_number() -> TestResult {
     with_setup(|| {
         let auth = bootstrap_mount_authority();
         let made = narf_filesystem::__test_ensure_mount_target_tracked(MOUNT);
-        let fs = Fs(Arc::new(Root {
+        let fs = Fs(TcbArc::new(Root {
             a: Subvolume::new(5),
             b: Subvolume::new(256),
         }));
@@ -1048,7 +1047,7 @@ kernel_test_in!(
 /// has forgotten the node of that name, it gets another number, as libfuse gives
 /// it one.
 struct FuseServer {
-    conn: alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>,
+    conn: narf_lib::tcb_arena::TcbArc<narf_filesystem::fuse_conn::FuseConnection>,
     /// The type and permissions of `s`, 0 until it is made.
     mode: u32,
     nodeid: u64,
@@ -1160,7 +1159,6 @@ fn serve_fuse() {
 /// A socket has its node for as long as it is bound (`u->path`), also where the
 /// filesystem numbers a node anew once nobody has it.
 fn smoke_abi_path_search_socket_keeps_its_fuse_node() -> TestResult {
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, Ordering};
     use narf_filesystem::fuse::FUSE_ROOT_ID;
     use narf_filesystem::fuse_conn::{FuseConnection, FuseFs};
@@ -1169,9 +1167,9 @@ fn smoke_abi_path_search_socket_keeps_its_fuse_node() -> TestResult {
     static SERVES: AtomicBool = AtomicBool::new(false);
     const MOUNT: &str = "/pn";
     with_setup(|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = narf_lib::tcb_arena::TcbArc::new(FuseConnection::new());
         *FUSE_SERVER.lock() = Some(FuseServer {
-            conn: Arc::clone(&conn),
+            conn: narf_lib::tcb_arena::TcbArc::clone(&conn),
             mode: 0,
             nodeid: FUSE_ROOT_ID,
             lookups: 0,
@@ -1301,11 +1299,11 @@ fn smoke_abi_path_search_socket_with_a_mount_on_its_name() -> TestResult {
         fn ino(&self) -> u64 {
             1
         }
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name != "s" || !self.0.exists.load(Ordering::Acquire) {
                 return None;
             }
-            Some(Arc::new(Node(Arc::clone(&self.0))))
+            Some(TcbArc::new(Node(Arc::clone(&self.0))))
         }
         // `may_create` asks.
         fn can_own(&self, _uid: u32, _gid: u32) -> bool {
@@ -1316,20 +1314,20 @@ fn smoke_abi_path_search_socket_with_a_mount_on_its_name() -> TestResult {
             &'a self,
             _name: &'a str,
             _perms: u16,
-        ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
             self.0.exists.store(true, Ordering::Release);
             self.0.at(Moment::Creation);
-            let node = Arc::new(Node(Arc::clone(&self.0)));
-            Box::pin(async move { Ok(node as Arc<dyn FileOps>) })
+            let node = TcbArc::new(Node(Arc::clone(&self.0)));
+            Box::pin(async move { Ok(node as TcbArc<dyn FileOps>) })
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
         }
     }
 
-    struct Fs(Arc<Root>);
+    struct Fs(TcbArc<Root>);
     impl FsInstance for Fs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.0.clone()
         }
         fn name(&self) -> &str {
@@ -1341,7 +1339,7 @@ fn smoke_abi_path_search_socket_with_a_mount_on_its_name() -> TestResult {
     fn with_name(shared: &Arc<Shared>, body: impl FnOnce() -> Outcome) -> Outcome {
         let auth = bootstrap_mount_authority();
         let made = narf_filesystem::__test_ensure_mount_target_tracked(MOUNT);
-        let fs = Fs(Arc::new(Root(Arc::clone(shared))));
+        let fs = Fs(TcbArc::new(Root(Arc::clone(shared))));
         let outcome = match registry().mount(&auth, MOUNT, fs) {
             Err(_) => Err("fixture: mount failed"),
             Ok(handle) => {

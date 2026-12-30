@@ -108,7 +108,7 @@
 //! name from [`INTERFACE_NAMES`] (`i40e0`, `i40e1`, …), assigned in
 //! probe order.
 //!
-//! [`I40eNicIface`] owns an `Arc<I40eNic>` rather than indexing a
+//! [`I40eNicIface`] owns an `TcbArc<I40eNic>` rather than indexing a
 //! global. That is what makes this work: `Interface::rx_ring` returns
 //! a reference borrowed from `&self`, so an interface with no storage
 //! has to return a `static` — and every port would then share one
@@ -125,6 +125,7 @@ pub mod irq;
 pub(crate) mod mtu;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::AtomicBool;
+use narf_lib::tcb_arena::TcbArc;
 pub mod offload;
 pub mod pm;
 pub mod ptp;
@@ -142,7 +143,7 @@ mod tests;
 
 extern crate alloc;
 
-use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 
@@ -268,6 +269,18 @@ pub const fn name_for(did: u16) -> &'static str {
         | I40E_DEV_SFP_I_X722
         | I40E_DEV_SFP_X722_A => "i40e-x722",
         _ => "i40e",
+    }
+}
+
+/// Arena-backed `DevicePmOps` handle; the device stays driver-private.
+struct I40ePm(TcbArc<I40eNic>);
+
+impl narf_power::device_pm::DevicePmOps for I40ePm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
     }
 }
 
@@ -1246,15 +1259,7 @@ pub const fn mac_is_invalid(mac: [u8; 6]) -> bool {
 
 /// Order CPU access to coherent DMA against the peripheral on both arches.
 fn dma_barrier() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: orders outer-shareable memory without accessing any object.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags))
-    };
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 
 // ── Errors ──────────────────────────────────────────────────────────
@@ -2485,7 +2490,7 @@ pub fn desc_buf_addr(d: &AqDesc) -> u64 {
 
 /// Every probed PF. The X710 on the MS-03 is dual-port, so unlike
 /// the single-controller drivers this keeps a list.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<I40eNic>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<I40eNic>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// SendCtxFn registered with `narf_net::iface` at probe time; the
@@ -2531,7 +2536,7 @@ fn i40e_send_frame_owned(
 /// PHC registration adapter (#4076): weak, so the registry
 /// never keeps a PF alive.
 #[derive(Debug)]
-struct I40ePhcDevice(alloc::sync::Weak<I40eNic>);
+struct I40ePhcDevice(narf_lib::tcb_arena::TcbWeak<I40eNic>);
 
 impl narf_time::phc::HardwareClock for I40ePhcDevice {
     fn read_ns(&self) -> Result<u64, i32> {
@@ -2641,7 +2646,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // Hand the net stack its ends of the frame rings.
     let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
     let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
-    let nic = Arc::new(I40eNic::new(nic, rx_cons, tx_prod));
+    let nic = TcbArc::new(I40eNic::new(nic, rx_cons, tx_prod));
     let index = {
         let mut g = CONTROLLERS.lock();
         g.push(nic.clone());
@@ -2662,12 +2667,17 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     );
     nic.set_ifname(eth_name.clone());
     // MTU hook (issue #802): installed once the netdev name exists.
-    narf_net::iface::set_device_control(&eth_name, Arc::new(I40eMtuControl { nic: nic.clone() }));
+    narf_net::iface::set_device_control(
+        &eth_name,
+        TcbArc::new(I40eMtuControl { nic: nic.clone() }),
+    );
     narf_net::iface::set_owned_send_context(&eth_name, index as u64, i40e_send_frame_owned);
     // PTP hardware clock (#4076): start the PRTTSYN counter and
     // register the PHC so /dev/ptpN + ethtool ts_info report it.
     nic.ptp_init();
-    let phc = narf_time::phc::register(Arc::new(I40ePhcDevice(Arc::downgrade(&nic))));
+    let phc = narf_time::phc::register(narf_lib::sync::shared_arc(I40ePhcDevice(
+        TcbArc::downgrade(&nic),
+    )));
     nic.set_phc_index(phc as i32);
     narf_filesystem::devfs_ptp::register();
 
@@ -2678,7 +2688,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // is no i40e detach path to withdraw the entry from yet — the
     // CONTROLLERS table is never drained either, so the entry lives
     // as long as the PF does.
-    narf_power::device_pm::register_device_pm_ops(nic.ifname(), nic.clone());
+    narf_power::device_pm::register_device_pm_ops(nic.ifname(), TcbArc::new(I40ePm(nic.clone())));
 
     // Every PF is published under its own name. The X710 presents one
     // PF per port and the MS-03 has two, so this is the difference
@@ -2722,17 +2732,13 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 
 // ── MTU and receive mode control hook ───────────────────────────────
 
-/// LINUX-GAP: the stack does not put every multicast group it listens to on the
-/// device's list, so all of them are received.
-const ALWAYS_ALL_MULTICAST: bool = !narf_net::iface::STACK_REGISTERS_MC_GROUPS;
-
 /// `DeviceControl` adapter for the stack's MTU switch (issue #802) and
 /// receive mode. LINUX-GAP: a new MAC address passes through untouched
 /// (`i40e_set_mac`). Installed by `probe` after the netdev is
 /// published.
 #[derive(Debug)]
 pub struct I40eMtuControl {
-    nic: Arc<I40eNic>,
+    nic: TcbArc<I40eNic>,
 }
 
 impl narf_net::iface::DeviceControl for I40eMtuControl {
@@ -2747,7 +2753,7 @@ impl narf_net::iface::DeviceControl for I40eMtuControl {
         }
         self.nic.set_rx_mode(RxMode {
             promiscuous: config.promiscuous,
-            all_multicast: config.all_multicast || ALWAYS_ALL_MULTICAST,
+            all_multicast: config.all_multicast,
             addresses: config.addresses.iter().map(|a| a.addr).collect(),
         });
         Ok(())
@@ -2812,7 +2818,7 @@ impl narf_net::nic::NicControl for I40eMtuControl {
 
 /// One probed PF, as the net stack sees it.
 ///
-/// This owns its `Arc<I40eNic>` rather than looking the controller up
+/// This owns its `TcbArc<I40eNic>` rather than looking the controller up
 /// by index. That is what makes multiple ports work at all:
 /// `Interface::rx_ring` / `tx_ring` return a reference borrowed from
 /// `&self`, so an interface with no storage of its own has to hand
@@ -2823,7 +2829,7 @@ impl narf_net::nic::NicControl for I40eMtuControl {
 pub struct I40eNicIface {
     /// This port's name, from [`INTERFACE_NAMES`].
     name: &'static str,
-    nic: Arc<I40eNic>,
+    nic: TcbArc<I40eNic>,
 }
 
 impl I40eNicIface {
@@ -2864,6 +2870,7 @@ impl narf_net::Interface for I40eNicIface {
             rx_checksum: true,
             max_tso_bytes: offload::MAX_TSO_BYTES as u32,
             vlan_insert: false,
+            ..narf_net::OffloadCapabilities::NONE
         }
     }
     fn rx_ring(&self) -> &IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>> {

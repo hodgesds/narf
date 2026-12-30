@@ -60,6 +60,7 @@ use super::dir::{
 use super::fat;
 use super::mount_opts::ExfatOpts;
 use super::volume::{ExfatVolume, FileId, Home, Place, Stream};
+use narf_lib::tcb_arena::TcbArc;
 
 /// One reassembled directory entry: the primary file entry plus
 /// the stream extension and the decoded UTF-16 name.
@@ -130,7 +131,7 @@ impl ExfatNodeState {
 /// or a file/directory reached via lookup.
 #[derive(Debug)]
 pub struct ExfatNode<B: BlockDevice> {
-    pub volume: Arc<ExfatVolume<B>>,
+    pub volume: TcbArc<ExfatVolume<B>>,
     /// What [`FileId::node`] has.
     pub state: Arc<IrqSafeSpinLock<ExfatNodeState>>,
     /// What every node of the file shares: where its entry is, its size and
@@ -178,7 +179,7 @@ fn now_ns() -> u64 {
 /// Put `times` into the entry at `home`, if there still is one. The caller
 /// holds the volume's write lock.
 pub(crate) async fn write_times_locked<B: BlockDevice + 'static>(
-    volume: Arc<ExfatVolume<B>>,
+    volume: TcbArc<ExfatVolume<B>>,
     home: Home,
     times: ExfatTimes,
 ) -> Result<(), FsError> {
@@ -199,7 +200,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
     /// Construct the root node from the volume's
     /// `first_cluster_of_root_directory`. The root has no
     /// containing dirent, so its size/attributes are synthetic.
-    pub fn new_root(volume: Arc<ExfatVolume<B>>, first_cluster: u32) -> Self {
+    pub fn new_root(volume: TcbArc<ExfatVolume<B>>, first_cluster: u32) -> Self {
         let file_id = Arc::clone(&volume.root_id);
         Self {
             volume,
@@ -1802,7 +1803,7 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         self.volume.mutation_result(result)
     }
 
-    async fn create_node(&self, name: &str, is_dir: bool) -> Result<Arc<Self>, FsError> {
+    async fn create_node(&self, name: &str, is_dir: bool) -> Result<TcbArc<Self>, FsError> {
         let _path_mutation = self.names_change(&[name]);
         let result = self.create_once(name, is_dir).await;
         if self.volume.try_again(&result).await {
@@ -1811,11 +1812,11 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
         result
     }
 
-    async fn create_once(&self, name: &str, is_dir: bool) -> Result<Arc<Self>, FsError> {
+    async fn create_once(&self, name: &str, is_dir: bool) -> Result<TcbArc<Self>, FsError> {
         let _guard = self.volume.write_lock.lock().await;
         let result = self.create_locked(name, is_dir).await;
         let dirent = self.volume.mutation_result(result)?;
-        Ok(Arc::new(Self::from_dirent(self, &dirent)))
+        Ok(TcbArc::new(Self::from_dirent(self, &dirent)))
     }
 
     /// The caller has announced that the names change.
@@ -1850,14 +1851,16 @@ impl<B: BlockDevice + 'static> ExfatNode<B> {
 
 impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _guard = self.volume.write_lock.lock().await;
             self.volume.sync().await
-        })
+        }))
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.volume.sync_fs().await })
+        Box::pin(narf_memory::context::nofs(async move {
+            self.volume.sync_fs().await
+        }))
     }
 
     /// `exfat_fill_inode`: `inode->i_uid = sbi->options.fs_uid; i_gid =
@@ -1881,11 +1884,11 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
     }
 
     fn set_perms<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _guard = self.volume.write_lock.lock().await;
             let result = self.set_perms_locked(perms).await;
             self.volume.mutation_result(result)
-        })
+        }))
     }
 
     fn set_times_async<'a>(
@@ -1893,11 +1896,11 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
         atime_ns: Option<narf_filesystem::WallNs>,
         mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _guard = self.volume.write_lock.lock().await;
             let result = self.set_times_locked(atime_ns, mtime_ns).await;
             self.volume.mutation_result(result)
-        })
+        }))
     }
 
     fn fallocate_modes(&self) -> u32 {
@@ -1906,13 +1909,13 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
     }
 
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let result = self.fallocate_once(mode, offset, len).await;
             if self.volume.try_again(&result).await {
                 return self.fallocate_once(mode, offset, len).await;
             }
             result
-        })
+        }))
     }
 
     fn ino(&self) -> u64 {
@@ -1935,7 +1938,7 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
     }
 
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _guard = self.volume.write_lock.lock().await;
             self.refresh_locked().await?;
             let (start_cluster, no_fat_chain, data_length, valid_length) = {
@@ -1975,17 +1978,17 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
                 buf[got..want].fill(0);
             }
             Ok(want)
-        })
+        }))
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let result = self.write_once(offset, buf).await;
             if self.volume.try_again(&result).await {
                 return self.write_once(offset, buf).await;
             }
             result
-        })
+        }))
     }
 
     fn stat(&self) -> Stat {
@@ -2019,13 +2022,13 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
     }
 
     fn truncate<'a>(&'a self, len: u64) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let result = self.truncate_once(len).await;
             if self.volume.try_again(&result).await {
                 return self.truncate_once(len).await;
             }
             result
-        })
+        }))
     }
 
     /// Generic-fallback mmap opt-in (#681): the generation is the
@@ -2051,14 +2054,16 @@ impl<B: BlockDevice + 'static> FileOps for ExfatNode<B> {
 
 impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _guard = self.volume.write_lock.lock().await;
             self.volume.sync().await
-        })
+        }))
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.volume.sync_fs().await })
+        Box::pin(narf_memory::context::nofs(async move {
+            self.volume.sync_fs().await
+        }))
     }
 
     /// The directory's own `exfat_make_mode(..., 0777)` — `dmask`, not the
@@ -2080,11 +2085,11 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
     }
 
     fn set_dir_mode_async<'a>(&'a self, perms: u16) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _guard = self.volume.write_lock.lock().await;
             let result = self.set_perms_locked(perms).await;
             self.volume.mutation_result(result)
-        })
+        }))
     }
 
     /// As [`FileOps::owners`]: the mount's ids.
@@ -2124,7 +2129,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
     /// when it is renamed; its inode number moves with its entry.
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.volume) as *const () as usize,
+            TcbArc::as_ptr(&self.volume) as *const () as usize,
             0,
             self.ancestors
                 .last()
@@ -2140,7 +2145,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         true
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Disk-backed; sync API is unsupported. The VFS prefers
         // `lookup_async` automatically.
         None
@@ -2148,16 +2153,16 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
 
     // No synchronous answer: `lookup`'s `None` is not proof of absence, so
     // the fallible forms say so and the VFS caches nothing from them.
-    fn try_lookup(&self, _name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, _name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn try_lookup_dir(&self, _name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, _name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+        Box::pin(narf_memory::context::nofs(async move {
             let _guard = self.volume.write_lock.lock().await;
             self.refresh_locked().await?;
             let needle_utf16: Vec<u16> = name.encode_utf16().collect();
@@ -2169,16 +2174,16 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
             let parent_first = self.state.lock().first_cluster;
             let dirent = self.dirent_of(&clusters, parent_first, group);
             let node = ExfatNode::from_dirent(self, &dirent);
-            Ok(Arc::new(node) as Arc<dyn FileOps>)
-        })
+            Ok(TcbArc::new(node) as TcbArc<dyn FileOps>)
+        }))
     }
 
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
-        Box::pin(async move {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
+        Box::pin(narf_memory::context::nofs(async move {
             let _guard = self.volume.write_lock.lock().await;
             self.refresh_locked().await?;
             let needle_utf16: Vec<u16> = name.encode_utf16().collect();
@@ -2191,8 +2196,8 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
             let parent_first = self.state.lock().first_cluster;
             let dirent = self.dirent_of(&clusters, parent_first, group);
             let node = ExfatNode::from_dirent(self, &dirent);
-            Ok(Arc::new(node) as Arc<dyn DirOps>)
-        })
+            Ok(TcbArc::new(node) as TcbArc<dyn DirOps>)
+        }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -2208,7 +2213,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         cursor: usize,
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _guard = self.volume.write_lock.lock().await;
             self.refresh_locked().await?;
             let (_clusters, slots) = self.own_dir_slots().await?;
@@ -2229,7 +2234,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
                 })
                 .collect();
             Ok(out)
-        })
+        }))
     }
 
     /// `exfat_create`: a new file has the owner and mode that the mount gives
@@ -2240,7 +2245,7 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         _perms: u16,
         _uid: u32,
         _gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         self.create(name)
     }
 
@@ -2249,41 +2254,45 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         &'a self,
         name: &'a str,
         _attrs: narf_filesystem::NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         self.mkdir(name)
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move { Ok(self.create_node(name, false).await? as Arc<dyn FileOps>) })
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+        Box::pin(narf_memory::context::nofs(async move {
+            Ok(self.create_node(name, false).await? as TcbArc<dyn FileOps>)
+        }))
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
-        Box::pin(async move { Ok(self.create_node(name, true).await? as Arc<dyn DirOps>) })
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
+        Box::pin(narf_memory::context::nofs(async move {
+            Ok(self.create_node(name, true).await? as TcbArc<dyn DirOps>)
+        }))
     }
 
     fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _path_mutation = self.names_change(&[name]);
             let _guard = self.volume.write_lock.lock().await;
             let result = self.unlink_locked(name, false).await;
             self.volume.mutation_result(result)
-        })
+        }))
     }
 
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _path_mutation = self.names_change(&[name]);
             let _guard = self.volume.write_lock.lock().await;
             let result = self.unlink_locked(name, true).await;
             self.volume.mutation_result(result)
-        })
+        }))
     }
 
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let _path_mutation = self.names_change(&[old_name, new_name]);
             self.rename_unlocked(old_name, self, new_name, 0).await
-        })
+        }))
     }
 
     fn supports_exchange(&self) -> bool {
@@ -2297,18 +2306,18 @@ impl<B: BlockDevice + 'static> DirOps for ExfatNode<B> {
         new_name: &'a str,
         flags: u32,
     ) -> FsFuture<'a, ()> {
-        Box::pin(async move {
+        Box::pin(narf_memory::context::nofs(async move {
             let dest = new_dir
                 .as_any()
                 .and_then(|any| any.downcast_ref::<ExfatNode<B>>())
                 .ok_or(FsError::CrossDevice)?;
-            if !Arc::ptr_eq(&self.volume, &dest.volume) {
+            if !TcbArc::ptr_eq(&self.volume, &dest.volume) {
                 return Err(FsError::CrossDevice);
             }
             let _old_mutation = self.names_change(&[old_name]);
             let _new_mutation = dest.names_change(&[new_name]);
             self.rename_unlocked(old_name, dest, new_name, flags).await
-        })
+        }))
     }
 
     fn as_any(&self) -> Option<&dyn core::any::Any> {

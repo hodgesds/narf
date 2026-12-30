@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 pub(crate) fn sys_pidfd_open(ctx: &mut dyn TrapContext) {
@@ -68,9 +69,14 @@ pub(crate) fn sys_pidfd_open(ctx: &mut dyn TrapContext) {
     } else {
         task_to_linux_tid_raw(target).unwrap_or(target)
     };
+    // `pidfs_alloc_file`.
+    if !fd::room_to_open(task, 1) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     let state = crate::pidfd::mint_for(pid_raw, target, true);
-    let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
-        alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(state));
+    let file: TcbArc<dyn narf_filesystem::FileOps> =
+        narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(state));
     let new_fd = match fd::install(
         task,
         crate::fd::FdEntry {

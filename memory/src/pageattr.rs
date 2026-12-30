@@ -63,7 +63,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbMap;
 
 use crate::frame::PhysFrame;
 use crate::memtype::MemoryType;
@@ -93,15 +93,13 @@ pub(crate) static CPA_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// Page frame number → recorded type of every retyped RAM page (Linux
 /// `set_page_memtype`). Absent means write-back.
-/// Sorted by PFN so lookup stays a binary search; inserts shift
-/// (retype is a bulk, cold path).
-static RAM_TYPES: IrqSafeSpinLock<TcbVec<(u64, MemoryType)>> = IrqSafeSpinLock::new(TcbVec::new());
+/// A tree: a program decides how many there are, by the size of a buffer.
+static RAM_TYPES: IrqSafeSpinLock<TcbMap<u64, MemoryType>> = IrqSafeSpinLock::new(TcbMap::new());
+/// How many pages of a request are looked at with [`RAM_TYPES`] locked once.
+const TYPES_AT_ONCE: usize = 256;
 
-fn ram_type_of(types: &[(u64, MemoryType)], pfn: u64) -> Option<MemoryType> {
-    types
-        .binary_search_by_key(&pfn, |&(p, _)| p)
-        .ok()
-        .map(|at| types[at].1)
+fn ram_type_of(types: &TcbMap<u64, MemoryType>, pfn: u64) -> Option<MemoryType> {
+    types.get(&pfn).copied()
 }
 /// Entries in [`RAM_TYPES`]; zero keeps [`ram_memory_type`] lock-free on
 /// machines with no retyped page.
@@ -272,13 +270,19 @@ fn reserve(pages: &[PhysFrame], memory_type: MemoryType) -> Result<(), PageAttrE
         return Err(PageAttrError::NotRam);
     }
     let pfns = distinct_pfns(pages)?;
-    let mut types = RAM_TYPES.lock();
-    if pfns.iter().any(|pfn| ram_type_of(&types, *pfn).is_some()) {
-        return Err(PageAttrError::Busy);
-    }
-    for pfn in pfns {
-        let at = types.partition_point(|&(p, _)| p < pfn);
-        types.insert(at, (pfn, memory_type));
+    for (step, run) in pfns.chunks(TYPES_AT_ONCE).enumerate() {
+        let is_free = {
+            let mut types = RAM_TYPES.lock();
+            let is_free = run.iter().all(|pfn| ram_type_of(&types, *pfn).is_none());
+            if is_free {
+                types.extend(run.iter().map(|pfn| (*pfn, memory_type)));
+            }
+            is_free
+        };
+        if !is_free {
+            forget(pfns[..step * TYPES_AT_ONCE].iter().copied());
+            return Err(PageAttrError::Busy);
+        }
     }
     RETYPED.fetch_add(pages.len(), Ordering::AcqRel);
     Ok(())
@@ -286,14 +290,18 @@ fn reserve(pages: &[PhysFrame], memory_type: MemoryType) -> Result<(), PageAttrE
 
 /// Forget the records of `pages`, which must all be recorded.
 fn unreserve(pages: &[PhysFrame]) {
-    let mut types = RAM_TYPES.lock();
-    for page in pages {
-        let pfn = page.start_address().raw() >> 12;
-        if let Ok(at) = types.binary_search_by_key(&pfn, |&(p, _)| p) {
-            types.remove(at);
+    forget(pages.iter().map(|page| page.start_address().raw() >> 12));
+    RETYPED.fetch_sub(pages.len(), Ordering::AcqRel);
+}
+
+/// Take the records of `pfns` out, a run at a time.
+fn forget(mut pfns: impl ExactSizeIterator<Item = u64>) {
+    while pfns.len() != 0 {
+        let mut types = RAM_TYPES.lock();
+        for pfn in pfns.by_ref().take(TYPES_AT_ONCE) {
+            types.remove(&pfn);
         }
     }
-    RETYPED.fetch_sub(pages.len(), Ordering::AcqRel);
 }
 
 /// Make every kernel alias of `pages` write-combining (Linux
@@ -344,10 +352,11 @@ pub unsafe fn set_pages_wc(pages: &[PhysFrame]) -> Result<(), PageAttrError> {
 pub unsafe fn set_pages_wb(pages: &[PhysFrame]) -> Result<(), PageAttrError> {
     let root = kernel_root()?;
     let pfns = distinct_pfns(pages)?;
-    if !{
+    let is_typed = pfns.chunks(TYPES_AT_ONCE).all(|run| {
         let types = RAM_TYPES.lock();
-        pfns.iter().all(|pfn| ram_type_of(&types, *pfn).is_some())
-    } {
+        run.iter().all(|pfn| ram_type_of(&types, *pfn).is_some())
+    });
+    if !is_typed {
         return Err(PageAttrError::Busy);
     }
     #[cfg(target_arch = "x86_64")]
@@ -644,7 +653,7 @@ mod x86 {
                     if !split {
                         return Ok(None);
                     }
-                    crate::text_poke::split_leaf(&mut pdpt.entries[idx.pdpt], true)
+                    crate::text_poke::split_leaf(&mut pdpt.entries[idx.pdpt], va, true)
                         .map_err(from_poke)?;
                     continue;
                 }
@@ -657,7 +666,7 @@ mod x86 {
                     if !split {
                         return Ok(None);
                     }
-                    crate::text_poke::split_leaf(&mut pd.entries[idx.pd], false)
+                    crate::text_poke::split_leaf(&mut pd.entries[idx.pd], va, false)
                         .map_err(from_poke)?;
                     continue;
                 }
@@ -851,7 +860,8 @@ pub struct WcPages {
 
 impl WcPages {
     /// Allocate, zero and retype `count` pages. The zeroes are in memory when
-    /// this returns, so a non-snooping reader sees them.
+    /// this returns, so a non-snooping reader sees them. A program can ask for
+    /// them, so they leave the kernel the `min` reserve.
     pub fn allocate(count: usize) -> Result<Self, PageAttrError> {
         kernel_root()?;
         let mut frames = Vec::new();
@@ -859,7 +869,7 @@ impl WcPages {
             .try_reserve_exact(count)
             .map_err(|_| PageAttrError::NoFrame)?;
         for _ in 0..count {
-            let Ok(frame) = crate::frame::alloc_frame() else {
+            let Ok(frame) = crate::frame::alloc_frame_above_min() else {
                 crate::frame::free_frame_batch(&frames);
                 return Err(PageAttrError::NoFrame);
             };
@@ -912,6 +922,61 @@ impl Drop for WcPages {
         self.frames.clear();
     }
 }
+
+/// A buffer of many pages is recorded page by page, all of them or none.
+fn smoke_ram_types_of_a_long_buffer() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const ORDER: u8 = 8;
+    const BLOCKS: usize = 12;
+    let mut blocks = Vec::new();
+    for _ in 0..BLOCKS {
+        if let Ok(block) = crate::frame::alloc_pages(ORDER) {
+            blocks.push(block);
+        }
+    }
+    let pages: Vec<PhysFrame> = blocks
+        .iter()
+        .flat_map(|block| {
+            let base = block.start_address().raw();
+            (0..1u64 << ORDER).map(move |at| PhysFrame::new(PhysAddr::new(base + (at << 12))))
+        })
+        .collect();
+    let typed = || {
+        let types = RAM_TYPES.lock();
+        let is_typed =
+            |page: &&PhysFrame| ram_type_of(&types, page.start_address().raw() >> 12).is_some();
+        pages.iter().filter(is_typed).count()
+    };
+    let verdict = (|| {
+        if blocks.len() != BLOCKS {
+            return TestResult::Skip("no memory");
+        }
+        // The last page is taken already.
+        let last = &pages[pages.len() - 1..];
+        if reserve(last, MemoryType::WriteCombining).is_err() {
+            return TestResult::Fail("a page was refused");
+        }
+        let refused = reserve(&pages, MemoryType::WriteCombining);
+        let left = typed();
+        unreserve(last);
+        if refused != Err(PageAttrError::Busy) || left != 1 {
+            return TestResult::Fail("a request that failed left records");
+        }
+        if reserve(&pages, MemoryType::WriteCombining).is_err() || typed() != pages.len() {
+            return TestResult::Fail("not every page was recorded");
+        }
+        unreserve(&pages);
+        if typed() != 0 {
+            return TestResult::Fail("records were left");
+        }
+        TestResult::Pass
+    })();
+    for block in blocks.iter() {
+        crate::frame::free_pages(*block, ORDER);
+    }
+    verdict
+}
+narf_kernel_test::kernel_test_in!("memory/pageattr", smoke_ram_types_of_a_long_buffer);
 
 fn smoke_ram_types_can_grow_under_their_lock() -> narf_kernel_test::TestResult {
     crate::tcb_arena::grows_under(|| RAM_TYPES.lock())

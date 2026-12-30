@@ -6,6 +6,7 @@
 //! run outside State; only concrete capability/provider fences run inside it.
 use super::*;
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::ap_control::ApControlAuthority;
 
 pub(super) use super::super::ap_host::*;
@@ -128,7 +129,7 @@ impl Device {
     /// The AP/GO link power after a user-level change
     /// (`iwl_mld_set_tx_power` / `iwl_mvm_set_tx_power`), on the ordered
     /// control slot.
-    pub(super) fn start_ap_power(self: &Arc<Self>) {
+    pub(super) fn start_ap_power(self: &TcbArc<Self>) {
         let Some(mut slot) = self.control.try_lock() else {
             return;
         };
@@ -154,7 +155,8 @@ impl Device {
         if let Some(ap) = state.ap.take() {
             ap.proof.retire();
         }
-        if let Some(owner) = self.ap_host.active.lock().take() {
+        let owner = self.ap_host.active.lock().take();
+        if let Some(owner) = owner {
             owner.retire();
         }
         state.ap_probes.clear();
@@ -308,7 +310,7 @@ impl Device {
             if !self.channels.contains(&plan.channel.number) {
                 return Err(22);
             }
-            let iface: Arc<dyn WirelessNetIface> = device.clone();
+            let iface: TcbArc<dyn WirelessNetIface> = device.clone();
             let emission = request.as_ref().unwrap().authority.clone();
             if !emission.matches_role(
                 self,
@@ -318,7 +320,7 @@ impl Device {
                 return Err(1);
             }
             let proof = super::super::ap_owner::Owner::new(
-                Arc::downgrade(&iface),
+                TcbArc::downgrade(&iface),
                 authority.identity().map_err(|_| 1)?,
                 authority.event_authority().map_err(|_| 1)?,
                 emission,

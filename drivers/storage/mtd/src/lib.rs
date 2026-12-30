@@ -643,6 +643,10 @@ impl MtdInfo {
         geometry: MtdGeometry,
         ops: Arc<dyn MtdOps>,
     ) -> Result<Arc<MtdInfo>, MtdError> {
+        // A device is used in every domain from here on, and so is what it has
+        // of its driver.
+        narf_memory::debug_assert_shared(&*ops);
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let g = geometry;
         if g.writesize == 0
             || (g.erasesize == 0 && g.flags & MTD_NO_ERASE == 0)
@@ -669,7 +673,7 @@ impl MtdInfo {
         } else {
             g.bitflip_threshold
         };
-        Ok(Arc::new(MtdInfo {
+        Ok(narf_lib::sync::shared_arc(MtdInfo {
             name: String::from(name),
             mtd_type: g.mtd_type,
             flags: g.flags,
@@ -683,7 +687,7 @@ impl MtdInfo {
             },
             oobsize: g.oobsize,
             oobavail: g.oobavail,
-            erase_regions: g.erase_regions,
+            erase_regions: g.erase_regions.clone(),
             ecc_strength: g.ecc_strength,
             ecc_step_size: g.ecc_step_size,
             bitflip_threshold: AtomicU32::new(bitflip_threshold),

@@ -55,7 +55,7 @@ dispatch is still unscoped (same census).
 | input/USB | interrupt transfer / HID report | 1 small report/transfer | copy | no |
 | sound | period DMA buffer | 1 grant/period, long-lived | grant | no |
 | sound | period IRQ / position | 1 small struct/period | copy | no |
-| KABI | exported symbol call module->frame | 1 crossing/call | enumerated crossing: widening guard at export entry, re-narrow on return | yes, by design (the crossing) |
+| KABI | exported symbol call module->frame | 1 crossing/call | enumerated crossing: widening guard at export entry, re-narrow on return; the export allocates shared memory, and names the caller's domain for what it hands to the module | yes, by design (the crossing) |
 | GPU | submission / BO mapping | 1 submission | forbidden (`GpuSubmissionState`): a GPU domain closes only behind a submission design replacing this crossing | yes — recorded refusal |
 
 The census is also code: `narf_lib::boundary::CHATTY_CROSSINGS`,
@@ -140,10 +140,11 @@ frame-context, one bounded unit at a time.
   narrowing and freed after widening.
 - Gated entry verifies the executing stack's key and the live
   trap-table tagging, swaps domain-keyed IST/rsp0 trap stacks
-  (plus the `gs:[8]` mirror) under transition rights, then
-  narrows. Trap tables include the AP GS blocks: each AP's
-  block is on a dedicated page tagged `FRAME_TCB` at bring-up;
-  a heap fallback or tagging failure clears live verification.
+  (plus the `gs:[8]` mirror) under transition rights.
+  `run_closed` then narrows around the unit alone. Trap
+  tables include the AP GS blocks: each AP's block is on a
+  dedicated page tagged `FRAME_TCB` at bring-up; a heap
+  fallback or tagging failure clears live verification.
 - Structures the closed unit never touches (capability tables,
   registries) stay FRAME-keyed and are denied in the closed
   scope; tagging them TCB would make them read-only-readable

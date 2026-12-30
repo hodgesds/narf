@@ -62,6 +62,16 @@ impl Drop for UserAslrGuard {
 /// closure capture.
 static PARENT_AS: IrqSafeSpinLock<Option<Arc<AddressSpace>>> = IrqSafeSpinLock::new(None);
 
+/// Put `space` into the slot that a lookup of address spaces reads. The one that was
+/// there goes once the slot is unlocked: that takes locks of the memory code, some of
+/// which are held where the lookup runs.
+pub(crate) fn set_parent_as(
+    slot: &IrqSafeSpinLock<Option<Arc<AddressSpace>>>,
+    space: Option<Arc<AddressSpace>>,
+) {
+    drop(slot.replace(space));
+}
+
 fn lookup_parent_as() -> Option<Arc<AddressSpace>> {
     PARENT_AS.lock().clone()
 }
@@ -340,7 +350,7 @@ fn install_ready_file(task_id: u64, mask: u32) -> u32 {
     crate::fd::install(
         task_id,
         crate::fd::FdEntry {
-            ops: Arc::new(ReadyFile(AtomicU32::new(mask))),
+            ops: narf_lib::tcb_arena::TcbArc::new(ReadyFile(AtomicU32::new(mask))),
             offset: 0,
             flags: 0,
             status_flags: 0,

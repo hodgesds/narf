@@ -29,6 +29,16 @@ const STACK_VADDR: u64 = 0x0041_0000;
 pub(crate) const DATA_VADDR: u64 = 0x0042_0000;
 const PAGE_BYTES: u64 = 4096;
 const MS: u64 = 1_000_000;
+/// How long the program may take to make its next turn. Nothing is measured
+/// with it: a machine that emulates more CPUs than it has gets there late, and
+/// a program that never runs still fails. As long as Linux gives tasks to
+/// freeze (`freeze_timeout_msecs`).
+const TURN_LIMIT_NS: u64 = freezer::FREEZE_TIMEOUT_MS * MS;
+/// The tick's period in [`FastTimer::start`]'s: 1.3 ms under QEMU on x86, about
+/// Linux's at 1000 Hz. That timer's own 160 us can be over by the time a loaded
+/// emulator is done with a tick. The next tick then comes before the program's
+/// next instruction, every time, and the program does not move.
+const TICK_TIMES: u32 = 8;
 
 /// Count `[DATA + 8]` until `[DATA]` is non-zero, then exit.
 #[cfg(target_arch = "x86_64")]
@@ -161,14 +171,14 @@ async fn wait_until(limit_ns: u64, done: impl Fn() -> bool) -> bool {
 
 async fn drive(data: PhysAddr) {
     let task = TASK.load(Ordering::Acquire);
-    let started = wait_until(2_000 * MS, || count(data) != 0).await;
+    let started = wait_until(TURN_LIMIT_NS, || count(data) != 0).await;
     let froze = freezer::freeze_processes_within(2_000 * MS).await;
     let held = freezer::frozen(task);
     let first = count(data);
     wait_until(20 * MS, || false).await;
     let second = count(data);
     freezer::thaw_processes();
-    wait_until(2_000 * MS, || count(data) != second).await;
+    wait_until(TURN_LIMIT_NS, || count(data) != second).await;
     let after_thaw = count(data);
     // SAFETY: the flag word of the data frame; the program only reads it.
     unsafe { core::ptr::write_volatile(word(data, 0), 1) };
@@ -223,7 +233,7 @@ fn smoke_freezer_holds_a_running_user_task() -> TestResult {
     TASK.store(id.raw(), Ordering::Release);
     narf_userspace::handlers::register_pid_task_mapping(pid, id.raw());
     {
-        let _timer = FastTimer::start();
+        let _timer = FastTimer::slowed(TICK_TIMES);
         pending.spawn();
         narf_scheduler::spawn(drive(data));
         narf_scheduler::run_until_empty();

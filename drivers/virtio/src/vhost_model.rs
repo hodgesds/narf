@@ -300,7 +300,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_map::TcbMap;
 
 /// Which vhost backend an open file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,7 +577,10 @@ mod device_tests {
     }
 }
 
-static VHOST_OPEN: IrqSafeSpinLock<Vec<(u64, VhostDevice)>> = IrqSafeSpinLock::new(Vec::new());
+/// Shared memory: a device is opened by a system call and its ioctls run in
+/// the net drivers' domain.
+static VHOST_OPEN: SharedRegistryLock<TcbMap<u64, VhostDevice>> =
+    SharedRegistryLock::new(TcbMap::new());
 static NEXT_VHOST_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 /// Open a vhost device (chardev open): kind 0=net 1=vsock 2=scsi.
@@ -587,23 +591,24 @@ pub fn vhost_open(kind: u32) -> u64 {
         2 => VhostKind::Scsi,
         _ => VhostKind::Net,
     };
-    VHOST_OPEN.lock().push((handle, VhostDevice::new(kind)));
+    let dev = VhostDevice::new(kind);
+    VHOST_OPEN.lock().insert(handle, dev);
     handle
 }
 
 /// Close a vhost device (chardev release): state is dropped,
 /// which is `VHOST_RESET_OWNER` + file release in Linux.
 pub fn vhost_close(handle: u64) {
-    VHOST_OPEN.lock().retain(|(h, _)| *h != handle);
+    let closed = VHOST_OPEN.lock().remove(&handle);
+    drop(closed);
 }
 
 /// Whether the device has an owner, without which it takes no ioctl but
 /// `VHOST_SET_OWNER` and the two for its features.
 pub fn vhost_owned(handle: u64) -> bool {
-    VHOST_OPEN
-        .lock()
-        .iter()
-        .any(|(h, dev)| *h == handle && dev.owner() == OwnerState::Owned)
+    let open = VHOST_OPEN.lock();
+    open.get(&handle)
+        .is_some_and(|dev| dev.owner() == OwnerState::Owned)
 }
 
 /// Chardev ioctl entry: `payload` carries the userspace struct
@@ -666,10 +671,6 @@ pub fn vhost_ioctl_bytes(handle: u64, cmd: u32, arg: u64, payload: &[u8]) -> Res
         _ => (arg, None, None),
     };
     let mut g = VHOST_OPEN.lock();
-    let dev = g
-        .iter_mut()
-        .find(|(h, _)| *h == handle)
-        .map(|(_, d)| d)
-        .ok_or(19)?;
+    let dev = g.get_mut(&handle).ok_or(19)?;
     dev.ioctl(cmd, packed, mem.as_deref(), addr.as_ref())
 }

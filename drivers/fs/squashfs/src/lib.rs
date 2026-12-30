@@ -26,6 +26,7 @@ use narf_block::{BlockDevice, BlockDeviceSync, SyncBlock};
 use narf_capabilities::{Cap, Grant, Write};
 use narf_driver_runtime::DomainId;
 use narf_filesystem::{registry, FsError, FsInstance, MountPoint};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Mount a SquashFS volume and attach it at `path`.
 pub async fn mount_squashfs<B: BlockDevice + 'static>(
@@ -52,7 +53,7 @@ pub fn register_initcalls() {
     });
 }
 
-fn squashfs_factory(dev: Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn squashfs_factory(dev: TcbArc<dyn BlockDeviceSync>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let async_dev = SyncBlock::new(dev);
     let volume = narf_filesystem::fs_registry::mount_wait(volume::SquashfsVolume::mount(
         async_dev,
@@ -74,7 +75,7 @@ fn squashfs_factory(dev: Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>
 /// would have to panic the kernel on a decode error, where NARF reports EIO
 /// to the caller; `threads=` selects between Linux's single/multi/percpu
 /// decompressors, and NARF has one bounded decoder stream.
-fn squashfs_fstype_builder(source: &str, options: &str) -> Result<Arc<dyn FsInstance>, FsError> {
+fn squashfs_fstype_builder(source: &str, options: &str) -> Result<TcbArc<dyn FsInstance>, FsError> {
     const ERRORS: &[&str] = &["continue", "panic"];
     const THREADS: &[&str] = &["single", "multi", "percpu"];
     for opt in narf_filesystem::fsopts::iter(options) {

@@ -56,7 +56,10 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
+use narf_memory::reclaim::ReclaimCtx;
+
+use crate::cache_budget::{is_on_node, NodeBytes, LOOK};
 
 /// Most entries, across all volumes: bounds the bookkeeping.
 const MAX_ENTRIES: usize = 8192;
@@ -114,7 +117,7 @@ struct Cache {
     lru: BTreeMap<u64, Key>,
     /// The volumes entries were inserted for, to notice one that is gone.
     owners: BTreeMap<VolKey, Weak<dyn Any + Send + Sync>>,
-    bytes: usize,
+    bytes: NodeBytes,
     clock: u64,
     /// Per-volume write epoch.
     epochs: BTreeMap<VolKey, u64>,
@@ -124,7 +127,7 @@ impl Cache {
     fn remove(&mut self, key: &Key) -> Option<Entry> {
         let entry = self.entries.remove(key)?;
         self.lru.remove(&entry.last_use);
-        self.bytes -= charge(&entry.plain);
+        self.bytes.sub(&entry.plain, charge(&entry.plain));
         Some(entry)
     }
 
@@ -132,7 +135,7 @@ impl Cache {
         self.remove(&key);
         self.clock += 1;
         let last_use = self.clock;
-        self.bytes += charge(&plain);
+        self.bytes.add(&plain, charge(&plain));
         self.lru.insert(last_use, key);
         self.entries.insert(key, Entry { plain, last_use });
     }
@@ -175,11 +178,11 @@ impl Cache {
     }
 }
 
-static CACHE: IrqSafeSpinLock<Cache> = IrqSafeSpinLock::new(Cache {
+static CACHE: SharedRegistryLock<Cache> = SharedRegistryLock::new(Cache {
     entries: BTreeMap::new(),
     lru: BTreeMap::new(),
     owners: BTreeMap::new(),
-    bytes: 0,
+    bytes: NodeBytes::new(),
     clock: 0,
     epochs: BTreeMap::new(),
 });
@@ -318,7 +321,7 @@ pub fn insert(vol: &VolumeRef, id: ExtentId, epoch_at_read: u64, plain: Arc<Vec<
     }
     cache.drop_dead_volumes();
     let size = charge(&plain);
-    while cache.bytes + size > budget || cache.entries.len() >= MAX_ENTRIES {
+    while cache.bytes.total() + size > budget || cache.entries.len() >= MAX_ENTRIES {
         let Some(victim) = cache.lru.first_key_value().map(|(_, key)| *key) else {
             break;
         };
@@ -374,6 +377,7 @@ fn register_shrinker() {
     if !SHRINKER_REGISTERED.swap(true, Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "btrfs-extent-data",
+            holds: narf_memory::reclaim::Holds::Heap,
             count: shrinker_count,
             scan: shrinker_scan,
         });
@@ -381,26 +385,43 @@ fn register_shrinker() {
 }
 
 /// Shrinker `count`: base pages the cache holds. Allocation-free.
-fn shrinker_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
-    CACHE.lock().bytes / crate::cache_budget::PAGE
+fn shrinker_count(ctx: &ReclaimCtx) -> usize {
+    CACHE.lock().bytes.of(ctx) / crate::cache_budget::PAGE
 }
 
 /// Shrinker `scan`: evict least recently used entries worth at most `nr`
-/// base pages, never reporting more. Allocation-free; the lock is taken
-/// per eviction and each entry is freed outside it.
-fn shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
-    (shrink_bytes(nr.saturating_mul(crate::cache_budget::PAGE))) / crate::cache_budget::PAGE
+/// base pages, never reporting more, with a node in `ctx` of those that lie there.
+/// Allocation-free; the lock is taken per eviction and each entry is freed outside
+/// it.
+fn shrinker_scan(ctx: &ReclaimCtx, nr: usize) -> usize {
+    shrink_bytes(ctx, nr.saturating_mul(crate::cache_budget::PAGE)) / crate::cache_budget::PAGE
 }
 
-/// Evict least recently used entries worth at most `max_bytes`; returns the
-/// bytes evicted.
-fn shrink_bytes(max_bytes: usize) -> usize {
+/// Evict least recently used entries worth at most `max_bytes`, of those that a
+/// shrinker run for `ctx` may have; returns the bytes evicted.
+fn shrink_bytes(ctx: &ReclaimCtx, max_bytes: usize) -> usize {
     let mut freed = 0usize;
+    // The last use from which on nobody has looked yet.
+    let mut from = 0;
     loop {
         let victim = {
             let mut cache = CACHE.lock();
-            let Some(key) = cache.lru.first_key_value().map(|(_, key)| *key) else {
+            if cache.bytes.of(ctx) == 0 {
                 break;
+            }
+            let mut last = None;
+            let found = cache.lru.range(from..).take(LOOK).find(|(&used, key)| {
+                last = Some(used);
+                let entry = cache.entries.get(key);
+                entry.is_some_and(|entry| is_on_node(ctx, &entry.plain))
+            });
+            let found = found.map(|(_, key)| *key);
+            let Some(last) = last else {
+                break;
+            };
+            from = last + 1;
+            let Some(key) = found else {
+                continue;
             };
             let Some(size) = cache.entries.get(&key).map(|e| charge(&e.plain)) else {
                 break;
@@ -425,14 +446,14 @@ pub fn stats() -> (u64, u64) {
 #[cfg(feature = "kernel-test")]
 pub fn cached_total() -> (usize, usize) {
     let cache = CACHE.lock();
-    (cache.bytes, cache.entries.len())
+    (cache.bytes.total(), cache.entries.len())
 }
 
 /// Drive the shrinker as kswapd would: `(pages counted, pages freed)`
 /// (tests).
 #[cfg(feature = "kernel-test")]
 pub fn __test_shrinker(nr: usize) -> (usize, usize) {
-    let ctx = narf_memory::reclaim::ReclaimCtx::global(nr);
+    let ctx = ReclaimCtx::global(nr);
     (shrinker_count(&ctx), shrinker_scan(&ctx, nr))
 }
 

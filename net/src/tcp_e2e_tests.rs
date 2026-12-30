@@ -55,7 +55,9 @@ use alloc::vec::Vec;
 use ::core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::domain_scope::BuiltinDomainScope;
 
 use crate::arp_cache;
 use crate::iface;
@@ -63,12 +65,14 @@ use crate::pkt::{ETHERTYPE_IPV4, ETH_HDR_LEN, IP_PROTO_TCP};
 use crate::pkt_tcp::{FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN};
 use crate::route;
 use crate::tcp::core::{
-    self as tcp_core, __with_tcb, __with_tcb_mut, accept, close, connect,
-    connect_errno_with_options_in, listen, lookup_tcb, recv, send, setsockopt_int, shutdown,
-    tick_retransmit, ConnectOptions, TCP_DEFER_ACCEPT,
+    self as tcp_core, __with_tcb, __with_tcb_mut, accept, close, connect, listen, lookup_tcb, recv,
+    send, shutdown, tick_retransmit,
 };
 use crate::tcp::recovery::XmitTimer;
 use crate::tcp::state_machine::{Shutdown, TcpState};
+use crate::tcp::tw;
+
+mod defer_accept;
 
 // ── Topology ────────────────────────────────────────────────────────────────
 
@@ -230,6 +234,9 @@ static WIRE: IrqSafeSpinLock<Wire> = IrqSafeSpinLock::new(Wire::new());
 /// out a real RTO.
 static FFWD: AtomicBool = AtomicBool::new(false);
 static DRAIN_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Frames arrive in the protection domain of a network driver, as from the
+/// receive task of virtio-net or the call of a loadable module.
+static DRIVER_RX: AtomicBool = AtomicBool::new(false);
 /// Number of RTO / persist firings the virtual clock forced.
 static FORCED_RTOS: AtomicU32 = AtomicU32::new(0);
 
@@ -360,6 +367,9 @@ fn deliver_one() -> bool {
         Some(mut f) => {
             // The WIRE lock is released: RX may transmit (ACKs, replies),
             // which re-enters `wire_send`.
+            let _driver = DRIVER_RX
+                .load(Ordering::Acquire)
+                .then(|| BuiltinDomainScope::enter(DomainId::DRIVER_0));
             crate::tcp_stack::rx_handler(IFACE, &mut f);
             true
         }
@@ -396,6 +406,7 @@ fn age_clocks(t: &mut tcp_core::Tcb) {
         older(stamp);
     }
     older(&mut t.last_progress_cycles);
+    older(&mut t.last_data_cycles);
     older(&mut t.rack.sent_at_cycles);
     for r in t.retx_queue.iter_mut() {
         older(&mut r.sent_at_cycles);
@@ -421,7 +432,7 @@ fn advance_clock() -> bool {
     let mut fired = false;
     for &id in &ids {
         let due = __with_tcb_mut(id, |t| {
-            if t.delayed_ack_deadline_cycles != 0 {
+            if t.delayed_ack_deadline_cycles != 0 || t.sacks.__held() != 0 {
                 t.delayed_ack_deadline_cycles = 1;
                 true
             } else {
@@ -468,23 +479,10 @@ fn advance_clock() -> bool {
     fired
 }
 
-/// Expire every TIME-WAIT timer (the 2·MSL reaper) and tick.
+/// Let 2·MSL pass for every connection in TIME-WAIT.
 fn expire_time_wait() {
-    for id in live_ids() {
-        let tw = __with_tcb_mut(id, |t| {
-            if t.state == TcpState::TimeWait {
-                t.time_wait_deadline_cycles = 1;
-                true
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false);
-        if tw {
-            if let Some(arc) = lookup_tcb(id) {
-                tick_retransmit(&arc);
-            }
-        }
+    for id in tw::__ids() {
+        let _ = tw::__age(id, 60_000);
     }
 }
 
@@ -604,8 +602,12 @@ fn open() -> Result<Conn, &'static str> {
     })
 }
 
+/// The state of a connection, also of one that goes on without its socket.
 fn state_of(id: u32) -> Option<TcpState> {
-    __with_tcb(id, |t| t.state)
+    match tw::__of(id) {
+        Some((state, ..)) => Some(state),
+        None => __with_tcb(id, |t| t.state),
+    }
 }
 
 // ── Data helpers ────────────────────────────────────────────────────────────
@@ -914,76 +916,60 @@ fn tcp_e2e_handshake() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn tcp_e2e_defer_accept_waits_for_data() -> Result<(), &'static str> {
-    reset();
-    let listener = listen(SERVER_IP, SERVER_PORT, 16).map_err(|_| "listen failed")?;
-    setsockopt_int(listener, TCP_DEFER_ACCEPT, 3).map_err(|_| "set defer accept failed")?;
-    let client = connect_errno_with_options_in(
-        0,
-        SERVER_IP,
-        SERVER_PORT,
-        ConnectOptions {
-            syn_retries: 2,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| "connect failed")?;
-    if __with_tcb(client, |t| t.syn_retries) != Some(2) {
-        return Err("TCP_SYNCNT was not installed before active open");
-    }
-    if accept(listener).map_err(|_| "accept failed")?.is_some() {
-        return Err("TCP_DEFER_ACCEPT exposed an ACK-only child");
-    }
-    send(client, b"x").map_err(|_| "send failed")?;
-    let mut child = None;
-    if !run_until(BUDGET_SMALL, || {
-        child = accept(listener).ok().flatten();
-        child.is_some()
-    }) {
-        return Err("TCP_DEFER_ACCEPT did not release child when data arrived");
-    }
-    Ok(())
-}
-
-fn tcp_e2e_defer_accept_timeout_releases_child() -> Result<(), &'static str> {
-    reset();
-    let listener = listen(SERVER_IP, SERVER_PORT, 16).map_err(|_| "listen failed")?;
-    setsockopt_int(listener, TCP_DEFER_ACCEPT, 3).map_err(|_| "set defer accept failed")?;
-    let client = connect(SERVER_IP, SERVER_PORT).map_err(|_| "connect failed")?;
-    if accept(listener).map_err(|_| "accept failed")?.is_some() {
-        return Err("TCP_DEFER_ACCEPT exposed an ACK-only child");
-    }
-    let passive = live_ids()
-        .into_iter()
-        .find(|&id| id != listener && id != client && state_of(id) == Some(TcpState::Established))
-        .ok_or("deferred child not found")?;
-    __with_tcb_mut(passive, |t| t.defer_accept_deadline_cycles = 1)
-        .ok_or("deferred child disappeared")?;
-    let arc = lookup_tcb(passive).ok_or("deferred child disappeared")?;
-    tick_retransmit(&arc);
-    if accept(listener).map_err(|_| "accept failed")? != Some(passive) {
-        return Err("TCP_DEFER_ACCEPT timeout did not release child");
-    }
-    Ok(())
-}
-
 fn smoke_tcp_e2e_handshake() -> TestResult {
     finish(tcp_e2e_handshake())
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_handshake);
 
-fn smoke_tcp_e2e_defer_accept_waits_for_data() -> TestResult {
-    finish(tcp_e2e_defer_accept_waits_for_data())
-}
-kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_defer_accept_waits_for_data);
+// ── 1b. A driver in its own protection domain ───────────────────────────────
+//
+// The driver's receive path runs the stack in the driver's domain. What the
+// stack keeps for the program (the queue of the listener, the connection, its
+// data) is read by the program's system calls, which have no right to the
+// driver's memory: on a CPU with protection keys accept(2) ended in a page
+// fault on the listener's queue.
 
-fn smoke_tcp_e2e_defer_accept_timeout_releases_child() -> TestResult {
-    finish(tcp_e2e_defer_accept_timeout_releases_child())
+fn tcp_e2e_driver_domain() -> Result<(), &'static str> {
+    let is_drivers = |at: *const u8| narf_memory::allocation_domain(at) == Some(DomainId::DRIVER_0);
+    reset();
+    let listener = listen(SERVER_IP, SERVER_PORT, 16).map_err(|_| "listen failed")?;
+    let client = connect(SERVER_IP, SERVER_PORT).map_err(|_| "connect failed")?;
+    let queue = || {
+        __with_tcb(listener, |t| {
+            t.accept_queue.front().map(core::ptr::from_ref)
+        })
+        .flatten()
+    };
+    if !run_until(BUDGET_SMALL, || queue().is_some()) {
+        return Err("the connection did not reach the accept queue");
+    }
+    // Looked at before it is read: a queue of the driver's would fault.
+    if queue().is_none_or(|first| is_drivers(first.cast())) {
+        return Err("the accept queue is the driver's memory");
+    }
+    let server = accept_one(listener)?;
+    let child = lookup_tcb(server).ok_or("the accepted connection is gone")?;
+    if is_drivers(narf_lib::tcb_arena::TcbArc::as_ptr(&child).cast()) {
+        return Err("the accepted connection is the driver's memory");
+    }
+    drop(child);
+    let data = pattern(20_000, 7);
+    transfer(client, server, &data, BUDGET_SMALL)?;
+    transfer(server, client, &data, BUDGET_SMALL)
 }
-kernel_test_in!(
-    "net/tcp_e2e",
-    smoke_tcp_e2e_defer_accept_timeout_releases_child
-);
+
+fn smoke_tcp_e2e_driver_domain() -> TestResult {
+    use narf_memory::slab::domain;
+    domain::mark_domains_ready();
+    let enabled = domain::enabled();
+    domain::set_enabled(true);
+    DRIVER_RX.store(true, Ordering::Release);
+    let result = finish(tcp_e2e_driver_domain());
+    DRIVER_RX.store(false, Ordering::Release);
+    domain::set_enabled(enabled);
+    result
+}
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_driver_domain);
 
 // ── 2. Request / response ping-pong ─────────────────────────────────────────
 //
@@ -1165,9 +1151,12 @@ fn tcp_e2e_graceful_close(client_closes_first: bool) -> Result<(), &'static str>
     if state_of(active) != Some(TcpState::TimeWait) {
         return Err("active closer not in TIME-WAIT after the peer's FIN");
     }
-    expire_time_wait();
     if lookup_tcb(active).is_some() {
-        return Err("TIME-WAIT TCB not reaped after 2*MSL");
+        return Err("a closed socket outlived its connection's last state");
+    }
+    expire_time_wait();
+    if state_of(active).is_some() {
+        return Err("TIME-WAIT not over after 2*MSL");
     }
     if live_ids() != vec![c.listener] {
         return Err("TCBs leaked after both sides closed");
@@ -1316,7 +1305,9 @@ kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_fast_retransmit_server_data);
 
 fn tcp_e2e_tail_loss(early_retrans: u32) -> Result<(), &'static str> {
     reset();
-    narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS.store(early_retrans, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL
+        .early_retrans
+        .set(i64::from(early_retrans));
     let c = open()?;
     settle();
     set_fault(Fault::DropNthData {
@@ -1345,7 +1336,7 @@ fn tcp_e2e_tail_loss(early_retrans: u32) -> Result<(), &'static str> {
 
 fn smoke_tcp_e2e_tail_loss_rto() -> TestResult {
     let result = tcp_e2e_tail_loss(0);
-    narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.early_retrans.set(3);
     finish(result)
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_tail_loss_rto);
@@ -1732,29 +1723,29 @@ fn tcp_e2e_zero_window() -> Result<(), &'static str> {
         (t.recv_buf.window(), t.recv_buf.limit, t.opts.our_wscale)
     })
     .ok_or("server gone")?;
-    // A window below one scaling unit legitimately advertises as zero.
+    // What was offered can be sent, to the last scaling unit.
     if room >= 1 << wscale {
         return Err("zero window advertised while receive buffer had room");
     }
-    // Probe a few times while still closed: nothing may be accepted beyond
-    // the buffer limit.
+    // Probe a few times while still closed: nothing is accepted then. Each
+    // window was rounded up to a scaling unit, which is all that is held past
+    // the limit.
+    let held = || __with_tcb(c.server, |t| t.recv_buf.queued()).ok_or("server gone");
+    let before = held()?;
     for _ in 0..4 {
         advance_clock();
         while deliver_one() {}
     }
-    let used = __with_tcb(c.server, |t| {
-        t.recv_buf.limit - t.recv_buf.free_window() as usize
-    })
-    .ok_or("server gone")?;
-    if used > limit {
-        return Err("receiver accepted data beyond its buffer");
+    if held()? != before || before > limit + limit / 8 {
+        return Err("receiver accepted data beyond its window");
     }
 
     // Phase 2: the first application read must immediately advertise the
-    // reopened window. Waiting for a persist probe here limits a real receiver
-    // to roughly one receive-buffer window per probe interval.
+    // reopened window, if it makes room for a sixteenth of the buffer. Waiting for
+    // a persist probe here limits a real receiver to roughly one receive-buffer
+    // window per probe interval.
     clear_log();
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     let first = recv(c.server, &mut buf).map_err(|_| "initial window-opening recv failed")?;
     if first == 0 {
         return Err("initial window-opening recv returned no data");
@@ -2109,7 +2100,7 @@ fn tcp_e2e_errno_reset_time_wait_keeps_unread_data() -> Result<(), &'static str>
     set_fault(Fault::None);
     tcp_core::__send_rst_for_test(c.server).ok_or("server TCB gone before the RST")?;
     while deliver_one() {}
-    if lookup_tcb(c.client).is_some() {
+    if tw::__of(c.client).is_some() {
         return Err("TIME-WAIT not ended by the RST");
     }
     let mut b = [0u8; 4];
@@ -2515,5 +2506,10 @@ fn smoke_tcp_e2e_ktls_device_tx() -> TestResult {
 }
 kernel_test_in!("net/ktls/device", smoke_tcp_e2e_ktls_device_tx);
 
+mod metrics;
+mod mtu_probe;
+mod reuseport;
+mod sysctls;
 #[path = "tcp_bpf_tests.rs"]
 mod tcp_bpf_tests;
+mod time_wait;

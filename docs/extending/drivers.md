@@ -528,7 +528,7 @@ pub trait PowerSource: Send + Sync {          // power/src/lib.rs:81
     fn is_charging(&self) -> bool;
     fn name(&self) -> &'static str;
 }
-pub fn register_source(source: Arc<dyn PowerSource>);   // power/src/lib.rs:90
+pub fn register_source(source: TcbArc<dyn PowerSource>);   // power/src/lib.rs:90
 ```
 
 Reference impls: `power/src/battery.rs`, `power/src/ac.rs`. DVFS governors / CPU

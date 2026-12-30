@@ -81,12 +81,13 @@
 //! its end, as Linux did when it arrived, and its redirects still reach their
 //! targets, waiting for room if they have to.
 
-use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use crate::strparser::{StrParser, StrpCallbacks};
@@ -443,21 +444,21 @@ enum Input {
 #[derive(Debug, Default)]
 struct PsockInner {
     progs: PsockProgs,
-    links: Vec<PsockLink>,
+    links: TcbChunks<PsockLink>,
     /// The receive side runs (`saved_data_ready` set).
     rx_on: bool,
     /// The stream parser, while a parser and a stream verdict are set.
     strp: Option<StrParser>,
     /// This socket's received stream, in order.
-    input: VecDeque<Input>,
+    input: TcbQueue<Input>,
     /// Bytes of its own stream here: `input`, and what passed into `ingress`.
     input_bytes: usize,
     /// Judged bytes for this socket's reader; `true` for its own stream's.
-    ingress: VecDeque<(Vec<u8>, bool)>,
+    ingress: TcbQueue<(Vec<u8>, bool)>,
     /// Bytes other sockets redirected into `ingress`.
     ingress_bytes: usize,
     /// Judged bytes to send out of this socket.
-    egress: VecDeque<Vec<u8>>,
+    egress: TcbQueue<Vec<u8>>,
     egress_bytes: usize,
     /// Raw input and ingress items not yet dealt with, the one being worked
     /// on included: what this socket's reader may still get.
@@ -479,8 +480,8 @@ struct PsockInner {
 
 /// What [`PsockInner::zap`] took out of a psock.
 struct Zapped {
-    ingress: VecDeque<(Vec<u8>, bool)>,
-    egress: VecDeque<Vec<u8>>,
+    ingress: TcbQueue<(Vec<u8>, bool)>,
+    egress: TcbQueue<Vec<u8>>,
     waiters: Vec<Arc<Psock>>,
 }
 
@@ -598,7 +599,7 @@ pub struct Psock {
     id: u32,
     cookie: u64,
     listener: bool,
-    sock: Weak<dyn PsockSocket>,
+    sock: TcbWeak<dyn PsockSocket>,
     inner: IrqSafeSpinLock<PsockInner>,
     tx: IrqSafeSpinLock<TxState>,
     /// One sender at a time runs the send verdict (`lock_sock`).
@@ -611,7 +612,7 @@ pub struct Psock {
     work: DelayedWork,
     /// The last reference to the socket, left to the work item by
     /// [`put_socket`].
-    last_ref: IrqSafeSpinLock<Option<Arc<dyn PsockSocket>>>,
+    last_ref: IrqSafeSpinLock<Option<TcbArc<dyn PsockSocket>>>,
     /// Id of the psock whose `waiters` hold this one, or 0.
     parked_on: AtomicU32,
     /// Released: the socket closed or left every map.
@@ -637,7 +638,7 @@ impl Psock {
     /// `SO_COOKIE`, which a syscall lookup returns; `listener` marks a TCP
     /// listener, which a redirect may not target.
     #[must_use]
-    pub fn new(sock: Weak<dyn PsockSocket>, cookie: u64, listener: bool) -> Arc<Self> {
+    pub fn new(sock: TcbWeak<dyn PsockSocket>, cookie: u64, listener: bool) -> Arc<Self> {
         let mut id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         if id == 0 {
             id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -694,7 +695,7 @@ impl Psock {
 
     /// The socket, while it is open.
     #[must_use]
-    pub fn socket(&self) -> Option<Arc<dyn PsockSocket>> {
+    pub fn socket(&self) -> Option<TcbArc<dyn PsockSocket>> {
         self.sock.upgrade()
     }
 
@@ -822,11 +823,9 @@ impl Psock {
         let mut old = PsockProgs::default();
         {
             let mut g = self.inner.lock();
-            if let Some(i) = g
-                .links
-                .iter()
-                .rposition(|l| l.map.as_ptr() as *const () == map && l.key == key)
-            {
+            let is_it = |l: &PsockLink| l.map.as_ptr() as *const () == map && l.key == key;
+            let last = (0..g.links.len()).rev().find(|at| is_it(&g.links[*at]));
+            if let Some(i) = last {
                 g.links.remove(i);
             }
             g.rx_on = false;
@@ -1076,8 +1075,8 @@ fn finish(psock: &Arc<Psock>, depth: u32, budget: &mut usize) {
 /// takes this path longer but is no more than that: nobody who drains a psock
 /// holds a lock, and the close leaves the backlog and the connection to the
 /// drainer it runs in.
-fn put_socket(psock: &Arc<Psock>, sock: Arc<dyn PsockSocket>) {
-    if Arc::strong_count(&sock) == 1 {
+fn put_socket(psock: &Arc<Psock>, sock: TcbArc<dyn PsockSocket>) {
+    if TcbArc::strong_count(&sock) == 1 {
         *psock.last_ref.lock() = Some(sock);
         schedule(psock, 0);
     }

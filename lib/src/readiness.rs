@@ -552,6 +552,7 @@ impl core::fmt::Debug for Readiness {
 impl Readiness {
     /// A cell whose initial level is `mask` and with no waiters.
     #[must_use]
+    #[track_caller]
     pub const fn new(mask: u32) -> Self {
         Readiness {
             inner: IrqSafeSpinLock::new(Inner {
@@ -688,6 +689,16 @@ impl Readiness {
         let _ = self.publish_sample_with_exclusive_wake(sample, add, clear, event, |_, waker| {
             waker.wake_by_ref();
         });
+    }
+
+    /// [`publish_sample`](Self::publish_sample) of a cell whose event another
+    /// cell made at the same place may be passing on, with its lock held: an
+    /// epoll that is watched by another epoll. The caller says with this that no
+    /// cell is reached from itself.
+    pub fn publish_sample_chained(&self, sample: u64, add: u32, clear: u32, event: u32) {
+        let mut g = self.inner.lock_chained();
+        let (add, clear) = g.admit(sample, add, clear);
+        self.event_locked(&mut g, add, clear, event, |_, waker| waker.wake_by_ref());
     }
 
     /// [`publish_sample`](Self::publish_sample) with the exclusive wake of
@@ -888,6 +899,32 @@ impl Readiness {
         g.mask & interest
     }
 
+    /// Another cell takes the place of this one: take the persistent registrations
+    /// off, and give each to `to` with its id, interest, waker and whether it is
+    /// exclusive. `to` runs with this cell unlocked.
+    pub fn move_persistent(&self, mut to: impl FnMut(u64, u32, &Waker, bool)) {
+        let mut moved = alloc::vec::Vec::new();
+        {
+            let mut g = self.inner.lock();
+            let ids: alloc::vec::Vec<u64> = g
+                .waiters
+                .iter()
+                .filter(|(_, waiter)| waiter.persistent)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                g.remove_exclusive_id(id);
+                if let Some(waiter) = g.waiters.remove(&id) {
+                    self.waiters_present.fetch_sub(1, Ordering::Relaxed);
+                    moved.push((id, waiter));
+                }
+            }
+        }
+        for (id, waiter) in &moved {
+            to(*id, waiter.interest, &waiter.waker, waiter.exclusive);
+        }
+    }
+
     /// Signal an EVENT on `bits` — a Linux wait-queue wakeup. Bumps `seq` and
     /// wakes every ordinary waiter and the oldest one exclusive waiter whose
     /// interest intersects `bits`, UNCONDITIONALLY:
@@ -965,6 +1002,7 @@ impl core::fmt::Debug for WaitQueue {
 }
 
 impl Default for WaitQueue {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -973,6 +1011,7 @@ impl Default for WaitQueue {
 impl WaitQueue {
     /// An empty wait queue.
     #[must_use]
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
             waiters: Readiness::new(0),

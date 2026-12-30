@@ -21,17 +21,18 @@
 //! A program finds an element without a lock ([`PerfEventArray::with`]); one that
 //! is taken out is dropped after the last look ([`crate::inflight`]).
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::FileOps;
+use narf_lib::sync::with_shared_alloc;
 
 use crate::map::{BpfMapOps, MapAttr, MapError, MAX_MAP_BYTES};
 
 /// `struct bpf_event_entry`.
 struct Entry {
-    event: Arc<dyn FileOps>,
+    event: TcbArc<dyn FileOps>,
     /// [`crate::map::MapFile::token`] of the file that it was set through.
     setter: u64,
 }
@@ -121,7 +122,7 @@ impl PerfEventArray {
         &self,
         key: &[u8],
         flags: u64,
-        file: impl FnOnce() -> Result<Arc<dyn FileOps>, i64>,
+        file: impl FnOnce() -> Result<TcbArc<dyn FileOps>, i64>,
         setter: u64,
     ) -> Result<(), i64> {
         if flags != crate::map::BPF_ANY {
@@ -166,7 +167,8 @@ impl PerfEventArray {
                     .compare_exchange(entry, null, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
                 {
-                    gone.push(entry);
+                    // Read after the scope, so not the scope's own memory.
+                    with_shared_alloc(|| gone.push(entry));
                 }
             }
         }
@@ -193,7 +195,7 @@ impl PerfEventArray {
             // SAFETY: as in `release`, and `_look` lasts until the
             // clone is taken.
             let entry = unsafe { slot.load(Ordering::SeqCst).as_ref() }?;
-            Arc::clone(&entry.event)
+            TcbArc::clone(&entry.event)
         };
         Some(f(&*event))
     }
@@ -208,7 +210,8 @@ impl Drop for PerfEventArray {
             for slot in self.slots.iter_mut() {
                 let entry = *slot.get_mut();
                 if !entry.is_null() {
-                    gone.push(entry);
+                    // Read after the scope, so not the scope's own memory.
+                    with_shared_alloc(|| gone.push(entry));
                 }
             }
         }

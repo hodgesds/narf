@@ -42,7 +42,7 @@ impl<T: RegIo + ?Sized> RegIo for &T {
 pub enum MapError {
     /// Zero length or a range that overflows.
     BadRange,
-    /// `narf_memory::ioremap` refused the range.
+    /// The range is System RAM, or `narf_memory::ioremap` refused it.
     Ioremap,
 }
 
@@ -86,17 +86,24 @@ pub struct MmioRegs {
 }
 
 impl MmioRegs {
-    /// `devm_ioremap(phys, len)`.
+    /// `devm_ioremap(phys, len)`: nothing is reserved, because a syscon or a
+    /// mailbox has several users. The address is the devicetree's, or the
+    /// remote firmware's (the BAR WLFW reports), so a range that is System
+    /// RAM is refused, as Linux's `ioremap` does. A `/reserved-memory` node
+    /// (SMEM, the command database) is not System RAM: the boot map leaves
+    /// it out.
     pub fn map(phys: u64, len: u64) -> Result<Self, MapError> {
         if len == 0 || phys.checked_add(len).is_none() {
             return Err(MapError::BadRange);
         }
         // SAFETY: `phys..phys+len` is a device resource described by the
-        // firmware devicetree; ioremap installs a fresh Device mapping and
-        // never aliases normal memory with a conflicting attribute (it
-        // returns AttributeConflict instead).
+        // firmware devicetree; the claim checks that it is not RAM.
+        let window = unsafe { narf_memory::ioremap_cap::claim_device_window(phys, len) }
+            .map_err(|_| MapError::Ioremap)?;
+        // SAFETY: claimed above; ioremap installs a fresh Device mapping and
+        // returns AttributeConflict rather than alias another type.
         let m = unsafe {
-            narf_memory::ioremap::ioremap(phys, len, narf_memory::ioremap::MmioAttrs::Device)
+            narf_memory::ioremap::ioremap_window(&window, narf_memory::ioremap::MmioAttrs::Device)
         }
         .map_err(|_| MapError::Ioremap)?;
         Ok(Self { virt: m.va(), len })

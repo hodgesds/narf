@@ -27,6 +27,7 @@ use narf_block::{
 use narf_filesystem::{Dentry, FsError, FsInstance};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PASS: u8 = 0;
 const FAIL_READS: u8 = 1;
@@ -190,7 +191,7 @@ type MountHandle = Cap<MountPoint, narf_capabilities::Write>;
 fn mount_with_file(
     device: &Arc<FaultyDevice>,
     at: &str,
-) -> Result<(Arc<Volume>, MountHandle), &'static str> {
+) -> Result<(TcbArc<Volume>, MountHandle), &'static str> {
     let volume = crate::handlers::poll_io_to_completion(Volume::mount(
         Arc::clone(device),
         narf_lib::id::DomainId::DRIVER_0,
@@ -210,13 +211,13 @@ fn mount_with_file(
         .mount_arc(
             &bootstrap_mount_authority(),
             at,
-            Arc::clone(&volume) as Arc<dyn FsInstance>,
+            TcbArc::clone(&volume) as TcbArc<dyn FsInstance>,
         )
         .map_err(|_| "mounting the volume in the VFS failed")?;
     Ok((volume, handle))
 }
 
-fn mount_root(at: &str) -> Result<Arc<Dentry>, &'static str> {
+fn mount_root(at: &str) -> Result<TcbArc<Dentry>, &'static str> {
     registry()
         .resolve_absolute_with_root(at, |_fs, root, _rel| root)
         .ok_or("the mount has no root dentry")
@@ -224,9 +225,9 @@ fn mount_root(at: &str) -> Result<Arc<Dentry>, &'static str> {
 
 /// Whether the dcache answers `name` under `root` as absent without asking
 /// the filesystem.
-fn cached_negative(root: &Arc<Dentry>, name: &str) -> bool {
+fn cached_negative(root: &TcbArc<Dentry>, name: &str) -> bool {
     matches!(
-        narf_filesystem::resolve_cached_dentry(Arc::clone(root), name),
+        narf_filesystem::resolve_cached_dentry(TcbArc::clone(root), name),
         Some(Err(FsError::NotFound))
     )
 }
@@ -264,7 +265,7 @@ fn smoke_lookup_errors_btrfs_io_error_is_eio_and_not_cached() -> TestResult {
         let (_volume, handle) = mount_with_file(&device, EIO_MOUNT)?;
         let outcome = (|| {
             let root = mount_root(EIO_MOUNT)?;
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.set(FAIL_READS);
             let mut sb = [0u8; STAT_SIZE];
             let path = EIO_PATH.as_ptr() as u64;
@@ -315,7 +316,7 @@ fn smoke_lookup_errors_btrfs_transient_io_error_is_eio() -> TestResult {
             // (every copy, every retry): measured on a single walk, with the
             // error lasting.
             let root = mount_root(TRANSIENT_MOUNT)?;
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.failed.store(0, Ordering::Release);
             device.set(FAIL_READS);
             let walked = crate::handlers::poll_io_to_completion(
@@ -328,7 +329,7 @@ fn smoke_lookup_errors_btrfs_transient_io_error_is_eio() -> TestResult {
             // The stat's own walk fails; the error has cleared before
             // anything could walk the path again.
             let budget = device.failed.load(Ordering::Acquire);
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.fail_left.store(budget, Ordering::Release);
             device.set(FAIL_COUNTED);
             if call_stat(path, sb.as_mut_ptr() as u64) != Some(-narf_lib::errno::EIO) {
@@ -365,12 +366,12 @@ fn smoke_lookup_errors_btrfs_killed_lookup_is_eintr_and_not_cached() -> TestResu
         crate::handlers::signal_waker_init();
         let outcome = (|| {
             let root = mount_root(KILL_MOUNT)?;
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.set(STALL_READS);
 
             set_task(HOLDER_TASK);
             let mut holder: Pin<Box<_>> = Box::pin(narf_filesystem::resolve_async_dentry(
-                Arc::clone(&root),
+                TcbArc::clone(&root),
                 "narf.txt",
             ));
             if poll_now(holder.as_mut()).is_ready() {
@@ -380,7 +381,7 @@ fn smoke_lookup_errors_btrfs_killed_lookup_is_eintr_and_not_cached() -> TestResu
             set_task(FAKE_TASK);
             crate::handlers::raise_signal_pending(FAKE_TASK, 9);
             let mut killed = Box::pin(narf_filesystem::resolve_async_dentry(
-                Arc::clone(&root),
+                TcbArc::clone(&root),
                 "narf.txt",
             ));
             let result = poll_now(killed.as_mut());
@@ -426,7 +427,7 @@ fn smoke_lookup_errors_btrfs_killed_lookup_is_eintr_and_not_cached() -> TestResu
             }
             set_task(LATER_TASK);
             match crate::handlers::poll_io_to_completion(narf_filesystem::resolve_async_dentry(
-                Arc::clone(&root),
+                TcbArc::clone(&root),
                 "narf.txt",
             )) {
                 Some(Ok(_)) => Ok(()),
@@ -461,7 +462,7 @@ fn expected_big() -> alloc::vec::Vec<u8> {
 
 /// Read all of `file` from offset 0 as `task`, driving the read by hand.
 fn read_whole(
-    file: &Arc<dyn narf_filesystem::FileOps>,
+    file: &TcbArc<dyn narf_filesystem::FileOps>,
     task: u64,
 ) -> Result<alloc::vec::Vec<u8>, FsError> {
     set_task(task);
@@ -499,7 +500,7 @@ fn smoke_lookup_errors_btrfs_killed_compressed_read_leaves_nothing_cached() -> T
         crate::handlers::signal_waker_init();
         let outcome = (|| {
             let expected = expected_big();
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.set(STALL_READS);
 
             // Another task's read gets the device first and holds it.
@@ -552,7 +553,7 @@ fn smoke_lookup_errors_btrfs_killed_compressed_read_leaves_nothing_cached() -> T
             if read_whole(&file, LATER_TASK).ok().as_deref() != Some(&expected[..]) {
                 return Err("a later reader did not get the real bytes");
             }
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             if read_whole(&file, LATER_TASK).ok().as_deref() != Some(&expected[..]) {
                 return Err("a later uncached reader did not get the real bytes");
             }
@@ -604,7 +605,7 @@ fn smoke_lookup_errors_abandoned_identity_is_task_local() -> TestResult {
             }
 
             let expected = expected_big();
-            narf_memory::reclaim::drop_slab();
+            narf_memory::reclaim::drop_caches(3);
             device.set(STALL_READS);
             set_task(HOLDER_TASK);
             let mut holder_bytes = alloc::vec![0u8; 12000];

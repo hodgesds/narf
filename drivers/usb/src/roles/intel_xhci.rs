@@ -31,6 +31,7 @@ use core::fmt::Write as _;
 use core::future::Future;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{MmioRegion, PcieAddr};
 use narf_drivers_extcon::fwnode::{
@@ -148,7 +149,7 @@ const GLOBAL_LOCK_RETRY_US: u64 = 1000;
 /// `struct intel_xhci_usb_data` with its `set` / `get` operations.
 pub struct IntelXhciUsbSw {
     regs: Arc<dyn DualRoleRegs>,
-    rpm: Arc<RuntimePmDevice>,
+    rpm: TcbArc<RuntimePmDevice>,
     /// `!device_property_read_bool(dev, "sw_switch_disable")`.
     enable_sw_switch: bool,
     /// The CFG1 poll budget; Linux's `DUAL_ROLE_CFG1_POLL_TIMEOUT`, which
@@ -169,7 +170,7 @@ impl IntelXhciUsbSw {
     pub fn enable_sw_switch(&self) -> bool {
         self.enable_sw_switch
     }
-    pub fn runtime_pm(&self) -> &Arc<RuntimePmDevice> {
+    pub fn runtime_pm(&self) -> &TcbArc<RuntimePmDevice> {
         &self.rpm
     }
     #[doc(hidden)]
@@ -290,7 +291,7 @@ pub struct IntelXhciSwDevice {
     sw_fwnode: Fwnode,
     provider: Arc<IntelXhciUsbSw>,
     sw: Arc<UsbRoleSwitch>,
-    kobj: IrqSafeSpinLock<Option<Arc<Kobject>>>,
+    kobj: IrqSafeSpinLock<Option<TcbArc<Kobject>>>,
 }
 
 impl core::fmt::Debug for IntelXhciSwDevice {
@@ -318,7 +319,7 @@ impl IntelXhciSwDevice {
     pub fn provider(&self) -> &Arc<IntelXhciUsbSw> {
         &self.provider
     }
-    pub fn kobject(&self) -> Option<Arc<Kobject>> {
+    pub fn kobject(&self) -> Option<TcbArc<Kobject>> {
         self.kobj.lock().clone()
     }
 }
@@ -340,7 +341,7 @@ pub fn xhci_create_intel_xhci_sw_pdev(
     parent: PciParent,
     regs: Arc<dyn DualRoleRegs>,
     res_start: u64,
-    env: Arc<dyn RpmEnv>,
+    env: TcbArc<dyn RpmEnv>,
 ) -> Result<Arc<IntelXhciSwDevice>, i64> {
     if !DEVICES.lock().is_empty() {
         return Err(EEXIST);
@@ -367,7 +368,7 @@ pub fn xhci_create_intel_xhci_sw_pdev(
         .as_ref()
         .is_some_and(|n| fwnode_property_read_bool(n, "sw_switch_disable"));
     let rpm = RuntimePmDevice::new(DRV_NAME, None, None, env);
-    let provider = Arc::new(IntelXhciUsbSw {
+    let provider = narf_lib::sync::shared_arc(IntelXhciUsbSw {
         regs,
         rpm: rpm.clone(),
         enable_sw_switch,
@@ -429,7 +430,7 @@ pub fn intel_xhci_usb_remove(dev: &Arc<IntelXhciSwDevice>) {
 
 /// The canonical node of PCI function `addr`, named as
 /// `narf_filesystem::sysfs` names it (`pci<seg>:<bus>/<seg>:<bus>:<dev>.<fn>`).
-fn pci_function_kobj(addr: PcieAddr) -> Option<Arc<Kobject>> {
+fn pci_function_kobj(addr: PcieAddr) -> Option<TcbArc<Kobject>> {
     get_root()
         .get_child("devices")?
         .get_child(&format!("pci{:04x}:{:02x}", addr.segment, addr.bus))?
@@ -439,7 +440,7 @@ fn pci_function_kobj(addr: PcieAddr) -> Option<Arc<Kobject>> {
         ))
 }
 
-fn pci_function_hook(kobj: &Arc<Kobject>, device: narf_bus::BusDevice) {
+fn pci_function_hook(kobj: &TcbArc<Kobject>, device: narf_bus::BusDevice) {
     let narf_bus::BusAddr::Pcie(addr) = device.addr else {
         return;
     };
@@ -466,7 +467,7 @@ pub fn pdev_uevent_body() -> String {
 /// LINUX-GAP: the bus's `driver_override` attribute, the driver
 /// directory's `bind` / `unbind` / `uevent`, the `/proc/iomem` entry of the
 /// resource and the `KOBJ_BIND` uevent are not produced.
-fn publish(dev: &Arc<IntelXhciSwDevice>, pci: &Arc<Kobject>) {
+fn publish(dev: &Arc<IntelXhciSwDevice>, pci: &TcbArc<Kobject>) {
     let node = {
         let mut slot = dev.kobj.lock();
         if slot.is_some() {

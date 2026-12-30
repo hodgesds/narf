@@ -88,14 +88,18 @@ impl DrainWake {
         generation
     }
 
-    /// IRQ context. Borrow the waker so its allocation cannot be freed here.
+    /// IRQ context. The worker's own reference stays in the state, so nothing
+    /// is freed here.
     pub(crate) fn request(&self) {
-        let mut state = self.0.lock();
-        if !state.pending {
-            state.pending = true;
-            if let Some(waker) = &state.waker {
-                waker.wake_by_ref();
+        let waker = {
+            let mut state = self.0.lock();
+            if core::mem::replace(&mut state.pending, true) {
+                return;
             }
+            state.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 
@@ -107,14 +111,14 @@ impl DrainWake {
                 if state.generation != generation {
                     return Poll::Ready(());
                 }
-                if !state
-                    .waker
-                    .as_ref()
-                    .is_some_and(|w| w.will_wake(cx.waker()))
-                {
-                    state.waker = Some(cx.waker().clone());
-                }
-                if !core::mem::take(&mut state.pending) {
+                let old = match &state.waker {
+                    Some(w) if w.will_wake(cx.waker()) => None,
+                    _ => state.waker.replace(cx.waker().clone()),
+                };
+                let pending = core::mem::take(&mut state.pending);
+                drop(state);
+                drop(old);
+                if !pending {
                     return Poll::Pending;
                 }
             }

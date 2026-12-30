@@ -9,8 +9,6 @@
 #[cfg(target_arch = "x86_64")]
 use alloc::string::String;
 #[cfg(target_arch = "x86_64")]
-use alloc::sync::Arc;
-
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -22,6 +20,7 @@ use narf_power_core::{CState, IdleHints};
 #[cfg(target_arch = "x86_64")]
 use super::register_cpu;
 use super::{register_global, register_lpit};
+use narf_lib::tcb_arena::TcbArc;
 
 fn smoke_cpuidle_sysfs_global_files() -> TestResult {
     let root = Kobject::new_root("cpu");
@@ -78,19 +77,24 @@ fn smoke_cpuidle_sysfs_global_files() -> TestResult {
 kernel_test_in!("power/cpuidle_sysfs", smoke_cpuidle_sysfs_global_files);
 
 #[cfg(target_arch = "x86_64")]
-fn show(dir: &Arc<Kobject>, state: usize, attr: &str) -> Option<String> {
+fn show(dir: &TcbArc<Kobject>, state: usize, attr: &str) -> Option<String> {
     dir.get_child(&alloc::format!("state{state}"))?
         .attr_show(attr)
 }
 
 #[cfg(target_arch = "x86_64")]
-fn store(dir: &Arc<Kobject>, state: usize, attr: &str, data: &[u8]) -> Option<Result<(), FsError>> {
+fn store(
+    dir: &TcbArc<Kobject>,
+    state: usize,
+    attr: &str,
+    data: &[u8],
+) -> Option<Result<(), FsError>> {
     dir.get_child(&alloc::format!("state{state}"))?
         .attr_store(attr, data)
 }
 
 #[cfg(target_arch = "x86_64")]
-fn shown_u64(dir: &Arc<Kobject>, state: usize, attr: &str) -> Option<u64> {
+fn shown_u64(dir: &TcbArc<Kobject>, state: usize, attr: &str) -> Option<u64> {
     show(dir, state, attr)?.strip_suffix('\n')?.parse().ok()
 }
 

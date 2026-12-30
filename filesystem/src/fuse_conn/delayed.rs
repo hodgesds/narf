@@ -12,8 +12,8 @@
 //! who write, and new times are sent in the background unless somebody syncs.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::open::caller_keeps_suidgid;
 use super::{
@@ -228,7 +228,7 @@ impl FuseHandle {
 
     /// `generic_perform_write`.
     pub(super) async fn write_delayed(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         offset: u64,
         buf: &[u8],
     ) -> Result<usize, FsError> {
@@ -250,7 +250,7 @@ impl FuseHandle {
 
     /// `fuse_write_begin` and `fuse_write_end`: `piece` goes to `offset`, within
     /// one page. The rest of the page is the server's, or zeroes past the end.
-    async fn write_page(self: &Arc<Self>, offset: u64, piece: &[u8]) -> Result<(), FsError> {
+    async fn write_page(self: &TcbArc<Self>, offset: u64, piece: &[u8]) -> Result<(), FsError> {
         let inode = &self.inode;
         let pages = inode.mapping();
         let page = offset / PAGE;
@@ -263,11 +263,11 @@ impl FuseHandle {
                     folio[start..start + piece.len()].copy_from_slice(piece);
                     core::future::ready(Ok(folio))
                 };
-                crate::killable::killable(pages.get_or_fill(page, fresh))
+                crate::killable::killable(pages.get_or_fill_to_write(page, fresh))
                     .await
                     .ok_or(FsError::Interrupted)?
             } else {
-                self.page(page, (page + 1) * PAGE).await
+                self.page_to_write(page).await
             };
             let folio = match folio {
                 Ok(folio) if folio.published() => folio,

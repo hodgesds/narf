@@ -18,6 +18,7 @@ use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, ReadOptions, Stat, POLL_ERR,
     POLL_HUP, POLL_IN,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{readiness::Readiness, sync::SharedRegistryLock};
 
 pub const PER_CORE: usize = 512 * 1024;
@@ -408,14 +409,14 @@ fn properties(mut address: u64, user: &dyn IoctlContext) -> Result<Config, FsErr
     Ok(config)
 }
 pub(crate) async fn open(
-    backend: Arc<dyn UserBackend>,
+    backend: TcbArc<dyn UserBackend>,
     address: u64,
     user: &dyn IoctlContext,
 ) -> Result<u64, FsError> {
     open_with_gate(backend, address, user, Gate::PHYSICAL).await
 }
 async fn open_with_gate(
-    backend: Arc<dyn UserBackend>,
+    backend: TcbArc<dyn UserBackend>,
     address: u64,
     user: &dyn IoctlContext,
     gate: Gate,
@@ -444,8 +445,8 @@ async fn open_with_gate(
     }
     // Shared header: installed into the caller's fd table.
     let file = narf_filesystem::ioctl_domain::shared_file(File {
-        session,
-        backend,
+        session: crate::domain::owned(session),
+        backend: crate::domain::owned(backend),
         gate,
     });
     let fd = user.install_file(file, false)?;
@@ -465,13 +466,13 @@ impl Drop for PendingOpen {
 }
 
 struct File {
-    session: Arc<Session>,
-    backend: Arc<dyn UserBackend>,
+    session: crate::domain::Owned<Arc<Session>>,
+    backend: crate::domain::Owned<TcbArc<dyn UserBackend>>,
     gate: Gate,
 }
 impl core::fmt::Debug for File {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("EuStallFile").field(&self.session).finish()
+        f.debug_tuple("EuStallFile").field(&*self.session).finish()
     }
 }
 impl Drop for File {

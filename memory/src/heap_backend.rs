@@ -34,6 +34,8 @@ use core::ptr::NonNull;
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::sealed::Seal;
+
 /// A pluggable global-heap backend. Implementations cover the
 /// `GlobalAlloc` surface plus an atomic-context try-allocate hook
 /// (so IRQ-safe code paths can shop for memory without taking the
@@ -80,6 +82,13 @@ pub trait HeapBackend: Send + Sync + 'static {
     /// this backend with the same layout.
     unsafe fn try_dealloc_atomic(&self, _ptr: *mut u8, _layout: Layout) -> Result<(), ()> {
         Err(())
+    }
+
+    /// Which backend this is to [`current_backend`]. The two shipped ones
+    /// answer for themselves, every other is a custom one.
+    #[doc(hidden)]
+    fn dispatch_kind(&self, _: Seal) -> u8 {
+        K_CUSTOM
     }
 }
 
@@ -165,6 +174,9 @@ impl HeapBackend for BumpBackend {
         // Bump semantics: nothing to reclaim, in any context.
         Ok(())
     }
+    fn dispatch_kind(&self, _: Seal) -> u8 {
+        K_BUMP
+    }
 }
 
 /// The shipped slab backend. Backs allocations after
@@ -185,9 +197,10 @@ impl HeapBackend for SlabBackend {
         match crate::slab::alloc(layout)
             .or_else(|refusal| crate::slab::domain::alloc_past_quota(layout, refusal))
         {
-            // Misaligned slab output leaks and reads as failure.
-            Ok(p) if crate::heap::ptr_aligned(p.as_ptr(), layout) => p.as_ptr(),
-            _ => core::ptr::null_mut(),
+            // The global allocator looks at the alignment, and reports a
+            // block that lacks it.
+            Ok(p) => p.as_ptr(),
+            Err(_) => core::ptr::null_mut(),
         }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -203,7 +216,6 @@ impl HeapBackend for SlabBackend {
     }
     fn try_alloc_atomic(&self, layout: Layout) -> Option<NonNull<u8>> {
         crate::slab::try_alloc_atomic(layout)
-            .filter(|p| crate::heap::ptr_aligned(p.as_ptr(), layout))
     }
     unsafe fn try_dealloc_atomic(&self, ptr: *mut u8, layout: Layout) -> Result<(), ()> {
         if !crate::heap::ptr_aligned(ptr, layout) {
@@ -214,6 +226,9 @@ impl HeapBackend for SlabBackend {
             Some(nn) => unsafe { crate::slab::try_dealloc_atomic(nn, layout) }.map_err(|_| ()),
             None => Ok(()),
         }
+    }
+    fn dispatch_kind(&self, _: Seal) -> u8 {
+        K_SLAB
     }
 }
 
@@ -247,19 +262,13 @@ pub(crate) fn is_slab_backend() -> bool {
     HEAP_BACKEND_KIND.load(core::sync::atomic::Ordering::Acquire) == K_SLAB
 }
 
-/// Which dispatch kind `backend` installs as, by identity, not by
+/// Which dispatch kind `backend` installs as, by its type, not by
 /// `name()`: a custom backend that happens to call itself "slab"
 /// must not silently install the shipped slab backend in its
-/// place (or vice versa).
+/// place (or vice versa). Not by its address either: see
+/// [`crate::sealed`].
 fn backend_kind(backend: &'static dyn HeapBackend) -> u8 {
-    let data = backend as *const dyn HeapBackend as *const ();
-    if data == &BUMP_BACKEND as *const BumpBackend as *const () {
-        K_BUMP
-    } else if data == &SLAB_BACKEND as *const SlabBackend as *const () {
-        K_SLAB
-    } else {
-        K_CUSTOM
-    }
+    backend.dispatch_kind(Seal)
 }
 
 /// Route an install through the lock-free discriminant. The two shipped
@@ -351,7 +360,8 @@ pub(crate) fn current_backend() -> Option<&'static dyn HeapBackend> {
 /// CPU allocates from the panic reserve, like `GlobalAlloc`.
 ///
 /// Returns null on failure (including alignment above a page, which
-/// neither phase can promise), matching `GlobalAlloc::alloc`.
+/// neither phase can promise), matching `GlobalAlloc::alloc`, and as
+/// there clean pages of files are taken back in place before it fails.
 pub fn alloc_shared(layout: Layout) -> *mut u8 {
     crate::leaf_lock::assert_none_held("shared heap allocation");
     if layout.align() > crate::PAGE_SIZE as usize {
@@ -368,35 +378,41 @@ pub fn alloc_shared(layout: Layout) -> *mut u8 {
     }
     install_default_if_unset();
     use core::sync::atomic::Ordering;
-    let ptr = match HEAP_BACKEND_KIND.load(Ordering::Acquire) {
-        K_SLAB => match crate::slab::alloc_shared_gfp(layout, crate::context::alloc_flags()) {
-            Ok(p) => p.as_ptr(),
-            Err(_) => core::ptr::null_mut(),
-        },
-        K_CUSTOM => match current_backend() {
-            // SAFETY: layout contract forwarded from the caller, as
-            // for `GlobalAlloc::alloc`; a custom backend serving
-            // this seam returns shared memory (see above).
-            Some(b) => unsafe { b.alloc(layout) },
-            None => core::ptr::null_mut(),
-        },
-        // Bump phase (and the unreachable unset state, which
-        // `install_default_if_unset` just resolved to bump).
-        _ => crate::heap::bump_alloc(layout),
+    let node = crate::frame::current_cpu_node();
+    crate::slowpath::might_reclaim();
+    let mut rounds = 0;
+    let ptr = loop {
+        let ptr = match HEAP_BACKEND_KIND.load(Ordering::Acquire) {
+            K_SLAB => match crate::slab::alloc_shared_gfp(layout, crate::context::alloc_flags()) {
+                Ok(p) => p.as_ptr(),
+                Err(_) => core::ptr::null_mut(),
+            },
+            K_CUSTOM => match current_backend() {
+                // SAFETY: layout contract forwarded from the caller, as
+                // for `GlobalAlloc::alloc`; a custom backend serving
+                // this seam returns shared memory (see above).
+                Some(b) => unsafe { b.alloc(layout) },
+                None => core::ptr::null_mut(),
+            },
+            // Bump phase (and the unreachable unset state, which
+            // `install_default_if_unset` just resolved to bump).
+            _ => crate::heap::bump_alloc(layout),
+        };
+        // It is the kernel's memory, whichever domain asks for it.
+        if !ptr.is_null() || !crate::heap::made_room_in_place(node, &mut rounds) {
+            break ptr;
+        }
     };
     // Misaligned output from any phase leaks and reads as failure.
-    let ptr = if crate::heap::ptr_aligned(ptr, layout) {
-        ptr
-    } else {
-        core::ptr::null_mut()
-    };
-    if ptr.is_null() {
+    let aligned = crate::heap::ptr_aligned(ptr, layout);
+    if ptr.is_null() || !aligned {
         // Same failure accounting as the global allocator: publish
         // bounded background reclaim and say where memory was,
         // rather than leaving the caller a bare null to panic on.
         let pages = layout.size().saturating_add(4095) / 4096;
-        crate::reclaim::request_reclaim(crate::frame::current_cpu_node(), pages.clamp(1, 8));
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::reclaim::request_reclaim(node, pages.clamp(1, 8));
+        crate::frame::report_allocation_failure(layout, ptr);
+        return core::ptr::null_mut();
     }
     ptr
 }
@@ -419,6 +435,76 @@ pub fn allocation_domain(ptr: *const u8) -> Option<narf_lib::id::DomainId> {
     }
     let ptr = NonNull::new(ptr as *mut u8)?;
     crate::slab::domain::owner(ptr).map(|(domain, _class)| domain)
+}
+
+/// An address inside the allocation that holds `object`. A driver's operations
+/// are often a type of no size: behind an `Arc` its address is the end of the
+/// allocation, which may be the next page and somebody else's, so step back
+/// into the header.
+fn address_within<T: ?Sized>(object: &T) -> *const u8 {
+    let start = core::ptr::from_ref(object).cast::<u8>();
+    if core::mem::size_of_val(object) == 0 {
+        start.wrapping_sub(1)
+    } else {
+        start
+    }
+}
+
+/// Whether every admitted scope can reach the live allocation that
+/// `object` starts: it is shared memory, or not heap memory at all.
+#[must_use]
+pub fn is_shared<T: ?Sized>(object: &T) -> bool {
+    use narf_lib::id::DomainId;
+    match allocation_domain(address_within(object)) {
+        None => true,
+        Some(domain) => domain == DomainId::FRAME || domain == DomainId::USERSPACE_K,
+    }
+}
+
+/// The check of a publish seam: a registry whose rows code of any domain
+/// reads calls this for what it takes in. With debug assertions a
+/// publisher that built the object in its own domain's memory stops here,
+/// at its own call, and not at some later reader's page fault. On a machine
+/// without protection keys nothing else would show the mistake.
+#[inline]
+#[track_caller]
+pub fn debug_assert_shared<T: ?Sized>(object: &T) {
+    if cfg!(debug_assertions) && !is_shared(object) {
+        let owner = allocation_domain(address_within(object));
+        panic!(
+            "{} published from domain {:?}'s own memory; build it with narf_lib::sync::shared_arc",
+            core::any::type_name::<T>(),
+            owner,
+        );
+    }
+}
+
+/// While it lives, what this task allocates comes from its own domain's memory
+/// again, though a caller has a window of `narf_lib::sync::with_shared_alloc`
+/// open: for memory that must stay behind its domain's key, such as key
+/// material, on a path that a layer with shared objects calls into. Without an
+/// open window it changes nothing.
+#[derive(Debug)]
+#[must_use = "allocations are the domain's own only while the guard lives"]
+pub struct OwnAllocScope {
+    depth: u8,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl OwnAllocScope {
+    /// Close the open windows until the guard is dropped.
+    pub fn enter() -> Self {
+        Self {
+            depth: narf_arch::replace_shared_alloc_windows(0),
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for OwnAllocScope {
+    fn drop(&mut self) {
+        narf_arch::replace_shared_alloc_windows(self.depth);
+    }
 }
 
 /// Free a block from [`alloc_shared`], from whatever domain is
@@ -541,6 +627,34 @@ pub fn shared_vec<T>() -> SharedVec<T> {
 pub fn shared_vec_deque<T>() -> SharedVecDeque<T> {
     alloc::collections::VecDeque::new_in(SharedAlloc)
 }
+
+/// The shipped backends have no size, so the linker may give them one address.
+/// Where it did, the promotion to the slab left the bootstrap heap in place.
+fn smoke_shipped_backends_are_told_apart_at_one_address() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    // SAFETY: a type of size zero may be referenced at any address that is
+    // aligned for it and not null, which a dangling pointer is.
+    let (bump, slab): (&'static BumpBackend, &'static SlabBackend) = unsafe {
+        (
+            NonNull::<BumpBackend>::dangling().as_ref(),
+            NonNull::<SlabBackend>::dangling().as_ref(),
+        )
+    };
+    if backend_kind(bump) != K_BUMP || backend_kind(slab) != K_SLAB {
+        return TestResult::Fail("two backends at one address are taken for each other");
+    }
+    if backend_kind(&BUMP_BACKEND) != K_BUMP || backend_kind(&SLAB_BACKEND) != K_SLAB {
+        return TestResult::Fail("a shipped backend is not taken for itself");
+    }
+    if !is_slab_backend() {
+        return TestResult::Fail("the slab does not serve the heap after the promotion");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/heap",
+    smoke_shipped_backends_are_told_apart_at_one_address
+);
 
 /// A registry that drops a large shared buffer under its own spinlock defers
 /// the free. Done inline it goes through the buddy, and for a scattered block

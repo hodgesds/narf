@@ -14,7 +14,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 type Error = station::Error;
-pub(super) type Successor = Arc<dyn interface::ChannelIface>;
+pub(super) type Successor = narf_lib::tcb_arena::TcbArc<dyn interface::ChannelIface>;
 pub(super) type Transition =
     Pin<Box<dyn Future<Output = Result<Successor, Error>> + Send + 'static>>;
 struct Completion {

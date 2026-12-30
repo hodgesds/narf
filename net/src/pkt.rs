@@ -63,6 +63,17 @@ pub fn parse_eth_header(buf: &[u8]) -> Option<(EthHeader, &[u8])> {
     ))
 }
 
+/// The source address of the IPv4 packet in the Ethernet frame `frame`, all zero where
+/// there is none.
+pub(crate) fn source_of(frame: &[u8]) -> [u8; 4] {
+    match frame.get(ETH_HDR_LEN + 12..ETH_HDR_LEN + 16) {
+        Some(raw) if frame[12..14] == ETHERTYPE_IPV4.to_be_bytes() => {
+            [raw[0], raw[1], raw[2], raw[3]]
+        }
+        _ => [0; 4],
+    }
+}
+
 // ── ARP ─────────────────────────────────────────────────────────────
 
 pub const ARP_PAYLOAD_LEN: usize = 28;
@@ -297,7 +308,8 @@ pub fn parse_ipv4(buf: &[u8]) -> Option<(Ipv4Header, &[u8])> {
 }
 
 /// Write a 20-byte IPv4 header. Caller fills in the payload after
-/// the header window then calls `set_ipv4_checksum` to finalize.
+/// the header window then calls `set_ipv4_checksum` to finalize. The TTL is
+/// that of the initial network namespace ([`crate::ip_sysctl::default_ttl`]).
 pub fn write_ipv4_header(
     out: &mut [u8],
     total_len: u16,

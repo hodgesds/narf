@@ -14,6 +14,7 @@ use core::{
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Interface, TxMeta};
 use narf_wifi_fixtures::{udp_ipv4, ApPhase, DhcpServer, FakeAp, NetworkPlan};
 use narf_wireless::eapol::{KeyFrame, KeyMgmt, Ptk};
@@ -539,7 +540,7 @@ impl Peer {
 }
 
 type TestDevice = Device<RadioIo>;
-static ACTIVE_TEST: IrqSafeSpinLock<Option<Arc<TestDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_TEST: IrqSafeSpinLock<Option<TcbArc<TestDevice>>> = IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: TxMeta) -> Result<(), ()> {
     let device = ACTIVE_TEST.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -561,7 +562,7 @@ fn complete<T>(future: impl Future<Output = T>) -> T {
     panic!("RTL8822CE retained station fixture stalled");
 }
 struct Harness {
-    device: Arc<TestDevice>,
+    device: TcbArc<TestDevice>,
     lifecycle: Arc<Lifecycle<RadioIo>>,
     peer: Arc<IrqSafeSpinLock<Peer>>,
     env: Arc<Env>,
@@ -607,7 +608,7 @@ impl Harness {
         let lifecycle = Arc::new(Lifecycle::new(0xc822));
         let rebound = name.is_some();
         let name = name.unwrap_or_else(|| narf_net::iface::reserve_name("r88-native%d"));
-        let device = Arc::new(Device::new(name, own, lifecycle.clone(), env.clone()));
+        let device = TcbArc::new(Device::new(name, own, lifecycle.clone(), env.clone()));
         if native_dispatch {
             crate::rtw88::interface::publish(device.clone()).unwrap();
         } else {
@@ -752,7 +753,7 @@ impl Drop for Harness {
         let mut active = ACTIVE_TEST.lock();
         if active
             .as_ref()
-            .is_some_and(|held| Arc::ptr_eq(held, &self.device))
+            .is_some_and(|held| TcbArc::ptr_eq(held, &self.device))
         {
             *active = None;
         }

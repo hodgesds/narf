@@ -15,6 +15,7 @@ use core::{
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 const MTL: GtPlatform = GtPlatform::Integrated(crate::intel_gpu::Generation::MeteorLake);
 const LNL: GtPlatform = GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake);
@@ -117,6 +118,11 @@ impl GpuBacking for Arc<Memory> {
     fn write32(&self, offset: u64, value: u32) {
         self.hw.word(offset as u32, value);
     }
+    fn zero_range(&self, offset: u64, bytes: u64) {
+        let range = offset..offset + bytes;
+        let mut memory = self.hw.memory.lock();
+        memory.retain(|&at, _| !range.contains(&u64::from(at)));
+    }
 }
 #[derive(Clone)]
 struct Allocator(Arc<Hw>);
@@ -160,7 +166,7 @@ impl BootAllocator for Allocator {
 
 struct Wire {
     bytes: SharedRegistryLock<Vec<u8>>,
-    installed: SharedRegistryLock<Option<Arc<dyn FileOps>>>,
+    installed: SharedRegistryLock<Option<TcbArc<dyn FileOps>>>,
 }
 impl Wire {
     fn new() -> Self {
@@ -189,12 +195,13 @@ impl Wire {
         }
         at
     }
-    fn file(&self) -> Arc<dyn FileOps> {
+    fn file(&self) -> TcbArc<dyn FileOps> {
         self.installed.lock().take().expect("installed OA stream")
     }
 }
 impl IoctlContext for Wire {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
         let end = at
             .checked_add(destination.len())
@@ -203,6 +210,7 @@ impl IoctlContext for Wire {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
         let end = at.checked_add(source.len()).ok_or(FsError::BadAddress)?;
         self.bytes
@@ -221,7 +229,7 @@ impl IoctlContext for Wire {
     fn nonblocking(&self) -> bool {
         false
     }
-    fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+    fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
         assert!(!cloexec);
         assert!(self.installed.lock().replace(file).is_none());
         Ok(41)
@@ -280,10 +288,10 @@ impl core::fmt::Debug for Backend {
     }
 }
 impl Backend {
-    fn new(device: Device) -> Arc<Self> {
+    fn new(device: Device) -> TcbArc<Self> {
         Self::over(device, Hw::new())
     }
-    fn over(device: Device, hw: Arc<Hw>) -> Arc<Self> {
+    fn over(device: Device, hw: Arc<Hw>) -> TcbArc<Self> {
         let unit = Unit::new(
             Allocator(hw.clone()),
             device.platform,
@@ -306,7 +314,7 @@ impl Backend {
             .unwrap()
         });
         hw.take();
-        Arc::new(Self {
+        TcbArc::new(Self {
             device,
             hw,
             unit: SharedRegistryLock::new(Some(unit)),
@@ -730,7 +738,7 @@ fn smoke_oa_buffer_size_min_max_default_out_of_range() -> TestResult {
         }
         props
     };
-    let info = |file: &Arc<dyn FileOps>| {
+    let info = |file: &TcbArc<dyn FileOps>| {
         assert_eq!(ready(file.ioctl_user(INFO, 0x5000, &wire)), Ok(0));
         let mut bytes = [0u8; 40];
         wire.read(0x5000, &mut bytes).unwrap();
@@ -972,7 +980,11 @@ kernel_test_in!(
     smoke_oa_lri_groups_and_ordered_ring_jobs
 );
 
-fn open_stream(backend: &Arc<Backend>, wire: &Wire, props: &[(u32, u64)]) -> Arc<dyn FileOps> {
+fn open_stream(
+    backend: &TcbArc<Backend>,
+    wire: &Wire,
+    props: &[(u32, u64)],
+) -> TcbArc<dyn FileOps> {
     let at = wire.chain(0x1000, props);
     assert_eq!(
         ready(open(Some(backend.clone()), at, wire, &none, ALLOW, None)),
@@ -984,11 +996,11 @@ fn open_stream(backend: &Arc<Backend>, wire: &Wire, props: &[(u32, u64)]) -> Arc
 /// since d9594ad0d1 and cannot open system-wide. The caller passes the queue
 /// id as property 7 in `props` and the resolver that answers it.
 fn open_stream_on_queue(
-    backend: &Arc<Backend>,
+    backend: &TcbArc<Backend>,
     wire: &Wire,
     props: &[(u32, u64)],
     queues: QueueLookup<'_>,
-) -> Arc<dyn FileOps> {
+) -> TcbArc<dyn FileOps> {
     let at = wire.chain(0x1000, props);
     assert_eq!(
         ready(open(Some(backend.clone()), at, wire, queues, ALLOW, None)),
@@ -1046,7 +1058,7 @@ fn smoke_oa_source_register_sequences_per_profile() -> TestResult {
         *backend.jobs.lock(),
         vec![vec![0x1100_0003, 0x9888, 0x1234, 0xd04, GT_NOA_ENABLE]]
     );
-    let info = |file: &Arc<dyn FileOps>| {
+    let info = |file: &TcbArc<dyn FileOps>| {
         assert_eq!(ready(file.ioctl_user(INFO, 0x5000, &wire)), Ok(0));
         let mut bytes = [0u8; 40];
         wire.read(0x5000, &mut bytes).unwrap();
@@ -1302,7 +1314,7 @@ fn smoke_oa_descriptor_authority_blocking_config_and_reopen() -> TestResult {
         &wire,
         &[(2, 1), (4, A24U40), (3, first), (6, 1), (12, 128 << 10)],
     );
-    let read = |file: &Arc<dyn FileOps>, nonblocking| {
+    let read = |file: &TcbArc<dyn FileOps>, nonblocking| {
         let mut out = [0u8; 512];
         ready(file.read_with_options(0, &mut out, ReadOptions { nonblocking }))
     };
@@ -1369,10 +1381,10 @@ fn smoke_oa_descriptor_authority_blocking_config_and_reopen() -> TestResult {
     let session = session_of(&backend);
     AUTHORITY.store(false, Ordering::Release);
     let file = File {
-        session: session.clone(),
-        backend: backend.clone(),
+        session: crate::domain::owned(session.clone()),
+        backend: crate::domain::owned(backend.clone()),
         gate,
-        syncobjs: None,
+        syncobjs: crate::domain::owned(None),
     };
     assert_eq!(file.poll_readiness(), POLL_ERR | POLL_HUP);
     let mut out = [0u8; 256];
@@ -1680,10 +1692,10 @@ fn smoke_oa_mmap_source_checks_then_private_pfn_backing() -> TestResult {
     }
     // Privilege precedes the size and VMA checks.
     let denied = File {
-        session: session_of(&backend),
-        backend: backend.clone(),
+        session: crate::domain::owned(session_of(&backend)),
+        backend: crate::domain::owned(backend.clone()),
         gate: DENY,
-        syncobjs: None,
+        syncobjs: crate::domain::owned(None),
     };
     assert_eq!(
         denied.validate_mmap(0, 4096, READ | 2, 1),
@@ -2163,7 +2175,7 @@ impl PinModel {
 
 /// Drive `i915_open` with a property list, as the smoke test does by hand.
 fn open_i915_props(
-    backend: &Arc<Backend>,
+    backend: &TcbArc<Backend>,
     wire: &Wire,
     props: &[(u64, u64)],
     pin: ContextPin<'_>,
@@ -2184,7 +2196,7 @@ fn open_i915_props(
 }
 
 /// The session an `i915_open` attached to the fixture backend's unit.
-fn attached_session(backend: &Arc<Backend>) -> Arc<Session> {
+fn attached_session(backend: &TcbArc<Backend>) -> Arc<Session> {
     backend
         .unit
         .lock()
@@ -2482,7 +2494,7 @@ fn smoke_execbuffer_extension_table_is_timeline_fences_only() -> TestResult {
     use crate::drm::syncobj::SyncObjTable;
     use crate::intel_gpu_exec_sync::SyncRequest;
     let wire = Wire::new();
-    let table = narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new());
+    let table = narf_lib::sync::SharedRegistryLock::new(SyncObjTable::new());
     // The proposed ext_perf (name 1) never merged into Linux: like every
     // name outside execbuf_extensions[] it is -EINVAL, whatever trailing
     // words a fictitious flags/oa_format layout would have read.
@@ -3190,8 +3202,9 @@ fn smoke_oa_syncs_infence_outfence_and_user_fence() -> TestResult {
     let backend = Backend::new(device(35, MTL, 1270));
     let wire = Wire::new();
     let config = add(&backend, &wire, 1, &[(0x9888, 1)]);
-    let table =
-        narf_lib::tcb_arena::TcbArc::new(narf_lib::sync::IrqSafeSpinLock::new(SyncObjTable::new()));
+    let table = narf_lib::tcb_arena::TcbArc::new(narf_lib::sync::SharedRegistryLock::new(
+        SyncObjTable::new(),
+    ));
 
     // 1. Create in-fence (pre-signalled) and out-fence syncobjs:
     let in_fence = BinaryFence::signalled();

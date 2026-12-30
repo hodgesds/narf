@@ -7,12 +7,12 @@
 //! and nothing else — never on a read-only mount, never when both copies are
 //! bad, never over a range rewritten or being written since the read.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::BlockDeviceSync;
 use narf_filesystem::{FsError, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{
     file_data_extent, mount_through_boot_only_guard, mount_writable, mount_writable_devices,
@@ -23,7 +23,7 @@ use crate::format;
 use crate::repair::{RateLimit, RepairHook, RepairStats};
 use crate::volume::BtrfsVolume;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 fn read_phys(dev: &WritableSparseDevice, offset: u64, len: usize) -> Vec<u8> {
     let bs = u64::from(dev.lba_size());
@@ -48,7 +48,7 @@ fn corrupt(dev: &WritableSparseDevice, offset: u64, len: usize) {
 
 /// The laptop fixture (DUP metadata) mounted read-write, with the physical
 /// copies of its fs-tree root node.
-fn dup_fixture() -> Option<(Arc<WritableSparseDevice>, Vol, u64, u64, u64)> {
+fn dup_fixture() -> Option<(TcbArc<WritableSparseDevice>, Vol, u64, u64, u64)> {
     let dev = writable_sparse(FIXTURE_LAPTOP_SPARSE);
     let vol = mount_writable(dev.clone()).ok()?;
     let (node, _) = vol.fs_tree_root();

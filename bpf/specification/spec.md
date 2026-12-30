@@ -215,6 +215,7 @@ between polls without moving a CPU-local lease.
 ```rust
 // bpf/src/domain.rs — execution confinement
 pub fn enter() -> Confined; // CPU-local, !Send + preempt-disabled atomic scope
+pub fn is_open() -> bool; // whether the caller is inside such a scope
 pub async fn run_sleepable<F: Future>(future: F) -> F::Output;
 ```
 
@@ -823,7 +824,9 @@ raw-context execution and `BPF_PROG_TEST_RUN` refuse both program types.
 
 A map (its footprint) and a program (its object and instructions, in whole
 pages) are charged to the memory cgroup of the task that makes them until they
-go, whichever task drops them. Past `memory.max` the call is `ENOMEM`
+go, whichever task drops them. `memory.stat` has a program as `vmalloc`, a per-CPU
+map as `percpu`, and another map as `vmalloc` above 32 KiB and as
+`slab_unreclaimable` up to that. Past `memory.max` the call is `ENOMEM`
 (`MapError::NoMemory`, `LoadError::NoMemory`), before a program is verified.
 
 ### 3.23 Perf event programs, perf event arrays and stack maps
@@ -1493,7 +1496,7 @@ and the perf event layer, all of which are closed.
 
     **The fix.** `userspace/src/mapped_file.rs`'s owner table — Linux's
     VMA-held file reference, kept outside the memory TCB so regions stay free of
-    filesystem types — holds an `Arc<dyn FileOps>` per mapping, registered by
+    filesystem types — holds an `TcbArc<dyn FileOps>` per mapping, registered by
     `sys_mmap` and released by `sys_munmap` and by process exit. For an arena
     that `Arc` is an `ArenaFile`, which owns the `Arc<ProgArena>`, which owns the
     `Arena`. So a live mapping makes `Arena::drop` unreachable, and reaching it

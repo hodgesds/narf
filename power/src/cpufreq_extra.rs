@@ -33,7 +33,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
@@ -50,6 +49,7 @@ use crate::acpi_cpc::{
 };
 use crate::cppc::{Cap1, MSR_AMD_CPPC_CAP1};
 use crate::cpufreq::{backend, Backend};
+use narf_lib::tcb_arena::TcbArc;
 
 const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
 
@@ -383,7 +383,7 @@ fn perf_khz(cpu: usize, perf: u8) -> Result<String, FsError> {
 }
 
 /// Per-policy amd-pstate attributes (`amd_pstate_attr_visibility`).
-pub fn register_policy(policy: &Arc<Kobject>, cpu: usize, prefcore: bool) {
+pub fn register_policy(policy: &TcbArc<Kobject>, cpu: usize, prefcore: bool) {
     // show_amd_pstate_max_freq: cpudata->max_freq, also cpuinfo.max_freq
     // with boost on.
     kobject_add_fallible_attr(policy, "amd_pstate_max_freq", move || {
@@ -425,7 +425,7 @@ pub fn register_policy(policy: &Arc<Kobject>, cpu: usize, prefcore: bool) {
 }
 
 /// `/sys/devices/system/cpu/amd_pstate/` (`amd_pstate_global_attr_group`).
-pub fn register_global(cpu_dir: &Arc<Kobject>) {
+pub fn register_global(cpu_dir: &TcbArc<Kobject>) {
     let dir = get_or_create_child(cpu_dir, "amd_pstate");
     kobject_add_attr(&dir, "status", status_show);
     kobject_add_fallible_attr(&dir, "prefcore", prefcore_show);
@@ -542,7 +542,7 @@ pub fn perf_ctrs(cpu: usize, cpc: &Cpc) -> Result<PerfFbCtrs, FsError> {
 /// ([`perf_ctrs`]); they are left out when a counter is in a space NARF
 /// does not read (PCC, memory, I/O: LINUX-GAP).
 pub fn register_acpi_cppc(
-    cpu_kobj: &Arc<Kobject>,
+    cpu_kobj: &TcbArc<Kobject>,
     cpu: usize,
     cpc: &Cpc,
     cap1: Option<Cap1>,

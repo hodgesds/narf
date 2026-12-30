@@ -7,6 +7,7 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Create, write and unlink files in one transaction (and, second, with a
 /// commit every 8 files) on a small fixture until something says no. Each
@@ -16,7 +17,7 @@ use narf_filesystem::FsInstance;
 /// operation, `btrfs_reserve_metadata_bytes`, and the commit draws on the
 /// global reserve).
 fn churn(
-    vol: &Arc<BtrfsVolume<narf_block::ram::RamBlockDevice>>,
+    vol: &TcbArc<BtrfsVolume<narf_block::ram::RamBlockDevice>>,
     files: usize,
     per_commit: usize,
     label: &str,

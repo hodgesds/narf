@@ -144,6 +144,7 @@ use core::fmt::Write as _;
 
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 /// The devicetree compatible of the mailbox node.
 pub const COMPATIBLE: &str = "brcm,bcm2835-mbox";
@@ -1926,7 +1927,7 @@ struct LiveInner {
 /// itself allocates lazily on the first transaction.
 pub struct LiveFirmwareTransport {
     dma_ranges: Vec<DmaRange>,
-    inner: IrqSafeSpinLock<LiveInner>,
+    inner: DeviceLock<LiveInner>,
 }
 
 impl core::fmt::Debug for LiveFirmwareTransport {
@@ -1946,7 +1947,7 @@ impl LiveFirmwareTransport {
         }
         Some(Self {
             dma_ranges,
-            inner: IrqSafeSpinLock::new(LiveInner {
+            inner: DeviceLock::new(LiveInner {
                 buffer: None,
                 bus_addr: 0,
                 poisoned: false,
@@ -2305,7 +2306,8 @@ impl FirmwareClockTransport for Arc<LiveFirmwareTransport> {
     }
 }
 
-static BOUND: IrqSafeSpinLock<Option<Mailbox<Mmio>>> = IrqSafeSpinLock::new(None);
+/// Held while a transaction waits for the VideoCore.
+static BOUND: DeviceLock<Option<Mailbox<Mmio>>> = DeviceLock::new(None);
 /// The live property transport, shared by the clock provider,
 /// the framebuffer consumer, and the VL805 notifier (one
 /// buffer, one lock, as Linux has one firmware client).
@@ -2425,16 +2427,11 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // DT-match registry binds a node at most once) and `reg` is the
     // firmware-described register window, at least the binding's
     // 0x40 bytes.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
     let mailbox = Mailbox::new(Mmio {
-        va: region.va() as usize,
+        va: region.virt as usize,
     });
     // Polling only: leave the receive interrupt disabled until an
     // IRQ consumer exists, whatever state firmware left it in.
@@ -2486,7 +2483,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     if let Some((phandle, transport)) = live_clocks {
         narf_clk::register_provider(
             phandle,
-            Arc::new(FirmwareClockProvider::new(SharedTransport(transport))),
+            narf_lib::sync::shared_arc(FirmwareClockProvider::new(SharedTransport(transport))),
         );
     }
     Ok(())

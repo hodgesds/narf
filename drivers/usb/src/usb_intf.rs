@@ -37,11 +37,12 @@ use narf_filesystem::sysfs::{
     get_or_create_child, kobject_add_attr, kobject_add_writable_attr, kobject_remove_attr, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 use crate::usb_sysfs::{kobj_at, kobj_lookup, link_into, up_to_root};
 use crate::usbdev::{Interface, Owner, RootHub, UsbDev};
 use crate::xhci::PortSpeed;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `(controller, slot, generation)`; a root hub is `(controller, 0, bus)`.
 pub(crate) type DevKey = (u8, u8, u64);
@@ -63,7 +64,7 @@ struct Published {
     eps: Vec<String>,
 }
 
-static INTFS: IrqSafeSpinLock<Vec<Published>> = IrqSafeSpinLock::new(Vec::new());
+static INTFS: SharedRegistryLock<Vec<Published>> = SharedRegistryLock::new(Vec::new());
 
 /// The driver name an interface owner binds as: a class driver's own,
 /// `usbfs` for a file that claimed it (`usbfs_driver`).
@@ -279,7 +280,11 @@ pub(crate) fn add_filtered_uevent(k: &Kobject) {
 /// `usb_create_ep_devs(parent, endpoint, udev)`: `ep_XX` with the
 /// endpoint.c attributes. Returns its name.
 // LINUX-GAP: no power/ group under endpoint devices.
-pub(crate) fn publish_endpoint(parent: &Arc<Kobject>, desc: [u8; 7], speed: PortSpeed) -> String {
+pub(crate) fn publish_endpoint(
+    parent: &TcbArc<Kobject>,
+    desc: [u8; 7],
+    speed: PortSpeed,
+) -> String {
     let name = format!("ep_{:02x}", desc[2]);
     let k = get_or_create_child(parent, &name);
     let fields = [
@@ -340,7 +345,7 @@ pub fn ep0_descriptor(dev: &UsbDev) -> [u8; 7] {
 /// `ep_00` and the `driver` link of device (or root hub) `dev` at `path`
 /// named `name`, bound to `usb` (`usb_generic_driver_probe` binds every
 /// device, authorized or not).
-pub(crate) fn publish_device(k: &Arc<Kobject>, path: &str, name: &str, dev: &UsbDev) {
+pub(crate) fn publish_device(k: &TcbArc<Kobject>, path: &str, name: &str, dev: &UsbDev) {
     publish_endpoint(k, ep0_descriptor(dev), dev.speed);
     k.add_symlink(
         String::from("driver"),
@@ -363,7 +368,7 @@ pub(crate) fn unpublish_device(dev: &UsbDev, name: &str) {
 /// before its add uevent).
 pub(crate) fn publish_interface(
     dev: &Arc<UsbDev>,
-    k: &Arc<Kobject>,
+    k: &TcbArc<Kobject>,
     path: &str,
     name: &str,
     iface: u8,
@@ -401,13 +406,14 @@ pub(crate) fn publish_interface(
         name: String::from(name),
         path: String::from(path),
         driver,
-        eps,
+        // Copied under the lock, whose table is shared memory.
+        eps: eps.as_slice().to_vec(),
     });
 }
 
 /// The `interface` string and endpoint devices of `iface`'s current
 /// setting (`usb_create_sysfs_intf_files`, `create_intf_ep_devs`).
-fn publish_setting(dev: &UsbDev, k: &Arc<Kobject>, iface: u8) -> Vec<String> {
+fn publish_setting(dev: &UsbDev, k: &TcbArc<Kobject>, iface: u8) -> Vec<String> {
     let Some(config) = dev.active_config() else {
         return Vec::new();
     };
@@ -449,7 +455,7 @@ pub(crate) fn alt_changed(dev: &UsbDev, iface: u8) {
         .iter_mut()
         .find(|p| p.dev == key(dev) && p.iface == iface)
     {
-        p.eps = eps;
+        p.eps = eps.as_slice().to_vec();
     }
 }
 
@@ -554,13 +560,13 @@ pub(crate) fn interface_by_name(name: &str) -> Option<(DevKey, u8)> {
 /// and bus.
 type RootEntry = (Arc<UsbDev>, String, RootHub);
 
-static ROOT_HUBS: IrqSafeSpinLock<Vec<RootEntry>> = IrqSafeSpinLock::new(Vec::new());
+static ROOT_HUBS: SharedRegistryLock<Vec<RootEntry>> = SharedRegistryLock::new(Vec::new());
 
 /// Publish root hub `hub`'s `ep_00`, `driver` link and, while the bus is
 /// authorized, its hub interface and ports, under its kobject `k` at
 /// `path`.
-pub(crate) fn publish_root_hub(k: &Arc<Kobject>, path: &str, hub: &RootHub) {
-    let rec = Arc::new(crate::usbdev::root_hub_record(hub));
+pub(crate) fn publish_root_hub(k: &TcbArc<Kobject>, path: &str, hub: &RootHub) {
+    let rec = with_shared_alloc(|| Arc::new(crate::usbdev::root_hub_record(hub)));
     {
         let mut g = ROOT_HUBS.lock();
         g.retain(|(r, _, _)| r.busnum != hub.busnum);

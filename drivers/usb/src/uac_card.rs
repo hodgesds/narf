@@ -17,9 +17,8 @@
 //! Sync↔async bridging follows the precedent set by
 //! `uac::playback_one_packet` in this crate: control transfers
 //! and the fixture-facing one-packet path use
-//! `narf_scheduler::block_on` from non-executor contexts, while
-//! the spawned pump task awaits the xHCI directly (never
-//! `block_on` from inside an executor poll).
+//! `narf_scheduler::block_on_any`, while the spawned pump task
+//! awaits the xHCI directly.
 
 extern crate alloc;
 
@@ -295,12 +294,13 @@ impl UacCardState {
                 shared.invalidate_generation();
             }
         }
-        if let Some(idx) = self.card_index.lock().take() {
+        let idx = self.card_index.lock().take();
+        if let Some(idx) = idx {
             sound::unregister_hardware_card(idx);
         }
     }
 
-    // ── Control-transfer helpers (sync, block_on-bridged) ──────
+    // ── Control-transfer helpers (sync, bridged) ──────
 
     fn control_out(
         &self,
@@ -319,7 +319,7 @@ impl UacCardState {
         }
         let ctrl = self.xhci().ok_or(SoundError::NoSuchCard)?;
         let slot = self.slot_id;
-        narf_scheduler::block_on(async move {
+        narf_scheduler::block_on_any(async move {
             ctrl.control_out(slot, rt, req, value, index, data).await
         })
         .map_err(|_| SoundError::BadState)
@@ -340,9 +340,9 @@ impl UacCardState {
         }
         let ctrl = self.xhci().ok_or(SoundError::NoSuchCard)?;
         let slot = self.slot_id;
-        narf_scheduler::block_on(
-            async move { ctrl.control_in(slot, rt, req, value, index, out).await },
-        )
+        narf_scheduler::block_on_any(async move {
+            ctrl.control_in(slot, rt, req, value, index, out).await
+        })
         .map_err(|_| SoundError::BadState)
     }
 
@@ -465,7 +465,7 @@ pub fn register_card(state: &Arc<UacCardState>) -> Result<u32, SoundError> {
         playback_count: if state.playback.is_some() { 1 } else { 0 },
         capture_count: if state.capture.is_some() { 1 } else { 0 },
     };
-    let device: Arc<dyn PcmDevice> = Arc::new(UsbAudioCard(state.clone()));
+    let device: Arc<dyn PcmDevice> = narf_lib::sync::shared_arc(UsbAudioCard(state.clone()));
     let idx = sound::register_hardware_card(info, device);
     *state.card_index.lock() = Some(idx);
     Ok(idx)
@@ -660,7 +660,7 @@ pub trait ControlTransport: Send + Sync + core::fmt::Debug {
     ) -> Result<usize, SoundError>;
 }
 
-/// Production transport: bridges to the xHCI via `block_on`,
+/// Production transport: bridges to the xHCI via `block_on_any`,
 /// the `playback_one_packet` precedent. Used by the fixture /
 /// one-packet path; the spawned pump task awaits the controller
 /// directly instead (see `spawn_pump`).
@@ -676,13 +676,13 @@ impl IsoTransfer for XhciIso {
     fn isoch_out(&self, data: &[u8]) -> Result<usize, SoundError> {
         let ctrl = crate::xhci::controller_by_id(self.controller).ok_or(SoundError::NoSuchCard)?;
         let (slot, dci) = (self.slot_id, self.dci);
-        narf_scheduler::block_on(async move { ctrl.isoch_out(slot, dci, data).await })
+        narf_scheduler::block_on_any(async move { ctrl.isoch_out(slot, dci, data).await })
             .map_err(|_| SoundError::BadState)
     }
     fn isoch_in(&self, out: &mut [u8]) -> Result<usize, SoundError> {
         let ctrl = crate::xhci::controller_by_id(self.controller).ok_or(SoundError::NoSuchCard)?;
         let (slot, dci) = (self.slot_id, self.dci);
-        narf_scheduler::block_on(async move { ctrl.isoch_in(slot, dci, out).await })
+        narf_scheduler::block_on_any(async move { ctrl.isoch_in(slot, dci, out).await })
             .map_err(|_| SoundError::BadState)
     }
 }
@@ -1334,7 +1334,9 @@ fn spawn_pump(
     let capture = dir.capture;
     let slot = card.slot_id;
     let dci = dir.choice.dci;
-    narf_scheduler::spawn(async move {
+    // The ring and the lease are the stream's, which `/dev/snd` made in the
+    // audio domain.
+    let pump = async move {
         let ctrl = card.xhci();
         loop {
             if !shared.is_current(gen) {
@@ -1365,5 +1367,6 @@ fn spawn_pump(
             }
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
         }
-    });
+    };
+    narf_scheduler::spawn_in_domain(pump, narf_lib::id::DomainId::DRIVER_3);
 }

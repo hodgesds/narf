@@ -396,8 +396,9 @@ kernel_test_in!(
 const TASK_SIZE_32: u64 = 0xFFFF_E000;
 /// `TASK_UNMAPPED_BASE` for a 32-bit task: `PAGE_ALIGN(TASK_SIZE_32 / 3)`.
 const COMPAT_MMAP_BASE: u64 = 0x5555_5000;
-/// RLIMIT_STACK-sized stack reservation under `TASK_SIZE_32`.
-const COMPAT_STACK_RESERVED: u64 = 8 * 1024 * 1024;
+/// How far below `TASK_SIZE_32` the first stack pointer is at most: 8 MiB of
+/// randomization, and what the arguments take.
+const COMPAT_STACK_WINDOW: u64 = 9 * 1024 * 1024;
 
 const AT_PHDR: u32 = 3;
 const AT_PHENT: u32 = 4;
@@ -547,7 +548,7 @@ fn unload(proc: crate::UserProcess) {
 ///
 ///   * the image maps where an ET_EXEC asks, below `TASK_SIZE_32`;
 ///   * `STACK_TOP` is `TASK_SIZE_LOW` = `IA32_PAGE_OFFSET`, so `esp` sits in
-///     the RLIMIT_STACK window under 0xFFFFe000, 16-byte aligned
+///     the randomization window under 0xFFFFe000, 16-byte aligned
 ///     (`STACK_ROUND`);
 ///   * `create_elf_tables` writes `elf_addr_t` = `Elf32_Addr` words: a 4-byte
 ///     `argc`, 4-byte `argv`/`envp` pointers and 8-byte `Elf32_auxv_t`;
@@ -572,7 +573,7 @@ fn smoke_compat32_static_image_loads_in_a_32bit_layout() -> TestResult {
             return Err("i386 text is not mapped at 0x08048000");
         }
         let esp = proc.stack_top.as_u64();
-        if !(TASK_SIZE_32 - COMPAT_STACK_RESERVED..TASK_SIZE_32).contains(&esp) {
+        if !(TASK_SIZE_32 - COMPAT_STACK_WINDOW..TASK_SIZE_32).contains(&esp) {
             return Err("startup esp is not in the stack window under TASK_SIZE_32");
         }
         if esp & 0xF != 0 {
@@ -641,12 +642,12 @@ fn compat_as_lookup() -> Option<alloc::sync::Arc<narf_memory::AddressSpace>> {
 
 /// Make `proc`'s address space the harness task's current one.
 fn install_compat_as(proc: &crate::UserProcess) {
-    *COMPAT_AS.lock() = Some(alloc::sync::Arc::clone(&proc.address_space));
+    drop(COMPAT_AS.replace(Some(alloc::sync::Arc::clone(&proc.address_space))));
     crate::handlers::install_address_space_lookup(compat_as_lookup);
 }
 
 fn clear_compat_as() {
-    *COMPAT_AS.lock() = None;
+    drop(COMPAT_AS.replace(None));
 }
 
 /// `arch_pick_mmap_layout` / `arch_get_unmapped_area` and `load_elf_binary`'s
@@ -1147,6 +1148,82 @@ fn smoke_compat32_table_io_takes_32bit_pointers_and_iovecs() -> TestResult {
 kernel_test_in!(
     "userspace/compat32",
     smoke_compat32_table_io_takes_32bit_pointers_and_iovecs
+);
+
+/// `compat_sys_ioctl` hands the requests of a video node to its driver as they
+/// are and tells it whose layouts they have (`v4l2_compat_ioctl32`). A request that
+/// has the letter of V4L2 but the number of a private one stays ENOTTY.
+fn smoke_compat32_ioctl_hands_video_requests_to_the_driver() -> TestResult {
+    use alloc::boxed::Box;
+    use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
+
+    /// Answers whether the caller is a 32-bit one.
+    #[derive(Debug)]
+    struct Node;
+    impl FileOps for Node {
+        fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Ok(0) })
+        }
+        fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async { Err(FsError::InvalidData) })
+        }
+        fn ioctl_user<'a>(
+            &'a self,
+            cmd: u32,
+            _arg: u64,
+            ctx: &'a dyn IoctlContext,
+        ) -> FsFuture<'a, u64> {
+            let compat = u64::from(ctx.in_compat_syscall());
+            Box::pin(async move { Ok((u64::from(cmd & 0xFF) << 1) | compat) })
+        }
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 0,
+                blocks: 0,
+                mode: Mode {
+                    file_type: FileType::Special,
+                    perms: 0o600,
+                },
+                mtime_cycles: 0,
+            }
+        }
+    }
+
+    with_memfs("/compat32-v4l", "compat32-v4l", &[("f", b"")], || {
+        let entry = crate::fd::FdEntry {
+            ops: narf_lib::tcb_arena::TcbArc::new(Node),
+            offset: 0,
+            flags: 0,
+            status_flags: crate::fd::O_RDWR,
+        };
+        let file = crate::fd::install(FAKE_TASK, entry).ok_or("no descriptor is free")?;
+        let file = u64::from(file);
+        // VIDIOC_DQBUF with either time, VIDIOC_LOG_STATUS, UVCIOC_CTRL_MAP32 and
+        // UVCIOC_CTRL_QUERY32.
+        for cmd in [
+            0xC04C_5611u64,
+            0xC044_5611,
+            0x5646,
+            0xC058_7520,
+            0xC00C_7521,
+        ] {
+            if call32(54, [file, cmd, 0x1000, 0, 0, 0]) != (((cmd & 0xFF) << 1) | 1) as i64 {
+                return Err("a video request should reach the driver as a 32-bit one");
+            }
+        }
+        if call32(54, [file, 0xC004_56C0, 0x1000, 0, 0, 0]) != ENOTTY {
+            return Err("a private request should be ENOTTY");
+        }
+        // VIDIOC_QUERYCAP of a 64-bit program.
+        if call(Syscall::Ioctl.raw(), a2(file, 0x8068_5600, 0x1000)) != Some(0) {
+            return Err("a 64-bit caller should be told from a 32-bit one");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/compat32",
+    smoke_compat32_ioctl_hands_video_requests_to_the_driver
 );
 
 /// The i386 memory calls keep an IA-32 task inside `TASK_SIZE_32`:
@@ -2730,7 +2807,7 @@ fn smoke_compat32_table_sendmsg_control_length() -> TestResult {
             }
             let (s0, s1) = (get_u32(base + 0x100)?, get_u32(base + 0x104)?);
             let result = (|| {
-                let optmem = narf_filesystem::procfs::sys_net::optmem_max() as u32;
+                let optmem = narf_filesystem::procfs::sys_net::optmem_max(0) as u32;
                 put_user(base + 0x200, b"abcd")?;
                 put_user(base + 0x220, &words(&[b32(0x200), 4]))?;
                 // First record's cmsg_len, msg_controllen, the result. The

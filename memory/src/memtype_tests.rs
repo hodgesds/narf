@@ -101,7 +101,8 @@ fn legacy_user_leaf_flags(perms: RegionPerms, writable: bool) -> crate::aarch64:
     } else {
         PtFlags::AP_RO_EL0
     };
-    flags = flags | PtFlags::PXN;
+    // The mapping belongs to the address space's ASID.
+    flags = flags | PtFlags::PXN | PtFlags::NOT_GLOBAL;
     if !perms.contains(RegionPerms::EXEC) {
         flags = flags | PtFlags::UXN;
     } else if perms.contains(RegionPerms::GUARDED) {
@@ -734,7 +735,9 @@ kernel_test_in!("memory/ioremap", smoke_ioremap_16gib_bar);
 /// write-back only; a device claim outside RAM succeeds.
 fn smoke_ioremap_capability_boundary() -> TestResult {
     use crate::ioremap::{ioremap_window, iounmap, IoremapError, MmioAttrs};
-    use crate::ioremap_cap::{claim_device_window, claim_ram_window, MmioClaimError};
+    use crate::ioremap_cap::{
+        claim_device_window, claim_firmware_window, claim_ram_window, MmioClaimError,
+    };
     let Some(frame) = ram_frame() else {
         return TestResult::Skip("frame allocator drained");
     };
@@ -744,6 +747,19 @@ fn smoke_ioremap_capability_boundary() -> TestResult {
     if !matches!(device_claim, Err(MmioClaimError::SystemRam)) {
         crate::free_frame(frame);
         return TestResult::Fail("device claim over System RAM was not refused");
+    }
+    // SAFETY: same exclusive frame; a refused claim maps nothing.
+    let firmware_claim = unsafe { claim_firmware_window(phys, PAGE) };
+    if !matches!(firmware_claim, Err(MmioClaimError::SystemRam)) {
+        crate::free_frame(frame);
+        return TestResult::Fail("firmware claim over allocator memory was not refused");
+    }
+    let (image, _) = crate::kaslr::image_phys_bounds();
+    // SAFETY: a refused claim maps nothing.
+    let image_claim = unsafe { claim_firmware_window(image, PAGE) };
+    if !matches!(image_claim, Err(MmioClaimError::SystemRam)) {
+        crate::free_frame(frame);
+        return TestResult::Fail("firmware claim over the kernel image was not refused");
     }
     // SAFETY: same exclusive frame.
     let Ok(ram_window) = (unsafe { claim_ram_window(phys, PAGE) }) else {

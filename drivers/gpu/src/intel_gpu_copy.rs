@@ -241,6 +241,7 @@ fn mapping(
         writable,
         pat,
         dumpable: false,
+        dontneed: false,
     }
 }
 

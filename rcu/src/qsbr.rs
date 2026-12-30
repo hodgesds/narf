@@ -111,6 +111,12 @@ impl CpuCell {
         self.use_bucket(self.bucket.lock(), f)
     }
 
+    /// [`Self::with_bucket`] while the caller has the bucket of a CPU with a
+    /// lower number.
+    fn with_second_bucket<R>(&self, f: impl FnOnce(&mut DeferBucket) -> R) -> R {
+        self.use_bucket(self.bucket.lock_nested(1), f)
+    }
+
     /// [`Self::with_bucket`], or `None` without having run `f` if the bucket is
     /// locked.
     fn try_with_bucket<R>(&self, f: impl FnOnce(&mut DeferBucket) -> R) -> Option<R> {
@@ -940,7 +946,11 @@ impl OffloadQueue {
     /// Every node's grace period must have elapsed. Ownership transfers to
     /// this queue.
     pub(super) unsafe fn push(&self, chain: Chain) {
-        let mut ready = self.ready.lock();
+        self.append(&mut self.ready.lock(), chain);
+    }
+
+    /// [`Self::push`] for the holder of the lock of `ready`, which is this queue's.
+    fn append(&self, ready: &mut Ready, chain: Chain) {
         ready.chain.append(chain);
         self.len.store(ready.chain.len, Ordering::Release);
     }
@@ -969,9 +979,8 @@ impl OffloadQueue {
         let mut ready = self.ready.lock();
         if !ready.chain.is_empty() {
             self.len.store(0, Ordering::Release);
-            // SAFETY: they were on a queue of ready entries, and now on no
-            // other.
-            unsafe { to.push(ready.chain.take()) };
+            // They were on a queue of ready entries, and now are on no other.
+            to.append(&mut to.ready.lock_nested(1), ready.chain.take());
         }
     }
 
@@ -1408,7 +1417,7 @@ pub(super) fn move_callbacks(from: usize, to: usize) {
     // Both locked, the lower one first, so that no entry is in neither.
     let (low, high) = (from.min(to), from.max(to));
     CPUS[low].with_bucket(|low| {
-        CPUS[high].with_bucket(|high| {
+        CPUS[high].with_second_bucket(|high| {
             MIGRATIONS.fetch_add(1, Ordering::SeqCst);
             let (source, target) = if from < to { (low, high) } else { (high, low) };
             target.splice(NEXT, source.take_all());

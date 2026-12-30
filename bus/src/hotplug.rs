@@ -19,9 +19,9 @@
 //! intent is that only the bus driver (TCB) calls it, and Stage-4's
 //! PCIe-bridge IRQ handler will be the sole caller on real hardware.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::PhysAddr;
 
 use narf_capabilities::{Cap, CapError, Grant};
@@ -80,7 +80,7 @@ impl From<CapError> for HotplugError {
 // the same contention argument that justifies it in `net/` and
 // `drivers/` applies. Stage-4 moves this behind the `rcu/` reader path
 // so dispatch never blocks on a registration.
-static LISTENERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<dyn HotplugListener>>> =
+static LISTENERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<TcbArc<dyn HotplugListener>>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// Register a hot-plug listener.
@@ -92,7 +92,7 @@ static LISTENERS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<dyn HotplugLis
 /// of every device that appears on the bus.
 pub fn register_listener(
     authority: &Cap<BusRegistryCap, Grant>,
-    listener: Arc<dyn HotplugListener>,
+    listener: TcbArc<dyn HotplugListener>,
 ) -> Result<(), HotplugError> {
     authority.check_live()?;
     LISTENERS.lock().push(listener);
@@ -108,7 +108,7 @@ pub fn register_listener(
 pub fn dispatch_event(ev: HotplugEvent) {
     // Copy the Arc list out of the lock so listeners can themselves
     // call back into `register_listener` without deadlocking.
-    let list: Vec<Arc<dyn HotplugListener>> = {
+    let list: Vec<TcbArc<dyn HotplugListener>> = {
         let g = LISTENERS.lock();
         g.clone().into()
     };
@@ -204,7 +204,7 @@ impl HotplugListener for DefaultDispatcher {
 /// IRQ or a test) drives the framework end-to-end.
 pub fn install_default_dispatcher() -> Result<(), HotplugError> {
     let auth = crate::registry::bootstrap_registry_authority();
-    register_listener(&auth, Arc::new(DefaultDispatcher))
+    register_listener(&auth, TcbArc::new(DefaultDispatcher))
 }
 
 // ── PCIe Express cap walker + slot-control surface ─────────────────
@@ -280,6 +280,8 @@ pub mod slot_bits {
     pub const MRL_SENSOR_CHANGED: u16 = 1 << 2;
     pub const PRESENCE_DETECT_CHANGED: u16 = 1 << 3;
     pub const COMMAND_COMPLETED: u16 = 1 << 4;
+    /// Data Link Layer State Changed, of Slot Status only.
+    pub const DATA_LINK_STATE_CHANGED: u16 = 1 << 8;
     /// Slot Control: master switch for hot-plug interrupt
     /// generation. Per-event enable bits 0..4 only fire when
     /// this is also set.
@@ -468,6 +470,35 @@ pub unsafe fn read_and_clear_slot_status(cfg_phys: u64, pcie_off: u8) -> u16 {
     sts
 }
 
+/// Everything that happened at a slot, with its state as of the last look.
+/// `look` is [`read_and_clear_slot_status`]. It is asked until nothing is new:
+/// with an MSI a port sends no other interrupt before all its event bits were
+/// zero at the same time, and one may be set between the read and the clear of
+/// another (Linux `pciehp_isr`).
+fn slot_events(mut look: impl FnMut() -> u16) -> u16 {
+    const EVENTS: u16 = slot_bits::ATTENTION_BUTTON_PRESSED
+        | slot_bits::POWER_FAULT_DETECTED
+        | slot_bits::MRL_SENSOR_CHANGED
+        | slot_bits::PRESENCE_DETECT_CHANGED
+        | slot_bits::COMMAND_COMPLETED
+        | slot_bits::DATA_LINK_STATE_CHANGED;
+    let mut events = 0;
+    let mut status = 0;
+    // An event that does not go away, as of a fault that lasts, is no new one.
+    for _ in 0..8 {
+        status = look();
+        if status == u16::MAX {
+            // The port does not answer.
+            return 0;
+        }
+        events |= status & EVENTS;
+        if status & EVENTS == 0 {
+            break;
+        }
+    }
+    events | status
+}
+
 /// Read-modify-write Slot Control to OR in the requested bits
 /// (typically `HOT_PLUG_INTERRUPT_ENABLE | PRESENCE_DETECT_CHANGED`
 /// to enable presence-detect-driven hot-plug events).
@@ -533,7 +564,7 @@ pub fn hotplug_isr() {
             continue;
         }
         // SAFETY: same.
-        let sts = unsafe { read_and_clear_slot_status(cfg_phys, pcie_off) };
+        let sts = slot_events(|| unsafe { read_and_clear_slot_status(cfg_phys, pcie_off) });
         // Attention / MRL / power-fault (#1847): counted, and a
         // power fault cuts slot power when a controller is
         // present — leaving a faulted slot powered is the unsafe
@@ -936,6 +967,41 @@ mod slot_enable_tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/hotplug", smoke_slot_control_enable);
+
+    /// An event that comes while another one is being cleared is seen, or the
+    /// port would never interrupt again.
+    fn smoke_slot_events_until_none_is_left() -> TestResult {
+        use slot_bits::{MRL_SENSOR_CHANGED, PRESENCE_DETECT_CHANGED};
+        let run = |looks: &[u16]| {
+            let mut next = looks.iter().copied();
+            let mut asked = 0;
+            let events = slot_events(|| {
+                asked += 1;
+                next.next().unwrap_or(0)
+            });
+            (events, asked)
+        };
+        let present = SLOT_STATUS_PRESENCE_DETECT_STATE;
+        if run(&[present]) != (present, 1) {
+            return TestResult::Fail("a slot with no event was asked again, or got one");
+        }
+        let looks = [
+            MRL_SENSOR_CHANGED | present,
+            PRESENCE_DETECT_CHANGED | present,
+            0,
+        ];
+        if run(&looks) != (MRL_SENSOR_CHANGED | PRESENCE_DETECT_CHANGED, 3) {
+            return TestResult::Fail("an event between the read and the clear was lost");
+        }
+        if run(&[u16::MAX]) != (0, 1) {
+            return TestResult::Fail("a port that does not answer had events");
+        }
+        if run(&[MRL_SENSOR_CHANGED; 20]) != (MRL_SENSOR_CHANGED, 8) {
+            return TestResult::Fail("an event that stays keeps the worker");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_slot_events_until_none_is_left);
 
     fn smoke_mrl_open_removal() -> TestResult {
         let open = slot_bits::MRL_SENSOR_CHANGED | SLOT_STATUS_MRL_SENSOR_STATE;

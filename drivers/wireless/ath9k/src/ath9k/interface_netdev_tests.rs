@@ -16,7 +16,8 @@ use narf_wifi_fixtures::udp_ipv4;
 
 type TestNetdev = Netdev<Arc<Model>, Arc<Env>>;
 type TestDevice = Device<Arc<Model>, Arc<Env>>;
-static NET: IrqSafeSpinLock<Option<Arc<TestNetdev>>> = IrqSafeSpinLock::new(None);
+static NET: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<TestNetdev>>> =
+    IrqSafeSpinLock::new(None);
 fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let netdev = NET.lock().clone().ok_or(())?;
     netdev.generation().ok_or(())?.enqueue(bytes, meta)
@@ -24,7 +25,7 @@ fn send(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
 
 /// One attached generation and the fixture parts its model reacts with.
 struct Generation {
-    device: Arc<TestDevice>,
+    device: narf_lib::tcb_arena::TcbArc<TestDevice>,
     model: Arc<Model>,
     _peer: Arc<IrqSafeSpinLock<Peer>>,
 }
@@ -145,7 +146,7 @@ fn generations() -> Result<(), &'static str> {
     }
     if netdev
         .generation()
-        .is_none_or(|device| !Arc::ptr_eq(&device, &next.device))
+        .is_none_or(|device| !narf_lib::tcb_arena::TcbArc::ptr_eq(&device, &next.device))
     {
         return Err("netdev does not route to the successor");
     }
@@ -221,7 +222,8 @@ fn idle_activity() -> Result<(), &'static str> {
         return Err("control requests did not restart the quiet window");
     }
     netdev.unregister();
-    for generation in WOKEN.lock().drain(..) {
+    let woken = core::mem::take(&mut *WOKEN.lock());
+    for generation in woken {
         let _ = generation.device.radio.try_lock().map(|mut r| r.retire());
     }
     Ok(())

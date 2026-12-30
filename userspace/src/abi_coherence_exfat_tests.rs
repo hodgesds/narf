@@ -19,6 +19,7 @@
 //!   `smoke_exfat_cache_generation_bumps_on_write`.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::ram::RamBlockDevice;
 use narf_filesystem::{FileOps, FsInstance};
@@ -42,15 +43,15 @@ struct Fixture {
     aspace: Arc<AddressSpace>,
     fd1: u64,
     fd2: u64,
-    ops1: Arc<dyn FileOps>,
-    ops2: Arc<dyn FileOps>,
+    ops1: TcbArc<dyn FileOps>,
+    ops2: TcbArc<dyn FileOps>,
 }
 
-fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_fd(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
-            ops: Arc::clone(ops),
+            ops: TcbArc::clone(ops),
             offset: 0,
             flags: 0,
             status_flags: O_RDWR,
@@ -70,7 +71,7 @@ fn with_exfat(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *COHEX_AS.lock() = Some(Arc::clone(&aspace));
+        drop(COHEX_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_cohex_as);
         let result = (|| {
             let image = exfat_image("NARF.TXT", seed);
@@ -101,7 +102,7 @@ fn with_exfat(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *COHEX_AS.lock() = None;
+        drop(COHEX_AS.replace(None));
         result
     })
 }

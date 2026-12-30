@@ -18,6 +18,7 @@ use narf_block::{
     BlockCompletion, BlockDevice, BlockFeature, BlockRequest, CancelResult, LbaRange, SgRequest,
 };
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A device that answers every scatter-gather request `latency_ms` later
 /// and counts how many it has in flight: a slow disk whose queue depth is
@@ -112,7 +113,7 @@ impl LatencyDevice {
     }
 }
 
-type Vol = Arc<BtrfsVolume<LatencyDevice>>;
+type Vol = TcbArc<BtrfsVolume<LatencyDevice>>;
 type Job = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 /// Run `jobs` on CPUs 1..=4 round-robin and wait for all of them.
@@ -134,12 +135,7 @@ fn run_parallel(jobs: Vec<Job>) -> Result<(), &'static str> {
             1 + (i as u32 % 4),
         );
     }
-    let mut spins = 0u64;
-    while done.load(Ordering::Acquire) < count && spins < 40_000_000_000 {
-        core::hint::spin_loop();
-        spins += 1;
-    }
-    if done.load(Ordering::Acquire) < count {
+    if !wait_for(WAIT_LONG, || done.load(Ordering::Acquire) >= count) {
         return Err("the concurrent readers did not finish (deadlock?)");
     }
     if failed.load(Ordering::Acquire) != 0 {
@@ -200,7 +196,7 @@ fn concurrent_readers_overlap() -> Result<(), &'static str> {
     }
     let sparse = writable_sparse(FIXTURE_BGT_SPARSE);
     let dev = LatencyDevice::new(narf_block::SyncBlock::new(
-        sparse as Arc<dyn narf_block::BlockDeviceSync>,
+        sparse as TcbArc<dyn narf_block::BlockDeviceSync>,
     ));
     {
         let vol = mount_latency(&dev)?;
@@ -283,7 +279,7 @@ fn smoke_btrfs_sg_bounce_round_trip() -> TestResult {
     let total = 64u64 << 20;
     let sparse = blank_writable(total);
     let dev = LatencyDevice::new(narf_block::SyncBlock::new(
-        sparse.clone() as Arc<dyn narf_block::BlockDeviceSync>
+        sparse.clone() as TcbArc<dyn narf_block::BlockDeviceSync>
     ));
     let rmw = narf_lib::mutex::Mutex::new(());
     // An unaligned write: starts 100 bytes into LBA 2000, spills into 2001.

@@ -8,10 +8,12 @@
 //! A copied descriptor owns the construction policy; callers invoke `init`
 //! without holding the registry lock and attach the result in their namespace.
 
+use crate::procfs::view::PidView;
 use crate::{FsError, FsInstance};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 mod builtins;
@@ -96,13 +98,77 @@ pub fn check_disk_blocks(
 }
 
 /// Source/options constructor retained for drivers and external filesystems.
-pub type FsBuilder = fn(source: &str, data: &str) -> Result<Arc<dyn FsInstance>, FsError>;
-pub type FsInit = fn(&MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError>;
+pub type FsBuilder = fn(source: &str, data: &str) -> Result<TcbArc<dyn FsInstance>, FsError>;
+pub type FsInit = fn(&MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError>;
+/// The filesystem of a network namespace.
+pub type FsOfNet = fn(u64) -> TcbArc<dyn FsInstance>;
+/// The filesystem of another namespace of its context.
+pub type FsOfNamespace = fn(&MountRequest<'_>, &MadeIn) -> Result<TcbArc<dyn FsInstance>, FsError>;
+
+/// The namespaces of who made a context that a type can show (`fc->net_ns`,
+/// `mqueue_init_fs_context`, `cgroup_init_fs_context`). The default is that of the
+/// calling task, and for the network the initial one.
+#[derive(Clone, Debug, Default)]
+pub struct MadeIn {
+    net_ns: u64,
+    ipc_ns: Option<u64>,
+    pid_ns: Option<Arc<dyn PidView>>,
+    #[cfg(feature = "cgroup")]
+    cgroup_ns: Option<Arc<crate::cgroupfs::CgroupNamespace>>,
+}
+
+impl MadeIn {
+    /// A network and an IPC namespace by their numbers.
+    #[must_use]
+    pub fn new(net_ns: u64, ipc_ns: Option<u64>) -> Self {
+        Self {
+            net_ns,
+            ipc_ns,
+            pid_ns: None,
+            #[cfg(feature = "cgroup")]
+            cgroup_ns: None,
+        }
+    }
+
+    /// This one with a PID namespace.
+    #[must_use]
+    pub fn in_pid_ns(mut self, ns: Arc<dyn PidView>) -> Self {
+        self.pid_ns = Some(ns);
+        self
+    }
+
+    /// The PID namespace, `None` for the initial one.
+    pub(crate) fn pid_ns(&self) -> Option<Arc<dyn PidView>> {
+        self.pid_ns.clone()
+    }
+
+    /// This one with a cgroup namespace.
+    #[cfg(feature = "cgroup")]
+    #[must_use]
+    pub fn in_cgroup_ns(mut self, ns: Arc<crate::cgroupfs::CgroupNamespace>) -> Self {
+        self.cgroup_ns = Some(ns);
+        self
+    }
+
+    /// The IPC namespace, `None` for the calling task's.
+    #[must_use]
+    pub fn ipc_ns(&self) -> Option<u64> {
+        self.ipc_ns
+    }
+
+    /// The cgroup namespace, `None` for the calling task's.
+    #[cfg(feature = "cgroup")]
+    pub(crate) fn cgroup_ns(&self) -> Option<&crate::cgroupfs::CgroupNamespace> {
+        self.cgroup_ns.as_deref()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Constructor {
     Simple(FsBuilder),
     Context(FsInit),
+    Net(FsOfNet),
+    Namespace(FsOfNamespace),
 }
 
 /// Whose CAP_SYS_ADMIN it takes to make a new instance of a type, beside the
@@ -152,6 +218,36 @@ impl FileSystemType {
         }
     }
 
+    /// A type that shows a network namespace, the one that its context was made in
+    /// (`kobj_ns_grab_current`), and is mounted by who administers that one.
+    pub const fn of_net(name: &'static str, instance: FsOfNet) -> Self {
+        Self {
+            name,
+            requires_device: false,
+            subtypes: false,
+            listed: true,
+            owner: MountOwner::Net,
+            constructor: Constructor::Net(instance),
+        }
+    }
+
+    /// A type that shows another namespace that its context was made in, of the kind
+    /// that `owner` names.
+    pub const fn of_namespace(
+        name: &'static str,
+        owner: MountOwner,
+        instance: FsOfNamespace,
+    ) -> Self {
+        Self {
+            name,
+            requires_device: false,
+            subtypes: false,
+            listed: true,
+            owner,
+            constructor: Constructor::Namespace(instance),
+        }
+    }
+
     /// This descriptor for a type that Linux gives `FS_USERNS_MOUNT`. `owner`
     /// is the namespace its `init_fs_context` puts in `fc->user_ns`.
     pub const fn owned_by(mut self, owner: MountOwner) -> Self {
@@ -166,7 +262,18 @@ impl FileSystemType {
         self
     }
 
-    pub fn init(&self, request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+    /// [`Self::init_in`] for the calling task's namespaces.
+    pub fn init(&self, request: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
+        self.init_in(request, &MadeIn::new(crate::sysfs::mounter_net_ns(), None))
+    }
+
+    /// Make an instance, for a type that shows a namespace that of `made_in`
+    /// (`vfs_get_tree`).
+    pub fn init_in(
+        &self,
+        request: &MountRequest<'_>,
+        made_in: &MadeIn,
+    ) -> Result<TcbArc<dyn FsInstance>, FsError> {
         let normalized;
         let mut request_view;
         let request = if self.requires_device {
@@ -196,6 +303,8 @@ impl FileSystemType {
         let fs = match self.constructor {
             Constructor::Simple(builder) => builder(request.source, request.options),
             Constructor::Context(init) => init(request),
+            Constructor::Net(instance) => Ok(instance(made_in.net_ns)),
+            Constructor::Namespace(instance) => instance(request, made_in),
         }?;
         if request.read_only && self.requires_device {
             // The superblock itself is read-only (mountinfo's per-sb `ro`).
@@ -242,7 +351,7 @@ pub fn try_register_fs_type(fs_type: FileSystemType) -> bool {
 /// check keeps a module from unregistering a built-in that replaced
 /// its name after it registered. Returns whether an entry was
 /// removed. Live mounts are unaffected: they hold their
-/// `Arc<dyn FsInstance>`, not the descriptor.
+/// `TcbArc<dyn FsInstance>`, not the descriptor.
 pub fn unregister_fs_type_if(name: &str, init: FsInit) -> bool {
     let mut guard = FSTYPES.lock();
     let types = guard.get_or_insert_with(builtins::types);

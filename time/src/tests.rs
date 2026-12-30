@@ -1302,14 +1302,27 @@ kernel_test_in!("time", smoke_ntp_update_offset_learns_frequency);
 
 /// How much faster than [`crate::local_clock`] `now_wall()` advances over a
 /// `window_ns` busy wait, in ppm: `(Δwall − Δraw) / Δraw · 1e6`. Each end
-/// reads the two clocks back to back with interrupts masked, so the pair's
-/// own spread is the same at both ends and cancels.
+/// reads `now_wall()` between two readings of the counter clock with
+/// interrupts masked, and keeps the closest of 16 tries. A CPU that loses its
+/// host in between, or an emulator that translates the code the first time it
+/// runs, reads the two clocks at different times: 74 µs are 74 ppm here.
 fn wall_rate_ppm(window_ns: u64) -> i64 {
+    const TRIES: usize = 16;
     let pair = || {
-        narf_lib::sync::without_interrupts(|| {
-            let raw = crate::local_clock();
-            (raw, crate::now_wall().as_nanos())
-        })
+        let (mut closest, mut best) = (u64::MAX, (0, 0));
+        for _ in 0..TRIES {
+            let (before, wall, after) = narf_lib::sync::without_interrupts(|| {
+                let before = crate::local_clock();
+                let wall = crate::now_wall().as_nanos();
+                (before, wall, crate::local_clock())
+            });
+            let spread = after - before;
+            if spread < closest {
+                closest = spread;
+                best = (before + spread / 2, wall);
+            }
+        }
+        best
     };
     let (raw0, wall0) = pair();
     while crate::local_clock() < raw0 + window_ns {

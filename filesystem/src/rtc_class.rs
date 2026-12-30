@@ -50,16 +50,16 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use core::task::{Context, Poll, Waker};
-use narf_lib::tcb_arena::TcbVec;
+use core::task::{Context, Poll};
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::waker_list::WakerSlot;
 use narf_time::hrtimer::{self, ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
 use crate::devfs_rtc::{rtc_time_from_unix, RtcTime, RTC_TIME_LEN};
@@ -204,7 +204,7 @@ enum Which {
 }
 
 struct Core {
-    hw: Option<Arc<dyn RtcHardware>>,
+    hw: Option<TcbArc<dyn RtcHardware>>,
     aie: Timer,
     uie: Timer,
     alarmtimer: Timer,
@@ -279,7 +279,7 @@ static IRQ_DATA: IrqSafeSpinLock<u64> = IrqSafeSpinLock::new(0);
 /// `rtc->irq_queue`: `POLL_IN` while [`IRQ_DATA`] is non-zero.
 static READY: Readiness = Readiness::new(0);
 /// `/sys/class/rtc/rtc0`, once sysfs published it.
-static RTC0: IrqSafeSpinLock<Option<Arc<Kobject>>> = IrqSafeSpinLock::new(None);
+static RTC0: IrqSafeSpinLock<Option<TcbArc<Kobject>>> = IrqSafeSpinLock::new(None);
 
 /// A test clock (`fn() -> i64` as usize), 0 for the wall clock.
 static CLOCK: AtomicUsize = AtomicUsize::new(0);
@@ -329,15 +329,13 @@ fn take_irq_data() -> u64 {
 // ── The timer work (`rtc->irqwork`) ────────────────────────────────────
 
 static KICKED: AtomicBool = AtomicBool::new(false);
-static WORKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
+static WORKER: WakerSlot = WakerSlot::new();
 static WORKER_SPAWNED: AtomicBool = AtomicBool::new(false);
 
 /// `schedule_work(&rtc->irqwork)`.
 fn kick() {
     KICKED.store(true, Ordering::Release);
-    if let Some(w) = WORKER.lock().as_ref() {
-        w.wake_by_ref();
-    }
+    WORKER.wake();
 }
 
 /// `rtc_update_irq` from the hardware alarm interrupt: run the timer work.
@@ -353,7 +351,7 @@ impl Future for Kicked {
         if KICKED.swap(false, Ordering::AcqRel) {
             return Poll::Ready(());
         }
-        *WORKER.lock() = Some(cx.waker().clone());
+        WORKER.set(cx.waker());
         if KICKED.swap(false, Ordering::AcqRel) {
             Poll::Ready(())
         } else {
@@ -559,7 +557,8 @@ fn update_pie_hrtimer(enabled: bool, freq: u32) -> bool {
 
 /// `devm_rtc_register_device` for the alarm hardware of rtc0. Starts the
 /// timer work, resets the periodic rate and shows `wakealarm`.
-pub fn register_hardware(hw: Arc<dyn RtcHardware>) {
+pub fn register_hardware(hw: TcbArc<dyn RtcHardware>) {
+    narf_memory::debug_assert_shared(&*hw);
     let can_wake = hw.can_wake();
     {
         let mut core = CORE.lock();
@@ -569,7 +568,8 @@ pub fn register_hardware(hw: Arc<dyn RtcHardware>) {
     if !WORKER_SPAWNED.swap(true, Ordering::AcqRel) {
         narf_scheduler::spawn(worker());
     }
-    if let Some(rtc0) = RTC0.lock().clone() {
+    let rtc0 = RTC0.lock().clone();
+    if let Some(rtc0) = rtc0 {
         add_name_attr(&rtc0);
         if can_wake {
             add_wakealarm_attr(&rtc0);
@@ -587,7 +587,8 @@ pub fn unregister_hardware() {
     core.hw = None;
     core.irq_freq = 1;
     drop(core);
-    if let Some(rtc0) = RTC0.lock().clone() {
+    let rtc0 = RTC0.lock().clone();
+    if let Some(rtc0) = rtc0 {
         kobject_remove_attr(&rtc0, "wakealarm");
         add_name_attr(&rtc0);
     }
@@ -606,7 +607,7 @@ pub fn unregister_hardware() {
 // rtc0, and hctosys stays rtc0's alone.
 
 /// Registered secondary RTCs by allocated id (>= 1).
-static SECONDARY: IrqSafeSpinLock<TcbVec<(u32, Arc<dyn RtcHardware>)>> =
+static SECONDARY: IrqSafeSpinLock<TcbVec<(u32, TcbArc<dyn RtcHardware>)>> =
     IrqSafeSpinLock::new(TcbVec::new());
 
 /// The class name of RTC `id` (rtc0, rtc1, …). Pure.
@@ -616,14 +617,15 @@ pub fn rtc_name(id: u32) -> String {
 
 /// Register a secondary RTC, allocating the lowest free id
 /// from 1. Returns the id.
-pub fn register_secondary_hardware(hw: Arc<dyn RtcHardware>) -> u32 {
+pub fn register_secondary_hardware(hw: TcbArc<dyn RtcHardware>) -> u32 {
+    narf_memory::debug_assert_shared(&*hw);
     let id = {
         let mut secondary = SECONDARY.lock();
         let mut id = 1u32;
         while secondary.iter().any(|(existing, _)| *existing == id) {
             id += 1;
         }
-        secondary.push((id, Arc::clone(&hw)));
+        secondary.push((id, TcbArc::clone(&hw)));
         secondary.sort_by_key(|(existing, _)| *existing);
         id
     };
@@ -637,7 +639,7 @@ pub fn register_secondary_hardware(hw: Arc<dyn RtcHardware>) -> u32 {
 /// the system clock) and `since_epoch` from the hardware clock
 /// (empty when the driver has no read_time op, never rtc0's time
 /// by fallback).
-fn publish_secondary_sysfs(id: u32, hw: &Arc<dyn RtcHardware>) {
+fn publish_secondary_sysfs(id: u32, hw: &TcbArc<dyn RtcHardware>) {
     let class = class_register("rtc");
     let node = class_device_register(class, &rtc_name(id));
     let name = format!("{} {}\n", hw.driver_name(), hw.device_name());
@@ -645,7 +647,7 @@ fn publish_secondary_sysfs(id: u32, hw: &Arc<dyn RtcHardware>) {
     let dev = format!("254:{id}\n");
     kobject_add_attr(&node, "dev", move || dev.clone());
     kobject_add_attr(&node, "hctosys", || String::from("0\n"));
-    let hw = Arc::clone(hw);
+    let hw = TcbArc::clone(hw);
     kobject_add_attr(&node, "since_epoch", move || match hw.read_time() {
         Ok(at) => format!("{at}\n"),
         Err(_) => String::new(),
@@ -721,7 +723,7 @@ impl I2cRtcKind {
 /// secondary RTC (`rtc1+`, `/sys/class/rtc/rtc<N>` and
 /// `/dev/rtc<N>` published by the registry) and returns its id.
 /// Unknown kinds refuse rather than guessing a codec.
-pub fn bind_i2c_rtc(kind_name: &str, hw: Arc<dyn RtcHardware>) -> Option<u32> {
+pub fn bind_i2c_rtc(kind_name: &str, hw: TcbArc<dyn RtcHardware>) -> Option<u32> {
     I2cRtcKind::from_name(kind_name)?;
     Some(register_secondary_hardware(hw))
 }
@@ -731,12 +733,12 @@ pub fn secondary_rtc_ids() -> Vec<u32> {
     SECONDARY.lock().iter().map(|(id, _)| *id).collect()
 }
 
-fn secondary_hardware(id: u32) -> Option<Arc<dyn RtcHardware>> {
+fn secondary_hardware(id: u32) -> Option<TcbArc<dyn RtcHardware>> {
     SECONDARY
         .lock()
         .iter()
         .find(|(existing, _)| *existing == id)
-        .map(|(_, hw)| Arc::clone(hw))
+        .map(|(_, hw)| TcbArc::clone(hw))
 }
 
 /// rtc_read_time for secondary RTC `id`; EINVAL for an
@@ -1152,7 +1154,7 @@ fn set_alarm_tm(tm: &RtcTime, enabled: bool) -> Result<(), i32> {
 /// One open of `/dev/rtc0`. The device is exclusive: a second open is
 /// EBUSY until this one is released.
 pub struct RtcFile {
-    node: Arc<dyn FileOps>,
+    node: TcbArc<dyn FileOps>,
 }
 
 impl core::fmt::Debug for RtcFile {
@@ -1164,7 +1166,7 @@ impl core::fmt::Debug for RtcFile {
 }
 
 /// `rtc_dev_open`: EBUSY while another open holds the device.
-pub fn open(node: Arc<dyn FileOps>) -> Result<Arc<RtcFile>, FsError> {
+pub fn open(node: TcbArc<dyn FileOps>) -> Result<TcbArc<RtcFile>, FsError> {
     {
         let mut core = CORE.lock();
         if core.busy {
@@ -1172,7 +1174,7 @@ pub fn open(node: Arc<dyn FileOps>) -> Result<Arc<RtcFile>, FsError> {
         }
         core.busy = true;
     }
-    Ok(Arc::new(RtcFile { node }))
+    Ok(TcbArc::new(RtcFile { node }))
 }
 
 impl Drop for RtcFile {
@@ -1427,7 +1429,7 @@ pub fn max_user_freq_store(buf: &[u8]) -> Result<(), FsError> {
 
 /// Called by `populate_rtc_class` for `/sys/class/rtc/rtc0`: `name`,
 /// `max_user_freq` and, with alarm hardware that can wake, `wakealarm`.
-pub fn add_sysfs_attrs(rtc0: &Arc<Kobject>) {
+pub fn add_sysfs_attrs(rtc0: &TcbArc<Kobject>) {
     *RTC0.lock() = Some(rtc0.clone());
     add_name_attr(rtc0);
     kobject_add_writable_attr(
@@ -1453,7 +1455,9 @@ pub fn __set_clock_for_test(clock: Option<fn() -> i64>) {
 /// Swap the registered hardware without starting the worker or touching
 /// sysfs, returning the previous one; resets the timers and the rates.
 #[doc(hidden)]
-pub fn __swap_hardware_for_test(hw: Option<Arc<dyn RtcHardware>>) -> Option<Arc<dyn RtcHardware>> {
+pub fn __swap_hardware_for_test(
+    hw: Option<TcbArc<dyn RtcHardware>>,
+) -> Option<TcbArc<dyn RtcHardware>> {
     let mut core = CORE.lock();
     core.aie = Timer::default();
     core.uie = Timer::default();

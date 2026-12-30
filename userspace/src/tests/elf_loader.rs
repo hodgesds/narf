@@ -6,6 +6,7 @@
 
 #![allow(unused_imports)]
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // execve's /proc/self/fd/N magic-symlink parse: glibc fexecve and systemd
 // 257's sd-executor spawn execve("/proc/self/fd/<N>") after opening the
@@ -45,7 +46,7 @@ fn smoke_userspace_load_user_process_builds_runnable_image() -> TestResult {
     // Build a minimal ELF64 with a 1-page R|X PT_LOAD, hand it to
     // `load_user_process`, confirm the returned UserProcess has a
     // fresh pid, a materialised AS with both the code segment and
-    // a mapped user stack at DEFAULT_USER_STACK_BASE.
+    // a mapped user stack below DEFAULT_USER_STACK_TOP.
     use crate::{load_user_process, DEFAULT_USER_STACK_TOP};
     use narf_memory::x86_64::paging;
     use narf_memory::VirtAddr;
@@ -99,13 +100,11 @@ fn smoke_userspace_load_user_process_builds_runnable_image() -> TestResult {
         return TestResult::Fail("stack_top mis-computed");
     }
 
-    // AS should have the code segment + stack + stack-guard. On
+    // AS should have the code segment + stack. On
     // x86_64 the loader also stages a synthetic TLS region (one
-    // page) for every binary that lacks PT_TLS, so the count is 4
-    // there. The stack-guard (1-page PROT_NONE region one page
-    // below the stack base) was added after the original test was
-    // written and bumped the count from 3 → 4.
-    let expected_regions: usize = if cfg!(target_arch = "x86_64") { 4 } else { 3 };
+    // page) for every binary that lacks PT_TLS, so the count is 3
+    // there.
+    let expected_regions: usize = if cfg!(target_arch = "x86_64") { 3 } else { 2 };
     if proc.address_space.region_count() != expected_regions {
         return TestResult::Fail("address space carried unexpected region count");
     }
@@ -125,10 +124,9 @@ fn smoke_userspace_load_user_process_builds_runnable_image() -> TestResult {
         return TestResult::Fail("code segment not materialized");
     }
 
-    // Stack PTE installed — check the top committed page. Only the top
-    // DEFAULT_USER_STACK_BYTES of the reserved region are eagerly backed;
-    // the low pages (including DEFAULT_USER_STACK_BASE) are lazy/demand-
-    // zero and have no PTE until first access.
+    // Stack PTE installed — check the top page. Only the pages that the loader
+    // writes are eagerly backed; the others are demand-zero and have no PTE
+    // until first access.
     // SAFETY: same live loader-built root as above; only walks its tables for the
     // top committed stack vaddr.
     // SAFETY: Valid memory or trusted environment
@@ -928,11 +926,8 @@ fn smoke_userspace_load_user_process_with_interp() -> TestResult {
         return TestResult::Fail("entry should be interpreter entry + bias");
     }
 
-    // Program code + program data + interp + stack + stack-guard
-    // (+ TLS region on x86_64). The stack-guard PROT_NONE region
-    // was added after this test was written and bumps the expected
-    // count by 1.
-    let expected_regions: usize = if cfg!(target_arch = "x86_64") { 6 } else { 5 };
+    // Program code + program data + interp + stack (+ TLS region on x86_64).
+    let expected_regions: usize = if cfg!(target_arch = "x86_64") { 5 } else { 4 };
     if proc.address_space.region_count() != expected_regions {
         return TestResult::Fail("unexpected region count after PT_INTERP load");
     }
@@ -950,8 +945,8 @@ fn smoke_userspace_load_user_process_with_interp() -> TestResult {
         || (interp.addr, interp.len, interp.pgoff, interp.prot)
             != (INTERP_CODE_VA + INTERP_BIAS, 0x1000, 0x1000, 5)
         || interp.filename.as_deref() != Some("ld-narf")
-        || stack.addr != crate::process::DEFAULT_USER_STACK_BASE
-        || stack.len != crate::process::DEFAULT_USER_STACK_RESERVED
+        || stack.addr + stack.len != proc.address_space.stack_top()
+        || stack.len <= crate::process::DEFAULT_USER_STACK_BYTES
         || stack.filename.as_deref() != Some("[stack]")
     {
         return TestResult::Fail("retained loader VMA metadata is not exact");
@@ -4194,7 +4189,7 @@ fn smoke_userspace_exec_demand_pages_text_from_file() -> TestResult {
     // FILE_DEMAND branch was wired but nothing in the tree drove it: a probe
     // placed inside it printed nothing across a full boot-smoke, because
     // boot-init does not load its binary through the path-based `execve` that
-    // supplies the `Arc<dyn FileOps>`. Code on the exec path that no test
+    // supplies the `TcbArc<dyn FileOps>`. Code on the exec path that no test
     // enters is code that works by assumption.
     //
     // Three things are asserted, each of which fails for a different way the
@@ -4320,7 +4315,7 @@ fn smoke_userspace_exec_demand_pages_text_from_file() -> TestResult {
         return TestResult::Fail("eager control did not make the text resident");
     }
 
-    let ops: Arc<dyn FileOps> = Arc::new(FileImage(b.clone()));
+    let ops: TcbArc<dyn FileOps> = TcbArc::new(FileImage(b.clone()));
     // SAFETY: as above; `ops` outlives the load.
     let proc = match unsafe {
         load_user_process_with_root_file(
@@ -4340,7 +4335,7 @@ fn smoke_userspace_exec_demand_pages_text_from_file() -> TestResult {
     let root = proc.address_space.root;
     let text_va = proc.program_bias.wrapping_add(SEG_FOFF);
     let resident = proc.address_space.memory_stats().resident_pages;
-    *DEMAND_AS.lock() = Some(Arc::clone(&proc.address_space));
+    drop(DEMAND_AS.replace(Some(Arc::clone(&proc.address_space))));
     install_address_space_lookup(demand_as_lookup);
     {
         // Printed next to `BENCH exec-load`'s eager figure so the saving is a
@@ -4420,7 +4415,7 @@ fn smoke_userspace_exec_demand_pages_text_from_file() -> TestResult {
         Ok(())
     };
     let verdict = checks();
-    *DEMAND_AS.lock() = None;
+    drop(DEMAND_AS.replace(None));
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);
@@ -4526,7 +4521,7 @@ fn smoke_userspace_exec_demand_zero_fills_split_bss_page() -> TestResult {
         }
     }
 
-    let ops: Arc<dyn FileOps> = Arc::new(FileImage(b.clone()));
+    let ops: TcbArc<dyn FileOps> = TcbArc::new(FileImage(b.clone()));
     // SAFETY: the harness keeps the kernel direct map live and the frame
     // allocator initialised — the loader's `# Safety` contract.
     let proc = match unsafe {
@@ -4546,7 +4541,7 @@ fn smoke_userspace_exec_demand_zero_fills_split_bss_page() -> TestResult {
     };
     let root = proc.address_space.root;
     let seg_va = proc.program_bias.wrapping_add(SEG_FOFF);
-    *SPLIT_AS.lock() = Some(Arc::clone(&proc.address_space));
+    drop(SPLIT_AS.replace(Some(Arc::clone(&proc.address_space))));
     install_address_space_lookup(split_as_lookup);
 
     let checks = || -> Result<(), &'static str> {
@@ -4607,7 +4602,7 @@ fn smoke_userspace_exec_demand_zero_fills_split_bss_page() -> TestResult {
         Ok(())
     };
     let verdict = checks();
-    *SPLIT_AS.lock() = None;
+    drop(SPLIT_AS.replace(None));
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);
@@ -4719,10 +4714,10 @@ fn smoke_userspace_exec_reads_headers_not_whole_file() -> TestResult {
     }
     let file_size = b.len() as u64;
 
-    let ops: Arc<dyn FileOps> = Arc::new(CountingFile(b));
+    let ops: TcbArc<dyn FileOps> = TcbArc::new(CountingFile(b));
     // The real type `execve` hands the loader, not a test stand-in.
     let source = crate::handlers::ExecSource::File {
-        ops: Arc::clone(&ops),
+        ops: TcbArc::clone(&ops),
         size: file_size,
     };
 
@@ -4746,7 +4741,7 @@ fn smoke_userspace_exec_reads_headers_not_whole_file() -> TestResult {
     };
     let after_load = READ_BYTES.load(Ordering::Relaxed);
     let text_va = proc.program_bias.wrapping_add(SEG_FOFF);
-    *EXEC_AS.lock() = Some(Arc::clone(&proc.address_space));
+    drop(EXEC_AS.replace(Some(Arc::clone(&proc.address_space))));
     install_address_space_lookup(exec_as_lookup);
 
     let checks = || -> Result<(), &'static str> {
@@ -4776,7 +4771,7 @@ fn smoke_userspace_exec_reads_headers_not_whole_file() -> TestResult {
         Ok(())
     };
     let verdict = checks();
-    *EXEC_AS.lock() = None;
+    drop(EXEC_AS.replace(None));
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);
@@ -4900,9 +4895,9 @@ fn smoke_userspace_exec_loads_multi_gigabyte_binary() -> TestResult {
     header[ph + 0x28..ph + 0x30].copy_from_slice(&TEXT_BYTES.to_le_bytes()); // p_memsz
     header[ph + 0x30..ph + 0x38].copy_from_slice(&0x1000u64.to_le_bytes());
 
-    let ops: Arc<dyn FileOps> = Arc::new(SparseHugeFile { header });
+    let ops: TcbArc<dyn FileOps> = TcbArc::new(SparseHugeFile { header });
     let source = crate::handlers::ExecSource::File {
-        ops: Arc::clone(&ops),
+        ops: TcbArc::clone(&ops),
         size: FILE_SIZE,
     };
 
@@ -4926,7 +4921,7 @@ fn smoke_userspace_exec_loads_multi_gigabyte_binary() -> TestResult {
     let root = proc.address_space.root;
     let text_va = proc.program_bias.wrapping_add(SEG_FOFF);
     let resident = proc.address_space.memory_stats().resident_pages;
-    *HUGE_AS.lock() = Some(Arc::clone(&proc.address_space));
+    drop(HUGE_AS.replace(Some(Arc::clone(&proc.address_space))));
     install_address_space_lookup(huge_as_lookup);
 
     let checks = || -> Result<(), &'static str> {
@@ -4986,7 +4981,7 @@ fn smoke_userspace_exec_loads_multi_gigabyte_binary() -> TestResult {
         Ok(())
     };
     let verdict = checks();
-    *HUGE_AS.lock() = None;
+    drop(HUGE_AS.replace(None));
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);

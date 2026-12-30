@@ -6,11 +6,11 @@
 //! its attributes again.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -145,7 +145,7 @@ type Checked = Result<(), &'static str>;
 
 /// Run `client` on a filesystem whose server is [`answer`], with the file that
 /// `attr` says.
-fn with_server<F>(attr: FuseAttr, client: fn(Arc<FuseConnection>, FuseFs) -> F) -> TestResult
+fn with_server<F>(attr: FuseAttr, client: fn(TcbArc<FuseConnection>, FuseFs) -> F) -> TestResult
 where
     F: Future<Output = Checked>,
 {
@@ -155,9 +155,9 @@ where
         set: FuseSetattrIn::default(),
         refuse: 0,
     });
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-times", Arc::clone(&conn));
-    let mut client = Box::pin(client(Arc::clone(&conn), fs));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-times", TcbArc::clone(&conn));
+    let mut client = Box::pin(client(TcbArc::clone(&conn), fs));
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..1000 {
         if let Poll::Ready(outcome) = client.as_mut().poll(&mut context) {
@@ -255,16 +255,7 @@ fn smoke_fs_fuse_set_times() -> TestResult {
             "a time that nobody set was sent",
         )?;
 
-        // An answer for another kind of file is none (`fuse_do_setattr`), and
-        // a server without FUSE_SETATTR is ENOSYS and not EOPNOTSUPP.
-        server(|server| server.attr.mode = S_IFDIR | 0o755);
-        ensure(
-            matches!(
-                file.set_times_async(None, Some(SEC)).await,
-                Err(FsError::Io(_))
-            ),
-            "a file turned into a directory",
-        )?;
+        // A server without FUSE_SETATTR is ENOSYS and not EOPNOTSUPP.
         server(|server| server.refuse = -38);
         ensure(
             file.set_times_async(None, Some(SEC)).await == Err(FsError::NotImplemented),
@@ -281,6 +272,28 @@ fn smoke_fs_fuse_set_times() -> TestResult {
             file.set_times_async(None, Some(SEC)).await
                 == Err(FsError::Io(narf_block::BlockError::IOError)),
             "ESTALE says that there are no times",
+        )?;
+
+        // An answer for another kind of file is none (`fuse_do_setattr`), and
+        // the file is not used any more (`fuse_make_bad`).
+        server(|server| {
+            server.refuse = 0;
+            server.attr.mode = S_IFDIR | 0o755;
+        });
+        ensure(
+            matches!(
+                file.set_times_async(None, Some(SEC)).await,
+                Err(FsError::Io(_))
+            ),
+            "a file turned into a directory",
+        )?;
+        server(|server| server.attr.mode = S_IFREG | 0o644);
+        ensure(
+            matches!(
+                file.set_times_async(None, Some(SEC)).await,
+                Err(FsError::Io(_))
+            ),
+            "a file that had turned into a directory was used again",
         )
     })
 }

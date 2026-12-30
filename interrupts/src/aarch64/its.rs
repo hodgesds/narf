@@ -322,6 +322,7 @@ impl TableMem for FrameMem {
 /// Map a GIC frame (Device attributes). `ioremap` caches identical
 /// requests, so mapping the frame `gic.rs` already mapped is free.
 fn map(pa: u64, len: u64) -> Option<usize> {
+    narf_memory::iomem::note_fixed(pa, len, "GIC");
     // SAFETY: firmware-described (or QEMU-default) GIC MMIO frame.
     unsafe { narf_memory::ioremap::ioremap(pa, len, narf_memory::ioremap::MmioAttrs::Device) }
         .ok()

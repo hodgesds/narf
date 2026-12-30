@@ -26,7 +26,9 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_input::hid_device::{self, HidDevice};
+#[cfg(any(test, feature = "kernel-test"))]
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, SharedRegistryLock};
 
 use narf_ctap2::ctaphid::{HidPipe, REPORT_LEN};
 use narf_ctap2::Client;
@@ -270,7 +272,8 @@ const PIPE_QUEUE: usize = 64;
 /// path, P5).
 pub struct HidDevicePipe {
     dev: Arc<HidDevice>,
-    queue: Arc<IrqSafeSpinLock<VecDeque<[u8; REPORT_LEN]>>>,
+    /// Filled in the domain of the device's transport.
+    queue: Arc<SharedRegistryLock<VecDeque<[u8; REPORT_LEN]>>>,
     sink: u64,
 }
 
@@ -285,10 +288,10 @@ impl core::fmt::Debug for HidDevicePipe {
 
 impl HidDevicePipe {
     pub fn new(dev: Arc<HidDevice>) -> Self {
-        let queue: Arc<IrqSafeSpinLock<VecDeque<[u8; REPORT_LEN]>>> =
-            Arc::new(IrqSafeSpinLock::new(VecDeque::new()));
+        let queue: Arc<SharedRegistryLock<VecDeque<[u8; REPORT_LEN]>>> =
+            shared_arc(SharedRegistryLock::new(VecDeque::new()));
         let q = queue.clone();
-        let sink = dev.subscribe(Arc::new(move |data: &[u8]| {
+        let sink = dev.subscribe(shared_arc(move |data: &[u8]| {
             if data.len() != REPORT_LEN {
                 return;
             }

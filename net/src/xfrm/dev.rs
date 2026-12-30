@@ -53,7 +53,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::selector::Flow;
 use super::state::XfrmState;
@@ -289,7 +289,7 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     // Requests are not serialized against each other: check again under
     // the table lock and give the device back if another one won.
     {
-        let mut devs = DEVS.lock();
+        let mut devs = lock_with_spare(|| DEVS.lock(), 1);
         let clash = if p.collect_md {
             devs.iter().any(|d| d.net == net && d.p.collect_md)
         } else {
@@ -313,6 +313,8 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     }
     crate::iface::set_sw_netstats(&name, true);
     crate::iface::set_mtu(&name, req.mtu.unwrap_or(DEFAULT_MTU));
+    // `xfrmi_dev_setup`.
+    crate::iface::flags::setup_headerless(&name, crate::netlink_route::IFF_NOARP);
     // A software tunnel has carrier whenever it is up.
     crate::iface::set_link_metadata(&name, true, None, None);
     Ok(name)
@@ -410,7 +412,11 @@ pub fn netns_exit(net_ns_id: u64) {
     if COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let devs: Vec<XfrmIf> = DEVS.lock().iter().cloned().collect();
+    let devs: Vec<XfrmIf> = narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.len(),
+        |devs, all| all.extend(devs.iter().cloned()),
+    );
     for d in devs {
         let Some(dev) = crate::iface::lookup_uid(d.uid) else {
             continue;
@@ -691,7 +697,8 @@ fn icmp4_error(dev: &crate::iface::NetIfaceSnapshot, pkt: &[u8], code: u8, info:
     let src = [pkt[12], pkt[13], pkt[14], pkt[15]];
     let body = crate::pkt_icmp_extra::build_error(3, code, info, pkt);
     if !crate::iface::is_local_addr_in(ns, src) {
-        crate::ip_forward::send_icmp_error_nonblocking(ns, crate::ipv4::Ipv4Addr(src), None, body);
+        let tell = crate::ip_forward::Tell::to_sender(ns, src);
+        crate::ip_forward::send_icmp_error(&tell, body);
         return;
     }
     let total = 20 + body.len();
@@ -700,6 +707,7 @@ fn icmp4_error(dev: &crate::iface::NetIfaceSnapshot, pkt: &[u8], code: u8, info:
     if crate::pkt::write_ipv4_header(&mut frame[ETH_HLEN..], total as u16, 1, src, src).is_none() {
         return;
     }
+    frame[ETH_HLEN + 8] = crate::ip_sysctl::default_ttl(ns);
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HLEN..ETH_HLEN + 20]);
     frame[ETH_HLEN + 20..].copy_from_slice(&body);
     if let Some(lo) = crate::iface::lookup_in(ns, "lo") {

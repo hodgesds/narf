@@ -5,6 +5,7 @@
 // Included in intel_gpu_render::tests: native wire and shared PRIME coverage.
 use crate::intel_gpu_fence::{CompletionFence, JobError};
 use crate::intel_gpu_gem::reserve_gpu;
+use narf_lib::tcb_arena::TcbArc;
 use core::{
     future::Future,
     pin::Pin,
@@ -124,13 +125,15 @@ kernel_test_in!(
 
 struct SyncExportUser {
     user: User,
-    installed: SharedRegistryLock<Vec<Arc<dyn narf_filesystem::DrmFence>>>,
+    installed: SharedRegistryLock<Vec<TcbArc<dyn narf_filesystem::DrmFence>>>,
 }
 impl IoctlContext for SyncExportUser {
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.user.read(address, bytes)
     }
     fn write(&self, address: u64, bytes: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.user.write(address, bytes)
     }
     fn nonblocking(&self) -> bool {
@@ -138,7 +141,7 @@ impl IoctlContext for SyncExportUser {
     }
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+        fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         report(17).map_err(narf_filesystem::InstallFdError::Report)?;

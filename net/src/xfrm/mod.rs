@@ -55,9 +55,11 @@ pub(crate) mod hash;
 pub mod input;
 pub mod ipcomp;
 pub mod migrate;
+pub(crate) mod mobility;
 pub mod netlink;
 pub mod output;
 pub mod policy;
+pub mod raw;
 pub mod replay;
 pub mod selector;
 pub mod sock;
@@ -78,7 +80,11 @@ mod ipcomp_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod migrate_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod mobility_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod offload_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod raw_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod subpolicy_tests;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -180,7 +186,11 @@ pub fn net_if_exists(net_ns_id: u64) -> Option<Arc<NetXfrm>> {
 
 /// Every namespace with tables.
 pub(crate) fn all_nets() -> Vec<Arc<NetXfrm>> {
-    NETS.lock().values().cloned().collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || NETS.lock(),
+        |nets| nets.len(),
+        |nets, all| all.extend(nets.values().cloned()),
+    )
 }
 
 /// `xfrm_net_exit`: drop the namespace's SAs (keys wiped as the last
@@ -190,13 +200,14 @@ pub fn remove_namespace(net_ns_id: u64) {
     let Some(n) = NETS.lock().remove(&net_ns_id) else {
         return;
     };
-    let states = n.sad.lock().drain(|_| true);
+    let states = n.states_drain(|_| true);
     for x in &states {
         x.kill();
         device::state_release(x);
     }
     active_sub(states.len());
-    let pols = n.spd.lock().pols.drain(|_| true);
+    active_sub(n.spd.lock().blocked_by_default());
+    let pols = n.policies_drain(|_| true);
     for (_, p) in &pols {
         device::policy_release(p);
     }

@@ -417,7 +417,7 @@ fn smoke_xe_pxp_enabled_queues_objects_and_stale_key_checks() -> TestResult {
     prime(&mut gt, &w, 0xdfc);
     let (mailbox, mut info) = setup(&mut gt, &w, platform);
     let pxp = Pxp::new();
-    info.backend = Some(Arc::new(PxpNative {
+    info.backend = Some(TcbArc::new(PxpNative {
         native: Native {
             mailbox,
             facts: gt.device_facts().unwrap(),
@@ -670,7 +670,7 @@ fn smoke_xe_pxp_protected_queue_lrc_registers_run_alone_through_the_guc() -> Tes
     assert_eq!(create(&info, 0, true), (Err(FsError::NoDevice), 0));
 
     let pxp = Pxp::new();
-    info.backend = Some(Arc::new(PxpNative {
+    info.backend = Some(TcbArc::new(PxpNative {
         native: Native {
             mailbox: mailbox.clone(),
             facts: gt.device_facts().unwrap(),

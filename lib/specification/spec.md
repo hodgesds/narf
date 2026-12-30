@@ -70,6 +70,9 @@ pub struct IrqSafeSpinLock<T>(…);
 impl<T> IrqSafeSpinLock<T> {
     /// Disables IRQs around the critical section; safe from any context.
     pub fn lock(&self) -> SpinLockGuard<'_, T, IrqsDisabled>;
+    /// Returns the old value, so that the caller drops it with the lock
+    /// released; `*lock.lock() = value` drops it with the lock held.
+    pub fn replace(&self, value: T) -> T;
 }
 
 /// FIFO-fair ticket variants of the spinlocks above: waiters take
@@ -87,7 +90,14 @@ impl<T> IrqSafeSpinLock<T> {
 /// life: the scheduler installs a preemption hook at init
 /// (`set_plain_lock_preempt_hook`, Linux `spin_lock` disabling
 /// preemption), so migration cannot strand the count on the CPU a
-/// holder left and hide a held lock from the allocator.
+/// holder left and hide a held lock from the allocator. The pin is
+/// taken before the lock is won or the ticket drawn, and a failed
+/// `try_lock` gives it back: no holder is ever off the CPU while
+/// others spin. `Once::call_once` pins its claimer the same way for
+/// as long as `init` runs, so `init` must not sleep, and an interrupt
+/// handler must not be the one that waits for it.
+/// `Once::call_once_irqsafe` runs a short `init` with interrupts off,
+/// for handlers too (Linux `DO_ONCE`); `OnceLock` stores its value so.
 pub fn plain_spinlocks_held() -> Option<u32>;
 pub fn set_plain_lock_preempt_hook(hook: fn(bool));
 pub struct TicketSpinLock<T>(…);
@@ -107,9 +117,31 @@ impl<T> IrqSafeTicketSpinLock<T> {
 /// spinning, or zero when no throttled contention is active.
 pub fn contended_irq_lock(cpu: usize) -> usize;
 
-/// How many IRQ-safe locks this CPU holds; ask with IRQs off. Counted on
-/// x86_64 and aarch64; `None` in host builds.
+/// How many IRQ-safe locks this CPU holds; ask with IRQs off. `None` in host
+/// builds, where many threads share one notional CPU.
 pub fn irq_safe_locks_held() -> Option<u32>;
+
+/// The guard that `lock` takes, once `out` has room for `most` more rows. The
+/// room is allocated with the lock free, and again if the table grew meanwhile.
+pub fn lock_with_room<G: Deref, U>(lock: impl Fn() -> G, out: &mut Vec<U>,
+    most: impl Fn(&G::Target) -> usize) -> G;
+/// The list that `fill` makes of what the lock guards, in room made that way.
+pub fn snapshot_pre_reserved<G: Deref, U>(lock: impl Fn() -> G,
+    most: impl Fn(&G::Target) -> usize,
+    fill: impl Fn(&G::Target, &mut Vec<U>)) -> Vec<U>;
+
+/// The guard that `lock` takes on a table, once `more` rows fit in it without
+/// an allocation; `_in` where the table is a field of what the lock guards. The
+/// table grows with the lock free. Where there is no memory the guard comes
+/// without the room, and the insertion says so in its way.
+pub trait Roomy;  // Vec, VecDeque, TcbVec, TcbDeque, an Option of one
+pub fn lock_with_spare<G: DerefMut>(lock: impl Fn() -> G, more: usize) -> G;
+pub fn lock_with_spare_in<G: DerefMut, T: Roomy>(lock: impl Fn() -> G,
+    field: impl Fn(&mut G::Target) -> &mut T, more: usize) -> G;
+
+/// `context::might_fault`: every copy to or from user memory asks this. With
+/// debug assertions on it panics if this CPU holds a spinlock.
+pub fn might_fault();
 
 pub struct Mutex<T>(…);                    // async; await-safe, uses scheduler waker
 pub struct RwLock<T>(…);                   // async; prefer RCU where applicable
@@ -122,6 +154,15 @@ its waiter queue is empty, checked together under the existing internal lock.
 Failure does not enroll or select a waiter. Providers with an optional bounded
 optimistic wait can use it without bypassing queued sleepers; ordinary mutex
 acquisition, FIFO wake selection, and cancellation remain unchanged.
+
+**Under a spinlock.** An allocation has only the pages that are free at that
+moment, in one piece, and none beyond a small reserve in a driver's domain. So
+nothing whose length a program chooses is allocated there: a list is made with
+`snapshot_pre_reserved` or `lock_with_room`, and where that is not possible the
+allocation is a fallible one with the errno or the drop that Linux has. A table
+that grows there lies in blocks (§3.21), or gets its room before
+(`lock_with_spare`). User memory is not touched there either: snapshot, unlock,
+copy.
 
 **Typestate IRQ safety.** `SpinLockGuard<'_, T, I: IrqState>` makes
 mixed-IRQ-context use a compile error. Acquiring a `SpinLock` from a
@@ -145,6 +186,68 @@ Chosen crate baseline: start with `spin`, `parking_lot` patterns
 ported to `no_std`, and custom async `Mutex` tied to `scheduler/`
 wakers. Exactly which of these live in-tree vs. vendored-from-crate
 is a `build/` decision.
+
+#### 3.1.1 The order of locks (`lockdep`)
+
+```rust
+pub const lockdep::CHECKED: bool;     // debug builds and the `lockdep` feature
+impl<T: ?Sized> SpinLock<T> {
+    pub fn lock_nested(&self, _: IrqsEnabled, nest: u8) -> SpinLockGuard<'_, T, IrqsEnabled>;
+}
+impl<T: ?Sized> IrqSafeSpinLock<T> {
+    pub fn lock_nested(&self, nest: u8) -> IrqSafeSpinLockGuard<'_, T>;
+    pub fn lock_chained(&self) -> IrqSafeSpinLockGuard<'_, T>;   // child, then parent
+    pub fn chain_level(&self) -> u8;    // for the other locks of a member of the chain
+    pub fn lock_in_set(&self) -> IrqSafeSpinLockGuard<'_, T>;    // one of many
+    pub const fn new_like<U: ?Sized>(other: &IrqSafeSpinLock<U>, data: T) -> Self;
+}                                     // SharedRegistryLock::lock_nested and IrqSafeTicketSpinLock::lock_nested as well
+pub fn lock_all<T, const N: usize>(locks: [&IrqSafeSpinLock<T>; N]) -> AllLocked<'_, T, N>;
+pub fn lockdep::take_report() -> Option<Report>;
+pub fn lockdep::set_report_hook(hook: fn(&Report));
+pub fn lockdep::pause();              // on this CPU, until resume()
+pub fn lockdep::resume();
+pub fn lockdep::any_sleeping(stack: &SleepingStack) -> bool;  // holds one of these locks
+```
+
+A checked kernel notes in which order spin locks, `DeviceLock`s and sleeping locks
+(`scheduler/`'s `lock_order`) are taken, and reports an order that can deadlock the
+first time it is seen, whether or not another CPU was there to deadlock with.
+
+- A class is the set of locks made at one place in the source, told apart by the
+  nesting level they are taken with. `new` of every lock type, and of the types
+  that are one lock with something around it, is `#[track_caller]`. A type that
+  makes locks for its owner at run time makes them `new_like` the owner's.
+- `lock_all` takes every lock of a table in the table's order. The checker holds
+  them to be one lock of their class, and interrupts stay masked until the last of
+  them is let go. `lock_in_set` does the same for locks that are no table, such as
+  those of several address spaces: what orders their holders, or keeps other
+  holders of several out, is the caller's to say, and interrupts are masked for
+  longer than any of them is held.
+- A lock taken again by its holder panics before it hangs. Every other finding is
+  reported once and the kernel goes on: two locks of one class with the same nesting
+  level; an order that closes a circle through any number of classes; a class that
+  interrupt handlers wait for, held with interrupts on, or held while a class is
+  taken that is held with interrupts on elsewhere; a wait for a sleeping lock with
+  a lock held that keeps the CPU.
+- `try_lock` waits for nothing, so nothing is checked before it. What is taken with
+  its lock held is ordered after it.
+- Reclaim of memory is a class among the sleeping locks (`scheduler/`'s
+  `lock_order::RECLAIM_CLASS`): an allocation that may enter a filesystem, made with a
+  sleeping lock held that reclaim takes, is reported while there is memory enough.
+- The kernel test harness fails the test in which a report was made and prints it.
+  A debug kernel prints `WARNING: lock order: …`, and `cargo narf test boot-smoke`
+  fails on that line.
+- The checker does not allocate and takes none of the locks it checks. Its tables
+  are fixed: 8191 classes, 32767 orders, 24 spin locks held by a CPU and 8 sleeping
+  locks by a stack. When one is full it says so and stops.
+- In a build that does not check, the part of a lock that belongs to it has no size
+  (asserted at compile time) and its functions are empty.
+- Not covered: the async `Mutex`, whose holder is a future and not a stack, and
+  what runs in an NMI, where no lock is waited for.
+
+`HolderPin` (`pin_holder()`) keeps the caller's CPU for it as a plain spin lock
+does, for a lock word of a crate below the scheduler whose holder others spin for.
+It does not count as a spin lock.
 
 ### 3.2 Intrusive collections
 
@@ -307,6 +410,7 @@ impl Readiness {
     ) -> Option<u64>;
     pub fn set_wake_all(&self, add: u32, clear: u32);
     pub fn publish_sample(&self, sample: u64, add: u32, clear: u32, event: u32);
+    pub fn publish_sample_chained(&self, sample: u64, add: u32, clear: u32, event: u32);
     pub fn publish_sample_with_exclusive_wake(
         &self, sample: u64, add: u32, clear: u32, event: u32,
         wake_exclusive: impl FnOnce(u64, &Waker),
@@ -352,7 +456,9 @@ needs no lock of its own around the publication: the wake runs holding the
 cell's lock and nothing else, which is what Linux holds in `__wake_up` when
 `sk_data_ready` runs after `unix_state_unlock` (net/unix/af_unix.c). A cell
 takes its levels through the numbered calls or the unnumbered ones, not both.
-AF_UNIX rings publish this way.
+AF_UNIX rings publish this way, and so does an epoll that another epoll
+watches. `publish_sample_chained` is for that epoll's event, which arrives with
+the cell below it locked; the caller says that no cell is reached from itself.
 
 `set_event_with_continuation` publishes directed provider events and relays
 remaining work to one exclusive waiter in the other direction. Pipes use OUT
@@ -427,6 +533,13 @@ impl WakerList {
     pub fn wake_all(&self);
     pub fn take(&self) -> TcbVec<Waker>;
 }
+pub struct WakerSlot;
+impl WakerSlot {
+    pub const fn new() -> Self;
+    pub fn set(&self, waker: &Waker);
+    pub fn wake(&self);
+    pub fn take(&self) -> Option<Waker>;
+}
 ```
 
 `WakerList` (`waker_list`) is for waiters that look at a condition themselves:
@@ -436,6 +549,11 @@ waking and dropping happen outside, so a wake or a drop may use the list again
 and the lock orders with no other. The entries of `WakerList`, `Readiness`,
 `WaitQueue` and `mutex::Mutex` are never allocated from the heap of the
 waiter's protection domain, because whoever wakes them may run in another.
+
+`WakerSlot` is the same for one task: the owner of a request, or a worker that an
+interrupt kicks. The task stays registered over a wake. `wake` may be called from
+any context: it wakes with the slot unlocked and leaves a last reference for
+process context to drop.
 
 ### 3.8 Deferred IRQ wakes
 
@@ -588,8 +706,9 @@ Linux `smp_call_function_single(cpu, func, info, 1)`, the base of
 `RUNNING`, `DONE`). The caller reserves it, publishes the call and raises the
 membarrier IPI on the target. The target runs `func` with interrupts masked
 from `smp::service_pending_barriers`, which the IPI handler and the lock spin
-paths already call, and then hands back the result. A call on the caller's
-own CPU runs inline. Interrupts stay masked until the result is in: the
+paths already call, and then hands back the result. It runs with the
+kernel's own allocation routing, not that of the interrupted or spinning code.
+A call on the caller's own CPU runs inline, the same way. Interrupts stay masked until the result is in: the
 mailbox's owner must not be preempted or interrupted by another caller. It
 waits with `sync::service_masked_spin`, which serves its own mailbox,
 `membarrier` rendezvous and TLB shootdowns, so two CPUs that wait for each
@@ -818,6 +937,54 @@ has to be done after an emission is raised as a `deferred_wake::Work`.
 
 `SpinLock`, `IrqSafeSpinLock`, the ticket locks and `Mutex` report the waits of
 their slow paths as `lock:contention_begin` and `lock:contention_end`.
+
+### 3.20 Shared allocation over a scope (`shared_alloc`)
+
+`sync::with_shared_alloc` makes what a closure allocates shared memory. This
+module has the forms that a closure cannot take:
+
+- `SharedAllocScope::enter()` is a guard: allocations are shared until it is
+  dropped. It is not `Send`, so a future cannot hold it over an `.await`.
+- `SharedAllocFuture::new(future)` opens the window around every poll and
+  around the drop. `shared_future(future)` boxes one in shared memory: for a
+  request that one domain submits and another polls or drops.
+- `shared_clone(&value)` copies strings and lists that a registry takes over
+  from a caller. `shared_static_str(text)` is a name for the life of the kernel.
+
+They change where memory comes from, never which domains the CPU may access. A
+layer uses them where its objects belong to every domain, as the block layer
+and the device classes do. Key material below such a layer closes the window
+again with `narf_memory::OwnAllocScope`.
+
+### 3.21 Tables as long as programs make them
+
+```rust
+pub struct TcbMap<K, V>;    // tcb_map: a `BTreeMap` in the TCB arena
+pub struct TcbSet<K>;       // a `BTreeSet`
+pub struct TcbChunks<T>;    // a `Vec` in blocks
+pub struct TcbQueue<T>;     // a `VecDeque` in blocks
+pub struct ByteQueue;       // byte_queue: the bytes of a stream, in pages
+```
+
+They are for a registry, a list or a queue under a spinlock whose length a
+program chooses. No block has more than 32 KiB, the most that a buddy
+allocator is asked for without compaction (Linux `PAGE_ALLOC_COSTLY_ORDER`), and
+growing moves no row, so neither the memory asked for nor the time that the
+lock is held for it grows with the table. The memory is that of the TCB arena
+(`tcb_arena::TcbAlloc`), whichever protection domain inserts; that of a
+`ByteQueue` is the caller's.
+
+`TcbMap` and `TcbSet` are the standard trees, which they dereference to, and
+their `range` of nothing is empty where the standard one panics. `TcbChunks`
+names a row by its place in constant time; `swap_remove` and `remove_range` are
+for the many, and `insert` and `remove` move the rows behind the place. `pieces`
+gives the rows as slices, for what takes one.
+`TcbQueue` pushes and pops at both ends in constant time. `try_reserve` and
+`try_reserve_one` are for whoever has an errno for having no memory, and
+`lock_with_chunk` takes the lock of a `TcbChunks` with room for one more row,
+whose chunk it allocated with the lock free.
+`ByteQueue::push` takes as many bytes as there is memory for and returns how
+many that were.
 
 ## 4. Invariants & safety properties
 

@@ -23,7 +23,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -33,7 +32,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_aml::eval::evaluate_method;
 use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
+use narf_scheduler::notifier::NotifierChain;
 
 use crate::ec::{subscribe_platform_event, PlatformEvent};
 
@@ -111,10 +111,8 @@ impl LidDevice {
     }
 }
 
-type LidSubscriber = Box<dyn Fn(LidEvent) + Send + Sync + 'static>;
-
-static LIDS: IrqSafeSpinLock<Vec<Arc<LidDevice>>> = IrqSafeSpinLock::new(Vec::new());
-static SUBSCRIBERS: IrqSafeSpinLock<Vec<LidSubscriber>> = IrqSafeSpinLock::new(Vec::new());
+static LIDS: SharedRegistryLock<Vec<Arc<LidDevice>>> = SharedRegistryLock::new(Vec::new());
+static SUBSCRIBERS: NotifierChain<LidEvent> = NotifierChain::new();
 static SUBSCRIBED_TO_EC: AtomicBool = AtomicBool::new(false);
 
 /// All discovered lid devices.
@@ -124,7 +122,7 @@ pub fn lids() -> Vec<Arc<LidDevice>> {
 
 /// Install a subscriber for lid open/close transitions.
 pub fn subscribe<F: Fn(LidEvent) + Send + Sync + 'static>(cb: F) {
-    SUBSCRIBERS.lock().push(Box::new(cb));
+    SUBSCRIBERS.register(move |event| cb(*event));
 }
 
 fn notify(event: LidEvent) {
@@ -135,10 +133,7 @@ fn notify(event: LidEvent) {
     if let LidEvent::Opened = event {
         narf_power::s2idle::note_wake_event(narf_power::s2idle::WakeSource::Lid);
     }
-    let subs = SUBSCRIBERS.lock();
-    for s in subs.iter() {
-        s(event);
-    }
+    SUBSCRIBERS.call(&event);
 }
 
 fn refresh_all() {
@@ -220,6 +215,6 @@ pub fn init() {
 #[doc(hidden)]
 pub fn __test_reset() {
     LIDS.lock().clear();
-    SUBSCRIBERS.lock().clear();
+    SUBSCRIBERS.clear();
     SUBSCRIBED_TO_EC.store(false, Ordering::Release);
 }

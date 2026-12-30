@@ -15,8 +15,8 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileType, FsError, FsInstance};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -35,10 +35,11 @@ const ROOT_SV: u64 = 256; // @
 const HOME_SV: u64 = 257; // @home
 const SNAPSHOTS: &[u64] = &[259, 260, 261, 262, 263];
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
-fn mount_id(dev: &Arc<WritableSparseDevice>, id: u64) -> Result<Vol, FsError> {
-    let async_dev = narf_block::SyncBlock::new(dev.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+fn mount_id(dev: &TcbArc<WritableSparseDevice>, id: u64) -> Result<Vol, FsError> {
+    let async_dev =
+        narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount_subvol(
         async_dev,
         DomainId::DRIVER_0,
@@ -50,7 +51,7 @@ fn mount_id(dev: &Arc<WritableSparseDevice>, id: u64) -> Result<Vol, FsError> {
 
 /// Every regular file under `dir` (not crossing into nested subvolumes,
 /// which `lookup_dir` reaches as a different tree), path → content.
-fn collect(dir: &Arc<dyn DirOps>, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) -> bool {
+fn collect(dir: &TcbArc<dyn DirOps>, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) -> bool {
     let mut cursor = 0usize;
     loop {
         let Some(Ok(batch)) = poll_once(dir.enumerate_async(cursor, 256)) else {
@@ -94,7 +95,7 @@ fn collect(dir: &Arc<dyn DirOps>, prefix: &str, out: &mut BTreeMap<String, Vec<u
     }
 }
 
-fn contents(dev: &Arc<WritableSparseDevice>, id: u64) -> Option<BTreeMap<String, Vec<u8>>> {
+fn contents(dev: &TcbArc<WritableSparseDevice>, id: u64) -> Option<BTreeMap<String, Vec<u8>>> {
     let vol = mount_id(dev, id).ok()?;
     let mut out = BTreeMap::new();
     collect(&vol.root(), "", &mut out).then_some(out)
@@ -259,7 +260,7 @@ pub(super) fn check_ref_counts(vol: &Vol) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn workload(root: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+fn workload(root: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
     let pkg = poll_once(root.lookup_dir_async("usr"))
         .and_then(Result::ok)
         .and_then(|usr| poll_once(usr.lookup_dir_async("lib")).and_then(Result::ok))
@@ -524,7 +525,8 @@ kernel_test_in!(
 /// runs it before the core can write.
 fn smoke_btrfs_sharing_walk_deferred_for_read_only() -> TestResult {
     let dev = writable_sparse(FIXTURE_SNAPSHOTS_SPARSE);
-    let async_dev = narf_block::SyncBlock::new(dev.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+    let async_dev =
+        narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     let vol = match poll_once(BtrfsVolume::mount_devices_read_only(
         alloc::vec![async_dev],
         DomainId::DRIVER_0,

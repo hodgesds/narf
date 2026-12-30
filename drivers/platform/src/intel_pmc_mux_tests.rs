@@ -35,6 +35,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::*;
 use crate::intel_scu_ipc::tests::{register_fake, FakeIpc};
+use narf_lib::tcb_arena::TcbArc;
 
 const PMC: &str = "\\_SB.PCI0.PMC.MUX";
 
@@ -173,7 +174,7 @@ struct Rig {
     ipc: Arc<FakeIpc>,
     iom: Arc<FakeIom>,
     pmc: Arc<PmcUsb>,
-    pdev: Arc<Kobject>,
+    pdev: TcbArc<Kobject>,
 }
 
 /// The PMC mux bound over `cons`, a fake IPC and a fake `hid` IOM.

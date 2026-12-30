@@ -307,16 +307,6 @@ impl FamilyDump {
 }
 
 impl Walk for FamilyDump {
-    fn min_dump_alloc(&self) -> usize {
-        // The family's largest message: a WireGuard device with its
-        // peers, an nl80211 scan, are as large as a datagram gets.
-        match self.family.name {
-            "wireguard" | "nl80211" => crate::netlink_dump::LARGE,
-            "ethtool" | "netdev" => 8192,
-            _ => 4096,
-        }
-    }
-
     fn start(&mut self, _reader: &dyn Reader) -> Result<(), i32> {
         let Some(start) = self.dumpit.start else {
             return Ok(());
@@ -361,11 +351,6 @@ struct Families {
 }
 
 impl Walk for Families {
-    fn min_dump_alloc(&self) -> usize {
-        // A family with its operations and groups.
-        8192
-    }
-
     fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, _reader: &dyn Reader) -> Result<(), i32> {
         loop {
             let family = match self.next.checked_sub(1) {
@@ -728,7 +713,10 @@ fn build_one(
     crate::ethtool::ensure_genl_registered();
     crate::macsec::genl::ensure_registered();
     crate::netdev_genl::ensure_registered();
+    crate::tcp::metrics_genl::ensure_registered();
     crate::wireguard::netlink::ensure_registered();
+    crate::ipv6::seg6::ensure_registered();
+    crate::ipv6::ioam6::ensure_registered();
     if request.len() < NLMSG_HDRLEN {
         return Err(());
     }

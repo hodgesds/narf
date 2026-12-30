@@ -86,6 +86,38 @@ pub unsafe fn program(ch: Channel, mode: Mode, count: u16) {
     }
 }
 
+/// Stop channel 0, the counter behind IRQ 0 (Linux
+/// `clockevent_i8253_disable`). Writing the mode register stops the count on
+/// real hardware; KVM's in-kernel PIT needs the count written too, so the
+/// mode is written, the counter loaded, and the mode written again. QEMU's
+/// PIT still expires that one count and then holds OUT high.
+///
+/// # Safety
+/// CPL = 0; nothing uses channel 0.
+pub unsafe fn stop_ch0() {
+    // SAFETY: caller-asserted.
+    unsafe {
+        program(Channel::Ch0, Mode::OneShot, 0);
+        outb(PIT_CTRL, ctrl_byte(Channel::Ch0, Mode::OneShot));
+    }
+}
+
+/// Operating mode channel 0 was last programmed to (8254 read-back command,
+/// status only), or `None` when no PIT answers.
+///
+/// # Safety
+/// CPL = 0; PIT IO window owned.
+pub unsafe fn ch0_mode() -> Option<u8> {
+    // Read-back: bits[7:6] = 11, bit 5 set = no count, bit 4 clear = status,
+    // bit 1 = channel 0.
+    // SAFETY: caller-asserted.
+    let status = unsafe {
+        outb(PIT_CTRL, 0xE2);
+        inb(PIT_CH0)
+    };
+    (status != 0xFF).then_some((status >> 1) & 0x7)
+}
+
 /// Program a one-shot of `nanos` nanoseconds on channel 2 (PC
 /// speaker line — works as a free-running timer when the
 /// speaker gate is low). Returns the actual programmed count;

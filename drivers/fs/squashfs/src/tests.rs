@@ -37,7 +37,7 @@ fn poll_once<F: core::future::Future>(mut future: F) -> Option<F::Output> {
 fn mount_image(
     image: Vec<u8>,
 ) -> Result<
-    alloc::sync::Arc<crate::volume::SquashfsVolume<narf_block::ram::RamBlockDevice>>,
+    narf_lib::tcb_arena::TcbArc<crate::volume::SquashfsVolume<narf_block::ram::RamBlockDevice>>,
     narf_filesystem::FsError,
 > {
     use narf_block::ram::RamBlockDevice;

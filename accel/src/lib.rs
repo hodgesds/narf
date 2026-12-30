@@ -8,6 +8,8 @@ extern crate alloc;
 
 #[cfg(feature = "builtin")]
 use alloc::boxed::Box;
+#[cfg(feature = "builtin")]
+use narf_lib::tcb_arena::TcbArc;
 
 #[cfg(feature = "builtin")]
 pub mod device;
@@ -77,23 +79,27 @@ pub trait AccelDeviceTrait: Send + Sync {
 #[cfg(feature = "builtin")]
 pub mod registry {
     use super::*;
-    use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use narf_lib::sync::IrqSafeSpinLock;
+    use narf_lib::sync::SharedRegistryLock;
 
-    static REGISTRY: IrqSafeSpinLock<Vec<Arc<dyn AccelDeviceTrait>>> =
-        IrqSafeSpinLock::new(Vec::new());
+    static REGISTRY: SharedRegistryLock<Vec<TcbArc<dyn AccelDeviceTrait>>> =
+        SharedRegistryLock::new(Vec::new());
 
-    pub fn register(device: Arc<dyn AccelDeviceTrait>) {
+    /// Register an accelerator. Users of any domain submit through it: `device`
+    /// is shared memory (`narf_lib::sync::shared_arc`).
+    pub fn register(device: TcbArc<dyn AccelDeviceTrait>) {
+        narf_memory::debug_assert_shared(&*device);
         REGISTRY.lock().push(device);
     }
 
     /// Withdraw this registration. Existing references must handle device removal.
-    pub fn unregister(device: &Arc<dyn AccelDeviceTrait>) {
-        REGISTRY.lock().retain(|entry| !Arc::ptr_eq(entry, device));
+    pub fn unregister(device: &TcbArc<dyn AccelDeviceTrait>) {
+        REGISTRY
+            .lock()
+            .retain(|entry| !TcbArc::ptr_eq(entry, device));
     }
 
-    pub fn list() -> Vec<Arc<dyn AccelDeviceTrait>> {
+    pub fn list() -> Vec<TcbArc<dyn AccelDeviceTrait>> {
         REGISTRY.lock().clone()
     }
 }
@@ -317,7 +323,7 @@ mod tests {
     fn smoke_accel_registry_register_and_list() -> TestResult {
         use crate::registry;
         let before = registry::list().len();
-        let dev = Arc::new(MockAccel::new()) as Arc<dyn AccelDeviceTrait>;
+        let dev = TcbArc::new(MockAccel::new()) as TcbArc<dyn AccelDeviceTrait>;
         registry::register(dev);
         if registry::list().len() != before + 1 {
             return TestResult::Fail("register didn't bump list length");

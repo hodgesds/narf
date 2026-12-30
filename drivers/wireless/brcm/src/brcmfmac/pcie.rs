@@ -319,7 +319,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         // Removal in progress or pinned DMA from a removed owner.
         return Err(narf_bus::ProbeError::BadDevice);
     }
-    match claim_bdf(&mut OWNED.lock(), device.addr) {
+    let ownership = claim_bdf(&mut OWNED.lock(), device.addr);
+    match ownership {
         Ownership::Existing => return Ok(()),
         Ownership::Extra => {
             park_command(&device, &cap, false).map_err(|_| narf_bus::ProbeError::BadDevice)?;
@@ -351,7 +352,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         "brcmfmac-pci-pm",
         cap,
         device,
-        alloc::sync::Arc::new(crate::cyw43439::interface::pcie_wowl_armed),
+        narf_lib::tcb_arena::TcbArc::new(crate::cyw43439::interface::pcie_wowl_armed),
     );
 
     narf_drivers::record_bound(narf_drivers::BoundDriver {

@@ -49,11 +49,13 @@ use narf_lib::id::DomainId;
 #[derive(Debug)]
 #[must_use = "the domain scope ends when the guard is dropped"]
 pub struct BuiltinDomainScope {
-    /// Logical domain displaced on entry; `None` when already in the
-    /// target domain (nested entry is a no-op, not an assertion —
-    /// dispatch layers nest legitimately, e.g. a module LED shim
-    /// entered from LED work already in its domain).
-    previous: Option<u8>,
+    /// What the scope displaced: the reported domain and the open
+    /// shared-allocation windows. `None` for the FRAME no-op.
+    /// Entering the domain that is already reported changes no rights
+    /// (nested entry is legitimate, e.g. a module LED shim entered from
+    /// LED work already in its domain), but still sets the caller's
+    /// windows aside: the code inside allocates its own memory.
+    previous: Option<narf_arch::AllocRouting>,
     saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
     /// FRAME-closed entry only: the transition rights
     /// (FRAME+TCB+domain+stack) installed before the trap-stack swap
@@ -61,6 +63,9 @@ pub struct BuiltinDomainScope {
     /// in either swap window lands on a stack the live rights deny.
     transition: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
     trap_stacks: Option<([u64; 6], [u64; 6])>,
+    /// The domain that [`run_closed`](Self::run_closed) leaves reachable, for a
+    /// scope that the gate let close FRAME.
+    closes: Option<DomainId>,
     #[cfg(target_arch = "aarch64")]
     tco: Option<bool>,
     _preempt: crate::PreemptGuard,
@@ -117,14 +122,14 @@ impl BuiltinDomainScope {
         use narf_arch::DomainPrimitive;
 
         let preempt = crate::preempt_disable();
-        if (frame_noop && domain == DomainId::FRAME)
-            || narf_arch::current_domain_byte() == domain.raw()
-        {
+        let unscoped = frame_noop && domain == DomainId::FRAME;
+        if unscoped || narf_arch::current_domain_byte() == domain.raw() {
             return Self {
-                previous: None,
+                previous: (!unscoped).then(|| narf_arch::enter_domain_scope(domain.raw())),
                 saved: None,
                 transition: None,
                 trap_stacks: None,
+                closes: None,
                 #[cfg(target_arch = "aarch64")]
                 tco: None,
                 _preempt: preempt,
@@ -164,6 +169,7 @@ impl BuiltinDomainScope {
             saved,
             transition: None,
             trap_stacks: None,
+            closes: None,
             #[cfg(target_arch = "aarch64")]
             tco,
             _preempt: preempt,
@@ -176,8 +182,9 @@ impl BuiltinDomainScope {
     /// and return the decision so the caller logs it. The pilot
     /// dispatch (`crate::frame_close`) carries the full record
     /// and closes; other built-in dispatch stays ordinary until
-    /// it runs the same shape. `Close` attempts
-    /// `enter_domain_only`; a backend that cannot
+    /// it runs the same shape. `Close` gets the scope ready, with
+    /// FRAME still open: [`run_closed`](Self::run_closed) closes it
+    /// around the work alone. A backend that cannot
     /// express closure downgrades to the ordinary scope with
     /// [`FrameCloseDecision::BackendCannotClose`], never a silent
     /// FRAME-open scope claiming closure.
@@ -185,7 +192,7 @@ impl BuiltinDomainScope {
     /// # Safety
     /// When the gate returns `Close`, the caller asserts the
     /// prerequisite record is verified truth for this domain —
-    /// in particular that code inside the scope does not touch
+    /// in particular that what `run_closed` runs does not touch
     /// FRAME-keyed memory (stack, globals, shared heap) except
     /// through enumerated crossings, with the built-in fault
     /// guard armed so an enforcement fault is contained and
@@ -226,18 +233,23 @@ impl BuiltinDomainScope {
                 },
             );
         }
+        if !can_close_frame() {
+            return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
+        }
         // Close: same pinning/logical-scope dance as `enter`, but
-        // hardware rights allow only `domain`.
+        // the hardware rights stay those of the transition until
+        // `run_closed`.
         let preempt = crate::preempt_disable();
         if narf_arch::current_domain_byte() == domain.raw() {
             // Already inside this domain: its rights were set by
             // the outer scope; do not narrow further here.
             return (
                 Self {
-                    previous: None,
+                    previous: Some(narf_arch::enter_domain_scope(domain.raw())),
                     saved: None,
                     transition: None,
                     trap_stacks: None,
+                    closes: None,
                     #[cfg(target_arch = "aarch64")]
                     tco: None,
                     _preempt: preempt,
@@ -269,36 +281,54 @@ impl BuiltinDomainScope {
         let previous = crate::enter_domain_scope(domain.raw());
         #[cfg(target_arch = "aarch64")]
         let tco = None;
-        // SAFETY: caller asserted the gate record (see above);
-        // preemption pinned until Drop restores rights. This saves
-        // the transition rights; Drop restores them, restores the
-        // trap stacks under them, then exits the transition.
-        let saved = unsafe { narf_arch::Domain::enter_domain_only(domain.raw()) };
-        match saved {
-            Some(saved) => (
-                Self {
-                    previous: Some(previous),
-                    saved: Some(saved),
-                    transition,
-                    trap_stacks: Some(trap_stacks),
-                    #[cfg(target_arch = "aarch64")]
-                    tco,
-                    _preempt: preempt,
-                    _not_send: core::marker::PhantomData,
-                },
-                FrameCloseDecision::Close,
-            ),
-            None => {
-                trap_restore(trap_stacks.0, trap_stacks.1);
-                if let Some(transition) = transition {
-                    // SAFETY: matching entry above, same CPU pinned.
-                    unsafe { narf_arch::Domain::exit_domain(transition) };
-                }
-                crate::exit_domain_scope(previous);
-                drop(preempt);
-                (Self::enter(domain), FrameCloseDecision::BackendCannotClose)
-            }
+        (
+            Self {
+                previous: Some(previous),
+                saved: None,
+                transition,
+                trap_stacks: Some(trap_stacks),
+                closes: Some(domain),
+                #[cfg(target_arch = "aarch64")]
+                tco,
+                _preempt: preempt,
+                _not_send: core::marker::PhantomData,
+            },
+            FrameCloseDecision::Close,
+        )
+    }
+
+    /// Run `body` with FRAME closed, if [`enter_gated`](Self::enter_gated)
+    /// decided so, else with the rights of the scope as they are.
+    ///
+    /// Only `body` runs closed. A move of a value of more than a few words is a
+    /// call of `memcpy`, whose address the compiler reads from a table in FRAME
+    /// memory, and which picks its way by statics of FRAME. So the scope, its
+    /// captures and its outcome are moved with FRAME open, and `body` returns
+    /// something small.
+    ///
+    /// A fault that ends `body` early leaves the rights to the fault guard, which
+    /// has put back those of the transition.
+    #[inline(always)]
+    pub fn run_closed<R>(&self, body: impl FnOnce() -> R) -> R {
+        const { assert!(core::mem::size_of::<R>() <= 64) };
+        // `body` is called in one place, as inline assembly in it may have labels.
+        #[cfg(target_arch = "x86_64")]
+        let saved = self.closes.map(|domain| {
+            // SAFETY: PKS is live (`can_close_frame`), the stack and the trap
+            // stacks are keyed to `domain`, the CPU is pinned, and the caller of
+            // `enter_gated` vouched for what runs here.
+            unsafe { narf_arch::x86_64::pks::enter_domain_only(domain.raw()) }
+        });
+        #[cfg(not(target_arch = "x86_64"))]
+        debug_assert!(self.closes.is_none(), "only PKS closes FRAME");
+        let out = body();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(saved) = saved {
+            // SAFETY: the matching entry is above, on this CPU. Which backend is
+            // active is a static of FRAME, so this goes to the register directly.
+            unsafe { narf_arch::x86_64::pks::exit_domain(saved) };
         }
+        out
     }
 }
 
@@ -370,7 +400,7 @@ impl BuiltinDomainScope {
 #[derive(Debug)]
 #[must_use = "the declared domain scope ends when the guard is dropped"]
 pub struct StackfulDomainScope {
-    previous: Option<u8>,
+    previous: Option<narf_arch::AllocRouting>,
     saved: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
     #[cfg(target_arch = "aarch64")]
     tco: Option<bool>,
@@ -388,7 +418,8 @@ impl StackfulDomainScope {
     /// ([`NestedDomainScope`]). Unlike the declared entry this is
     /// not forced: already reporting `domain` means its rights
     /// are live (the declared poll scope, or an outer crossing),
-    /// so nesting is the no-op. FRAME is a real crossing here,
+    /// so nesting only sets the caller's shared-allocation windows
+    /// aside. FRAME is a real crossing here,
     /// not a no-op: a declared task's bind/registration phase and
     /// the orderly-shutdown crossing run FRAME-only, allocating
     /// shared/FRAME objects that escape, with the declared
@@ -396,7 +427,7 @@ impl StackfulDomainScope {
     fn enter_nested(domain: DomainId) -> Self {
         if narf_arch::current_domain_byte() == domain.raw() {
             return Self {
-                previous: None,
+                previous: Some(narf_arch::enter_domain_scope(domain.raw())),
                 saved: None,
                 #[cfg(target_arch = "aarch64")]
                 tco: None,
@@ -516,8 +547,9 @@ impl Drop for StackfulDomainScope {
 /// (the AML `park` path is stackful-only), and the pin is the
 /// correctness-first price, stated at the call sites.
 ///
-/// Nesting the domain already reported is the no-op (its rights
-/// are live); FRAME is a real narrowing to FRAME-only, not the
+/// Nesting the domain already reported changes no rights (they
+/// are live) and sets the caller's shared-allocation windows
+/// aside; FRAME is a real narrowing to FRAME-only, not the
 /// [`BuiltinDomainScope::enter`] no-op, so a declared task can
 /// run an escaping-allocation phase in FRAME and return to its
 /// declared rights on drop. Dropping restores the displaced
@@ -598,6 +630,120 @@ impl StackfulNestedScope {
     }
 }
 
+/// Rights and allocation routing of the kernel itself, for work that a waiter
+/// runs but that is not the waiter's: timers, pumps, other tasks.
+///
+/// A wait can happen in any domain scope and inside any shared-allocation
+/// window. A timer of another driver would fault on its own memory under the
+/// waiter's rights, and what it allocates would be the waiter's. This is what
+/// the executor's idle loop runs such work with; what a scope inside needs
+/// more, it enters itself. The waiter's state is back when the guard drops.
+///
+/// No preemption pin: where the waiter can be preempted it has a stack of its
+/// own, and both halves of the state travel with it.
+#[derive(Debug)]
+#[must_use = "the waiter's rights are restored when the guard is dropped"]
+pub struct KernelWorkScope {
+    /// The waiter's rights, when they were not the kernel's already.
+    saved: Option<narf_memory::DomainSavedState>,
+    /// Dropped after the rights are back.
+    _routing: narf_arch::NeutralRouting,
+}
+
+impl KernelWorkScope {
+    pub fn enter() -> Self {
+        let routing = narf_arch::NeutralRouting::enter();
+        let waiter = narf_memory::save_domain_state();
+        let kernel = narf_memory::DomainSavedState::neutral().on_this_stack();
+        let saved = (!kernel.same_rights(&waiter)).then(|| {
+            narf_memory::restore_domain_state(&kernel);
+            waiter
+        });
+        Self {
+            saved,
+            _routing: routing,
+        }
+    }
+}
+
+impl Drop for KernelWorkScope {
+    fn drop(&mut self) {
+        if let Some(waiter) = &self.saved {
+            narf_memory::restore_domain_state(waiter);
+        }
+    }
+}
+
+/// Run `work`, which is not the caller's, from the caller's wait: timers,
+/// pumps, a round of the executor. Returns whether it ran.
+///
+/// Not with a spin lock held or in an interrupt. The work may want that very
+/// lock, and the CPU would wait for itself; Linux takes no timer or softirq
+/// while `spin_lock_irqsave` or a hard interrupt is on the CPU either. There
+/// the wait only answers what another CPU is waiting for (TLB shootdowns,
+/// `membarrier`, cross-CPU calls), and the work runs once the lock is free.
+/// Masked interrupts alone do not say that a lock is held: aarch64 runs system
+/// calls that way, and so does early boot.
+pub fn run_kernel_work(work: impl FnOnce()) -> bool {
+    if !narf_lib::context::may_sleep() {
+        narf_lib::sync::service_masked_spin();
+        return false;
+    }
+    let _scope = KernelWorkScope::enter();
+    work();
+    true
+}
+
+/// The shared-allocation windows that a future holds open at an `.await`:
+/// those of the guards it keeps, such as a `SharedMutexGuard`.
+///
+/// A domain scope sets the windows of the code around it aside and ends with
+/// the poll. Whoever enters one per poll keeps the windows of the code inside
+/// it here, or the next poll would allocate under the guard from the domain's
+/// own memory. [`resume`](Self::resume) them after the scope is entered; the
+/// guard takes them off again and must drop before the scope does.
+#[derive(Debug, Default)]
+pub struct CarriedWindows(core::sync::atomic::AtomicU8);
+
+impl CarriedWindows {
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU8::new(0))
+    }
+
+    /// Open the carried windows until the guard drops, on top of those that
+    /// are open already (a FRAME scope sets none aside).
+    pub fn resume(&self) -> ResumedWindows<'_> {
+        use core::sync::atomic::Ordering;
+        let around = narf_arch::current_routing().windows();
+        let carried = self.0.load(Ordering::Relaxed);
+        if carried != 0 {
+            narf_arch::replace_shared_alloc_windows(around.saturating_add(carried));
+        }
+        ResumedWindows {
+            carried: self,
+            around,
+        }
+    }
+}
+
+/// See [`CarriedWindows::resume`].
+#[derive(Debug)]
+#[must_use = "the windows are taken off when the guard is dropped"]
+pub struct ResumedWindows<'a> {
+    carried: &'a CarriedWindows,
+    around: u8,
+}
+
+impl Drop for ResumedWindows<'_> {
+    fn drop(&mut self) {
+        use core::sync::atomic::Ordering;
+        let inside = narf_arch::replace_shared_alloc_windows(self.around);
+        self.carried
+            .0
+            .store(inside.saturating_sub(self.around), Ordering::Relaxed);
+    }
+}
+
 /// A built-in task future that runs inside a declared domain
 /// (#4011 S4): the task counterpart of a workqueue work declaring
 /// its domain with `new_in_domain`. The scope is entered around
@@ -613,26 +759,41 @@ impl StackfulNestedScope {
 /// sleeping inside a poll while the scope pins preemption — a
 /// poll that awaits is fine, the scope ends at `Pending`.
 ///
-/// Not for stackful tasks: a stackful poll switches stacks and
-/// may sleep or be preempted inside the switch, while this guard
-/// and its per-CPU preemption pin live on the executor's stack.
+/// Not a stackful task's own declaration: a stackful poll switches
+/// stacks and may sleep or be preempted inside the switch, while a
+/// scope around it would live on the executor's stack.
 /// Stackful work declares its domain with
 /// `spawn_stackful_in_domain` / `StackfulOptions::declared_domain`,
 /// which enters [`StackfulDomainScope`] on the task's own stack
 /// around each poll. `StackfulOptions::domain` alone still only
 /// stamps the reported domain (the `USERSPACE_K` user-task case).
+/// A stackful task may await a `DomainTask`, though: the scope is
+/// then entered on that task's stack ([`NestedDomainScope`]), with
+/// no preemption pin.
+///
+/// The future is dropped inside `domain` as well. What it captured before the
+/// spawn, a future it was boxed as, and all that a cancelled task still
+/// holds are the domain's memory, while the executor drops a finished task
+/// under its own rights.
 #[derive(Debug)]
 pub struct DomainTask<F> {
     domain: DomainId,
-    inner: Pin<narf_lib::tcb_arena::TcbBox<F>>,
+    windows: CarriedWindows,
+    inner: Pin<narf_lib::tcb_arena::TcbBox<DropInDomain<F>>>,
 }
 
 impl<F> DomainTask<F> {
     /// Wrap `f` to run each poll inside `domain`. `FRAME` is a
     /// no-op scope, so an undeclared task runs exactly as before.
+    ///
+    /// Code of another domain that has to await a future of `domain`
+    /// awaits it through this too, a stackful task included: the scope is
+    /// per poll, and the output comes back by value.
     pub fn new(f: F, domain: DomainId) -> Self {
+        let f = DropInDomain::new(f, domain);
         Self {
             domain,
+            windows: CarriedWindows::new(),
             // SAFETY: the arena box never moves its payload.
             inner: unsafe { Pin::new_unchecked(narf_lib::tcb_arena::TcbBox::new(f)) },
         }
@@ -644,16 +805,114 @@ impl<F> DomainTask<F> {
     }
 }
 
-impl<F: Future<Output = ()>> Future for DomainTask<F> {
-    type Output = ();
+impl<F: Future> Future for DomainTask<F> {
+    type Output = F::Output;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let _scope = BuiltinDomainScope::enter(self.domain);
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         // SAFETY: `inner` is never moved out of the pinned
         // `DomainTask`; projecting the pin to it is the
         // standard structural pinning of the future field.
-        let inner = unsafe { self.as_mut().get_unchecked_mut() }.inner.as_mut();
-        inner.poll(cx)
+        let this = unsafe { self.get_unchecked_mut() };
+        let _scope = declared_scope(this.domain);
+        let _windows = this.windows.resume();
+        this.inner.as_mut().poll(cx)
+    }
+}
+
+/// End in `domain` what the last user of an object has let go of: the requests
+/// of a closed file that a device still works on, a driver whose callback still
+/// runs. For a `Drop` or a removal that has to wait. Returns whether `work` is
+/// over.
+///
+/// It is if the caller may sleep, as a system call and the exit of a process
+/// may: the caller waits, so that nothing of the object is in use when it goes
+/// on, as after `->release` in Linux. Whoever cannot give up the CPU (a poll on
+/// the executor's stack, the holder of a spin lock or of a
+/// [`DeviceLock`](crate::device_lock::DeviceLock), an interrupt) leaves `work` to
+/// a task of `domain`, as `fput` in Linux leaves a file to `delayed_fput`
+/// (`fs/file_table.c`). So `work` owns all that it uses.
+///
+/// Other tasks run while the caller waits, on its CPU too, and `work` may wait for
+/// one of them, but not for something that the caller holds.
+pub fn finish_release<F>(work: F, domain: DomainId) -> bool
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if !release_waits() {
+        crate::spawn_in_domain(work, domain);
+        return false;
+    }
+    let _scope = declared_scope(domain);
+    crate::block_on_any(work);
+    true
+}
+
+/// Whether [`finish_release`] would wait here: the caller has a stack of its
+/// own and may give up the CPU.
+pub fn release_waits() -> bool {
+    crate::stackful::current_stackful_stack_top() != 0
+        && crate::device_lock::may_run_others()
+        && narf_lib::context::may_sleep()
+}
+
+/// The scope of one poll, or of the drop, of a declared future. `FRAME`
+/// opens none. On a stackful task, which may await a [`DomainTask`], a poll
+/// can sleep, so the scope must be the kind that holds no preemption pin.
+fn declared_scope(domain: DomainId) -> Option<NestedDomainScope> {
+    (domain != DomainId::FRAME).then(|| NestedDomainScope::enter(domain))
+}
+
+/// A future dropped inside `domain`, for the reason that [`DomainTask`]
+/// gives; its polls are the holder's to scope. A stackful task that declares
+/// a domain is one: [`StackfulDomainScope`] covers its polls, and its memory
+/// goes back through RCU, in whatever domain the grace period ends.
+pub(crate) struct DropInDomain<F> {
+    future: core::mem::ManuallyDrop<F>,
+    domain: DomainId,
+}
+
+impl<F> DropInDomain<F> {
+    #[inline]
+    pub(crate) fn new(future: F, domain: DomainId) -> Self {
+        Self {
+            future: core::mem::ManuallyDrop::new(future),
+            domain,
+        }
+    }
+
+    /// The future back, before it was ever polled.
+    pub(crate) fn into_inner(self) -> F {
+        let mut this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so the future is
+        // moved out once.
+        unsafe { core::mem::ManuallyDrop::take(&mut this.future) }
+    }
+}
+
+impl<F: Future> Future for DropInDomain<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: `future` is structurally pinned: it is moved only by
+        // `into_inner`, which takes an unpinned `Self`, and dropped in place.
+        let future = unsafe { self.map_unchecked_mut(|this| &mut *this.future) };
+        future.poll(cx)
+    }
+}
+
+impl<F> core::fmt::Debug for DropInDomain<F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DropInDomain")
+            .field("domain", &self.domain)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F> Drop for DropInDomain<F> {
+    fn drop(&mut self) {
+        let _scope = declared_scope(self.domain);
+        // SAFETY: dropped once, here; `into_inner` forgets `self`.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.future) };
     }
 }
 
@@ -683,6 +942,18 @@ fn current_stack_keyed_to(domain: DomainId) -> bool {
     }
 }
 
+/// Whether the live backend can deny FRAME: only the protection keys of PKS can.
+fn can_close_frame() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        narf_arch::x86_64::pks::is_active()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 impl Drop for BuiltinDomainScope {
     fn drop(&mut self) {
         use narf_arch::DomainPrimitive;
@@ -694,7 +965,7 @@ impl Drop for BuiltinDomainScope {
             unsafe { narf_arch::Domain::exit_domain(saved) };
         }
         if let Some((saved_tops, swapped_tops)) = self.trap_stacks {
-            // Still under the transition rights restored above
+            // Still under the transition rights of the entry
             // (FRAME+TCB+domain+stack): a trap in this window lands
             // on either the domain or the displaced trap stacks,
             // both of which those rights allow. Restoring the outer
@@ -934,6 +1205,146 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/domain", smoke_domain_task_enters_per_poll);
+
+    /// What a declared task captured, or still holds when it is cancelled,
+    /// is dropped inside its domain by both kinds of task, and a future of
+    /// another domain gives its output back by value.
+    fn smoke_domain_task_drops_in_its_domain() -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use core::task::{Context, Poll};
+
+        struct Recorder(Arc<AtomicU64>);
+        impl Drop for Recorder {
+            fn drop(&mut self) {
+                self.0.store(
+                    u64::from(narf_arch::current_domain_byte()),
+                    Ordering::Release,
+                );
+            }
+        }
+        let expected = u64::from(DomainId::DRIVER_2.raw());
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        let held = Recorder(seen.clone());
+        let mut parked = alloc::boxed::Box::pin(DomainTask::new(
+            async move {
+                let _held = held;
+                core::future::pending::<()>().await;
+            },
+            DomainId::DRIVER_2,
+        ));
+        if parked.as_mut().poll(&mut cx) != Poll::Pending {
+            return TestResult::Fail("the task did not park");
+        }
+        drop(parked);
+        if seen.load(Ordering::Acquire) != expected {
+            return TestResult::Fail("a cancelled task was dropped outside its domain");
+        }
+
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        drop(DropInDomain::new(
+            Recorder(seen.clone()),
+            DomainId::DRIVER_2,
+        ));
+        if seen.load(Ordering::Acquire) != expected {
+            return TestResult::Fail("a stackful task's future was dropped outside its domain");
+        }
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        drop(DropInDomain::new(Recorder(seen.clone()), DomainId::DRIVER_2).into_inner());
+        if seen.load(Ordering::Acquire) != u64::from(DomainId::FRAME.raw()) {
+            return TestResult::Fail("a future taken back was not the caller's");
+        }
+
+        let mut answer = alloc::boxed::Box::pin(DomainTask::new(
+            async { narf_arch::current_domain_byte() },
+            DomainId::DRIVER_2,
+        ));
+        if answer.as_mut().poll(&mut cx) != Poll::Ready(DomainId::DRIVER_2.raw()) {
+            return TestResult::Fail("the output of a domain's future did not come back");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("a drop left its scope open");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/domain", smoke_domain_task_drops_in_its_domain);
+
+    /// The end of an object is over when a task that may sleep goes on, and is
+    /// left to a task of the domain by one that keeps its CPU. Either way it
+    /// runs, and what it holds is dropped, in the domain.
+    fn smoke_release_waits_where_it_may() -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        /// Reports the domain that it is dropped in.
+        struct Held(Arc<AtomicU64>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let here = 1 << narf_arch::current_domain_byte();
+                self.0.fetch_or(here, Ordering::AcqRel);
+            }
+        }
+        fn work(ended: &Arc<AtomicU64>) -> impl Future<Output = ()> + Send + 'static {
+            let held = Held(ended.clone());
+            async move {
+                let _held = held;
+                narf_time::sleep_ms(2).await;
+            }
+        }
+        const FAULT: u64 = 1 << 32;
+        const WAITED: u64 = 1 << 33;
+        const DONE: u64 = 1 << 34;
+
+        let kept = Arc::new(AtomicU64::new(0));
+        let slept = Arc::new(AtomicU64::new(0));
+        let state = Arc::new(AtomicU64::new(0));
+        let (in_task, in_task_kept, in_task_slept) = (state.clone(), kept.clone(), slept.clone());
+        crate::spawn_stackful_with_spec(
+            async move {
+                let outside = narf_arch::current_domain_byte();
+                let left = {
+                    let _cpu = crate::preempt_disable();
+                    finish_release(work(&in_task_kept), DomainId::DRIVER_3)
+                };
+                let waited = finish_release(work(&in_task_slept), DomainId::DRIVER_3);
+                let ended = in_task_slept.load(Ordering::Acquire) != 0;
+                let mut end = DONE;
+                if waited && ended {
+                    end |= WAITED;
+                }
+                if left || narf_arch::current_domain_byte() != outside {
+                    end |= FAULT;
+                }
+                in_task.store(end, Ordering::Release);
+            },
+            crate::TaskSpec::kernel_any(),
+            crate::StackfulOptions::default(),
+        );
+        let end = narf_time::monotonic_ns() + 2_000_000_000;
+        let over = || {
+            state.load(Ordering::Acquire) != 0
+                && kept.load(Ordering::Acquire) != 0
+                && slept.load(Ordering::Acquire) != 0
+        };
+        while !over() && narf_time::monotonic_ns() < end {
+            let _ = crate::poll_one_round();
+            core::hint::spin_loop();
+        }
+        let in_domain = 1 << DomainId::DRIVER_3.raw();
+        if kept.load(Ordering::Acquire) != in_domain || slept.load(Ordering::Acquire) != in_domain {
+            return TestResult::Fail("a release did not end in its domain");
+        }
+        match state.load(Ordering::Acquire) {
+            end if end == DONE | WAITED => TestResult::Pass,
+            0 => TestResult::Fail("the task did not finish"),
+            end if end & WAITED == 0 => TestResult::Fail("a task that may sleep did not wait"),
+            _ => TestResult::Fail("a task that keeps its CPU waited, or lost its domain"),
+        }
+    }
+    kernel_test_in!("scheduler/domain", smoke_release_waits_where_it_may);
+
     /// Even a gate record claiming every prerequisite cannot close
     /// FRAME on a stack that is not keyed to the domain: the gated
     /// entry verifies the executing stack itself (and then the
@@ -987,6 +1398,202 @@ mod tests {
     ) -> narf_time::hrtimer::HrtimerRestart {
         narf_time::hrtimer::HrtimerRestart::NoRestart
     }
+
+    /// A scope opened inside a shared-allocation window allocates from its
+    /// own domain, also when that is the domain around the window; a window
+    /// opened inside the scope is shared again; and each end puts back what
+    /// was there.
+    fn smoke_scope_and_shared_window_nest() -> TestResult {
+        use narf_arch::{current_routing, AllocRouting};
+        use narf_lib::sync::with_shared_alloc;
+
+        if current_routing() != AllocRouting::NEUTRAL {
+            return TestResult::Fail("not in FRAME before the scopes");
+        }
+        let at = |domain: DomainId, windows| {
+            current_routing() == AllocRouting::new(domain.raw(), windows)
+        };
+        let _outer = BuiltinDomainScope::enter(DomainId::DRIVER_1);
+        let nested = with_shared_alloc(|| {
+            let window = at(DomainId::DRIVER_1, 1);
+            let scoped = [DomainId::DRIVER_2, DomainId::DRIVER_1]
+                .into_iter()
+                .all(|domain| {
+                    let _scope = NestedDomainScope::enter(domain);
+                    at(domain, 0)
+                        && narf_lib::assert::current_domain() == domain
+                        && with_shared_alloc(|| {
+                            at(domain, 1) && narf_lib::assert::current_domain() == DomainId::FRAME
+                        })
+                        && at(domain, 0)
+                });
+            let builtin = {
+                let _scope = BuiltinDomainScope::enter(DomainId::DRIVER_1);
+                at(DomainId::DRIVER_1, 0)
+            };
+            // FRAME code opens no scope, and stays in the window.
+            let frame = {
+                let _scope = BuiltinDomainScope::enter(DomainId::FRAME);
+                at(DomainId::DRIVER_1, 1)
+            };
+            window && scoped && builtin && frame && at(DomainId::DRIVER_1, 1)
+        });
+        if !nested {
+            return TestResult::Fail("a scope inside a shared window kept the window");
+        }
+        if !at(DomainId::DRIVER_1, 0) {
+            return TestResult::Fail("the window did not end with its closure");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/domain", smoke_scope_and_shared_window_nest);
+
+    /// A shared guard held across an `.await` keeps its window for the next
+    /// poll of a declared task, and neither the executor nor a task polled in
+    /// between has it.
+    fn smoke_domain_task_carries_its_shared_window() -> TestResult {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use narf_arch::{current_routing, AllocRouting};
+        use narf_lib::mutex::SharedMutex;
+
+        static LOCK: SharedMutex<u32> = SharedMutex::new(0);
+        static STEP: AtomicU32 = AtomicU32::new(0);
+        STEP.store(0, Ordering::Release);
+        fn note(step: u32, windows: u8) {
+            if current_routing() == AllocRouting::new(DomainId::DRIVER_2.raw(), windows) {
+                let _ = STEP.compare_exchange(step, step + 1, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        let mut task = core::pin::pin!(DomainTask::new(
+            async {
+                let guard = LOCK.lock().await;
+                note(0, 1);
+                crate::yield_now().await;
+                note(1, 1);
+                drop(guard);
+                note(2, 0);
+                crate::yield_now().await;
+                note(3, 0);
+            },
+            DomainId::DRIVER_2,
+        ));
+        let mut polls = 0;
+        // The poller has a window of its own open, which the task never sees.
+        let kept = narf_lib::sync::with_shared_alloc(|| loop {
+            polls += 1;
+            let done = task.as_mut().poll(&mut cx).is_ready();
+            if current_routing() != AllocRouting::new(DomainId::FRAME.raw(), 1) {
+                break false;
+            }
+            if done || polls > 8 {
+                break true;
+            }
+        });
+        if !kept {
+            return TestResult::Fail("a declared task left its routing with the poller");
+        }
+        match STEP.load(Ordering::Acquire) {
+            4 if polls == 3 => TestResult::Pass,
+            0 => TestResult::Fail("a shared guard opened no window in a declared task"),
+            1 => TestResult::Fail("a shared guard lost its window across an await"),
+            2 => TestResult::Fail("dropping a guard after an await left its window open"),
+            _ => TestResult::Fail("the task did not run as written"),
+        }
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_domain_task_carries_its_shared_window
+    );
+
+    /// What a waiter runs for others runs as the kernel, in none of the
+    /// waiter's scopes and windows, and a task first polled there does not
+    /// keep the waiter's rights.
+    fn smoke_waiter_runs_foreign_work_as_the_kernel() -> TestResult {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use narf_arch::{current_routing, AllocRouting};
+        use narf_memory::{save_domain_state, DomainSavedState};
+
+        fn as_the_kernel() -> bool {
+            let kernel = DomainSavedState::neutral().on_this_stack();
+            current_routing() == AllocRouting::NEUTRAL && save_domain_state().same_rights(&kernel)
+        }
+        const RAN: u32 = 1;
+        const FOREIGN: u32 = 2;
+        static PUMP: AtomicU32 = AtomicU32::new(0);
+        static TASK: AtomicU32 = AtomicU32::new(0);
+        /// Every CPU's idle loop runs the pumps; only this one's count.
+        static HERE: AtomicU32 = AtomicU32::new(u32::MAX);
+        let cpu = narf_lib::percpu::current_cpu() as u32;
+        fn verdict() -> u32 {
+            RAN | if as_the_kernel() { 0 } else { FOREIGN }
+        }
+        fn pump() {
+            if HERE.load(Ordering::Acquire) == narf_lib::percpu::current_cpu() as u32 {
+                PUMP.fetch_or(verdict(), Ordering::AcqRel);
+            }
+        }
+        static REGISTERED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if !REGISTERED.swap(true, Ordering::AcqRel) {
+            crate::sleep_pumps::register(pump);
+        }
+
+        HERE.store(cpu, Ordering::Release);
+        crate::__reset_queues_for_test();
+        TASK.store(0, Ordering::Release);
+        crate::spawn_with_spec(
+            async { TASK.store(verdict(), Ordering::Release) },
+            crate::TaskSpec {
+                affinity: crate::affinity::Affinity::pinned(crate::affinity::CpuId(cpu)),
+                ..crate::TaskSpec::unthrottled()
+            },
+        );
+        let after = {
+            let _waiter = BuiltinDomainScope::enter(DomainId::DRIVER_1);
+            let rights = save_domain_state();
+            narf_lib::sync::with_shared_alloc(|| {
+                PUMP.store(0, Ordering::Release);
+                crate::sleep_pumps::run();
+                crate::poll_one_round_nested();
+                current_routing() == AllocRouting::new(DomainId::DRIVER_1.raw(), 1)
+                    && save_domain_state().same_rights(&rights)
+            })
+        };
+        crate::__reset_queues_for_test();
+        let pumped = PUMP.load(Ordering::Acquire);
+        let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+        PUMP.store(0, Ordering::Release);
+        {
+            let _held = lock.lock();
+            crate::sleep_pumps::run();
+            let _ = crate::responsive_spin_until(|| false, narf_time::Deadline::after_ns(100_000));
+            if crate::poll_one_round_nested() != 0 {
+                return TestResult::Fail("a lock holder's wait polled a task");
+            }
+        }
+        let locked = PUMP.load(Ordering::Acquire);
+        HERE.store(u32::MAX, Ordering::Release);
+
+        if !after {
+            return TestResult::Fail("a waiter did not get its rights and routing back");
+        }
+        if pumped != RAN {
+            return TestResult::Fail("a pump ran in its waiter's domain");
+        }
+        if TASK.load(Ordering::Acquire) != RAN {
+            return TestResult::Fail("a task started with the rights of a waiter");
+        }
+        if locked != 0 {
+            return TestResult::Fail("a lock holder's wait ran a pump");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/domain",
+        smoke_waiter_runs_foreign_work_as_the_kernel
+    );
 
     /// Kernel-global objects prepared inside one domain scope must
     /// be lockable from a foreign domain: per-CPU timer/hrtimer

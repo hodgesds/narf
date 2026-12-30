@@ -11,11 +11,7 @@ use super::{
     runtime::Hardware,
 };
 use crate::firmware_asset::Asset;
-use alloc::{
-    boxed::Box,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     future::{poll_fn, Future},
     pin::{pin, Pin},
@@ -24,6 +20,8 @@ use core::{
 };
 use narf_capabilities::{Cap, Grant};
 use narf_ipc::{Consumer, Producer};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
@@ -235,7 +233,7 @@ struct Completion {
 type Reply = Arc<IrqSafeSpinLock<Completion>>;
 
 pub(super) struct Device {
-    me: Weak<Self>,
+    me: TcbWeak<Self>,
     state: Mutex<State>,
     control: Mutex<Option<Work>>,
     radio_control: Arc<narf_wireless::ap_control::ExclusiveControl>,
@@ -451,7 +449,7 @@ impl Device {
         // Boxed: never carried by value through the boot chain.
         hardware: Box<Hardware>,
         firmware: Asset,
-    ) -> Result<Arc<Self>, &'static str> {
+    ) -> Result<TcbArc<Self>, &'static str> {
         let mut owner = Owner::new_boxed(hardware, &firmware.bytes)?;
         let boot = owner.station_source(firmware.cap, false);
         {
@@ -470,7 +468,7 @@ impl Device {
         mut owner: Box<Owner>,
         source: Source,
         environment: Environment,
-    ) -> Result<Arc<Self>, &'static str> {
+    ) -> Result<TcbArc<Self>, &'static str> {
         if owner.phase() != Phase::Configured || owner.station_failed() {
             return Err("MVM native configured owner missing");
         }
@@ -506,7 +504,7 @@ impl Device {
         let time_sync = Self::time_sync_host(&owner);
         let stopping = Arc::new(AtomicBool::new(false));
         owner.bind_station_stop(stopping.clone());
-        Ok(Arc::new_cyclic(|me| Self {
+        Ok(TcbArc::new_cyclic(|me| Self {
             me: me.clone(),
             state: Mutex::new(State {
                 owner: Some(owner),
@@ -1822,14 +1820,14 @@ impl Device {
             }
         }
     }
-    pub(super) fn start_pumps(self: &Arc<Self>) -> Result<(), &'static str> {
+    pub(super) fn start_pumps(self: &TcbArc<Self>) -> Result<(), &'static str> {
         let authority = narf_net::trusted_net_authority()
             .and_then(|c| c.derive().ok())
             .ok_or("MVM network authority unavailable")?;
         self.publish(&authority, true)
     }
     fn publish(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         authority: &Cap<narf_net::NetIface, Grant>,
         worker: bool,
     ) -> Result<(), &'static str> {
@@ -1860,6 +1858,7 @@ impl Device {
             *active = Some(self.clone());
             drop(state);
             drop(active);
+            let _setup = narf_net::iface::DriverSetup::begin();
             narf_net::iface::register(self.name(), self.mac, send_frame);
             super::mei::set_netdev(self.mac, send_frame);
             narf_net::iface::set_link_metadata(self.name(), false, None, None);
@@ -1877,9 +1876,9 @@ impl Device {
         if worker {
             narf_power::system_pm::register_async_system_pm(
                 "iwlwifi-mvm",
-                Arc::new(SystemPm(self.clone())),
+                TcbArc::new(SystemPm(self.clone())),
             );
-            super::ptp::register(&(self.clone() as Arc<dyn super::ptp::Gp2>));
+            super::ptp::register(&(self.clone() as TcbArc<dyn super::ptp::Gp2>));
             let device = self.clone();
             let pump = async move {
                 device.pump().await;
@@ -1898,7 +1897,7 @@ impl Device {
         }
         Ok(())
     }
-    async fn pump(self: Arc<Self>) {
+    async fn pump(self: TcbArc<Self>) {
         loop {
             let mut activity = super::iwl_msix::Activity::new(
                 self.irq,
@@ -1983,7 +1982,7 @@ impl WirelessNetIface for Device {
         name: &str,
         mode: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         // iwlwifi's interface limits never pair a monitor with another vif.
         if self.current_iftype() == super::monitor_wire::IFTYPE {
             return Err(WirelessError::Busy);
@@ -2873,7 +2872,7 @@ impl WirelessNetIface for Device {
         self.source.invoke(|| Ok(())).map_err(error)
     }
 }
-struct Registered(Arc<Device>);
+struct Registered(TcbArc<Device>);
 /// Interrupt-driven half of Linux `iwl_pci_suspend`/`iwl_pci_resume`
 /// (`mvm/d3.c` without WoWLAN): it needs the scheduler and device
 /// interrupts, so it runs in the asynchronous system-PM phase rather than
@@ -2892,7 +2891,7 @@ impl super::ptp::Gp2 for Device {
     }
 }
 
-struct SystemPm(Arc<Device>);
+struct SystemPm(TcbArc<Device>);
 fn pm_error(error: &'static str) -> narf_power::device_pm::DevicePmError {
     if error == "MVM control busy" || error == "MVM station is closing" {
         narf_power::device_pm::DevicePmError::Busy
@@ -2973,7 +2972,7 @@ impl Interface for Registered {
         self.0.tx_ring()
     }
 }
-static ACTIVE: IrqSafeSpinLock<Option<Arc<Device>>> = IrqSafeSpinLock::new(None);
+static ACTIVE: IrqSafeSpinLock<Option<TcbArc<Device>>> = IrqSafeSpinLock::new(None);
 fn send_frame(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     ACTIVE.lock().clone().ok_or(())?.enqueue(bytes, meta)
 }

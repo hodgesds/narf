@@ -232,7 +232,8 @@ impl Drop for Controller {
         }
         self.route.take();
         let stopped = Self::reset(self.mmio);
-        if let Some(ring) = self.capture.lock().ring.take() {
+        let ring = self.capture.lock().ring.take();
+        if let Some(ring) = ring {
             if !stopped {
                 core::mem::forget(ring);
             }
@@ -521,7 +522,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     let card = narf_drivers_sound::register_hardware_card_at(
         info,
-        Arc::new(Card(dev.clone())),
+        narf_lib::sync::shared_arc(Card(dev.clone())),
         Some(device.addr),
     );
     *CONTROLLER.lock() = Some((dev.clone(), card));
@@ -620,7 +621,7 @@ mod tests {
             };
             *MODEL.lock() = &mut *fixture.model as *mut Model as usize;
             if !REGISTERED.swap(true, Ordering::AcqRel) {
-                narf_scheduler::sleep_pumps::register_nested_only(pump);
+                narf_scheduler::sleep_pumps::register_device_model(pump);
             }
             // SAFETY: Fixture owns the fake MMIO window; pre-seed the power state before init runs.
             unsafe {

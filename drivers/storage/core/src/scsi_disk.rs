@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::scsi as t10;
 use narf_block::scsi_device::ResetScope;
@@ -39,9 +40,9 @@ use narf_block::{
 use narf_io::sg::Segment;
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_scheduler::device_lock::{give_way, KeepCpu};
 
-use crate::req_gate::{give_way, KeepCpu};
 use crate::scsi_cmd::{
     self as cmd, disposition, BlockLimits, CapacityExt, DataDir, Disposition, Failure, HostStatus,
     Payload, Provisioning, ScsiCmd, ScsiResult, UnitChange,
@@ -855,7 +856,8 @@ impl ScsiDisk {
     fn take_bounce(&self) -> Bounce<'_> {
         loop {
             let cpu = KeepCpu::new();
-            if let Some(b) = self.bounce.lock().pop() {
+            let buffer = self.bounce.lock().pop();
+            if let Some(b) = buffer {
                 return Bounce {
                     disk: self,
                     buf: Some(b),
@@ -1397,10 +1399,10 @@ impl Published {
     fn register(&self) {
         let handle = ScsiBlock::new(Arc::clone(&self.disk));
         self.medium.store(handle.medium, Ordering::Release);
-        let surface: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(handle);
+        let surface: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(handle);
         narf_block::register_block_device_with_identity(
             self.name,
-            Arc::clone(&surface),
+            surface.clone(),
             self.identity.clone(),
         );
         // As Linux: no partitions on optical media.
@@ -1429,7 +1431,7 @@ impl Published {
 }
 
 /// Published units with removable media, for the media monitor.
-static REMOVABLE: IrqSafeSpinLock<Vec<Arc<Published>>> = IrqSafeSpinLock::new(Vec::new());
+static REMOVABLE: SharedRegistryLock<Vec<Arc<Published>>> = SharedRegistryLock::new(Vec::new());
 /// How often each is looked at (udev's default for Linux's poll).
 const MEDIA_POLL_MS: u64 = 2_000;
 

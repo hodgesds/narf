@@ -199,6 +199,7 @@ fn park_inherited_state_for(devices: &[BusDevice]) {
 /// Returns whether a record was removed. The caller has released its
 /// driver first (`crate::pci_remove`).
 pub fn remove_device(addr: BusAddr) -> bool {
+    crate::bar::forget_bars(addr);
     let mut g = REGISTRY.lock();
     let Some(list) = g.as_mut() else {
         return false;
@@ -339,8 +340,11 @@ pub fn devices() -> Vec<BusDevice> {
     // is allocation-backed and Wave-2 will swap this for an RCU-protected
     // reader with no copy. Keeping the signature Vec-by-value lets that
     // rewire be a drop-in change for callers.
-    let g = REGISTRY.lock();
-    g.as_ref().map_or_else(Vec::new, |v| v.as_slice().to_vec())
+    narf_lib::sync::collect_pre_reserved(
+        &REGISTRY,
+        |table| table.as_ref().map_or(&[], |devices| devices.as_slice()),
+        |device| *device,
+    )
 }
 
 /// Snapshot semantics per spec §3.2 — the boot-time-only view. Today

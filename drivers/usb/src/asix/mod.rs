@@ -51,6 +51,7 @@ use crate::control::{
 use crate::device::{BulkToken, USBDevice, UsbError};
 use crate::xhci::{EndpointConfig, EndpointKind, PortSpeed};
 use chip::{AsixError, Bus, Chip, Pipe};
+use narf_lib::tcb_arena::TcbArc;
 use net::{Place, Port};
 
 // ── the way to the device ─────────────────────────────────────────────
@@ -456,7 +457,7 @@ async fn configure(device: &Arc<USBDevice>) -> Result<UsbBus, AsixError> {
 }
 
 /// `usbnet_probe`.
-async fn bind(device: Arc<USBDevice>, place: Place) -> Result<Arc<Port>, AsixError> {
+async fn bind(device: Arc<USBDevice>, place: Place) -> Result<TcbArc<Port>, AsixError> {
     let model =
         hw::model_of(device.vendor_id(), device.product_id()).ok_or(AsixError::Unsupported)?;
     let bus = configure(&device).await?;

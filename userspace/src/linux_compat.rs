@@ -27,6 +27,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat, POLL_IN};
 use narf_lib::mutex::Mutex;
@@ -56,10 +57,10 @@ pub struct SignalFdFile {
 }
 
 impl SignalFdFile {
-    pub fn new(mask: u64, owner: u64) -> Arc<Self> {
+    pub fn new(mask: u64, owner: u64) -> TcbArc<Self> {
         let readiness = Arc::new(narf_lib::readiness::Readiness::new(0));
         crate::io_mux::register_signalfd_cell(owner, &readiness);
-        Arc::new(Self {
+        TcbArc::new(Self {
             mask: AtomicU64::new(mask),
             owner_task: owner,
             readiness,
@@ -313,7 +314,7 @@ impl Drop for WritableMapping {
 /// one page (a Wayland client and the compositor sharing a wl_shm pool), and
 /// an access past the end is SIGBUS.
 pub struct MemFdFile {
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     /// Held by whatever looks at the seals and then changes the file, and by
     /// whoever adds a seal (Linux: `inode_lock`): once a seal is set, no change
     /// that it forbids is still under way.
@@ -359,7 +360,7 @@ impl MemFdFile {
     ///
     /// `shmem_file_setup` gives it S_IRWXUGO, and MFD_NOEXEC_SEAL takes the
     /// execute bits away.
-    pub fn new(flags: u32, name: &str) -> Arc<Self> {
+    pub fn new(flags: u32, name: &str) -> TcbArc<Self> {
         let noexec = flags & MFD_NOEXEC_SEAL != 0;
         Self::with_inode(
             flags,
@@ -367,18 +368,20 @@ impl MemFdFile {
             narf_filesystem::inode_id::shmem_kernel_inode(),
             alloc::format!("memfd:{name}"),
             Some(MemFdXattrs::new(Default::default())),
+            narf_filesystem::memfs::new_shmem_file(),
         )
     }
 
     /// `memfd_secret(2)`: an inode on the `secretmem` kern_mount
     /// (`mm/secretmem.c::secretmem_file_create`).
-    pub fn new_secret() -> Arc<Self> {
+    pub fn new_secret() -> TcbArc<Self> {
         Self::with_inode(
             0,
             Mode::FILE_RW.perms,
             narf_filesystem::inode_id::PseudoFs::SecretMem.new_inode(),
             "secretmem".into(),
             None,
+            narf_filesystem::memfs::new_secret_file(),
         )
     }
 
@@ -388,7 +391,8 @@ impl MemFdFile {
         inode: narf_filesystem::inode_id::InodeId,
         name: alloc::string::String,
         xattrs: Option<MemFdXattrs>,
-    ) -> Arc<Self> {
+        file: TcbArc<dyn FileOps>,
+    ) -> TcbArc<Self> {
         // `memfd_alloc_file`: MFD_NOEXEC_SEAL allows sealing too, and its first
         // seal keeps the execute bits away.
         let noexec = flags & MFD_NOEXEC_SEAL != 0;
@@ -402,8 +406,8 @@ impl MemFdFile {
         } else {
             F_SEAL_SEAL
         };
-        Arc::new(Self {
-            file: narf_filesystem::memfs::new_shmem_file(),
+        TcbArc::new(Self {
+            file,
             change: Mutex::new(()),
             seals: AtomicU32::new(initial_seals),
             writable_mappings: Arc::new(AtomicI32::new(0)),
@@ -659,6 +663,10 @@ impl FileOps for MemFdFile {
 
     fn seek<'a>(&'a self, offset: u64, whence: u32) -> FsFuture<'a, u64> {
         self.file.seek(offset, whence)
+    }
+
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, needed: u64) -> FsFuture<'a, ()> {
+        self.file.read_ahead(offset, len, needed)
     }
 
     fn cachestat_range(&self, first: u64, last: u64) -> Option<narf_filesystem::CacheStat> {

@@ -34,11 +34,13 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{
     FileOps, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_HUP, POLL_IN, POLL_OUT,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::errno::{to_ret as err, *};
 use crate::handlers::{copy_from_user, copy_to_user, current_task_id};
@@ -768,7 +770,7 @@ struct UserNotifResponse {
 
 struct UserNotifState {
     next_id: u64,
-    pending: Vec<UserNotification>,
+    pending: TcbChunks<UserNotification>,
     /// `seccomp_notify_detach`: the last descriptor is closed, and nobody
     /// answers any more.
     closed: bool,
@@ -826,7 +828,7 @@ impl UserNotifListener {
                 // Zero is not a valid notification id. Saturation is harmless
                 // in practice, but preserve non-zero ids even then.
                 next_id: 1,
-                pending: Vec::new(),
+                pending: TcbChunks::new(),
                 closed: false,
                 unused: false,
             }),
@@ -1930,7 +1932,7 @@ fn set_mode_filter(flags: u32, uargs: u64) -> SyscallReturn {
     // leave a task permanently subject to RET_USER_NOTIF with no monitor able
     // to receive the request.  `fd::install` honours RLIMIT_NOFILE.
     let listener_fd = if let Some(listener) = listener.as_ref() {
-        let ops: Arc<dyn FileOps> = Arc::new(UserNotifFile(listener.clone()));
+        let ops: TcbArc<dyn FileOps> = TcbArc::new(UserNotifFile(listener.clone()));
         match crate::fd::install(
             task,
             crate::fd::FdEntry {
@@ -2705,7 +2707,8 @@ mod tests {
         let listener = UserNotifListener::new();
         // The file the supervisor emulates openat(2) with: any FileOps;
         // a second listener is the nearest inert one.
-        let ops: Arc<dyn FileOps> = Arc::new(UserNotifFile(Arc::new(UserNotifListener::new())));
+        let ops: TcbArc<dyn FileOps> =
+            TcbArc::new(UserNotifFile(Arc::new(UserNotifListener::new())));
         let Some(srcfd) = crate::fd::install(
             SUPERVISOR,
             crate::fd::FdEntry {

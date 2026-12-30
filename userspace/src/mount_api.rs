@@ -39,6 +39,7 @@ use narf_filesystem::{
     mnt_flags, FileOps, FsError, FsFuture, FsInstance, MntPropagation, Mode, Stat, SuperActive,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::KernelCharge;
 
 use crate::fd;
 use crate::handlers::{
@@ -47,12 +48,13 @@ use crate::handlers::{
     current_has_locked_children, current_mount_devname_at, current_mount_id_at, current_mount_list,
     current_mount_tree_on_top, current_share_mount_group, current_task_id, fd_path_for_task,
     mount_admin, mount_point_of, path_at_or_under, stat_path_dir_aware, unrevealing_mount_flags,
-    walk_empty_path, walk_path_at, CheckedPath, OpenLink,
+    walk_empty_path, walk_path_at, CheckedPath, ContextNamespaces, OpenLink,
 };
 use crate::syscall::{SyscallReturn, TrapContext};
 
 use crate::errno::to_ret as err;
 use crate::errno::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn ok(v: u64) -> SyscallReturn {
     SyscallReturn::ok(v)
@@ -67,8 +69,8 @@ const FSCONFIG_SET_PATH_EMPTY: u64 = 4;
 const FSCONFIG_SET_FD: u64 = 5;
 const FSCONFIG_CMD_CREATE: u64 = 6;
 const FSCONFIG_CMD_RECONFIGURE: u64 = 7;
-/// Like CMD_CREATE but refuses to reuse an existing superblock. Every NARF
-/// CMD_CREATE builds a fresh instance, so the two behave identically here.
+/// Like CMD_CREATE but refuses to reuse an existing superblock, as one of sysfs
+/// does whose network namespace has a mounted sysfs.
 const FSCONFIG_CMD_CREATE_EXCL: u64 = 8;
 // fsopen / fsmount / open_tree CLOEXEC bits.
 const FSOPEN_CLOEXEC: u64 = 0x0000_0001;
@@ -118,9 +120,9 @@ const PAGE_SIZE: usize = 4096;
 /// A filesystem context under construction (fsopen / fspick).
 struct FsContext {
     fsname: String,
-    created: Option<Arc<dyn FsInstance>>,
+    created: Option<TcbArc<dyn FsInstance>>,
     /// The active reference that `fc->root` is, until the context is closed.
-    active: Option<Arc<SuperActive>>,
+    active: Option<TcbArc<SuperActive>>,
     options: BTreeMap<String, Option<String>>,
     /// `fc->sb_flags` / `fc->sb_flags_mask`: what `vfs_parse_sb_flag` took
     /// out of the parameter stream (`ro`, `rw`, `sync`, ...). They never
@@ -131,6 +133,10 @@ struct FsContext {
     uid: u32,
     gid: u32,
     phase: CtxPhase,
+    /// Keeps the network namespace, as `fc->net_ns` does.
+    made_in: ContextNamespaces,
+    /// `alloc_fs_context` allocates it with GFP_KERNEL_ACCOUNT.
+    _memory: KernelCharge,
 }
 
 /// `enum fs_context_phase` (`include/linux/fs_context.h`), reduced to the
@@ -214,7 +220,7 @@ fn require_mountpoint(path: &str) -> Result<(), i64> {
 /// A detached mount (fsmount / open_tree) awaiting move_mount.
 #[derive(Clone)]
 struct MountObject {
-    fs: Arc<dyn FsInstance>,
+    fs: TcbArc<dyn FsInstance>,
     /// The mounts below the root.
     descendants: alloc::vec::Vec<TreeMount>,
     /// The root mount's `MNT_*` set: what it was cloned or made with, and
@@ -227,7 +233,7 @@ struct MountObject {
     /// mount is a member of its peer group while still detached.
     propagation: MountPropagation,
     /// The root mount's reference on its superblock ([`TreeMount::active`]).
-    active: Option<Arc<SuperActive>>,
+    active: Option<TcbArc<SuperActive>>,
 }
 
 // Detached lookup/clone reference: Linux b90c984d615e8ce2af96f5b1411a962d83fed2ad,
@@ -267,7 +273,7 @@ impl MountObject {
         (self.descendants.iter()).rfind(|mount| path_at_or_under(path, &mount.path))
     }
 
-    fn node_at(&self, path: &str) -> Result<Arc<dyn FsInstance>, i64> {
+    fn node_at(&self, path: &str) -> Result<TcbArc<dyn FsInstance>, i64> {
         let (fs, rel) =
             self.covering(path)
                 .map_or((&self.fs, path.trim_start_matches('/')), |mount| {
@@ -463,14 +469,14 @@ impl MountObject {
 /// `held`, or for a mount that was only walked through ([`CloneFor::Walk`]) and
 /// so holds none itself, that of whoever has the superblock active.
 fn reference_of(
-    held: &Option<Arc<SuperActive>>,
-    fs: &Arc<dyn FsInstance>,
-) -> Option<Arc<SuperActive>> {
+    held: &Option<TcbArc<SuperActive>>,
+    fs: &TcbArc<dyn FsInstance>,
+) -> Option<TcbArc<SuperActive>> {
     held.clone().or_else(|| narf_filesystem::active_of(&**fs))
 }
 
-fn same_reference(a: &Option<Arc<SuperActive>>, b: &Option<Arc<SuperActive>>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+fn same_reference(a: &Option<TcbArc<SuperActive>>, b: &Option<TcbArc<SuperActive>>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if TcbArc::ptr_eq(a, b))
 }
 
 static CONTEXTS: IrqSafeSpinLock<Option<BTreeMap<u64, FsContext>>> = IrqSafeSpinLock::new(None);
@@ -515,7 +521,7 @@ fn set_detached_attr(
     replace: bool,
 ) -> Result<(), i64> {
     let taken = if recursive { usize::MAX } else { 1 };
-    let filesystems = |mount: &MountObject| -> alloc::vec::Vec<Arc<dyn FsInstance>> {
+    let filesystems = |mount: &MountObject| -> alloc::vec::Vec<TcbArc<dyn FsInstance>> {
         core::iter::once(&mount.fs)
             .chain(mount.descendants.iter().map(|mount| &mount.fs))
             .take(taken)
@@ -537,7 +543,7 @@ fn set_detached_attr(
     for fs in &before {
         can_idmap_mount(&attr.idmap, fs, replace)?;
     }
-    let mapped: alloc::vec::Vec<Arc<dyn FsInstance>> = before
+    let mapped: alloc::vec::Vec<TcbArc<dyn FsInstance>> = before
         .iter()
         .filter_map(|fs| idmap_mount(&attr.idmap, fs))
         .collect();
@@ -551,7 +557,7 @@ fn set_detached_attr(
             return Err((EINVAL, mapped));
         };
         let now = filesystems(mount);
-        let same = before.iter().zip(&now).all(|(a, b)| Arc::ptr_eq(a, b));
+        let same = before.iter().zip(&now).all(|(a, b)| TcbArc::ptr_eq(a, b));
         if !mapped.is_empty() && !same {
             // Another request mapped it first.
             return Err((EPERM, mapped));
@@ -566,7 +572,7 @@ fn set_detached_attr(
         }
         let mut mapped = mapped.into_iter();
         let mut replaced = alloc::vec::Vec::with_capacity(now.len());
-        let mut swap = |fs: &mut Arc<dyn FsInstance>| {
+        let mut swap = |fs: &mut TcbArc<dyn FsInstance>| {
             if let Some(mapped) = mapped.next() {
                 replaced.push(core::mem::replace(fs, mapped));
             }
@@ -611,14 +617,14 @@ fn mount_object(file: Option<&dyn FileOps>) -> Option<&MountObjectFile> {
 
 /// Linux fdget: the operation owns a file reference even if another thread
 /// closes the last descriptor while filesystem construction runs unlocked.
-fn context_of(task: u64, fd_no: u32) -> Option<(u64, Arc<dyn FileOps>)> {
+fn context_of(task: u64, fd_no: u32) -> Option<(u64, TcbArc<dyn FileOps>)> {
     fd::with_table(task, |t| {
         let file = &t.get(fd_no)?.ops;
         Some((file.fs_context_id()?, file.clone()))
     })
     .flatten()
 }
-fn mount_of(task: u64, fd_no: u32) -> Option<(u64, Arc<dyn FileOps>)> {
+fn mount_of(task: u64, fd_no: u32) -> Option<(u64, TcbArc<dyn FileOps>)> {
     fd::with_table(task, |t| {
         let file = &t.get(fd_no)?.ops;
         Some((file.mount_object_id()?, file.clone()))
@@ -627,7 +633,7 @@ fn mount_of(task: u64, fd_no: u32) -> Option<(u64, Arc<dyn FileOps>)> {
 }
 
 /// Convenience wrapper for filesystem consumers without mount options.
-pub fn build_fs(fsname: &str) -> Option<Arc<dyn FsInstance>> {
+pub fn build_fs(fsname: &str) -> Option<TcbArc<dyn FsInstance>> {
     build_fs_with_options(fsname, "", 0, 0).ok().flatten()
 }
 
@@ -637,7 +643,7 @@ pub fn build_fs_with_options(
     options: &str,
     uid: u32,
     gid: u32,
-) -> Result<Option<Arc<dyn FsInstance>>, FsError> {
+) -> Result<Option<TcbArc<dyn FsInstance>>, FsError> {
     crate::handlers::mount_types::register_mount_types();
     // `get_fs_type` autoload (#3978): an unregistered explicit
     // type loads its staged `fs-<name>` .ko first; root never
@@ -648,7 +654,8 @@ pub fn build_fs_with_options(
     let Some(fs_type) = narf_filesystem::lookup_fstype(fsname) else {
         return Ok(None);
     };
-    build_fs_from_source(&fs_type, fsname, "", options, uid, gid, false).map(Some)
+    let made_in = ContextNamespaces::of_caller();
+    build_fs_from_source(&fs_type, fsname, "", options, (uid, gid), false, &made_in).map(Some)
 }
 
 fn build_fs_from_source(
@@ -656,26 +663,25 @@ fn build_fs_from_source(
     fsname: &str,
     source: &str,
     options: &str,
-    uid: u32,
-    gid: u32,
+    (uid, gid): (u32, u32),
     read_only: bool,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+    made_in: &ContextNamespaces,
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let source = apply_chroot(source);
-    fs_type
-        .init(&narf_filesystem::MountRequest {
-            fs_type: fsname,
-            source: &source,
-            options,
-            uid,
-            gid,
-            umask: crate::handlers::current_umask() as u16,
-            initial_namespace: crate::handlers::current_mount_namespace().is_none(),
-            read_only,
-        })
-        .inspect(|fs| {
-            let owner = crate::handlers::new_superblock_owner(fs_type);
-            narf_filesystem::super_owner::record(fs, owner);
-        })
+    let request = narf_filesystem::MountRequest {
+        fs_type: fsname,
+        source: &source,
+        options,
+        uid,
+        gid,
+        umask: crate::handlers::current_umask() as u16,
+        initial_namespace: crate::handlers::current_mount_namespace().is_none(),
+        read_only,
+    };
+    fs_type.init_in(&request, &made_in.shown()).inspect(|fs| {
+        let owner = crate::handlers::new_superblock_owner(fs_type, made_in);
+        narf_filesystem::super_owner::record(fs, owner);
+    })
 }
 
 /// Errors from filesystem construction/attachment are independent of the ABI.
@@ -724,20 +730,20 @@ fn context_options(context: &FsContext) -> String {
     rendered
 }
 
+/// "Turning off swap in unprivileged tmpfs mounts unsupported" (`shmem_parse_one`): whether
+/// the caller may give a tmpfs `noswap`.
+pub(crate) fn may_turn_off_swap() -> bool {
+    crate::handlers::capable(crate::handlers::CAP_SYS_ADMIN)
+}
+
 /// The filesystem-specific half of a reconfiguration. The superblock keys
 /// (`ro`, `rw`, `sync`, ...) were already taken out of the stream when they
-/// were set — see [`FsContext::sb_flags`]. `noswap` is tmpfs's own:
-/// `shmem_reconfigure` refuses to switch it ON by reconfiguration ("Cannot
-/// disable swap on remount") but accepts a repeat on a noswap instance.
-/// NARF's tmpfs takes it only at creation, and systemd's credentials fs
-/// repeats it before its read-only reconfigure (`exec-credential.c`), so it
-/// is dropped here. LINUX-GAP: a first-time `noswap` on reconfigure is
-/// accepted rather than refused.
+/// were set — see [`FsContext::sb_flags`].
 fn filesystem_reconfigure_options(context: &FsContext) -> String {
     context
         .options
         .iter()
-        .filter(|(key, _)| key.as_str() != "source" && key.as_str() != "noswap")
+        .filter(|(key, _)| key.as_str() != "source")
         .fold(String::new(), |mut rendered, (key, value)| {
             if !rendered.is_empty() {
                 rendered.push(',');
@@ -779,7 +785,7 @@ fn filesystem_reconfigure_options(context: &FsContext) -> String {
 /// writers), so of the files still open for write only an active swap file
 /// answers -EBUSY.
 pub(crate) fn reconfigure_super(
-    fs: &Arc<dyn FsInstance>,
+    fs: &TcbArc<dyn FsInstance>,
     sb_flags: u64,
     sb_mask: u64,
     fs_options: &str,
@@ -879,7 +885,7 @@ struct MountObjectFile {
     root: IrqSafeSpinLock<MountRoot>,
     /// The mount's reference on its superblock, which the fd (`f_path.mnt`)
     /// keeps when `move_mount` attaches the mount.
-    _active: Option<Arc<SuperActive>>,
+    _active: Option<TcbArc<SuperActive>>,
 }
 
 /// The attached mounts that a [`MountObjectFile`] is open for, by the ids of
@@ -911,8 +917,8 @@ impl MountObjectFile {
 
 #[derive(Clone)]
 enum MountRoot {
-    Directory(Arc<dyn narf_filesystem::DirOps>),
-    File(Arc<dyn FileOps>),
+    Directory(TcbArc<dyn narf_filesystem::DirOps>),
+    File(TcbArc<dyn FileOps>),
 }
 
 impl MountRoot {
@@ -926,7 +932,7 @@ impl MountRoot {
         }
     }
 
-    fn of(fs: &Arc<dyn FsInstance>) -> Self {
+    fn of(fs: &TcbArc<dyn FsInstance>) -> Self {
         fs.root_file()
             .map_or_else(|| Self::Directory(fs.root()), Self::File)
     }
@@ -944,9 +950,9 @@ impl Drop for FsContextFile {
 }
 
 /// What is mounted, if `file` was returned by `fsmount(2)` or `open_tree(2)`.
-pub(crate) fn detached_mount(file: &dyn FileOps) -> Option<Arc<dyn FsInstance>> {
+pub(crate) fn detached_mount(file: &dyn FileOps) -> Option<TcbArc<dyn FsInstance>> {
     let id = file.mount_object_id()?;
-    with_mounts(|mounts| mounts.get(&id).map(|mount| Arc::clone(&mount.fs)))
+    with_mounts(|mounts| mounts.get(&id).map(|mount| TcbArc::clone(&mount.fs)))
 }
 
 impl Drop for MountObjectFile {
@@ -1091,7 +1097,7 @@ impl FileOps for MountObjectFile {
         }
     }
 
-    fn as_dir(&self) -> Option<Arc<dyn narf_filesystem::DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
         match self.root() {
             MountRoot::Directory(dir) => Some(dir),
             MountRoot::File(_) => None,
@@ -1126,7 +1132,7 @@ impl FileOps for MountObjectFile {
     }
 }
 
-fn install_fd(file: Arc<dyn FileOps>, cloexec: bool) -> Option<u32> {
+fn install_fd(file: TcbArc<dyn FileOps>, cloexec: bool) -> Option<u32> {
     // `dentry_open(path, O_PATH, ..)` for a mount: whoever wants to list its
     // root opens that first.
     let status_flags = match file.mount_object_id() {
@@ -1247,7 +1253,7 @@ fn mapping_user_ns(userns_fd: u64) -> Result<MappingUserNs, i64> {
 /// `replace` is `MOUNT_KATTR_IDMAP_REPLACE`: the mount was only just cloned.
 fn can_idmap_mount(
     change: &IdmapChange,
-    fs: &Arc<dyn FsInstance>,
+    fs: &TcbArc<dyn FsInstance>,
     replace: bool,
 ) -> Result<(), i64> {
     match change {
@@ -1280,7 +1286,10 @@ fn can_idmap_mount(
 
 /// `do_idmap_mount`: `fs` as the mount shows it after `change`; `None` when
 /// that is as before.
-fn idmap_mount(change: &IdmapChange, fs: &Arc<dyn FsInstance>) -> Option<Arc<dyn FsInstance>> {
+fn idmap_mount(
+    change: &IdmapChange,
+    fs: &TcbArc<dyn FsInstance>,
+) -> Option<TcbArc<dyn FsInstance>> {
     use narf_filesystem::idmap::IdmappedFs;
     match change {
         IdmapChange::Keep => None,
@@ -1450,10 +1459,20 @@ pub fn sys_fsopen(ctx: &mut dyn TrapContext) {
     if narf_filesystem::lookup_fstype(&fsname).is_none() {
         narf_modules::request_fs_module(&fsname);
     }
-    if narf_filesystem::lookup_fstype(&fsname).is_none() {
+    let Some(fs_type) = narf_filesystem::lookup_fstype(&fsname) else {
         ctx.set_return(err(ENODEV));
         return;
+    };
+    let made_in = ContextNamespaces::of_caller();
+    // `sysfs_init_fs_context`.
+    if !made_in.may_have(&fs_type) {
+        ctx.set_return(err(EPERM));
+        return;
     }
+    let Some(memory) = KernelCharge::current(size_of::<FsContext>() as u64) else {
+        ctx.set_return(err(ENOMEM));
+        return;
+    };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_contexts(|m| {
         m.insert(
@@ -1468,10 +1487,15 @@ pub fn sys_fsopen(ctx: &mut dyn TrapContext) {
                 uid,
                 gid,
                 phase: CtxPhase::CreateParams,
+                made_in,
+                _memory: memory,
             },
         )
     });
-    match install_fd(Arc::new(FsContextFile { id }), a.arg1 & FSOPEN_CLOEXEC != 0) {
+    match install_fd(
+        TcbArc::new(FsContextFile { id }),
+        a.arg1 & FSOPEN_CLOEXEC != 0,
+    ) {
         Some(n) => ctx.set_return(ok(n as u64)),
         None => {
             // `fs/namespace.c` and `fs/fsopen.c` publish these descriptors with
@@ -1610,17 +1634,19 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
             // and leaves the context as it is. It reads the caller's
             // namespaces, so not under the lock either. What it was asked
             // about is what gets built, whatever takes the name meanwhile.
-            // Linux settles the namespaces at `fsopen`; here the constructor
-            // uses the caller's, so those are the ones to ask about.
             crate::handlers::mount_types::register_mount_types();
-            let name = with_contexts(|m| {
+            let opened = with_contexts(|m| {
                 let c = m.get(&id)?;
-                (c.phase == CtxPhase::CreateParams).then(|| c.fsname.clone())
+                (c.phase == CtxPhase::CreateParams).then(|| (c.fsname.clone(), c.made_in.clone()))
             });
-            let fs_type = name.and_then(|name| narf_filesystem::lookup_fstype(&name));
-            if (fs_type.as_ref()).is_some_and(|fs_type| !crate::handlers::mount_capable(fs_type)) {
-                ctx.set_return(err(EPERM));
-                return;
+            let fs_type = opened.and_then(|(name, made_in)| {
+                narf_filesystem::lookup_fstype(&name).map(|fs_type| (fs_type, made_in))
+            });
+            if let Some((fs_type, made_in)) = &fs_type {
+                if !crate::handlers::mount_capable(fs_type, made_in) {
+                    ctx.set_return(err(EPERM));
+                    return;
+                }
             }
             // Claim the context, then release its IRQ-safe lock before the
             // constructor can wait for I/O or consult task namespace state.
@@ -1637,12 +1663,11 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                         .and_then(Clone::clone)
                         .unwrap_or_default(),
                     context_options(c),
-                    c.uid,
-                    c.gid,
+                    (c.uid, c.gid),
                     c.sb_flags & narf_filesystem::sb_flags::RDONLY != 0,
                 )))
             });
-            let (name, source, options, uid, gid, read_only) = match inputs {
+            let (name, source, options, ids, read_only) = match inputs {
                 Some(Ok(inputs)) => inputs,
                 Some(Err(())) => {
                     ctx.set_return(err(EBUSY));
@@ -1654,14 +1679,21 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                 }
             };
             let built = fs_type
-                .map(|fs_type| {
-                    build_fs_from_source(&fs_type, &name, &source, &options, uid, gid, read_only)
+                .map(|(fs_type, made_in)| {
+                    build_fs_from_source(
+                        &fs_type, &name, &source, &options, ids, read_only, &made_in,
+                    )
                 })
                 .transpose();
             let built = built.and_then(|fs| {
                 fs.map(|fs| {
+                    // `sget_fc` found one that is there.
+                    let reused = narf_filesystem::active_of(&*fs).is_some();
+                    if reused && cmd == FSCONFIG_CMD_CREATE_EXCL {
+                        return Err(FsError::Busy);
+                    }
                     let active = narf_filesystem::activate_created(&fs, Some(&source))?;
-                    Ok((fs, active))
+                    Ok((fs, active, reused))
                 })
                 .transpose()
             });
@@ -1673,8 +1705,9 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                     CtxPhase::Failed
                 };
                 match built {
-                    Ok(Some((fs, active))) => {
-                        if c.sb_mask != 0 {
+                    Ok(Some((fs, active, reused))) => {
+                        // The flags of a superblock are those it was made with.
+                        if c.sb_mask != 0 && !reused {
                             narf_filesystem::sb_flags::update(&fs, c.sb_flags, c.sb_mask);
                         }
                         c.created = Some(fs);
@@ -1792,7 +1825,8 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
                         // other filesystems still defer to CMD_CREATE.
                         if context.fsname == "tmpfs"
                             && key != "source"
-                            && narf_filesystem::tmpfs_parse_param(&key, value.as_deref()).is_err()
+                            && (narf_filesystem::tmpfs_parse_param(&key, value.as_deref()).is_err()
+                                || key == "noswap" && !may_turn_off_swap())
                         {
                             return Some(Err(EINVAL));
                         }
@@ -1932,7 +1966,7 @@ pub fn sys_fsmount(ctx: &mut dyn TrapContext) {
         )
     });
     match install_fd(
-        Arc::new(MountObjectFile::new(mid, root)),
+        TcbArc::new(MountObjectFile::new(mid, root)),
         flags & FSMOUNT_CLOEXEC != 0,
     ) {
         Some(n) => ctx.set_return(ok(n as u64)),
@@ -2219,7 +2253,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
                 .filter(|_| !clone && same_reference(&selected.active, &base_mount.active))
                 .and_then(|(base, _file)| ATTACHED.lock().get(base).copied());
             with_mounts(|m| m.insert(mid, selected));
-            let file = Arc::new(MountObjectFile::new(mid, root));
+            let file = TcbArc::new(MountObjectFile::new(mid, root));
             if let Some(id) = on {
                 ATTACHED.lock().insert(mid, id);
             }
@@ -2332,7 +2366,7 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     let root = MountRoot::of(&mount.fs);
     let mid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|m| m.insert(mid, mount));
-    let file = Arc::new(MountObjectFile::new(mid, root));
+    let file = TcbArc::new(MountObjectFile::new(mid, root));
     // An `O_PATH` fd holds the mount it is on (`f_path.mnt`).
     if let Some(id) = current_mount_id_at(&path).filter(|_| !clone) {
         ATTACHED.lock().insert(mid, id);
@@ -2461,6 +2495,17 @@ pub fn sys_fspick(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    let made_in = ContextNamespaces::of_caller();
+    // `fs_context_for_reconfigure` begins like `fs_context_for_mount`.
+    let fs_type = narf_filesystem::lookup_fstype(fs.fs_type());
+    if fs_type.is_some_and(|fs_type| !made_in.may_have(&fs_type)) {
+        ctx.set_return(err(EPERM));
+        return;
+    }
+    let Some(memory) = KernelCharge::current(size_of::<FsContext>() as u64) else {
+        ctx.set_return(err(ENOMEM));
+        return;
+    };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let fsname = String::from(fs.name());
     with_contexts(|m| {
@@ -2476,10 +2521,15 @@ pub fn sys_fspick(ctx: &mut dyn TrapContext) {
                 uid: 0,
                 gid: 0,
                 phase: CtxPhase::ReconfParams,
+                made_in,
+                _memory: memory,
             },
         )
     });
-    match install_fd(Arc::new(FsContextFile { id }), flags & FSPICK_CLOEXEC != 0) {
+    match install_fd(
+        TcbArc::new(FsContextFile { id }),
+        flags & FSPICK_CLOEXEC != 0,
+    ) {
         Some(n) => ctx.set_return(ok(n as u64)),
         None => {
             // `fs/namespace.c` and `fs/fsopen.c` publish these descriptors with

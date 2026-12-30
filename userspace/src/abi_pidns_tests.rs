@@ -21,6 +21,7 @@
 #![cfg(feature = "container")]
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Register a task in every table a real spawned task appears in: the
 /// refcounted scheduler registry and the outer-pid ↔ TaskId maps. Only ever
@@ -54,6 +55,68 @@ fn build_manager_worker(
     }
     Ok(())
 }
+
+/// Linux: `proc_pid_readdir` and `proc_self_get_link` go by `proc_pid_ns(sb)`, the PID
+/// namespace that a proc filesystem was mounted in, and not by who reads it. A process
+/// that the namespace does not have finds no `self` there (ENOENT).
+fn smoke_abi_pidns_proc_shows_the_namespace_of_the_mount() -> TestResult {
+    use alloc::string::{String, ToString};
+    use narf_filesystem::procfs::view::ProcFsOf;
+    use narf_filesystem::{DirOps, FsError, FsInstance};
+
+    const INNER_TASK: u64 = 0xD941;
+    const INNER_PID: u64 = 0xD841;
+    /// What readlink(2) gives of `self`.
+    fn own(root: &TcbArc<dyn DirOps>) -> Result<String, FsError> {
+        let link = root.lookup("self").ok_or(FsError::Unsupported)?;
+        let mut text = [0u8; 24];
+        let len = narf_filesystem::wait_sync(link.read(0, &mut text))?;
+        Ok(String::from_utf8_lossy(&text[..len]).into_owned())
+    }
+    fn lists(root: &TcbArc<dyn DirOps>, pid: u64) -> bool {
+        let name = pid.to_string();
+        root.iter().any(|entry| entry.name == name.as_str())
+    }
+    with_setup(|| {
+        crate::pid_ns::__test_reset();
+        let result = (|| {
+            register(INNER_TASK, INNER_PID);
+            let inner = crate::pid_ns::unshare_pid_ns(INNER_TASK, INNER_PID);
+            let initial = crate::pid_ns::initial_pid_ns().clone();
+            let [initial, inner] =
+                [initial, inner].map(|ns| ProcFsOf::new(Some(crate::pid_ns::proc_view(ns))).root());
+            let pid = crate::handlers::proc_current_pid();
+            if own(&initial) != Ok(pid.to_string()) || !lists(&initial, INNER_PID) {
+                return Err("proc of the initial namespace does not show it");
+            }
+            if !lists(&inner, 1) || lists(&inner, INNER_PID) {
+                return Err("proc of another namespace does not list that one's processes");
+            }
+            if own(&inner) != Err(FsError::NotFound) || inner.lookup_dir("self").is_some() {
+                return Err("a process that the namespace does not have found itself there");
+            }
+            // The reader leaves the namespace, and the filesystem stays what it is.
+            crate::pid_ns::unshare_pid_ns(FAKE_TASK, pid);
+            if crate::handlers::proc_current_pid() != 1 {
+                return Err("the reader is not in a namespace of its own");
+            }
+            if own(&initial) != Ok(pid.to_string()) || !lists(&initial, INNER_PID) {
+                return Err("proc shows the namespace of the reader, not its own");
+            }
+            if crate::handlers::proc_current_pid() != 1 {
+                return Err("the reader still sees processes as the filesystem does");
+            }
+            Ok(())
+        })();
+        crate::pid_ns::__test_reset();
+        release_all(&[INNER_TASK]);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pidns",
+    smoke_abi_pidns_proc_shows_the_namespace_of_the_mount
+);
 
 // ── #11 prlimit64(pid) — Linux kernel/sys.c:1751 `find_task_by_vpid` ──
 //
@@ -1619,8 +1682,8 @@ fn smoke_abi_initial_mount_ns_shares_the_registry() -> TestResult {
         // Mount through the REGISTRY, not through either namespace object —
         // that is the path the initial namespace has to observe.
         let auth = narf_filesystem::bootstrap_mount_authority();
-        let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-            alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("nstree-probe"));
+        let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("nstree-probe"));
         let handle = match narf_filesystem::registry().mount_arc(&auth, "/abi-nstree-probe", fs) {
             Ok(h) => h,
             Err(_) => return Err("could not mount the probe filesystem in the registry"),
@@ -1887,7 +1950,7 @@ kernel_test_in!("syscall_abi", smoke_abi_nstree_adjoined_walks_one_flavour);
 /// Install `held` as an fd in the harness task's table.
 #[cfg(feature = "container")]
 fn install_ns_fd(held: crate::namespaces::HeldNs) -> Result<u32, &'static str> {
-    let ops: alloc::sync::Arc<dyn narf_filesystem::FileOps> = crate::namespaces::NsFd::new(held);
+    let ops: TcbArc<dyn narf_filesystem::FileOps> = crate::namespaces::NsFd::new(held);
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -2148,17 +2211,32 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         let mut handle = [0u8; 24];
         handle[0..4].copy_from_slice(&16u32.to_ne_bytes());
         let empty = b"\0";
-        if call(
-            Syscall::NameToHandleAt.raw(),
-            a4(
+        let encode = |handle: &mut [u8; 24], mount_to: u64| {
+            let handle = handle.as_mut_ptr() as u64;
+            let args = a4(
                 fd as u64,
                 empty.as_ptr() as u64,
-                handle.as_mut_ptr() as u64,
-                0,
+                handle,
+                mount_to,
                 AT_EMPTY_PATH,
-            ),
-        ) != Some(0)
+            );
+            call(Syscall::NameToHandleAt.raw(), args)
+        };
+        let mut mount_id = -1i32;
+        let mount_to = &mut mount_id as *mut i32 as u64;
+        if encode(&mut handle, 0) != Some(EFAULT) {
+            return Err("an ns-fd without a place for the mount id must be -EFAULT");
+        }
+        // A buffer that is too small learns the size, with FILEID_INVALID.
+        let mut small = [0u8; 24];
+        small[0..4].copy_from_slice(&15u32.to_ne_bytes());
+        if encode(&mut small, mount_to) != Some(EOVERFLOW)
+            || small[0..4] != 16u32.to_ne_bytes()
+            || small[4..8] != 0xffu32.to_ne_bytes()
         {
+            return Err("a small buffer for an ns-fd's handle must get -EOVERFLOW and the size");
+        }
+        if encode(&mut handle, mount_to) != Some(0) {
             return Err("name_to_handle_at on an ns-fd should succeed");
         }
         if i32::from_ne_bytes(handle[4..8].try_into().unwrap()) != 0xf1 {
@@ -2174,7 +2252,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         // open_by_handle_at gives back an fd naming the same namespace.
         let reopened = match call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, handle.as_ptr() as u64, 0),
+            a2(fd as u64, handle.as_ptr() as u64, 0),
         ) {
             Some(f) if f >= 0 => f as u64,
             _ => return Err("open_by_handle_at should reopen an nsfs handle"),
@@ -2195,7 +2273,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[16..20].copy_from_slice(&ns_type::NET.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle whose type contradicts its id must be -ESTALE");
@@ -2205,7 +2283,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[20..24].copy_from_slice(&0xdead_beefu32.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle whose inode contradicts its id must be -ESTALE");
@@ -2215,7 +2293,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[20..24].copy_from_slice(&0u32.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle with a type but no inode must be -ESTALE");
@@ -2225,7 +2303,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[8..16].copy_from_slice(&u64::MAX.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle naming no namespace must be -ESTALE");
@@ -2291,7 +2369,7 @@ fn smoke_abi_nsfs_inode_is_ns_inum_pos() -> TestResult {
     const OTHER: u64 = 0x7f_5e11;
     with_setup(|| {
         use crate::namespaces::{ns_fd_for, ns_inum, NsFlavour};
-        let install = |f: alloc::sync::Arc<crate::namespaces::NsFd>| {
+        let install = |f: narf_lib::tcb_arena::TcbArc<crate::namespaces::NsFd>| {
             crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {

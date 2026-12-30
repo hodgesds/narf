@@ -73,6 +73,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::class_registry::{register_class_driver_with_unbind, UsbClassMatch, UsbProbeError};
 use crate::device::USBDevice;
 use crate::r8152::{find_rtl_endpoints, find_rtl_interrupt_endpoint};
+use narf_lib::tcb_arena::TcbArc;
 
 // Wire constants/tables/codec shared with ax88179.ko
 // (`narf-drivers-usb-ax88179`); see that crate's codec.
@@ -216,6 +217,7 @@ pub fn ax88179_offloads() -> narf_net::OffloadCapabilities {
         rx_checksum: false,
         max_tso_bytes: 0,
         vlan_insert: false,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 
@@ -418,12 +420,10 @@ pub fn tx_target(idx: usize) -> Option<(u8, u8, u8, u16)> {
 
 /// Ship one built TX segment on the device's bulk-OUT endpoint.
 /// The net stack's send hook is sync; bridge to the async bulk_out
-/// via block_on (called from TX paths that are not inside an
-/// executor poll — same contract as r8152's send). No lock is held
-/// across the block_on (the lock rule in `AGENTS.md`).
+/// from whatever context the caller is in.
 fn ax_send_segment(controller: u8, slot_id: u8, bulk_out_dci: u8, seg: &[u8]) -> Result<(), ()> {
     let c = crate::xhci::controller_by_id(controller).ok_or(())?;
-    narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
+    narf_scheduler::block_on_any(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
         .map_err(|_| ())?;
     Ok(())
 }
@@ -486,10 +486,8 @@ async fn sample_link(dev: &USBDevice, idx: usize) {
 /// multicast filter + RX control from the stack's `DeviceConfig`
 /// (Linux `ax88179_set_multicast`). This is the first in-tree
 /// `DeviceControl` implementation; the trait is sync while the
-/// hardware path is async, so `configure` bridges via `block_on`
-/// (same contract as `ax_send_segment`: the caller is not inside
-/// an executor poll, and no lock is held across the `block_on` —
-/// AGENTS.md lock rule). The record's tracked `rxctl` is updated
+/// hardware path is async, so `configure` bridges like
+/// `ax_send_segment`, with no lock held. The record's tracked `rxctl` is updated
 /// only after both writes succeed; a failed write leaves
 /// hardware and record unchanged, and the stack keeps its old
 /// metadata on `Err` (per the `DeviceConfig` contract: "an error
@@ -535,7 +533,7 @@ impl narf_net::iface::DeviceControl for AxDeviceControl {
             }
         }
         let device = self.device.clone();
-        let ok = narf_scheduler::block_on(async move {
+        let ok = narf_scheduler::block_on_any(async move {
             if let Some(f) = filter {
                 ax_write(
                     &device,
@@ -835,6 +833,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         let g = AX_DEVICES.lock();
         g[idx].iface_name.clone()
     };
+    let setup = narf_net::iface::DriverSetup::begin();
     let assigned = narf_net::iface::register_with_context(&requested, mac, idx as u64, ax_send_ctx);
     // Offload advertisement (audit item 2) + the multicast
     // control hook. The control install is best-effort: a
@@ -844,11 +843,12 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
     narf_net::iface::set_offloads(&assigned, ax88179_offloads());
     let _ = narf_net::iface::set_device_control(
         &assigned,
-        Arc::new(AxDeviceControl {
+        TcbArc::new(AxDeviceControl {
             device: device.clone(),
             idx,
         }),
     );
+    drop(setup);
     {
         let mut g = AX_DEVICES.lock();
         g[idx].iface_name = assigned.clone();
@@ -1499,6 +1499,8 @@ pub mod tests {
             vlan_tag: None,
             more: false,
             xfrm: None,
+            tunnel: None,
+            csum_valid: false,
         };
         if !ax_tx_meta_accepted(plain) {
             return TestResult::Fail("plain TX rejected");

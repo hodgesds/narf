@@ -13,11 +13,11 @@
 //!   /proc/softirqs      — per-softirq-type per-CPU counters
 //!   /proc/swaps         — swap area list (capacity-bounded areas)
 //!   /proc/modules       — loadable kernel modules (deferred: LKM agent)
-//!   /proc/iomem         — physical memory layout (deferred: MM wiring)
-//!   /proc/ioports       — I/O port allocations (deferred: IO crate)
+//!   /proc/iomem         — RAM and held register windows (`super::iomem`)
+//!   /proc/ioports       — held I/O ports (`super::iomem`)
 //!   /proc/slabinfo      — slab allocator class breakdown
-//!   /proc/vmstat        — VM counter dump (mostly zeroed — deferred)
-//!   /proc/zoneinfo      — per-NUMA-node zone breakdown
+//!   /proc/vmstat        — VM counter dump (`super::vmstat`)
+//!   /proc/zoneinfo      — per-NUMA-node zone breakdown (`super::vmstat`)
 //!   /proc/buddyinfo     — buddy allocator free list
 //!   /proc/pagetypeinfo  — page migration-type counters
 //!   /proc/timer_list    — pending high-resolution timers
@@ -43,15 +43,8 @@
 //!
 //! ## Deferred wiring notes
 //!
-//! Most /proc/vmstat counters are zeroed today — wiring
-//! them requires adding tracking atomics throughout the MM subsystem.
-//!
 //! /proc/modules is an empty body until Wave-21 (LKM agent) registers its
 //! module list through `register_modules_snapshot_hook`.
-//!
-//! /proc/iomem and /proc/ioports use placeholder "00000000-00000000 :
-//! System RAM" lines pending real E820 / ACPI region export from the MM
-//! and IO subsystems.
 
 extern crate alloc;
 
@@ -59,12 +52,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_interrupts::{snapshot_counters, PERCPU_FIRES_MAX};
 use narf_lib::smp::cpu_count;
 
+use super::iomem::{ResourceNode, Space};
+use super::vmstat::{gen_vmstat, gen_zoneinfo};
 use super::{register_proc, ProcFile};
-use crate::writeback::NodeStat;
 use crate::FsError;
 
 // NUMA node count via a weak hook (see sysfs.rs for why filesystem
@@ -113,8 +108,8 @@ pub fn register_all() {
     register_proc("softirqs", agg(gen_softirqs));
     register_proc("swaps", Arc::new(super::swaps::SwapsNode));
     register_proc("modules", agg(gen_modules));
-    register_proc("iomem", agg(gen_iomem));
-    register_proc("ioports", agg(gen_ioports));
+    register_proc("iomem", Arc::new(ResourceNode(Space::Memory)));
+    register_proc("ioports", Arc::new(ResourceNode(Space::Ports)));
     register_proc("slabinfo", agg(gen_slabinfo));
     register_proc("narf/slab", agg(gen_narf_slab));
     register_proc("narf/slab_sites", Arc::new(SlabSitesFile));
@@ -346,51 +341,6 @@ fn gen_modules() -> Vec<u8> {
     // Empty body — no loadable modules yet.
     // See deferred note in module header.
     Vec::new()
-}
-
-// ── /proc/iomem ──────────────────────────────────────────────────────
-//
-// Linux: kernel/resource.c iomem_init_list / proc_iomem_show
-// Format: "start-end : Region name\n" (hex, no 0x prefix)
-//
-// DEFERRED: narf-memory's E820 / ACPI memmap export and the PCIe BAR
-// layout haven't been plumbed into a snapshot API yet.
-// Placeholder matches the Linux minimal-boot look (single System RAM
-// region). Real wiring will land when MM region snapshot is available.
-
-fn gen_iomem() -> Vec<u8> {
-    let mut s = String::new();
-    let fs = narf_memory::frame_stats();
-    // Approximate: total frames * 4 KiB starting at physical 0.
-    let end = (fs.total as u64) * 4096;
-    if end > 0 {
-        let _ = writeln!(s, "00000000-{:08x} : System RAM", end.saturating_sub(1));
-    } else {
-        let _ = writeln!(s, "00000000-00000000 : System RAM");
-    }
-    s.into_bytes()
-}
-
-// ── /proc/ioports ────────────────────────────────────────────────────
-//
-// Linux: arch/x86/kernel/ioport.c / kernel/resource.c
-// Format: "start-end : Region name\n" (4-digit hex ports)
-//
-// DEFERRED: x86 I/O port allocations aren't tracked yet.
-
-fn gen_ioports() -> Vec<u8> {
-    let mut s = String::new();
-    let _ = writeln!(s, "0000-ffff : PCI Bus 0000:00");
-    let _ = writeln!(s, "  0000-001f : dma1");
-    let _ = writeln!(s, "  0020-0021 : pic1");
-    let _ = writeln!(s, "  0040-0043 : timer0");
-    let _ = writeln!(s, "  0060-0060 : keyboard");
-    let _ = writeln!(s, "  0070-0077 : rtc0");
-    let _ = writeln!(s, "  0080-008f : dma page reg");
-    let _ = writeln!(s, "  00a0-00a1 : pic2");
-    let _ = writeln!(s, "  00c0-00df : dma2");
-    let _ = writeln!(s, "  00f0-00ff : fpu");
-    s.into_bytes()
 }
 
 // ── /proc/slabinfo ───────────────────────────────────────────────────
@@ -695,283 +645,22 @@ fn gen_narf_slab() -> Vec<u8> {
     s.into_bytes()
 }
 
-// ── /proc/vmstat ─────────────────────────────────────────────────────
-//
-// Linux: mm/vmstat.c vmstat_show
-// ~80 counters. NARF tracks only a handful today.
-// DEFERRED: add tracking atomics in narf-memory for each counter.
-
-/// `global_node_page_state_pages` for a page-cache counter.
-fn node_stat(item: NodeStat) -> u64 {
-    crate::writeback::node_page_state_snapshot(item)
-}
-
-fn gen_vmstat() -> Vec<u8> {
-    let mut s = String::new();
-    let fs = narf_memory::frame_stats();
-
-    // The counts we CAN populate from existing APIs.
-    let _ = writeln!(s, "nr_free_pages {}", fs.free);
-    let _ = writeln!(s, "nr_zone_active_anon 0");
-    let _ = writeln!(s, "nr_zone_inactive_anon 0");
-    let _ = writeln!(s, "nr_zone_active_file 0");
-    let _ = writeln!(s, "nr_zone_inactive_file 0");
-    let _ = writeln!(s, "nr_zone_unevictable 0");
-    let _ = writeln!(s, "nr_zone_write_pending 0");
-    let _ = writeln!(s, "nr_mlock 0");
-    let _ = writeln!(s, "nr_bounce 0");
-    // NARF does not yet maintain Linux's reclaimable-cache classification.
-    // Conservatively classify every heap-owned frame as unreclaimable, but
-    // preserve Linux's ABI unit: both counters are base pages, not allocation
-    // objects. `large_in_use` counts objects and made one 32 KiB task stack
-    // look identical to one 8 KiB allocation.
-    let _ = writeln!(s, "nr_slab_reclaimable 0");
-    let _ = writeln!(
-        s,
-        "nr_slab_unreclaimable {}",
-        narf_memory::slab::frames_held()
-    );
-    let _ = writeln!(s, "nr_page_table_pages 0");
-    // Kernel-stack pages from the kstack allocator's mapped-byte
-    // accounting (Linux NR_KERNEL_STACK_KB in page units), not 0.
-    let _ = writeln!(
-        s,
-        "nr_kernel_stack {}",
-        narf_memory::kstack::mapped_bytes() / narf_memory::PAGE_SIZE as usize
-    );
-    let _ = writeln!(s, "nr_anon_pages 0");
-    let _ = writeln!(s, "nr_mapped 0");
-    // The filesystem page cache's counters (`crate::writeback`); the
-    // mapped-file fallback cache above this crate keeps its own.
-    let _ = writeln!(s, "nr_file_pages {}", node_stat(NodeStat::FilePages));
-    let _ = writeln!(s, "nr_dirty {}", node_stat(NodeStat::FileDirty));
-    let _ = writeln!(s, "nr_writeback {}", node_stat(NodeStat::Writeback));
-    let _ = writeln!(s, "nr_writeback_temp 0");
-    let _ = writeln!(s, "nr_shmem 0");
-    let _ = writeln!(s, "nr_shmem_hugepages 0");
-    let _ = writeln!(s, "nr_shmem_pmdmapped 0");
-    let _ = writeln!(s, "nr_file_hugepages 0");
-    let _ = writeln!(s, "nr_file_pmdmapped 0");
-    let _ = writeln!(s, "nr_anon_transparent_hugepages 0");
-    let _ = writeln!(s, "nr_vmscan_write 0");
-    let _ = writeln!(s, "nr_vmscan_immediate_reclaim 0");
-    let _ = writeln!(s, "nr_dirtied {}", node_stat(NodeStat::Dirtied));
-    let _ = writeln!(s, "nr_written {}", node_stat(NodeStat::Written));
-    let _ = writeln!(s, "nr_kernel_misc_reclaimable 0");
-    let _ = writeln!(s, "nr_foll_pin_acquired 0");
-    let _ = writeln!(s, "nr_foll_pin_released 0");
-    // Linux `vmstat` NUMA counters are the global sums of the per-node
-    // counters zoneinfo/numastat publish (`global_node_page_state` over
-    // `numa_hit` &c). NARF tracks them per node in narf-memory; sum
-    // them rather than reporting a hardcoded 0 that contradicts
-    // /proc/zoneinfo on any machine that has allocated.
-    let mut numa = narf_memory::NumaNodeStats::default();
-    for node in 0..narf_memory::FRAME_MAX_NUMA_NODES {
-        let nv = narf_memory::numa_node_stats(node);
-        numa.numa_hit = numa.numa_hit.saturating_add(nv.numa_hit);
-        numa.numa_miss = numa.numa_miss.saturating_add(nv.numa_miss);
-        numa.numa_foreign = numa.numa_foreign.saturating_add(nv.numa_foreign);
-        numa.interleave_hit = numa.interleave_hit.saturating_add(nv.interleave_hit);
-        numa.local_node = numa.local_node.saturating_add(nv.local_node);
-        numa.other_node = numa.other_node.saturating_add(nv.other_node);
-    }
-    let _ = writeln!(s, "numa_hit {}", numa.numa_hit);
-    let _ = writeln!(s, "numa_miss {}", numa.numa_miss);
-    let _ = writeln!(s, "numa_foreign {}", numa.numa_foreign);
-    let _ = writeln!(s, "numa_interleave {}", numa.interleave_hit);
-    let _ = writeln!(s, "numa_local {}", numa.local_node);
-    let _ = writeln!(s, "numa_other {}", numa.other_node);
-    let (background_thresh, dirty_thresh) = crate::writeback::dirty_throttle::global_dirty_limits();
-    let _ = writeln!(s, "nr_dirty_threshold {dirty_thresh}");
-    let _ = writeln!(s, "nr_dirty_background_threshold {background_thresh}");
-    let _ = writeln!(s, "pgpgin 0");
-    let _ = writeln!(s, "pgpgout 0");
-    // Swap page-in/out are tracked per area (#3697); report the
-    // totals instead of hardcoded zeros.
-    let swap = narf_memory::swap_stats();
-    let _ = writeln!(s, "pswpin {}", swap.pages_in);
-    let _ = writeln!(s, "pswpout {}", swap.pages_out);
-    let _ = writeln!(s, "pgalloc_dma 0");
-    let _ = writeln!(s, "pgalloc_dma32 0");
-    let _ = writeln!(s, "pgalloc_normal {}", fs.total.saturating_sub(fs.free));
-    let _ = writeln!(s, "pgalloc_movable 0");
-    let _ = writeln!(s, "pgalloc_device 0");
-    let _ = writeln!(s, "allocstall_dma 0");
-    let _ = writeln!(s, "allocstall_dma32 0");
-    let _ = writeln!(s, "allocstall_normal 0");
-    let _ = writeln!(s, "allocstall_movable 0");
-    let _ = writeln!(s, "allocstall_device 0");
-    let _ = writeln!(s, "pgskip_dma 0");
-    let _ = writeln!(s, "pgskip_dma32 0");
-    let _ = writeln!(s, "pgskip_normal 0");
-    let _ = writeln!(s, "pgskip_movable 0");
-    let _ = writeln!(s, "pgskip_device 0");
-    let _ = writeln!(s, "pgfree {}", fs.free);
-    let _ = writeln!(s, "pgactivate 0");
-    let _ = writeln!(s, "pgdeactivate 0");
-    let _ = writeln!(s, "pglazyfree 0");
-    let _ = writeln!(s, "pglazyfreed 0");
-    let (faults, major_faults) = narf_lib::kstat::faults();
-    let _ = writeln!(s, "pgfault {faults}");
-    let _ = writeln!(s, "pgmajfault {major_faults}");
-    let _ = writeln!(s, "pgrefill 0");
-    let _ = writeln!(s, "pgreuse 0");
-    let _ = writeln!(s, "pgsteal_kswapd 0");
-    let _ = writeln!(s, "pgsteal_direct 0");
-    let _ = writeln!(s, "pgdemote_kswapd 0");
-    let _ = writeln!(s, "pgdemote_direct 0");
-    let _ = writeln!(s, "pgscan_kswapd 0");
-    let _ = writeln!(s, "pgscan_direct 0");
-    let _ = writeln!(s, "pgscan_direct_throttle 0");
-    let _ = writeln!(s, "pgscan_anon 0");
-    let _ = writeln!(s, "pgscan_file 0");
-    let _ = writeln!(s, "pgsteal_anon 0");
-    let _ = writeln!(s, "pgsteal_file 0");
-    let _ = writeln!(s, "zone_reclaim_failed 0");
-    let _ = writeln!(s, "pginodesteal 0");
-    let _ = writeln!(s, "slabs_scanned 0");
-    let _ = writeln!(s, "kswapd_inodesteal 0");
-    let _ = writeln!(s, "kswapd_low_wmark_hit_quickly 0");
-    let _ = writeln!(s, "kswapd_high_wmark_hit_quickly 0");
-    let _ = writeln!(s, "pageoutrun 0");
-    let _ = writeln!(s, "pgrotated 0");
-    let _ = writeln!(s, "drop_pagecache 0");
-    let _ = writeln!(s, "drop_slab 0");
-    let _ = writeln!(s, "oom_kill 0");
-    let _ = writeln!(s, "thp_fault_alloc 0");
-    let _ = writeln!(s, "thp_fault_fallback 0");
-    let _ = writeln!(s, "thp_collapse_alloc 0");
-    let _ = writeln!(s, "thp_collapse_alloc_failed 0");
-    // NARF allocator-deadlock programme counters (not Linux fields):
-    // global allocations entered while a spinlock may have been held,
-    // and slab double-free confirmations cut short by the scan cap.
-    let _ = writeln!(
-        s,
-        "alloc_under_lock {}",
-        narf_memory::context::alloc_under_lock_count()
-    );
-    let _ = writeln!(
-        s,
-        "double_free_scan_truncations {}",
-        narf_memory::slab::double_free_scan_truncations()
-    );
-
-    s.into_bytes()
-}
-
-// ── /proc/zoneinfo ───────────────────────────────────────────────────
-//
-// Linux: mm/vmstat.c zoneinfo_show
-// NARF uses SRAT-derived NUMA topology.
-
-fn gen_zoneinfo() -> Vec<u8> {
-    let mut s = String::new();
-    let numa_aware = narf_memory::is_numa_aware();
-    let max_nodes = if numa_aware {
-        narf_memory::FRAME_MAX_NUMA_NODES
-    } else {
-        1
-    };
-
-    for node in 0..max_nodes {
-        let total = narf_memory::node_total(node);
-        if total == 0 && node > 0 {
-            // Skip empty NUMA nodes (not yet online).
-            continue;
-        }
-        let node_free = narf_memory::node_free(node);
-        let nv = narf_memory::numa_node_stats(node);
-        let _ = writeln!(s, "Node {}, zone   Normal", node);
-        let _ = writeln!(s, "  per-node stats");
-        let _ = writeln!(s, "      nr_inactive_anon 0");
-        let _ = writeln!(s, "      nr_active_anon 0");
-        let _ = writeln!(s, "      nr_inactive_file 0");
-        let _ = writeln!(s, "      nr_active_file 0");
-        let _ = writeln!(s, "      nr_unevictable 0");
-        let _ = writeln!(s, "      nr_slab_reclaimable 0");
-        // Slab frames are kept system-wide (like the file-cache
-        // counters below): all of it shows on node 0, matching
-        // vmstat's nr_slab_unreclaimable instead of contradicting
-        // it with a per-node 0 (#3705).
-        let _ = writeln!(
-            s,
-            "      nr_slab_unreclaimable {}",
-            if node == 0 {
-                narf_memory::slab::frames_held()
-            } else {
-                0
-            }
-        );
-        let _ = writeln!(s, "      nr_isolated_anon 0");
-        let _ = writeln!(s, "      nr_isolated_file 0");
-        let _ = writeln!(s, "      workingset_nodes 0");
-        let _ = writeln!(s, "      nr_anon_pages 0");
-        let _ = writeln!(s, "      nr_mapped 0");
-        // Kept system-wide, not per node: all of it shows on node 0.
-        let on_node = |item: NodeStat| if node == 0 { node_stat(item) } else { 0 };
-        let _ = writeln!(s, "      nr_file_pages {}", on_node(NodeStat::FilePages));
-        let _ = writeln!(s, "      nr_dirty {}", on_node(NodeStat::FileDirty));
-        let _ = writeln!(s, "      nr_writeback {}", on_node(NodeStat::Writeback));
-        let _ = writeln!(s, "      nr_writeback_temp 0");
-        let _ = writeln!(s, "      nr_shmem 0");
-        let _ = writeln!(s, "      nr_shmem_hugepages 0");
-        let _ = writeln!(s, "      nr_shmem_pmdmapped 0");
-        let _ = writeln!(s, "      nr_file_hugepages 0");
-        let _ = writeln!(s, "      nr_file_pmdmapped 0");
-        let _ = writeln!(s, "      nr_anon_transparent_hugepages 0");
-        let _ = writeln!(s, "      nr_vmscan_write 0");
-        let _ = writeln!(s, "      nr_vmscan_immediate_reclaim 0");
-        let _ = writeln!(s, "      nr_dirtied {}", on_node(NodeStat::Dirtied));
-        let _ = writeln!(s, "      nr_written {}", on_node(NodeStat::Written));
-        let _ = writeln!(s, "      numa_hit {}", nv.numa_hit);
-        let _ = writeln!(s, "      numa_miss {}", nv.numa_miss);
-        let _ = writeln!(s, "      numa_foreign {}", nv.numa_foreign);
-        let _ = writeln!(s, "      numa_interleave {}", nv.interleave_hit);
-        let _ = writeln!(s, "      numa_local {}", nv.local_node);
-        let _ = writeln!(s, "      numa_other {}", nv.other_node);
-        // Per-zone fields
-        let _ = writeln!(s, "  pages free     {}", node_free);
-        // Per-node watermark shares from reclaim (the same
-        // numbers the kswapd low-watermark gate reads), not 0.
-        let _ = writeln!(
-            s,
-            "        min      {}",
-            narf_memory::reclaim::watermark_min_node(node)
-        );
-        let _ = writeln!(
-            s,
-            "        low      {}",
-            narf_memory::reclaim::watermark_low_node(node)
-        );
-        let _ = writeln!(
-            s,
-            "        high     {}",
-            narf_memory::reclaim::watermark_high_node(node)
-        );
-        let _ = writeln!(s, "        spanned  {}", total);
-        let _ = writeln!(s, "        present  {}", total);
-        let _ = writeln!(s, "        managed  {}", total);
-        let _ = writeln!(s, "  pagesets");
-        let ncpus = cpu_count().max(1) as usize;
-        for cpu in 0..ncpus {
-            let _ = writeln!(s, "    cpu: {}", cpu);
-            let _ = writeln!(s, "              count: 0");
-            let _ = writeln!(s, "              high:  0");
-            let _ = writeln!(s, "              batch: 1");
-            let _ = writeln!(s, "  vm stats threshold: 0");
-        }
-        let _ = writeln!(s, "  all_unreclaimable: 0");
-        let _ = writeln!(s, "  start_pfn:         0");
-        let _ = writeln!(s, "  inactive_ratio:    1");
-    }
-    s.into_bytes()
-}
-
 // ── /proc/buddyinfo ──────────────────────────────────────────────────
 //
 // Linux: mm/vmstat.c frag_show_print
 // Format: "Node <n>, zone <name> <order-0> ... <order-N>\n", one count per
 // buddy order (Linux's NR_PAGE_ORDERS; NARF's `BUDDY_ORDER_COUNT`).
+
+/// The zones of `node` that have memory, by name (`walk_zones_in_node` with
+/// `assert_populated`).
+fn populated_zones(node: usize) -> impl Iterator<Item = (narf_memory::Zone, &'static str)> {
+    [
+        (narf_memory::Zone::Dma32, "DMA32"),
+        (narf_memory::Zone::Normal, "Normal"),
+    ]
+    .into_iter()
+    .filter(move |(zone, _)| narf_memory::frame::node_zone_total(node, *zone) != 0)
+}
 
 fn gen_buddyinfo() -> Vec<u8> {
     let mut s = String::new();
@@ -987,10 +676,7 @@ fn gen_buddyinfo() -> Vec<u8> {
         if narf_memory::node_total(node) == 0 && node > 0 {
             continue;
         }
-        for (zone, name) in [
-            (narf_memory::Zone::Dma32, "DMA32"),
-            (narf_memory::Zone::Normal, "Normal"),
-        ] {
+        for (zone, name) in populated_zones(node) {
             let _ = write!(s, "Node {}, zone {:>8} ", node, name);
             for blocks in narf_memory::node_free_blocks_zoned(node, zone) {
                 let _ = write!(s, "{:>6} ", blocks);
@@ -1048,54 +734,45 @@ fn gen_numastat() -> Vec<u8> {
 // blocks only: per-CPU cached frames are excluded, like Linux (which
 // does not count its per-CPU pagesets here).
 
+/// The columns or rows of `migratetype_names`, of which only the first two are used.
+const MIGRATE_TYPE_NAMES: [&str; 5] = [
+    "Unmovable",
+    "Movable",
+    "Reclaimable",
+    "HighAtomic",
+    "Isolate",
+];
+
 fn gen_pagetypeinfo() -> Vec<u8> {
     let mut s = String::new();
-    let _ = writeln!(s, "Page block order: 9");
-    let _ = writeln!(s, "Pages per block:  512");
-    let _ = writeln!(s);
-    // pagetypeinfo_showfree: one column per buddy order.
-    let _ = write!(s, "{:<43} ", "Free pages count per migrate type at order");
-    for order in 0..narf_memory::BUDDY_ORDER_COUNT {
-        let _ = write!(s, "{:>6} ", order);
-    }
-    let _ = writeln!(s);
     let max_nodes = if narf_memory::is_numa_aware() {
         narf_memory::FRAME_MAX_NUMA_NODES
     } else {
         1
     };
     for node in 0..max_nodes {
-        if narf_memory::node_total(node) == 0 && node > 0 {
+        if narf_memory::node_total(node) == 0 {
             continue;
         }
+        let order = narf_memory::page_blocks::PAGE_BLOCK_ORDER;
+        let _ = writeln!(s, "Page block order: {order}");
+        let _ = writeln!(s, "Pages per block:  {}\n", 1 << order);
+        // pagetypeinfo_showfree: one column per buddy order.
+        let _ = write!(s, "{:<43} ", "Free pages count per migrate type at order");
+        for order in 0..narf_memory::BUDDY_ORDER_COUNT {
+            let _ = write!(s, "{:>6} ", order);
+        }
+        let _ = writeln!(s);
         // One row per (zone, migratetype), DMA32 first like Linux's
         // zone order, in pagetypeinfo_showfree_print's field widths.
-        for (zone, zone_name) in [
-            (narf_memory::Zone::Dma32, "DMA32"),
-            (narf_memory::Zone::Normal, "Normal"),
-        ] {
-            let rows: [(&str, [usize; narf_memory::BUDDY_ORDER_COUNT]); 5] = [
-                (
-                    "Unmovable",
-                    narf_memory::node_free_blocks_zoned_mt(
-                        node,
-                        zone,
-                        narf_memory::MigrateType::Unmovable,
-                    ),
-                ),
-                (
-                    "Movable",
-                    narf_memory::node_free_blocks_zoned_mt(
-                        node,
-                        zone,
-                        narf_memory::MigrateType::Movable,
-                    ),
-                ),
-                ("Reclaimable", [0; narf_memory::BUDDY_ORDER_COUNT]),
-                ("HighAtomic", [0; narf_memory::BUDDY_ORDER_COUNT]),
-                ("Isolate", [0; narf_memory::BUDDY_ORDER_COUNT]),
-            ];
-            for (type_name, counts) in rows {
+        for (zone, zone_name) in populated_zones(node) {
+            for (index, type_name) in MIGRATE_TYPE_NAMES.into_iter().enumerate() {
+                let counts = if index < narf_memory::buddy::NUM_MIGRATE_TYPES {
+                    let of_type = narf_memory::MigrateType::from_index(index);
+                    narf_memory::node_free_blocks_zoned_mt(node, zone, of_type)
+                } else {
+                    [0; narf_memory::BUDDY_ORDER_COUNT]
+                };
                 let _ = write!(
                     s,
                     "Node {:4}, zone {:>8}, type {:>12} ",
@@ -1106,6 +783,20 @@ fn gen_pagetypeinfo() -> Vec<u8> {
                 }
                 let _ = writeln!(s);
             }
+        }
+        // pagetypeinfo_showblockcount: one column per migratetype.
+        let _ = write!(s, "\n{:<23}", "Number of blocks type ");
+        for type_name in MIGRATE_TYPE_NAMES {
+            let _ = write!(s, "{type_name:>12} ");
+        }
+        let _ = writeln!(s);
+        for (zone, zone_name) in populated_zones(node) {
+            let _ = write!(s, "Node {node}, zone {zone_name:>8} ");
+            let counts = narf_memory::frame::page_block_counts(node, zone);
+            for index in 0..MIGRATE_TYPE_NAMES.len() {
+                let _ = write!(s, "{:>12} ", counts.get(index).copied().unwrap_or(0));
+            }
+            let _ = writeln!(s);
         }
     }
     s.into_bytes()
@@ -1560,6 +1251,9 @@ fn gen_crypto() -> Vec<u8> {
 // ── Tests (≥12 smokes) ───────────────────────────────────────────────
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_memory::vmstat::VmEvent;
+
+use crate::node_stat::NodeUse;
 
 fn read_registered(path: &[&str]) -> Option<Vec<u8>> {
     use super::{lookup_registry, ProcNodeSnapshot};
@@ -1600,7 +1294,7 @@ fn smoke_diskstats_one_line_per_device() -> TestResult {
     __reset_for_test();
     let test = (|| {
         for guarded in [false, true] {
-            let raw: Arc<dyn BlockDeviceSync> = Arc::new(MbrDisk);
+            let raw: TcbArc<dyn BlockDeviceSync> = TcbArc::new(MbrDisk);
             register_block_device("statsdisk", raw.clone());
             let backing = if guarded {
                 narf_block::find_block_device("statsdisk").ok_or("missing disk")?
@@ -1775,16 +1469,15 @@ kernel_test_in!(
     smoke_buddyinfo_has_live_order_counts
 );
 
-/// /proc/buddyinfo prints one line per (node, zone): both the DMA32
-/// and the Normal lines exist, each with one count per buddy order.
+/// /proc/buddyinfo prints one line for each zone of a node that has memory, and none for
+/// one without, each with one count per buddy order.
 fn smoke_buddyinfo_has_both_zones() -> TestResult {
     let body = gen_buddyinfo();
     let text = match String::from_utf8(body) {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("buddyinfo not utf-8"),
     };
-    let mut dma32 = false;
-    let mut normal = false;
+    let mut zones = Vec::new();
     for line in text.lines() {
         let fields: Vec<&str> = line.split_ascii_whitespace().collect();
         // "Node <n>, zone <name> <one count per order>"
@@ -1794,16 +1487,21 @@ fn smoke_buddyinfo_has_both_zones() -> TestResult {
         {
             return TestResult::Fail("buddyinfo line has the wrong shape");
         }
-        match fields[3] {
-            "DMA32" => dma32 = true,
-            "Normal" => normal = true,
-            _ => return TestResult::Fail("buddyinfo line names an unknown zone"),
+        if fields[1] == "0," {
+            zones.push(fields[3]);
         }
     }
-    if dma32 && normal {
+    let there = [
+        (narf_memory::Zone::Dma32, "DMA32"),
+        (narf_memory::Zone::Normal, "Normal"),
+    ];
+    let there = there
+        .iter()
+        .filter(|(zone, _)| narf_memory::frame::node_zone_total(0, *zone) != 0);
+    if there.map(|(_, name)| *name).eq(zones) {
         TestResult::Pass
     } else {
-        TestResult::Fail("buddyinfo is missing a zone line")
+        TestResult::Fail("buddyinfo's lines are not the zones that have memory")
     }
 }
 kernel_test_in!(
@@ -1824,7 +1522,29 @@ fn smoke_pagetypeinfo_has_real_counts() -> TestResult {
     };
     let mut real_live = false;
     let mut rows = 0usize;
-    for line in text.lines() {
+    let Some((free, blocks)) = text.split_once("\nNumber of blocks type ") else {
+        return TestResult::Fail("pagetypeinfo does not count the page blocks");
+    };
+    // The first node's: all its memory is in the blocks, and the kernel has some.
+    let mut lines = blocks.lines();
+    if lines
+        .next()
+        .is_none_or(|names| !(names.split_ascii_whitespace()).eq(MIGRATE_TYPE_NAMES))
+    {
+        return TestResult::Fail("pagetypeinfo's page blocks have the wrong columns");
+    }
+    let mut all = [0u64; MIGRATE_TYPE_NAMES.len()];
+    for line in lines.take_while(|line| line.starts_with("Node 0, zone ")) {
+        let counts = line.split_ascii_whitespace().skip(4);
+        for (sum, count) in all.iter_mut().zip(counts) {
+            *sum += count.parse::<u64>().unwrap_or(0);
+        }
+    }
+    let managed = narf_memory::node_total(0) as u64;
+    if all.iter().sum::<u64>() * 512 < managed || all[0] == 0 || all[2..] != [0; 3] {
+        return TestResult::Fail("pagetypeinfo's page blocks are not the memory of the node");
+    }
+    for line in free.lines() {
         if !line.starts_with("Node") {
             continue;
         }
@@ -1946,31 +1666,90 @@ fn smoke_slabinfo_version_header() -> TestResult {
 kernel_test_in!("filesystem/procfs/aggregate", smoke_slabinfo_version_header);
 
 /// Linux's nr_slab_* vmstat fields are base-page counts. Pin NARF's aggregate
-/// to the heap's frame accounting so a large allocation is not reported as one
+/// to the pages the heap took, so a large allocation is not reported as one
 /// page merely because it is one allocation object.
-fn smoke_vmstat_slab_unreclaimable_uses_page_units() -> TestResult {
+fn smoke_vmstat_slab_uses_page_units() -> TestResult {
     // Other tasks, and the rendering itself, take and return slab frames.
-    let before = narf_memory::slab::frames_held();
+    let slab = || NodeUse::of(None).slab;
+    let before = slab();
     let bytes = gen_vmstat();
-    let after = narf_memory::slab::frames_held();
+    let after = slab();
     let Ok(text) = core::str::from_utf8(&bytes) else {
         return TestResult::Fail("vmstat is not valid UTF-8");
     };
-    let reported = text.lines().find_map(|line| {
-        line.strip_prefix("nr_slab_unreclaimable ")
-            .and_then(|value| value.parse::<usize>().ok())
-    });
+    let value = |name: &str| {
+        text.lines().find_map(|line| {
+            line.strip_prefix(name)
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+    };
+    let reported = value("nr_slab_reclaimable ")
+        .zip(value("nr_slab_unreclaimable "))
+        .map(|(back, kept)| back + kept);
     let held = before.min(after)..=before.max(after);
     if reported.is_some_and(|frames| held.contains(&frames)) {
         TestResult::Pass
     } else {
-        TestResult::Fail("vmstat nr_slab_unreclaimable is not a base-page count")
+        TestResult::Fail("vmstat's nr_slab_* are not the pages of the heap")
     }
 }
 kernel_test_in!(
     "filesystem/procfs/aggregate",
-    smoke_vmstat_slab_unreclaimable_uses_page_units
+    smoke_vmstat_slab_uses_page_units
 );
+
+/// `/proc/vmstat` has what reclaim counted, under Linux's names.
+fn smoke_vmstat_counts_reclaim() -> TestResult {
+    const LINES: [(&str, VmEvent); 20] = [
+        ("allocstall_normal ", VmEvent::AllocstallNormal),
+        ("allocstall_movable ", VmEvent::AllocstallMovable),
+        ("pgsteal_kswapd ", VmEvent::PgstealKswapd),
+        ("pgsteal_direct ", VmEvent::PgstealDirect),
+        ("pgsteal_proactive ", VmEvent::PgstealProactive),
+        ("pgscan_kswapd ", VmEvent::PgscanKswapd),
+        ("pgscan_direct ", VmEvent::PgscanDirect),
+        ("pgscan_proactive ", VmEvent::PgscanProactive),
+        ("pgscan_direct_throttle ", VmEvent::PgscanDirectThrottle),
+        ("pgscan_anon ", VmEvent::PgscanAnon),
+        ("pgscan_file ", VmEvent::PgscanFile),
+        ("pgsteal_anon ", VmEvent::PgstealAnon),
+        ("pgsteal_file ", VmEvent::PgstealFile),
+        ("zone_reclaim_success ", VmEvent::ZoneReclaimSuccess),
+        ("zone_reclaim_failed ", VmEvent::ZoneReclaimFailed),
+        ("slabs_scanned ", VmEvent::SlabsScanned),
+        ("pageoutrun ", VmEvent::Pageoutrun),
+        ("drop_pagecache ", VmEvent::DropPagecache),
+        ("drop_slab ", VmEvent::DropSlab),
+        ("oom_kill ", VmEvent::OomKill),
+    ];
+    // So that there is something to count.
+    narf_memory::reclaim::drop_caches(2);
+    let counts = || LINES.map(|(_, event)| narf_memory::vmstat::events(event));
+    let before = counts();
+    let bytes = gen_vmstat();
+    let after = counts();
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return TestResult::Fail("vmstat is not valid UTF-8");
+    };
+    let held = before.iter().zip(&after);
+    for ((name, _), (&before, &after)) in LINES.iter().zip(held) {
+        let value = (text.lines())
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|value| value.parse::<u64>().ok());
+        if !value.is_some_and(|value| (before..=after).contains(&value)) {
+            return TestResult::Fail("vmstat does not show what reclaim counted");
+        }
+    }
+    let dropped = LINES
+        .iter()
+        .zip(&after)
+        .find(|((name, _), _)| *name == "drop_slab ");
+    if dropped.is_none_or(|(_, count)| *count == 0) {
+        return TestResult::Fail("dropping the kernel's caches is not counted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/aggregate", smoke_vmstat_counts_reclaim);
 
 /// `/proc/vmstat` publishes the allocator-deadlock counters.
 fn smoke_vmstat_publishes_alloc_deadlock_counters() -> TestResult {
@@ -2018,24 +1797,29 @@ fn smoke_vmstat_numa_counters_sum_per_node() -> TestResult {
     if !reported.is_some_and(|hit| (before..=after).contains(&hit)) {
         return TestResult::Fail("vmstat numa_hit is not the per-node sum");
     }
-    // nr_kernel_stack is the kstack mapped-page count, and
-    // zoneinfo's node-0 slab/watermark lines agree with the
-    // system-wide counters instead of hardcoded 0 (#3705).
-    let stack_pages = narf_memory::kstack::mapped_bytes() / narf_memory::PAGE_SIZE as usize;
-    let reported_stack = text.lines().find_map(|line| {
+    // nr_kernel_stack is in KiB, and all of it that of the nodes.
+    let stack_kb = text.lines().find_map(|line| {
         line.strip_prefix("nr_kernel_stack ")
-            .and_then(|value| value.parse::<usize>().ok())
+            .and_then(|value| value.parse::<u64>().ok())
     });
-    if reported_stack != Some(stack_pages) {
-        return TestResult::Fail("vmstat nr_kernel_stack is not the kstack page count");
+    let mapped_kb = narf_memory::kstack::mapped_bytes() as u64 / 1024;
+    if !stack_kb.is_some_and(|kb| kb != 0 && kb <= mapped_kb + 1024) {
+        return TestResult::Fail("vmstat nr_kernel_stack is not the KiB of the stacks");
     }
     let zone_bytes = gen_zoneinfo();
     let Ok(zone_text) = core::str::from_utf8(&zone_bytes) else {
         return TestResult::Fail("zoneinfo is not valid UTF-8");
     };
-    let low = narf_memory::reclaim::watermark_low_node(0);
-    let low_line = alloc::format!("        low      {low}");
-    if !zone_text.lines().any(|line| line == low_line) {
+    let low: Option<u64> = zone_text
+        .split("Node ")
+        .filter(|zone| zone.starts_with("0, "))
+        .map(|zone| {
+            zone.lines()
+                .find_map(|line| line.strip_prefix("        low      "))
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .sum();
+    if low != Some(narf_memory::reclaim::watermark_low_node(0)) {
         return TestResult::Fail("zoneinfo low watermark is not the per-node share");
     }
     TestResult::Pass
@@ -2108,7 +1892,7 @@ fn smoke_consoles_format() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs/aggregate", smoke_consoles_format);
 
-/// /proc/iomem: default placeholder line exists.
+/// /proc/iomem is registered and lists the RAM.
 fn smoke_iomem_default_line() -> TestResult {
     register_all();
     let body = match read_registered(&["iomem"]) {
@@ -2122,7 +1906,7 @@ fn smoke_iomem_default_line() -> TestResult {
     if text.contains("System RAM") {
         TestResult::Pass
     } else {
-        TestResult::Fail("iomem: expected 'System RAM' placeholder")
+        TestResult::Fail("iomem: no 'System RAM' line")
     }
 }
 kernel_test_in!("filesystem/procfs/aggregate", smoke_iomem_default_line);
@@ -2170,7 +1954,7 @@ kernel_test_in!(
 
 fn smoke_filesystems_lists_unmounted_registered_types() -> TestResult {
     use crate::FsError;
-    fn unused_builder(_: &str, _: &str) -> Result<Arc<dyn crate::FsInstance>, FsError> {
+    fn unused_builder(_: &str, _: &str) -> Result<TcbArc<dyn crate::FsInstance>, FsError> {
         Err(FsError::InvalidData)
     }
     crate::register_fstype("unmounted-nodev-fixture", unused_builder);

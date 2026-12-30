@@ -266,22 +266,11 @@ pub(crate) fn guard_raw(at: u64, written: Option<u32>) {
 }
 
 /// `layout` (resolved on the full pool) as an owner resolves it on the
-/// published pool: its pool, and no idle witness on a fused OTG
+/// published pool: its pool, and so no idle witness on a fused OTG
 /// (clocks::Layout::idle_registers).
 pub(crate) fn harvested_layout(layout: Layout) -> Layout {
-    let pool = rdna4::pipe_pool();
-    let mut idle = layout.idle;
-    for entry in idle.iter_mut() {
-        for inst in (0..4u8).filter(|&i| pool.pipe(i).is_none()) {
-            let otg = |r: u64| BASE + (r + u64::from(inst) * 0x80) * 4;
-            if entry.0 == otg(0x1b43) || entry.0 == otg(0x1b84) {
-                *entry = (0, 0);
-            }
-        }
-    }
     Layout {
-        pool,
-        idle,
+        pool: rdna4::pipe_pool(),
         ..layout
     }
 }

@@ -12,9 +12,9 @@
 //!
 //! Parent handling: the consumer KABI is prepare+enable combined,
 //! so the parent (CPRMAN VPU clock) is prepare-enabled on the
-//! first prepare/enable of a gate and disable-unprepared on its
-//! unprepare — the gate bit itself follows enable/disable
-//! exactly, and the parent never drops under a live gate.
+//! first prepare of a gate and disable-unprepared on its unprepare.
+//! The kernel moves the gate bit between the two, so the parent never
+//! drops under a live gate.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]

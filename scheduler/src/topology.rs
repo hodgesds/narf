@@ -334,6 +334,7 @@ pub(crate) fn register_current_cpu(llc: Option<u64>) {
         let ident = read();
         if ident.vendor == Vendor::Amd && ident.family >= 0x17 {
             TOPOLOGY.reclaim_distance.store(32, Ordering::Release);
+            narf_memory::reclaim::set_node_reclaim_distance(32);
         }
     }
     TOPOLOGY.rebuild_capacity_domains();

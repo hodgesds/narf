@@ -29,6 +29,7 @@ use narf_bpf::interp::Outcome;
 use narf_bpf::perf::{Chain, PerfOps, Raw, Site};
 use narf_bpf::prog::{BpfProg, BPF_PROG_TYPE_PERF_EVENT, BPF_PROG_TYPE_TRACEPOINT};
 use narf_lib::percpu::current_cpu;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tracepoint::TaskInfo;
 use narf_linux_perf_uapi::{PERF_ATTR_FLAG_PRECISE_IP_MASK, PERF_COUNT_SW_BPF_OUTPUT};
 #[cfg(feature = "kernel-test")]
@@ -162,7 +163,7 @@ impl PerfOps for Ops {
     /// `perf_event_fd_array_get_ptr`: "ee = ERR_PTR(-EOPNOTSUPP); perf_file =
     /// perf_event_get(fd); ... if (perf_event_read_local(event, &value, NULL,
     /// NULL) == -EOPNOTSUPP) goto err_out;".
-    fn admit(&self, file: &Arc<dyn FileOps>) -> Result<(), i64> {
+    fn admit(&self, file: &TcbArc<dyn FileOps>) -> Result<(), i64> {
         let event = as_perf_event(file).ok_or(EBADF)?;
         if event.attr.flags & PERF_ATTR_FLAG_INHERIT != 0 {
             return Err(EOPNOTSUPP);
@@ -195,7 +196,7 @@ pub(crate) fn install() {
 struct EventRef(core::ptr::NonNull<PerfEventFile>);
 
 // SAFETY: the event behind the pointer is shared between CPUs like any
-// `Arc<PerfEventFile>`, and is used only as `EventRef::get` allows.
+// `TcbArc<PerfEventFile>`, and is used only as `EventRef::get` allows.
 unsafe impl Send for EventRef {}
 // SAFETY: as above.
 unsafe impl Sync for EventRef {}

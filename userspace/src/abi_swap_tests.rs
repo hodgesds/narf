@@ -13,8 +13,9 @@ use alloc::vec::Vec;
 
 use narf_block::BlockIoError as Error;
 use narf_drivers_fs_ext2::testing;
+use narf_filesystem::{memfs, FileOps, FsError, FsInstance};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr};
+use narf_memory::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
 use crate::abi_test_support::*;
 
@@ -37,8 +38,8 @@ struct Disk {
 }
 
 impl Disk {
-    fn new(data: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(data: Vec<u8>) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             data: IrqSafeSpinLock::new(data),
             trims: IrqSafeSpinLock::new(Vec::new()),
         })
@@ -746,3 +747,434 @@ fn smoke_abi_swap_file_on_tmpfs() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/swap", smoke_abi_swap_file_on_tmpfs);
+
+// ── Shared memory ──────────────────────────────────────────────────────
+
+/// Run `body` with a swap area that nothing else has pages in.
+fn with_area(
+    name: &'static str,
+    body: impl FnOnce(&str) -> Result<(), &'static str>,
+) -> TestResult {
+    with_disk(name, mkswap(64), |device, _| {
+        check(swapon(device, HIGHEST) == 0, "swapon failed")?;
+        body(device)
+    })
+}
+
+fn run<T>(future: narf_filesystem::FsFuture<'_, T>) -> Result<T, FsError> {
+    crate::handlers::poll_blocking(future).unwrap_or(Err(FsError::Interrupted))
+}
+
+/// A memfd with a page full of each of `bytes`.
+fn shmem_file(bytes: &[u8]) -> Result<narf_lib::tcb_arena::TcbArc<dyn FileOps>, &'static str> {
+    let file = memfs::new_shmem_file();
+    for (index, byte) in (0u64..).zip(bytes) {
+        let page = alloc::vec![*byte; PAGE];
+        check(
+            run(file.write(index * PAGE as u64, &page)) == Ok(PAGE),
+            "cannot fill the file",
+        )?;
+    }
+    Ok(file)
+}
+
+/// The bytes of `file` at `offset`.
+fn read(file: &dyn FileOps, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
+    let mut bytes = alloc::vec![0xEE; len];
+    let count = run(file.read(offset, &mut bytes))?;
+    bytes.truncate(count);
+    Ok(bytes)
+}
+
+/// How many pages `file` has in memory, and how many in swap.
+fn usage(file: &dyn FileOps) -> (u64, u64) {
+    file.cachestat_range(0, u64::MAX)
+        .map_or((0, 0), |found| (found.nr_cache, found.nr_evicted))
+}
+
+/// Pages of a memfd go to swap and come back for a read, a write to a part of one and a
+/// splice. The file has the same blocks, holes and data all the time.
+fn smoke_abi_swap_takes_pages_of_a_memfd() -> TestResult {
+    const SEEK_DATA: u32 = 3;
+    const SEEK_HOLE: u32 = 4;
+    with_area("shmswap0", |_| {
+        let file = shmem_file(&[0x11, 0x22, 0x33, 0x44])?;
+        check(
+            run(file.truncate(6 * PAGE as u64)) == Ok(()),
+            "cannot grow the file",
+        )?;
+        let (blocks, free) = (file.stat().blocks, swap_totals()?.1);
+        check(memfs::write_out(&*file, 8) == 4, "the pages did not go")?;
+        check(
+            usage(&*file) == (0, 4) && swap_totals()?.1 == free - 4 * PAGE as u64,
+            "the pages are not in swap",
+        )?;
+        check(
+            file.stat().blocks == blocks
+                && run(file.seek(0, SEEK_DATA)) == Ok(0)
+                && run(file.seek(0, SEEK_HOLE)) == Ok(4 * PAGE as u64),
+            "a page in swap is a hole",
+        )?;
+        let across = read(&*file, PAGE as u64 - 8, 16);
+        check(
+            across.is_ok_and(|bytes| bytes[..8] == [0x11; 8] && bytes[8..] == [0x22; 8]),
+            "a read across two pages in swap is wrong",
+        )?;
+        check(
+            usage(&*file) == (2, 2),
+            "a page is not where it was read to",
+        )?;
+        check(
+            run(file.write(2 * PAGE as u64 + 16, &[0x99; 16])) == Ok(16),
+            "a write to a page in swap failed",
+        )?;
+        let page = read(&*file, 2 * PAGE as u64, PAGE).unwrap_or_default();
+        check(
+            page.len() == PAGE
+                && page[..16] == [0x33; 16]
+                && page[16..32] == [0x99; 16]
+                && page[32..].iter().all(|byte| *byte == 0x33),
+            "a write to a part of a page in swap lost the rest",
+        )?;
+        let spliced = file.splice_read_page(3 * PAGE as u64, PAGE);
+        check(
+            matches!(spliced, Ok(Some(_))) && usage(&*file) == (4, 0),
+            "splice did not bring its page back",
+        )?;
+        check(
+            memfs::write_out(&*file, 8) == 3 && usage(&*file) == (1, 3),
+            "a page in a pipe went to swap",
+        )?;
+        drop(spliced);
+        check(
+            memfs::write_out(&*file, 8) == 1,
+            "nobody has the page any more",
+        )?;
+        check(
+            read(&*file, 3 * PAGE as u64, 4) == Ok(alloc::vec![0x44; 4]),
+            "the page of the pipe has other contents",
+        )?;
+        drop(file);
+        check(swap_totals()?.1 == free, "the file left slots behind")
+    })
+}
+kernel_test_in!("syscall_abi/swap", smoke_abi_swap_takes_pages_of_a_memfd);
+
+/// `truncate` and `fallocate` on pages in swap: a page of which a part goes comes back for
+/// that, whole ones only free their slots, and preallocation keeps what there is.
+fn smoke_abi_swap_truncate_and_fallocate_of_a_memfd() -> TestResult {
+    const KEEP_SIZE: u32 = 0x01;
+    const PUNCH_HOLE: u32 = 0x02;
+    const SEEK_DATA: u32 = 3;
+    with_area("shmswap1", |_| {
+        let page = PAGE as u64;
+        let free = swap_totals()?.1;
+        let file = shmem_file(&[0x51, 0x52, 0x53, 0x54])?;
+        check(memfs::write_out(&*file, 8) == 4, "the pages did not go")?;
+        check(
+            run(file.fallocate(PUNCH_HOLE | KEEP_SIZE, 100, 2 * page)) == Ok(()),
+            "cannot punch a hole into pages in swap",
+        )?;
+        let bytes = read(&*file, 0, 4 * PAGE).unwrap_or_default();
+        check(
+            bytes.len() == 4 * PAGE
+                && bytes[..100].iter().all(|byte| *byte == 0x51)
+                && bytes[100..2 * PAGE + 100].iter().all(|byte| *byte == 0)
+                && bytes[2 * PAGE + 100..3 * PAGE]
+                    .iter()
+                    .all(|byte| *byte == 0x53),
+            "the hole does not lie where it was punched",
+        )?;
+        check(
+            file.stat().blocks == 3 * (page / 512),
+            "the page in the hole is still charged",
+        )?;
+        check(
+            memfs::write_out(&*file, 8) == 3,
+            "the pages did not go again",
+        )?;
+        check(
+            run(file.truncate(3 * page + 7)) == Ok(()) && run(file.truncate(4 * page)) == Ok(()),
+            "cannot truncate into a page in swap",
+        )?;
+        let tail = read(&*file, 3 * page, PAGE).unwrap_or_default();
+        check(
+            tail.len() == PAGE && tail[..7] == [0x54; 7] && tail[7..].iter().all(|byte| *byte == 0),
+            "what was cut off is there again",
+        )?;
+        check(
+            run(file.truncate(page)) == Ok(()) && swap_totals()?.1 == free - page,
+            "the pages past the end keep their slots",
+        )?;
+        check(
+            run(file.fallocate(0, 0, 3 * page)) == Ok(())
+                && usage(&*file) == (3, 0)
+                && read(&*file, 0, 4) == Ok(alloc::vec![0x51; 4]),
+            "fallocate does not bring a page back as it was",
+        )?;
+        // Nobody wrote to the new ones, but in swap that is no longer known.
+        check(
+            run(file.seek(page, SEEK_DATA)) == Err(FsError::NoSpace)
+                && memfs::write_out(&*file, 8) == 3
+                && run(file.seek(page, SEEK_DATA)) == Ok(page)
+                && read(&*file, page, 4) == Ok(alloc::vec![0; 4]),
+            "a preallocated page is no page of zeros in swap",
+        )?;
+        drop(file);
+        check(swap_totals()?.1 == free, "the file left slots behind")
+    })
+}
+kernel_test_in!(
+    "syscall_abi/swap",
+    smoke_abi_swap_truncate_and_fallocate_of_a_memfd
+);
+
+/// Finds the address spaces of [`SPACES`], as reclaim does those of tasks.
+struct FixtureSpaces;
+
+impl narf_memory::migrate::AddressSpaceResolver for FixtureSpaces {
+    fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
+        SPACES
+            .lock()
+            .iter()
+            .find(|space| space.root == root)
+            .cloned()
+    }
+}
+
+static FIXTURE_SPACES: FixtureSpaces = FixtureSpaces;
+
+/// Run `body` with two address spaces that have the first page of `file` mapped at `base`, as
+/// faults would map it.
+fn with_mappings(
+    base: u64,
+    file: &dyn FileOps,
+    body: impl FnOnce([&AddressSpace; 2]) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let map = || {
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let phys = file.mmap_fault(0).map_err(|_| "the fault failed")?;
+        let mapped = space.map_region(Region {
+            base: VirtAddr::new(base),
+            len: PAGE as u64,
+            perms: RegionPerms::READ
+                | RegionPerms::WRITE
+                | RegionPerms::SHARED
+                | RegionPerms::EXTERNAL_REFS
+                | RegionPerms::FILE_DEMAND
+                | RegionPerms::SHMEM,
+            phys: alloc::vec![PhysAddr::new(phys)].into(),
+        });
+        // The mapping has taken its own.
+        narf_memory::shmem::release_mapping(phys);
+        mapped.map_err(|_| "fixture mapping")?;
+        // SAFETY: the inactive root is live and owns the region just mapped.
+        unsafe { space.materialize() }.map_err(|_| "materialize")?;
+        let space = Arc::new(space);
+        space.scheduler_attach_user_task();
+        SPACES.lock().push(space.clone());
+        Ok::<_, &'static str>(space)
+    };
+    let first = map();
+    let second = map();
+    narf_memory::migrate::register_address_space_resolver(&FIXTURE_SPACES);
+    let outcome = match (&first, &second) {
+        (Ok(first), Ok(second)) => body([first, second]),
+        (Err(error), _) | (_, Err(error)) => Err(*error),
+    };
+    crate::migrate::install();
+    SPACES.lock().clear();
+    for space in [first, second].into_iter().flatten() {
+        let _ = space.scheduler_detach_user_task();
+    }
+    outcome
+}
+
+/// A page of a memfd that two processes have mapped leaves both before it goes, with what was
+/// stored through a mapping. While one has it locked it stays.
+fn smoke_abi_swap_unmaps_a_shared_page_everywhere() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3560_0000;
+    with_area("shmswap2", |_| {
+        let file = shmem_file(&[0x61])?;
+        with_mappings(BASE, &*file, |both| {
+            let byte = resident(both[0], BASE);
+            check(
+                byte == Some(0x61) && resident(both[1], BASE) == byte,
+                "the page is not mapped",
+            )?;
+            let region = both[0].lookup(VirtAddr::new(BASE)).ok_or("no mapping")?;
+            let phys = *region.phys.first().ok_or("no page")?;
+            // What a store through the mapping would do.
+            // SAFETY: the mappings and the file have the frame.
+            unsafe { phys.kernel_mut_ptr::<u8>().write_volatile(0x62) };
+
+            both[1]
+                .mlock_range_onfault(VirtAddr::new(BASE), PAGE as u64)
+                .map_err(|_| "mlock failed")?;
+            check(
+                memfs::write_out(&*file, 1) == 0 && usage(&*file) == (1, 0),
+                "a page that is locked went to swap",
+            )?;
+            both[1]
+                .munlock_range(VirtAddr::new(BASE), PAGE as u64)
+                .map_err(|_| "munlock failed")?;
+            check(memfs::write_out(&*file, 1) == 1, "the page did not go")?;
+            check(
+                both.iter().all(|space| resident(space, BASE).is_none()),
+                "a process still has the page mapped",
+            )?;
+            let shown = both.map(|space| {
+                let region = narf_memory::RegionMetadata {
+                    base: VirtAddr::new(BASE),
+                    len: PAGE as u64,
+                    perms: region.perms,
+                    kernel_page_kb: 4,
+                };
+                crate::mapped_file::shmem_swap_usage(space, &region, &*file, 0)
+            });
+            check(shown == [1, 1], "smaps does not show the page as in swap")?;
+            check(
+                read(&*file, 0, 2) == Ok(alloc::vec![0x62, 0x61]),
+                "a store through a mapping was lost",
+            )
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/swap",
+    smoke_abi_swap_unmaps_a_shared_page_everywhere
+);
+
+/// A fork child that has not touched a page of shared memory does not keep it from going to
+/// swap, nor does a mapping with a guard marker there.
+fn smoke_abi_swap_takes_a_page_behind_a_fork_and_a_guard() -> TestResult {
+    const BASE: u64 = 0x0000_0080_35a0_0000;
+    with_area("shmswap6", |_| {
+        let file = shmem_file(&[0x65])?;
+        with_mappings(BASE, &*file, |both| {
+            // SAFETY: the fixture's live root, in which no task runs.
+            let child = unsafe { both[0].clone_for_fork() }.map_err(|_| "fork failed")?;
+            both[1]
+                .madvise_guard_install(VirtAddr::new(BASE), PAGE as u64)
+                .map_err(|_| "no guard marker")?;
+            check(
+                resident(both[0], BASE) == Some(0x65)
+                    && resident(both[1], BASE).is_none()
+                    && resident(&child, BASE).is_none(),
+                "not only the parent has the page",
+            )?;
+            check(
+                memfs::write_out(&*file, 1) == 1 && usage(&*file) == (0, 1),
+                "the page did not go",
+            )
+        })?;
+        check(
+            read(&*file, 0, 4) == Ok(alloc::vec![0x65; 4]),
+            "the page came back with other contents",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi/swap",
+    smoke_abi_swap_takes_a_page_behind_a_fork_and_a_guard
+);
+
+/// `swapoff` brings the pages of shared memory back, though no process has them mapped.
+fn smoke_abi_swapoff_brings_shared_memory_back() -> TestResult {
+    with_area("shmswap3", |device| {
+        let file = shmem_file(&[0x71, 0x72, 0x73])?;
+        check(memfs::write_out(&*file, 8) == 3, "the pages did not go")?;
+        check(swapoff(device) == 0, "swapoff failed")?;
+        check(usage(&*file) == (3, 0), "a page is still in the area")?;
+        for (index, byte) in (0u64..).zip([0x71, 0x72, 0x73]) {
+            check(
+                read(&*file, index * PAGE as u64, 4) == Ok(alloc::vec![byte; 4]),
+                "swapoff lost a page",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/swap",
+    smoke_abi_swapoff_brings_shared_memory_back
+);
+
+/// The pages of a tmpfs with `noswap` and of `memfd_secret` never go to swap.
+fn smoke_abi_swap_leaves_noswap_files_alone() -> TestResult {
+    with_area("shmswap4", |_| {
+        let mount = narf_filesystem::TmpFs::from_options("noswap", 0, 0).map_err(|_| "no tmpfs")?;
+        let file = run(mount.root().create("file")).map_err(|_| "cannot create a file")?;
+        for (file, what) in [
+            (file, "a page of a tmpfs without swap went"),
+            (memfs::new_secret_file(), "a page of memfd_secret went"),
+        ] {
+            check(run(file.write(0, &[1; 64])) == Ok(64), "cannot write")?;
+            check(
+                memfs::write_out(&*file, 8) == 0 && usage(&*file) == (1, 0),
+                what,
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/swap", smoke_abi_swap_leaves_noswap_files_alone);
+
+/// A page of shared anonymous memory leaves all processes that have it mapped before it goes to
+/// swap, and the next fault, or `MADV_WILLNEED` before it, finds what was stored there.
+fn smoke_abi_swap_takes_shared_anonymous_memory() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3580_0000;
+    with_area("shmswap5", |_| {
+        let free = swap_totals()?.1;
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let owner = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let file = crate::mapped_file::new_anonymous_shared_file(PAGE as u64, false, &owner)
+            .map_err(|_| "no shared memory")?;
+        let write_out = || crate::mapped_file::__test_write_out_anonymous(&*file, 1);
+        with_mappings(BASE, &*file, |both| {
+            let region = both[1].lookup(VirtAddr::new(BASE)).ok_or("no mapping")?;
+            let phys = *region.phys.first().ok_or("no page")?;
+            // SAFETY: the mappings and the object have the frame.
+            unsafe { phys.kernel_mut_ptr::<u8>().write_volatile(0x5C) };
+            check(
+                write_out() == 1 && usage(&*file) == (0, 1),
+                "the page did not go",
+            )?;
+            check(
+                both.iter().all(|space| resident(space, BASE).is_none()),
+                "a process still has the page mapped",
+            )
+        })?;
+        run(file.read_ahead(0, PAGE as u64, 0)).map_err(|_| "read-ahead failed")?;
+        check(
+            usage(&*file) == (0, 1),
+            "read-ahead gave the object its page",
+        )?;
+        let phys = file.mmap_fault(0).map_err(|_| "the fault failed")?;
+        // SAFETY: `mmap_fault` gave a reference to the frame.
+        let byte = unsafe { PhysAddr::new(phys).kernel_ptr::<u8>().read_volatile() };
+        narf_memory::shmem::release_mapping(phys);
+        check(byte == 0x5C, "what was stored is gone")?;
+        check(
+            usage(&*file) == (1, 0) && swap_totals()?.1 == free,
+            "the page is in memory and in swap",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi/swap",
+    smoke_abi_swap_takes_shared_anonymous_memory
+);
+
+/// "Turning off swap in unprivileged tmpfs mounts unsupported": `noswap` is `EINVAL` without
+/// `CAP_SYS_ADMIN`, by `fsconfig` as by `mount`.
+fn smoke_abi_swap_noswap_needs_privilege() -> TestResult {
+    with_setup(|| {
+        let with = crate::mount_api::may_turn_off_swap();
+        crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
+        let without = crate::mount_api::may_turn_off_swap();
+        check(with && !without, "who may mount a tmpfs without swap")
+    })
+}
+kernel_test_in!("syscall_abi/swap", smoke_abi_swap_noswap_needs_privilege);

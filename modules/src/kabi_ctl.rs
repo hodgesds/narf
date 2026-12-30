@@ -28,6 +28,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{nic, rss};
 
 /// The shared encoding (`modules/src/kabi_ctl_abi.rs`).
@@ -472,7 +473,7 @@ impl nic::NicControl for ModuleNic {
 /// callback (`narf_netif_set_config_callback`) and its ethtool ops.
 #[derive(Debug)]
 struct NicDeviceControl {
-    config: Option<Arc<dyn narf_net::iface::DeviceControl>>,
+    config: Option<TcbArc<dyn narf_net::iface::DeviceControl>>,
     nic: Arc<ModuleNic>,
 }
 
@@ -493,7 +494,7 @@ struct IfaceCtl {
     owner: u64,
     dev: u64,
     ifindex: u32,
-    config: Option<Arc<dyn narf_net::iface::DeviceControl>>,
+    config: Option<TcbArc<dyn narf_net::iface::DeviceControl>>,
     nic: Option<Arc<ModuleNic>>,
 }
 
@@ -503,11 +504,11 @@ static IFACE_CTL: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<IfaceCtl>> =
 /// Install the interface's `DeviceControl` from its two halves.
 fn publish(
     name: &str,
-    config: Option<Arc<dyn narf_net::iface::DeviceControl>>,
+    config: Option<TcbArc<dyn narf_net::iface::DeviceControl>>,
     nic: Option<Arc<ModuleNic>>,
 ) -> bool {
-    let ops: Arc<dyn narf_net::iface::DeviceControl> = match (config, nic) {
-        (config, Some(nic)) => Arc::new(NicDeviceControl { config, nic }),
+    let ops: TcbArc<dyn narf_net::iface::DeviceControl> = match (config, nic) {
+        (config, Some(nic)) => TcbArc::new(NicDeviceControl { config, nic }),
         (Some(config), None) => config,
         (None, None) => return true,
     };
@@ -521,7 +522,7 @@ pub(crate) fn install_config(
     dev: u64,
     ifindex: u32,
     name: &str,
-    config: Arc<dyn narf_net::iface::DeviceControl>,
+    config: TcbArc<dyn narf_net::iface::DeviceControl>,
 ) -> bool {
     let nic = {
         let mut g = IFACE_CTL.lock();
@@ -724,7 +725,7 @@ pub(crate) fn hwmon_register(
     if !narf_bus::driver_match::module_device_live(owner, dev) {
         return Err(ENODEV);
     }
-    let device = Arc::new(ModuleHwmon {
+    let device = narf_lib::sync::shared_arc(ModuleHwmon {
         name: narf_lib::tcb_arena::TcbString::copy_from_str(&info.name),
         labels: info.labels.iter().map(|(l, v)| (intern(l), *v)).collect(),
         ch: OpChannel::new(owner, dev, callback, cookie),
@@ -1041,18 +1042,28 @@ pub(crate) fn intx_bind(
         // A oneshot line is level-triggered: an edge is dropped while masked.
         return Err(ENXIO);
     }
+    // The task below waits for the vector's fire count, so there is nothing
+    // to notify and no domain for the hard half to reach.
     let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let domain = narf_lib::id::DomainId::FRAME;
     // SAFETY: the interrupt controllers are initialised before any module
     // loads, and the module exclusively owns the function whose INTx routes
     // to `line_no` (its live device context, checked by `intx_route`).
     let line = unsafe {
         if flags & INTX_GIC != 0 {
-            narf_interrupts::oneshot::Line::bind_spi_trigger(line_no, true, "module-intx", notify)
+            narf_interrupts::oneshot::Line::bind_spi_trigger(
+                line_no,
+                true,
+                "module-intx",
+                domain,
+                notify,
+            )
         } else {
             narf_interrupts::oneshot::Line::bind_exclusive_polarity(
                 line_no,
                 flags & INTX_ACTIVE_LOW != 0,
                 "module-intx",
+                domain,
                 notify,
             )
         }

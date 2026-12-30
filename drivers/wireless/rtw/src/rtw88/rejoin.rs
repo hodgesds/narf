@@ -4,7 +4,8 @@
 
 //! Explicit fresh credentials over a confirmed reset and preserved netdev.
 use super::{firmware_transport::Io, interface::Device};
-use alloc::{sync::Arc, vec};
+use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::Interface;
 use narf_wireless::{
     AssociateRequest, ScanRequest, SecurityConfig, WirelessError, WirelessNetIface,
@@ -52,11 +53,11 @@ impl Pending {
     }
 }
 pub(super) struct Attempt<I: Io + 'static> {
-    device: Arc<Device<I>>,
+    device: TcbArc<Device<I>>,
     armed: bool,
 }
 impl<I: Io + 'static> Attempt<I> {
-    fn new(device: Arc<Device<I>>) -> Self {
+    fn new(device: TcbArc<Device<I>>) -> Self {
         Self {
             device,
             armed: true,
@@ -73,7 +74,7 @@ impl<I: Io + 'static> Drop for Attempt<I> {
 /// Bind the caller's BSS to this exact fresh generation, using its own scan,
 /// native handshake and final current source receipts. No old peer/key replay.
 pub(super) async fn associate_fresh<I: Io + 'static>(
-    device: &Arc<Device<I>>,
+    device: &TcbArc<Device<I>>,
     pending: Pending,
     current: impl Fn() -> bool,
 ) -> Result<(), Error> {
@@ -152,7 +153,7 @@ pub async fn rejoin_function(
         .map_err(Error::Provision)?;
     let _provision = fresh.provisioning.lock().await;
     associate_fresh(device, pending, || {
-        super::functions::get(address).is_some_and(|current| Arc::ptr_eq(&current, &fresh))
+        super::functions::get(address).is_some_and(|current| TcbArc::ptr_eq(&current, &fresh))
     })
     .await?;
     attempt.armed = false;

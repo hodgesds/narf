@@ -6,20 +6,21 @@
 
 //! The memory of a queued AF_UNIX message is charged to the memory cgroup of
 //! the task that sent it, that of a UDP datagram to the one of the socket it
-//! waits at. What a program has the network keep is charged to its own.
+//! waits at. What a program has the network keep is charged to its own, and so is
+//! a new process.
 
-use alloc::sync::Arc;
 use alloc::vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sysctl::ipv4;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::SockMemcg;
 use narf_net::sk_mem::{ProtoMem, SkMem, TCP_MEM, UDP_MEM};
 
 use crate::abi_test_support::*;
 use crate::socket::{
-    SockAddr, SockError, SocketFile, SocketOp, SocketOpResult, AF_INET, AF_INET6, AF_UNIX,
-    SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM,
+    SockAddr, SockError, SocketFile, SocketOp, SocketOpResult, AF_INET, AF_INET6, AF_NETLINK,
+    AF_UNIX, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
 };
 
 const GROUP: &[u8] = b"/sys/fs/cgroup/t_sockmem\0";
@@ -46,8 +47,9 @@ fn write_file(path: &[u8], text: &[u8]) -> Result<(), &'static str> {
     )
 }
 
-/// `memory.current` of the test cgroup.
+/// `memory.current` of the test cgroup, without what the CPUs keep of it.
 fn current() -> Result<usize, &'static str> {
+    narf_memory::kmem::__drain_for_test();
     let fd = call_open(CURRENT.as_ptr() as u64, u64::from(crate::fd::O_RDONLY))
         .filter(|fd| *fd >= 0)
         .ok_or("opening memory.current failed")?;
@@ -67,7 +69,11 @@ fn current() -> Result<usize, &'static str> {
 }
 
 /// Send as the task in the test cgroup. All else here is done by no task.
-fn send(socket: &Arc<SocketFile>, buf: &[u8], addr: Option<&SockAddr>) -> Result<u64, SockError> {
+fn send(
+    socket: &TcbArc<SocketFile>,
+    buf: &[u8],
+    addr: Option<&SockAddr>,
+) -> Result<u64, SockError> {
     narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
     let sent = socket.dispatch_op(SocketOp::Send {
         buf,
@@ -82,7 +88,7 @@ fn send(socket: &Arc<SocketFile>, buf: &[u8], addr: Option<&SockAddr>) -> Result
     }
 }
 
-fn receive(socket: &Arc<SocketFile>, buf: &mut [u8]) -> Result<usize, SockError> {
+fn receive(socket: &TcbArc<SocketFile>, buf: &mut [u8]) -> Result<usize, SockError> {
     match socket.dispatch_op(SocketOp::Recv { buf, flags: 0 }) {
         SocketOpResult::Received { n, .. } => Ok(n),
         SocketOpResult::Err(error) => Err(error),
@@ -93,8 +99,8 @@ fn receive(socket: &Arc<SocketFile>, buf: &mut [u8]) -> Result<usize, SockError>
 /// `from` sends to `to`: charged while it waits, given back when it is
 /// received, and refused with nothing queued when the cgroup has no memory.
 fn charged_while_queued(
-    from: &Arc<SocketFile>,
-    to: &Arc<SocketFile>,
+    from: &TcbArc<SocketFile>,
+    to: &TcbArc<SocketFile>,
     addr: Option<&SockAddr>,
 ) -> Result<(), &'static str> {
     const LEN: usize = 10_000;
@@ -192,6 +198,11 @@ kernel_test_in!(
 
 /// The `sock` line of the test cgroup's `memory.stat`.
 fn sock_stat() -> Result<usize, &'static str> {
+    stat("sock")
+}
+
+/// The line `key` of the test cgroup's `memory.stat`.
+fn stat(key: &str) -> Result<usize, &'static str> {
     const STAT: &[u8] = b"/sys/fs/cgroup/t_sockmem/memory.stat\0";
     let fd = call_open(STAT.as_ptr() as u64, u64::from(crate::fd::O_RDONLY))
         .filter(|fd| *fd >= 0)
@@ -207,13 +218,16 @@ fn sock_stat() -> Result<usize, &'static str> {
         .ok_or("reading memory.stat failed")? as usize;
     core::str::from_utf8(&buf[..len])
         .ok()
-        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("sock ")))
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
+        })
         .and_then(|bytes| bytes.parse().ok())
-        .ok_or("memory.stat has no sock line")
+        .ok_or("memory.stat has no such line")
 }
 
 /// Make a socket as the task in the test cgroup.
-fn open_socket(domain: u16, kind: u32) -> Arc<SocketFile> {
+fn open_socket(domain: u16, kind: u32) -> TcbArc<SocketFile> {
     narf_memory::install_cgroup_pid_provider(|| Some(FAKE_TASK));
     let socket = SocketFile::new(domain, kind);
     narf_memory::install_cgroup_pid_provider(|| None);
@@ -483,26 +497,57 @@ fn rtnetlink(net: u64, kind: u16, fixed: &[u8], attrs: &[(u16, &[u8])]) -> i32 {
     }))
 }
 
-/// `make` in namespace `net` is charged, `unmake` gives it back, and `make` is
+/// `make` makes `what`, which is charged, `unmake` gives it back, and `make` is
 /// `refused` when there is no memory for it.
 #[cfg(feature = "container")]
 fn charged_while_kept(
+    what: &str,
     make: impl Fn() -> i32,
     unmake: impl Fn() -> i32,
     refused: i32,
 ) -> Result<(), &'static str> {
-    let before = current()?;
-    check(make() == 0, "could not make the object")?;
-    check(current()? > before, "the object is not charged")?;
-    check(unmake() == 0, "could not take the object away")?;
-    check(current()? == before, "the object stayed charged")?;
-    write_file(MAX, b"0")?;
+    // The verdict of a test is a `&'static str`; one that fails is said once.
+    let fail = |why: core::fmt::Arguments<'_>| -> Result<(), &'static str> {
+        let message: &'static str = alloc::format!("{what}: {why}").leak();
+        Err(message)
+    };
+    // In bytes. An object that finds room in a page that is charged already does not
+    // change `memory.current`.
+    let held = || stat("slab_unreclaimable");
+    let before = held()?;
+    let made = make();
+    if made != 0 {
+        return fail(format_args!("could not be made, {made}"));
+    }
+    let with = held()?;
+    if with <= before {
+        return fail(format_args!("not charged, {before} bytes and then {with}"));
+    }
+    let unmade = unmake();
+    if unmade != 0 {
+        return fail(format_args!("could not be taken away, {unmade}"));
+    }
+    let after = held()?;
+    if after != before {
+        return fail(format_args!(
+            "stayed charged, {before} bytes and then {after}"
+        ));
+    }
+    // No CPU has anything ready for the cgroup now, so that an object needs a page.
+    let pages = current()?;
+    write_file(MAX, alloc::format!("{pages}").as_bytes())?;
     let answer = make();
     write_file(MAX, b"max")?;
-    check(
-        answer == refused && current()? == before,
-        "an object past memory.max was made, or refused with another errno",
-    )
+    if answer != refused {
+        return fail(format_args!("past memory.max {answer} and not {refused}"));
+    }
+    let after = held()?;
+    if after != before || current()? != pages {
+        return fail(format_args!(
+            "refused and charged, {before} bytes and then {after}"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "container")]
@@ -536,14 +581,14 @@ fn network_objects() -> Result<(), &'static str> {
     let link = [NAME, LINKINFO];
     let add_link = || ask(RTM_NEWLINK, &[0; 16], &link);
     let del_link = || ask(RTM_DELLINK, &[0; 16], &[NAME]);
-    charged_while_kept(add_link, del_link, ENOMEM)?;
+    charged_while_kept("a device", add_link, del_link, ENOMEM)?;
 
     // `struct fib_rule_hdr` with FR_ACT_TO_TBL; FRA_PRIORITY and FRA_FWMARK.
     let rule = [2, 0, 0, 0, 100, 0, 0, 1, 0, 0, 0, 0];
     let which: [(u16, &[u8]); 2] = [(6, &[7, 0, 0, 0]), (10, &[9, 0, 0, 0])];
     let add_rule = || ask(RTM_NEWRULE, &rule, &which);
     let del_rule = || ask(RTM_DELRULE, &rule, &which);
-    charged_while_kept(add_rule, del_rule, ENOMEM)?;
+    charged_while_kept("a rule", add_rule, del_rule, ENOMEM)?;
 
     check(add_link() == 0, "no device")?;
     let ifindex = narf_net::iface::ifindex_of("memdummy0")
@@ -555,13 +600,13 @@ fn network_objects() -> Result<(), &'static str> {
     let addr4: [(u16, &[u8]); 1] = [(2, &[10, 73, 1, 2])];
     let add_addr = || ask(RTM_NEWADDR, &on, &addr4);
     let del_addr = || ask(RTM_DELADDR, &on, &addr4);
-    charged_while_kept(add_addr, del_addr, ENOBUFS)?;
+    charged_while_kept("an IPv4 address", add_addr, del_addr, ENOBUFS)?;
     on[..2].copy_from_slice(&[10, 64]);
     let ip6 = [0x20, 1, 0xd, 0xb8, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
     let addr6: [(u16, &[u8]); 1] = [(2, &ip6)];
     let add_addr = || ask(RTM_NEWADDR, &on, &addr6);
     let del_addr = || ask(RTM_DELADDR, &on, &addr6);
-    charged_while_kept(add_addr, del_addr, ENOBUFS)?;
+    charged_while_kept("an IPv6 address", add_addr, del_addr, ENOBUFS)?;
 
     // `struct rtmsg` for the main table, on the link; RTA_DST and RTA_OIF.
     let up = {
@@ -576,12 +621,12 @@ fn network_objects() -> Result<(), &'static str> {
     let to4: [(u16, &[u8]); 2] = [(1, &[10, 74, 0, 0]), (4, &ifindex)];
     let add_route = || ask(RTM_NEWROUTE, &route(2, 16), &to4);
     let del_route = || ask(RTM_DELROUTE, &route(2, 16), &to4);
-    charged_while_kept(add_route, del_route, ENOBUFS)?;
+    charged_while_kept("an IPv4 route", add_route, del_route, ENOBUFS)?;
     let net6 = [0x20, 1, 0xd, 0xb8, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let to6: [(u16, &[u8]); 2] = [(1, &net6), (4, &ifindex)];
     let add_route = || ask(RTM_NEWROUTE, &route(10, 64), &to6);
     let del_route = || ask(RTM_DELROUTE, &route(10, 64), &to6);
-    charged_while_kept(add_route, del_route, ENOMEM)?;
+    charged_while_kept("an IPv6 route", add_route, del_route, ENOMEM)?;
 
     // What is left goes with the namespace.
     check(
@@ -664,10 +709,15 @@ fn epoll_watches() -> Result<(), &'static str> {
     };
     let outcome = (|| {
         let before = current()?;
+        // In bytes: `memory.current` is in whole pages.
+        let slab = stat("slab_unreclaimable")?;
         check(ctl(EPOLL_CTL_ADD) == Some(0), "could not add a watch")?;
-        check(current()? > before, "a watch is not charged")?;
+        check(stat("slab_unreclaimable")? > slab, "a watch is not charged")?;
         check(ctl(EPOLL_CTL_DEL) == Some(0), "could not delete a watch")?;
-        check(current()? == before, "a deleted watch stayed charged")?;
+        check(
+            stat("slab_unreclaimable")? == slab && current()? == before,
+            "a deleted watch stayed charged",
+        )?;
         write_file(MAX, b"0")?;
         let answer = ctl(EPOLL_CTL_ADD);
         write_file(MAX, b"max")?;
@@ -688,12 +738,351 @@ kernel_test_in!(
     smoke_epoll_watches_are_charged_to_their_makers_cgroup
 );
 
+/// A number of the `cgroup.stat` of the root.
+fn root_stat(key: &str) -> Result<u64, &'static str> {
+    const STAT: &[u8] = b"/sys/fs/cgroup/cgroup.stat\0";
+    let fd = call_open(STAT.as_ptr() as u64, u64::from(crate::fd::O_RDONLY))
+        .filter(|fd| *fd >= 0)
+        .ok_or("opening cgroup.stat failed")?;
+    let mut buf = [0u8; 1024];
+    let read = call(
+        Syscall::Read.raw(),
+        a2(fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64),
+    );
+    let _ = call(Syscall::Close.raw(), a0(fd as u64));
+    let len = read
+        .filter(|len| *len > 0)
+        .ok_or("reading cgroup.stat failed")? as usize;
+    let text = core::str::from_utf8(&buf[..len]).map_err(|_| "cgroup.stat is not text")?;
+    let line = (text.lines()).find_map(|line| line.strip_prefix(key)?.strip_prefix(' '));
+    line.and_then(|number| number.parse().ok())
+        .ok_or("cgroup.stat lacks a number")
+}
+
+/// A socket keeps the cgroup of the task that made it from being gone after `rmdir`,
+/// whatever its family and with no controller on, until it is closed; and a connection
+/// that comes in keeps that of its listener (`cgroup_sk_alloc`, `cgroup_sk_clone`).
+fn smoke_socket_keeps_its_cgroup_dying() -> TestResult {
+    use narf_filesystem::cgroupfs::{attach_by_path, task_exited, task_released};
+    const GROUP: &[u8] = b"/sys/fs/cgroup/t_sockdying\0";
+    const DYING: &str = "nr_dying_descendants";
+
+    let leave = || {
+        task_exited(FAKE_TASK);
+        task_released(FAKE_TASK);
+    };
+    with_setup(|| {
+        for (domain, kind) in [
+            (AF_UNIX, SOCK_DGRAM),
+            (AF_NETLINK, SOCK_RAW),
+            (AF_INET, SOCK_DGRAM),
+            (AF_INET, SOCK_STREAM),
+        ] {
+            leave();
+            let _ = call_rmdir(GROUP.as_ptr() as u64);
+            check(
+                call_mkdir(GROUP.as_ptr() as u64, 0o755) == Some(0),
+                "mkdir of the test cgroup failed",
+            )?;
+            let placed = attach_by_path("/t_sockdying", FAKE_TASK);
+            let mut socket = SocketFile::new(domain, kind);
+            leave();
+            let before = root_stat(DYING);
+            let removed = call_rmdir(GROUP.as_ptr() as u64);
+            check(
+                placed.is_ok() && removed == Some(0),
+                "a cgroup with a socket cannot be removed",
+            )?;
+            let before = before?;
+            check(
+                root_stat(DYING)? == before + 1,
+                "a removed cgroup with a socket is not dying",
+            )?;
+            if kind == SOCK_STREAM {
+                // Made by a task of the root now.
+                let child = SocketFile::new(domain, kind);
+                child.inherit_cgroup(&socket);
+                socket = child;
+                check(
+                    root_stat(DYING)? == before + 1,
+                    "a connection does not keep the cgroup of its listener",
+                )?;
+            }
+            drop(socket);
+            check(
+                root_stat(DYING)? == before,
+                "a removed cgroup is dying without a socket",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/socket", smoke_socket_keeps_its_cgroup_dying);
+
+fn new_tasks() -> Result<(), &'static str> {
+    const SIGCHLD: u64 = 17;
+    const ENOMEM: i64 = -12;
+    // Without one there is nothing to copy, which is ENOMEM as well.
+    install_test_address_space()?;
+    let before = current()?;
+    write_file(MAX, b"0")?;
+    // The generic system call table has no `fork`.
+    #[cfg(target_arch = "x86_64")]
+    let forked = as_member(|| call(Syscall::Fork.raw(), a0(0)));
+    let cloned = as_member(|| call(Syscall::Clone.raw(), a1(SIGCHLD, 0)));
+    write_file(MAX, b"max")?;
+    // The reclaim that these asked for finds room.
+    narf_memory::memcg::__run_requests_for_test();
+    #[cfg(target_arch = "x86_64")]
+    check(
+        forked == Some(ENOMEM),
+        "fork made a process past memory.max, or failed with another errno",
+    )?;
+    check(
+        cloned == Some(ENOMEM),
+        "clone made a process past memory.max, or failed with another errno",
+    )?;
+    check(
+        current()? == before,
+        "a refused process left a charge behind",
+    )
+}
+
+/// `memcg_charge_kernel_stack`: the cgroup of the parent pays for the kernel stack of a new
+/// process, so that there is none without memory for it.
+fn smoke_new_task_is_charged_to_its_makers_cgroup() -> TestResult {
+    in_test_group(new_tasks)
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_new_task_is_charged_to_its_makers_cgroup
+);
+
+/// `path` can be opened by the task in the test cgroup only with room below `memory.max`,
+/// and is charged for as long as it is open.
+fn open_files() -> Result<(), &'static str> {
+    const ENOMEM: i64 = -12;
+    let open = || {
+        as_member(|| call_open(MAX.as_ptr() as u64, u64::from(crate::fd::O_RDONLY)))
+            .ok_or("open gave no result")
+    };
+    let close = |fd: i64| call(Syscall::Close.raw(), a0(fd as u64)) == Some(0);
+    // What it finds on the way may stay in the caches.
+    let first = open()?;
+    check(first >= 0 && close(first), "a file did not open")?;
+    let before = current()?;
+    let slab = stat("slab_unreclaimable")?;
+    let fd = open()?;
+    check(fd >= 0, "a file did not open below memory.max")?;
+    let held = stat("slab_unreclaimable")?;
+    // No task of the cgroup closes it.
+    check(close(fd), "closing the file failed")?;
+    check(
+        held >= slab + crate::fd::OPEN_FILE_BYTES as usize,
+        "an open file is not charged to the cgroup of its opener",
+    )?;
+    check(
+        stat("slab_unreclaimable")? == slab && current()? == before,
+        "a closed file stayed charged",
+    )?;
+    write_file(MAX, b"0")?;
+    let refused = open()?;
+    write_file(MAX, b"max")?;
+    narf_memory::memcg::__run_requests_for_test();
+    check(refused == ENOMEM, "a file past memory.max is not ENOMEM")
+}
+
+/// Past `memory.max` a call that makes a file, a message queue, a pipe or a timer makes
+/// nothing, and has the errno that Linux has for it.
+fn new_files_past_the_limit() -> Result<(), &'static str> {
+    const CLOCK_MONOTONIC: u64 = 1;
+    let mut out = [0u32; 2];
+    let to = out.as_mut_ptr() as u64;
+    let mask = 0u64;
+    let calls = [
+        // `anon_inode_getfile`: ENOMEM.
+        (Syscall::Eventfd, a1(0, 0), -12),
+        (Syscall::EpollCreate, a0(0), -12),
+        (Syscall::TimerfdCreate, a1(CLOCK_MONOTONIC, 0), -12),
+        (
+            Syscall::Signalfd,
+            a3(u64::MAX, core::ptr::from_ref(&mask) as u64, 8, 0),
+            -12,
+        ),
+        // `newque`: ENOMEM.
+        (Syscall::Msgget, a1(0, 0o1600), -12),
+        // `create_pipe_files`: ENFILE.
+        (Syscall::Pipe2, a1(to, 0), -23),
+        // `__shmem_get_inode`: ENOSPC.
+        (Syscall::MemfdCreate, a1(c"memcg".as_ptr() as u64, 0), -28),
+        // `alloc_posix_timer`: EAGAIN.
+        (Syscall::TimerCreate, a2(CLOCK_MONOTONIC, 0, to), -11),
+    ];
+    let before = current()?;
+    write_file(MAX, b"0")?;
+    let refused =
+        calls.map(|(syscall, args, errno)| as_member(|| call(syscall.raw(), args)) == Some(errno));
+    write_file(MAX, b"max")?;
+    narf_memory::memcg::__run_requests_for_test();
+    check(
+        refused.iter().all(|refused| *refused),
+        "a call past memory.max did something, or has another errno",
+    )?;
+    check(
+        current()? <= before,
+        "a call that was refused left a charge behind",
+    )
+}
+
+fn smoke_memcg_new_files_past_the_limit() -> TestResult {
+    in_test_group(new_files_past_the_limit)
+}
+kernel_test_in!("userspace/socket", smoke_memcg_new_files_past_the_limit);
+
+fn smoke_memcg_open_file_is_charged_to_its_opener() -> TestResult {
+    in_test_group(open_files)
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_memcg_open_file_is_charged_to_its_opener
+);
+
+/// The memory map of a program, each mapping in it and its descriptor table are charged to
+/// the cgroup of the task that makes them, whoever takes them away.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn tables_of_a_process() -> Result<(), &'static str> {
+    use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr, VMA_BYTES};
+    const BASE: u64 = 0x5e10_0000;
+    let slab = || stat("slab_unreclaimable");
+    let before = slab()?;
+    // SAFETY: the kernel page tables and the direct map are up, and no CPU loads this
+    // address space.
+    let space = as_member(|| unsafe { AddressSpace::new_for_user() })
+        .map_err(|_| "no memory for an address space")?;
+    let empty = slab()?;
+    check(
+        empty >= before + size_of::<AddressSpace>(),
+        "a memory map is not charged",
+    )?;
+    let map = |at: u64| {
+        space.map_region(Region {
+            base: VirtAddr::new(at),
+            len: 4096,
+            perms: RegionPerms::READ,
+            phys: alloc::vec![narf_memory::PhysAddr::new(0)].into(),
+        })
+    };
+    // Not next to each other, so that they stay two.
+    let mapped = as_member(|| map(BASE).and_then(|()| map(BASE + 0x4000)));
+    check(mapped.is_ok(), "mapping failed")?;
+    check(
+        slab()? == empty + 2 * VMA_BYTES as usize,
+        "each mapping is not charged once",
+    )?;
+    check(
+        space.unmap_region(VirtAddr::new(BASE)).is_ok() && slab()? == empty + VMA_BYTES as usize,
+        "a mapping that is gone is still charged",
+    )?;
+    drop(space);
+    check(
+        slab()? == before,
+        "a memory map that is gone is still charged",
+    )
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memcg_mappings_are_charged_to_their_maker() -> TestResult {
+    in_test_group(tables_of_a_process)
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "userspace/socket",
+    smoke_memcg_mappings_are_charged_to_their_maker
+);
+
+/// What `make` makes is charged to the cgroup of the task, `least` bytes or more, until
+/// `unmake` has taken it away, which no task of the cgroup does.
+fn object_is_charged<T>(
+    least: usize,
+    make: impl FnOnce() -> Result<T, &'static str>,
+    unmake: impl FnOnce(T) -> bool,
+) -> Result<(), &'static str> {
+    let before = stat("slab_unreclaimable")?;
+    let object = as_member(make)?;
+    let held = stat("slab_unreclaimable")?;
+    check(unmake(object), "could not take the object away")?;
+    check(
+        held >= before + least,
+        "an object is not charged to the cgroup of its maker",
+    )?;
+    check(
+        stat("slab_unreclaimable")? == before,
+        "an object that is gone is still charged",
+    )
+}
+
+fn ipc_objects() -> Result<(), &'static str> {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_RMID: u64 = 0;
+    const LEN: usize = 1000;
+    let made = |answer: Option<i64>| {
+        answer
+            .filter(|id| *id >= 0)
+            .map(|id| id as u64)
+            .ok_or("could not make the object")
+    };
+    let semaphores = || made(call(Syscall::Semget.raw(), a2(0, 20, IPC_CREAT | 0o600)));
+    let queue = || made(call(Syscall::Msgget.raw(), a1(0, IPC_CREAT | 0o600)));
+    object_is_charged(20 * 4, semaphores, |id| {
+        call(Syscall::Semctl.raw(), a3(id, 0, IPC_RMID, 0)) == Some(0)
+    })?;
+    object_is_charged(1, queue, |id| {
+        call(Syscall::Msgctl.raw(), a2(id, IPC_RMID, 0)) == Some(0)
+    })?;
+    // The message belongs to its sender, and goes with the queue.
+    let id = queue()?;
+    let mut message = vec![0u8; 8 + LEN];
+    message[0] = 1;
+    let sent = object_is_charged(
+        LEN,
+        || {
+            let args = a3(id, message.as_ptr() as u64, LEN as u64, 0);
+            made(call(Syscall::Msgsnd.raw(), args))
+        },
+        |_| call(Syscall::Msgctl.raw(), a2(id, IPC_RMID, 0)) == Some(0),
+    );
+    sent.map_err(|_| "a message is not charged to the cgroup of its sender")?;
+    // As large as a program may make it.
+    const SLOTS: usize = 256;
+    object_is_charged(
+        narf_filesystem::pipe_buffer::PipeBufs::array_bytes(SLOTS) as usize,
+        || {
+            let pipe = crate::pipe::pipe_pair();
+            let size = crate::pipe::resize(&*pipe.0, (SLOTS * 4096) as u32);
+            let grown = matches!(size, Some(Ok(_)));
+            grown
+                .then_some(pipe)
+                .ok_or("could not make the pipe larger")
+        },
+        |pipe| {
+            drop(pipe);
+            true
+        },
+    )
+}
+
+fn smoke_memcg_ipc_is_charged_to_its_maker() -> TestResult {
+    in_test_group(ipc_objects)
+}
+kernel_test_in!("userspace/socket", smoke_memcg_ipc_is_charged_to_its_maker);
+
 /// Run `test` with [`FAKE_TASK`] in a memory cgroup of its own, and no task
 /// current for a charge.
 fn in_test_group(test: fn() -> Result<(), &'static str>) -> TestResult {
     let mut built_in = true;
     let result = with_setup(|| {
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let _ = call_rmdir(GROUP.as_ptr() as u64);
         check(
             call_mkdir(GROUP.as_ptr() as u64, 0o755) == Some(0),
@@ -708,6 +1097,7 @@ fn in_test_group(test: fn() -> Result<(), &'static str>) -> TestResult {
                 });
             narf_scheduler::install_memory_pid_provider();
             narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+            narf_filesystem::cgroupfs::task_released(FAKE_TASK);
             let _ = write_file(CONTROL, b"-memory");
             outcome
         } else {
@@ -723,3 +1113,114 @@ fn in_test_group(test: fn() -> Result<(), &'static str>) -> TestResult {
         TestResult::Skip("the memory controller is not built in")
     }
 }
+
+#[cfg(feature = "container")]
+fn namespaces() -> Result<(), &'static str> {
+    use crate::namespaces::{room_for, UtsNamespace, CLONE_NEWNS, CLONE_NEWUTS};
+    use crate::pid_ns::PidNamespace;
+
+    fn gone<T>(object: T) -> bool {
+        drop(object);
+        true
+    }
+
+    object_is_charged(
+        size_of::<UtsNamespace>(),
+        || Ok(UtsNamespace::clone_from(&UtsNamespace::new_default())),
+        gone,
+    )?;
+    object_is_charged(
+        size_of::<PidNamespace>(),
+        || Ok(PidNamespace::new_child(None, None)),
+        gone,
+    )?;
+    // With what it copies.
+    let mounts = narf_filesystem::initial_mount_ns().copy_bytes();
+    object_is_charged(
+        mounts as usize + 1,
+        || {
+            check(
+                room_for(CLONE_NEWNS | CLONE_NEWUTS),
+                "a cgroup without a limit has no room for a namespace",
+            )?;
+            Ok(narf_filesystem::MountNamespace::snapshot_global())
+        },
+        gone,
+    )
+}
+
+#[cfg(feature = "container")]
+fn smoke_memcg_namespaces_are_charged_to_their_maker() -> TestResult {
+    in_test_group(namespaces)
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "userspace/socket",
+    smoke_memcg_namespaces_are_charged_to_their_maker
+);
+
+/// An event of [`events_of_a_group`].
+struct Noted(narf_memory::KernelCharge);
+
+impl Noted {
+    const BYTES: usize = 5000;
+}
+
+impl crate::fsnotify::group::Queued for Noted {
+    fn overflow() -> Self {
+        Self(narf_memory::KernelCharge::NONE)
+    }
+
+    fn is_overflow(&self) -> bool {
+        self.0.bytes() == 0
+    }
+
+    fn bytes(&self) -> usize {
+        Self::BYTES
+    }
+
+    fn hold(&mut self, memory: narf_memory::KernelCharge) {
+        self.0 = memory;
+    }
+
+    fn merge_into(&self, _queue: &mut alloc::collections::VecDeque<Self>) -> bool {
+        false
+    }
+}
+
+fn events_of_a_group() -> Result<(), &'static str> {
+    use crate::fsnotify::group::{Group, Put, Queue, Queued};
+
+    let memory = as_member(Group::memory).ok_or("no room for a group")?;
+    let queue = Queue::new(8, memory);
+    let before = stat("slab_unreclaimable")?;
+    // Whoever causes it is in no cgroup.
+    let first = queue.put(Noted::overflow());
+    let held = stat("slab_unreclaimable")?;
+    write_file(MAX, alloc::format!("{}", current()?).as_bytes())?;
+    let second = queue.put(Noted::overflow());
+    let third = queue.put(Noted::overflow());
+    write_file(MAX, b"max")?;
+    let left = queue.close();
+    check(
+        first == Put::Queued && held == before + Noted::BYTES,
+        "an event is not charged to the cgroup of who watches",
+    )?;
+    check(
+        (second, third, left.len()) == (Put::Overflowed, Put::Lost, 2),
+        "an event past memory.max does not make the queue overflow",
+    )?;
+    drop(left);
+    check(
+        stat("slab_unreclaimable")? == before,
+        "an event that was read is still charged",
+    )
+}
+
+fn smoke_memcg_events_are_charged_to_who_watches() -> TestResult {
+    in_test_group(events_of_a_group)
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_memcg_events_are_charged_to_who_watches
+);

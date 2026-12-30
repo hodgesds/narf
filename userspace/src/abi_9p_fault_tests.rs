@@ -29,6 +29,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -44,15 +45,15 @@ fn lookup_9p_as() -> Option<Arc<AddressSpace>> {
 
 struct Fixture {
     aspace: Arc<AddressSpace>,
-    ops: Arc<dyn FileOps>,
+    ops: TcbArc<dyn FileOps>,
     fd: u64,
 }
 
-fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_fd(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
-            ops: Arc::clone(ops),
+            ops: TcbArc::clone(ops),
             offset: 0,
             flags: 0,
             status_flags: O_RDWR,
@@ -63,8 +64,8 @@ fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
 }
 
 fn open_narf(
-    volume: &Arc<narf_drivers_fs_9p::volume::NinepVolume>,
-) -> Result<Arc<dyn FileOps>, &'static str> {
+    volume: &TcbArc<narf_drivers_fs_9p::volume::NinepVolume>,
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
     crate::handlers::poll_io_to_completion(volume.root().lookup_async("narf.txt"))
         .and_then(|r| r.ok())
         .ok_or("lookup of narf.txt failed")
@@ -82,7 +83,7 @@ fn with_9p(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static str>)
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *NINEP_AS.lock() = Some(Arc::clone(&aspace));
+        drop(NINEP_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_9p_as);
         let result = (|| {
             let transport =
@@ -105,7 +106,7 @@ fn with_9p(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static str>)
             body(&Fixture { aspace, ops, fd })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *NINEP_AS.lock() = None;
+        drop(NINEP_AS.replace(None));
         result
     })
 }

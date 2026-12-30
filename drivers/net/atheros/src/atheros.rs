@@ -50,9 +50,10 @@
 
 #![allow(dead_code)]
 
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
-use alloc::sync::Arc;
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
     MmioRegion, Write,
@@ -537,7 +538,7 @@ impl AtlNic {
     pub unsafe fn bring_up(
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
-    ) -> Result<Arc<Self>, NicError> {
+    ) -> Result<TcbArc<Self>, NicError> {
         let dma_device =
             narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| NicError::NoMemory)?;
 
@@ -708,7 +709,7 @@ impl AtlNic {
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
-        let atl = Arc::new(Self {
+        let atl = TcbArc::new(Self {
             mmio,
             tpd_ring,
             tpd_pool,
@@ -803,7 +804,7 @@ impl AtlNic {
                 d.addr_hi,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
@@ -812,7 +813,7 @@ impl AtlNic {
                 d.word0,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // Doorbell: bump the TPD producer index via REG_RING_COUNT's
         // upper 16 bits would be wrong — the chip auto-prefetches as
@@ -856,6 +857,8 @@ impl AtlNic {
         if word2 & RRS_OWN == 0 {
             return None;
         }
+        // Read the buffer only after the status that says it is filled.
+        dma_rmb();
 
         let len = (word2 & RRS_LEN_MASK) as usize;
         let rfd_slot = ((word2 & RRS_RFD_INDEX_MASK) >> RRS_RFD_INDEX_SHIFT) as usize;
@@ -896,7 +899,7 @@ impl AtlNic {
                 0,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         *head_g = (*head_g + 1) % (RRS_RING_LEN as u32);
         Some(out)
@@ -931,7 +934,7 @@ impl AtlNic {
 
     /// Live carrier read: the same BMSR sample
     /// [`Self::refresh_link_state`] takes, without the `&mut` store.
-    /// The RX pump holds only an `Arc<AtlNic>`, so the publication
+    /// The RX pump holds only an `TcbArc<AtlNic>`, so the publication
     /// path (issue #791) samples through this. BMSR's link bit is
     /// sticky-low, so — as at bring-up — the first read latches and
     /// the second is current.
@@ -1262,6 +1265,18 @@ impl AtlNic {
     }
 }
 
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct AtlPm(TcbArc<AtlNic>);
+
+impl narf_power::device_pm::DevicePmOps for AtlPm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for AtlNic {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         self.suspend()
@@ -1282,7 +1297,7 @@ impl narf_power::device_pm::DevicePmOps for AtlNic {
 /// traffic instead of being dropped by a singleton slot (issue
 /// #795). The vec never shrinks, so a live controller's cookie
 /// stays valid for the kernel lifetime.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<AtlNic>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<AtlNic>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// `SendCtxFn` registered with `narf_net::iface` at probe time; the
@@ -1365,7 +1380,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // interface name. There is no atheros detach path to withdraw
     // the entry from yet — the CONTROLLER slot is never drained
     // either, so the entry lives as long as the device does.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(AtlPm(dev.clone())));
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {
@@ -1393,7 +1408,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 }
 
 fn spawn_pumps(
-    device: Arc<AtlNic>,
+    device: TcbArc<AtlNic>,
     rx_prod: Producer<Frame, RX_RING_N>,
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
@@ -1412,7 +1427,7 @@ fn spawn_pumps(
     });
 }
 
-async fn atheros_rx_pump(device: Arc<AtlNic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
+async fn atheros_rx_pump(device: TcbArc<AtlNic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
     // Carrier refresh (issue #791): the datapath is polled, so this
     // pump is the family's link observer; a BMSR transition
     // republishes the iface metadata.
@@ -1459,7 +1474,7 @@ async fn atheros_rx_pump(device: Arc<AtlNic>, mut rx_prod: Producer<Frame, RX_RI
     }
 }
 
-async fn atheros_tx_pump(device: Arc<AtlNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn atheros_tx_pump(device: TcbArc<AtlNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         let _ = device.transmit(frame.payload());
     }
@@ -1495,7 +1510,7 @@ fn name_for(did: u16) -> &'static str {
 
 /// One probed port, as the net stack sees it.
 ///
-/// This owns its `Arc<AtlNic>` rather than looking the controller up
+/// This owns its `TcbArc<AtlNic>` rather than looking the controller up
 /// in a module-level static. That is what makes multiple ports work:
 /// `Interface::rx_ring` / `tx_ring` return references borrowed from
 /// `&self`, so an interface with no storage of its own has to hand
@@ -1505,7 +1520,7 @@ fn name_for(did: u16) -> &'static str {
 #[derive(Debug)]
 pub struct AtlHwNic {
     /// This port's controller; the rings are borrowed out of it.
-    nic: Arc<AtlNic>,
+    nic: TcbArc<AtlNic>,
     /// Pre-publish fallback name, used by [`narf_net::Interface::name`]
     /// before probe publishes the dynamic `eth%d` name.
     name: &'static str,
@@ -1591,7 +1606,7 @@ pub fn is_probed() -> bool {
 /// The probed controller at `index`, if it exists. The index is the
 /// cookie probe assigned (see `CONTROLLERS`); it is stable for the
 /// kernel lifetime because the vec never shrinks.
-pub fn controller(index: usize) -> Option<Arc<AtlNic>> {
+pub fn controller(index: usize) -> Option<TcbArc<AtlNic>> {
     CONTROLLERS.lock().get(index).cloned()
 }
 
@@ -1606,5 +1621,5 @@ pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut AtlNic) -> R) ->
     CONTROLLERS
         .lock()
         .get_mut(index)
-        .map(|a| f(Arc::get_mut(a).expect("AtlNic static has multiple owners")))
+        .map(|a| f(TcbArc::get_mut(a).expect("AtlNic static has multiple owners")))
 }

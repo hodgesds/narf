@@ -346,6 +346,7 @@ pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
         ap_block = (block, block_len);
         ap_gs_block = super::percpu::init_ap(id, rsp0_top, irq_top);
         super::percpu::guard_irq_stack();
+        super::percpu::install_softirq_stack();
         super::gdt::guard_ist_stacks();
         super::gdt::guard_rsp0_stack();
         super::syscall::enable();

@@ -13,6 +13,8 @@ use super::super::{
 };
 use super::*;
 use narf_capabilities::{Cap, Grant as RegisterGrant, Write};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_wireless::ap_control::RadioControlAuthority;
 
 #[path = "p2p_device.rs"]
@@ -26,7 +28,7 @@ pub(in crate::iwlwifi) use kind::Parent;
 /// retains the actual grant and returned Write receipt, never a name lookup.
 pub(in crate::iwlwifi) struct Host {
     registration: IrqSafeSpinLock<Option<Registration>>,
-    child: IrqSafeSpinLock<Weak<Child>>,
+    child: IrqSafeSpinLock<Option<TcbWeak<Child>>>,
     signal: Arc<Signal>,
 }
 struct Signal(IrqSafeSpinLock<Option<Waker>>);
@@ -45,7 +47,7 @@ impl Host {
     pub(in crate::iwlwifi) fn new() -> Self {
         Self {
             registration: IrqSafeSpinLock::new(None),
-            child: IrqSafeSpinLock::new(Weak::new()),
+            child: IrqSafeSpinLock::new(None),
             signal: Arc::new(Signal(IrqSafeSpinLock::new(None))),
         }
     }
@@ -59,11 +61,11 @@ impl Host {
     pub(in crate::iwlwifi) fn registration(&self) -> Option<Registration> {
         *self.registration.lock()
     }
-    pub(in crate::iwlwifi) fn attach(&self, child: &Arc<Child>) {
-        *self.child.lock() = Arc::downgrade(child);
+    pub(in crate::iwlwifi) fn attach(&self, child: &TcbArc<Child>) {
+        *self.child.lock() = Some(TcbArc::downgrade(child));
     }
-    pub(in crate::iwlwifi) fn child(&self) -> Option<Arc<Child>> {
-        self.child.lock().upgrade()
+    pub(in crate::iwlwifi) fn child(&self) -> Option<TcbArc<Child>> {
+        self.child.lock().as_ref().and_then(TcbWeak::upgrade)
     }
     pub(in crate::iwlwifi) fn waker(&self) -> Waker {
         // Every request watches the same retained physical owner, rather
@@ -98,7 +100,7 @@ impl Device {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         authority.check_for(self)?;
         authority.require_mode(2)?;
         if iftype != 10 || !self.p2p_capable() || !authority.has_reservation() {
@@ -161,7 +163,7 @@ impl Device {
             own,
             namespace,
         )?;
-        *self.p2p.child.lock() = Arc::downgrade(&child);
+        *self.p2p.child.lock() = Some(TcbArc::downgrade(&child));
         Ok(child)
     }
     pub(in crate::iwlwifi) fn p2p_capable(&self) -> bool {

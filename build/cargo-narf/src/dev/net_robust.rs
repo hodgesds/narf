@@ -531,7 +531,8 @@ fn bigio_server(mut s: TcpStream, _r: &Report) -> Result<(), String> {
             wait_eof(&mut s)
         }
         3 => {
-            let mut buf = vec![0u8; 100_000];
+            // `inq_len` of the guest: within the first window of its socket.
+            let mut buf = vec![0u8; 50_000];
             rfill(&mut buf, 0, seed);
             io(s.write_all(&buf), "SIOCINQ bytes")?;
             if read_byte(&mut s)? != b'G' {
@@ -693,7 +694,10 @@ pub fn expected_tokens(cfg: RobustConfig, ns_ok: bool) -> Vec<(&'static str, u64
             out.push((tok, if l { longt } else { short }));
         }
     };
-    add(s & SLIRP_WRAP != 0, "netserve-wrap-ok", 300, 3600);
+    // A busy CI runner emulates the guest at 0.7 MB/s each way, a quarter of what an
+    // idle one does: over six minutes for this phase. A stream that stands still ends
+    // sooner, by the timeouts of the two sockets.
+    add(s & SLIRP_WRAP != 0, "netserve-wrap-ok", 900, 3600);
     add(s & SLIRP_ZWIN_RX != 0, "netserve-zwin-rx-ok", 180, 900);
     add(s & SLIRP_ZWIN_TX != 0, "netserve-zwin-tx-ok", 180, 900);
     add(s & SLIRP_BIGIO != 0, "netserve-bigio-ok", 180, 180);

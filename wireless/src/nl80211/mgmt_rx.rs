@@ -52,7 +52,7 @@ struct Registration {
     matched: Vec<u8>,
 }
 
-static REGISTRATIONS: IrqSafeSpinLock<Vec<Registration>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRATIONS: SharedRegistryLock<Vec<Registration>> = SharedRegistryLock::new(Vec::new());
 
 /// The driver lets nl80211 own this interface type's registrations.
 pub(super) fn supported(iface: &dyn crate::WirelessNetIface) -> bool {

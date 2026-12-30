@@ -63,13 +63,14 @@ pub(crate) fn sys_mincore(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let out = match as_ref.residency_range(VirtAddr::new(addr), a.arg1) {
+    let mut out = match as_ref.residency_range(VirtAddr::new(addr), a.arg1) {
         Ok(out) => out,
         Err(_) => {
             ctx.set_return(errno_ret(ENOMEM));
             return;
         }
     };
+    crate::mapped_file::add_resident_shmem(&as_ref, addr, &mut out);
     // SAFETY: `vec_ptr` is the user residency-vector pointer; copy_to_user
     // range-validates the `pages`-byte write.
     if !out.is_empty() && unsafe { copy_to_user(vec_ptr, &out) }.is_err() {

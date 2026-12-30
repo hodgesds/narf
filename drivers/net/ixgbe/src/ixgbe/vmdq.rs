@@ -1190,6 +1190,14 @@ impl VfTable {
             pf_link_up: false,
         }
     }
+
+    /// Make it a fresh one in place: with 11 KiB it is too large for the stack.
+    pub fn reset(&mut self) {
+        for vf in &mut self.vfs {
+            *vf = VfState::new();
+        }
+        self.pf_link_up = false;
+    }
 }
 
 // NOTE: no `#[derive(Default)]` — on the pinned toolchain, arrays

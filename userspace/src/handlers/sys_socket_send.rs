@@ -98,6 +98,9 @@ pub(crate) fn sys_socket_send(ctx: &mut dyn TrapContext) {
         crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock) => {
             socket_send_would_block(ctx, fd, flags, sock.as_ref(), resumed);
         }
+        crate::socket::SocketOpResult::Err(crate::socket::SockError::Restart) => {
+            handler_sys_read::restart_read(ctx);
+        }
         crate::socket::SocketOpResult::Err(e) => {
             // A broken-pipe send raises SIGPIPE to the sender unless MSG_NOSIGNAL
             // is set, matching Linux sk_stream_error (net/core/stream.c:194) and
@@ -367,17 +370,12 @@ pub(super) fn unix_stream_send_loop(
             Err(SockError::Pipe) if done > 0 || waited => {
                 // Inside the unit loop: `sock_alloc_send_pskb` reads (and
                 // clears) `sk_err` before it tests SEND_SHUTDOWN.
-                let reset = sock.take_unix_reset();
+                let reset = sock.take_peer_reset();
                 if done > 0 {
                     return UnixSend::Done(done);
                 }
-                let err = if reset {
-                    SockError::Stack(narf_lib::errno::ECONNRESET as i32)
-                } else {
-                    SockError::Pipe
-                };
                 return UnixSend::Err {
-                    err,
+                    err: reset.unwrap_or(SockError::Pipe),
                     out_pipe: false,
                 };
             }
@@ -462,7 +460,7 @@ fn import_sendto_addr(ptr: u64, raw_len: u64) -> Result<Option<crate::socket::So
 pub(super) fn message_write(
     ctx: &mut dyn TrapContext,
     fd: u32,
-    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    sock: &narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>,
     payload: &[u8],
 ) {
     let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, sock);
@@ -474,6 +472,9 @@ pub(super) fn message_write(
         crate::socket::SocketOpResult::Ok(n) => ctx.set_return(SyscallReturn::ok(n)),
         crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock) => {
             socket_send_would_block(ctx, fd, 0, sock, resumed);
+        }
+        crate::socket::SocketOpResult::Err(crate::socket::SockError::Restart) => {
+            handler_sys_read::restart_read(ctx);
         }
         crate::socket::SocketOpResult::Err(e) => {
             if e == crate::socket::SockError::Pipe && sock.epipe_raises_sigpipe() {

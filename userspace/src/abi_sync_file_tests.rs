@@ -30,6 +30,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_filesystem::dma_buf::DmaBufObject;
 use narf_filesystem::{FileOps, FsFuture, Mode, Stat};
+use narf_lib::tcb_arena::TcbArc;
 
 const DRM_IOCTL_VIRTGPU_EXECBUFFER: u64 = 0xC040_6442;
 const VIRTGPU_EXECBUF_FENCE_FD_OUT: u32 = 0x02;
@@ -65,8 +66,8 @@ struct TestFence {
 }
 
 impl TestFence {
-    fn new(context: u64, seqno: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(context: u64, seqno: u64) -> TcbArc<Self> {
+        TcbArc::new(Self {
             signalled: AtomicBool::new(false),
             signal_on_wait: false,
             waits: AtomicU32::new(0),
@@ -75,8 +76,8 @@ impl TestFence {
         })
     }
 
-    fn completing_on_wait(context: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn completing_on_wait(context: u64) -> TcbArc<Self> {
+        TcbArc::new(Self {
             signalled: AtomicBool::new(false),
             signal_on_wait: true,
             waits: AtomicU32::new(0),
@@ -132,7 +133,7 @@ fn plain_stat() -> Stat {
 /// Render-node double: EXECBUFFER succeeds and FENCE_FD_OUT receives
 /// `fence` (or the signalled stub when `None`).
 struct FenceSource {
-    fence: Option<Arc<TestFence>>,
+    fence: Option<TcbArc<TestFence>>,
 }
 
 impl FileOps for FenceSource {
@@ -156,10 +157,10 @@ impl FileOps for FenceSource {
             Err(narf_filesystem::FsError::Unsupported)
         }
     }
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn narf_filesystem::DrmFence>> {
         self.fence
             .clone()
-            .map(|fence| fence as Arc<dyn narf_filesystem::DrmFence>)
+            .map(|fence| fence as TcbArc<dyn narf_filesystem::DrmFence>)
     }
     fn drm_execbuf_context(&self, _ring_idx: u32) -> Option<u64> {
         // A context no test fence uses, so no wait is elided.
@@ -209,7 +210,7 @@ impl FileOps for Plain {
     }
 }
 
-fn install_ops(ops: Arc<dyn FileOps>) -> Result<u32, &'static str> {
+fn install_ops(ops: TcbArc<dyn FileOps>) -> Result<u32, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -227,8 +228,8 @@ fn ioctl(fd: i32, cmd: u64, arg: u64) -> Option<i64> {
 }
 
 /// Mint a real sync_file through EXECBUFFER(FENCE_FD_OUT).
-fn sync_file_for(fence: Option<Arc<TestFence>>) -> Result<i32, &'static str> {
-    let render = install_ops(Arc::new(FenceSource { fence }))?;
+fn sync_file_for(fence: Option<TcbArc<TestFence>>) -> Result<i32, &'static str> {
+    let render = install_ops(TcbArc::new(FenceSource { fence }))?;
     let mut execbuf = [0u8; 64];
     execbuf[0..4].copy_from_slice(&VIRTGPU_EXECBUF_FENCE_FD_OUT.to_ne_bytes());
     execbuf[28..32].copy_from_slice(&(-1i32).to_ne_bytes());
@@ -519,9 +520,9 @@ fn smoke_abi_sync_file_merge_errors() -> TestResult {
     with_setup(|| {
         let a = sync_file_for(Some(TestFence::new(0x600, 1)))?;
         let b = sync_file_for(Some(TestFence::new(0x700, 1)))?;
-        let plain = install_ops(Arc::new(Plain))? as i32;
+        let plain = install_ops(TcbArc::new(Plain))? as i32;
         let probe_next = || {
-            install_ops(Arc::new(Plain)).inspect(|&fd| {
+            install_ops(TcbArc::new(Plain)).inspect(|&fd| {
                 let _ = fd::with_table(FAKE_TASK, |table| table.close(fd));
             })
         };
@@ -588,7 +589,7 @@ kernel_test_in!("syscall_abi", smoke_abi_sync_file_set_deadline_and_unknown);
 
 fn new_dma_buf() -> Result<(i32, Arc<DmaBufObject>), &'static str> {
     let object = Arc::new(DmaBufObject::new());
-    let fd = install_ops(Arc::new(TestDmaBuf {
+    let fd = install_ops(TcbArc::new(TestDmaBuf {
         object: object.clone(),
     }))?;
     Ok((fd as i32, object))
@@ -806,7 +807,7 @@ fn smoke_abi_dma_buf_sync_file_ioctl_errors() -> TestResult {
     with_setup(|| {
         let (buf, _) = new_dma_buf()?;
         let sync = sync_file_for(Some(TestFence::new(0xF00, 1)))?;
-        let plain = install_ops(Arc::new(Plain))? as i32;
+        let plain = install_ops(TcbArc::new(Plain))? as i32;
         for flags in [0u32, 4, 8, 3 | 4] {
             if export_sync_file(buf, flags) != Err(Some(EINVAL)) {
                 return Err("EXPORT_SYNC_FILE with bad flags must be -EINVAL");
@@ -826,7 +827,7 @@ fn smoke_abi_dma_buf_sync_file_ioctl_errors() -> TestResult {
         if ioctl(buf, DMA_BUF_IOCTL_UNKNOWN, 1 << 47) != Some(ENOTTY) {
             return Err("an unknown dma-buf ioctl must be -ENOTTY");
         }
-        let next = install_ops(Arc::new(Plain))?;
+        let next = install_ops(TcbArc::new(Plain))?;
         let _ = fd::with_table(FAKE_TASK, |table| table.close(next));
         if !crate::handlers::__test_set_rlimit(FAKE_TASK, 7, next as u64, 4096) {
             return Err("lower RLIMIT_NOFILE");

@@ -44,15 +44,17 @@ use core::fmt;
 use core::future::{poll_fn, Future};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll};
 use narf_block::disk_policy::DevId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
+use narf_lib::waker_list::WakerList;
 
 use crate::tcb_map::TcbMap;
 
 use crate::write_count::WriteCounts;
 use crate::{FsError, FsInstance, HeldInode, ModuleMountPins};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// One superblock's active state — Linux's `s_active` count is the
 /// `Arc`'s strong count.
@@ -72,7 +74,7 @@ pub struct SuperActive {
 
 /// What the last reference shuts down.
 struct Shutdown {
-    fs: Arc<dyn FsInstance>,
+    fs: TcbArc<dyn FsInstance>,
     /// The hold on the filesystem's (and its device's) module, released
     /// after the sync — `put_filesystem` after `kill_sb`.
     _module_pins: Option<Arc<ModuleMountPins>>,
@@ -89,7 +91,7 @@ struct Shutdown {
 /// from being used for another superblock.
 #[derive(Debug)]
 pub struct InodeHold {
-    superblock: Weak<SuperActive>,
+    superblock: TcbWeak<SuperActive>,
     id: u64,
 }
 
@@ -115,7 +117,7 @@ impl fmt::Debug for SuperActive {
 /// The live [`SuperActive`] of each superblock, by backing identity.
 /// Arena-backed (#5565): mount/unmount/open touch these from
 /// syscall and fs-module domains alike.
-static ACTIVE: IrqSafeSpinLock<TcbMap<usize, Weak<SuperActive>>> =
+static ACTIVE: IrqSafeSpinLock<TcbMap<usize, TcbWeak<SuperActive>>> =
     IrqSafeSpinLock::new(TcbMap::new());
 
 /// The counts of each set of inodes that a live [`SuperActive`] shows, by
@@ -138,42 +140,52 @@ fn write_counts_of(inodes: usize) -> Arc<WriteCounts> {
 /// new one holding `module_pins` (`sget` + `grab_super`, or a fresh
 /// superblock).
 pub(crate) fn activate(
-    fs: &Arc<dyn FsInstance>,
+    fs: &TcbArc<dyn FsInstance>,
     module_pins: Option<Arc<ModuleMountPins>>,
-) -> Arc<SuperActive> {
+) -> TcbArc<SuperActive> {
     let identity = fs.backing_identity();
     let inodes = fs.inode_identity();
     let mut live = ACTIVE.lock();
-    if let Some(active) = live.get(&identity).and_then(Weak::upgrade) {
+    if let Some(active) = live.get(&identity).and_then(TcbWeak::upgrade) {
         return active;
     }
-    let active = Arc::new(SuperActive {
+    let active = TcbArc::new(SuperActive {
         identity,
         inodes,
         device: IrqSafeSpinLock::new(None),
         write_counts: write_counts_of(inodes),
         inner: Some(Shutdown {
-            fs: Arc::clone(fs),
+            fs: TcbArc::clone(fs),
             _module_pins: module_pins,
             held: IrqSafeSpinLock::new(TcbMap::new()),
         }),
     });
-    live.insert(identity, Arc::downgrade(&active));
+    live.insert(identity, TcbArc::downgrade(&active));
     active
 }
 
 /// The [`SuperActive`] of `fs`'s superblock, if it is mounted somewhere or a
 /// file on it is open.
-pub fn active_of(fs: &dyn FsInstance) -> Option<Arc<SuperActive>> {
+pub fn active_of(fs: &dyn FsInstance) -> Option<TcbArc<SuperActive>> {
     let live = ACTIVE.lock();
-    live.get(&fs.backing_identity()).and_then(Weak::upgrade)
+    live.get(&fs.backing_identity()).and_then(TcbWeak::upgrade)
+}
+
+/// Those of every live superblock. The caller lets go of them with no lock held:
+/// one may be its superblock's last.
+fn all_active() -> Vec<TcbArc<SuperActive>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || ACTIVE.lock(),
+        |active| active.len(),
+        |active, live| live.extend(active.values().filter_map(TcbWeak::upgrade)),
+    )
 }
 
 /// Whether a live superblock has the cached names of `fs`, as a mount of the
 /// same nodes has ([`crate::DirOps::dcache_identity`]).
 fn shares_names(fs: &dyn FsInstance) -> bool {
     let inodes = fs.inode_identity();
-    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+    let live = all_active();
     let mut others = live.iter().filter(|active| active.inodes == inodes);
     others.any(|active| {
         active
@@ -186,11 +198,11 @@ fn shares_names(fs: &dyn FsInstance) -> bool {
 /// lazily detached with files still open on them. Linux's `iterate_supers`
 /// walks `super_blocks`, which a detached superblock stays on until its last
 /// reference goes, so `sync(2)` still reaches it.
-pub(crate) fn active_filesystems() -> Vec<Arc<dyn FsInstance>> {
-    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+pub(crate) fn active_filesystems() -> Vec<TcbArc<dyn FsInstance>> {
+    let live = all_active();
     let filesystems = live
         .iter()
-        .filter_map(|active| active.inner.as_ref().map(|inner| Arc::clone(&inner.fs)))
+        .filter_map(|active| active.inner.as_ref().map(|inner| TcbArc::clone(&inner.fs)))
         .collect();
     // Released outside the lock: one may be its superblock's last.
     drop(live);
@@ -198,12 +210,12 @@ pub(crate) fn active_filesystems() -> Vec<Arc<dyn FsInstance>> {
 }
 
 /// The superblocks mounted from the block device registered as `id`.
-pub(crate) fn filesystems_on(id: DevId) -> Vec<Arc<dyn FsInstance>> {
-    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+pub(crate) fn filesystems_on(id: DevId) -> Vec<TcbArc<dyn FsInstance>> {
+    let live = all_active();
     let filesystems = live
         .iter()
         .filter(|active| *active.device.lock() == Some(id))
-        .filter_map(|active| active.inner.as_ref().map(|inner| Arc::clone(&inner.fs)))
+        .filter_map(|active| active.inner.as_ref().map(|inner| TcbArc::clone(&inner.fs)))
         .collect();
     // As in `active_filesystems`.
     drop(live);
@@ -242,12 +254,12 @@ impl SuperActive {
     }
 
     /// Whether this is `fs`'s superblock.
-    pub(crate) fn is_of(&self, fs: &Arc<dyn FsInstance>) -> bool {
+    pub(crate) fn is_of(&self, fs: &TcbArc<dyn FsInstance>) -> bool {
         self.identity == fs.backing_identity()
     }
 
     /// The filesystem of this superblock; `None` once it is shut down.
-    pub fn filesystem(&self) -> Option<&Arc<dyn FsInstance>> {
+    pub fn filesystem(&self) -> Option<&TcbArc<dyn FsInstance>> {
         self.inner.as_ref().map(|inner| &inner.fs)
     }
 
@@ -266,14 +278,14 @@ impl SuperActive {
     }
 
     /// Hold `inode`, which is on this superblock ([`InodeHold`]).
-    pub fn hold_inode(self: &Arc<Self>, inode: HeldInode) -> InodeHold {
+    pub fn hold_inode(self: &TcbArc<Self>, inode: HeldInode) -> InodeHold {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         if let Some(inner) = &self.inner {
             inner.held.lock().insert(id, inode);
         }
         InodeHold {
-            superblock: Arc::downgrade(self),
+            superblock: TcbArc::downgrade(self),
             id,
         }
     }
@@ -304,8 +316,8 @@ impl Drop for SuperActive {
 }
 
 /// Release `active`: what to shut down, if it was the last reference.
-fn last_reference(active: Arc<SuperActive>) -> Option<Shutdown> {
-    let mut last = Arc::into_inner(active)?;
+fn last_reference(active: TcbArc<SuperActive>) -> Option<Shutdown> {
+    let mut last = TcbArc::into_inner(active)?;
     let shutdown = last.inner.take()?;
     last.unregister();
     Some(shutdown)
@@ -314,7 +326,7 @@ fn last_reference(active: Arc<SuperActive>) -> Option<Shutdown> {
 /// Release `active` and, when it was the superblock's last reference, shut
 /// the superblock down before returning (`cleanup_mnt` from task work).
 /// Errors are not returned: `generic_shutdown_super` ignores them too.
-pub(crate) fn deactivate(active: Arc<SuperActive>) {
+pub(crate) fn deactivate(active: TcbArc<SuperActive>) {
     if let Some(shutdown) = last_reference(active) {
         // The kernel tests run in no task and no executor polls beside them, but
         // a shutdown that one left queued may be what this one waits for.
@@ -332,7 +344,7 @@ pub(crate) fn deactivate(active: Arc<SuperActive>) {
 /// `sync_filesystem`: write out everything `fs` holds for its disk, unless
 /// the superblock is read-only (nothing can be dirty, and a read-only
 /// device must not be written).
-pub async fn sync_filesystem(fs: &Arc<dyn FsInstance>) -> Result<(), FsError> {
+pub async fn sync_filesystem(fs: &TcbArc<dyn FsInstance>) -> Result<(), FsError> {
     if crate::sb_flags::of(fs) & crate::sb_flags::RDONLY != 0 {
         return Ok(());
     }
@@ -341,7 +353,7 @@ pub async fn sync_filesystem(fs: &Arc<dyn FsInstance>) -> Result<(), FsError> {
 
 /// Whether an active superblock shows the inodes `inodes`.
 fn shows(inodes: usize) -> bool {
-    let live: Vec<Arc<SuperActive>> = ACTIVE.lock().values().filter_map(Weak::upgrade).collect();
+    let live = all_active();
     // Released outside the lock, as in `active_filesystems`.
     live.iter().any(|active| active.inodes == inodes)
 }
@@ -401,28 +413,28 @@ fn start(shutdown: Shutdown) -> Started {
 
 /// Shutdowns queued by a destructor, and the ones being run.
 struct Deferred {
-    queue: TcbVec<Shutdown>,
+    queue: TcbChunks<Shutdown>,
     /// Started shutdowns whose runner was dropped before they finished
     /// (a [`flush_deactivations`] its caller gave up on). The worker, or the
     /// next flush, carries each on from where it stopped.
-    handed_on: TcbVec<Started>,
+    handed_on: TcbChunks<Started>,
     /// Shutdowns taken off the queue and not finished yet, the handed-on
     /// ones included.
     running: usize,
     /// A worker task is scheduled or running, and looks at the queue again
     /// before it ends.
     worker: bool,
-    /// [`flush_deactivations`] callers waiting for `running` to drain.
-    waiters: TcbVec<Waker>,
 }
 
 static DEFERRED: IrqSafeSpinLock<Deferred> = IrqSafeSpinLock::new(Deferred {
-    queue: TcbVec::new(),
-    handed_on: TcbVec::new(),
+    queue: TcbChunks::new(),
+    handed_on: TcbChunks::new(),
     running: 0,
     worker: false,
-    waiters: TcbVec::new(),
 });
+
+/// [`flush_deactivations`] callers waiting for [`Deferred::running`] to drain.
+static DRAINED: WakerList = WakerList::new();
 
 /// `delayed_mntput`: queue `shutdown` for the worker, starting one if none
 /// is scheduled (`schedule_delayed_work(&delayed_mntput_work, 1)`).
@@ -449,22 +461,28 @@ fn spawn_worker() {
 /// none. The worker (`worker`) gives up its claim under the same lock that
 /// saw nothing left, so a shutdown queued after that starts a new one.
 async fn run_next(worker: bool) -> bool {
+    enum Next {
+        HandedOn(Started),
+        Queued(Shutdown),
+    }
     let next = {
         let mut deferred = DEFERRED.lock();
         if let Some(started) = deferred.handed_on.pop() {
-            Some(started)
+            Next::HandedOn(started)
         } else if let Some(shutdown) = deferred.queue.pop() {
             deferred.running += 1;
-            Some(start(shutdown))
+            Next::Queued(shutdown)
         } else {
             if worker {
                 deferred.worker = false;
             }
-            None
+            return false;
         }
     };
-    let Some(started) = next else {
-        return false;
+    // Started with the lock dropped: a future takes a long allocation.
+    let started = match next {
+        Next::HandedOn(started) => started,
+        Next::Queued(shutdown) => start(shutdown),
     };
     let mut runner = Runner(Some(started));
     poll_fn(|cx| runner.poll(cx)).await;
@@ -488,17 +506,13 @@ impl Runner {
             return Poll::Pending;
         }
         self.0 = None;
-        let waiters = {
+        let drained = {
             let mut deferred = DEFERRED.lock();
             deferred.running -= 1;
-            if deferred.running == 0 && deferred.queue.is_empty() {
-                core::mem::take(&mut deferred.waiters)
-            } else {
-                TcbVec::new()
-            }
+            deferred.running == 0 && deferred.queue.is_empty()
         };
-        for waiter in waiters {
-            waiter.wake();
+        if drained {
+            DRAINED.wake_all();
         }
         Poll::Ready(())
     }
@@ -526,22 +540,23 @@ pub async fn flush_deactivations() {
     loop {
         while run_next(false).await {}
         let settled = poll_fn(|cx| {
-            let mut deferred = DEFERRED.lock();
-            if !deferred.queue.is_empty() || !deferred.handed_on.is_empty() {
-                // Queued or handed on after the loop above looked: take it
-                // here too.
-                Poll::Ready(false)
-            } else if deferred.running == 0 {
-                Poll::Ready(true)
-            } else {
-                // One entry per waiter, as `add_wait_queue` links one: a
-                // caller re-polling between wakes (the kernel tests drive
-                // their own rounds) otherwise grew the list without bound.
-                if !deferred.waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                    deferred.waiters.push(cx.waker().clone());
+            let look = || {
+                let deferred = DEFERRED.lock();
+                if !deferred.queue.is_empty() || !deferred.handed_on.is_empty() {
+                    // Queued or handed on after the loop above looked: take it
+                    // here too.
+                    Poll::Ready(false)
+                } else if deferred.running == 0 {
+                    Poll::Ready(true)
+                } else {
+                    Poll::Pending
                 }
-                Poll::Pending
+            };
+            if let Poll::Ready(settled) = look() {
+                return Poll::Ready(settled);
             }
+            DRAINED.add(cx.waker());
+            look()
         })
         .await;
         if settled {
@@ -554,10 +569,10 @@ mod tests {
     extern crate alloc;
 
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::future::poll_fn;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::task::{Context, Poll, Waker};
+    use narf_lib::tcb_arena::TcbArc;
 
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
@@ -572,7 +587,7 @@ mod tests {
     }
 
     impl DirOps for CountDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -586,11 +601,11 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct CountFs {
-        root: Arc<CountDir>,
+        root: TcbArc<CountDir>,
     }
 
     impl FsInstance for CountFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
         fn name(&self) -> &str {
@@ -632,7 +647,7 @@ mod tests {
     }
 
     impl DirOps for GatedDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -664,11 +679,11 @@ mod tests {
 
     #[derive(Debug)]
     struct GatedFs {
-        root: Arc<GatedDir>,
+        root: TcbArc<GatedDir>,
     }
 
     impl FsInstance for GatedFs {
-        fn root(&self) -> Arc<dyn DirOps> {
+        fn root(&self) -> TcbArc<dyn DirOps> {
             self.root.clone()
         }
         fn name(&self) -> &str {
@@ -685,16 +700,16 @@ mod tests {
         if !crate::__test_flush_deactivations() {
             return TestResult::Fail("earlier deferred shutdowns did not settle");
         }
-        let fs = Arc::new(GatedFs {
-            root: Arc::new(GatedDir::new()),
+        let fs = TcbArc::new(GatedFs {
+            root: TcbArc::new(GatedDir::new()),
         });
         let root = fs.root.clone();
-        let weak = Arc::downgrade(&fs);
+        let weak = TcbArc::downgrade(&fs);
         // Start it as `run_next` does, and drop the runner mid-sync.
         super::DEFERRED.lock().running += 1;
         let stalled = {
             let mut runner = super::Runner(Some(Box::pin(super::run(super::Shutdown {
-                fs: fs as Arc<dyn FsInstance>,
+                fs: fs as TcbArc<dyn FsInstance>,
                 _module_pins: None,
                 held: IrqSafeSpinLock::new(TcbMap::new()),
             }))));
@@ -740,24 +755,27 @@ mod tests {
     /// A held inode lives until its hold is dropped, or until the superblock is
     /// shut down, which the hold does not keep from happening.
     fn smoke_inode_hold_ends_with_the_superblock() -> TestResult {
-        let fs = Arc::new(CountFs::default());
-        let dynfs: Arc<dyn FsInstance> = fs.clone();
+        let fs = TcbArc::new(CountFs::default());
+        let dynfs: TcbArc<dyn FsInstance> = fs.clone();
         let active = super::activate(&dynfs, None);
-        let hold = |dir: &Arc<CountDir>| active.hold_inode(HeldInode::Dir(dir.clone()));
-        let (short, long) = (Arc::new(CountDir::default()), Arc::new(CountDir::default()));
+        let hold = |dir: &TcbArc<CountDir>| active.hold_inode(HeldInode::Dir(dir.clone()));
+        let (short, long) = (
+            TcbArc::new(CountDir::default()),
+            TcbArc::new(CountDir::default()),
+        );
         let (short_hold, long_hold) = (hold(&short), hold(&long));
-        if Arc::strong_count(&short) != 2 || Arc::strong_count(&long) != 2 {
+        if TcbArc::strong_count(&short) != 2 || TcbArc::strong_count(&long) != 2 {
             return TestResult::Fail("hold_inode did not keep the inode");
         }
         drop(short_hold);
-        if Arc::strong_count(&short) != 1 || Arc::strong_count(&long) != 2 {
+        if TcbArc::strong_count(&short) != 1 || TcbArc::strong_count(&long) != 2 {
             return TestResult::Fail("dropping a hold did not let its inode go");
         }
         super::deactivate(active);
         if fs.root.syncs.load(Ordering::Acquire) != 1 {
             return TestResult::Fail("a held inode kept the superblock from its shutdown");
         }
-        if Arc::strong_count(&long) != 1 {
+        if TcbArc::strong_count(&long) != 1 {
             return TestResult::Fail("a held inode outlived its superblock");
         }
         drop(long_hold);
@@ -773,11 +791,11 @@ mod tests {
     fn smoke_umount_drops_the_cached_names() -> TestResult {
         const AT: &str = "/__narf_umount_names";
         let auth = crate::bootstrap_mount_authority();
-        let fs: Arc<dyn FsInstance> = Arc::new(crate::MemFs::new("umount-names"));
+        let fs: TcbArc<dyn FsInstance> = TcbArc::new(crate::MemFs::new("umount-names"));
         let made = crate::wait_sync(async {
             let dir = fs.root().mkdir("dir").await?;
             dir.create("file").await?;
-            Ok::<_, crate::FsError>(Arc::downgrade(&dir))
+            Ok::<_, crate::FsError>(TcbArc::downgrade(&dir))
         });
         let Ok(dir) = made else {
             return TestResult::Fail("could not make a file");
@@ -807,7 +825,7 @@ mod tests {
     fn smoke_umount_syncs_the_superblock_on_last_unmount() -> TestResult {
         let auth = crate::bootstrap_mount_authority();
         let reg = crate::registry();
-        let fs = Arc::new(CountFs::default());
+        let fs = TcbArc::new(CountFs::default());
         let syncs = || fs.root.syncs.load(Ordering::Acquire);
         let (a, b, bind) = (
             "/__narf_umount_sync_a",
@@ -865,8 +883,8 @@ mod tests {
     /// last unmount writes nothing.
     fn smoke_umount_of_read_only_superblock_does_not_sync() -> TestResult {
         let auth = crate::bootstrap_mount_authority();
-        let fs = Arc::new(CountFs::default());
-        let dynfs: Arc<dyn FsInstance> = fs.clone();
+        let fs = TcbArc::new(CountFs::default());
+        let dynfs: TcbArc<dyn FsInstance> = fs.clone();
         crate::sb_flags::update(&dynfs, crate::sb_flags::RDONLY, crate::sb_flags::RDONLY);
         let path = "/__narf_umount_sync_ro";
         let Ok(handle) = crate::registry().mount_arc(&auth, path, dynfs) else {
@@ -887,8 +905,8 @@ mod tests {
     /// its own unmount shuts them down before it returns (`ovl_free_fs`).
     fn smoke_umount_of_a_layer_waits_for_the_overlay() -> TestResult {
         let auth = crate::bootstrap_mount_authority();
-        let layer = Arc::new(CountFs::default());
-        let layerfs: Arc<dyn FsInstance> = layer.clone();
+        let layer = TcbArc::new(CountFs::default());
+        let layerfs: TcbArc<dyn FsInstance> = layer.clone();
         let (low, top) = ("/__narf_umount_layer", "/__narf_umount_overlay");
         let Ok(low_handle) = crate::registry().mount_arc(&auth, low, layerfs.clone()) else {
             return TestResult::Fail("mount failed");
@@ -898,7 +916,7 @@ mod tests {
         };
         let overlay = crate::OverlayFs::new_read_only("overlay", alloc::vec![layer.root()])
             .on_mounts(alloc::vec![active]);
-        let Ok(top_handle) = crate::registry().mount_arc(&auth, top, Arc::new(overlay)) else {
+        let Ok(top_handle) = crate::registry().mount_arc(&auth, top, TcbArc::new(overlay)) else {
             return TestResult::Fail("overlay mount failed");
         };
         let _ = crate::registry().unmount(&low_handle, low);
@@ -924,8 +942,8 @@ mod tests {
     /// `flush_deactivations` runs it.
     fn smoke_umount_sync_waits_for_the_last_reference() -> TestResult {
         let auth = crate::bootstrap_mount_authority();
-        let fs = Arc::new(CountFs::default());
-        let dynfs: Arc<dyn FsInstance> = fs.clone();
+        let fs = TcbArc::new(CountFs::default());
+        let dynfs: TcbArc<dyn FsInstance> = fs.clone();
         let path = "/__narf_umount_sync_lazy";
         let Ok(handle) = crate::registry().mount_arc(&auth, path, dynfs.clone()) else {
             return TestResult::Fail("mount failed");
@@ -966,8 +984,8 @@ mod tests {
     /// tests first.
     fn smoke_super_active_reports_live_sb_sync_flags() -> TestResult {
         use crate::sb_flags::{DIRSYNC, SYNCHRONOUS};
-        let fs = Arc::new(CountFs::default());
-        let dynfs: Arc<dyn FsInstance> = fs.clone();
+        let fs = TcbArc::new(CountFs::default());
+        let dynfs: TcbArc<dyn FsInstance> = fs.clone();
         let pin = super::activate(&dynfs, None);
         if pin.sb_flags() & (SYNCHRONOUS | DIRSYNC) != 0 {
             return TestResult::Fail("a fresh superblock claimed sync flags");

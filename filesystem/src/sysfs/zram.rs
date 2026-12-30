@@ -12,7 +12,7 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::attr_mode::kobject_set_attr_mode;
 use super::{
@@ -46,7 +46,7 @@ fn size(buf: &[u8]) -> (u64, bool) {
 /// `DEVICE_ATTR_RO`.
 fn show(
     kobj: &Kobject,
-    device: &Arc<ZramDevice>,
+    device: &TcbArc<ZramDevice>,
     name: &'static str,
     show: fn(&ZramDevice) -> String,
 ) {
@@ -57,7 +57,7 @@ fn show(
 /// `DEVICE_ATTR_WO`.
 fn store(
     kobj: &Kobject,
-    device: &Arc<ZramDevice>,
+    device: &TcbArc<ZramDevice>,
     name: &'static str,
     store: fn(&ZramDevice, &[u8]) -> Result<(), FsError>,
 ) {
@@ -69,7 +69,7 @@ fn store(
 /// `DEVICE_ATTR_RW`.
 fn show_store(
     kobj: &Kobject,
-    device: &Arc<ZramDevice>,
+    device: &TcbArc<ZramDevice>,
     name: &'static str,
     show: fn(&ZramDevice) -> String,
     store: fn(&ZramDevice, &[u8]) -> Result<(), FsError>,
@@ -102,8 +102,7 @@ fn mm_stat(device: &ZramDevice) -> String {
         device.limit_pages() * 4096,
         s.max_used_pages * 4096,
         s.same_pages,
-        // Pages freed by compaction: the pool has nothing to compact.
-        0,
+        s.pages_compacted,
         s.huge_pages,
         s.huge_pages_since,
     )
@@ -125,7 +124,7 @@ fn mark_idle(device: &ZramDevice, buf: &[u8]) -> Result<(), FsError> {
 }
 
 /// `zram_disk_groups` of the disk at `kobj`.
-pub(super) fn add_disk_attrs(kobj: &Kobject, device: &Arc<ZramDevice>) {
+pub(super) fn add_disk_attrs(kobj: &Kobject, device: &TcbArc<ZramDevice>) {
     show_store(
         kobj,
         device,
@@ -143,7 +142,11 @@ pub(super) fn add_disk_attrs(kobj: &Kobject, device: &Arc<ZramDevice>) {
         }
         device.reset()
     });
-    store(kobj, device, "compact", |device, _| initialized(device));
+    store(kobj, device, "compact", |device, _| {
+        initialized(device)?;
+        device.compact();
+        Ok(())
+    });
     store(kobj, device, "mem_limit", |device, buf| {
         let (limit, found) = size(buf);
         if !found {

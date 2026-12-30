@@ -64,6 +64,7 @@ use narf_filesystem::sysfs::{
     kobject_emit_uevent, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
+use narf_lib::tcb_arena::TcbArc;
 
 /// DRM major device number.
 ///
@@ -73,10 +74,10 @@ const DRM_MAJOR: u32 = 226;
 /// Each card's primary minor (`dev->primary->kdev`), the kobject a
 /// connector property event is sent on.
 static CARD_NODES: narf_lib::sync::IrqSafeSpinLock<
-    narf_lib::tcb_arena::TcbVec<(u32, Arc<Kobject>)>,
+    narf_lib::tcb_arena::TcbVec<(u32, TcbArc<Kobject>)>,
 > = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
-fn remember_card_node(idx: u32, kobj: &Arc<Kobject>) {
+fn remember_card_node(idx: u32, kobj: &TcbArc<Kobject>) {
     let mut nodes = CARD_NODES.lock();
     nodes.retain(|(i, _)| *i != idx);
     nodes.push((idx, kobj.clone()));
@@ -90,6 +91,7 @@ fn remember_card_node(idx: u32, kobj: &Arc<Kobject>) {
 /// (`drm_hdcp_update_content_protection`). Returns `false`, sending
 /// nothing, for a card without a sysfs node.
 pub(crate) fn connector_property_event(card: u32, connector: u32, property: u32) -> bool {
+    let _scope = crate::domain::enter();
     let Some(kobj) = CARD_NODES
         .lock()
         .iter()
@@ -118,7 +120,7 @@ pub(crate) fn connector_property_event(card: u32, connector: u32, property: u32)
 
 /// Card `idx`'s primary minor (`dev->primary->kdev`), the parent of its
 /// connector devices and the kobject DRM's `change` uevents are sent on.
-pub(crate) fn card_node(idx: u32) -> Option<Arc<Kobject>> {
+pub(crate) fn card_node(idx: u32) -> Option<TcbArc<Kobject>> {
     CARD_NODES
         .lock()
         .iter()
@@ -128,7 +130,7 @@ pub(crate) fn card_node(idx: u32) -> Option<Arc<Kobject>> {
 
 /// Test-only: make `kobj` card `idx`'s primary minor.
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) fn __set_card_node_for_test(idx: u32, kobj: &Arc<Kobject>) {
+pub(crate) fn __set_card_node_for_test(idx: u32, kobj: &TcbArc<Kobject>) {
     remember_card_node(idx, kobj);
 }
 
@@ -146,6 +148,9 @@ pub(crate) fn __forget_card_node_for_test(idx: u32) {
 /// Linux ref: `drm_sysfs_connector_add` / `drm_dev_register`
 /// (drivers/gpu/drm/drm_sysfs.c, drm_drv.c).
 pub fn populate_drm_class() {
+    // The attributes read the drivers' state, so they are added from the
+    // drivers' domain and run in it (`narf_filesystem::sysfs`).
+    let _scope = crate::domain::enter();
     // PCI is a bus-owned projection.  Publish it before attaching DRM minors,
     // so card<N>/device always names the function that was actually
     // enumerated rather than a driver-invented location.
@@ -189,6 +194,7 @@ pub fn populate_drm_class() {
 /// Keep PCI ancestry, devnum links and udev ADD replay identical to boot.
 /// A nonexistent card or missing real PCI parent is never fabricated.
 pub(crate) fn publish_registered_card(index: u32) -> bool {
+    let _scope = crate::domain::enter();
     if !crate::drm_registry::is_present(index) {
         return false;
     }
@@ -391,7 +397,7 @@ pub(crate) fn pci_addr_for_card(
 
 /// Build the kobject subtree for one DRM card.
 fn populate_card_node(
-    class_drm: Arc<Kobject>,
+    class_drm: TcbArc<Kobject>,
     card: Arc<dyn crate::drm_registry::DrmCard>,
     idx: u32,
 ) {
@@ -705,7 +711,7 @@ fn populate_card_node(
 /// The DRM directory a platform card's minor was created in, so an unplug
 /// can take the minor out of the tree again.
 static PLATFORM_MINORS: narf_lib::sync::IrqSafeSpinLock<
-    narf_lib::tcb_arena::TcbVec<(u32, Arc<Kobject>)>,
+    narf_lib::tcb_arena::TcbVec<(u32, TcbArc<Kobject>)>,
 > = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// `n` parent steps, as a relative-path prefix.
@@ -726,7 +732,7 @@ fn up(n: usize) -> String {
 /// framebuffer when there is one (`sysfb_parent_dev`), else `platform`.
 /// No render minor: simpledrm is not `DRIVER_RENDER`.
 pub(crate) fn populate_platform_card_node(
-    class_drm: &Arc<Kobject>,
+    class_drm: &TcbArc<Kobject>,
     card: &dyn crate::drm_registry::DrmCard,
     idx: u32,
     platform: crate::drm_registry::PlatformDevice,
@@ -811,6 +817,7 @@ pub(crate) fn populate_platform_card_node(
 /// tree, `/sys/class/drm` and `/sys/dev/char`. Returns `false` when the card
 /// has no platform minor (never populated, or already removed).
 pub(crate) fn remove_platform_card_node(idx: u32) -> bool {
+    let _scope = crate::domain::enter();
     let Some(drm_dir) = ({
         let mut minors = PLATFORM_MINORS.lock();
         minors
@@ -890,7 +897,7 @@ pub mod tests {
         fn pp_dpm_mclk(&self) -> Result<String, narf_filesystem::FsError> {
             Ok(String::from("0: 100Mhz \n1: 1000Mhz *\n"))
         }
-        fn populate_hwmon_device_dir(&self, dev_kobj: &Arc<narf_filesystem::sysfs::Kobject>) {
+        fn populate_hwmon_device_dir(&self, dev_kobj: &TcbArc<narf_filesystem::sysfs::Kobject>) {
             let hwmon = narf_filesystem::sysfs::get_or_create_child(dev_kobj, "hwmon");
             let node = narf_filesystem::sysfs::get_or_create_child(&hwmon, "hwmon0");
             narf_filesystem::sysfs::kobject_add_attr(&node, "name", || "amdgpu\n".into());

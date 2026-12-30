@@ -135,6 +135,11 @@ pub trait DomainPrimitive {
     /// Read the live domain-rights state on this CPU into `out`.
     unsafe fn save() -> Self::SavedState;
 
+    /// The kernel's own rights, with no domain scope open: what
+    /// `kernel_switch` leaves on the CPU between two tasks. A process's
+    /// address space and EL0's settings are as they are now.
+    unsafe fn neutral() -> Self::SavedState;
+
     /// Restore `s` to the live domain-rights state on this CPU.
     /// Must serialise with respect to subsequent loads / stores.
     unsafe fn restore(s: Self::SavedState);
@@ -173,6 +178,33 @@ pub trait DomainPrimitive {
 }
 
 pub enum DomainBackend { Pks, Mte }
+
+/// `routing`: what this CPU allocates from. One word per CPU holds the
+/// reported domain and the number of open shared-allocation windows.
+pub struct AllocRouting(/* u16 */);        // Copy, Eq; NEUTRAL = FRAME, no window
+impl AllocRouting {
+    pub const fn new(domain: u8, windows: u8) -> Self;
+    pub const fn domain(self) -> u8;
+    pub const fn windows(self) -> u8;
+    pub const fn allocation_domain(self) -> u8; // FRAME inside a window
+}
+pub fn current_routing() -> AllocRouting;
+pub fn replace_routing(next: AllocRouting) -> AllocRouting;
+pub fn set_routing(saved: AllocRouting);   // on a switch to another task
+pub fn current_domain_byte() -> u8;        // the reported domain, windows or not
+pub fn enter_domain_scope(domain: u8) -> AllocRouting; // sets the windows aside
+pub fn exit_domain_scope(previous: AllocRouting);
+pub fn replace_shared_alloc_windows(windows: u8) -> u8;
+/// Which loadable module's code runs here; carried with the routing word.
+pub struct ModuleContext { pub callback: u64, pub init: u64 } // 0: none
+pub fn module_context() -> ModuleContext;
+pub fn replace_module_context(next: ModuleContext) -> ModuleContext;
+pub fn swap_module_callback(id: u64) -> u64;
+pub fn swap_module_init(id: u64) -> u64;
+/// FRAME, no window and no module until it drops: interrupts, faults,
+/// foreign work.
+pub struct NeutralRouting;
+impl NeutralRouting { pub fn enter() -> Self; }
 
 /// Architecture-owned trap ABI. `frame` materialises this exact layout in
 /// assembly and the executor receives only a typed reference when deciding
@@ -253,6 +285,15 @@ pub unsafe fn aarch64::mmio::{read_u32, write_u32, read_u8, write_u8};
 pub unsafe fn aarch64::sysreg::read_ttbr0_el1() -> u64;
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn aarch64::sysreg::write_ttbr0_el1(value: u64);
+/// Whether this CPU sets access flags itself (`TCR_EL1.HA`, `cpu_has_hw_af`).
+#[cfg(target_arch = "aarch64")]
+pub fn aarch64::sysreg::hw_access_flag() -> bool;
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn aarch64::sysreg::read_ttbr1_el1() -> u64;
+#[cfg(target_arch = "aarch64")]
+pub const aarch64::sysreg::TTBR_EL1_CNP: u64; // bit 0 of TTBRn_EL1
+#[cfg(target_arch = "aarch64")]
+pub fn aarch64::sysreg::id_aa64mmfr2_el1() -> u64;
 
 /// Full-register SMCCC conduit (DEN0028E §2.6) for SiP firmware services
 /// that use more than `x0..x3` (Qualcomm SCM: `x1` arginfo, `x2..x5`
@@ -1104,6 +1145,16 @@ pub mod kernel_fpu {
   `BACKEND == Pks` via `#[cfg(target_arch = "x86_64")]` or provide a
   fallback that accepts the MTE discipline cost. Treating the two as
   symmetric is a bug, not a simplification.
+- **Allocation routing follows the code that runs, not the CPU.**
+  `enter_domain_scope` sets the open shared-allocation windows aside with the
+  domain, so code inside a scope allocates its own memory wherever the scope
+  was opened, and `exit_domain_scope` puts both back. A task switch carries the
+  whole `AllocRouting` and the `ModuleContext`. An interrupt body, an NMI, the service of a page fault
+  that the kernel took, and the kernel's part of a tick's exit path run under
+  `NeutralRouting` and leave the word as they found it before anything is
+  rescheduled. Every change finds its CPU and touches that CPU's word with
+  interrupts masked, or a task that moved in between would change the routing
+  of whatever runs on the CPU it left.
 - **Speculation policy is current-CPU scoped.** A transition masks and
   restores ordinary IRQ delivery, rejects nested transitions, updates only
   the executing CPU's hardware state, and publishes observable state only
@@ -1393,6 +1444,7 @@ The internal layout (already in code as of `arch/src/`):
 arch/
   src/
     lib.rs              # public API + re-exports
+    barrier.rs          # DMA barriers against a bus-mastering device
     mmio.rs             # arch-portable MMIO accessors
     percpu.rs           # arch-portable per-CPU primitives
     x86_64/
@@ -1442,9 +1494,18 @@ must not be used in correctness-critical condition loops.
 - Are `unsafe fn` (caller asserts the address is mapped).
 - Use `core::ptr::read_volatile` / `write_volatile`.
 - On x86_64: emit a `compiler_fence(SeqCst)` before and after.
-- On aarch64: emit `dmb ishld` after a load, `dmb ishst`
+- On aarch64: emit `dmb oshld` after a load, `dmb oshst`
   before / `dsb st` after a store — the equivalent of x86's
-  TSO ordering for MMIO.
+  TSO ordering for MMIO, against a PCI device, which observes
+  memory from the outer-shareable domain.
+
+Descriptors and payload in coherent DMA memory are ordered with
+`arch::barrier::{dma_wmb, dma_rmb, dma_mb}` (Linux names and
+strength: `dmb osh{st,ld,}` on aarch64; a compiler barrier, and a
+real fence for `dma_mb`, on x86_64). `compiler_fence` is not a
+barrier for a device: it emits nothing on aarch64, where the CPU
+reorders the accesses it kept in order. Drivers that also build as
+a module take the same functions from `narf_driver_macros::barrier`.
 
 Drivers do not write inline `read_volatile` / `write_volatile`
 calls; the driver-isolation gate rejects such calls in driver
@@ -1455,6 +1516,7 @@ crates. (See `drivers/spec` §3 for the gate.)
 `narf-arch` re-exports through `narf-driver-sdk` at `@v0`:
 
 - `mmio::read8/16/32`, `mmio::write8/16/32`
+- `barrier::dma_wmb`, `barrier::dma_rmb`, `barrier::dma_mb`
 - `idle_halt_then_disable`
 - `halt_until_irq`
 - `interrupts_enabled`

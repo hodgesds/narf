@@ -1033,11 +1033,13 @@ impl UserMem {
 
 impl IoctlContext for UserMem {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let r = self.range(address, destination.len())?;
         destination.copy_from_slice(&self.0.lock()[r]);
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let r = self.range(address, source.len())?;
         self.0.lock()[r].copy_from_slice(source);
         Ok(())

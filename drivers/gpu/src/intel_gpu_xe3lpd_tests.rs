@@ -21,6 +21,8 @@ use crate::intel_gpu_xelpg_wm::{self as wm, Latency, Surface, Tiling};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::cell::{Cell, RefCell};
 use narf_kernel_test::{kernel_test_in, TestResult};
+#[cfg(target_arch = "x86_64")]
+use narf_lib::tcb_arena::TcbArc;
 
 /// A plain register file: reads return the stored value (0 when unset) and
 /// are counted, writes are logged and stored. `pll` mirrors
@@ -1827,7 +1829,6 @@ fn smoke_xe3lpd_gt_scanout_create_flag_follows_display_profile() -> TestResult {
     use crate::intel_gpu_gtt::{GEM_SCANOUT_GTT_END, GEM_SCANOUT_GTT_START, GGTT_ARRAY_BASE};
     use crate::intel_gpu_kms::tests::{complete, geometry, MockPlatform};
     use crate::intel_gpu_xe2lpd::gt_tests::{xe_gem_create, ProfileBackend};
-    use alloc::sync::Arc;
     use narf_filesystem::FsError;
 
     for (device_id, ip) in [
@@ -1842,10 +1843,10 @@ fn smoke_xe3lpd_gt_scanout_create_flag_follows_display_profile() -> TestResult {
             hwconfig: None,
             topology: None,
             vram: None,
-            backend: Some(Arc::new(ProfileBackend(false))),
+            backend: Some(TcbArc::new(ProfileBackend(false))),
         };
         assert_eq!(xe_gem_create(&info, &gem, 2, 2), Err(FsError::InvalidData));
-        info.backend = Some(Arc::new(ProfileBackend(true)));
+        info.backend = Some(TcbArc::new(ProfileBackend(true)));
         assert_eq!(xe_gem_create(&info, &gem, 2, 1), Err(FsError::InvalidData));
         let handle = xe_gem_create(&info, &gem, 2, 2).unwrap();
         let object = gem.object(handle).unwrap();

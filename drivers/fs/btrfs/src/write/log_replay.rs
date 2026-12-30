@@ -39,7 +39,6 @@
 //! commits once at the end.
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
@@ -60,6 +59,7 @@ use crate::format::{self, le32, le64, BtrfsKey};
 use crate::out_of_line::boxed;
 use crate::roots;
 use crate::volume::BtrfsVolume;
+use narf_lib::tcb_arena::TcbArc;
 
 type Items = Vec<(BtrfsKey, Vec<u8>)>;
 
@@ -542,7 +542,7 @@ async fn replay_extent<B: BlockDevice + 'static>(
 /// One subvolume's log as it is replayed: its items in key order, and a view
 /// of the subvolume.
 struct Log<B: BlockDevice + 'static> {
-    view: Arc<BtrfsVolume<B>>,
+    view: TcbArc<BtrfsVolume<B>>,
     items: Items,
     csums: LogCsums,
     /// Inodes logged without a link, a file of `O_TMPFILE` that never got a
@@ -555,7 +555,7 @@ struct Log<B: BlockDevice + 'static> {
 type Fixup = BTreeSet<u64>;
 
 impl<B: BlockDevice + 'static> Log<B> {
-    fn new(view: Arc<BtrfsVolume<B>>, items: Items) -> Result<Self, FsError> {
+    fn new(view: TcbArc<BtrfsVolume<B>>, items: Items) -> Result<Self, FsError> {
         let csums = LogCsums::of(&view, &items)?;
         let mut ignored = BTreeSet::new();
         for (key, body) in &items {

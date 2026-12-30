@@ -23,8 +23,13 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::bonding;
 use crate::iface;
+use crate::iface::flags::IFF_POINTOPOINT;
+use crate::iface::ARPHRD_NONE;
 use crate::netlink_route::link_ops::{rtnl_link_ops_get, LinkReq};
+use crate::netlink_route::{IFF_BROADCAST, IFF_MULTICAST, IFF_NOARP};
+use crate::raw_sock::ARPHRD_ETHER;
 use crate::rx_mode::BusyDriver;
+use crate::tun_pi::{tun_detach, tun_read, tun_set_iff, TunCaller, IFF_NO_PI, IFF_TUN};
 
 const BOND: &str = "bondt0";
 const S0: &str = "bondts0";
@@ -2286,7 +2291,7 @@ impl iface::DeviceControl for NotesMac {
 fn smoke_bond_tlb_release_restores_hardware_address() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_TLB)?;
-        iface::set_device_control(S1, alloc::sync::Arc::new(NotesMac));
+        iface::set_device_control(S1, narf_lib::tcb_arena::TcbArc::new(NotesMac));
         enslave_and_up()?;
         if mac_of(S1) != MAC1 || *HW_MAC.lock() != MAC0 {
             return Err("the backup's hardware does not have the bond's address");
@@ -2309,7 +2314,7 @@ kernel_test_in!(
 fn smoke_bond_tlb_release_of_the_bonds_address() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_TLB)?;
-        iface::set_device_control(S1, alloc::sync::Arc::new(NotesMac));
+        iface::set_device_control(S1, narf_lib::tcb_arena::TcbArc::new(NotesMac));
         enslave_and_up()?;
         iface::try_set_mac(BOND, MAC1).map_err(|_| "set the bond's address")?;
         if [mac_of(BOND), mac_of(S0), mac_of(S1)] != [MAC1, MAC1, MAC0] {
@@ -3043,7 +3048,7 @@ fn smoke_bond_vlan_id_refused_by_a_slave() -> TestResult {
     result((|| {
         iface::unregister(VLAN);
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
-        iface::set_device_control(S1, alloc::sync::Arc::new(NoVlan));
+        iface::set_device_control(S1, narf_lib::tcb_arena::TcbArc::new(NoVlan));
         iface::set_hw_features(S1, CTAG_FILTER, CTAG_FILTER);
         bonding::enslave(BOND, S0).map_err(|_| "enslave s0")?;
         bonding::enslave(BOND, S1).map_err(|_| "enslave s1")?;
@@ -3126,7 +3131,7 @@ impl iface::DeviceControl for JoinsBond {
 fn smoke_bond_joins_a_group_during_an_mtu_change() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
-        let driver = alloc::sync::Arc::new(JoinsBond(AtomicBool::new(false)));
+        let driver = narf_lib::tcb_arena::TcbArc::new(JoinsBond(AtomicBool::new(false)));
         iface::set_device_control(S0, driver.clone());
         enslave_and_up()?;
         let bond = iface::ifindex_of(BOND).ok_or("bond gone")?;
@@ -3160,7 +3165,7 @@ kernel_test_in!("net/bonding", smoke_bond_joins_a_group_during_an_mtu_change);
 fn smoke_bond_busy_slave_gets_the_receive_mode_later() -> TestResult {
     result((|| {
         setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
-        let driver = [0, 1].map(|_| alloc::sync::Arc::new(BusyDriver::default()));
+        let driver = [0, 1].map(|_| narf_lib::tcb_arena::TcbArc::new(BusyDriver::default()));
         iface::set_device_control(S0, driver[0].clone());
         iface::set_device_control(S1, driver[1].clone());
         enslave_and_up()?;
@@ -3214,3 +3219,143 @@ kernel_test_in!(
     "net/bonding",
     smoke_bond_busy_slave_gets_the_receive_mode_later
 );
+
+fn no_group(_gid: u32) -> bool {
+    false
+}
+
+/// `ip tuntap add <name> mode tun`, held by a file.
+fn tunnel(name: &str) -> Result<u64, &'static str> {
+    let caller = TunCaller {
+        net_ns_id: 0,
+        net_admin: true,
+        init_net_admin: true,
+        euid: 0,
+        in_egroup: &no_group,
+        ifindex: 0,
+        fasync: None,
+    };
+    let made = tun_set_iff(name, IFF_TUN | IFF_NO_PI, &caller);
+    made.map(|(id, _)| id).map_err(|_| "no tun device")
+}
+
+/// The type of the bond, and of its flags those that go with the type.
+fn kind() -> (u16, u32) {
+    let of_type = IFF_BROADCAST | IFF_MULTICAST | IFF_POINTOPOINT | IFF_NOARP;
+    iface::lookup(BOND)
+        .map(|d| (d.hatype(), d.flags() & of_type))
+        .unwrap_or_default()
+}
+
+/// Linux `bond_enslave`: a bond without slaves takes the type of its first one, and all
+/// slaves are of one type. A tun device takes no address: active-backup has the bond
+/// use the one of the active slave, the other modes do without the device. The bond goes
+/// with its last tun device (`bond_release_and_destroy`).
+fn smoke_bond_of_tunnels() -> TestResult {
+    const T0: &str = "bondtt0";
+    const T1: &str = "bondtt1";
+    const ETHERNET: (u16, u32) = (ARPHRD_ETHER, IFF_BROADCAST | IFF_MULTICAST);
+    const TUNNEL: (u16, u32) = (ARPHRD_NONE, IFF_POINTOPOINT | IFF_NOARP);
+    let (Ok(t0), Ok(t1)) = (tunnel(T0), tunnel(T1)) else {
+        return TestResult::Fail("no tun device");
+    };
+    let run = result((|| {
+        for (mode, errno) in [
+            (bonding::BOND_MODE_ROUNDROBIN, 95),
+            (bonding::BOND_MODE_8023AD, 22),
+        ] {
+            setup(mode)?;
+            if bonding::enslave(BOND, T0) != Err(errno) || kind() != ETHERNET {
+                return Err("a mode that sets addresses took a tun device");
+            }
+        }
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        if !iface::set_link_state(BOND, true) {
+            return Err("bond up");
+        }
+        bonding::enslave(BOND, T0).map_err(|_| "enslave a tun device")?;
+        if kind() != TUNNEL || show("fail_over_mac") != "active 1\n" {
+            return Err("the bond is not of the type of its slave");
+        }
+        if iface::lookup(BOND).is_none_or(|d| !d.link_up || !d.dev_addr().is_empty()) {
+            return Err("the bond did not stay up, or has an address");
+        }
+        if bonding::enslave(BOND, S0) != Err(22) {
+            return Err("an Ethernet device in a bond of tun devices");
+        }
+        bonding::enslave(BOND, T1).map_err(|_| "enslave another tun device")?;
+        expect_active(T0, "the first tun device is not active")?;
+
+        let mut packet = [0u8; 28];
+        packet[0] = 0x45;
+        packet[3] = 28;
+        packet[8..10].copy_from_slice(&[64, 253]);
+        packet[20..].copy_from_slice(b"bondtun0");
+        let mut frame = alloc::vec![0u8; 12];
+        frame.extend_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(&packet);
+        let sent = iface::lookup(BOND).is_some_and(|d| d.xmit(&frame).is_ok());
+        let mut got = [0u8; 2048];
+        // An IPv6 stack that found the device up may have sent before.
+        let mut reads =
+            core::iter::from_fn(|| tun_read(t0, &mut got).ok().map(|n| got[..n].to_vec()));
+        if !sent || !reads.any(|read| read == packet) {
+            return Err("a packet did not leave through the active tun device");
+        }
+
+        bonding::release_slave(BOND, T0).map_err(|_| "release a tun device")?;
+        bonding::release_slave(BOND, T1).map_err(|_| "release the other tun device")?;
+        bonding::enslave(BOND, S0).map_err(|_| "enslave an Ethernet device")?;
+        if kind() != ETHERNET || bonding::enslave(BOND, T0) != Err(22) {
+            return Err("the bond did not become an Ethernet device again");
+        }
+        bonding::release_slave(BOND, S0).map_err(|_| "release s0")?;
+        bonding::enslave(BOND, T0).map_err(|_| "enslave the tun device again")?;
+        tun_detach(t0);
+        if iface::lookup(BOND).is_some() {
+            return Err("the bond outlived its last tun device");
+        }
+        Ok(())
+    })());
+    tun_detach(t0);
+    tun_detach(t1);
+    run
+}
+kernel_test_in!("net/bonding", smoke_bond_of_tunnels);
+
+/// Linux `bond_enslave`: a bond that takes the type of its first slave has its unicast and
+/// multicast addresses flushed (`dev_uc_flush`, `dev_mc_flush`). A slave of the type that
+/// the bond has leaves them.
+fn smoke_bond_change_of_type_flushes_addresses() -> TestResult {
+    const T0: &str = "bondtt2";
+    const GROUP: [u8; 6] = [0x01, 0, 0x5e, 0, 0, 0x42];
+    let Ok(t0) = tunnel(T0) else {
+        return TestResult::Fail("no tun device");
+    };
+    let run = result((|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        let bond = iface::lookup(BOND).ok_or("no bond")?;
+        let (net_ns, ifindex) = (bond.net_ns_id, bond.ifindex);
+        let mine = || {
+            iface::dev_hw_addrs(net_ns, ifindex)
+                .iter()
+                .filter(|held| held.addr == GROUP || held.addr == PEER)
+                .count()
+        };
+        iface::dev_hw_addr_add(net_ns, ifindex, GROUP, false).map_err(|_| "add a group")?;
+        iface::dev_hw_addr_add(net_ns, ifindex, PEER, true).map_err(|_| "add an address")?;
+        bonding::enslave(BOND, S0).map_err(|_| "enslave an Ethernet device")?;
+        bonding::release_slave(BOND, S0).map_err(|_| "release s0")?;
+        if mine() != 2 {
+            return Err("a slave of the type of the bond took its addresses");
+        }
+        bonding::enslave(BOND, T0).map_err(|_| "enslave a tun device")?;
+        if mine() != 0 {
+            return Err("the bond has addresses of the type that it had");
+        }
+        bonding::release_slave(BOND, T0).map_err(|_| "release the tun device")
+    })());
+    tun_detach(t0);
+    run
+}
+kernel_test_in!("net/bonding", smoke_bond_change_of_type_flushes_addresses);

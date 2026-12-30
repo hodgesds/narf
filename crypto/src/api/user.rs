@@ -21,7 +21,6 @@
 //! old one keep counting toward the driver until they are freed.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -212,7 +211,7 @@ pub fn set_priority(driver: &str, priority: u32) -> Result<(), CryptoError> {
         return Err(CryptoError::NotFound);
     };
     let old = algs[pos].clone();
-    let mut info = old.info.clone();
+    let mut info = narf_lib::shared_alloc::shared_clone(&old.info);
     info.priority = priority;
     algs[pos] = TcbArc::new(Entry {
         info,
@@ -284,7 +283,7 @@ pub(super) fn hmac_over_driver(name: &str) {
         key_sizes: Vec::new(),
         offload: base.info.offload,
     };
-    let imp = Imp::Hash(Arc::new(generic::Hmac {
+    let imp = Imp::Hash(narf_lib::sync::shared_arc(generic::Hmac {
         inner: h.clone(),
         block: base.info.block_size,
     }));

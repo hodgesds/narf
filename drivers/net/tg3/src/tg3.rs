@@ -52,9 +52,10 @@
 extern crate alloc;
 
 use core::fmt::Write as _;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
-use alloc::sync::Arc;
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
     MmioRegion, Write,
@@ -359,7 +360,7 @@ mod pm {
     /// TG3_64BIT_REG_LOW` = 0x304); writing the base (0x300) would
     /// land in the HIGH word the chip ignores. The caller must
     /// have made the descriptor writes visible first (the
-    /// `compiler_fence` in `transmit`, Linux's `wmb()` before the
+    /// `dma_wmb` in `transmit`, Linux's `wmb()` before the
     /// mailbox write).
     pub fn ring_tx_doorbell_plan(bank: &impl RegBank, prod: u32) {
         bank.write32(REG_MAILBOX_SNDHOST_PROD_IDX_0 + TG3_64BIT_REG_LOW, prod);
@@ -1021,7 +1022,7 @@ impl Tg3Nic {
     pub unsafe fn bring_up(
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
-    ) -> Result<Arc<Self>, NicError> {
+    ) -> Result<TcbArc<Self>, NicError> {
         let dma_device =
             narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| NicError::NoMemory)?;
 
@@ -1190,7 +1191,7 @@ impl Tg3Nic {
                 core::ptr::write_volatile(slot, TxBufferDesc::default());
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // Stage 3: host-coalescing status block. Linux allocates
         // `TG3_HW_STATUS_SIZE` bytes of coherent memory per NAPI
@@ -1209,7 +1210,7 @@ impl Tg3Nic {
                 core::ptr::write_volatile(status_block.cpu_mut_ptr_at::<u8>(i as u64), 0);
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         let _ = writeln!(
             narf_console::Writer,
@@ -1224,7 +1225,7 @@ impl Tg3Nic {
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
-        let tg3 = Arc::new(Self {
+        let tg3 = TcbArc::new(Self {
             mmio,
             tx_ring,
             tx_pool,
@@ -1366,7 +1367,7 @@ impl Tg3Nic {
 
     /// Live carrier read: the same BMSR sample
     /// [`Self::refresh_link_state`] takes, without the `&mut` store.
-    /// The RX pump holds only an `Arc<Tg3Nic>`, so the publication
+    /// The RX pump holds only an `TcbArc<Tg3Nic>`, so the publication
     /// path (issue #791) samples through this.
     pub fn live_link_up(&self) -> bool {
         // SAFETY: identity-mapped MMIO; we own the device.
@@ -1495,7 +1496,7 @@ impl Tg3Nic {
             );
             core::ptr::write_volatile(p, d);
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // Stamp the post time before the doorbell makes the
         // descriptor visible to the chip: the watchdog ages the
@@ -1657,7 +1658,7 @@ impl Tg3Nic {
                 core::ptr::write_volatile(self.status_block.cpu_mut_ptr_at::<u8>(i as u64), 0);
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // 4. Reset the software cursors now that the rings are
         // fresh.
         self.reset_tx_software_state();
@@ -1691,6 +1692,8 @@ impl Tg3Nic {
         if d.type_flags == 0 && d.err_vlan == 0 {
             return None;
         }
+        // Read the buffer only after the status that says it is filled.
+        dma_rmb();
         let err = d.err_vlan & RXD_ERR_MASK != 0;
 
         let len = (d.idx_len & 0xFFFF) as usize;
@@ -1729,7 +1732,7 @@ impl Tg3Nic {
             );
             core::ptr::write_volatile(p, rearmed);
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         *head_g = (*head_g + 1) % (RX_STD_RING_LEN as u32);
         if err {
             None
@@ -1845,6 +1848,18 @@ impl narf_power::device_pm::DevicePmOps for Tg3Nic {
     }
 }
 
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct Tg3Pm(TcbArc<Tg3Nic>);
+
+impl narf_power::device_pm::DevicePmOps for Tg3Pm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 // ── Driver-match registration ────────────────────────────────────────
 
 /// Every probed controller, by probe order. The index is the cookie
@@ -1854,7 +1869,7 @@ impl narf_power::device_pm::DevicePmOps for Tg3Nic {
 /// traffic instead of being dropped by a singleton slot (issue
 /// #1631). The vec never shrinks, so a live controller's cookie
 /// stays valid for the kernel lifetime.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<Tg3Nic>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<Tg3Nic>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// `SendCtxFn` registered with `narf_net::iface` at probe time. Routes
@@ -1939,7 +1954,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // interface name. There is no tg3 detach path to withdraw the
     // entry from yet — the CONTROLLER slot is never drained either,
     // so the entry lives as long as the device does.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(Tg3Pm(dev.clone())));
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {
@@ -1967,7 +1982,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 }
 
 fn spawn_pumps(
-    device: Arc<Tg3Nic>,
+    device: TcbArc<Tg3Nic>,
     rx_prod: Producer<Frame, RX_RING_N>,
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
@@ -1983,8 +1998,8 @@ fn spawn_pumps(
     // `dev_watchdog` (issue #796): a timer every `watchdog_timeo`
     // (5 s) that queues the reset when a transmit is stuck; it
     // stops with the device.
-    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
-        alloc::sync::Arc::downgrade(&device) as _;
+    let weak: narf_lib::tcb_arena::TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> =
+        narf_lib::tcb_arena::TcbArc::downgrade(&device) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
 
     let d2 = device;
@@ -1993,7 +2008,7 @@ fn spawn_pumps(
     });
 }
 
-async fn tg3_rx_pump(device: Arc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
+async fn tg3_rx_pump(device: TcbArc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
     // Carrier refresh (issue #791): the datapath is polled (LinkChg
     // IRQ is a Stage-2 follow-up in this driver), so this pump is the
     // family's link observer; a BMSR transition republishes the iface
@@ -2043,7 +2058,7 @@ async fn tg3_rx_pump(device: Arc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RING_N
     }
 }
 
-async fn tg3_tx_pump(device: Arc<Tg3Nic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn tg3_tx_pump(device: TcbArc<Tg3Nic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         let _ = device.transmit(frame.payload(), &TxMeta::plain());
     }
@@ -2099,7 +2114,7 @@ fn name_for(did: u16) -> &'static str {
 
 /// One probed port, as the net stack sees it.
 ///
-/// This owns its `Arc<Tg3Nic>` rather than looking the controller up
+/// This owns its `TcbArc<Tg3Nic>` rather than looking the controller up
 /// in a module-level static. That is what makes multiple ports work:
 /// `Interface::rx_ring` / `tx_ring` return references borrowed from
 /// `&self`, so an interface with no storage of its own has to hand
@@ -2109,7 +2124,7 @@ fn name_for(did: u16) -> &'static str {
 #[derive(Debug)]
 pub struct Tg3HwNic {
     /// This port's controller; the rings are borrowed out of it.
-    nic: Arc<Tg3Nic>,
+    nic: TcbArc<Tg3Nic>,
     /// Pre-publish fallback name, used by [`narf_net::Interface::name`]
     /// before probe publishes the dynamic `eth%d` name.
     name: &'static str,
@@ -2195,7 +2210,7 @@ pub fn is_probed() -> bool {
 /// The probed controller at `index`, if it exists. The index is the
 /// cookie probe assigned (see `CONTROLLERS`); it is stable for the
 /// kernel lifetime because the vec never shrinks.
-pub fn controller(index: usize) -> Option<Arc<Tg3Nic>> {
+pub fn controller(index: usize) -> Option<TcbArc<Tg3Nic>> {
     CONTROLLERS.lock().get(index).cloned()
 }
 
@@ -2694,7 +2709,7 @@ mod smoke {
             };
             FIXTURE_MMIO.store(csr.virt, Ordering::Release);
             if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-                narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+                narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
             }
             let tx_ring = alloc_coherent(TX_RING_BYTES, DomainId::DRIVER_0).unwrap();
             let mut tx_pool = alloc::vec::Vec::with_capacity(TX_RING_LEN);

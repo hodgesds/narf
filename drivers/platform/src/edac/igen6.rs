@@ -492,13 +492,19 @@ pub fn init() {
     // `igen6_register_mcis`.
     let dev_name = "0000:00:00.0";
     for pmc in 0..MAX_IMC_TO_PROBE {
-        // SAFETY: the controller window is MCHBAR MMIO no other driver maps.
+        // Mapped here and not through `narf_bus`, whose mappings stay: a
+        // window with no controller behind it is unmapped below. Nothing is
+        // reserved, as in Linux (`map_imc_window`, plain `ioremap`).
+        // SAFETY: the controller window is MCHBAR MMIO, and the error
+        // registers in it are no other driver's.
+        let Ok(claim) = (unsafe {
+            narf_memory::ioremap_cap::claim_device_window(mchbar + pmc * MCHBAR_SIZE, MCHBAR_SIZE)
+        }) else {
+            continue;
+        };
+        // SAFETY: claimed above.
         let Ok(map) = (unsafe {
-            narf_memory::ioremap::ioremap(
-                mchbar + pmc * MCHBAR_SIZE,
-                MCHBAR_SIZE,
-                narf_memory::ioremap::MmioAttrs::Device,
-            )
+            narf_memory::ioremap::ioremap_window(&claim, narf_memory::ioremap::MmioAttrs::Device)
         }) else {
             continue;
         };

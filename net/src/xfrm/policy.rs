@@ -382,6 +382,16 @@ impl Spd {
             _ => self.default_out,
         }
     }
+
+    /// For how many directions the default action is to block. They count as configuration
+    /// ([`super::active`]), as each policy does.
+    pub(super) fn blocked_by_default(&self) -> usize {
+        let defaults = [self.default_in, self.default_fwd, self.default_out];
+        defaults
+            .iter()
+            .filter(|action| **action == XFRM_USERPOLICY_BLOCK)
+            .count()
+    }
 }
 
 impl NetXfrm {
@@ -484,14 +494,15 @@ impl NetXfrm {
         if gone.is_empty() {
             return Vec::new();
         }
-        let removed = {
+        let mut removed = Vec::with_capacity(gone.len());
+        {
             let mut spd = self.spd.lock();
             // No policy in the SPD is dead but these.
             for p in &gone {
                 p.kill();
             }
-            spd.pols.drain(XfrmPolicy::is_dead)
-        };
+            spd.pols.drain(XfrmPolicy::is_dead, &mut removed);
+        }
         for (_, p) in &removed {
             super::device::policy_release(p);
         }
@@ -541,7 +552,8 @@ impl NetXfrm {
         }
         // The device keeps the policy: `xfrm_policy_migrate` rewrites the
         // templates in place.
-        *new.xdo.lock() = old.xdo.lock().take();
+        let xdo = old.xdo.lock().take();
+        *new.xdo.lock() = xdo;
         drop(spd);
         old.kill();
         Ok(())
@@ -576,9 +588,23 @@ impl NetXfrm {
         Ok(found)
     }
 
+    /// Take the policies for which `gone` holds out of the SPD, with their
+    /// directions. Room for them is allocated with the lock free.
+    pub(super) fn policies_drain(
+        &self,
+        gone: impl Fn(&XfrmPolicy) -> bool,
+    ) -> Vec<(u8, Arc<XfrmPolicy>)> {
+        let mut taken = Vec::new();
+        let mut spd =
+            narf_lib::sync::lock_with_room(|| self.spd.lock(), &mut taken, |spd| spd.pols.len());
+        spd.pols.drain(gone, &mut taken);
+        drop(spd);
+        taken
+    }
+
     /// `xfrm_policy_flush`: every policy of `ptype`.
     pub fn policy_flush(&self, ptype: u8) -> usize {
-        let gone = self.spd.lock().pols.drain(|p| p.ptype == ptype);
+        let gone = self.policies_drain(|p| p.ptype == ptype);
         for (_, p) in &gone {
             p.kill();
             super::device::policy_release(p);
@@ -598,11 +624,11 @@ impl NetXfrm {
     /// Every policy with its direction: by direction, and each in the order of
     /// a lookup.
     pub fn policies(&self) -> Vec<(u8, Arc<XfrmPolicy>)> {
-        let mut all: Vec<_> = {
-            let spd = self.spd.lock();
-            let all = spd.pols.iter();
-            all.map(|(dir, rank, p)| (dir, rank, p.clone())).collect()
-        };
+        let mut all = narf_lib::sync::snapshot_pre_reserved(
+            || self.spd.lock(),
+            |spd| spd.pols.len(),
+            |spd, all| all.extend(spd.pols.iter().map(|(dir, rank, p)| (dir, rank, p.clone()))),
+        );
         all.sort_unstable_by_key(|(dir, rank, _)| (*dir, *rank));
         all.into_iter().map(|(dir, _, p)| (dir, p)).collect()
     }

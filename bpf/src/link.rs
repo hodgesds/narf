@@ -17,7 +17,7 @@
 //! 1. **Dropping the link detaches.** [`BpfLink::drop`] calls
 //!    [`BpfLink::detach`], so the last `close(2)` on the fd tears the hook
 //!    down. Nothing else is required of the fd layer: dropping the `FdEntry`
-//!    drops the `Arc<dyn FileOps>`, which drops the [`LinkFile`], which drops
+//!    drops the `TcbArc<dyn FileOps>`, which drops the [`LinkFile`], which drops
 //!    the `Arc<BpfLink>`. A `dup`ed fd keeps the link alive, which is the same
 //!    thing it does on Linux.
 //! 2. **The program outlives the attach.** The link holds its own
@@ -57,9 +57,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_capabilities::{Cap, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_net::bypass::classifier::ClassifyError;
 use narf_net::iface::DevUid;
+use narf_scheduler::device_lock::SleepingLock;
 use narf_tracing::dispatch::{ProbeHandlerInstall, RegisterError};
 
 use crate::attach::AttachError;
@@ -190,7 +191,7 @@ static OWNERS: IrqSafeSpinLock<Vec<(ClaimKey, Owner, bool, u32)>> =
 /// attaches so `BPF_PROG_QUERY` can name it. `false` if it is already claimed —
 /// including by an entry whose detach is still in flight.
 fn claim(target: &ClaimKey, owner: Owner, prog_id: u32) -> bool {
-    let mut g = OWNERS.lock();
+    let mut g = lock_with_spare(|| OWNERS.lock(), 1);
     if g.iter().any(|(t, _, _, _)| t == target) {
         return false;
     }
@@ -425,6 +426,10 @@ pub struct BpfLink {
     /// the detach, so a concurrent `BPF_LINK_DETACH` and `close(2)` cannot both
     /// tear the hook down.
     prog: IrqSafeSpinLock<Option<Arc<BpfProg>>>,
+    /// Held over an update or the detach of an XDP link, as `rtnl_lock` is in
+    /// `bpf_xdp_link_update` and `bpf_xdp_link_release`: `prog` cannot be, since
+    /// the driver may sleep.
+    change: SleepingLock<()>,
 }
 
 impl BpfLink {
@@ -532,6 +537,7 @@ impl BpfLink {
             caps,
             xdp_flags,
             prog: IrqSafeSpinLock::new(Some(prog)),
+            change: SleepingLock::new(()),
         });
         // Registered only once the attach has actually happened, and only from
         // the `Arc` that will be handed out — the registry holds a `Weak`, so
@@ -591,6 +597,9 @@ impl BpfLink {
         // concurrent detaches; doing the tear-down first would let both of them
         // reach `unregister`, and the second would remove whatever had been
         // attached in between.
+        //
+        // An update of an XDP link in progress ends first.
+        let _change = matches!(self.target, LinkTarget::Xdp(_)).then(|| self.change.lock());
         let taken = self.prog.lock().take();
         let Some(prog) = taken else {
             return Err(LinkError::NotAttached);
@@ -652,23 +661,18 @@ impl BpfLink {
         if claim_key(&self.target) != self.claim {
             return Err(LinkError::Driver(67));
         }
-        let mut slot = self.prog.lock();
-        let Some(cur) = slot.as_ref() else {
-            return Err(LinkError::NotAttached);
-        };
-        if let Some(exp) = expected {
-            if !Arc::ptr_eq(cur, exp) {
-                return Err(LinkError::ProgMismatch);
-            }
+        let _change = self.change.lock();
+        let cur = self.prog().ok_or(LinkError::NotAttached)?;
+        if expected.is_some_and(|exp| !Arc::ptr_eq(&cur, exp)) {
+            return Err(LinkError::ProgMismatch);
         }
         // bpf_xdp_link_update: the link's slot takes the new program.
         crate::attach_xdp::update_link(self.caps.attach, iface, self.id, Arc::clone(&new_prog))?;
         // Keep `BPF_PROG_QUERY` naming the program now on the hook.
         set_attached_prog_id(&self.claim, new_prog.id);
-        let old = slot.replace(new_prog);
-        drop(slot);
+        let old = self.prog.lock().replace(new_prog);
         // As in `detach`: the old program's last reference may die here.
-        drop(old);
+        drop((cur, old));
         Ok(())
     }
 }

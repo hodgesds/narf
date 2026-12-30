@@ -114,15 +114,19 @@ the matching registration, including while passive owners retain storage.
 with logical domain, publication/retirement state and execution generation.
 Image exhaustion retires permanently. Scope restoration changes only the
 domain bits, preserving retirement and generation. `enter_domain_scope` and
-`exit_domain_scope` couple the architecture's logical scope transition with
-this task-owned state; hardware rights/fences remain architecture-owned.
+`exit_domain_scope` couple the architecture's logical scope transition
+(`arch::AllocRouting`: the reported domain and the open shared-allocation
+windows) with this task-owned state; hardware rights/fences remain architecture-owned.
 The current KernelTask and its slot share that domain state across preemption,
 migration and direct transfer. Executor/trap FRAME entry is separate.
 
 FRAME-closed pilot dispatch (`frame_close::dispatch_pilot`) runs one
 bounded work unit on a domain-keyed stack with a domain slab grant,
 copy-typed boundary values and enumerated ABI crossings; a contained
-enforcement fault quarantines the domain until reset. Backends that
+enforcement fault quarantines the domain until reset. FRAME is closed
+around the unit alone (`BuiltinDomainScope::run_closed`): the scope and
+the outcome are moved with FRAME open, since a move may call `memcpy`,
+which the compiler reaches through a table in FRAME memory. Backends that
 cannot express closure (PCID, MTE, inactive) refuse explicitly with
 `BackendCannotClose` and run the unit in the ordinary scope.
 
@@ -163,6 +167,12 @@ pub fn spawn_stackful_with_spec(
 /// bar is in `scheduler/src/domain_scope.rs`: no escaping
 /// allocations, no foreign tagged heap, no cross-domain/shutdown
 /// callbacks; registration state is built before the spawn.
+/// The future is dropped in `domain` too, by the executor and by the
+/// RCU callback that frees a stackful task: what it captured, and what
+/// a cancelled task still holds, is that domain's memory.
+/// `DomainTask::new(f, domain)` is the wrapper itself. Code of another
+/// domain awaits it for a future of `domain`; the output comes back by
+/// value, and a stackful task may sleep in such a poll.
 pub fn spawn_in_domain<F: Future<Output=()> + Send + 'static>(
     f: F, domain: DomainId,
 ) -> TaskId;
@@ -192,6 +202,21 @@ pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> Result<TaskId, F>;
+/// The kernel stack of a thread to be made, charged with the objects that the
+/// scheduler has for it to the memory cgroup of the task that calls `new`, until
+/// the thread is gone. `None`: ENOMEM. The room for what `userspace/` keeps of a
+/// task is made here too, since that is charged with locks held.
+pub struct stackful::UserStack { .. }
+impl stackful::UserStack { pub fn new() -> Option<Self>; }
+/// `spawn_user` on a stack that is there already; `None` makes one that nobody
+/// is charged for.
+pub fn spawn_user_on(
+    id: TaskId,
+    f: impl Future<Output = ()> + Send + 'static,
+    spec: TaskSpec,
+    addr_space: Arc<AddressSpace>,
+    stack: Option<stackful::UserStack>,
+) -> TaskId;
 pub fn spawn_user(
     id: TaskId,
     f: impl Future<Output=()> + Send + 'static,
@@ -807,6 +832,128 @@ admitted to the target's policy, so an idle CPU's balance pass may remove one
 under a non-blocking inbox lock and admit it locally instead (§3.3). A task
 enqueued across CPUs is therefore not held until its target next reaches an
 executor boundary.
+
+#### 3.1.0 Locks to hold while a device works (`device_lock`)
+
+```rust
+/// Drive a future from synchronous code anywhere, also inside a poll.
+pub fn block_on_any<F: Future>(fut: F) -> F::Output;
+
+pub struct device_lock::DeviceLock<T: ?Sized>;   // DeviceGate = DeviceLock<()>
+impl<T: ?Sized> DeviceLock<T> {
+    pub fn lock(&self) -> DeviceGuard<'_, T>;
+    pub fn lock_unless_here(&self) -> Option<DeviceGuard<'_, T>>;
+    pub fn try_lock(&self) -> Option<DeviceGuard<'_, T>>;
+    pub async fn lock_async(&self) -> DeviceGuard<'_, T>;
+    pub fn is_locked(&self) -> bool;
+}
+pub struct device_lock::SleepingLock<T: ?Sized>;
+impl<T: ?Sized> SleepingLock<T> {
+    pub fn lock(&self) -> SleepingGuard<'_, T>;
+    pub fn lock_chained(&self) -> SleepingGuard<'_, T>;      // child, then parent
+    pub fn try_lock(&self) -> Option<SleepingGuard<'_, T>>;
+    pub fn lock_until(&self, deadline: Deadline) -> Option<SleepingGuard<'_, T>>;
+}
+pub struct device_lock::KeepCpu;                 // what a DeviceGuard holds
+pub fn device_lock::give_way() -> bool;
+pub fn device_lock::wait_for_holder();
+pub struct device_lock::HolderMark;
+pub struct sleep_pumps::NestedBlock;             // from block_nested()
+pub fn stackful::waits_on_its_stack() -> bool;   // a StackWait is recorded
+
+pub mod lock_order {                             // for narf_lib::lockdep
+    pub fn before(map: &LockMap, nest: u8);
+    pub fn chained(map: &LockMap) -> u8;
+    pub fn taken(map: &LockMap, nest: u8, waited: bool) -> HeldSleeping<'_>;
+}
+```
+
+- A `DeviceLock` leaves interrupts as they are, for its holder and for those who
+  wait. Its holder keeps the CPU: it is not preempted, and no task is polled on
+  top of its waits. So the holder always runs, and whoever spins for the lock is
+  on another CPU. It may be taken in a system call, in a poll and in a wait
+  nested in either. The holder must not yield; the guard is not `Send`.
+- `lock` panics when its own CPU has the lock, because it would wait for ever.
+  Sleep pumps and timer callbacks, which may run on top of the holder, use
+  `lock_unless_here`. Interrupt handlers use `try_lock`.
+- A `SleepingLock` is for synchronous holders that may sleep. Who waits gives
+  its CPU to other tasks, so no caller that keeps the CPU may take it.
+- A `NestedBlock` counts for the stack it is taken on: for a task with a stack of
+  its own it is a field of the task and goes with it to another CPU, through every
+  switch and direct handoff; for the executor's stack it is the CPU's. While one is
+  live on a stack, no task is polled on top of that stack's waits.
+- A waiter with a stack of its own is switched out. One that is polled on the
+  executor's stack cannot be, so `wait_for_holder` polls the tasks of its CPU that
+  are off the CPU with a lock (`NestedBlock` or `HolderMark`), a user program's
+  task included, and no others. The holder is therefore reached wherever it is.
+- `HolderMark` is for a lock whose holder waits for work of other tasks: it is
+  found by waiters as the holder of a `SleepingLock` is, and tasks are still polled
+  on top of its waits.
+- The state of a loadable module's callback (`callback_state`: the module that
+  runs, its preemption pins, its sleeping locks) is kept in the same way, by stack.
+  What a callback leaves behind when it faults is given back.
+- `lock_order` keeps the list of sleeping locks that a stack holds, for the check
+  of the order in which they are taken (`lib/specification/spec.md` §3.1.1).
+  `SleepingLock` and `rtnl_lock` use it. It is empty in a kernel that does not
+  check. `lock_order::RECLAIM_CLASS` puts reclaim into that order as a class of its
+  own (Linux `fs_reclaim`), for `narf_memory::slowpath`.
+- `current_is_realtime()` says of the running task whether it has a real-time or a
+  deadline policy (Linux `rt_or_dl_task(current)`), without a lock: `narf_memory` asks
+  under its own.
+- The memalloc scopes on a CPU are those of the stack that runs. A task takes its own
+  along when it gives up the CPU and when the timer takes it, and a round of tasks
+  that is polled on top of a wait begins without those of the waiter. Pumps and timer
+  callbacks that run on top of a wait allocate in a `NO_WAIT` scope: they do not wait
+  for memory in the middle of another's wait.
+- `block_on_any` gives way to the CPU's other tasks between polls where the
+  caller can, and otherwise runs the pumps and timers as `block_on_spin` does.
+  Its future must poll its device or be completed by an interrupt or a timer.
+
+#### 3.1.0.1 Callbacks (`callback_gate`, `notifier`)
+
+```rust
+pub struct callback_gate::CallbackGate;
+impl CallbackGate {
+    pub const fn new() -> Self;
+    pub fn run<R>(&self, callback: impl FnOnce() -> R) -> Option<R>;  // None if closed
+    pub fn close(&self);
+    pub fn close_and_wait(&self) -> bool;            // whether no other run is left
+}
+pub fn callback_gate::may_wait() -> bool;            // whether that waits here
+
+pub struct notifier::NotifierId(u64);
+pub struct notifier::NotifierChain<E: 'static>(…);
+impl<E: 'static> NotifierChain<E> {
+    pub const fn new() -> Self;
+    pub fn register<F>(&self, call: F) -> NotifierId
+        where F: Fn(&E) + Send + Sync + 'static;
+    pub fn unregister(&self, id: NotifierId) -> bool;
+    pub fn call(&self, event: &E);
+    pub fn clear(&self);
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
+```
+
+- A `CallbackGate` counts the runs of one callback. Once `close` returns, no run
+  begins. `close_and_wait` also waits for the runs in progress, on whatever stack
+  they are, as `wait_for_holder` does for the holder of a lock.
+- It does not wait for a run on the caller's own stack, so that a callback may
+  take itself off. Runs that wait in it do not wait for each other.
+- It does not wait if the caller may not sleep (interrupts masked or served,
+  preemption off, an RCU read section, a spin lock) or has a `DeviceLock`, a
+  `SleepingLock` or the rtnl lock, which a run may want. The owner of the callback
+  then keeps what it uses alive until the last run is over.
+- The caller must not have an async `Mutex` that a run waits for: nothing notices
+  that. The wait then ends after 30 seconds, with a line on the console.
+- The runs of a stack are listed in its task, or its CPU for the executor's stack.
+  A task that is killed while it sleeps in a callback takes its runs off the count.
+- The callbacks of a `NotifierChain` run in the order they were registered, and
+  **no lock is held around one**: it may sleep if the caller of `call` may, and may
+  use the chain. A callback that is registered during a `call` gets the next event.
+  `unregister` and `clear` close the gate of a callback and wait as above. What its
+  closure owns lives until the last run is over. The list and the closures are in
+  the shared arena, so any domain may register or call.
 
 #### 3.1.1 Pluggable scheduling policy
 
@@ -2636,6 +2783,8 @@ pool with the workers it drops.
 
 ```rust
 pub fn unwind::walk_kernel(ip: u64, fp: u64, visit: impl FnMut(u64) -> bool);
+/// The return addresses of the caller and of who called it (`dump_stack`).
+pub fn unwind::walk_callers(visit: impl FnMut(u64) -> bool);
 pub fn unwind::read_kernel_text(address: u64, buffer: &mut [u8]) -> usize;
 ```
 
@@ -2876,12 +3025,11 @@ parameters (`set_user_scheduling_lent`; "Inheritance" below).
   address space has a user; a kernel task, an address space with no user left,
   or return to the caller restores the incoming root before proceeding. A CPU
   never has a user root loaded that `tlb_shootdown` does not record for it, and
-  never runs a kernel task on a user root. x86 PCIDs and aarch64 ASIDs
-  make nonzero-tag user switches non-flushing. A PCID is not reused until the
-  memory subsystem completes a system-wide invalidation. ASIDs roll over
-  (`memory/specification/asid-pcid-isolation.md`), so on aarch64 a captured root
-  is restored through the ASID allocator, which knows whether its ASID is still
-  its own. A poll-time address-space
+  never runs a kernel task on a user root. Lifetime-scoped x86 PCIDs and the ASIDs of an
+  aarch64 generation make nonzero-tag user switches non-flushing; a PCID is not reused
+  until the memory subsystem completes a system-wide invalidation, and an ASID not before
+  a rollover, after which each CPU invalidates its TLB. An incoming process root is
+  restored with an ASID that is its own at that time. A poll-time address-space
   replacement is reconciled before either root owner is dropped and forces a
   restore rather than carrying stale same-MM identity into the next dispatch.
 - **A task resumes on the address space it last ran on, whatever path switches
@@ -3021,9 +3169,38 @@ parameters (`set_user_scheduling_lent`; "Inheritance" below).
   the same boundary without exposing register details to scheduler policy:
   entry neutralises before Rust/outgoing stores, and restore occurs after the
   last incoming-context load and before the resumed continuation.
+- A task that was never polled starts with the kernel's neutral rights
+  (`memory::DomainSavedState::neutral`), also when its first poll is in a
+  nested round inside somebody's domain scope. The executor adds the key of
+  the stack it polls on for the poll alone.
+- **Shared-allocation windows are task context too.** A window that a guard
+  holds open across an `.await` belongs to the code inside the poll. The slot
+  of a plain task and `KernelTask` carry it between runs, and a future that
+  enters a domain scope per poll (`DomainTask`, asynchronous work, device-file
+  futures, sleepable BPF) keeps the windows of its inside in
+  `domain_scope::CarriedWindows`.
+- **A release waits where it may.** `domain_scope::finish_release(work, domain)`
+  runs `work` in `domain`, for a `Drop` that has to wait for a device or a
+  callback. A task with a stack of its own that keeps neither its CPU nor a
+  lock waits for the end. For anybody else a task of `domain` does it, and
+  `false` says so.
+- **A waiter runs foreign work as the kernel, or not at all.** Sleep pumps,
+  due soft timers and nested executor rounds run from a wait
+  (`sleep_pumps::run`, `responsive_spin_until`, `block_on`,
+  `poll_one_round_nested`) go through `domain_scope::run_kernel_work`: neutral
+  rights, FRAME routing, and the waiter's own back afterwards. With a spin lock
+  held, or in an interrupt, the wait runs none of it and only answers other
+  CPUs (`lib::sync::service_masked_spin`), since the work could want the
+  waiter's lock. A masked interrupt flag alone does not count as a lock:
+  aarch64 system calls and early boot run that way.
+  Only a kernel test's model of a device (`sleep_pumps::register_device_model`)
+  goes on there too, as the hardware would. It takes no lock of a driver.
+  `responsive_spin_until` runs it at least once a millisecond, however long a
+  look at the condition takes.
 - The synchronous-wake and `sched_yield` direct-transfer paths restore the
   callee's saved
-  architecture domain state and reported domain byte before its first
+  architecture domain state, reported domain byte, shared-allocation
+  windows and module context before its first
   instruction, and captures both before returning to the exact root task or
   its executor continuation. A direct root return requires that root's own
   runnable flag and refuses any urgent publication naming a different task;

@@ -75,6 +75,24 @@ unsafe fn copy_from_iovecs(
     Err(EFAULT as u64)
 }
 
+/// Pass the vector `iovecs` as one message to a device that takes messages whole
+/// ([`MessageOps`](narf_filesystem::MessageOps)). The result is the length or a
+/// positive errno.
+pub(super) fn write_message_vector(
+    endpoint: &super::CopyFdEndpoint,
+    device: &dyn narf_filesystem::MessageOps,
+    iovecs: &[ImportedRwIovec],
+) -> Result<usize, i64> {
+    let parts: alloc::vec::Vec<usize> = iovecs.iter().map(|iov| iov.len).collect();
+    let written = device
+        .write_message_parts(&parts, &mut |at, part| {
+            fill_from_iovecs(iovecs, at, part).map_err(|_| narf_filesystem::FsError::BadAddress)
+        })
+        .map_err(copy_fs_errno)?;
+    endpoint.modified();
+    Ok(written)
+}
+
 /// Linux writev(2), flattened into bounded kernel chunks. Import validates all
 /// iovecs before the first write; a small whole vector reaches a pipe as one
 /// FileOps call, preserving PIPE_BUF atomicity across iovec boundaries.
@@ -118,11 +136,11 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
     }
 
     if let Some(device) = endpoint.ops.message_ops() {
-        let written = handler_sys_write::write_message(&endpoint, device, count, |at, part| {
-            fill_from_iovecs(&iovecs, at, part)
-        });
-        match written {
+        match write_message_vector(&endpoint, device, &iovecs) {
             Ok(written) => ctx.set_return(SyscallReturn::ok(written as u64)),
+            Err(errno) if handler_sys_write::waits_for_room(&endpoint, errno) => {
+                handler_sys_write::wait_for_room(ctx, &endpoint);
+            }
             Err(errno) => ctx.set_return(errno_ret(errno)),
         }
         return;
@@ -440,6 +458,7 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
                     ctx.set_return(errno_ret(copy_fs_errno(error)));
                     return;
                 }
+                keep_reset(&endpoint.ops, error);
                 break;
             }
         }

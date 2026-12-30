@@ -12,6 +12,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{
     build_rx_desc, build_tx_desc, cr_reset_value, decode_mac, decode_xid, firmware_name_for_xid,
@@ -818,7 +819,6 @@ kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_mtu_switch);
 // ── NicModel mapping (#2447) ───────────────────────────────────────
 
 fn smoke_rtl8127_model() -> TestResult {
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicU64};
 
     use super::{
@@ -882,7 +882,7 @@ fn smoke_rtl8127_model() -> TestResult {
         rx_mirror: IrqSafeSpinLock::new(None),
     };
     let iface = Rtl8127NicIface {
-        nic: Arc::new(nic),
+        nic: narf_lib::tcb_arena::TcbArc::new(nic),
         name: "rtl8127",
     };
     if iface.model() != NicModel::RealtekRtl8127 {
@@ -898,7 +898,6 @@ kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_model);
 // ── TX doorbell ────────────────────────────────────────────────────
 
 fn smoke_rtl8127_tx_rings_txpoll_8125_doorbell() -> TestResult {
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicU64};
 
     use super::{
@@ -931,7 +930,7 @@ fn smoke_rtl8127_tx_rings_txpoll_8125_doorbell() -> TestResult {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("fixture TX buffer alloc failed"),
     };
-    let nic = Arc::new(Rtl8127Nic {
+    let nic = TcbArc::new(Rtl8127Nic {
         mmio: csr,
         tx_ring,
         tx_pool: alloc::vec![tx_buf],
@@ -1117,7 +1116,7 @@ impl TxTimeoutFixture {
         FIXTURE_RESET_RXDV_GATED.store(false, Ordering::Release);
         FIXTURE_MMIO.store(csr.virt, Ordering::Release);
         if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-            narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+            narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
         }
         let tx_ring = alloc_coherent(RING_BYTES, DomainId::DRIVER_0).unwrap();
         let mut rx_queues = alloc::vec::Vec::with_capacity(queues);
@@ -1516,7 +1515,7 @@ fn smoke_rtl8127_ipv6_tso_csum_prep() -> TestResult {
     // SAFETY: fixture-owned DMA memory.
     let (plen, csum, opts1) = unsafe {
         let b = device.tx_pool[slot].cpu_ptr_at::<u8>(0);
-        let desc = device.tx_ring.dma_addr().raw() + (slot * 16) as u64;
+        let desc = device.tx_ring.cpu_ptr_at::<u32>((slot * 16) as u64);
         (
             [
                 core::ptr::read_volatile(b.add(18)),
@@ -1526,7 +1525,7 @@ fn smoke_rtl8127_ipv6_tso_csum_prep() -> TestResult {
                 core::ptr::read_volatile(b.add(54 + 16)),
                 core::ptr::read_volatile(b.add(54 + 17)),
             ],
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc).kernel_ptr::<u32>()),
+            core::ptr::read_volatile(desc),
         )
     };
     if opts1 & crate::features::TD1_GTSENV6 == 0 {
@@ -1547,7 +1546,6 @@ kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_ipv6_tso_csum_prep);
 /// MAR0, the other bits of RxConfig stay, and a reset loses nothing.
 fn smoke_rtl8127_rx_mode_fixture() -> TestResult {
     use super::{RCR_MXDMA_UNLIMITED, REG_MAR0, REG_RCR, RX_PAUSE_SLOT_ON, VER};
-    use narf_net::iface::STACK_REGISTERS_MC_GROUPS;
     const GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0];
     const REST: u32 = RCR_MXDMA_UNLIMITED | RX_PAUSE_SLOT_ON;
     let fixture = TxTimeoutFixture::new();
@@ -1564,8 +1562,7 @@ fn smoke_rtl8127_rx_mode_fixture() -> TestResult {
         (false, false, 0x0e),
     ] {
         device.set_rx_filter(promisc, allmulti, &[GROUP]);
-        let all = allmulti || !STACK_REGISTERS_MC_GROUPS;
-        let want = crate::rtl8168::mac::rx_mode(VER, promisc, all, &[GROUP]);
+        let want = crate::rtl8168::mac::rx_mode(VER, promisc, allmulti, &[GROUP]);
         let hash = (want.mar0, want.mar4);
         if want.accept != accept
             || read(REG_RCR) != REST | accept

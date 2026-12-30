@@ -583,6 +583,31 @@ kernel_test_in!(
     smoke_abi_proc2_waitid_wnowait_peek_keeps_zombie
 );
 
+/// A parent that waits for none of its children may have any number of them: the
+/// list of what became of them grows under a spinlock, past what one piece of
+/// contiguous memory holds.
+fn smoke_abi_proc2_many_children_go_unwaited_for() -> TestResult {
+    use crate::handlers::{
+        __test_clear_pending_exits, __test_pending_exit_status,
+        __test_stage_pending_exit_with_signal,
+    };
+    const PARENT: u64 = 0x5eed_0000_4f00;
+    const CHILDREN: u64 = 300_000;
+    const SIGCHLD: u8 = 17;
+    for child in 1..=CHILDREN {
+        __test_stage_pending_exit_with_signal(PARENT, child, (child % 200) as i32, SIGCHLD);
+    }
+    let kept = [1, CHILDREN / 2, CHILDREN]
+        .into_iter()
+        .all(|child| __test_pending_exit_status(PARENT, child) == Some((child % 200) as i32));
+    __test_clear_pending_exits(PARENT);
+    if !kept {
+        return TestResult::Fail("the exit of a child was lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("syscall_abi", smoke_abi_proc2_many_children_go_unwaited_for);
+
 // ── /proc/<pid> visibility across the whole fork→exit→reap lifecycle ──
 
 fn smoke_abi_proc2_proc_visible_running_and_zombie_child() -> TestResult {
@@ -748,8 +773,10 @@ fn smoke_abi_proc2_unshare_newns_copies_current_namespace() -> TestResult {
                 None => return Err("first unshare did not install a namespace"),
             };
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let private: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("nested-private"));
+            let private: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new(
+                    "nested-private",
+                ));
             if first.mount_arc(&auth, "/nested-private", private).is_err() {
                 return Err("private mount setup failed");
             }

@@ -72,6 +72,8 @@ static INLINE_FOR_TEST: AtomicBool = AtomicBool::new(false);
 /// (`xdp_return_frame_rx_napi`) and counts a drop, which is not an error to
 /// the redirecting driver.
 pub fn cpu_map_enqueue(cpu: u32, xdpf: XdpFrameBuf) -> Result<(), i32> {
+    let _stack = crate::crossing::into_stack();
+    super::xdp_dev::debug_assert_frame_shared(&xdpf);
     let c = cpu as usize;
     if c >= MAX_CPUS || c >= narf_lib::smp::online_count() as usize {
         return Err(-EINVAL);
@@ -104,7 +106,8 @@ fn schedule(cpu: u32) {
         narf_scheduler::spawn_with_spec(cpu_map_kthread_run(cpu), spec);
         return;
     }
-    if let Some(w) = q.waker.lock().take() {
+    let w = q.waker.lock().take();
+    if let Some(w) = w {
         w.wake();
     }
 }
@@ -126,6 +129,7 @@ fn build_and_receive(xdpf: XdpFrameBuf) {
 /// One pass of CPU `cpu`'s thread: at most `CPUMAP_BATCH` frames. Returns
 /// how many ran.
 fn run_batch(cpu: usize) -> usize {
+    let _stack = crate::crossing::into_stack();
     let q = &QUEUES[cpu];
     let mut frames: Vec<XdpFrameBuf> = Vec::with_capacity(CPUMAP_BATCH);
     {

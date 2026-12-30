@@ -32,21 +32,22 @@
 //!   overwrite.
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
+use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, SyncBlock};
 use narf_driver_runtime::DomainId;
 use narf_filesystem::fs_registry::mount_wait;
 use narf_filesystem::FsError;
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::mount_opts::PolicyOptions;
 use crate::volume::Ext2Volume;
+use narf_lib::tcb_arena::TcbWeak;
 
 type Volume = Ext2Volume<SyncBlock>;
 
@@ -63,18 +64,19 @@ pub(crate) type Registration = Arc<AtomicBool>;
 struct Entry {
     /// The identity of the registered device the volume mounts.
     key: usize,
-    volume: Weak<Volume>,
+    volume: TcbWeak<Volume>,
     registered: Registration,
 }
 
-static MOUNTED: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static MOUNTED: SharedRegistryLock<alloc::vec::Vec<Entry>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
-fn device_key(dev: &Arc<dyn BlockDeviceSync>) -> usize {
-    Arc::as_ptr(dev) as *const () as usize
+fn device_key(dev: &TcbArc<dyn BlockDeviceSync>) -> usize {
+    TcbArc::as_ptr(dev) as *const () as usize
 }
 
 enum Lookup {
-    Live(Arc<Volume>),
+    Live(TcbArc<Volume>),
     /// Dropped, its teardown not yet finished.
     Dying,
     Vacant,
@@ -98,11 +100,13 @@ fn lookup(key: usize) -> Lookup {
 }
 
 fn share(
-    existing: Arc<Volume>,
+    existing: TcbArc<Volume>,
     read_only: bool,
     policy: PolicyOptions,
-) -> Result<Arc<Volume>, FsError> {
-    if existing.is_read_only() != read_only {
+) -> Result<TcbArc<Volume>, FsError> {
+    // The superblock of one type is not found for the other, and the device is
+    // held for it (`setup_bdev_super`, EBUSY).
+    if existing.is_read_only() != read_only || existing.is_ext2_type() != policy.ext2_type {
         return Err(FsError::Busy);
     }
     // The shared superblock is the one the new mount will write through,
@@ -114,15 +118,15 @@ fn share(
 /// The volume on `dev`: the one already mounted, or a new mount.
 /// `read_only` is what the caller asked for; a refused read-write request
 /// is the caller's to report (the named `ext4` constructor does).
-pub fn mount(dev: Arc<dyn BlockDeviceSync>, read_only: bool) -> Result<Arc<Volume>, FsError> {
+pub fn mount(dev: TcbArc<dyn BlockDeviceSync>, read_only: bool) -> Result<TcbArc<Volume>, FsError> {
     mount_wait(mount_async(dev, read_only))
 }
 
 /// [`mount`], awaited.
 pub async fn mount_async(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     read_only: bool,
-) -> Result<Arc<Volume>, FsError> {
+) -> Result<TcbArc<Volume>, FsError> {
     mount_with_options_async(dev, read_only, false, PolicyOptions::default()).await
 }
 
@@ -131,22 +135,22 @@ pub async fn mount_async(
 /// (see [`Volume::mount_with_options`]). An already-mounted volume is
 /// shared, with the named policies applied to it.
 pub fn mount_with_options(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     read_only: bool,
     noload: bool,
     policy: PolicyOptions,
-) -> Result<Arc<Volume>, FsError> {
+) -> Result<TcbArc<Volume>, FsError> {
     mount_wait(mount_with_options_async(dev, read_only, noload, policy))
 }
 
-type Construction = Pin<Box<dyn Future<Output = Result<Arc<Volume>, FsError>>>>;
+type Construction = Pin<Box<dyn Future<Output = Result<TcbArc<Volume>, FsError>>>>;
 
 /// The new volume's mount, built in this frame straight into the heap and
 /// polled through the box: its state stays out of the caller's poll frame,
 /// which the kernel stack-frame budget bounds (`build/frame-budget.txt`).
 #[inline(never)]
 fn construct(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     read_only: bool,
     noload: bool,
     policy: PolicyOptions,
@@ -162,11 +166,11 @@ fn construct(
 
 /// [`mount_with_options`], awaited.
 pub async fn mount_with_options_async(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     read_only: bool,
     noload: bool,
     policy: PolicyOptions,
-) -> Result<Arc<Volume>, FsError> {
+) -> Result<TcbArc<Volume>, FsError> {
     let key = device_key(&dev);
     loop {
         let serial = MOUNT_LOCK.lock().await;
@@ -194,7 +198,7 @@ pub async fn mount_with_options_async(
         volume.register(registered.clone());
         MOUNTED.lock().push(Entry {
             key,
-            volume: Arc::downgrade(&volume),
+            volume: TcbArc::downgrade(&volume),
             registered,
         });
         drop(serial);

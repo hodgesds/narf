@@ -6,13 +6,15 @@
 //! PHY/AUX/session/ROC or RF publication receipt by itself.
 //! Full provider/interface callbacks run only in capture(), outside State;
 //! the native pump uses the captured typed providers and concrete role epoch.
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::{
     num::NonZeroU64,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     task::Waker,
 };
 use narf_capabilities::{Cap, CapError, CapOp, Grant, Write};
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_wireless::{
     ap_control::{RadioControlAuthority, RadioEmissionAuthority, RadioEventAuthority},
     WirelessNetIface,
@@ -52,7 +54,7 @@ impl Registration {
 /// and each operation retain separate instances; cancelling an operation
 /// must not substitute its source for the original START authority.
 pub(super) struct Request {
-    receiver: Weak<dyn WirelessNetIface>,
+    receiver: TcbWeak<dyn WirelessNetIface>,
     generation: Arc<AtomicU64>,
     captured_generation: NonZeroU64,
     role: narf_net::native_emission::Lifetime,
@@ -69,7 +71,7 @@ impl Request {
     /// cannot grant a WDEV from an observed IFINDEX or a fresh parent source.
     pub fn capture(
         authority: &RadioControlAuthority,
-        receiver: &Arc<dyn WirelessNetIface>,
+        receiver: &TcbArc<dyn WirelessNetIface>,
         child: &Cap<narf_net::NetIface, Write>,
         registration: Registration,
         generation: Arc<AtomicU64>,
@@ -102,7 +104,7 @@ impl Request {
             .filter(|current| emission.matches_mode(receiver.as_ref(), 10, *current))
             .ok_or("Intel P2P actual child mode epoch changed during capture")?;
         let request = Arc::new(Self {
-            receiver: Arc::downgrade(receiver),
+            receiver: TcbArc::downgrade(receiver),
             generation,
             captured_generation,
             role,
@@ -153,7 +155,7 @@ impl Request {
         self.own
     }
     pub fn same_receiver(&self, other: &Self) -> bool {
-        Weak::ptr_eq(&self.receiver, &other.receiver)
+        TcbWeak::ptr_eq(&self.receiver, &other.receiver)
             && Arc::ptr_eq(&self.generation, &other.generation)
             && self.captured_generation == other.captured_generation
     }

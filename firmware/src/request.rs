@@ -31,9 +31,9 @@
 //! behaves as `open()`.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_capabilities::{Cap, Read};
 use narf_filesystem::{DirOps, FileType, FsError};
@@ -89,7 +89,7 @@ pub fn request(
 /// support: kernel tests point it at an in-memory root.
 #[doc(hidden)]
 pub fn __request_from(
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
     name: &str,
     auth: &Cap<FirmwareRegistry, Read>,
     policy: Policy,
@@ -117,7 +117,7 @@ fn may_sleep() -> bool {
 /// Rootfs already holds it. The error says why nothing loaded;
 /// `is_not_found()` when no candidate exists. Every other miss is logged.
 pub(crate) fn load(
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
     name: &str,
     policy: Policy,
 ) -> Result<(), Miss<FirmwareError>> {
@@ -128,6 +128,9 @@ pub(crate) fn load(
         return Ok(());
     }
     let allow_unsigned = policy.allow_unsigned();
+    // The driver that asks is in its own domain, and the read leaves inodes
+    // and page cache behind that every task uses.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let mut source = RootSource { root };
     let found = search::search(&mut source, name, MAX_FIRMWARE_BYTES, |bytes: Vec<u8>| {
         let kind = admission::admit(&bytes, allow_unsigned)
@@ -176,7 +179,7 @@ pub(crate) fn load(
 
 /// The mounted root, read through the VFS.
 struct RootSource {
-    root: Arc<dyn DirOps>,
+    root: TcbArc<dyn DirOps>,
 }
 
 fn file_error(error: FsError) -> FileError {

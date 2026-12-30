@@ -62,8 +62,8 @@ pub const VPC_IDX_YOGA_MODE: u8 = 0x7;
 
 /// Path prefix for VPC AML methods. The full path is
 /// `<vpc_path>.VMCCMD` for reads and `<vpc_path>.VMCSET` for writes.
-static VPC_PATH: narf_lib::sync::IrqSafeSpinLock<alloc::string::String> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::string::String::new());
+static VPC_PATH: narf_lib::sync::SharedRegistryLock<alloc::string::String> =
+    narf_lib::sync::SharedRegistryLock::new(alloc::string::String::new());
 
 fn vpc_path() -> alloc::string::String {
     VPC_PATH.lock().clone()

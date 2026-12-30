@@ -9,6 +9,7 @@ use super::*;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A fence the test signals by hand: an in-flight job, a clear, or a move
 /// fence.
@@ -30,15 +31,15 @@ impl core::fmt::Debug for FakeFence {
     }
 }
 impl FakeFence {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             signalled: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             fail_next: AtomicBool::new(false),
             held: SharedRegistryLock::new(None),
         })
     }
-    fn signalled() -> Arc<Self> {
+    fn signalled() -> TcbArc<Self> {
         let fence = Self::new();
         fence.signal();
         fence
@@ -80,7 +81,7 @@ struct FakeClear {
     virt: u64,
     fb_base: u64,
     /// The fence of the next clear, when the test wants to signal it itself.
-    pending: SharedRegistryLock<Option<Arc<FakeFence>>>,
+    pending: SharedRegistryLock<Option<TcbArc<FakeFence>>>,
 }
 impl VramClear for FakeClear {
     fn clear(
@@ -88,7 +89,7 @@ impl VramClear for FakeClear {
         address: u64,
         bytes: u64,
         held: Arc<dyn Send + Sync>,
-    ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError> {
+    ) -> Result<TcbArc<dyn narf_filesystem::DrmFence>, FsError> {
         self.calls.fetch_add(1, Ordering::AcqRel);
         if self.virt != 0 {
             // SAFETY: the fixture owns the visible pool's memory for its
@@ -119,7 +120,7 @@ impl VramClear for FakeClear {
 struct Engine {
     reads: AtomicUsize,
     writes: AtomicUsize,
-    fence: SharedRegistryLock<Option<Arc<FakeFence>>>,
+    fence: SharedRegistryLock<Option<TcbArc<FakeFence>>>,
     /// The next moves leave no fence behind.
     settled: AtomicBool,
     /// The last move ran under a KERNEL fence of its buffer.
@@ -773,7 +774,7 @@ impl crate::amdgpu_cs::Submitter for Jobs {
         _: &'a crate::amdgpu_vm::VmState,
         _: &'a crate::amdgpu_cs::Submission,
         _: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        _: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> core::pin::Pin<
         alloc::boxed::Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>,
     > {
@@ -821,9 +822,18 @@ impl Drop for JobsRegistered {
 
 /// Map all of `handle`'s one page read/write at a fixed address of `vm`.
 fn map_page(state: &GemState, vm: &crate::amdgpu_vm::VmState, handle: u32) -> Result<u64, FsError> {
+    edit_page(state, vm, handle, uapi::AMDGPU_VA_OP_MAP)
+}
+/// [`map_page`], or the `operation` that takes the mapping away.
+fn edit_page(
+    state: &GemState,
+    vm: &crate::amdgpu_vm::VmState,
+    handle: u32,
+    operation: u32,
+) -> Result<u64, FsError> {
     let mut va = [0u8; 40];
     va[..4].copy_from_slice(&handle.to_le_bytes());
-    va[8..12].copy_from_slice(&uapi::AMDGPU_VA_OP_MAP.to_le_bytes());
+    va[8..12].copy_from_slice(&operation.to_le_bytes());
     va[12..16].copy_from_slice(
         &(uapi::AMDGPU_VM_PAGE_READABLE | uapi::AMDGPU_VM_PAGE_WRITEABLE).to_le_bytes(),
     );
@@ -862,7 +872,8 @@ fn a_moved_buffers_source_waits_for_the_jobs_of_its_spaces() -> TestResult {
     vm.note_job(1);
     let held = fx.pool.available();
     let end_move = || {
-        if let Some(fence) = fx.engine.fence.lock().clone() {
+        let fence = fx.engine.fence.lock().clone();
+        if let Some(fence) = fence {
             fence.signal();
         }
         object.prune_retired();
@@ -1015,9 +1026,11 @@ kernel_test_in!(
     a_move_into_full_vram_does_not_wait
 );
 
-/// The CPU copy that is left when no engine takes a move is refused while a
-/// failed job may still be on its ring.
-fn a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring() -> TestResult {
+/// The CPU copy that is left when no engine takes a move waits until a failed
+/// job has left its ring (`amdgpu_job_timedout` signals a hung job's fence only
+/// after it reset the ring). An unmapping of the buffer that waits for the job is
+/// made first.
+fn a_cpu_move_waits_until_a_failed_job_has_left_its_ring() -> TestResult {
     #[derive(Debug)]
     struct Withdrawn;
     impl VramTransfer for Withdrawn {
@@ -1058,23 +1071,29 @@ fn a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring() -> TestResult {
         return TestResult::Fail("mapping the buffer");
     }
     vm.note_job(1);
-    if !move_waits(&object, false) {
-        return TestResult::Fail("a move did not wait for a running job");
+    for unmapped in [false, true] {
+        if unmapped && edit_page(&fx.state, &vm, handle, uapi::AMDGPU_VA_OP_UNMAP) != Ok(0) {
+            return TestResult::Fail("an unmapping waited for a running job");
+        }
+        for failed in [false, true] {
+            jobs.failed.store(failed, Ordering::Release);
+            if !move_waits(&object, false) || vm.last_update().is_some() != unmapped {
+                return TestResult::Fail("a CPU copy ran while a job could reach the buffer");
+            }
+        }
     }
-    jobs.failed.store(true, Ordering::Release);
-    if fx.relocate(&object, false) != Err(FsError::Busy) || object.system() {
-        return TestResult::Fail("a CPU copy ran while a job could reach the buffer");
-    }
-    jobs.failed.store(false, Ordering::Release);
     jobs.done.store(true, Ordering::Release);
     if fx.relocate(&object, false).is_err() || !object.system() {
         return TestResult::Fail("an idle buffer did not move by CPU copy");
+    }
+    if vm.last_update().is_some() {
+        return TestResult::Fail("the move left the unmapping before it queued");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/render-abi",
-    a_cpu_move_is_refused_while_a_failed_job_is_on_its_ring
+    a_cpu_move_waits_until_a_failed_job_has_left_its_ring
 );
 
 /// `VRAM_WIPE_ON_RELEASE`: the engine zeroes a buffer's VRAM when the buffer

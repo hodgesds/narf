@@ -502,7 +502,7 @@ crate::kfunc! {
 
 /// An arena behind an fd, so userspace can `mmap` it.
 ///
-/// The anon-fd pattern, as `crate::prog::ProgFile` uses: an `Arc<dyn FileOps>`
+/// The anon-fd pattern, as `crate::prog::ProgFile` uses: an `TcbArc<dyn FileOps>`
 /// with no backing file. `read`/`write` are unsupported — an arena is a mapping,
 /// not a stream.
 ///
@@ -581,9 +581,30 @@ impl narf_filesystem::FileOps for ArenaFile {
     /// the arena and still have userspace see it — see the module docs.
     ///
     /// The frame is mapped borrowed: the arena keeps owning it, and the
-    /// mapping's `Arc<dyn FileOps>` is what keeps the arena alive for at least
+    /// mapping's `TcbArc<dyn FileOps>` is what keeps the arena alive for at least
     /// as long as the mapping (see `Arena::drop`).
     fn supports_mmap_fault(&self) -> bool {
+        true
+    }
+
+    /// The pages are ordinary RAM, which has struct pages in Linux: `get_user_pages` works.
+    fn mmap_is_bpf_ram(&self) -> bool {
+        true
+    }
+
+    /// `arena_map_mmap`: "Set VM_DONTEXPAND to avoid potential change of user_vm_start.
+    /// Set VM_DONTCOPY to prevent arena VMA from being copied into the child process on
+    /// fork."
+    fn mmap_vm_flags(&self, _offset: u64) -> narf_filesystem::MmapVmFlags {
+        narf_filesystem::MmapVmFlags {
+            dont_copy: true,
+            dont_expand: true,
+            ..Default::default()
+        }
+    }
+
+    /// `arena_get_unmapped_area`.
+    fn chooses_mmap_address(&self) -> bool {
         true
     }
 
@@ -890,16 +911,24 @@ mod smokes {
         }
         // Read each back through its *own* arena, which is what shows the two
         // stores did not both land in the first one.
-        // SAFETY: both pages are populated and mapped RW for the arenas' lives.
-        unsafe {
-            if (first.kva() as *const u64).read_volatile() != 0x0A {
-                return TestResult::Fail("the first arena did not receive its store");
+        let (in_first, in_second) = {
+            // Only a program's rights reach the arenas.
+            let _scope = narf_memory::bpf_scope::enter();
+            // SAFETY: both pages are populated and mapped RW for the arenas' lives.
+            unsafe {
+                (
+                    (first.kva() as *const u64).read_volatile(),
+                    (second.kva() as *const u64).read_volatile(),
+                )
             }
-            if (second.kva() as *const u64).read_volatile() != 0x0B {
-                return TestResult::Fail(
-                    "a displacement past the first arena did not reach the second",
-                );
-            }
+        };
+        if in_first != 0x0A {
+            return TestResult::Fail("the first arena did not receive its store");
+        }
+        if in_second != 0x0B {
+            return TestResult::Fail(
+                "a displacement past the first arena did not reach the second",
+            );
         }
         TestResult::Pass
     }
@@ -1418,8 +1447,13 @@ mod smokes {
         if prog.run_atomic([0; 4], 4) != Some(Outcome::Returned(1)) {
             return TestResult::Fail("the cast program did not complete");
         }
-        // SAFETY: populated and mapped RW for the arena's life.
-        if unsafe { (arena.kva() as *const u64).read_volatile() } != 0x5A {
+        let stored = {
+            // Only a program's rights reach the arena.
+            let _scope = narf_memory::bpf_scope::enter();
+            // SAFETY: populated and mapped RW for the arena's life.
+            unsafe { (arena.kva() as *const u64).read_volatile() }
+        };
+        if stored != 0x5A {
             return TestResult::Fail("a round-tripped handle did not reach the arena");
         }
         TestResult::Pass

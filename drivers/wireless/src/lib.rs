@@ -146,7 +146,7 @@ pub fn register_initcalls() {
             )
         },
         unregister: narf_drivers_platform::rfkill::unregister_radio,
-        set_hard: narf_drivers_platform::rfkill::set_hard_block,
+        set_hard: narf_drivers_platform::rfkill::set_hard_block_reason,
     });
     // Register wireless drivers with the bus dispatcher.
     narf_init::register(Stage::Subsys, "iwlwifi", || {
@@ -170,7 +170,7 @@ pub fn register_initcalls() {
         #[cfg(not(feature = "mt76-module-only"))]
         narf_power::system_pm::register_async_system_pm(
             "mt76",
-            alloc::sync::Arc::new(Mt76SystemPm),
+            narf_lib::tcb_arena::TcbArc::new(Mt76SystemPm),
         );
         InitResult::Ok
     });

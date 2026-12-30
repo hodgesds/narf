@@ -32,6 +32,7 @@ use super::*;
 use crate::fwnode::{software_node_register, Fwnode, PropertyEntry};
 use crate::typec::{DataRole, PortDataCaps, TypecConnector, TypecDataRole};
 use crate::typec_class;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A provider that records every set, optionally fails, and optionally
 /// reports a hardware role of its own.
@@ -170,7 +171,7 @@ fn desc(
     }
 }
 
-fn path(parts: &[&str]) -> Option<Arc<Kobject>> {
+fn path(parts: &[&str]) -> Option<TcbArc<Kobject>> {
     let mut cur = get_root();
     for p in parts {
         cur = cur.get_child(p)?;

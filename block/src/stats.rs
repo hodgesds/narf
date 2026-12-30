@@ -17,9 +17,10 @@
 //! what another task wrote. The page cache charges the task that dirties a
 //! page, and a writer without a page cache charges itself
 //! ([`account_write`]).
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::shared_alloc::shared_future;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, OnceLock};
 
 use crate::{BlockOp, BoxedCompletion};
 
@@ -95,6 +96,17 @@ pub fn install_submitter(lookup: fn() -> Option<Arc<ProcessStorageIo>>) {
 /// task table.
 pub fn current_submitter() -> Option<Arc<ProcessStorageIo>> {
     SUBMITTER.get().and_then(|lookup| lookup())
+}
+
+/// `PGPGIN` and `PGPGOUT`: sectors that were read from and written to all disks.
+static SECTORS_IN: AtomicU64 = AtomicU64::new(0);
+static SECTORS_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// KiB that were read from disks since boot, and KiB that were written to them, as
+/// `/proc/vmstat` has them.
+pub fn paged_kb() -> (u64, u64) {
+    let kb = |sectors: &AtomicU64| sectors.load(Ordering::Relaxed) / 2;
+    (kb(&SECTORS_IN), kb(&SECTORS_OUT))
 }
 
 /// `task_io_account_read`: the calling task submits a read of `bytes`, or asks
@@ -255,7 +267,7 @@ pub(crate) struct Accounting {
 impl Accounting {
     pub(crate) fn new(charge_submitter: bool) -> Self {
         Self {
-            local: Arc::new(DiskStats::new()),
+            local: shared_arc(DiskStats::new()),
             raw_parent: None,
             charge_submitter,
             knobs: None,
@@ -274,10 +286,20 @@ impl Accounting {
         self.knobs.as_ref().is_none_or(|k| k.iostats())
     }
 
-    /// The calling task submits `bytes` of `op`.
+    /// The calling task submits `bytes` of `op` (`submit_bio`).
     pub(crate) fn charge(&self, op: Operation, bytes: u64) {
-        if self.charge_submitter && op == Operation::Read {
-            account_read(bytes);
+        if !self.charge_submitter {
+            return;
+        }
+        match op {
+            Operation::Read => {
+                account_read(bytes);
+                SECTORS_IN.fetch_add(bytes / 512, Ordering::Relaxed);
+            }
+            Operation::Write => {
+                SECTORS_OUT.fetch_add(bytes / 512, Ordering::Relaxed);
+            }
+            Operation::Discard | Operation::Flush => {}
         }
     }
 
@@ -340,8 +362,10 @@ impl Transfer {
         result
     }
 
+    /// The driver's `future`, accounted: polled and dropped with allocations
+    /// shared, as [`crate::disk_policy::PolicyGuard`] has it.
     pub(crate) fn completion(mut self, future: BoxedCompletion) -> BoxedCompletion {
-        Box::pin(async move {
+        shared_future(async move {
             let completion = future.await;
             self.succeeded = completion.result.is_ok();
             drop(self);

@@ -8,6 +8,7 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use narf_block::ram::RamBlockDevice;
 use narf_filesystem::{FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
 use narf_memory::{AddressSpace, VirtAddr};
 
@@ -48,7 +49,7 @@ fn image() -> Result<Vec<u8>, &'static str> {
     Ok(image)
 }
 
-fn map_then_close(file: Arc<dyn FileOps>, len: u64) -> Result<u64, &'static str> {
+fn map_then_close(file: TcbArc<dyn FileOps>, len: u64) -> Result<u64, &'static str> {
     let fd = crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -106,7 +107,7 @@ fn smoke_btrfs_loader_private_map_survives_replacement() -> TestResult {
         let space = Arc::new(
             unsafe { AddressSpace::new_for_user() }.map_err(|_| "user root allocation failed")?,
         );
-        *LOADER_AS.lock() = Some(space.clone());
+        drop(LOADER_AS.replace(Some(space.clone())));
         crate::handlers::install_address_space_lookup(address_space);
         let result = (|| {
             let vol = complete(narf_drivers_fs_btrfs::volume::BtrfsVolume::mount(
@@ -188,7 +189,7 @@ fn smoke_btrfs_loader_private_map_survives_replacement() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *LOADER_AS.lock() = None;
+        drop(LOADER_AS.replace(None));
         result
     })
 }

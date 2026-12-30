@@ -94,6 +94,8 @@ fn take_waker(slot: usize) -> Option<Waker> {
 fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
     let deadline = narf_time::now_cycles().saturating_add(narf_time::ns_to_cycles(ns));
     loop {
+        // This CPU may run masked, and a peer may wait for its answer.
+        narf_lib::sync::service_masked_spin();
         if done() {
             return true;
         }

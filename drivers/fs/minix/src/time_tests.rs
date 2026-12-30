@@ -16,6 +16,7 @@ use narf_lib::id::DomainId;
 
 use super::tests::{build_minix1_image_writable, build_minix3_image, poll_once};
 use super::volume::MinixVolume;
+use narf_lib::tcb_arena::TcbArc;
 
 const SEC: WallNs = 1_000_000_000;
 /// 2001-01-01, long before any change that a test makes.
@@ -26,7 +27,7 @@ fn now() -> WallNs {
     narf_time::now_wall().as_nanos().max(0) / SEC * SEC
 }
 
-type Volume = Arc<MinixVolume<RamBlockDevice>>;
+type Volume = TcbArc<MinixVolume<RamBlockDevice>>;
 
 fn mount(image: Vec<u8>) -> Option<(Arc<RamBlockDevice>, Volume)> {
     let device = RamBlockDevice::from_image(512, image);

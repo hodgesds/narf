@@ -169,10 +169,10 @@ pub fn register_initcalls() {
     bench::register();
 }
 
-/// Recover a loaded program from an `Arc<dyn FileOps>`'s `as_any`.
+/// Recover a loaded program from an `TcbArc<dyn FileOps>`'s `as_any`.
 ///
 /// Lives here rather than in `narf-userspace` because the concrete fd type is
-/// `narf-bpf`'s: the caller has an `Arc<dyn FileOps>` and no way to name what it
+/// `narf-bpf`'s: the caller has an `TcbArc<dyn FileOps>` and no way to name what it
 /// might downcast to. The same shape `setns(2)` uses to pull a namespace back
 /// out of a file.
 ///
@@ -183,6 +183,19 @@ pub fn register_initcalls() {
 pub fn prog_from_file_ops(any: &dyn core::any::Any) -> Option<alloc::sync::Arc<prog::BpfProg>> {
     any.downcast_ref::<prog::ProgFile>()
         .map(prog::ProgFile::prog)
+}
+
+/// `bpf_prog_get_type(fd, BPF_PROG_TYPE_SOCKET_FILTER)` for a file that the
+/// caller has: `None` if it is no program, or one of another type.
+#[must_use]
+pub fn socket_filter_from_file(
+    file: &dyn narf_filesystem::FileOps,
+) -> Option<alloc::sync::Arc<dyn narf_net::raw_sock::SkFilterProg>> {
+    let prog = prog_from_file_ops(file.as_any()?)?;
+    if prog.linux_prog_type() != Some(prog::BPF_PROG_TYPE_SOCKET_FILTER) {
+        return None;
+    }
+    Some(prog)
 }
 
 /// Reclaims a text allocation when dropped, which `narf_rcu::retire_box`

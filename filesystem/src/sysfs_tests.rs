@@ -26,6 +26,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -148,7 +149,7 @@ kernel_test_in!(
 fn smoke_sysfs_notify_during_show_remains_pending() -> TestResult {
     use crate::{DirOps, POLL_ERR};
     let node = Kobject::new_root("notify-during-show");
-    let weak = Arc::downgrade(&node);
+    let weak = TcbArc::downgrade(&node);
     kobject_add_attr(&node, "value", move || {
         if let Some(node) = weak.upgrade() {
             crate::sysfs::kobject_notify(&node, "value");
@@ -212,7 +213,7 @@ fn smoke_input_hotplug_publication() -> TestResult {
             return None;
         }
         crate::sysfs::populate_input_class();
-        if !Arc::ptr_eq(&input, &parent.get_child(&alloc::format!("input{}", n))?)
+        if !TcbArc::ptr_eq(&input, &parent.get_child(&alloc::format!("input{}", n))?)
             || !reader.drain(16).is_empty()
         {
             return None;
@@ -331,10 +332,10 @@ impl core::fmt::Debug for FakeBlock {
 }
 
 impl FakeBlock {
-    // Returns Arc<dyn BlockDeviceSync> rather than Self so callers get the trait object directly.
+    // Returns TcbArc<dyn BlockDeviceSync> rather than Self so callers get the trait object directly.
     #[allow(clippy::new_ret_no_self)]
-    fn new(lba_size: u32, cap: u64) -> Arc<dyn narf_block::BlockDeviceSync> {
-        Arc::new(Self {
+    fn new(lba_size: u32, cap: u64) -> TcbArc<dyn narf_block::BlockDeviceSync> {
+        TcbArc::new(Self {
             data: narf_lib::sync::IrqSafeSpinLock::new(vec![
                 0u8;
                 (lba_size as usize) * (cap as usize)
@@ -766,9 +767,9 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 link_up: true,
                 carrier: true,
                 ifindex: 1,
-                loopback: true,
-                promisc: false,
-                allmulti: false,
+                arphrd: 772,
+                addr_len: 6,
+                flags: 0x9,
                 name_assign_type: 2,
                 tx_queue_len: 1000,
                 ..NetIfaceInfo::default()
@@ -781,15 +782,14 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 link_up: true,
                 carrier: true,
                 ifindex: 7,
-                loopback: false,
-                promisc: true,
-                allmulti: true,
+                arphrd: 1,
+                addr_len: 6,
+                broadcast: [0xff; 6],
+                flags: 0x1303,
                 name_assign_type: 1,
                 carrier_changes: 3,
                 carrier_up_count: 2,
                 carrier_down_count: 1,
-                speed_mbps: Some(2500),
-                duplex: Some(NetDuplex::Full),
                 tx_queue_len: 1000,
                 stats: NetIfaceStats {
                     rx_packets: 1,
@@ -821,6 +821,9 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
             },
         ]
     }
+    let settings = crate::sysfs::net_attrs::swap_link_settings(Some(|key| {
+        (key == "eth0").then_some((Some(2500), Some(NetDuplex::Full)))
+    }));
     crate::sysfs::install_net_snapshot_hook(two_devices);
     crate::sysfs::populate_net_class();
     let root = crate::sysfs::get_root();
@@ -930,6 +933,7 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
     }) {
         verdict = TestResult::Fail("/sys/class/net/eth0/statistics is incomplete");
     }
+    crate::sysfs::net_attrs::swap_link_settings(settings);
     crate::sysfs::install_net_snapshot_hook(Vec::new);
     crate::sysfs::__reset_for_test();
     verdict
@@ -999,9 +1003,9 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 link_up: true,
                 carrier: true,
                 ifindex: 1,
-                loopback: true,
-                promisc: false,
-                allmulti: false,
+                arphrd: 772,
+                addr_len: 6,
+                flags: 0x9,
                 name_assign_type: 2,
                 tx_queue_len: 1000,
                 ..NetIfaceInfo::default()
@@ -1014,9 +1018,10 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 link_up: false,
                 carrier: true,
                 ifindex: 2,
-                loopback: false,
-                promisc: false,
-                allmulti: false,
+                arphrd: 1,
+                addr_len: 6,
+                broadcast: [0xff; 6],
+                flags: 0x1002,
                 name_assign_type: 1,
                 tx_queue_len: 1000,
                 pci_parent: Some(NetPciParent {
@@ -1035,6 +1040,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
             },
         ];
         let mut second = devices[1].clone();
+        second.key = "eth1".to_string();
         second.name = "eth1".to_string();
         second.ifindex = 3;
         second.mac[5] = 0x57;
@@ -1168,9 +1174,10 @@ fn smoke_sysfs_net_wireless_phy80211_symlink_and_devtype() -> TestResult {
             link_up: false,
             carrier: false,
             ifindex: 3,
-            loopback: false,
-            promisc: false,
-            allmulti: false,
+            arphrd: 1,
+            addr_len: 6,
+            broadcast: [0xff; 6],
+            flags: 0x1002,
             name_assign_type: 1,
             tx_queue_len: 1000,
             is_wireless: true,
@@ -1825,7 +1832,7 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         // relies on the guarded block's strong reference count.
         if narf_block::block_devices()
             .iter()
-            .any(|dev| Arc::strong_count(&dev.dev) != 2)
+            .any(|dev| TcbArc::strong_count(&dev.dev) != 2)
         {
             return TestResult::Fail("sysfs retains an open block handle");
         }
@@ -1838,7 +1845,7 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         {
             return TestResult::Fail("removed block leaves stale discovery links");
         }
-        if !Arc::ptr_eq(&survivor, &canonical.get_child("smoke-refresh1").unwrap())
+        if !TcbArc::ptr_eq(&survivor, &canonical.get_child("smoke-refresh1").unwrap())
             || survivor.attr_show("dev").as_deref() != Some("259:1\n")
             || devnums.get_symlink("259:1").as_deref()
                 != Some("../../devices/virtual/block/smoke-refresh1")
@@ -1848,8 +1855,8 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         narf_block::registry::register_block_device("smoke-refresh0", FakeBlock::new(512, 16));
         crate::sysfs::refresh_block_devices();
         let replacement = canonical.get_child("smoke-refresh0").unwrap();
-        if Arc::ptr_eq(&first, &replacement)
-            || first.attr_show("size").as_deref() != Some("0\n")
+        if TcbArc::ptr_eq(&first, &replacement)
+            || first.attr_show_result("size") != Err(crate::FsError::NoDevice)
             || replacement.attr_show("size").as_deref() != Some("16\n")
             || replacement
                 .get_child("queue")
@@ -2041,7 +2048,7 @@ fn smoke_sysfs_device_mapper_lifecycle() -> TestResult {
         if crate::device_mapper::__dispatch_for_test(4, &mut request(RENAMED)).is_err()
             || canonical.get_child("dm-250").is_some()
             || devnums.get_symlink("253:250").is_some()
-            || dm.attr_show("name").as_deref() != Some("")
+            || dm.attr_show_result("name") != Err(crate::FsError::NoDevice)
         {
             return TestResult::Fail("DM_REMOVE left a live sysfs projection");
         }
@@ -2795,35 +2802,35 @@ mod perf_x86_layout {
         topology_from(&types[..cpus], true)
     }
 
-    fn layout(ident: X86PmuIdent, topo: Topology) -> Arc<Kobject> {
+    fn layout(ident: X86PmuIdent, topo: Topology) -> TcbArc<Kobject> {
         let devices = Kobject::new_root("devices");
         populate_core_pmus(&devices, &ident, move || topo);
         devices
     }
 
-    fn node(dir: &Arc<Kobject>, path: &[&str]) -> Option<Arc<Kobject>> {
+    fn node(dir: &TcbArc<Kobject>, path: &[&str]) -> Option<TcbArc<Kobject>> {
         path.iter()
             .try_fold(dir.clone(), |node, part| node.get_child(part))
     }
 
-    fn read(dir: &Arc<Kobject>, path: &[&str], name: &str) -> Option<String> {
+    fn read(dir: &TcbArc<Kobject>, path: &[&str], name: &str) -> Option<String> {
         node(dir, path)?.attr_show(name)
     }
 
-    fn names(dir: &Arc<Kobject>, path: &[&str]) -> Vec<&'static str> {
+    fn names(dir: &TcbArc<Kobject>, path: &[&str]) -> Vec<&'static str> {
         let mut names = node(dir, path).map_or_else(Vec::new, |n| n.attr_names());
         names.sort_unstable();
         names
     }
 
-    fn children(dir: &Arc<Kobject>) -> Vec<String> {
+    fn children(dir: &TcbArc<Kobject>) -> Vec<String> {
         let mut names = dir.child_names();
         names.sort_unstable();
         names
     }
 
     /// Every `(name, value)` reads back exactly.
-    fn all_match<V: AsRef<str>>(dir: &Arc<Kobject>, path: &[&str], want: &[(&str, V)]) -> bool {
+    fn all_match<V: AsRef<str>>(dir: &TcbArc<Kobject>, path: &[&str], want: &[(&str, V)]) -> bool {
         want.iter()
             .all(|(name, value)| read(dir, path, name).as_deref() == Some(value.as_ref()))
     }
@@ -3186,7 +3193,7 @@ kernel_test_in!("filesystem", smoke_sysfs_thp_defrag_contains_never);
 // checks the value + that the class enumerates its device(s).
 
 /// Read+trim a kobject attr, or None if absent.
-fn attr_trimmed(kobj: &Arc<crate::sysfs::Kobject>, name: &str) -> Option<String> {
+fn attr_trimmed(kobj: &TcbArc<crate::sysfs::Kobject>, name: &str) -> Option<String> {
     kobj.attr_show(name).map(|s| s.trim().to_string())
 }
 
@@ -3868,7 +3875,7 @@ fn smoke_sysfs_alarmtimer_device() -> TestResult {
         {
             return Err("uevent or modalias");
         }
-        let link = |dir: &Option<Arc<crate::sysfs::Kobject>>| {
+        let link = |dir: &Option<TcbArc<crate::sysfs::Kobject>>| {
             dir.as_ref().and_then(|dir| dir.get_symlink(NAME))
         };
         if link(&devices).as_deref() != Some("../../../class/rtc/rtc0/alarmtimer.99.auto")
@@ -3980,6 +3987,7 @@ fn smoke_sysfs_bonding_slave_dir() -> TestResult {
             name: "slave0".to_string(),
             mtu: 1500,
             ifindex: 5,
+            flags: 0x1002,
             ..NetIfaceInfo::default()
         }]
     }
@@ -4082,13 +4090,14 @@ fn smoke_sysfs_net_adjacency_links() -> TestResult {
         ]
     }
 
-    fn links(name: &str) -> Vec<(String, String)> {
+    fn links(name: &str) -> narf_lib::tcb_map::TcbChunks<(String, String)> {
         let link = |link: &str, to: &str| (link.to_string(), to.to_string());
-        match name {
+        let links = match name {
             _ if !LINKED.load(Ordering::Relaxed) => Vec::new(),
             "adj0" => alloc::vec![link("master", "adjbond"), link("upper_adjbond", "adjbond")],
             _ => alloc::vec![link("lower_adj0", "adj0")],
-        }
+        };
+        links.into_iter().collect()
     }
 
     LINKED.store(false, Ordering::Relaxed);
@@ -4188,6 +4197,19 @@ fn smoke_sysfs_bridge_port_dir() -> TestResult {
             "flush" => Ok(()),
             _ => Err(crate::FsError::OutOfRange),
         },
+        bridge_attrs: &[("multicast_querier", 0o644), ("root_id", 0o444)],
+        bridge_show: |name, attr| Some(alloc::format!("{name} {attr}\n")),
+        bridge_store: |name, attr, buf| match (name, attr, buf) {
+            ("br0", "multicast_querier", b"1") => Ok(()),
+            _ => Err(crate::FsError::OutOfRange),
+        },
+        bridge_forward: |name, offset, buf| match (name, offset) {
+            ("br0", 16) => {
+                buf[..16].fill(7);
+                Ok(16)
+            }
+            _ => Err(crate::FsError::InvalidData),
+        },
     }));
     PORT.store(false, Ordering::Relaxed);
     crate::sysfs::sync_net_iface("br0", false);
@@ -4202,8 +4224,26 @@ fn smoke_sysfs_bridge_port_dir() -> TestResult {
         let port = net.get_child("port0").ok_or("the port has no directory")?;
         let bridge = net.get_child("br0").ok_or("the bridge has no directory")?;
         let brif = bridge.get_child("brif").ok_or("a bridge without brif")?;
-        if port.get_child("brport").is_some() {
-            return Err("brport under a device that is no port");
+        if port.get_child("brport").is_some() || port.get_child("bridge").is_some() {
+            return Err("brport or bridge under a device that is neither");
+        }
+        let own = bridge
+            .get_child("bridge")
+            .ok_or("a bridge without bridge")?;
+        if own.attr_show("root_id").as_deref() != Some("br0 root_id\n")
+            || !matches!(own.attr_store("multicast_querier", b"1"), Some(Ok(())))
+            || own.attr_store("root_id", b"1").is_some()
+        {
+            return Err("the files of a bridge do not read and store as they should");
+        }
+        let mut entry = [0; 32];
+        let mut forward =
+            |offset| crate::sysfs::bin_ops::read(&bridge, "brforward", offset, &mut entry);
+        if !matches!(forward(16), Some(Ok(16))) || !matches!(forward(8), Some(Err(_))) {
+            return Err("brforward does not give the forwarding table");
+        }
+        if port.has_attr("brforward") || bridge.bin_attr_names() != ["brforward"] {
+            return Err("brforward is not beside the directory of a bridge");
         }
         PORT.store(true, Ordering::Relaxed);
         crate::sysfs::sync_bridge_port("port0");

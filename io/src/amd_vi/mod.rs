@@ -371,6 +371,7 @@ impl MmioRegs {
             )
         }
         .ok()?;
+        narf_memory::iomem::note_fixed(phys, MMIO_REGION_LEN, "amd_iommu");
         Some(Self { va: m.va() })
     }
 }
@@ -424,6 +425,7 @@ pub(crate) struct Block {
 impl Block {
     pub(crate) fn new(order: u8) -> Result<Self, IoError> {
         let f = narf_memory::alloc_pages_on(0, order)?;
+        narf_memory::vmstat::count_secondary_tables(f.start_address(), 1 << order, true);
         let phys = f.start_address().raw();
         // SAFETY: freshly allocated, exclusively owned block in the direct map.
         unsafe { core::ptr::write_bytes(ptr8(phys), 0, 4096 << order) };
@@ -433,10 +435,9 @@ impl Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
-        narf_memory::free_pages(
-            narf_memory::PhysFrame::new(narf_memory::PhysAddr::new(self.phys)),
-            self.order,
-        );
+        let phys = narf_memory::PhysAddr::new(self.phys);
+        narf_memory::vmstat::count_secondary_tables(phys, -(1 << self.order), true);
+        narf_memory::free_pages(narf_memory::PhysFrame::new(phys), self.order);
     }
 }
 

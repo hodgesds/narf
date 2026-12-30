@@ -120,6 +120,11 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     if signals_go_before_fork(ctx) {
         return;
     }
+    // `dup_task_struct`: the memory cgroup of the caller pays for the kernel stack.
+    let Some(kernel_stack) = narf_scheduler::stackful::UserStack::new() else {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    };
     // Per-uid RLIMIT_NPROC. kernel.threads-max below bounds the whole
     // MACHINE; this bounds ONE user, so a single unprivileged account cannot
     // consume every task that bound allows.
@@ -171,6 +176,12 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         }
     };
 
+    // `dup_mm`: the memory cgroup has no room for the copy → ENOMEM.
+    if !narf_memory::kmem::charge_first(parent_as.fork_bytes()) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
+
     // SAFETY: clone_for_fork's contract — paging is live; the
     // frame allocator was initialised at boot.
     // SAFETY: Valid memory or trusted environment
@@ -182,6 +193,11 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
             return;
         }
     };
+    // Its page tables may have taken the cgroup past its `memory.max`.
+    if !narf_memory::kmem::make_up_for_tables() {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     // dup_mmap leaves VM_DONTCOPY VMAs out of the child (a dup failure there
     // is ENOMEM too); the child is not yet runnable.
     if crate::mapped_file::finish_fork_address_space(&child_as).is_err() {
@@ -205,10 +221,13 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     //   `clone_for_fork`), so its `region.phys[i]` frame cannot be freed by
     //   compaction/migration (free happens only at refcount 0); it stays valid to
     //   fault in later even if the parent's copy is relocated.
+    // - A page of shared memory comes from its file, which the child's owner rows
+    //   and attachments name since `clone_for_fork`.
     // `clone_for_fork` has already write-protected the present parent leaves
     // whose backing became newly shared. Repeated forks therefore do not
     // re-walk pages that were already COW read-only.
     let child_as = alloc::sync::Arc::new(child_as);
+    narf_memory::AddressSpace::join_fork_family(&parent_as, &child_as);
     narf_memory::ksm::fork(&parent_as, &child_as);
     narf_memory::as_origin::note_arc(&child_as);
     // `timens_on_fork`: the child goes into the time namespace its parent has
@@ -396,7 +415,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     if let Some(cpu) = fork_cpu(place, vfork) {
         child_spec.affinity.preferred = Some(cpu);
     }
-    let pending_child = match child_state {
+    let mut pending_child = match child_state {
         Some(state) => crate::user_task::prepare_user_process_resume(
             proc,
             state,
@@ -407,6 +426,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         // with synthetic TrapContexts whose stub returns false).
         None => crate::user_task::prepare_user_process_initial(proc, child_spec),
     };
+    pending_child.set_kernel_stack(kernel_stack);
     let child_tid = pending_child.task_id();
     // Inherit policy before publishing the PID/TID. A remote setter must
     // not have an accepted update overwritten by late fork inheritance.
@@ -458,9 +478,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // by the optional container feature. A child always shares its parent's
     // current mount namespace until it explicitly unshares a new one.
     crate::handlers::mount_ns_inherit(parent_pid, child_tid.raw());
-    // `dup_mmap` -> `shm_open`: the child has the parent's System V attachments,
-    // each counted in `shm_nattch`. A vfork child's memory is a copy here too.
-    shm_fork_process(&parent_as, &child_as, child_pid.raw(), false);
+    // `clone_for_fork` gave the child the parent's System V attachments
+    // (`fork_address_space_shm`). A vfork child's memory is a copy here too.
+    shm_fork_process(&parent_as, &child_as, child_pid.raw());
 
     #[cfg(feature = "container")]
     {
@@ -538,7 +558,6 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     #[cfg(feature = "cgroup")]
     cgroup_post_fork(
         child_tid.raw(),
-        child_pid.raw(),
         child_pid.raw(),
         Some(cgroup_fork),
     );

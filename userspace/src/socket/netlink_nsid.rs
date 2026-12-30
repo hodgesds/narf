@@ -9,6 +9,8 @@
 
 use super::{SocketFile, SocketState, NETLINK_LISTEN_ALL_NSID};
 use crate::handlers::current_task_id;
+#[cfg(feature = "container")]
+use crate::namespaces::net_ns_owner;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
@@ -47,7 +49,7 @@ impl Ear {
 
     #[cfg(feature = "container")]
     fn may_hear(&self, net_ns_id: u64) -> bool {
-        let owner = owner_of(net_ns_id);
+        let owner = net_ns_owner(net_ns_id);
         owner.is_some_and(|owner| self.opener.ns_capable(&owner, CAP_NET_BROADCAST))
     }
 
@@ -58,26 +60,11 @@ impl Ear {
     }
 }
 
-/// The user namespace that the network namespace `net_ns_id` belongs to.
-#[cfg(feature = "container")]
-fn owner_of(net_ns_id: u64) -> Option<Arc<crate::namespaces::UserNamespace>> {
-    use crate::namespaces::{initial_net_ns, ns_tree_lookup, user_ns_by_id};
-    // Not the namespace itself: its end is not for one who sends here.
-    let owner = match net_ns_id {
-        0 => 0,
-        _ => ns_tree_lookup(net_ns_id)?.owner_user_ns,
-    };
-    match owner {
-        0 => Some(initial_net_ns().owner_user_ns()),
-        owner => user_ns_by_id(owner),
-    }
-}
-
 /// Whether uevents that have no network namespace go to `net_ns_id`
 /// (`uevent_net_init`): to those that the initial user namespace owns.
 #[cfg(feature = "container")]
 fn has_common_uevents(net_ns_id: u64) -> bool {
-    owner_of(net_ns_id).is_some_and(|owner| owner.is_initial())
+    net_ns_owner(net_ns_id).is_some_and(|owner| owner.is_initial())
 }
 
 /// A build without namespaces has the initial one only.
@@ -174,13 +161,14 @@ mod tests {
     use super::*;
     use crate::namespaces::NetNamespace;
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::tcb_arena::TcbArc;
     use narf_net::netlink_route::link_ops::{LinkNets, NetNsRef};
 
     /// `RTNLGRP_LINK` as a mask.
     const LINK: u32 = 1;
 
     /// The message and the id that `socket` receives with it.
-    fn received(socket: &Arc<SocketFile>) -> Option<(usize, Option<i32>)> {
+    fn received(socket: &TcbArc<SocketFile>) -> Option<(usize, Option<i32>)> {
         let mut buf = [0u8; 32];
         let got = socket.dispatch_op(SocketOp::Recv {
             buf: &mut buf,
@@ -192,6 +180,34 @@ mod tests {
             _ => None,
         }
     }
+
+    /// `nlmsg_notify` with NLM_F_ECHO: a sender that is told of its change by an answer
+    /// does not hear of it as a listener too.
+    fn smoke_netlink_echo_is_heard_once() -> TestResult {
+        let open = || {
+            let socket = SocketFile::with_protocol(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+            let group = 1u32.to_ne_bytes();
+            let joined = socket.handle_setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group);
+            matches!(joined, SocketOpResult::Ok(0)).then_some(socket)
+        };
+        let (Some(sender), Some(other)) = (open(), open()) else {
+            return TestResult::Fail("no group");
+        };
+        let port = sender.ensure_netlink_portid();
+        if port == other.ensure_netlink_portid() {
+            return TestResult::Fail("two sockets have one port");
+        }
+        SocketFile::broadcast_netlink_route_except(0, LINK, b"echo", port);
+        if received(&sender).is_some() || received(&other) != Some((4, None)) {
+            return TestResult::Fail("a sender heard its own change twice");
+        }
+        SocketFile::broadcast_netlink_route_except(0, LINK, b"all", 0);
+        if received(&sender) != Some((3, None)) || received(&other) != Some((3, None)) {
+            return TestResult::Fail("a listener did not hear of a change");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/socket", smoke_netlink_echo_is_heard_once);
 
     /// `do_one_broadcast`: a multicast reaches the sockets of its namespace, and
     /// one that listens to all if its namespace has an id for that one.

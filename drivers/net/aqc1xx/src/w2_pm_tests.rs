@@ -12,8 +12,8 @@
 //! `pci_set_low_power_state`, `pci_power_up`; `pci_regs.h`: PowerState
 //! bits 1:0, PME_En bit 8, PME_Status bit 15 W1C).
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::pci::PciError;
 use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, PcieAddr};
@@ -80,8 +80,8 @@ impl PciSleepIo for Pmcsr {
 /// as absent (`pci_device_is_present`) to the NIC paths.
 struct Fixture {
     cap: Cap<BusDeviceCap, Write>,
-    io: Arc<Pmcsr>,
-    nic: Arc<crate::nic::AqNic>,
+    io: TcbArc<Pmcsr>,
+    nic: narf_lib::tcb_arena::TcbArc<crate::nic::AqNic>,
     name: alloc::string::String,
 }
 
@@ -112,12 +112,12 @@ fn fixture(slot: u8, pmc: u16, template: &str) -> Option<Fixture> {
     };
     let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
         .expect("creator-gated mint (#1538)");
-    let io = Arc::new(Pmcsr {
+    let io = narf_lib::tcb_arena::TcbArc::new(Pmcsr {
         pmc,
         reg: IrqSafeSpinLock::new(0),
         log: IrqSafeSpinLock::new(Vec::new()),
     });
-    let model: Arc<dyn PciSleepIo> = io.clone();
+    let model: narf_lib::tcb_arena::TcbArc<dyn PciSleepIo> = io.clone();
     let pm = PciDevPm::with_io(cap, device, model, None, true);
     let pdev = crate::pci::AqPciDev::with_pm(device, cap, pm);
     let dev = A2Dev::new();
@@ -231,7 +231,7 @@ fn smoke_aqc_w2_pm_ops_behind_pci_bus_layer() -> TestResult {
     let Some(pm) = f.nic.pdev.as_ref().map(|p| p.pm.clone()) else {
         return TestResult::Fail("fixture NIC has no PCI function");
     };
-    let ops: Arc<dyn DevicePmOps> = Arc::new(crate::pci::AqPmOps(Arc::downgrade(&f.nic)));
+    let ops: TcbArc<dyn DevicePmOps> = TcbArc::new(crate::pci::AqPmOps(TcbArc::downgrade(&f.nic)));
     let layer = PciSystemPm::new(pm.clone(), ops);
     // The PM core's order for one device: normal, late, noirq callbacks;
     // resume noirq, early, normal (Linux dpm_suspend_start/end,

@@ -33,6 +33,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -46,23 +47,26 @@ fn lookup_filemap_as() -> Option<Arc<AddressSpace>> {
     FILEMAP_AS.lock().clone()
 }
 
-struct Fixture {
-    volume: Arc<Ext2Volume<RamBlockDevice>>,
-    aspace: Arc<AddressSpace>,
+pub(crate) struct Fixture {
+    volume: TcbArc<Ext2Volume<RamBlockDevice>>,
+    pub(crate) aspace: Arc<AddressSpace>,
     /// fd of the file opened through the name `data`.
-    fd_data: u64,
+    pub(crate) fd_data: u64,
     /// fd of the same inode opened through its hard link `link`.
     fd_link: u64,
 }
 
-fn open_name(volume: &Arc<Ext2Volume<RamBlockDevice>>, name: &str) -> Option<Arc<dyn FileOps>> {
+fn open_name(
+    volume: &TcbArc<Ext2Volume<RamBlockDevice>>,
+    name: &str,
+) -> Option<TcbArc<dyn FileOps>> {
     match crate::handlers::poll_io_to_completion(volume.root().lookup_async(name)) {
         Some(Ok(ops)) => Some(ops),
         _ => None,
     }
 }
 
-fn install_rdwr(ops: Arc<dyn FileOps>) -> Option<u64> {
+fn install_rdwr(ops: TcbArc<dyn FileOps>) -> Option<u64> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
@@ -77,7 +81,7 @@ fn install_rdwr(ops: Arc<dyn FileOps>) -> Option<u64> {
 
 /// Mount an ext2 volume holding `content` (named `data` and `link`), give
 /// the harness task an address space, and open both names read-write.
-fn with_fixture(
+pub(crate) fn with_fixture(
     content: &[u8],
     body: impl FnOnce(&Fixture) -> Result<(), &'static str>,
 ) -> TestResult {
@@ -89,7 +93,7 @@ fn with_fixture(
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *FILEMAP_AS.lock() = Some(Arc::clone(&aspace));
+        drop(FILEMAP_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_filemap_as);
         let result = (|| {
             let device = RamBlockDevice::from_image(512, image);
@@ -112,13 +116,13 @@ fn with_fixture(
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *FILEMAP_AS.lock() = None;
+        drop(FILEMAP_AS.replace(None));
         result
     })
 }
 
 /// `mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)`.
-fn map_shared(fd: u64, len: u64) -> Result<u64, &'static str> {
+pub(crate) fn map_shared(fd: u64, len: u64) -> Result<u64, &'static str> {
     let args = SyscallArgs {
         arg0: 0,
         arg1: len,
@@ -300,6 +304,89 @@ kernel_test_in!(
     smoke_abi_filemap_reclaim_keeps_mapped_folios
 );
 
+/// `MADV_PAGEOUT` takes a page out of a mapping that may write to its file, and what was
+/// stored there is in the file and comes back with the next access. `MADV_COLD` leaves the
+/// page where it is, and a hole behind the mapping is -ENOMEM for either.
+fn smoke_abi_filemap_pageout_unmaps_the_page() -> TestResult {
+    const MADV_COLD: u64 = 20;
+    const MADV_PAGEOUT: u64 = 21;
+    with_fixture(&content(6000), |fx| {
+        let a = map_shared(fx.fd_data, 2 * PAGE)?;
+        let pa = fault(&fx.aspace, a)?;
+        store(pa, b"stored");
+        let advise = |len, advice| call(Syscall::Madvise.raw(), a2(a, len, advice));
+        if advise(PAGE, MADV_COLD) != Some(0) || mapped_frame(&fx.aspace, a).is_none() {
+            return Err("MADV_COLD took the page away");
+        }
+        if advise(PAGE, MADV_PAGEOUT) != Some(0) {
+            return Err("MADV_PAGEOUT of a mapped page failed");
+        }
+        if mapped_frame(&fx.aspace, a).is_some() {
+            return Err("MADV_PAGEOUT left the page mapped");
+        }
+        let mut buf = [0u8; 6];
+        if pread(fx.fd_data, &mut buf, 0) != Some(6) || &buf != b"stored" {
+            return Err("what was stored in the page is not in the file");
+        }
+        if mapped_bytes(fault(&fx.aspace, a)?, 6) != b"stored" {
+            return Err("the page came back with other bytes");
+        }
+        for advice in [MADV_COLD, MADV_PAGEOUT] {
+            if advise(1 << 30, advice) != Some(ENOMEM) {
+                return Err("a hole is not told of");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/filemap/reclaim",
+    smoke_abi_filemap_pageout_unmaps_the_page
+);
+
+/// `can_do_file_pageout`: `MADV_PAGEOUT` takes the pages of a file that is mapped to be read if
+/// the caller owns it, and leaves them if the caller could not write to it either. It succeeds
+/// in both cases.
+fn smoke_abi_filemap_pageout_is_for_who_may_write() -> TestResult {
+    const MADV_PAGEOUT: u64 = 21;
+    const NOBODY: u64 = 65534;
+    with_fixture(&content(6000), |fx| {
+        let args = SyscallArgs {
+            arg0: 0,
+            arg1: PAGE,
+            arg2: PROT_READ,
+            arg3: MAP_SHARED,
+            arg4: fx.fd_data,
+            arg5: 0,
+        };
+        let at = match call(Syscall::Mmap.raw(), args) {
+            Some(at) if at > 0 => at as u64,
+            _ => return Err("mmap to read failed"),
+        };
+        let stays_for = |uid: u64| -> Result<bool, &'static str> {
+            fault(&fx.aspace, at)?;
+            call(Syscall::Setfsuid.raw(), a1(uid, 0));
+            let done = call(Syscall::Madvise.raw(), a2(at, PAGE, MADV_PAGEOUT));
+            call(Syscall::Setfsuid.raw(), a1(0, 0));
+            if done != Some(0) {
+                return Err("MADV_PAGEOUT failed");
+            }
+            Ok(mapped_frame(&fx.aspace, at).is_some())
+        };
+        if stays_for(0)? {
+            return Err("MADV_PAGEOUT left a page to the owner of the file");
+        }
+        if !stays_for(NOBODY)? {
+            return Err("MADV_PAGEOUT took a page of a file that the caller may only read");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/filemap/reclaim",
+    smoke_abi_filemap_pageout_is_for_who_may_write
+);
+
 /// `mm/truncate.c::truncate_pagecache`: shrinking a mapped file unmaps
 /// every page wholly past the new EOF from every mapping, and a later touch
 /// of one is `SIGBUS` (`filemap_fault` refuses an index past `i_size`). The
@@ -373,6 +460,45 @@ fn smoke_abi_filemap_msync_writes_mapped_store_to_disk() -> TestResult {
 kernel_test_in!(
     "syscall_abi/filemap/msync",
     smoke_abi_filemap_msync_writes_mapped_store_to_disk
+);
+
+/// `MADV_DONTNEED` takes the page from the mapping (`zap_pte_range`), and the file keeps
+/// what was stored through it: `msync` writes it to the disk although nothing maps the page
+/// any more, and the next access finds it.
+fn smoke_abi_filemap_dontneed_keeps_the_mapped_store() -> TestResult {
+    const MADV_DONTNEED: u64 = 4;
+    const MS_SYNC: u64 = 4;
+    with_fixture(&content(6000), |fx| {
+        let a = map_shared(fx.fd_data, 2 * PAGE)?;
+        let pa = fault(&fx.aspace, a + PAGE)?;
+        store(unsafe_add(pa, 8), b"durable");
+        if call(Syscall::Madvise.raw(), a2(a, 2 * PAGE, MADV_DONTNEED)) != Some(0) {
+            return Err("MADV_DONTNEED of a file mapping failed");
+        }
+        if mapped_frame(&fx.aspace, a + PAGE).is_some()
+            || fx.aspace.memory_stats().resident_pages != 0
+        {
+            return Err("the mapping still has a page, or counts one");
+        }
+        if call(Syscall::Msync.raw(), a2(a, 2 * PAGE, MS_SYNC)) != Some(0) {
+            return Err("msync(MS_SYNC) failed");
+        }
+        let block = u64::from(testing::FILE_FIRST_BLOCK) + 4;
+        let mut disk = [0u8; testing::BLOCK_SIZE];
+        match crate::handlers::poll_io_to_completion(fx.volume.read_block(block, &mut disk)) {
+            Some(Ok(())) if &disk[8..15] == b"durable" => {}
+            _ => return Err("the store is not on the disk"),
+        }
+        let pa = fault(&fx.aspace, a + PAGE)?;
+        if mapped_bytes(unsafe_add(pa, 8), 7) != b"durable" {
+            return Err("the page did not come back with the store");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/filemap/dontneed",
+    smoke_abi_filemap_dontneed_keeps_the_mapped_store
 );
 
 /// Linux's MS_ASYNC does not initiate writeback. The raw device must retain

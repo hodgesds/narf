@@ -68,7 +68,7 @@ pub const EXT2_ROOT_INO: u32 = 2;
 //
 // Wires the ext2/3/4 driver into narf_filesystem::root_mount so the
 // boot path's auto-mount walker can construct an Ext2Volume from
-// any `Arc<dyn BlockDeviceSync>` whose superblock detect_filesystem
+// any `TcbArc<dyn BlockDeviceSync>` whose superblock detect_filesystem
 // classified as `FsType::Ext`.
 //
 // Path:
@@ -94,23 +94,40 @@ pub fn register_initcalls() {
 /// Errors bubble up unchanged so the root-mount walker can log the
 /// reason and try the next candidate device.
 fn ext_factory(
-    dev: alloc::sync::Arc<dyn narf_block::BlockDeviceSync>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+    dev: narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>,
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     let read_only = dev.is_read_only();
     let volume = registry::mount(dev, read_only)?;
-    Ok(volume as alloc::sync::Arc<dyn narf_filesystem::FsInstance>)
+    Ok(volume as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>)
 }
 
 /// Register named mount constructors without mounting a volume.
 pub fn register_fstypes() {
-    narf_filesystem::register_block_fstype_ctx("ext2", build_named);
+    narf_filesystem::register_block_fstype_ctx("ext2", build_ext2);
     narf_filesystem::register_block_fstype_ctx("ext3", build_named);
     // `ext4-module-only` leaves the name to `ext4.ko`.
     #[cfg(not(feature = "ext4-module-only"))]
     narf_filesystem::register_block_fstype_ctx("ext4", build_named);
 }
 
-/// `mount -t ext4 <source>`: the device's volume, honouring a read-only
+/// `mount -t ext2 <source>`: the rename flags are those of `fs/ext2`.
+fn build_ext2(
+    request: &narf_filesystem::MountRequest<'_>,
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
+    build_typed(request, true)
+}
+
+/// `mount -t ext3 <source>` and `mount -t ext4 <source>`.
+fn build_named(
+    request: &narf_filesystem::MountRequest<'_>,
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
+    build_typed(request, false)
+}
+
+/// The device's volume, honouring a read-only
 /// request (`MS_RDONLY`, or `ro` in the data). A read-write request the
 /// volume cannot honour fails the way Linux's does:
 /// - a feature Linux does not know: `ext4_fill_super`'s EINVAL;
@@ -120,9 +137,11 @@ pub fn register_fstypes() {
 ///   device under `narf.disks=`: EROFS, which makes libmount retry
 ///   read-only ("write-protected, mounted read-only"), so mountinfo stays
 ///   truthful.
-fn build_named(
+fn build_typed(
     request: &narf_filesystem::MountRequest<'_>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+    ext2_type: bool,
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     use narf_filesystem::FsError;
     use volume::sb_state::Refusal;
 
@@ -138,16 +157,17 @@ fn build_named(
         .strip_prefix("/dev/")
         .unwrap_or(request.source);
     let dev = narf_block::find_block_device(name).ok_or(FsError::NotFound)?;
-    let policy = mount_opts::parse_policy(request.options);
+    let mut policy = mount_opts::parse_policy(request.options);
+    policy.ext2_type = ext2_type;
     let volume = registry::mount_with_options(dev, read_only, noload, policy)?;
     if !read_only && volume.is_read_only() {
         return match volume.refusal() {
             Some(Refusal::ReadOnlyFeature) => {
-                Ok(volume as alloc::sync::Arc<dyn narf_filesystem::FsInstance>)
+                Ok(volume as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>)
             }
             Some(Refusal::Unsupported(_)) => Err(FsError::InvalidData),
             Some(Refusal::Gate(_)) | None => Err(FsError::ReadOnly),
         };
     }
-    Ok(volume as alloc::sync::Arc<dyn narf_filesystem::FsInstance>)
+    Ok(volume as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>)
 }

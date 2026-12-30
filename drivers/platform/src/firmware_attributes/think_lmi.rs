@@ -27,20 +27,21 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_aml::Value;
 use narf_filesystem::sysfs::firmware_attributes::{self as class, eio};
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use super::{
     attr_ro, attr_rw, attr_wo, kstrtoint, line, require_admin, sysfs_match_string, to_newline,
     utf8, OpGate, Secret, WmiBus,
 };
 use crate::think_lmi::*;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// The class device name (`device_create(…, "%s", "thinklmi")`).
 pub const DEVICE_NAME: &str = "thinklmi";
@@ -271,7 +272,7 @@ pub struct ThinkLmi {
     cert_guid: Option<&'static CertGuids>,
     gate: OpGate,
     state: IrqSafeSpinLock<Mutable>,
-    device: IrqSafeSpinLock<Weak<Kobject>>,
+    device: IrqSafeSpinLock<TcbWeak<Kobject>>,
 }
 
 impl core::fmt::Debug for ThinkLmi {
@@ -283,7 +284,7 @@ impl core::fmt::Debug for ThinkLmi {
     }
 }
 
-static BOUND: IrqSafeSpinLock<Option<Arc<ThinkLmi>>> = IrqSafeSpinLock::new(None);
+static BOUND: SharedRegistryLock<Option<Arc<ThinkLmi>>> = SharedRegistryLock::new(None);
 
 /// The admin credentials one firmware conversation needs, copied out of
 /// the state lock.
@@ -1012,7 +1013,7 @@ fn analyze(bus: Arc<dyn WmiBus>, config: Config) -> Result<ThinkLmi, FsError> {
         settings,
         pwdcfg,
         cert_guid,
-        gate: OpGate::new(),
+        gate: OpGate::new(()),
         state: IrqSafeSpinLock::new(Mutable {
             pending_changes: false,
             save_mode: SAVE_SINGLE,
@@ -1020,14 +1021,14 @@ fn analyze(bus: Arc<dyn WmiBus>, config: Config) -> Result<ThinkLmi, FsError> {
             reboot_required: false,
             pwd: [Some(admin), Some(power), system, hdd, nvme],
         }),
-        device: IrqSafeSpinLock::new(Weak::new()),
+        device: IrqSafeSpinLock::new(TcbWeak::new()),
     })
 }
 
 /// `tlmi_sysfs_init`.
 fn sysfs_init(drv: &Arc<ThinkLmi>) -> Result<(), FsError> {
     let dev = class::device_create(DEVICE_NAME)?;
-    *drv.device.lock() = Arc::downgrade(&dev.device);
+    *drv.device.lock() = TcbArc::downgrade(&dev.device);
 
     let mut published: Vec<&str> = Vec::new();
     for (idx, setting) in drv.settings.iter().enumerate() {

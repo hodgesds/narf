@@ -14,6 +14,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Default)]
 struct Registers {
@@ -541,7 +542,7 @@ kernel_test_in!(
 
 struct Wire {
     bytes: SharedRegistryLock<Vec<u8>>,
-    installed: SharedRegistryLock<Option<Arc<dyn FileOps>>>,
+    installed: SharedRegistryLock<Option<TcbArc<dyn FileOps>>>,
     fail_install: AtomicBool,
 }
 impl Wire {
@@ -571,6 +572,7 @@ impl Wire {
 }
 impl IoctlContext for Wire {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
         let end = at
             .checked_add(destination.len())
@@ -579,6 +581,7 @@ impl IoctlContext for Wire {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
         let end = at.checked_add(source.len()).ok_or(FsError::BadAddress)?;
         self.bytes
@@ -591,7 +594,7 @@ impl IoctlContext for Wire {
     fn nonblocking(&self) -> bool {
         false
     }
-    fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+    fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
         assert!(!cloexec);
         if self.fail_install.load(Ordering::Acquire) {
             return Err(FsError::NoSpace);
@@ -751,10 +754,10 @@ impl core::fmt::Debug for Backend {
     }
 }
 impl Backend {
-    fn new() -> Arc<Self> {
+    fn new() -> TcbArc<Self> {
         let layout = info(1, 4);
         let (shared, io, collector) = fixture(layout);
-        Arc::new(Self {
+        TcbArc::new(Self {
             layout,
             shared,
             io,

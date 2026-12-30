@@ -71,8 +71,8 @@ fn vfs_readv(ctx: &mut dyn TrapContext) {
     }
 
     if let Some(device) = endpoint.ops.message_ops() {
-        handler_sys_read::read_message_or_park(ctx, &endpoint, device, count, |message| {
-            scatter_to_iovecs(&iovecs, 0, message)
+        handler_sys_read::read_message_or_park(ctx, &endpoint, device, count, |at, part| {
+            scatter_to_iovecs(&iovecs, at, part)
         });
         return;
     }
@@ -339,6 +339,7 @@ fn vfs_readv(ctx: &mut dyn TrapContext) {
                     ctx.set_return(errno_ret(copy_fs_errno(error)));
                     return;
                 }
+                keep_reset(&endpoint.ops, error);
                 break;
             }
         };

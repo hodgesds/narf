@@ -160,7 +160,7 @@ pub fn hugetlb_total_bytes() -> u64 {
 pub fn buddy_backed_frames() -> u64 {
     let pool = POOL.lock();
     pool.from_buddy_block.len() as u64 * HugeSize::M2.base_frames()
-        + pool.from_buddy_range.iter().map(|&(_, n)| n).sum::<u64>()
+        + pool.from_buddy_range.values().sum::<u64>()
 }
 
 // ── the writer's memory policy ────────────────────────────────────
@@ -192,13 +192,19 @@ pub fn mempolicy_nodes() -> u64 {
 // ── resize lock ───────────────────────────────────────────────────
 
 /// `h->resize_lock`, one for both sizes (demotion takes both in Linux). It
-/// is held across buddy allocations, never across a sleep.
+/// is held across buddy allocations, never across a sleep, and its holder is not
+/// preempted: a task that wants it spins, and if that one ran in the holder's
+/// place the holder would not go on.
 static RESIZE: AtomicBool = AtomicBool::new(false);
 
-struct ResizeGuard;
+struct ResizeGuard {
+    // Dropped after `drop` below has released the lock.
+    _pin: narf_lib::sync::HolderPin,
+}
 
 impl ResizeGuard {
     fn lock() -> Self {
+        let pin = narf_lib::sync::pin_holder();
         while RESIZE
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
@@ -207,7 +213,7 @@ impl ResizeGuard {
             narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
-        Self
+        Self { _pin: pin }
     }
 }
 
@@ -327,9 +333,10 @@ fn remove_pool_page(
         if acct_surplus && pool.hs[idx].surplus_by_node[node] == 0 {
             continue;
         }
-        let pos = pool.hs[idx].free[node]
-            .iter()
-            .rposition(|&p| pool.origin(p) != PageOrigin::Foreign);
+        let free = &pool.hs[idx].free[node];
+        let pos = (0..free.len())
+            .rev()
+            .find(|&at| pool.origin(free[at]) != PageOrigin::Foreign);
         if let Some(pos) = pos {
             let phys = pool.hs[idx].free[node].swap_remove(pos);
             let origin = pool.origin(phys);

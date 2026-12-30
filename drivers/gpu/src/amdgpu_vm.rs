@@ -34,16 +34,16 @@
 //! filled, split and freed is in `amdgpu_vm_pt`.
 //!
 //! Native submitters bind each client's materialised root to a per-job VMID
-//! and emit ring-side invalidations when tlb_seq changes. Destructive VA
-//! updates wait for this space's jobs before changing its live tables;
+//! and emit ring-side invalidations when tlb_seq changes. A destructive VA
+//! update changes the mappings at once and the live tables when this space's
+//! jobs are gone, without holding up its ioctl (`amdgpu_vm_update`);
 //! retaining only the removed BOs would not preserve their translations.
-//! The next grant flushes stale translations before executing another IB.
+//! Later jobs run behind it, and the next grant flushes stale translations
+//! before executing another IB.
 //!
-//! LINUX-GAP: `AMDGPU_VM_DELAY_UPDATE` is honoured for the output syncobj
-//! only, which then gets no fence. It asks the kernel to batch the page-table
-//! write until the next submission; this implementation performs CPU updates
-//! synchronously with the VA ioctl, so a delayed UNMAP, CLEAR or REPLACE waits
-//! for the space's jobs as well.
+//! `AMDGPU_VM_DELAY_UPDATE` lets the kernel leave the tables until the next
+//! submission. They are written as for any other request, which a client
+//! cannot tell apart.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -57,7 +57,11 @@ use crate::drm_uapi;
 
 #[path = "amdgpu_vm_pt.rs"]
 mod pt;
+use narf_lib::tcb_arena::TcbArc;
 use pt::Node;
+#[path = "amdgpu_vm_update.rs"]
+mod update;
+pub(crate) use update::{make_edits, Update};
 
 /// `AMDGPU_GPU_PAGE_SHIFT` / `AMDGPU_GPU_PAGE_SIZE`.
 pub const GPU_PAGE_SHIFT: u32 = 12;
@@ -560,6 +564,12 @@ struct Entry {
 struct Records {
     entries: narf_lib::tcb_arena::TcbVec<Entry>,
 }
+impl crate::tcb_map::Rows for Option<Records> {
+    type Row = Entry;
+    fn rows(&mut self) -> &mut narf_lib::tcb_arena::TcbVec<Entry> {
+        &mut self.get_or_insert_with(Records::default).entries
+    }
+}
 impl Records {
     fn len(&self) -> usize {
         self.entries.len()
@@ -699,20 +709,8 @@ pub struct VmInner {
     /// every job in this space waits for: Linux's VM update syncs to its
     /// BOs' KERNEL fences, and each job to the VM update.
     kernel_fences: IrqSafeSpinLock<KernelFences>,
-    /// GEM_VA edits that wait for this space's jobs ([`EditHold`]).
-    edits: core::sync::atomic::AtomicU32,
-}
-
-/// Keeps new submissions of one address space out while an edit waits for the
-/// earlier ones, as Linux's edit does with the VM root's reservation. Take it
-/// before the card's gate: a submission looks for it under the gate.
-struct EditHold<'a>(&'a VmInner);
-impl Drop for EditHold<'_> {
-    fn drop(&mut self) {
-        self.0
-            .edits
-            .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
-    }
+    /// The edits that wait for this space's jobs.
+    edits: IrqSafeSpinLock<update::Edits>,
 }
 
 impl core::ops::Deref for VmState {
@@ -724,6 +722,18 @@ impl core::ops::Deref for VmState {
 
 static VMS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbWeak<VmInner>>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+
+/// The live address spaces, or those of card `card` alone.
+fn live_spaces(card: Option<u32>) -> Vec<narf_lib::tcb_arena::TcbArc<VmInner>> {
+    let mut spaces = narf_lib::sync::snapshot_pre_reserved(
+        || VMS.lock(),
+        |vms| vms.len(),
+        |vms, live| live.extend(vms.iter().filter_map(|vm| vm.upgrade())),
+    );
+    // Here, not above: this may drop the last hold on a space.
+    spaces.retain(|vm| card.is_none() || vm.card == card);
+    spaces
+}
 
 /// A synchronous relocation commit. Jobs and VA edits are excluded by the
 /// caller's card gate. The entries are rewritten before releasing that gate,
@@ -754,47 +764,63 @@ impl Drop for Rebind {
 pub(crate) const RELOCATE_WAIT_NS: u64 = 5_000_000_000;
 
 /// Wait for `fences` under the placement gate: `Busy` once `deadline` passed,
-/// `Canceled` once a reset waits for that gate.
+/// `Canceled` once a reset waits for that gate. A fence's job can be behind an
+/// edit that needs the gate too.
 async fn settle(
-    card: u32,
-    fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    gate: &crate::amdgpu_gem::PlacementGuard,
+    fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
     deadline: u64,
 ) -> Result<(), FsError> {
     for fence in fences {
         while !fence.is_signalled() {
-            if crate::amdgpu_cs::resetting(card) {
+            if crate::amdgpu_cs::resetting(gate.card()) {
                 return Err(FsError::Canceled);
             }
             if narf_time::monotonic_ns() >= deadline {
                 return Err(FsError::Busy);
             }
+            make_edits(gate);
             narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
         }
     }
     Ok(())
 }
 
-/// Wait under the placement gate until each of `jobs` has ended. The times to
-/// give up are those of [`settle`].
+/// Wait under the placement gate until each of `jobs` has ended and no edit of
+/// `spaces` is queued. With `gone` a job that failed counts once the hardware
+/// has stopped using its buffers: `amdgpu_job_timedout` signals a hung job's
+/// fence only after it reset the ring. The times to give up are those of
+/// [`settle`]. `NoDevice` if a job ended with its device.
 async fn jobs_ended(
-    card: u32,
+    gate: &crate::amdgpu_gem::PlacementGuard,
+    spaces: &[narf_lib::tcb_arena::TcbArc<VmInner>],
     engine: &dyn crate::amdgpu_cs::Submitter,
     jobs: &[u64],
+    gone: bool,
     deadline: u64,
 ) -> Result<(), FsError> {
-    for &ticket in jobs {
-        while !engine.gone(ticket) && !engine.signalled(ticket) {
-            if crate::amdgpu_cs::resetting(card) {
-                return Err(FsError::Canceled);
-            }
-            crate::amdgpu_gem::ensure_placement_live(card)?;
-            if narf_time::monotonic_ns() >= deadline {
-                return Err(FsError::Busy);
-            }
-            narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
+    let card = gate.card();
+    loop {
+        make_edits(gate);
+        let running = jobs.iter().find(|&&ticket| {
+            let ended = !gone && engine.signalled(ticket);
+            !ended && !engine.gone(ticket)
+        });
+        if running.is_none() && spaces.iter().all(|vm| vm.last_update().is_none()) {
+            return Ok(());
         }
+        if crate::amdgpu_cs::resetting(card) {
+            return Err(FsError::Canceled);
+        }
+        crate::amdgpu_gem::ensure_placement_live(card)?;
+        if running.is_some_and(|&ticket| engine.error(ticket) == Some(FsError::NoDevice)) {
+            return Err(FsError::NoDevice);
+        }
+        if narf_time::monotonic_ns() >= deadline {
+            return Err(FsError::Busy);
+        }
+        narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
     }
-    Ok(())
 }
 
 /// The fence of a move, in its buffer's reservation from before the first copy
@@ -802,12 +828,12 @@ async fn jobs_ended(
 /// all chunks. A mapping, an export's `sync_file` and another device's job find
 /// it there. It signals when the move is over, however that ends; a chunk that
 /// is still queued then has its own fence beside it.
-struct MoveFence(alloc::sync::Arc<Moved>);
+struct MoveFence(narf_lib::tcb_arena::TcbArc<Moved>);
 #[derive(Debug, Default)]
 struct Moved(core::sync::atomic::AtomicBool);
 impl MoveFence {
     fn publish(object: &crate::amdgpu_gem::GemObject) -> Self {
-        let moved = alloc::sync::Arc::new(Moved::default());
+        let moved = narf_lib::tcb_arena::TcbArc::new(Moved::default());
         object.dma_buf().resv.add_fence(
             moved.clone(),
             narf_filesystem::dma_buf::DmaResvUsage::Kernel,
@@ -858,10 +884,11 @@ impl narf_filesystem::DrmFence for Moved {
 /// submission or not: it copies what they wrote. The gate keeps later jobs
 /// out, so these are all. When the card has a transfer engine for the
 /// direction, the move is an SDMA copy under a [`MoveFence`]; otherwise the
-/// CPU copies.
+/// CPU copies. An unmapping of the buffer that is still queued is made first.
 ///
-/// A job can report an error before its ring has stopped, so the end of the
-/// waiting does not free the replaced backing: it is retained until the
+/// A job can report an error before its ring has stopped. The CPU copies only
+/// after that, as `ttm_bo_move_memcpy` does. An engine's copy does not wait for
+/// it, so there the replaced backing is retained until the
 /// buffer's outstanding fences signal (see
 /// [`GemObject::retire_placement`](crate::amdgpu_gem::GemObject::retire_placement))
 /// and those jobs have left the hardware (`amdgpu_cs::hold_for_jobs`).
@@ -903,27 +930,26 @@ pub(crate) async fn relocate_until(
     if to_vram && crate::amdgpu_gem::vram_full(card, object) {
         return Err(FsError::NoSpace);
     }
-    let vms: Vec<_> = VMS
-        .lock()
-        .iter()
-        .filter_map(|vm| vm.upgrade())
-        .filter(|vm| vm.card == Some(card))
-        .collect();
     let mut bindings = narf_lib::tcb_arena::TcbVec::new();
     let mut jobs = Vec::new();
-    for vm in vms {
-        let mapped: Vec<_> = {
-            let mappings = vm.mappings.lock();
-            mappings
-                .as_ref()
-                .into_iter()
-                .flat_map(|records| records.of(object))
-                .filter_map(|entry| Some((entry.mapping, entry.object.clone()?)))
-                .collect()
-        };
-        if !mapped.is_empty() {
+    let mut spaces = Vec::new();
+    for vm in live_spaces(Some(card)) {
+        let mapped = narf_lib::sync::snapshot_pre_reserved(
+            || vm.mappings.lock(),
+            |mappings| mappings.as_ref().map_or(0, |m| m.of(object).count()),
+            |mappings, mapped| {
+                mapped.extend(
+                    mappings
+                        .iter()
+                        .flat_map(|records| records.of(object))
+                        .filter_map(|entry| Some((entry.mapping, entry.object.clone()?))),
+                );
+            },
+        );
+        if !mapped.is_empty() || vm.unmaps(object) {
             jobs.extend(vm.last_jobs());
             bindings.extend(mapped.into_iter().map(|(m, e)| (vm.clone(), m, e)));
+            spaces.push(vm);
         }
     }
     // Decide the move path. A GFX12 DCC buffer moves through the card's
@@ -954,20 +980,14 @@ pub(crate) async fn relocate_until(
         .resv
         .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep);
     if let Some(engine) = crate::amdgpu_cs::submitter(card) {
-        jobs_ended(card, engine.as_ref(), &jobs, deadline).await?;
-        // The CPU does not copy what a failed job left.
-        let failed = jobs
-            .iter()
-            .filter(|&&ticket| !engine_move && !engine.gone(ticket))
-            .find_map(|&ticket| engine.error(ticket));
-        if let Some(error) = failed {
-            return Err(error);
-        }
+        jobs_ended(gate, &spaces, &*engine, &jobs, !engine_move, deadline).await?;
         crate::amdgpu_cs::retire(card, &|ticket| engine.gone(ticket));
-    } else if !engine_move && !jobs.is_empty() {
+    } else if (!engine_move && !jobs.is_empty())
+        || spaces.iter().any(|vm| vm.last_update().is_some())
+    {
         return Err(FsError::NoDevice);
     }
-    settle(card, before, deadline).await?;
+    settle(gate, before, deadline).await?;
     let moving = engine_move.then(|| MoveFence::publish(object));
     // Above-BAR sources and NO_CPU_ACCESS System sources have no CPU
     // mappings. Copy with GPU leases intact; cancellation preserves all PTEs.
@@ -1050,13 +1070,12 @@ pub(crate) async fn relocate_until(
     };
     // No engine took the move after all. The copy that is left is the CPU's,
     // which needs the buffer idle: no failed job may still be on its ring.
-    // NoSpace lets a caller that must have VRAM reclaim.
-    if staged.is_none() && engine_move && !engine && !crate::amdgpu_cs::jobs_gone(card, &jobs) {
-        return Err(if to_vram {
-            FsError::NoSpace
-        } else {
-            FsError::Busy
-        });
+    if staged.is_none() && engine_move && !engine {
+        if let Some(engine) = crate::amdgpu_cs::submitter(card) {
+            jobs_ended(gate, &spaces, &*engine, &jobs, true, deadline).await?;
+        } else if !jobs.is_empty() {
+            return Err(FsError::NoDevice);
+        }
     }
     for (vm, mapping, _) in &bindings {
         vm.prepare_move(mapping)?;
@@ -1109,22 +1128,16 @@ pub(crate) async fn relocate_until(
     result
 }
 
-/// The last jobs of every address space of card `card` that maps `object`:
-/// those that can still reach a backing it had, listed by their submission
-/// or not.
+/// The last jobs of every address space of card `card` that maps `object` or
+/// still has it in its tables: those that can still reach a backing it had,
+/// listed by their submission or not.
 pub(crate) fn jobs_reaching(
     card: u32,
     object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
 ) -> Vec<u64> {
-    let spaces: Vec<_> = VMS
-        .lock()
+    live_spaces(Some(card))
         .iter()
-        .filter_map(|vm| vm.upgrade())
-        .filter(|vm| vm.card == Some(card))
-        .collect();
-    spaces
-        .iter()
-        .filter(|vm| vm.maps(object))
+        .filter(|vm| vm.maps(object) || vm.unmaps(object))
         .flat_map(|vm| vm.last_jobs())
         .collect()
 }
@@ -1132,7 +1145,7 @@ pub(crate) fn jobs_reaching(
 /// VM update dependencies and the last complete, empty reservation scan.
 #[derive(Default)]
 struct KernelFences {
-    held: narf_lib::tcb_arena::TcbVec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>,
+    held: narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>>,
     revision: u64,
     clear_at: Option<u64>,
     /// The last scan found a mapped buffer whose clear was given up.
@@ -1143,6 +1156,13 @@ impl KernelFences {
     fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.clear_at = None;
+    }
+}
+
+impl crate::tcb_map::Rows for KernelFences {
+    type Row = narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>;
+    fn rows(&mut self) -> &mut narf_lib::tcb_arena::TcbVec<Self::Row> {
+        &mut self.held
     }
 }
 
@@ -1160,7 +1180,10 @@ impl Drop for VmInner {
         // The PASID too: a fault from a job still running must not be
         // charged to the next space given the same PASID.
         let pasid = self.pasid.lock().take();
-        self.release((root, mappings, pasid));
+        // An edit that is left has nothing more to do, but the jobs still use
+        // what it unmapped.
+        let edits = core::mem::take(&mut *self.edits.lock());
+        self.release((root, mappings, pasid, edits));
         // Its media decode sessions close with it (amdgpu_uvd_free_handles).
         crate::amdgpu_vcn_navi22_cs::forget_owner(
             self.owner.load(core::sync::atomic::Ordering::Acquire),
@@ -1196,7 +1219,7 @@ impl VmState {
             geometry, card,
         )));
         if card.is_some() {
-            let mut vms = VMS.lock();
+            let mut vms = crate::tcb_map::lock_with_room(&VMS, 1).expect("address space registry");
             vms.retain(|vm| vm.strong_count() != 0);
             vms.push(narf_lib::tcb_arena::TcbArc::downgrade(&state.0));
         }
@@ -1223,18 +1246,24 @@ impl VmInner {
         health: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
         engine: &Arc<dyn crate::amdgpu_cs::Submitter>,
     ) -> Result<narf_lib::tcb_arena::TcbArc<EntityReceipt>, FsError> {
-        let closed: Vec<_> = {
-            let entities = self.entities.lock();
-            if let Some(receipt) = entities.get(&timeline) {
-                return Ok(receipt.clone());
-            }
-            entities
-                .iter()
-                .filter(|(_, r)| r.health.strong_count() == 0)
-                .map(|(k, r)| (*k, r.clone()))
-                .collect()
-        };
-        let mut closed = closed;
+        if let Some(receipt) = self.entities.lock().get(&timeline) {
+            return Ok(receipt.clone());
+        }
+        let gone = |r: &EntityReceipt| r.health.strong_count() == 0;
+        let mut closed = narf_lib::sync::snapshot_pre_reserved(
+            || self.entities.lock(),
+            |entities| entities.values().filter(|r| gone(r)).count(),
+            |entities, closed| {
+                // `take`: a context may close after the count.
+                closed.extend(
+                    entities
+                        .iter()
+                        .filter(|(_, r)| gone(r))
+                        .take(closed.capacity())
+                        .map(|(k, r)| (*k, r.clone())),
+                );
+            },
+        );
         // After a reset the engine that ran the job is gone, and the one that
         // replaced it knows that the job was stopped.
         closed.retain(|(_, r)| {
@@ -1244,20 +1273,19 @@ impl VmInner {
                     .upgrade()
                     .is_some_and(|engine| engine.gone(r.ticket()))
         });
-        let mut entities = self.entities.lock();
+        let receipt = narf_lib::tcb_arena::TcbArc::new(EntityReceipt {
+            ticket: core::sync::atomic::AtomicU64::new(0),
+            health: narf_lib::tcb_arena::TcbArc::downgrade(health),
+            engine: Arc::downgrade(engine),
+        });
+        let mut entities =
+            crate::tcb_map::lock_with_room(&self.entities, 1).map_err(|()| FsError::OutOfMemory)?;
         for (key, _) in &closed {
             entities.remove(key);
         }
         if let Some(receipt) = entities.get(&timeline) {
             return Ok(receipt.clone());
         }
-        // The arena has no fallible reserve; allocation failure is fatal
-        // there, as for the other arena registries.
-        let receipt = narf_lib::tcb_arena::TcbArc::new(EntityReceipt {
-            ticket: core::sync::atomic::AtomicU64::new(0),
-            health: narf_lib::tcb_arena::TcbArc::downgrade(health),
-            engine: Arc::downgrade(engine),
-        });
         entities.insert(timeline, receipt.clone());
         Ok(receipt)
     }
@@ -1283,36 +1311,52 @@ impl VmInner {
     }
 
     /// Make every later job in this space wait for `fences` too.
-    pub fn depend_on(&self, fences: Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>>) {
-        if !fences.is_empty() {
-            let mut state = self.kernel_fences.lock();
-            state.invalidate();
-            state.held.extend(fences);
+    pub fn depend_on(
+        &self,
+        fences: Vec<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>>,
+    ) {
+        if fences.is_empty() {
+            return;
         }
+        let mut state = crate::tcb_map::lock_with_room(&self.kernel_fences, fences.len())
+            .expect("kernel fences of an address space");
+        state.invalidate();
+        state.held.extend(fences);
     }
 
     /// The kernel fences a job here must still wait for, forgetting those
     /// that have signalled.
-    pub fn kernel_fences(&self) -> Vec<alloc::sync::Arc<dyn narf_filesystem::DrmFence>> {
+    pub fn kernel_fences(&self) -> Vec<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>> {
         let epoch = narf_filesystem::dma_buf::DmaResv::kernel_fence_epoch();
-        let (mut held, revision) = {
+        let revision = {
             let state = self.kernel_fences.lock();
             if state.clear_at == Some(epoch) {
                 return Vec::new();
             }
-            (state.held.clone(), state.revision)
+            state.revision
         };
+        // One added after `revision` was read also changes it: the scan ends
+        // without being remembered.
+        let mut held = narf_lib::sync::snapshot_pre_reserved(
+            || self.kernel_fences.lock(),
+            |state| state.held.len(),
+            |state, held| held.extend(state.held.iter().cloned()),
+        );
         // Move fences can be attached after GEM_VA established a mapping.
         // Snapshot BO identities first; never query driver fences under the
         // mappings lock, since progress can retire resources from this VM.
-        let mut objects: Vec<_> = self
-            .mappings
-            .lock()
-            .as_ref()
-            .into_iter()
-            .flat_map(|mappings| mappings.values())
-            .filter_map(|entry| entry.object.as_ref().map(|object| object.object.clone()))
-            .collect();
+        let mut objects = narf_lib::sync::snapshot_pre_reserved(
+            || self.mappings.lock(),
+            |mappings| mappings.as_ref().map_or(0, Records::len),
+            |mappings, objects| {
+                objects.extend(
+                    mappings
+                        .iter()
+                        .flat_map(|mappings| mappings.values())
+                        .filter_map(|entry| Some(entry.object.as_ref()?.object.clone())),
+                );
+            },
+        );
         objects.sort_unstable_by_key(|object| &**object as *const _ as usize);
         objects.dedup_by(|a, b| narf_lib::tcb_arena::TcbArc::ptr_eq(a, b));
         for object in &objects {
@@ -1323,7 +1367,7 @@ impl VmInner {
             {
                 if !held
                     .iter()
-                    .any(|other| alloc::sync::Arc::ptr_eq(other, &fence))
+                    .any(|other| narf_lib::tcb_arena::TcbArc::ptr_eq(other, &fence))
                 {
                     held.push(fence);
                 }
@@ -1337,9 +1381,11 @@ impl VmInner {
         let abandoned = objects.iter().any(|object| object.clear_abandoned());
         let mut state = self.kernel_fences.lock();
         if !done.is_empty() {
-            state
-                .held
-                .retain(|f| !done.iter().any(|d| alloc::sync::Arc::ptr_eq(d, f)));
+            state.held.retain(|f| {
+                !done
+                    .iter()
+                    .any(|d| narf_lib::tcb_arena::TcbArc::ptr_eq(d, f))
+            });
         }
         // A mapping or VM dependency added while callbacks ran invalidates
         // this scan. A concurrent reservation publication changes the epoch,
@@ -1364,42 +1410,21 @@ impl VmInner {
         state.clear_at == Some(narf_filesystem::dma_buf::DmaResv::kernel_fence_epoch())
     }
 
-    fn hold_submissions(&self) -> EditHold<'_> {
-        self.edits
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-        EditHold(self)
-    }
-
-    /// Whether an edit keeps new submissions of this space out.
-    pub(crate) fn editing(&self) -> bool {
-        self.edits.load(core::sync::atomic::Ordering::Acquire) != 0
-    }
-
-    /// Wait until no edit keeps new submissions out. Says whether one did.
-    /// `Restart` if the calling task has a signal to take or must freeze.
-    pub(crate) async fn edits_done(&self) -> Result<bool, FsError> {
-        let mut waited = false;
-        while self.editing() {
-            waited = true;
-            let sleep = crate::amdgpu_fence_navi22::wait_change(
-                crate::amdgpu_fence_navi22::change_sequence(),
-                narf_time::monotonic_ns().saturating_add(100_000),
-            );
-            narf_filesystem::killable::interruptible(sleep)
-                .await
-                .ok_or(FsError::Restart)?;
-        }
-        Ok(waited)
-    }
-
     /// All independent execution timelines which may still use this VM.
     pub fn last_jobs(&self) -> Vec<u64> {
-        self.last_job
-            .iter()
-            .map(|t| t.load(core::sync::atomic::Ordering::Acquire))
-            .chain(self.entities.lock().values().map(|r| r.ticket()))
-            .filter(|&t| t != 0)
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.entities.lock(),
+            |entities| RINGS + entities.len(),
+            |entities, jobs| {
+                jobs.extend(
+                    self.last_job
+                        .iter()
+                        .map(|t| t.load(core::sync::atomic::Ordering::Acquire))
+                        .chain(entities.values().map(|r| r.ticket()))
+                        .filter(|&t| t != 0),
+                );
+            },
+        )
     }
 
     /// Free `item` now, or — when a job ran in this space — once the card's
@@ -1425,7 +1450,7 @@ impl VmInner {
             last_job: [const { core::sync::atomic::AtomicU64::new(0) }; RINGS],
             pasid: IrqSafeSpinLock::new(None),
             tlb_seq: core::sync::atomic::AtomicU64::new(0),
-            edits: core::sync::atomic::AtomicU32::new(0),
+            edits: IrqSafeSpinLock::new(update::Edits::default()),
             owner: core::sync::atomic::AtomicU64::new(0),
             kernel_fences: IrqSafeSpinLock::new(KernelFences::default()),
         }
@@ -1520,6 +1545,14 @@ impl VmInner {
             .is_some_and(|records| records.of(object).next().is_some())
     }
 
+    /// Room for what one edit adds: its mapping, and the second half of one
+    /// that it cuts in two. Made before the edit changes anything, with the
+    /// lock free, as a program decides how long the table gets. The card's
+    /// gate keeps other edits of this space from using it.
+    fn make_room(&self) -> Result<(), FsError> {
+        crate::tcb_map::make_room(&self.mappings, 2).map_err(|()| FsError::OutOfMemory)
+    }
+
     fn insert(
         &self,
         mapping: Mapping,
@@ -1532,6 +1565,7 @@ impl VmInner {
                 object,
             })
         });
+        self.make_room()?;
         if replace {
             // Their entries are gone already (`dematerialise`).
             let removed = self.clear(mapping.va, mapping.size);
@@ -1550,6 +1584,10 @@ impl VmInner {
         if object.is_some() {
             self.kernel_fences.lock().invalidate();
         }
+        // [`Self::make_room`] had the memory, which another caller took.
+        map.entries
+            .try_reserve(1)
+            .map_err(|()| FsError::OutOfMemory)?;
         map.insert(Entry { mapping, object });
         Ok(())
     }
@@ -1696,13 +1734,11 @@ impl VmInner {
         }
     }
 
-    /// `amdgpu_vm_clear_freed` and then the BO references: count the removal
-    /// in the TLB sequence (so any later job flushes its VMID), restore the
-    /// invalid pattern over `[va, va+size)`, and only then release `removed`
-    /// through the deferred lifetime path. A destructive ioctl must retire
-    /// this space's jobs before reaching here; retaining the BO alone cannot
-    /// keep a running shader's translation valid. MAP rollback only removes
-    /// a fresh range that was never admitted for submission.
+    /// Take back a mapping that was just made, whose range no submission has
+    /// seen: count the removal in the TLB sequence (so any later job flushes
+    /// its VMID), restore the invalid pattern over `[va, va+size)`, and only
+    /// then release `removed` through the deferred lifetime path. What jobs may
+    /// use goes through [`Self::clear_freed`] instead.
     fn retire_range(
         &self,
         va: u64,
@@ -1715,9 +1751,9 @@ impl VmInner {
     }
 
     /// `amdgpu_vm_bo_del` and `amdgpu_vm_clear_freed` for the closed buffer
-    /// `object`: drop every mapping of it. As for any destructive edit, no job
-    /// of this space may be left that could use one.
+    /// `object`: drop every mapping of it.
     fn unmap_all(&self, object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>) {
+        let jobs = self.running_jobs();
         loop {
             let removed: Vec<Entry> = {
                 let mut mappings = self.mappings.lock();
@@ -1737,9 +1773,15 @@ impl VmInner {
             if removed.is_empty() {
                 return;
             }
-            for Entry { mapping, object } in removed {
-                self.retire_range(mapping.va, mapping.size, object.into_iter().collect());
-            }
+            let ranges = removed
+                .iter()
+                .map(|entry| (entry.mapping.va, entry.mapping.size))
+                .collect();
+            let removed = removed
+                .into_iter()
+                .filter_map(|entry| entry.object)
+                .collect();
+            self.clear_freed(jobs.clone(), ranges, removed);
         }
     }
 
@@ -1873,7 +1915,7 @@ pub fn dispatch(
     arg: usize,
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Result<u64, FsError> {
     if drm_uapi::ioc_nr(cmd) != drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA {
         return Err(FsError::Unsupported);
@@ -1890,32 +1932,21 @@ pub fn dispatch(
         Some(card) => Some(crate::amdgpu_gem::try_placement_live(card)?.ok_or(FsError::Busy)?),
         None => None,
     };
-    if let Some((card, _)) = unfinished_jobs(vm, &bytes) {
-        if crate::amdgpu_cs::submitter(card).is_none() {
-            return Err(FsError::NoDevice);
-        }
-        return Err(FsError::Busy);
-    }
-    dispatch_inner(&bytes, vm, gem, syncobjs, &fences)
+    dispatch_placed(&bytes, vm, gem, syncobjs, &fences)
 }
 
-/// User ioctl path parks for relocation admission and, for destructive
-/// updates, the VM's outstanding jobs before editing live page tables.
-/// Input-fence syncobjs park before the edit keeps submissions out, allowing
-/// their producers to submit. A destructive edit then samples all VM jobs,
-/// including any published while those input fences were pending.
+/// User ioctl path: parks for input-fence syncobjs, before it takes the card's
+/// gate, which their producers need to submit, and for the gate itself.
 ///
-/// How the jobs end does not matter, as in Linux (`amdgpu_sync_wait`): the
-/// edit is made once the hardware is done with them, by itself or by a reset.
-/// Card loss, or a signal that the task takes first, ends the wait without it.
-/// While it waits, this address space gets no new jobs and the rest of the
-/// card goes on.
+/// As in Linux it does not wait for the address space's jobs. What a
+/// destructive edit takes away stays in the tables until they are gone, and a
+/// submission made after the edit runs behind it (`amdgpu_vm_update`).
 pub async fn dispatch_async(
     cmd: u32,
     arg: usize,
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
 ) -> Option<Result<u64, FsError>> {
     if drm_uapi::ioc_nr(cmd) != drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_GEM_VA {
         return None;
@@ -1926,7 +1957,8 @@ pub async fn dispatch_async(
         Ok(bytes) => bytes,
         Err(error) => return Some(Err(error)),
     };
-    // A request that cannot succeed is refused before anything is waited for.
+    // A bad address, flag, operation or handle is refused before anything is
+    // waited for.
     if let Err(error) = check_va_request(&bytes, vm, gem) {
         return Some(Err(error));
     }
@@ -1941,30 +1973,30 @@ pub async fn dispatch_async(
     if let Err(error) = wait_input_fences(&fences, vm.card()).await {
         return Some(Err(error));
     }
-    // Refuse a bad request before it waits for any job.
-    if let Err(error) = check_request(&bytes, vm, gem) {
-        return Some(Err(error));
-    }
-    let _hold = vm.hold_submissions();
-    loop {
-        let placement = match vm.card() {
-            Some(card) => match crate::amdgpu_cs::lock_serving(card).await {
-                Ok(guard) => Some(guard),
-                Err(error) => return Some(Err(error)),
-            },
-            None => None,
-        };
-        // Sample only after admission, retained through the actual edit: a
-        // submission that had the gate before the hold has published its job.
-        let Some((card, jobs)) = unfinished_jobs(vm, &bytes) else {
-            return Some(dispatch_inner(&bytes, vm, gem, syncobjs, &fences));
-        };
-        // Others submit meanwhile, and a reset may need the gate.
-        drop(placement);
-        if let Err(error) = crate::amdgpu_cs::wait_gone(card, &jobs).await {
-            return Some(Err(error));
-        }
-    }
+    let _placement = match vm.card() {
+        Some(card) => match crate::amdgpu_cs::lock_serving(card).await {
+            Ok(guard) => Some(guard),
+            Err(error) => return Some(Err(error)),
+        },
+        None => None,
+    };
+    Some(dispatch_placed(&bytes, vm, gem, syncobjs, &fences))
+}
+
+/// [`dispatch_inner`] under the card's gate, which is held from the look at the
+/// space's jobs through the edit: nobody else submits or edits meanwhile.
+fn dispatch_placed(
+    bytes: &[u8],
+    vm: &VmState,
+    gem: &crate::amdgpu_gem::GemState,
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+    fences: &[TcbArc<dyn crate::drm::syncobj::DmaFence>],
+) -> Result<u64, FsError> {
+    vm.make_edits();
+    let jobs = unfinished_jobs(vm, bytes)?;
+    let result = dispatch_inner(bytes, vm, gem, syncobjs, fences, jobs);
+    vm.serve_edits();
+    result
 }
 
 /// The handle that a GEM_CLOSE (or, with `dumb`, a DESTROY_DUMB) names.
@@ -1988,10 +2020,10 @@ pub(crate) fn closed_handle(cmd: u32, arg: usize, dumb: bool) -> Option<Result<u
 /// them, every mapping of that buffer in its address space. False if the open
 /// has no such handle.
 ///
-/// The mappings go as a GEM_VA UNMAP takes them: once this space's jobs are
-/// gone, while new ones wait. The entries are cleared before the buffer is
-/// released. A buffer that is unmapped already waits for nothing. If the card
-/// is lost or the task killed first, the mappings go with the address space.
+/// The mappings go as a GEM_VA UNMAP takes them: their entries are cleared, and
+/// the buffer released, once this space's jobs are gone. The call does not wait
+/// for that. If the card is lost or the task killed first, the mappings go with
+/// the address space.
 pub(crate) async fn close_handle(
     handle: u32,
     vm: &VmState,
@@ -2004,63 +2036,46 @@ pub(crate) async fn close_handle(
     if !vm.maps(&object) || gem.names(&object) {
         return true;
     }
-    let _hold = vm.hold_submissions();
-    loop {
-        let placement = match vm.card() {
-            Some(card) => match crate::amdgpu_cs::lock_serving(card).await {
-                Ok(guard) => Some(guard),
-                Err(_) => return true,
-            },
-            None => None,
-        };
-        // An import of its dma-buf may have given it a new handle.
-        if gem.names(&object) {
-            return true;
-        }
-        let jobs = vm.last_jobs();
-        let Some(card) = vm
-            .card()
-            .filter(|&card| !crate::amdgpu_cs::jobs_gone(card, &jobs))
-        else {
-            vm.unmap_all(&object);
-            return true;
-        };
-        drop(placement);
-        if crate::amdgpu_cs::wait_gone_unless_killed(card, &jobs)
-            .await
-            .is_err()
-        {
-            return true;
-        }
+    let _placement = match vm.card() {
+        Some(card) => match crate::amdgpu_cs::lock_serving(card).await {
+            Ok(guard) => Some(guard),
+            Err(_) => return true,
+        },
+        None => None,
+    };
+    // An import of its dma-buf may have given it a new handle.
+    if !gem.names(&object) {
+        vm.make_edits();
+        vm.unmap_all(&object);
+        vm.serve_edits();
     }
+    true
 }
 
-/// The jobs that [`mapping_dependencies`] names, unless all of them are gone.
-/// A failed fence wakes its clients before the hardware has stopped using the
-/// mapping, so only that permits the edit.
-fn unfinished_jobs(vm: &VmState, bytes: &[u8]) -> Option<(u32, Vec<u64>)> {
-    mapping_dependencies(vm, bytes).filter(|(card, jobs)| {
-        crate::amdgpu_cs::submitter(*card)
-            .is_none_or(|engine| !jobs.iter().all(|&ticket| engine.gone(ticket)))
-    })
-}
-
-/// Linux `amdgpu_vm_clear_freed` collects same-VM submissions, and
-/// `amdgpu_vm_cpu_prepare` waits for them before the first CPU PTE store.
-/// Placement admission covers sampling through mutation, excluding new CS
-/// publication (including `note_job`), VA edits and relocation. MAP adds a
-/// disjoint range and does not need to drain work already using other ranges.
-/// `None` if the request waits for no job.
-fn mapping_dependencies(vm: &VmState, bytes: &[u8]) -> Option<(u32, Vec<u64>)> {
+/// The jobs that may use what the request takes away: Linux
+/// `amdgpu_vm_clear_freed` collects same-VM submissions. None once all of them
+/// are gone. MAP adds a disjoint range and does not need to drain work already
+/// using other ranges. `NoDevice` on a card with no engine and no reset that
+/// brings one.
+fn unfinished_jobs(vm: &VmState, bytes: &[u8]) -> Result<Vec<u64>, FsError> {
     let operation = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     if !matches!(
         operation,
         uapi::AMDGPU_VA_OP_UNMAP | uapi::AMDGPU_VA_OP_CLEAR | uapi::AMDGPU_VA_OP_REPLACE
     ) {
-        return None;
+        return Ok(Vec::new());
     }
-    let jobs = vm.last_jobs();
-    (!jobs.is_empty()).then_some((vm.card()?, jobs))
+    let jobs = vm.running_jobs();
+    let served = || {
+        crate::amdgpu_ctx::in_reset()
+            || vm
+                .card()
+                .is_some_and(|card| crate::amdgpu_cs::submitter(card).is_some())
+    };
+    if !jobs.is_empty() && !served() {
+        return Err(FsError::NoDevice);
+    }
+    Ok(jobs)
 }
 
 fn copy_va_request(cmd: u32, arg: usize) -> Result<Vec<u8>, FsError> {
@@ -2080,9 +2095,9 @@ fn copy_va_request(cmd: u32, arg: usize) -> Result<Vec<u8>, FsError> {
 }
 
 /// What `amdgpu_gem_va_ioctl` checks before it waits for anything: the
-/// address, then the flags, then the operation (EINVAL), then the buffer's
-/// handle (ENOENT). CLEAR and a PRT range name no buffer. Returns the address
-/// without its sign extension.
+/// address, then the flags, then the operation, then that a delayed update
+/// asks for no fence (EINVAL), then the buffer's handle (ENOENT). CLEAR and a
+/// PRT range name no buffer. Returns the address without its sign extension.
 fn check_va_request(
     bytes: &[u8],
     vm: &VmState,
@@ -2101,6 +2116,10 @@ fn check_va_request(
         uapi::AMDGPU_VA_OP_CLEAR => false,
         _ => return Err(FsError::InvalidData),
     };
+    let fence_out = bytes.len() >= 64 && bytes[48..52] != [0u8; 4];
+    if fence_out && flags & uapi::AMDGPU_VM_DELAY_UPDATE != 0 {
+        return Err(FsError::InvalidData);
+    }
     if buffer && !gem.owns(handle) {
         return Err(FsError::NotFound);
     }
@@ -2118,8 +2137,8 @@ fn check_va_request(
 /// A short (40-byte) layout or no input handles is an empty list.
 fn snapshot_input_fences(
     bytes: &[u8],
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
-) -> Result<Vec<Arc<dyn crate::drm::syncobj::DmaFence>>, FsError> {
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+) -> Result<Vec<TcbArc<dyn crate::drm::syncobj::DmaFence>>, FsError> {
     if bytes.len() < 64 {
         return Ok(Vec::new());
     }
@@ -2138,8 +2157,8 @@ fn snapshot_input_fences(
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
+    let mut fences = Vec::with_capacity(handles.len());
     let table = syncobjs.lock();
-    let mut fences = Vec::new();
     for h in handles {
         // amdgpu_gem_add_input_fence rejects zero, and
         // drm_syncobj_find_fence rejects an object with no submitted payload.
@@ -2162,7 +2181,7 @@ fn snapshot_input_fences(
 /// Unbounded while the card is live, as Linux's input-fence wait: a VA op
 /// must not proceed before its dependencies, however long they take.
 async fn wait_input_fences(
-    fences: &[Arc<dyn crate::drm::syncobj::DmaFence>],
+    fences: &[TcbArc<dyn crate::drm::syncobj::DmaFence>],
     card: Option<u32>,
 ) -> Result<(), FsError> {
     loop {
@@ -2181,7 +2200,7 @@ async fn wait_input_fences(
     }
 }
 
-/// The checks of a request that need no job to end: [`check_va_request`], and
+/// The checks of a request before anything changes: [`check_va_request`], and
 /// what the operation asks of its buffer, range or mapping. Returns its address
 /// without the hole.
 fn check_request(
@@ -2224,12 +2243,14 @@ fn check_request(
     Ok(va)
 }
 
+/// Make the edit that `bytes` asks for. `jobs` may use what it takes away.
 fn dispatch_inner(
     bytes: &[u8],
     vm: &VmState,
     gem: &crate::amdgpu_gem::GemState,
-    syncobjs: Option<&IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>>,
-    input_fences: &[Arc<dyn crate::drm::syncobj::DmaFence>],
+    syncobjs: Option<&narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>>,
+    input_fences: &[TcbArc<dyn crate::drm::syncobj::DmaFence>],
+    jobs: Vec<u64>,
 ) -> Result<u64, FsError> {
     let handle = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let operation = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
@@ -2271,6 +2292,10 @@ fn dispatch_inner(
         Some(obj.core().clone())
     };
 
+    if operation != uapi::AMDGPU_VA_OP_UNMAP {
+        vm.make_room()?;
+    }
+    let queued = vm.queues_edit(&jobs);
     match operation {
         // amdgpu_gem_va_ioctl: a PRT range names no buffer (the handle is
         // not looked up) and maps through the open's `prt_va`; its entries
@@ -2280,10 +2305,6 @@ fn dispatch_inner(
             if flags & uapi::AMDGPU_VM_PAGE_PRT != 0 =>
         {
             let replace = operation == uapi::AMDGPU_VA_OP_REPLACE;
-            if replace {
-                vm.cut_range(va, size)?;
-                vm.dematerialise(va, size);
-            }
             let mapping = Mapping {
                 va,
                 size,
@@ -2291,11 +2312,20 @@ fn dispatch_inner(
                 offset: 0,
                 vm_flags: flags,
             };
-            vm.insert(mapping, None, replace)?;
-            if let Err(error) = vm.materialise(&mapping, &|_| Some((0, u64::MAX)), false, 0) {
-                vm.dematerialise(va, size);
-                let _ = vm.unmap(va, size);
-                return Err(error);
+            let at = |_: u64| Some((0, u64::MAX));
+            if queued {
+                vm.queue_mapping(mapping, None, &at, false, 0, replace, jobs, &|| true)?;
+            } else {
+                if replace {
+                    vm.cut_range(va, size)?;
+                    vm.dematerialise(va, size);
+                }
+                vm.insert(mapping, None, replace)?;
+                if let Err(error) = vm.materialise(&mapping, &at, false, 0) {
+                    vm.dematerialise(va, size);
+                    let _ = vm.unmap(va, size);
+                    return Err(error);
+                }
             }
         }
         uapi::AMDGPU_VA_OP_MAP | uapi::AMDGPU_VA_OP_REPLACE => {
@@ -2306,13 +2336,6 @@ fn dispatch_inner(
                 return Err(FsError::NoDevice);
             }
             let replace = operation == uapi::AMDGPU_VA_OP_REPLACE;
-            if replace {
-                // REPLACE drops whatever it covers, so the old translations
-                // must go before the new ones are written — otherwise a page
-                // the old mapping owned stays reachable under the new one.
-                vm.cut_range(va, size)?;
-                vm.dematerialise(va, size);
-            }
             let mapping = Mapping {
                 va,
                 size,
@@ -2323,27 +2346,48 @@ fn dispatch_inner(
             // Hold the exact backing throughout record insertion and PTE
             // construction, including if another ioctl removes the record.
             let placement = object.placement();
-            vm.insert(mapping, Some(object.clone()), replace)?;
             // The buffer's creation flags can force the memory type (and on
             // GMC 12 set DCC), whatever the mapping asked for; its placement
             // decides the entry address and whether it is system memory.
             let at = |offset| placement.gpu_run(offset);
-            if let Err(error) = vm.materialise(&mapping, &at, placement.system, object.flags) {
-                // Leave neither half-written tables nor a mapping record
-                // claiming translations that do not exist.
-                if let Ok(removed) = vm.unmap(va, size) {
-                    vm.retire_range(va, size, removed);
-                } else {
-                    vm.dematerialise(va, size);
-                }
-                return Err(error);
-            }
             // Its last handle may have been closed since the look-up. Either
             // this sees that, or the closing saw the mapping ([`close_handle`]).
-            if !gem.owns(handle) && !gem.names(&object) {
-                let removed = vm.unmap(va, size)?;
-                vm.retire_range(va, size, removed);
-                return Err(FsError::NotFound);
+            let kept = || gem.owns(handle) || gem.names(&object);
+            if queued {
+                vm.queue_mapping(
+                    mapping,
+                    Some(object.clone()),
+                    &at,
+                    placement.system,
+                    object.flags,
+                    replace,
+                    jobs,
+                    &kept,
+                )?;
+            } else {
+                if replace {
+                    // REPLACE drops whatever it covers, so the old translations
+                    // must go before the new ones are written — otherwise a page
+                    // the old mapping owned stays reachable under the new one.
+                    vm.cut_range(va, size)?;
+                    vm.dematerialise(va, size);
+                }
+                vm.insert(mapping, Some(object.clone()), replace)?;
+                if let Err(error) = vm.materialise(&mapping, &at, placement.system, object.flags) {
+                    // Leave neither half-written tables nor a mapping record
+                    // claiming translations that do not exist.
+                    if let Ok(removed) = vm.unmap(va, size) {
+                        vm.retire_range(va, size, removed);
+                    } else {
+                        vm.dematerialise(va, size);
+                    }
+                    return Err(error);
+                }
+                if !kept() {
+                    let removed = vm.unmap(va, size)?;
+                    vm.retire_range(va, size, removed);
+                    return Err(FsError::NotFound);
+                }
             }
             // Jobs that can now reach the buffer wait for its kernel work.
             vm.depend_on(
@@ -2366,20 +2410,23 @@ fn dispatch_inner(
             // to the page (`saddr /= AMDGPU_GPU_PAGE_SIZE`).
             let page = va & !(GPU_PAGE_SIZE - 1);
             let (mapping, removed) = vm.unmap_object(object.as_ref(), page)?;
-            vm.retire_range(mapping.va, mapping.size, removed);
+            vm.clear_freed(jobs, alloc::vec![(mapping.va, mapping.size)], removed);
         }
         uapi::AMDGPU_VA_OP_CLEAR => {
             vm.cut_range(va, size)?;
             let removed = vm.clear(va, size);
-            vm.retire_range(va, size, removed);
+            vm.clear_freed(jobs, alloc::vec![(va, size)], removed);
         }
         _ => unreachable!("operation validated above"),
     }
 
-    // The update is complete: its fence is a signalled one. With DELAY_UPDATE
-    // Linux updates no page table here and gives the syncobj nothing.
-    if let Some(timeline) = timeline.filter(|_| flags & uapi::AMDGPU_VM_DELAY_UPDATE == 0) {
-        let fence = crate::drm::syncobj::stub();
+    // amdgpu_gem_va_update_vm: the fence of the last update, a signalled one
+    // if none is left.
+    if let Some(timeline) = timeline {
+        let fence: TcbArc<dyn crate::drm::syncobj::DmaFence> = match vm.last_update() {
+            Some(update) => update,
+            None => crate::drm::syncobj::stub(),
+        };
         if vm_timeline_point != 0 {
             timeline.add_point(fence, vm_timeline_point);
         } else {
@@ -2428,13 +2475,7 @@ pub fn register_table_heap(card: u32, heap: TableHeap) {
         heaps.retain(|(c, _)| *c != card);
         heaps.push((card, heap.clone()));
     }
-    let spaces: Vec<_> = VMS
-        .lock()
-        .iter()
-        .filter_map(|vm| vm.upgrade())
-        .filter(|vm| vm.card == Some(card))
-        .collect();
-    for space in spaces {
+    for space in live_spaces(Some(card)) {
         if let Err(error) = space.place_tables(&heap) {
             use core::fmt::Write;
             let _ = writeln!(
@@ -2649,7 +2690,7 @@ impl PageTable {
     /// # Safety
     /// `index` must be within the table's entry count.
     unsafe fn write_copy(&self, index: u64, value: u64, walked: bool) {
-        use core::sync::atomic::{compiler_fence, fence, Ordering};
+        use narf_arch::barrier::{dma_mb, dma_wmb};
         // SAFETY: physical memory is kernel-mapped at a fixed offset, and the
         // caller bounds `index` against the allocation.
         let entry = unsafe {
@@ -2666,7 +2707,7 @@ impl PageTable {
         // path does. On RX 6750 XT the GC walker read a fresh PTB's invalid
         // pattern after the CPU had written a valid PTE (CPG read fault,
         // PERMISSION_FAULTS valid|read, walk valid in RAM).
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         #[cfg(target_arch = "x86_64")]
         if narf_arch::x86_64::cache::caps().clflush {
             // SAFETY: `entry` is inside this table's direct-mapped frames.
@@ -2677,8 +2718,7 @@ impl PageTable {
         unsafe {
             narf_arch::aarch64::cache::clean_inval_to_poc(entry as usize, 8);
         }
-        fence(Ordering::SeqCst);
-        compiler_fence(Ordering::SeqCst);
+        dma_mb();
     }
 
     /// Read entry `index` from the CPU's copy.
@@ -2760,11 +2800,12 @@ impl VmInner {
     /// rewritten to its children's VRAM addresses; a VRAM tree is rewritten
     /// from the CPU's copy. Then commit and bump the TLB sequence.
     fn place_tables(&self, heap: &TableHeap) -> Result<(), FsError> {
+        let queued = self.place_queued(heap);
         let mut root = self.root.lock();
         let Some(node) = root.as_mut() else {
-            return Ok(());
+            return queued;
         };
-        let result = Self::place_node(node, heap);
+        let result = queued.and(Self::place_node(node, heap));
         commit(heap);
         drop(root);
         self.tlb_seq
@@ -2895,7 +2936,7 @@ impl FaultVa {
 /// `va` (hole-stripped); `None` when no live space holds the PASID.
 /// Spaces that never allocated a PASID match nothing, PASID 0 included.
 pub fn describe_fault(pasid: crate::amdgpu_vmid::Pasid, va: u64) -> Option<FaultVa> {
-    let spaces: Vec<_> = VMS.lock().iter().filter_map(|vm| vm.upgrade()).collect();
+    let spaces = live_spaces(None);
     let space = spaces.into_iter().find(|vm| {
         vm.pasid
             .lock()

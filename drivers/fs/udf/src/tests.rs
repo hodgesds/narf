@@ -37,6 +37,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -1001,7 +1002,8 @@ fn build_udf_dated_image() -> Vec<u8> {
 
 fn mount_udf(
     img: Vec<u8>,
-) -> Option<alloc::sync::Arc<crate::volume::UdfVolume<narf_block::ram::RamBlockDevice>>> {
+) -> Option<narf_lib::tcb_arena::TcbArc<crate::volume::UdfVolume<narf_block::ram::RamBlockDevice>>>
+{
     use narf_block::ram::RamBlockDevice;
     use narf_lib::id::DomainId;
     let device = RamBlockDevice::from_image(SECTOR_SIZE as u32, img);
@@ -1128,7 +1130,7 @@ fn mount_udf_with_root(
     stream: &[u8],
     information_length: u64,
     extents: &[(u32, u32)],
-) -> Option<alloc::sync::Arc<dyn narf_filesystem::DirOps>> {
+) -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
     use narf_filesystem::FsInstance;
 
     const ROOT_FE: usize = 258 * SECTOR_SIZE;

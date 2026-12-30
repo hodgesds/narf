@@ -661,3 +661,35 @@ fn smoke_crypto_simd_ones_complement_sum() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("crypto", smoke_crypto_simd_ones_complement_sum);
+
+/// The first to ask for a template makes the instance that everybody uses
+/// after it. A driver asks in its own domain; then a system call computes with
+/// the instance (RFC 2202, HMAC-MD5 test case 1).
+fn smoke_crypto_template_of_another_domain() -> TestResult {
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+    const DRIVER: &str = "hmac(md5-generic)";
+    unregister(DRIVER);
+    {
+        let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_2);
+        if alloc_hash_driver(DRIVER).is_err() {
+            return TestResult::Fail("the template was not instantiated");
+        }
+    }
+    let _task = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let Ok(mut tfm) = alloc_hash_driver(DRIVER) else {
+        return TestResult::Fail("the instance is not there");
+    };
+    if !narf_memory::is_shared(tfm.info().driver.as_str()) {
+        return TestResult::Fail("the instance's name is the driver's own memory");
+    }
+    kt_assert_eq!(tfm.setkey(&[0x0b; 16]), Ok(()));
+    let expected = [
+        0x92, 0x94, 0x72, 0x7a, 0x36, 0x38, 0xbb, 0x1c, 0x13, 0xf4, 0x8e, 0xf8, 0x15, 0x8b, 0xfc,
+        0x9d,
+    ];
+    let mac = tfm.digest_sync(b"Hi There");
+    kt_assert!(mac.is_ok_and(|mac| mac == expected));
+    TestResult::Pass
+}
+kernel_test_in!("crypto", smoke_crypto_template_of_another_domain);

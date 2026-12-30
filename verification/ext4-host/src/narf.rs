@@ -8,7 +8,7 @@
 //! write goes through the `narf.disks` guard, as on a boot) and mounted with
 //! the named `ext4` constructor the root path and fstab mounts use.
 
-use std::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::disk_policy::{self, DiskPolicy};
 use narf_block::BlockDeviceSync;
@@ -28,16 +28,16 @@ fn register_fstypes() {
 
 /// Mount `dev` read-write under `narf.disks=all` (every disk writable): a
 /// fresh boot's registry, then the named `ext4` constructor.
-pub fn mount(dev: Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, String> {
+pub fn mount(dev: TcbArc<dyn BlockDeviceSync>) -> Result<TcbArc<dyn FsInstance>, String> {
     mount_with(dev, "", false)
 }
 
 /// [`mount`] with mount `options` and `MS_RDONLY`.
 pub fn mount_with(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     options: &str,
     read_only: bool,
-) -> Result<Arc<dyn FsInstance>, String> {
+) -> Result<TcbArc<dyn FsInstance>, String> {
     register_fstypes();
     narf_block::registry::__reset_for_test();
     narf_drivers_fs_ext2::registry::__reset_for_test();
@@ -70,7 +70,7 @@ pub fn mount_with(
 }
 
 /// The directory at absolute `path`.
-pub async fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError> {
+pub async fn dir_at(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
     let mut dir = root.clone();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         dir = dir.lookup_dir_async(part).await?;
@@ -78,7 +78,7 @@ pub async fn dir_at(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps
     Ok(dir)
 }
 
-pub async fn read_all(f: &Arc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
+pub async fn read_all(f: &TcbArc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
     let mut out = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -91,10 +91,10 @@ pub async fn read_all(f: &Arc<dyn FileOps>) -> Result<Vec<u8>, FsError> {
 }
 
 /// Everything NARF sees under the root, `lost+found` aside.
-pub fn walk(root: &Arc<dyn DirOps>) -> Result<Model, String> {
+pub fn walk(root: &TcbArc<dyn DirOps>) -> Result<Model, String> {
     block_on(async {
         let mut m = Model::default();
-        let mut stack: Vec<(String, Arc<dyn DirOps>)> = vec![("/".into(), root.clone())];
+        let mut stack: Vec<(String, TcbArc<dyn DirOps>)> = vec![("/".into(), root.clone())];
         while let Some((path, dir)) = stack.pop() {
             let entries = dir
                 .enumerate_async(0, usize::MAX)
@@ -149,9 +149,9 @@ pub fn image_uuid(image: &std::path::Path) -> [u8; 16] {
 /// partition with its filesystem UUID, designate it as the root, then mount
 /// it through the named `ext4` constructor with a read-write request.
 pub fn mount_root_rw(
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     uuid: &[u8; 16],
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     register_fstypes();
     narf_block::registry::__reset_for_test();
     narf_drivers_fs_ext2::registry::__reset_for_test();

@@ -344,7 +344,7 @@ fn smoke_vblk_mq_scatter_gather_split_qemu() -> TestResult {
         let mut frames = Vec::new();
         for _ in 0..n {
             let b = alloc_coherent(4096, DomainId::DRIVER_1).ok()?;
-            frames.push(narf_memory::PhysAddr::new(b.dma_addr().raw()));
+            frames.push(b.phys_addr());
             keep.push(b);
         }
         let list = narf_io::sg::PageList::new(frames, n * 4096, DomainId::DRIVER_1).ok()?;

@@ -2,9 +2,9 @@
 
 Cross-domain shared allocations in `net/` moved to the TCB arena
 (`narf_lib::tcb_arena`: `TcbVec`/`TcbDeque`/`TcbBox`/`TcbArc`/`TcbString`),
-plus a new arena-backed sorted map, `crate::tcb_map::TcbMap` (sorted
-`TcbVec<(K, V)>`; binary-search lookup, O(n) insert/remove — a deliberate
-trade for registry/control tables, including the TCP connection shards).
+plus the tables of `narf_lib::tcb_map` (`TcbMap`, `TcbSet`, `TcbChunks`,
+`TcbQueue`), which lie in blocks: programs decide how many rows they have, and
+they grow with a spinlock held (lib spec §3.20).
 
 ## Migrated
 
@@ -16,9 +16,9 @@ trade for registry/control tables, including the TCP connection shards).
 - `IFACES` registry entries and inners (`hw_addrs`, `vlan_vids`,
   `mqprio`/`_memory` as `TcbBox`, `control`/`tx_pools` as `TcbArc`,
   reserved/retired names and RX-handler names as `TcbString`).
-- TxQueue/qdisc: pfifo-fast bands and requeue list as `TcbDeque`,
-  fq/fq_codel/tbf flow queues as `TcbDeque`, `OUTPUT_QUEUES` list as
-  `TcbVec`, softnet/cpumap/rps/ipvlan/macvlan backlogs as `TcbDeque`.
+- TxQueue/qdisc: pfifo-fast bands and requeue list as `TcbQueue`,
+  fq/fq_codel/tbf flow queues as `TcbQueue`, `OUTPUT_QUEUES` list as
+  `TcbChunks`, softnet/cpumap/rps/ipvlan/macvlan backlogs as `TcbDeque`.
 - ARP caches (outer list, per-iface entry map, neighbour pending
   queues/maps), bridge FDB/MDB maps and `TcbArc` payloads, vxlan FDB.
 - Netdev/family `Arc` payloads that are net-internal and sized:
@@ -34,15 +34,15 @@ trade for registry/control tables, including the TCP connection shards).
 ## Leftovers, with reasons
 
 - `Arc<TxQueue>`: public driver trait (`TxBackpressure::tx_queue`)
-  returns it and construction uses `Arc::new_cyclic`; `TcbArc` has no
-  cyclic constructor and the type cannot change without editing
+  returns it, and the type cannot change without editing
   outside `net/`. The queue *contents* (bands, lists) are arena-backed.
 - Raw-refcount `Arc`s (timer/work reconstruction via
-  `Arc::from_raw`/`into_raw`/`increment_strong_count`): `Arc<BondDev>`,
-  wireguard `Arc<Peer>`, TCP owner/neighbour-timer `Arc`s, VLAN
-  GARP/MRP applicants, watchdog, skmsg psock. `TcbArc` has no raw API.
+  `Arc::from_raw`/`into_raw`/`increment_strong_count`): wireguard
+  `Arc<Peer>`, TCP owner/neighbour-timer `Arc`s, VLAN GARP/MRP
+  applicants, watchdog, skmsg psock. `TcbArc` has the raw API now, and
+  `BondDev` uses it; these are shared with owners outside a registry.
   Their registry buffers are arena-backed.
-- Dyn/unsized payloads (`TcbArc`/`TcbBox` are sized-only):
+- Dyn/unsized payloads, which still are plain `Arc`/`Box`:
   `Arc<dyn TxBackpressure/OpenStopTarget/DeviceControl/CanDevice/
   MacsecOffload/RxFlowSteer>`, `Box<dyn Interface>`, neighbour
   `Box<dyn FnOnce>` continuations, `Arc<str>` interface names.
@@ -51,7 +51,7 @@ trade for registry/control tables, including the TCP connection shards).
 - `String` map keys in several `TcbMap`s: `TcbString` has no
   `Ord`/`Borrow<str>`, so it cannot key a map yet; key bytes remain a
   caller-domain allocation. Values/buffers are arena-backed.
-- Inner frame bytes: outer queues are arena-backed `TcbVec<Vec<u8>>` /
+- Inner frame bytes: outer queues are arena-backed `TcbQueue<Vec<u8>>` /
   `TcbDeque<Vec<u8>>`; the per-frame `Vec<u8>` payloads stay ordinary
   (packet buffers handed across the stack; same for capture rings).
 - `Arc<RxCounters>`: built from a boxed ~64 KiB counter bank; no

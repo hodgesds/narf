@@ -61,6 +61,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use narf_driver_macros::barrier::dma_wmb;
 use narf_driver_runtime::Lock as IrqSafeSpinLock;
 use narf_lib::sync::IrqSafeSpinLockGuard;
 
@@ -91,6 +92,7 @@ use crate::hw::{
 };
 use crate::macsec::AqMacsecCfg;
 use crate::netdev::{AqNdev, AqNdevCfg};
+use crate::os::narf_lib::tcb_arena::TcbArc;
 use crate::pci::{AqBoardRevision, AqPciDev};
 use crate::ptp::{AqPtp, AqPtpState};
 use crate::ring::AqRxFrame;
@@ -135,8 +137,9 @@ pub struct AqNicInner {
     pub port: u8,
     pub link_status: AqHwLinkStatus,
     pub mc_list: AqMcList,
-    /// `active_vlans[BITS_TO_LONGS(VLAN_N_VID)]`.
-    pub active_vlans: [u64; 64],
+    /// `active_vlans[BITS_TO_LONGS(VLAN_N_VID)]`. In a box, so that a probe
+    /// does not carry it on its stack.
+    pub active_vlans: Box<[u64; 64]>,
     pub msix_entry_mask: u32,
     pub irqvecs: u32,
     pub msg_enable: u32,
@@ -306,25 +309,10 @@ pub struct AqNic {
     /// The admin worker task is scheduled or running.
     pub(crate) admin_busy: core::sync::atomic::AtomicBool,
     /// `rtnl_lock` for this device's control paths ([`AqNic::rtnl_lock`]).
-    rtnl: core::sync::atomic::AtomicBool,
+    rtnl: narf_scheduler::device_lock::SleepingLock<()>,
     /// `aq_pci_remove` ran (or probe failed): the controller-table slot
     /// stays, but the function is no longer bound.
     pub(crate) removed: core::sync::atomic::AtomicBool,
-}
-
-/// [`AqNic::rtnl_lock`]'s guard.
-pub struct RtnlGuard<'a>(&'a core::sync::atomic::AtomicBool);
-
-impl core::fmt::Debug for RtnlGuard<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("RtnlGuard").finish_non_exhaustive()
-    }
-}
-
-impl Drop for RtnlGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
 }
 
 // SAFETY: every mutable field is an atomic or lives behind an IRQ-safe
@@ -456,7 +444,7 @@ impl AqNicInner {
             port: 0,
             link_status: AqHwLinkStatus::default(),
             mc_list: AqMcList::default(),
-            active_vlans: [0; 64],
+            active_vlans: Box::new([0; 64]),
             msix_entry_mask: 0,
             irqvecs,
             msg_enable: 0,
@@ -1246,7 +1234,7 @@ impl AqNic {
             admin_up: core::sync::atomic::AtomicBool::new(false),
             admin_pending: core::sync::atomic::AtomicBool::new(false),
             admin_busy: core::sync::atomic::AtomicBool::new(false),
-            rtnl: core::sync::atomic::AtomicBool::new(false),
+            rtnl: narf_scheduler::device_lock::SleepingLock::new(()),
             removed: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -1256,35 +1244,18 @@ impl AqNic {
     /// Linux runs `ndo_open` / `ndo_stop`, `ndo_setup_tc`,
     /// `aq_suspend_common` / `atl_resume_common` and `aq_nic_shutdown`
     /// under rtnl. Held across hardware bring-up (never across an
-    /// `.await`); a waiter runs the sleep pumps. The NIC lock nests
-    /// inside it.
-    pub fn rtnl_lock(&self) -> RtnlGuard<'_> {
-        while self
-            .rtnl
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            narf_scheduler::sleep_pumps::run();
-            core::hint::spin_loop();
-        }
-        RtnlGuard(&self.rtnl)
+    /// `.await`). The NIC lock nests inside it.
+    pub fn rtnl_lock(&self) -> narf_scheduler::device_lock::SleepingGuard<'_, ()> {
+        self.rtnl.lock()
     }
 
     /// [`AqNic::rtnl_lock`], giving up after `ms` (the PM callbacks: a
     /// lock holder parked by the suspend fan-out must not hang it).
-    pub fn rtnl_lock_timeout(&self, ms: u64) -> Option<RtnlGuard<'_>> {
-        let try_lock = || {
-            self.rtnl
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        };
-        if try_lock()
-            || narf_scheduler::responsive_spin_until(try_lock, narf_time::Deadline::after_ms(ms))
-        {
-            Some(RtnlGuard(&self.rtnl))
-        } else {
-            None
-        }
+    pub fn rtnl_lock_timeout(
+        &self,
+        ms: u64,
+    ) -> Option<narf_scheduler::device_lock::SleepingGuard<'_, ()>> {
+        self.rtnl.lock_until(narf_time::Deadline::after_ms(ms))
     }
 
     /// Whether timer / admin work runs as tasks (off for fixtures).
@@ -1349,7 +1320,7 @@ impl AqNic {
     /// `aq_nic_ndev_register`: prepare the hardware, MACsec init, the
     /// permanent MAC (random when invalid), allocate `cfg.vecs`
     /// vectors, carrier off + TX disabled, `register_netdev`.
-    pub fn aq_nic_ndev_register(self: &Arc<Self>) -> AqResult {
+    pub fn aq_nic_ndev_register(self: &TcbArc<Self>) -> AqResult {
         if let Err(e) = self.aq_nic_ndev_prepare() {
             crate::macsec::aq_macsec_free(&mut self.lock());
             return Err(e);
@@ -1409,7 +1380,7 @@ impl AqNic {
     /// bad-PTP quirk), per-vector ring alloc + init, PTP init, carrier
     /// off. (The PTP state keeps a handle on the NIC — Linux's
     /// `container_of` from the PHC and the poll work — hence `Arc`.)
-    pub fn aq_nic_init(self: &Arc<Self>) -> AqResult {
+    pub fn aq_nic_init(self: &TcbArc<Self>) -> AqResult {
         {
             let mut g = self.lock();
             g.power_state = AQ_HW_POWER_STATE_D0;
@@ -1461,7 +1432,7 @@ impl AqNic {
                 let irqvecs = g.irqvecs;
                 // `irqvecs > AQ_HW_PTP_IRQS ? irqvecs - AQ_HW_PTP_IRQS : 0`
                 let ptp_isr_vec = irqvecs.saturating_sub(AQ_HW_PTP_IRQS);
-                crate::ptp::aq_ptp_init(&mut g, ptp_isr_vec, Arc::downgrade(self))?;
+                crate::ptp::aq_ptp_init(&mut g, ptp_isr_vec, TcbArc::downgrade(self))?;
                 crate::ptp::aq_ptp_ring_alloc(&mut g)?;
                 crate::ptp::aq_ptp_ring_init(&mut g)?;
             }
@@ -1476,7 +1447,7 @@ impl AqNic {
     /// (first pass immediately); then either the polling timer or the
     /// per-vector IRQs (+ PTP and link IRQs, `hw_irq_enable`); real TX/RX
     /// queue counts per TC; TX queues on.
-    pub fn aq_nic_start(self: &Arc<Self>) -> AqResult {
+    pub fn aq_nic_start(self: &TcbArc<Self>) -> AqResult {
         let (is_polling, link_irq_vec, aq_vecs, tcs) = {
             let mut g = self.lock();
             let ops = g.aq_hw_ops;
@@ -1662,7 +1633,7 @@ impl AqNic {
 
     // ── service timer / task ────────────────────────────────────────
 
-    fn service_timer_start(self: &Arc<Self>) {
+    fn service_timer_start(self: &TcbArc<Self>) {
         let gen = self.service_gen.fetch_add(1, Ordering::AcqRel) + 1;
         if !self.timers.load(Ordering::Acquire) {
             return;
@@ -1679,7 +1650,7 @@ impl AqNic {
     /// timer was deleted, the device was surprise-unplugged, or a
     /// watchdog reset restarted the device (which arms a fresh
     /// service generation).
-    pub fn aq_nic_service_task(self: &Arc<Self>, gen: u32) -> bool {
+    pub fn aq_nic_service_task(self: &TcbArc<Self>, gen: u32) -> bool {
         let (ev, unplugged, schedule, warned, reset) = {
             let mut g = self.lock();
             if self.service_gen.load(Ordering::Acquire) != gen {
@@ -1791,7 +1762,7 @@ impl AqNic {
 
     // ── polling timer ───────────────────────────────────────────────
 
-    fn polling_timer_start(self: &Arc<Self>) {
+    fn polling_timer_start(self: &TcbArc<Self>) {
         let gen = self.poll_gen.fetch_add(1, Ordering::AcqRel) + 1;
         if !self.timers.load(Ordering::Acquire) {
             return;
@@ -1827,7 +1798,7 @@ impl AqNic {
     /// Start the poll task of every enabled NAPI instance — the vectors'
     /// and the PTP one ([`crate::vec::aq_napi_poll_task`]). Fixtures without
     /// tasks poll by hand.
-    fn aq_napi_start(self: &Arc<Self>) {
+    fn aq_napi_start(self: &TcbArc<Self>) {
         if !self.tasks_enabled() {
             return;
         }
@@ -2305,7 +2276,7 @@ impl AqNic {
     /// vectors (reallocating when the count changed; a failure returns
     /// with the device closed) and `dev_open` it again.
     pub fn aq_nic_setup_tc_mqprio(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         tcs: u32,
         prio_tc_map: Option<[u8; 8]>,
     ) -> AqResult {
@@ -2386,7 +2357,7 @@ impl AqNic {
 
 /// `aq_nic_service_timer_cb` + `aq_nic_service_task`: run now, then
 /// every `AQ_CFG_SERVICE_TIMER_INTERVAL` until stopped.
-async fn aq_nic_service_timer(nic: Arc<AqNic>, gen: u32) {
+async fn aq_nic_service_timer(nic: TcbArc<AqNic>, gen: u32) {
     loop {
         if !nic.aq_nic_service_task(gen) {
             return;
@@ -2397,7 +2368,7 @@ async fn aq_nic_service_timer(nic: Arc<AqNic>, gen: u32) {
 
 /// `polling_timer`: armed `AQ_CFG_POLLING_TIMER_INTERVAL` after start,
 /// then `aq_nic_polling_timer_cb` + re-arm every interval until stopped.
-async fn aq_nic_polling_timer(nic: Arc<AqNic>, gen: u32) {
+async fn aq_nic_polling_timer(nic: TcbArc<AqNic>, gen: u32) {
     loop {
         narf_time::sleep_ms(u64::from(crate::hw::AQ_CFG_POLLING_TIMER_INTERVAL)).await;
         if !nic.aq_nic_polling_timer_cb(gen).await {
@@ -2489,7 +2460,7 @@ pub fn aq_tx_chunks(len: usize) -> u32 {
 #[derive(Debug)]
 pub enum AqSkb<'a> {
     Lent(&'a [u8]),
-    Owned(narf_lib::tcb_arena::TcbBox<narf_net::Frame>),
+    Owned(crate::os::narf_lib::tcb_arena::TcbBox<narf_net::Frame>),
 }
 
 impl AqSkb<'_> {
@@ -2557,7 +2528,7 @@ fn aq_tx_copy(
     unsafe {
         core::ptr::copy_nonoverlapping(frame.as_ptr(), buf.cpu_mut_ptr::<u8>(), frame.len());
     }
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     Some(buf)
 }
 

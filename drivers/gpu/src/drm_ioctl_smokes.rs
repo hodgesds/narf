@@ -61,6 +61,7 @@ use crate::drm_uapi::{
 };
 use alloc::format;
 use alloc::string::String;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Setup helpers ──────────────────────────────────────────────────────
 
@@ -512,6 +513,55 @@ fn smoke_drm_ioctl_getresources_populates_crtc_ids() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/drm_ioctl",
     smoke_drm_ioctl_getresources_populates_crtc_ids
+);
+
+/// `drm_mode_getresources` walks `file_priv->fbs`: each open sees the
+/// framebuffers that it made, however many others have.
+fn smoke_drm_ioctl_getresources_lists_the_opens_framebuffers() -> TestResult {
+    const OTHERS: usize = 1000;
+    let idx = register_test_card();
+    let Some(state) = crate::drm_registry::mode_state(idx) else {
+        return TestResult::Fail("the test card has no mode state");
+    };
+    let mut ours = vec![];
+    for n in 0..OTHERS + 3 {
+        let mut card = state.lock();
+        let Ok(handle) = card.gem.alloc(0xBEEF_0000, 4096) else {
+            return TestResult::Fail("no GEM handle");
+        };
+        let Ok(id) = card.addfb2(32, 32, 0x3432_5258, 128, handle) else {
+            return TestResult::Fail("no framebuffer");
+        };
+        // Three in the middle are this open's.
+        let mine = (OTHERS / 2..OTHERS / 2 + 3).contains(&n);
+        if let Some(fb) = card.framebuffers.iter_mut().find(|fb| fb.id == id) {
+            fb.creator = Some(match mine {
+                true => SMOKE_MASTER_ID,
+                false => SMOKE_MASTER_ID + 1,
+            });
+        }
+        if mine {
+            ours.push(id);
+        }
+    }
+    let mut ids = [0u32; 8];
+    let mut req = DrmModeCardResUapi {
+        fb_id_ptr: ids.as_mut_ptr() as u64,
+        count_fbs: ids.len() as u32,
+        ..Default::default()
+    };
+    let arg = &mut req as *mut _ as usize;
+    if dispatch_card(idx, DRM_IOCTL_MODE_GETRESOURCES, arg, /*render*/ false).is_err() {
+        return TestResult::Fail("GETRESOURCES returned error");
+    }
+    if req.count_fbs != 3 || ids[..3] != ours[..] || ids[3..] != [0; 5] {
+        return TestResult::Fail("GETRESOURCES does not list this open's framebuffers");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_ioctl_getresources_lists_the_opens_framebuffers
 );
 
 // ── SET_CLIENT_CAP(ATOMIC) on a native-atomic card ─────────────────────
@@ -2273,7 +2323,7 @@ fn smoke_fileops_ioctl_default_returns_unsupported() -> TestResult {
             }
         }
     }
-    let f: alloc::sync::Arc<dyn FileOps> = alloc::sync::Arc::new(PlainFile);
+    let f: TcbArc<dyn FileOps> = TcbArc::new(PlainFile);
     match f.ioctl(DRM_IOCTL_VERSION, 0) {
         Err(FsError::Unsupported) => TestResult::Pass,
         _ => TestResult::Fail("default FileOps::ioctl should return Unsupported"),
@@ -2751,6 +2801,7 @@ fn smoke_drm_map_dumb_resolves_to_phys() -> TestResult {
             mmap_offset,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         card.grant_dumb_handle(SMOKE_MASTER_ID, handle);
         crate::drm_registry::register_drm_card_with_state(
@@ -2815,6 +2866,7 @@ fn smoke_drm_prime_export_aliases_dumb_frames() -> TestResult {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         card.grant_dumb_handle(SMOKE_MASTER_ID, handle);
         crate::drm_registry::register_drm_card_with_state(
@@ -3156,6 +3208,43 @@ kernel_test_in!(
     smoke_drm_dumb_handles_belong_to_their_open
 );
 
+/// The page of a dumb buffer counts in `vm_committed_as` until it goes, as one of the
+/// shmem file that the buffer is with the drivers for virtual machines.
+fn smoke_drm_dumb_buffer_counts_as_committed() -> TestResult {
+    use narf_memory::commit::memory_committed;
+    let idx = register_test_card_unmastered();
+    let result = (|| {
+        let Some(file) = crate::drm_devfs_bridge::DriCardFile::new(idx) else {
+            return TestResult::Fail("card did not open");
+        };
+        let before = memory_committed();
+        let Ok(handle) = create_dumb_page(&file) else {
+            return TestResult::Fail("CREATE_DUMB");
+        };
+        if memory_committed() != before + 1 {
+            return TestResult::Fail("the page of a dumb buffer does not count");
+        }
+        // The framebuffer keeps the page, and the last one to go gives it back.
+        if addfb_dumb_page(&file, handle) != Ok(0)
+            || close_dumb(&file, handle, true) != Ok(0)
+            || memory_committed() != before + 1
+        {
+            return TestResult::Fail("a page that is still there does not count");
+        }
+        drop(file);
+        if memory_committed() != before {
+            return TestResult::Fail("the page of a buffer that went counts");
+        }
+        TestResult::Pass
+    })();
+    crate::drm_registry::unplug(idx);
+    result
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_dumb_buffer_counts_as_committed
+);
+
 /// CREATE_DUMB, MAP_DUMB and DESTROY_DUMB are not DRM_RENDER_ALLOW: a render
 /// node answers EACCES for each, and makes and drops nothing. A size that 32
 /// bits do not hold is EINVAL on a primary node.
@@ -3351,6 +3440,7 @@ fn smoke_drm_dumb_backing_survives_gem_close_while_fb_held() -> TestResult {
         mmap_offset: (handle as u64) << 12,
         refcount: 1,
         dma_buf: Default::default(),
+        commit: Default::default(),
     });
     // ADDFB2 takes a reference (refcount 1 -> 2). XR24 = 0x34325258.
     let fb = card.addfb2(64, 64, 0x3432_5258, 256, handle).unwrap();
@@ -3403,6 +3493,7 @@ fn smoke_drm_setcrtc_with_fb_succeeds() -> TestResult {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         // Register a framebuffer backed by this handle.
         let fb_id = card
@@ -3422,7 +3513,8 @@ fn smoke_drm_setcrtc_with_fb_succeeds() -> TestResult {
     let fb_id = {
         let ms = crate::drm_registry::mode_state(idx).unwrap();
         let card = ms.lock();
-        card.framebuffers.first().map(|f| f.id).unwrap_or(0)
+        let first = card.framebuffers.iter().next().map(|f| f.id);
+        first.unwrap_or(0)
     };
     if fb_id == 0 {
         return TestResult::Fail("no framebuffer registered");
@@ -3880,18 +3972,18 @@ impl narf_filesystem::DrmFence for PendingTestFence {
 /// fd 7 is a sync_file holding `import`; exports are captured.
 struct DmaBufCtx {
     bytes: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<u8>>,
-    import: Arc<dyn narf_filesystem::DrmFence>,
+    import: TcbArc<dyn narf_filesystem::DrmFence>,
     exported: narf_lib::sync::SharedRegistryLock<
-        Option<alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>>,
+        Option<alloc::vec::Vec<TcbArc<dyn narf_filesystem::DrmFence>>>,
     >,
 }
 
 impl DmaBufCtx {
-    fn new(import: Arc<dyn narf_filesystem::DrmFence>) -> Self {
+    fn new(import: TcbArc<dyn narf_filesystem::DrmFence>) -> Self {
         Self::with_len(64, import)
     }
 
-    fn with_len(len: usize, import: Arc<dyn narf_filesystem::DrmFence>) -> Self {
+    fn with_len(len: usize, import: TcbArc<dyn narf_filesystem::DrmFence>) -> Self {
         Self {
             bytes: narf_lib::sync::SharedRegistryLock::new(vec![0u8; len]),
             import,
@@ -3910,12 +4002,14 @@ impl DmaBufCtx {
 
 impl narf_filesystem::IoctlContext for DmaBufCtx {
     fn read(&self, a: u64, b: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let data = self.bytes.lock();
         let a = a as usize;
         b.copy_from_slice(data.get(a..a + b.len()).ok_or(FsError::BadAddress)?);
         Ok(())
     }
     fn write(&self, a: u64, b: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mut data = self.bytes.lock();
         let a = a as usize;
         data.get_mut(a..a + b.len())
@@ -3929,12 +4023,12 @@ impl narf_filesystem::IoctlContext for DmaBufCtx {
     fn sync_file_fences(
         &self,
         fd: i32,
-    ) -> Option<alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>> {
+    ) -> Option<alloc::vec::Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
         (fd == 7).then(|| vec![self.import.clone()])
     }
     fn install_sync_file(
         &self,
-        fences: alloc::vec::Vec<Arc<dyn narf_filesystem::DrmFence>>,
+        fences: alloc::vec::Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         report(5).map_err(narf_filesystem::InstallFdError::Report)?;
@@ -3947,7 +4041,7 @@ const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: u32 = 0xc008_6202;
 const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u32 = 0x4008_6203;
 
 fn dma_buf_ioctl(
-    file: &Arc<dyn FileOps>,
+    file: &TcbArc<dyn FileOps>,
     ctx: &DmaBufCtx,
     cmd: u32,
     flags: u32,
@@ -3967,10 +4061,10 @@ fn dma_buf_ioctl(
 /// IMPORT through one export and EXPORT through another must meet on the
 /// shared reservation; an unknown dma-buf ioctl is ENOTTY.
 fn check_shared_reservation(
-    first: &Arc<dyn FileOps>,
-    second: &Arc<dyn FileOps>,
+    first: &TcbArc<dyn FileOps>,
+    second: &TcbArc<dyn FileOps>,
 ) -> Result<(), &'static str> {
-    let fence: Arc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x77));
+    let fence: TcbArc<dyn narf_filesystem::DrmFence> = TcbArc::new(PendingTestFence(0x77));
     let ctx = DmaBufCtx::new(fence.clone());
     if dma_buf_ioctl(first, &ctx, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 2, 7) != Some(0) {
         return Err("IMPORT_SYNC_FILE(WRITE) on the PRIME dma-buf failed");
@@ -3982,7 +4076,7 @@ fn check_shared_reservation(
         return Err("EXPORT_SYNC_FILE did not report the installed fd");
     }
     let exported = ctx.exported.lock().take().unwrap_or_default();
-    if exported.len() != 1 || !Arc::ptr_eq(&exported[0], &fence) {
+    if exported.len() != 1 || !TcbArc::ptr_eq(&exported[0], &fence) {
         return Err("the second export did not see the fence imported through the first");
     }
     if dma_buf_ioctl(first, &ctx, 0x4008_6204, 0, 0) != Some((-25i64) as u64) {
@@ -4006,6 +4100,7 @@ fn smoke_drm_prime_dumb_exports_share_dma_resv() -> TestResult {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         card.grant_dumb_handle(SMOKE_MASTER_ID, handle);
         crate::drm_registry::register_drm_card_with_state(
@@ -4041,7 +4136,7 @@ fn smoke_drm_virtgpu_prime_exports_share_dma_resv() -> TestResult {
     if let Err(message) = check_shared_reservation(&first, &second) {
         return TestResult::Fail(message);
     }
-    let gpu_write: Arc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0x99));
+    let gpu_write: TcbArc<dyn narf_filesystem::DrmFence> = TcbArc::new(PendingTestFence(0x99));
     resource.dma_buf.resv.add_fence(
         gpu_write.clone(),
         narf_filesystem::dma_buf::DmaResvUsage::Write,
@@ -4051,7 +4146,10 @@ fn smoke_drm_virtgpu_prime_exports_share_dma_resv() -> TestResult {
         return TestResult::Fail("EXPORT_SYNC_FILE after a GPU write failed");
     }
     let exported = ctx.exported.lock().take().unwrap_or_default();
-    if !exported.iter().any(|fence| Arc::ptr_eq(fence, &gpu_write)) {
+    if !exported
+        .iter()
+        .any(|fence| TcbArc::ptr_eq(fence, &gpu_write))
+    {
         return TestResult::Fail("EXPORT_SYNC_FILE(READ) missed the resource's GPU write fence");
     }
     TestResult::Pass
@@ -4067,7 +4165,7 @@ kernel_test_in!(
 fn smoke_drm_virtgpu_scanout_waits_for_pending_write() -> TestResult {
     let resource = crate::drm_ioctl_bridge::test_virtgpu_resource(0x46, 4096);
     resource.dma_buf.resv.add_fence(
-        Arc::new(PendingTestFence(0xa0)),
+        TcbArc::new(PendingTestFence(0xa0)),
         narf_filesystem::dma_buf::DmaResvUsage::Write,
     );
     match crate::drm_ioctl_bridge::wait_virgl_scanout_writes(&resource) {
@@ -4116,7 +4214,7 @@ fn write_atomic_in_fence(ctx: &DmaBufCtx, flags: u32, fd: i32) {
 /// pending fences hit the bounded kernel-only fallback; TEST_ONLY validates but
 /// does not consume the fence.
 fn smoke_drm_atomic_in_fence_validation_and_wait() -> TestResult {
-    let pending: Arc<dyn narf_filesystem::DrmFence> = Arc::new(PendingTestFence(0xa1));
+    let pending: TcbArc<dyn narf_filesystem::DrmFence> = TcbArc::new(PendingTestFence(0xa1));
     let ctx = DmaBufCtx::with_len(128, pending);
 
     write_atomic_in_fence(&ctx, 0, 7);
@@ -4356,6 +4454,7 @@ fn smoke_drm_native_planes_refuse_what_scanout_cannot_show() -> TestResult {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         handle
     };
@@ -4566,6 +4665,7 @@ fn smoke_drm_navi48_plane_formats_end_to_end() -> TestResult {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         handle
     };
@@ -5176,7 +5276,7 @@ fn smoke_drm_navi48_dumb_buffers_scan_out_of_vram() -> TestResult {
         || handle == a.handle
         || !gem
             .object(handle)
-            .is_some_and(|o| narf_lib::tcb_arena::TcbArc::ptr_eq(&o, &object_a))
+            .is_some_and(|o| TcbArc::ptr_eq(&o, &object_a))
         || u32::from_le_bytes(arg[4..8].try_into().unwrap()) != 200
         || u32::from_le_bytes(arg[36..40].try_into().unwrap()) != 1024
     {
@@ -5475,6 +5575,7 @@ fn smoke_drm_ioctl_native_overlay_planes() -> TestResult {
                 mmap_offset: (handle as u64) << 12,
                 refcount: 1,
                 dma_buf: Default::default(),
+                commit: Default::default(),
             });
             card.addfb2(w, h, format, w * 4, handle).unwrap()
         };
@@ -5505,6 +5606,7 @@ fn smoke_drm_ioctl_native_overlay_planes() -> TestResult {
                 mmap_offset: (handle as u64) << 12,
                 refcount: 1,
                 dma_buf: Default::default(),
+                commit: Default::default(),
             });
             let mut cmd = FbCmd {
                 width: 32,
@@ -6023,6 +6125,7 @@ fn smoke_drm_ioctl_native_cursor_plane() -> TestResult {
                 mmap_offset: (handle as u64) << 12,
                 refcount: 1,
                 dma_buf: Default::default(),
+                commit: Default::default(),
             });
             handle
         };

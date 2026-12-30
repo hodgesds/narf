@@ -8,6 +8,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 struct Clock;
 #[async_trait::async_trait]
@@ -129,7 +130,7 @@ kernel_test_in!(
     smoke_rtw8822ce_device_disconnect_reserves_before_mutex_and_cancel_releases_cleanup
 );
 
-static HOOK_DEVICE: IrqSafeSpinLock<Option<Arc<Native>>> = IrqSafeSpinLock::new(None);
+static HOOK_DEVICE: IrqSafeSpinLock<Option<TcbArc<Native>>> = IrqSafeSpinLock::new(None);
 static HOOK_CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static HOOK_BLOCKED: AtomicBool = AtomicBool::new(false);
 fn admin_hook(_: &str, _: bool) {
@@ -156,7 +157,7 @@ impl Drop for Registration {
 }
 fn smoke_rtw8822ce_carrier_preserves_admin_state_without_reentering_locked_owner() -> TestResult {
     let name = "rtw8822ce-admin-carrier-model";
-    let device = Arc::new(Device::new(
+    let device = TcbArc::new(Device::new(
         name,
         [2, 4, 6, 8, 10, 12],
         Arc::new(Lifecycle::<super::super::pci_firmware::Transport>::new(

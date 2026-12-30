@@ -27,6 +27,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Polls of one write after which a caller that spins on it is let through,
 /// so a teardown that busy-polls fails the test instead of hanging it.
@@ -49,8 +50,8 @@ struct SlowFile {
 }
 
 impl SlowFile {
-    fn new(anchor: usize, size: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(anchor: usize, size: u64) -> TcbArc<Self> {
+        TcbArc::new(Self {
             anchor,
             size,
             device_ready: AtomicBool::new(false),
@@ -134,7 +135,7 @@ impl FileOps for SlowFile {
 }
 
 /// One cached page of `ops` at `offset`, mapped once by `space`.
-fn map_page(space: u64, ops: &Arc<dyn FileOps>, offset: u64) -> Option<PhysAddr> {
+fn map_page(space: u64, ops: &TcbArc<dyn FileOps>, offset: u64) -> Option<PhysAddr> {
     let frame = narf_memory::alloc_frame().ok()?.start_address();
     // SAFETY: a fresh frame, exclusively owned until it is published.
     unsafe { core::ptr::write_bytes(frame.kernel_mut_ptr::<u8>(), 0, 4096) };
@@ -150,12 +151,9 @@ fn map_page(space: u64, ops: &Arc<dyn FileOps>, offset: u64) -> Option<PhysAddr>
         0x4000_0000 + offset,
         4096,
         offset,
-        Arc::clone(ops),
+        TcbArc::clone(ops),
         None,
-        Some(FileWriteback {
-            offset,
-            phys: alloc::vec![phys],
-        }),
+        true,
     );
     Some(phys)
 }
@@ -196,7 +194,7 @@ fn smoke_teardown_of_dirty_shared_mapping_writes_nothing_inline() -> TestResult 
     static ANCHOR: AtomicUsize = AtomicUsize::new(0);
     drop_address_space(SPACE);
     let file = SlowFile::new(&ANCHOR as *const AtomicUsize as usize, 3 * 4096);
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     let mut frames = Vec::new();
     for index in 0..3u64 {
         match map_page(SPACE, &ops, index * 4096) {
@@ -249,7 +247,7 @@ fn smoke_fork_child_teardown_writes_nothing_inline() -> TestResult {
     drop_address_space(PARENT);
     drop_address_space(CHILD);
     let file = SlowFile::new(&ANCHOR as *const AtomicUsize as usize, 4096);
-    let ops: Arc<dyn FileOps> = file.clone();
+    let ops: TcbArc<dyn FileOps> = file.clone();
     let Some(phys) = map_page(PARENT, &ops, 0) else {
         return TestResult::Skip("frame allocator drained");
     };

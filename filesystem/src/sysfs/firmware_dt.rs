@@ -27,6 +27,7 @@ use super::firmware_acpi::{direct_map_read, intern, PhysRead};
 use super::{
     bin_blob_read, get_or_create_child, get_root, kobject_add_sized_bin_attr, BinAttrRead, Kobject,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
 const FDT_BEGIN_NODE: u32 = 1;
@@ -233,7 +234,7 @@ fn publish(nodes: &[Node], base: u64, total: usize, read: &PhysRead, crc_ok: boo
     let firmware = get_or_create_child(&get_root(), "firmware");
     firmware.remove_child("devicetree");
     let of = get_or_create_child(&firmware, "devicetree");
-    let mut dirs: Vec<Option<Arc<Kobject>>> = Vec::with_capacity(nodes.len());
+    let mut dirs: Vec<Option<TcbArc<Kobject>>> = Vec::with_capacity(nodes.len());
     for node in nodes {
         let parent = match node.parent {
             _ if node.skip => None,

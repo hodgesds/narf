@@ -40,9 +40,10 @@ use narf_filesystem::FsError;
 
 use super::{parse_role, usb_role_string, UsbRoleSwitch};
 use crate::fwnode::{relative_link, software_node_notify, software_node_notify_remove};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `/sys/class/usb_role` (`class_register(&role_class)`).
-pub fn class_dir() -> Arc<Kobject> {
+pub fn class_dir() -> TcbArc<Kobject> {
     class_register("usb_role")
 }
 
@@ -52,7 +53,7 @@ pub fn usb_roles_init() {
     let _ = class_dir();
 }
 
-fn virtual_container() -> Arc<Kobject> {
+fn virtual_container() -> TcbArc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     let virt = get_or_create_child(&devices, "virtual");
     get_or_create_child(&virt, "usb_role")
@@ -88,7 +89,7 @@ pub fn store_error(errno: i64) -> FsError {
 
 /// Create the switch's node under `parent` (or the virtual devices tree),
 /// link it into the class and announce it with `KOBJ_ADD`. Idempotent.
-pub(super) fn publish(sw: &Arc<UsbRoleSwitch>, parent: Option<&Arc<Kobject>>) {
+pub(super) fn publish(sw: &Arc<UsbRoleSwitch>, parent: Option<&TcbArc<Kobject>>) {
     if sw.kobj.lock().is_some() {
         return;
     }
@@ -159,7 +160,8 @@ pub(super) fn unpublish(sw: &UsbRoleSwitch) {
         software_node_notify_remove(&node, fwnode);
     }
     class_dir().remove_symlink(sw.name());
-    let container = match sw.parent.lock().take() {
+    let parent = sw.parent.lock().take();
+    let container = match parent {
         Some(parent) => parent.get_child("usb_role").map(|c| (Some(parent), c)),
         None => Some((None, virtual_container())),
     };

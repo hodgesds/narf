@@ -12,10 +12,11 @@
 //! abi/guc_log_abi.h and xe_guc_fwif.h. Passive copying does not consume logs,
 //! enable verbosity/notifications, flush firmware, or claim an atomic image.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::mutex::SharedMutex;
+use narf_lib::tcb_arena::TcbArc;
 
 #[path = "intel_gpu_guc_lfd.rs"]
 mod lfd;
@@ -356,7 +357,7 @@ impl Captured {
 }
 struct Node {
     index: u32,
-    backend: Arc<dyn UserBackend>,
+    backend: TcbArc<dyn UserBackend>,
     gate: Gate,
     format: Format,
 }
@@ -369,7 +370,7 @@ impl core::fmt::Debug for Node {
 }
 struct File {
     index: u32,
-    backend: Arc<dyn UserBackend>,
+    backend: TcbArc<dyn UserBackend>,
     gate: Gate,
     format: Format,
     size: AtomicU64,
@@ -394,12 +395,12 @@ fn stat(size: u64) -> Stat {
     }
 }
 impl FileOps for Node {
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         self.gate.check()?;
         if write {
             return Err(FsError::ReadOnly);
         }
-        Ok(Some(Arc::new(File {
+        Ok(Some(TcbArc::new(File {
             index: self.index,
             backend: self.backend.clone(),
             gate: self.gate,
@@ -470,7 +471,7 @@ pub(crate) fn visible(index: u32) -> bool {
         && crate::drm_registry::card(index)
             .is_some_and(|card| card.vendor_id() == 0x8086 && card.intel_user_backend().is_some())
 }
-pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let (prefix, format) = if name.starts_with("guc-log-lfd") {
         ("guc-log-lfd", Format::Lfd)
     } else {
@@ -481,7 +482,7 @@ pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
         return None;
     }
     let backend = crate::drm_registry::card(index)?.intel_user_backend()?;
-    Some(Arc::new(Node {
+    Some(TcbArc::new(Node {
         index,
         backend,
         gate: Gate::PHYSICAL,

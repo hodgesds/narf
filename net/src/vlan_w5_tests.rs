@@ -13,7 +13,6 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -23,6 +22,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::iface;
 use crate::rx_mode::{retry_busy, BusyDriver};
 use crate::vlan::{self, garp, mrp};
+use narf_lib::tcb_arena::TcbArc;
 
 const REAL_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x7b, 0x01];
 
@@ -169,7 +169,7 @@ impl crate::nic::NicControl for RealOps {
 /// -EOPNOTSUPP.
 fn smoke_vlan_ethtool_ops_follow_real_dev() -> TestResult {
     let real = Real::new(0x7b01);
-    iface::set_device_control(&real.name, Arc::new(RealOps));
+    iface::set_device_control(&real.name, TcbArc::new(RealOps));
     let r = (|| {
         let v = add_vlan(&real, "vw5e.7", 7, None).map_err(|_| "newlink")?;
         let r = (|| {
@@ -374,7 +374,7 @@ fn smoke_vlan_rx_mode_reaches_real_dev() -> TestResult {
             return Err("promiscuity given back while down stayed on the real device");
         }
         // The real device is busy for one call each.
-        let busy = Arc::new(BusyDriver(AtomicU32::new(1)));
+        let busy = TcbArc::new(BusyDriver(AtomicU32::new(1)));
         iface::set_device_control(&real.name, busy.clone());
         retry_busy(|| iface::dev_set_promiscuity(0, vi, 1)).map_err(|_| "promiscuity, busy")?;
         if counts() != Some((1, 1)) {
@@ -632,6 +632,7 @@ fn smoke_vlan_features_and_sw_fallback() -> TestResult {
         rx_checksum: true,
         max_tso_bytes: 65_536,
         vlan_insert: false,
+        ..crate::OffloadCapabilities::NONE
     };
     iface::set_offloads(&real.name, full_csum);
     let r = (|| {
@@ -722,7 +723,7 @@ fn vlan_tag_in(frame: &[u8], tpid: u16, tci: u16) -> Vec<u8> {
 }
 
 /// The frames a tap on `ifindex` saw going out.
-fn outgoing(tap: &alloc::sync::Arc<crate::raw_sock::PacketSock>) -> Vec<Vec<u8>> {
+fn outgoing(tap: &crate::raw_sock::PacketSock) -> Vec<Vec<u8>> {
     let mut seen = Vec::new();
     while let Ok(r) = tap.recv(false) {
         if r.pkttype == crate::raw_sock::PACKET_OUTGOING {
@@ -763,6 +764,7 @@ fn smoke_vlan_hard_header_reorder_hdr_off() -> TestResult {
                 priority: 3,
                 rx_queue: None,
                 edt_ns: 0,
+                ..Default::default()
             };
             dev.xmit_meta_info(&full, crate::TxMeta::plain(), info)
                 .map_err(|_| "xmit")?;
@@ -904,6 +906,7 @@ fn smoke_vlan_egress_map_uses_skb_priority() -> TestResult {
                 priority: 3,
                 rx_queue: Some(2),
                 edt_ns: 0,
+                ..Default::default()
             };
             let dev = iface::lookup(&v).ok_or("vlan dev")?;
             dev.xmit_meta_info(&full, crate::TxMeta::plain(), info)

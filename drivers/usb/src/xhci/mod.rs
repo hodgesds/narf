@@ -68,12 +68,15 @@
 //! after Disable Slot (`reclaim_slot`), and full controller
 //! recovery with live devices (`recover_controller`).
 
-use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
+use narf_arch::barrier::dma_wmb;
 use narf_bus::{
-    enable_msix, map_bar, BarKind, BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, MmioRegion,
+    enable_msix, map_bar, BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, MmioRegion,
     MsixTable,
 };
 use narf_capabilities::{Cap, Write};
@@ -90,12 +93,15 @@ use narf_lib::tcb_arena::TcbVec;
 mod bulk_owner;
 mod bulk_stop;
 mod bulk_stop_native;
+pub(crate) mod burst;
+mod changing;
 mod cmd_abort;
 mod completion;
 mod control_cancel;
 #[cfg(feature = "kernel-test")]
 #[path = "control_tests.rs"]
 mod control_tests;
+mod control_wait;
 #[cfg(feature = "kernel-test")]
 #[path = "demux_tests.rs"]
 mod demux_tests;
@@ -107,6 +113,7 @@ mod isoch_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
+mod release;
 #[cfg(feature = "kernel-test")]
 #[path = "root_port_tests.rs"]
 mod root_port_tests;
@@ -116,6 +123,7 @@ mod supervisor_wake_tests;
 pub use bulk_owner::{
     Direction as BulkDirection, Token as BulkToken, Token as IsochToken, ISOCH_PIPELINE_DEPTH,
 };
+pub use control_wait::ControlLimit;
 pub mod cap;
 pub mod cmd_ring;
 pub mod dcbaa;
@@ -317,8 +325,16 @@ const TRB_TC: u32 = 1 << 1; // Toggle Cycle (Link TRB only, §6.4.4.1)
 /// for our use case — we don't track the device's frame counter.
 const TRB_SIA: u32 = 1 << 31;
 /// CH — Chain bit, bit 4 of dword3.
-#[allow(dead_code)]
 const TRB_CH: u32 = 1 << 4;
+/// ISP — Interrupt on Short Packet, bit 2 of dword3.
+const TRB_ISP: u32 = 1 << 2;
+
+/// HCCPARAMS2 (xHCI 1.1 on, §5.3.9) in the capability registers.
+const CAP_HCCPARAMS2: u64 = 0x1c;
+/// Large ESIT Payload Capability: intervals of more than 48 KiB, and no Mult field.
+const HCC2_LEC: u32 = 1 << 4;
+/// Double bandwidth of a high-speed isochronous endpoint of an eUSB2 device.
+const HCC2_EUSB2_DIC: u32 = 1 << 11;
 
 /// Doorbell array entry size = 4 bytes; entry 0 is the host
 /// controller's command-ring doorbell, entries 1..MAX_SLOTS map
@@ -332,7 +348,9 @@ const CTRL_TR_TRBS: usize = 64;
 /// `CTRL_TR_TRBS` TRBs in a 4 KiB allocation; that geometry
 /// keeps a VL805's TRB overfetch inside the allocation, so
 /// Linux's `XHCI_TRB_OVERFETCH` dummy page is not needed
-/// (see `probe::transfer_ring_overfetch_safe`).
+/// (see `probe::transfer_ring_overfetch_safe`). That of an
+/// isochronous endpoint with long intervals has more, with as
+/// much room behind them ([`burst::ring_bytes`]).
 const _: () = assert!(crate::xhci::probe::transfer_ring_overfetch_safe(
     CTRL_TR_TRBS,
     4096
@@ -540,6 +558,8 @@ pub struct Xhci {
     dma: DmaDevice,
     pub mmio: MmioRegion,
     pub caps: XhciCaps,
+    /// Whether Intel made the controller.
+    intel: bool,
     /// Offset to the operational registers.
     op_off: u64,
     /// Offset to the runtime registers (interrupters live here).
@@ -565,7 +585,7 @@ pub struct Xhci {
     /// ports, but AMD xHCI lays USB3 protocol ports first in the
     /// PORTSC array, so a naive 1..=max_ports walk would try the
     /// USB3 sibling and then fail Address Device.
-    port_protocols: [u8; 256],
+    port_protocols: Box<[u8]>,
     /// Highest Minor Revision of the USB 3 Supported Protocol
     /// Capabilities (Linux `usb3_rhub.min_rev`): 0x10 / 0x20 for USB 3.1
     /// / 3.2 hosts, or 0x1 on early 3.1 hosts.
@@ -591,7 +611,7 @@ pub struct Xhci {
     /// device-bearing port is the USB2 sibling; reporting both
     /// causes the supervisor to chase a port that will never
     /// Address-Device.
-    port_siblings: [u8; 256],
+    port_siblings: Box<[u8]>,
     /// DCBAA backing — kept alive for the controller's lifetime.
     dcbaa: DmaBuffer,
     cmd_ring: DmaBuffer,
@@ -623,8 +643,8 @@ pub struct Xhci {
     /// don't burn `MaxSlots+1` empty slots up-front.
     devices: IrqSafeSpinLock<alloc::vec::Vec<Option<Device>>>,
     slots: IrqSafeSpinLock<bulk_owner::Slots>,
-    /// A controller reset holds `slots` for its whole length
-    /// (`lock_slots`).
+    /// A controller reset has closed `slots` (`lock_slots`). Set and
+    /// read with `slots` locked.
     slots_resetting: core::sync::atomic::AtomicBool,
     command_completions: IrqSafeSpinLock<completion::Commands>,
     /// Demuxed event queues populated by `xhci_isr` (and by
@@ -733,7 +753,10 @@ impl IrqMode {
 #[derive(Debug)]
 pub struct Device {
     generation: u64,
+    /// A command about the slot or its endpoints is under way.
     endpoint_configuration: bool,
+    /// The endpoints that the last such command is about.
+    changing: changing::Changing,
     control: bulk_owner::ControlState,
     pub slot_id: u8,
     pub port: u8,
@@ -761,6 +784,14 @@ pub struct Device {
     /// Per-endpoint state for non-control endpoints (DCI 2..31).
     /// Indexed by `dci - 2`. Bound when `configure_endpoints` runs.
     eps: alloc::vec::Vec<Option<EndpointState>>,
+}
+
+impl Device {
+    /// Whether a command that is under way is about endpoint `dci`, which takes no
+    /// transfer then.
+    fn is_changing(&self, dci: u8) -> bool {
+        self.endpoint_configuration && self.changing.has(dci)
+    }
 }
 
 /// One bulk endpoint's xHCI stream state (#833): the Primary
@@ -850,7 +881,11 @@ pub struct EndpointState {
     /// the producer's `enq` would saturate at CTRL_TR_TRBS-1 and
     /// every subsequent enqueue would return CmdRingFull —
     /// silently killing the keyboard pump after ~64 reports.
+    /// That of an isochronous endpoint has as many as its
+    /// transfers need ([`burst::ring_trbs`]).
     tr: DmaBuffer,
+    /// How many TRBs `tr` has, the Link TRB included.
+    ring_trbs: usize,
     /// Persistent DMA scratch for bulk_in/bulk_out reuse. One 4
     /// KiB page per endpoint, allocated at configure time and
     /// kept alive for the endpoint's lifetime. Pre-fix, every
@@ -979,6 +1014,11 @@ pub struct SsCompanion {
     /// wBytesPerInterval: maximum bytes per service interval
     /// for periodic endpoints; 0 for non-periodic.
     pub bytes_per_interval: u16,
+    /// dwBytesPerInterval of the SuperSpeedPlus or eUSB2 isochronous companion.
+    pub long_interval: Option<u32>,
+    /// wMaxPacketSize of the eUSB2 companion. The endpoint descriptor of an endpoint
+    /// with double bandwidth has none (USB 2.0 Double Isochronous IN Bandwidth ECN).
+    pub double_packet: Option<u16>,
 }
 
 impl SsCompanion {
@@ -993,7 +1033,45 @@ impl SsCompanion {
             max_burst: desc[2],
             mult: desc[3] & 0x03,
             bytes_per_interval: u16::from_le_bytes([desc[4], desc[5]]),
+            long_interval: None,
+            double_packet: None,
         })
+    }
+
+    /// The eUSB2 companion of the endpoint descriptor at the start of `rest`, before the
+    /// next endpoint or interface (`usb_parse_eusb2_isoc_endpoint_companion`).
+    fn double_bandwidth(rest: &[u8]) -> Option<Self> {
+        let mut behind = rest.get(usize::from(*rest.first()?)..)?;
+        while let [len, kind, ..] = *behind {
+            if matches!(kind, 0x04 | 0x05) {
+                return None;
+            }
+            if let [8..=255, 0x12, p0, p1, b0, b1, b2, b3, ..] = *behind {
+                return Some(Self {
+                    max_burst: 2,
+                    mult: 1,
+                    bytes_per_interval: 0,
+                    long_interval: Some(u32::from_le_bytes([b0, b1, b2, b3])),
+                    double_packet: Some(u16::from_le_bytes([p0, p1])),
+                });
+            }
+            behind = behind.get(usize::from(len.max(2))..)?;
+        }
+        None
+    }
+
+    /// The descriptor of an isochronous endpoint with packets of `max_packet` bytes,
+    /// held to what such an endpoint can do (`usb_parse_ss_endpoint_companion`).
+    fn isochronous(self, max_packet: u16) -> Self {
+        let mult = self.mult.min(2);
+        let most = u32::from(max_packet) * (u32::from(self.max_burst) + 1) * (u32::from(mult) + 1);
+        let bytes = u32::from(self.bytes_per_interval).min(most);
+        Self {
+            max_burst: self.max_burst,
+            mult,
+            bytes_per_interval: bytes as u16,
+            ..self
+        }
     }
 }
 
@@ -1009,7 +1087,28 @@ pub fn companion_after(cfg: &[u8], ep_offset: usize) -> Option<SsCompanion> {
     if ep_len < 7 {
         return None;
     }
-    SsCompanion::parse(cfg.get(ep_offset + ep_len..)?)
+    let rest = &cfg[ep_offset..];
+    let &[_, _, address, attributes, low, high, ..] = rest else {
+        return None;
+    };
+    let (isochronous, size) = (attributes & 0x03 == 1, u16::from_le_bytes([low, high]));
+    if isochronous && size == 0 && address & 0x80 != 0 {
+        return SsCompanion::double_bandwidth(rest);
+    }
+    let behind = rest.get(ep_len..)?;
+    let companion = SsCompanion::parse(behind)?;
+    if !isochronous {
+        return Some(companion);
+    }
+    let mut companion = companion.isochronous(size & 0x7ff);
+    // Bit 7: a SuperSpeedPlus companion follows (`USB_SS_SSP_ISOC_COMP`).
+    if behind[3] & 0x80 != 0 {
+        let next = behind.get(usize::from(behind[0])..).unwrap_or(&[]);
+        if let [8..=255, 0x31, _, _, b0, b1, b2, b3, ..] = *next {
+            companion.long_interval = Some(u32::from_le_bytes([b0, b1, b2, b3]));
+        }
+    }
+    Some(companion)
 }
 
 /// Endpoint Context dword 0 bits for `MaxPStreams` (xHCI 1.2 §6.2.3
@@ -1124,13 +1223,64 @@ pub(crate) fn endpoint_context_params_ss(
         let ceiling = u32::from(params.max_packet)
             * (u32::from(companion.max_burst) + 1)
             * (u32::from(mult) + 1);
-        let esit = u32::from(companion.bytes_per_interval);
-        if esit == 0 || esit > ceiling {
+        let mut esit = u32::from(companion.bytes_per_interval);
+        // `usb_endpoint_max_periodic_payload`: the SuperSpeedPlus companion says it.
+        let plus = speed == PortSpeed::SuperPlus && ep.kind.is_isochronous();
+        if let Some(long) = companion.long_interval.filter(|_| plus) {
+            esit = long;
+            if long > burst::MAX_INTERVAL as u32 {
+                return None;
+            }
+        } else if esit > ceiling {
+            return None;
+        }
+        if esit == 0 {
             return None;
         }
         params.mult = mult;
         params.max_esit_payload = esit;
     }
+    Some(params)
+}
+
+/// What the Endpoint Context of `ep` says at a controller with these HCCPARAMS2, as
+/// `xhci_endpoint_init` has it. One with large intervals takes no Mult, but Intel's do
+/// for an eUSB2 device with double bandwidth (`xhci_get_endpoint_mult`), whose burst is
+/// always of three packets (`xhci_get_endpoint_max_burst`). `None` if the controller has
+/// no double bandwidth.
+pub(crate) fn context_params(
+    speed: PortSpeed,
+    ep: EndpointConfig,
+    hcc_params2: u32,
+    intel: bool,
+) -> Option<EndpointContextParams> {
+    let Some(companion) = ep.companion else {
+        return endpoint_context_params(speed, ep);
+    };
+    let large = hcc_params2 & HCC2_LEC != 0;
+    let Some(packet) = companion.double_packet else {
+        let mut params = endpoint_context_params_ss(speed, ep, companion)?;
+        if large {
+            params.mult = 0;
+        }
+        return Some(params);
+    };
+    if speed != PortSpeed::High
+        || ep.kind != EndpointKind::IsochIn
+        || hcc_params2 & HCC2_EUSB2_DIC == 0
+    {
+        return None;
+    }
+    let ep = EndpointConfig {
+        max_packet: packet & 0x7ff,
+        ..ep
+    };
+    let mut params = endpoint_context_params(speed, ep)?;
+    params.max_burst = companion.max_burst;
+    params.mult = if !large || intel { companion.mult } else { 0 };
+    params.max_esit_payload = companion
+        .long_interval
+        .filter(|bytes| (1..=burst::MAX_INTERVAL as u32).contains(bytes))?;
     Some(params)
 }
 
@@ -1217,21 +1367,16 @@ impl Xhci {
     /// after MSI-X enable), but a transient hardware fault on real
     /// silicon could still trip HCE — recover instead of giving up.
     fn soft_recover(&self) -> Result<(), XhciError> {
-        // Hold the reservation lock through this synchronous reset so an
-        // Address Device attempt cannot publish ownership concurrently.
-        // Entry paths use `lock_slots`: a boot-context sleep pump may poll a
-        // peer USB task here, and that peer must fail rather than spin
-        // recursively.
         let slots = self.lock_slots()?;
         if slots.any_reserved() || self.command_completions.lock().active() {
             return Err(XhciError::NotReady);
         }
-        // Keep the reservation held across both halves of the dance:
-        // `slots` stays in scope (as `_reservation`) until the
-        // restart completes, so no Address Device attempt or command
-        // submission can publish against the half-reset controller.
-        let _reservation = slots;
-        let _resetting = SlotsResetting::begin(&self.slots_resetting);
+        // Closes the slot table until the restart completes, so no
+        // Address Device attempt or command submission can publish
+        // against the half-reset controller. The table is not locked
+        // meanwhile: a reset takes up to seconds, and runs the sleep
+        // pumps, which may poll a USB task on this very CPU.
+        let _resetting = SlotsResetting::begin(slots, &self.slots_resetting);
         self.stop_and_reset_hardware()?;
         self.reprogram_and_restart()
     }
@@ -1239,9 +1384,7 @@ impl Xhci {
     /// The slot table, for one short step (Linux takes `xhci->lock` for
     /// it). Another CPU that holds it for such a step is waited for:
     /// failing there would leave the caller's slot or endpoint claimed for
-    /// good. Only a controller reset holds it long, and it runs the sleep
-    /// pumps, which may poll a USB task on this very CPU: that one, and
-    /// everybody else until the reset is over, gets `NotReady`.
+    /// good. During a controller reset everybody gets `NotReady`.
     fn lock_slots(
         &self,
     ) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'_, bulk_owner::Slots>, XhciError> {
@@ -1431,7 +1574,7 @@ impl Xhci {
         self.transfer_events.lock().clear();
 
         // Restart.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same.
         unsafe {
             mmio.write32(op_off + OP_USBCMD, USBCMD_RS | USBCMD_INTE);
@@ -1488,9 +1631,10 @@ impl Xhci {
     /// Full controller recovery with live devices — the path
     /// `soft_recover` refuses (it bails when any slot is reserved).
     ///
-    /// Sequence, under the slot reservation (held throughout, so
-    /// command submission and Address Device fail `NotReady`
-    /// instead of publishing against a dying controller):
+    /// Sequence, with the slot table closed throughout
+    /// ([`SlotsResetting`]), so command submission and Address
+    /// Device fail `NotReady` instead of publishing against a dying
+    /// controller:
     ///   1. Invalidate every slot generation — in-flight operations
     ///      fail their next generation check rather than completing
     ///      against wiped state.
@@ -1518,8 +1662,8 @@ impl Xhci {
     /// retry the whole sequence.
     pub fn recover_controller(&self) -> Result<u64, XhciError> {
         let mut slots = self.lock_slots()?;
-        let _resetting = SlotsResetting::begin(&self.slots_resetting);
         slots.invalidate_all();
+        let _resetting = SlotsResetting::begin(slots, &self.slots_resetting);
 
         self.stop_and_reset_hardware()?;
 
@@ -1557,10 +1701,8 @@ impl Xhci {
 
         self.command_completions.lock().clear();
         self.cmd_last_completion.store(0, Ordering::Release);
-        slots.reset();
-        // `slots` stays in scope until the restart completes, so the
-        // reservation is held across `reprogram_and_restart` as the
-        // fn-level contract states.
+        // Still closed to everyone else, until the restart completes.
+        self.slots.lock().reset();
         self.reprogram_and_restart()?;
 
         self.fatal_error.store(false, Ordering::Release);
@@ -1678,9 +1820,9 @@ impl Xhci {
         // (DWORDs from this cap, 0 terminates the list). We scan
         // for cap id 2 (Supported Protocol) which describes a
         // contiguous range of port numbers + their USB version.
-        let mut port_protocols = [0u8; 256];
+        let mut port_protocols = vec![0u8; 256].into_boxed_slice();
         let mut usb3_min_rev = 0u8;
-        let mut port_siblings = [0u8; 256];
+        let mut port_siblings = vec![0u8; 256].into_boxed_slice();
         // Up to four Supported Protocol caps in practice (USB2 +
         // USB3 each per host-controller half on some xHCIs). Track
         // (major, port_off, port_count) so we can zip-pair them
@@ -2070,7 +2212,7 @@ impl Xhci {
         // Run! Leave INTE=0 for now — arm_interrupts sets USBCMD.INTE and
         // IR_IMAN.IE only after the ISR is registered and CONTROLLERS has
         // this instance, preventing an early MSI from wedging IMAN.IP=1.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same.
         unsafe {
             mmio.write32(op_off + OP_USBCMD, USBCMD_RS);
@@ -2273,6 +2415,7 @@ impl Xhci {
             dma,
             mmio,
             caps,
+            intel: device.id.vendor == INTEL_VENDOR,
             op_off,
             rts_off: rtsoff as u64,
             db_off: dboff as u64,
@@ -2368,7 +2511,6 @@ impl Xhci {
             self.mmio
                 .write32(self.op_off + OP_USBCMD, cmd | USBCMD_INTE);
         }
-        compiler_fence(Ordering::SeqCst);
         // Drain and acknowledge whatever latched during bring-up, EINT
         // or not, so edge-triggered MSI/MSI-X never wedges with IP=1.
         let _ = irq::service(&InterruptRegs(self), true);
@@ -2377,6 +2519,16 @@ impl Xhci {
     /// This controller's index (`xhci<N>`); see [`controller_by_id`].
     pub fn id(&self) -> u8 {
         self.id
+    }
+
+    /// The number of the current USB frame, which has 11 bits
+    /// (`xhci_get_frame`): MFINDEX counts microframes.
+    pub fn frame_number(&self) -> u16 {
+        // SAFETY: MFINDEX is the first runtime register (xHCI 1.2 §5.5.1), and
+        // `rts_off` is where these are in the mapped BAR. Reading it changes
+        // nothing.
+        let microframes = unsafe { self.mmio.read32(self.rts_off) };
+        ((microframes >> 3) & 0x7ff) as u16
     }
 
     /// Install this controller's supervisor waker so the demux can poke
@@ -2687,12 +2839,15 @@ impl Xhci {
             _ => return None,
         };
         let devfn = (addr.device << 3) | addr.function;
+        let action = narf_interrupts::IrqAction {
+            name: "xhci-intx",
+            cookie: 0,
+            handler: intx_isr,
+            domain: narf_lib::id::DomainId::HOST,
+        };
         // SAFETY: GIC init precedes PCI probes; intx_isr services
         // every registered controller and quiesces IMAN.IP.
-        let line = unsafe {
-            narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "xhci-intx", 0, intx_isr)
-        }
-        .ok()?;
+        let line = unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, action) }.ok()?;
         let vector = line.vector();
         INTX_LINES.lock().push(line);
         Some(vector)
@@ -2700,6 +2855,14 @@ impl Xhci {
 
     pub fn version(&self) -> u16 {
         self.caps.hciversion
+    }
+    /// HCCPARAMS2, 0 at a controller that is older than it (`xhci_gen_setup`).
+    fn hcc_params2(&self) -> u32 {
+        if self.version() <= 0x100 {
+            return 0;
+        }
+        // SAFETY: identity-mapped MMIO; the capability registers of xHCI 1.1 have it.
+        unsafe { self.mmio.read32(CAP_HCCPARAMS2) }
     }
     pub fn max_slots(&self) -> u8 {
         self.caps.max_slots
@@ -3271,7 +3434,6 @@ impl Xhci {
                 dword3,
             );
         }
-        compiler_fence(Ordering::SeqCst);
         self.cmd_ring.sync(trb_off as usize, 16);
         device_dma_barrier();
         *enq_g += 1;
@@ -3899,6 +4061,7 @@ impl Xhci {
             {
                 device.generation = 0;
                 device.endpoint_configuration = true;
+                device.changing = changing::Changing::ALL;
             }
         }
         let d3 = (TRB_TYPE_DISABLE_SLOT_CMD << TRB_TYPE_SHIFT) | (u32::from(slot_id) << 24);
@@ -4040,13 +4203,13 @@ impl Xhci {
             device_dma_barrier();
             entry.take()
         };
-        // Release all of the slot's DMA while the reservation is
-        // held, so no new Address Device can observe the slot as
-        // simultaneously reclaimed and still DMA-backed.
-        drop(device);
         self.purge_slot_events(slot_id);
-        slots.reclaim(slot_id).map_err(bulk_error)?;
-        Ok(())
+        let reclaimed = slots.reclaim(slot_id).map_err(bulk_error);
+        drop(slots);
+        // Only this value still names the slot's DMA pages, now that its
+        // DCBAA entry is zero, so they are given back with nothing locked.
+        drop(device);
+        reclaimed
     }
 
     /// Canonical enqueue cursor for an endpoint ring: a cursor on
@@ -4264,6 +4427,7 @@ impl Xhci {
             let (new_enq, new_pcs) = Self::canonical_cursor(CTRL_TR_TRBS, enq, pcs);
             let target = (ring + (new_enq as u64) * 16) | u64::from(new_pcs & 1);
             device.endpoint_configuration = true;
+            device.changing = changing::Changing::these([dci]);
             (claim, target, new_enq, new_pcs, stream_targets)
         };
 
@@ -4744,6 +4908,7 @@ impl Xhci {
             let dev = Device {
                 generation,
                 endpoint_configuration: false,
+                changing: changing::Changing::ALL,
                 control: bulk_owner::ControlState::new(),
                 slot_id,
                 port,
@@ -4823,6 +4988,7 @@ impl Xhci {
             return Err(XhciError::NotReady);
         }
         device.endpoint_configuration = true;
+        device.changing = changing::Changing::ALL;
         Ok(EndpointConfiguration {
             controller: self,
             slot,
@@ -4950,7 +5116,7 @@ impl Xhci {
                 );
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         self.submit_input_context(input, &mut claim, TRB_TYPE_CONFIGURE_ENDPOINT_CMD)
             .await
@@ -5030,7 +5196,7 @@ impl Xhci {
                 ep0_d1,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         self.evaluate_input(input, &mut claim).await?;
         // Update cache.
@@ -5443,6 +5609,32 @@ impl Xhci {
         w_index: u16,
         out: &mut [u8],
     ) -> Result<usize, XhciError> {
+        self.control_in_limited(
+            slot_id,
+            generation,
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            out,
+            ControlLimit::Stages,
+        )
+        .await
+    }
+
+    /// [`Self::control_in_generation`] that takes no longer than `limit` lets it.
+    #[allow(clippy::too_many_arguments)] // SETUP fields, slot generation and limit.
+    pub(crate) async fn control_in_limited(
+        &self,
+        slot_id: u8,
+        generation: u64,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        out: &mut [u8],
+        limit: ControlLimit,
+    ) -> Result<usize, XhciError> {
         let result = self
             .control_in_transfer(
                 slot_id,
@@ -5452,6 +5644,7 @@ impl Xhci {
                 w_value,
                 w_index,
                 out,
+                limit,
             )
             .await;
         if let Err(error) = result {
@@ -5462,7 +5655,7 @@ impl Xhci {
         result
     }
 
-    #[allow(clippy::too_many_arguments)] // SETUP fields plus retained slot generation.
+    #[allow(clippy::too_many_arguments)] // SETUP fields, slot generation and limit.
     async fn control_in_transfer(
         &self,
         slot_id: u8,
@@ -5472,6 +5665,7 @@ impl Xhci {
         w_value: u16,
         w_index: u16,
         out: &mut [u8],
+        limit: ControlLimit,
     ) -> Result<usize, XhciError> {
         if !control_request_is_in(bm_request_type) {
             // Internal call-site contract violation: a control-IN
@@ -5551,7 +5745,7 @@ impl Xhci {
 
         let data_ev = if let Some(data_trb) = data_trb {
             Some(
-                self.await_event(event_wait::Wait::ControlStage, |t| {
+                self.await_control_stage(slot_id, generation, limit, |t| {
                     Self::control_td_event_matches(t, slot_id, data_trb, setup_trb)
                 })
                 .await?,
@@ -5567,7 +5761,7 @@ impl Xhci {
             Self::control_stage_status(&ev, true)?;
         }
         let status_ev = self
-            .await_event(event_wait::Wait::ControlStage, |t| {
+            .await_control_stage(slot_id, generation, limit, |t| {
                 Self::control_td_event_matches(t, slot_id, status_trb, setup_trb)
             })
             .await?;
@@ -5636,6 +5830,32 @@ impl Xhci {
         w_index: u16,
         data: &[u8],
     ) -> Result<usize, XhciError> {
+        self.control_out_limited(
+            slot_id,
+            generation,
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            data,
+            ControlLimit::Stages,
+        )
+        .await
+    }
+
+    /// [`Self::control_out_generation`] that takes no longer than `limit` lets it.
+    #[allow(clippy::too_many_arguments)] // SETUP fields, slot generation and limit.
+    pub(crate) async fn control_out_limited(
+        &self,
+        slot_id: u8,
+        generation: u64,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        data: &[u8],
+        limit: ControlLimit,
+    ) -> Result<usize, XhciError> {
         let result = self
             .control_out_transfer(
                 slot_id,
@@ -5645,6 +5865,7 @@ impl Xhci {
                 w_value,
                 w_index,
                 data,
+                limit,
             )
             .await;
         if let Err(error) = result {
@@ -5655,7 +5876,7 @@ impl Xhci {
         result
     }
 
-    #[allow(clippy::too_many_arguments)] // SETUP fields plus retained slot generation.
+    #[allow(clippy::too_many_arguments)] // SETUP fields, slot generation and limit.
     async fn control_out_transfer(
         &self,
         slot_id: u8,
@@ -5665,6 +5886,7 @@ impl Xhci {
         w_value: u16,
         w_index: u16,
         data: &[u8],
+        limit: ControlLimit,
     ) -> Result<usize, XhciError> {
         if control_request_is_in(bm_request_type) {
             // Internal call-site contract violation: a control-OUT
@@ -5730,7 +5952,7 @@ impl Xhci {
 
         let data_ev = if let Some(data_trb) = data_trb {
             Some(
-                self.await_event(event_wait::Wait::ControlStage, |t| {
+                self.await_control_stage(slot_id, generation, limit, |t| {
                     Self::control_td_event_matches(t, slot_id, data_trb, setup_trb)
                 })
                 .await?,
@@ -5742,7 +5964,7 @@ impl Xhci {
             Self::control_stage_status(&ev, false)?;
         }
         let status_ev = self
-            .await_event(event_wait::Wait::ControlStage, |t| {
+            .await_control_stage(slot_id, generation, limit, |t| {
                 Self::control_td_event_matches(t, slot_id, status_trb, setup_trb)
             })
             .await?;
@@ -6049,6 +6271,7 @@ impl Xhci {
                 return Err(XhciError::NotReady);
             }
             device.endpoint_configuration = true;
+            device.changing = changing::Changing::these(endpoints.iter().map(|ep| ep.dci()));
             let existing_max = device
                 .eps
                 .iter()
@@ -6102,15 +6325,12 @@ impl Xhci {
             if !(2..=31).contains(&dci) {
                 return Err(XhciError::CmdFailed(0xFB));
             }
-            let params = match ep.companion {
-                // SS slot with a companion: burst/mult/ESIT from
-                // the companion, not the USB 2.0 product. A
-                // companion on a non-SS slot is a descriptor-walk
-                // bug and refuses rather than being ignored.
-                Some(companion) => endpoint_context_params_ss(speed, ep, companion),
-                None => endpoint_context_params(speed, ep),
-            }
-            .ok_or(XhciError::CmdFailed(0xFB))?;
+            // SS slot with a companion: burst/mult/ESIT from
+            // the companion, not the USB 2.0 product. A
+            // companion on a non-SS slot is a descriptor-walk
+            // bug and refuses rather than being ignored.
+            let params = context_params(speed, ep, self.hcc_params2(), self.intel)
+                .ok_or(XhciError::CmdFailed(0xFB))?;
             max_dci = max_dci.max(dci as u32);
             add_mask |= 1 << dci;
             let usable = usable_streams.map_or(0, |counts| counts[ep_index]);
@@ -6122,25 +6342,39 @@ impl Xhci {
                 return Err(XhciError::CmdFailed(0xFB));
             }
             let stream_state = if usable != 0 {
-                Some(alloc_stream_endpoint(&self.dma, usable, self.max_psa_size)?)
+                // Used by every task that has a tag, freed by the detach.
+                Some(narf_lib::sync::with_shared_alloc(|| {
+                    alloc_stream_endpoint(&self.dma, usable, self.max_psa_size)
+                })?)
             } else {
                 None
             };
 
-            let tr = dma_alloc_coherent(&self.dma, 4096, DomainId::HOST)
+            // All transfers that an isochronous endpoint has in flight fit in its ring.
+            let ring_trbs = if ep.kind.is_isochronous() {
+                burst::ring_trbs(params.max_esit_payload as usize)
+            } else {
+                CTRL_TR_TRBS
+            };
+            let ring_bytes = burst::ring_bytes(ring_trbs);
+            let tr = dma_alloc_coherent(&self.dma, ring_bytes, DomainId::HOST)
                 .map_err(|_| XhciError::NoMemory)?;
             let tr_phys = tr.dma_addr().raw();
+            let window = u64::from(burst::WINDOW);
+            if tr_phys % window + ring_bytes as u64 > window {
+                return Err(XhciError::NoMemory);
+            }
             // SAFETY: same.
             unsafe {
-                core::ptr::write_bytes(tr.cpu_mut_ptr::<u8>(), 0, 4096);
+                core::ptr::write_bytes(tr.cpu_mut_ptr::<u8>(), 0, ring_bytes);
             }
-            // Plant a Link TRB at slot CTRL_TR_TRBS-1 pointing back
+            // Plant a Link TRB at the last slot pointing back
             // to slot 0 with TC=1. Cycle bit starts at 0 (the
             // producer's pcs starts at 1; first time we cross the
             // Link, hardware sees Cycle=0 matching its initial CCS
             // expectation, follows the link, and toggles. We toggle
             // pcs in lockstep on the producer side).
-            let link_trb_off = ((CTRL_TR_TRBS - 1) * 16) as u64;
+            let link_trb_off = ((ring_trbs - 1) * 16) as u64;
             let link_addr = tr_phys + link_trb_off;
             let link_d3 = (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TC; // TC=1, cycle=0
                                                                       // SAFETY: identity-mapped DMA, offset checked.
@@ -6177,11 +6411,14 @@ impl Xhci {
             let mut isoch_bufs: [Option<DmaBuffer>; ISOCH_PIPELINE_DEPTH] =
                 [None, None, None, None];
             if ep.kind.is_isochronous() {
+                // A SuperSpeed endpoint sends several bursts in an interval. The TRBs of
+                // the TD keep to the 64 KiB boundaries ([`burst::Td`]).
+                let interval = params.max_esit_payload as usize;
                 for slot in isoch_bufs.iter_mut() {
-                    *slot = Some(
-                        dma_alloc_coherent(&self.dma, 4096, DomainId::HOST)
-                            .map_err(|_| XhciError::NoMemory)?,
-                    );
+                    let bytes = interval.max(4096).next_power_of_two();
+                    let buffer = dma_alloc_coherent(&self.dma, bytes, DomainId::HOST)
+                        .map_err(|_| XhciError::NoMemory)?;
+                    *slot = Some(buffer);
                 }
             }
 
@@ -6256,6 +6493,7 @@ impl Xhci {
                 kind: ep.kind,
                 config: endpoints[ep_index],
                 tr,
+                ring_trbs,
                 dma_buf,
                 pcs: 1,
                 enq: 0,
@@ -6363,14 +6601,18 @@ impl Xhci {
         // The originating command's Success event proves the Input Context
         // was consumed; endpoint DMA remains retained in dev.eps.
         let (input, new_eps) = retained.complete();
-        for ep in new_eps {
-            let dci = ep.dci as usize;
-            let need = dci.saturating_sub(2) + 1;
-            while dev.eps.len() < need {
-                dev.eps.push(None);
+        // A usbfs program, a class driver or the enumeration configures the
+        // endpoints, and the interrupt and every other user read the table.
+        narf_lib::sync::with_shared_alloc(|| {
+            for ep in new_eps {
+                let dci = ep.dci as usize;
+                let need = dci.saturating_sub(2) + 1;
+                while dev.eps.len() < need {
+                    dev.eps.push(None);
+                }
+                dev.eps[dci - 2] = Some(ep);
             }
-            dev.eps[dci - 2] = Some(ep);
-        }
+        });
         dev.endpoint_configuration = false;
         claim.published = false;
         let _ = input;
@@ -6430,6 +6672,7 @@ impl Xhci {
                 return Err(XhciError::NotReady);
             }
             device.endpoint_configuration = true;
+            device.changing = changing::Changing::these(dcis.iter().copied());
             device
                 .eps
                 .iter()
@@ -6561,7 +6804,7 @@ impl Xhci {
             .get_mut(slot_id as usize)
             .and_then(Option::as_mut)
             .ok_or(XhciError::CmdFailed(0xFC))?;
-        if device.endpoint_configuration {
+        if device.is_changing(dci) {
             return Err(XhciError::NotReady);
         }
         let ep = device
@@ -6599,7 +6842,7 @@ impl Xhci {
     /// late completion can never alias the next transfer. The
     /// stop retires the whole pipeline, not just this TD.
     pub async fn isoch_out(&self, slot_id: u8, dci: u8, data: &[u8]) -> Result<usize, XhciError> {
-        if data.is_empty() || data.len() > 4096 {
+        if data.is_empty() || data.len() > burst::MAX_INTERVAL {
             return Err(XhciError::CmdFailed(0xF9));
         }
         let generation = self
@@ -6608,11 +6851,11 @@ impl Xhci {
         let token = self.begin_isoch_out(slot_id, dci, generation, data)?;
         match self.wait_isoch_out(&token).await {
             Ok(n) => Ok(n),
-            Err(XhciError::CmdTimeout) => {
+            Err(error) => {
+                // Unless its last event ended it already, which leaves nothing to stop.
                 self.retire_timed_out_isoch(&token).await;
-                Err(XhciError::CmdTimeout)
+                Err(error)
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -6627,7 +6870,7 @@ impl Xhci {
     /// Set TR Dequeue retirement of the posted TRB on timeout
     /// (#885, #2060).
     pub async fn isoch_in(&self, slot_id: u8, dci: u8, out: &mut [u8]) -> Result<usize, XhciError> {
-        if out.is_empty() || out.len() > 4096 {
+        if out.is_empty() || out.len() > burst::MAX_INTERVAL {
             return Err(XhciError::CmdFailed(0xF9));
         }
         let generation = self
@@ -6636,15 +6879,15 @@ impl Xhci {
         let token = self.begin_isoch_in(slot_id, dci, generation, out.len())?;
         match self.wait_isoch_in(&token, out).await {
             Ok(n) => Ok(n),
-            Err(XhciError::CmdTimeout) => {
+            Err(error) => {
+                // Unless its last event ended it already, which leaves nothing to stop.
                 self.retire_timed_out_isoch(&token).await;
-                Err(XhciError::CmdTimeout)
+                Err(error)
             }
-            Err(error) => Err(error),
         }
     }
 
-    /// Retire a timed-out isoch TD: Stop Endpoint + Set TR Dequeue
+    /// Retire an isoch TD that timed out or failed: Stop Endpoint + Set TR Dequeue
     /// Pointer, queued-event purge, claim release — the same
     /// coordinator as [`Xhci::stop_bulk`]. Without it the posted
     /// Isoch TRB stays live, still pointing at its per-transfer
@@ -6677,11 +6920,12 @@ impl Xhci {
         data: &[u8],
     ) -> Result<IsochToken, XhciError> {
         if !(2..=31).contains(&dci)
-            || !(1..=4096).contains(&length)
+            || !(1..=burst::MAX_INTERVAL).contains(&length)
             || (direction == BulkDirection::Out && data.len() != length)
         {
             return Err(XhciError::CmdFailed(0xF9));
         }
+        let version = self.version();
         let token = {
             let mut devices = self.devices.lock();
             let device = devices
@@ -6691,9 +6935,10 @@ impl Xhci {
             if generation == 0 || device.generation != generation {
                 return Err(XhciError::CmdFailed(0xFD));
             }
-            if device.endpoint_configuration {
+            if device.is_changing(dci) {
                 return Err(XhciError::NotReady);
             }
+            let speed = device.speed;
             let ep = device
                 .eps
                 .get_mut(usize::from(dci - 2))
@@ -6706,10 +6951,22 @@ impl Xhci {
             if ep.kind != expected {
                 return Err(XhciError::CmdFailed(0xF8));
             }
+            let max_burst = ep
+                .config
+                .companion
+                .map_or(0, |companion| companion.max_burst);
+            let bursts = if version < 0x100 {
+                0
+            } else {
+                let packets = length.div_ceil(usize::from(ep.max_packet).max(1));
+                burst::trb_bits(speed, max_burst, packets as u32)
+            };
+            let max_packet = ep.max_packet;
             let EndpointState {
                 isoch,
                 isoch_bufs,
                 tr,
+                ring_trbs,
                 pcs,
                 enq,
                 ..
@@ -6724,6 +6981,9 @@ impl Xhci {
                 .get(slot)
                 .and_then(Option::as_ref)
                 .ok_or(XhciError::NotReady)?;
+            if length > dma.len() {
+                return Err(XhciError::CmdFailed(0xF9));
+            }
             isoch
                 .begin_on(
                     slot,
@@ -6737,7 +6997,7 @@ impl Xhci {
                     length,
                     || {
                         // SAFETY: the ownership claim is recorded before this closure;
-                        // this slot's page is owned by this TD alone, and length is <= 4096.
+                        // this slot's buffer is owned by this TD alone and holds length.
                         unsafe {
                             if direction == BulkDirection::In {
                                 core::ptr::write_bytes(dma.cpu_mut_ptr::<u8>(), 0, length);
@@ -6751,7 +7011,15 @@ impl Xhci {
                         }
                         dma.sync(0, length);
                         device_dma_barrier();
-                        enqueue_isoch_on(tr, pcs, enq, dma.dma_addr().raw(), length as u32)
+                        let td = burst::Td {
+                            phys: dma.dma_addr().raw(),
+                            len: length as u32,
+                            max_packet,
+                            version,
+                            bursts,
+                            input: direction == BulkDirection::In,
+                        };
+                        enqueue_isoch_on(tr, *ring_trbs, pcs, enq, &td)
                     },
                 )
                 .map_err(bulk_error)?
@@ -6980,7 +7248,7 @@ impl Xhci {
             if generation == 0 || device.generation != generation {
                 return Err(XhciError::CmdFailed(0xFD));
             }
-            if device.endpoint_configuration {
+            if device.is_changing(dci) {
                 return Err(XhciError::NotReady);
             }
             let ep = device
@@ -7252,8 +7520,8 @@ impl Xhci {
             .map(|device| self.read_endpoint_context(device, dci).0)
     }
 
-    /// Whether commands about the endpoints of a slot are under way, for
-    /// which transfers on it wait.
+    /// Whether a command about the slot or its endpoints is under way, for which
+    /// requests on its default pipe and further commands wait.
     pub(crate) fn slot_is_changing(&self, slot_id: u8) -> bool {
         self.devices
             .lock()
@@ -7921,7 +8189,7 @@ impl Xhci {
             .and_then(|s| s.as_ref())
             .ok_or(XhciError::CmdFailed(0xFA))?;
         if !(2..=31).contains(&dci)
-            || dev.endpoint_configuration
+            || dev.is_changing(dci)
             || ep.kind != kind
             || ep.bulk.active()
             || ep.isoch.active()
@@ -7996,15 +8264,7 @@ fn next_device_generation() -> Result<u64, XhciError> {
 /// Order device-visible DMA, including devices outside ARM's inner-shareable
 /// CPU domain. Cache maintenance remains owned by the host-controller API.
 fn device_dma_barrier() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: orders normal-memory DMA against device accesses, no pointers.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_arch::barrier::dma_mb();
 }
 
 fn bulk_error(error: bulk_owner::Error) -> XhciError {
@@ -8047,6 +8307,7 @@ impl control_cancel::Bus for ControlCancel<'_> {
         let target =
             (device.ctrl_tr.dma_addr().raw() + (enqueue as u64) * 16) | u64::from(cycle & 1);
         device.endpoint_configuration = true;
+        device.changing = changing::Changing::these([DCI_CONTROL_EP as u8]);
         Ok(control_cancel::Plan {
             slot: self.slot,
             generation: self.generation,
@@ -8138,11 +8399,17 @@ impl cmd_abort::Bus for CommandRingAbort<'_> {
 }
 
 /// [`Xhci::slots_resetting`] for the length of a controller reset, on every
-/// way out of it. Declared after the slot-table guard, so it ends first.
+/// way out of it.
 struct SlotsResetting<'a>(&'a core::sync::atomic::AtomicBool);
 impl<'a> SlotsResetting<'a> {
-    fn begin(flag: &'a core::sync::atomic::AtomicBool) -> Self {
+    /// Close the slot table and unlock it. Whoever has it locked before this is
+    /// through with it, and nobody is let in after.
+    fn begin<T>(
+        slots: narf_lib::sync::IrqSafeSpinLockGuard<'_, T>,
+        flag: &'a core::sync::atomic::AtomicBool,
+    ) -> Self {
         flag.store(true, Ordering::Release);
+        drop(slots);
         Self(flag)
     }
 }
@@ -8152,23 +8419,13 @@ impl Drop for SlotsResetting<'_> {
     }
 }
 
-/// Take `lock`, waiting for a holder on another CPU; `None` while a
-/// [`SlotsResetting`] is held along with it.
+/// Take `lock`; `None` between the two ends of a [`SlotsResetting`].
 fn lock_unless_resetting<'a, T>(
     lock: &'a IrqSafeSpinLock<T>,
     resetting: &core::sync::atomic::AtomicBool,
 ) -> Option<narf_lib::sync::IrqSafeSpinLockGuard<'a, T>> {
-    loop {
-        if let Some(guard) = lock.try_lock() {
-            return Some(guard);
-        }
-        if resetting.load(Ordering::Acquire) {
-            return None;
-        }
-        // `try_lock` answers nobody by itself.
-        narf_lib::sync::service_masked_spin();
-        core::hint::spin_loop();
-    }
+    let guard = lock.lock();
+    (!resetting.load(Ordering::Acquire)).then_some(guard)
 }
 
 struct AddressAttempt<'a> {
@@ -8373,7 +8630,6 @@ fn enqueue_normal_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, 
     unsafe {
         core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 12), d3);
     }
-    compiler_fence(Ordering::SeqCst);
     tr.sync(trb_off as usize, 16);
     device_dma_barrier();
     *enq += 1;
@@ -8384,50 +8640,77 @@ fn enqueue_normal_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, 
 /// logic as [`enqueue_normal_on`]; differs only in the TRB type
 /// (5 = Isoch, xHCI 1.2 §6.4.1.3 Table 6-49) and the SIA bit set
 /// so the controller schedules in the next available frame instead
-/// of waiting for a host-specified Frame ID. TBC/TLBPC stay 0
-/// (single burst, single packet per burst) — enough for the
-/// bring-up targets that use 1-packet-per-bInterval (USB 2.0
-/// full-speed). Returns the Isoch TRB's address: the Transfer
-/// Event for this transfer points back at it (§6.4.2.1), which is
+/// of waiting for a host-specified Frame ID. `bursts` has TBC and
+/// TLBPC ([`burst::trb_bits`]). Returns the addresses of the TD's TRBs: a Transfer
+/// Event for this transfer points back at one of them (§6.4.2.1), which is
 /// what the isoch owner state pointer-matches on (#885).
-fn enqueue_isoch_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, len: u32) -> u64 {
-    // Slot CTRL_TR_TRBS-1 is the Link TRB planted at ring
-    // construction; same wrap rule as the Normal path.
-    if *enq == CTRL_TR_TRBS - 1 {
-        let link_off = ((CTRL_TR_TRBS - 1) * 16) as u64;
-        let link_d3 = (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TC | (*pcs & TRB_CYCLE_BIT);
-        // SAFETY: identity-mapped DMA, offset in-page.
+///
+/// A TD of several TRBs is the controller's all at once: the cycle bit of its first TRB
+/// is written last (`giveback_first_trb`). A Link TRB within it has the chain bit. The ring
+/// has `trbs` TRBs.
+fn enqueue_isoch_on(
+    tr: &DmaBuffer,
+    trbs: usize,
+    pcs: &mut u32,
+    enq: &mut usize,
+    td: &burst::Td,
+) -> bulk_owner::Posted {
+    let hand_over = |offset: u64, word: u32| {
+        // SAFETY: identity-mapped DMA; every offset is of a TRB of the ring.
         unsafe {
-            core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(link_off + 12), link_d3);
+            core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(offset + 12), word);
         }
-        tr.sync(link_off as usize, 16);
+        tr.sync(offset as usize, 16);
         device_dma_barrier();
-        *enq = 0;
-        *pcs ^= 1;
+    };
+    let ring = tr.dma_addr().raw();
+    let link_off = ((trbs - 1) * 16) as u64;
+    let mut posted = bulk_owner::Posted {
+        ring: (ring, ring + link_off),
+        ..Default::default()
+    };
+    let mut first = None;
+    for (index, words) in td.trbs().enumerate() {
+        // The last slot is the Link TRB planted at ring
+        // construction; same wrap rule as the Normal path.
+        if *enq == trbs - 1 {
+            let chain = if index == 0 { 0 } else { TRB_CH };
+            let cycle = *pcs & TRB_CYCLE_BIT;
+            hand_over(
+                link_off,
+                (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TC | chain | cycle,
+            );
+            *enq = 0;
+            *pcs ^= 1;
+        }
+        let trb_off = (*enq * 16) as u64;
+        let trb_addr = ring + trb_off;
+        // SAFETY: identity-mapped DMA; the offset is of a TRB of the ring.
+        unsafe {
+            core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off), words[0]);
+            core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 4), words[1]);
+            core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 8), words[2]);
+        }
+        tr.sync(trb_off as usize, 16);
+        device_dma_barrier();
+        let last_word = words[3] | (*pcs & TRB_CYCLE_BIT);
+        if index == 0 {
+            first = Some((trb_off, last_word));
+            (posted.first, posted.head) = (trb_addr, words[2] & burst::LENGTH);
+        } else {
+            hand_over(trb_off, last_word);
+        }
+        if words[3] & TRB_CH == 0 {
+            posted.last = trb_addr;
+        } else {
+            posted.before += 1;
+        }
+        *enq += 1;
     }
-    let trb_off = (*enq * 16) as u64;
-    let trb_addr = tr.dma_addr().raw() + trb_off;
-    // TRB words from the pure encoder (xHCI 1.2 §6.4.1.3), pinned
-    // by the isoch tests — same words the branch's
-    // `ep_enqueue_isoch` wrote before #1703's free-fn split.
-    let words = Xhci::isoch_trb_words(phys, len, *pcs);
-    // SAFETY: identity-mapped DMA; offset in-page.
-    unsafe {
-        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off), words[0]);
-        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 4), words[1]);
-        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 8), words[2]);
+    if let Some((offset, word)) = first {
+        hand_over(offset, word);
     }
-    tr.sync(trb_off as usize, 16);
-    device_dma_barrier();
-    // SAFETY: same.
-    unsafe {
-        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 12), words[3]);
-    }
-    compiler_fence(Ordering::SeqCst);
-    tr.sync(trb_off as usize, 16);
-    device_dma_barrier();
-    *enq += 1;
-    trb_addr
+    posted
 }
 
 /// xHCI controller handle. Wrapped in `Arc` so callers can hold a
@@ -8690,22 +8973,14 @@ pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
     // SAFETY: the DT node is the claiming driver's exclusive
     // claim and `base`/`len` are its firmware-described
     // register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let mmio = MmioRegion {
-        phys: narf_memory::PhysAddr::new(base),
-        virt: region.va(),
-        len,
-        kind: BarKind::Mmio64 {
-            prefetchable: false,
-        },
-    };
-    // SAFETY: caller owns the window exclusively (above).
-    let dev = unsafe { Xhci::bring_up_mmio(&device, &cap, mmio) }
+    let claim = unsafe { narf_bus::claim_mmio(base, len, "xhci-hcd") }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    register_controller(dev, &device, &cap)
+    // SAFETY: caller owns the window exclusively (above).
+    let dev = unsafe { Xhci::bring_up_mmio(&device, &cap, claim.region()) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    register_controller(dev, &device, &cap)?;
+    claim.keep();
+    Ok(())
 }
 
 /// xHCI suspend handler — halts the controller (R/S bit cleared

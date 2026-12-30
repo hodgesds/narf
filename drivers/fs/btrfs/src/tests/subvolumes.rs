@@ -10,9 +10,10 @@
 use super::snapshots::check_ref_counts;
 use super::*;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
-type Dir = Arc<dyn DirOps>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
+type Dir = TcbArc<dyn DirOps>;
 
 fn result(r: Result<(), &'static str>) -> TestResult {
     match r {
@@ -25,7 +26,7 @@ fn done<T>(r: Option<Result<T, FsError>>, why: &'static str) -> Result<T, &'stat
     r.and_then(|r| r.ok()).ok_or(why)
 }
 
-fn put(file: &Arc<dyn FileOps>, body: &[u8]) -> Result<(), &'static str> {
+fn put(file: &TcbArc<dyn FileOps>, body: &[u8]) -> Result<(), &'static str> {
     match poll_once(file.write(0, body)) {
         Some(Ok(n)) if n == body.len() => Ok(()),
         _ => Err("write failed"),
@@ -36,7 +37,7 @@ fn sync(vol: &Vol) -> Result<(), &'static str> {
     done(poll_once(vol.sync_to_disk()), "sync failed")
 }
 
-fn file_in(dir: &Dir, name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn file_in(dir: &Dir, name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     done(poll_once(dir.lookup_async(name)), "lookup failed")
 }
 

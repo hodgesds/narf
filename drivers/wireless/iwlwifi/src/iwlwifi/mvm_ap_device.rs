@@ -10,6 +10,7 @@ use super::super::ap_host as host;
 use super::*;
 use alloc::vec;
 pub(super) use host::{error, Operation};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::ap_control::ApControlAuthority;
 type Start = (
     Box<super::super::ap_wire::Plan>,
@@ -133,7 +134,8 @@ impl Device {
         self.ap_host.stage_early(self, authority, operation)
     }
     async fn stop_ap_locked(&self, state: &mut State) -> Result<(), &'static str> {
-        if let Some(owner) = self.ap_host.active.lock().take() {
+        let owner = self.ap_host.active.lock().take();
+        if let Some(owner) = owner {
             owner.retire();
         }
         let ap = state.ap.take();
@@ -186,7 +188,8 @@ impl Device {
         .await
     }
     pub(super) fn ap_request_stop(&self) {
-        if let Some(owner) = self.ap_host.active.lock().clone() {
+        let owner = self.ap_host.active.lock().clone();
+        if let Some(owner) = owner {
             owner.retire();
         }
         if !self.stopping.swap(true, Ordering::AcqRel) {
@@ -354,9 +357,9 @@ impl Device {
             }
             early.as_ref().unwrap().validate(&plan).map_err(|_| 22)?;
             let device = self.me.upgrade().ok_or(19)?;
-            let iface: Arc<dyn WirelessNetIface> = device.clone();
+            let iface: TcbArc<dyn WirelessNetIface> = device.clone();
             let proof = super::super::ap_owner::Owner::new(
-                Arc::downgrade(&iface),
+                TcbArc::downgrade(&iface),
                 authority.identity().map_err(|_| 1)?,
                 authority.event_authority().map_err(|_| 1)?,
                 request.as_ref().unwrap().authority.clone(),

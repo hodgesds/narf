@@ -24,6 +24,7 @@ use narf_lib::id::DomainId;
 use narf_net::txq::{TxRefusal, TxSkbInfo};
 
 use crate::kabi_data::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The kernel's id: the call gate calls its callbacks straight through.
 const OWNER: u64 = 0;
@@ -202,7 +203,7 @@ extern "C" fn select(
 fn smoke_kabi_data_owned_frames_cross_and_come_back() -> TestResult {
     const TOKEN: u64 = 0xffff_ff31;
     let dom = DomainId::DRIVER_0;
-    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
+    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_pci_netif_for_test(
         OWNER,
         TOKEN,
         [2, 0, 0, 0, 0x31, 1],
@@ -232,7 +233,7 @@ fn smoke_kabi_data_owned_frames_cross_and_come_back() -> TestResult {
         bp.tx_uses_picked_queue(),
         bp.tx_queue(0)
             .zip(owner_txq(OWNER, txq))
-            .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)),
+            .is_some_and(|(a, b)| TcbArc::ptr_eq(&a, &b)),
         bp.tx_queue(1).is_none(),
         bp.tx_select_queue_skb(
             &[1, 2, 3],
@@ -240,6 +241,7 @@ fn smoke_kabi_data_owned_frames_cross_and_come_back() -> TestResult {
                 priority: 6,
                 rx_queue: Some(3),
                 edt_ns: 0,
+                ..Default::default()
             },
         ) == 0,
         SELECTED.load(SeqCst) == (u64::from(SELECT_SKB) << 56) | (3u64 << 48) | (6u64 << 32) | 3,
@@ -345,7 +347,7 @@ fn smoke_kabi_data_registry_adapter_publishes_queue_rings() -> TestResult {
     use crate::kabi_data_rx::*;
     const TOKEN: u64 = 0xffff_ff32;
     let dom = DomainId::DRIVER_0;
-    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
+    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_pci_netif_for_test(
         OWNER,
         TOKEN,
         [2, 0, 0, 0, 0x32, 1],
@@ -706,7 +708,7 @@ extern "C" fn xmit_copy_module(
 fn smoke_kabi_data_try_xmit_copy_charge_crosses() -> TestResult {
     const TOKEN: u64 = 0xffff_ff36;
     let dom = DomainId::DRIVER_0;
-    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
+    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_pci_netif_for_test(
         OWNER,
         TOKEN,
         [2, 0, 0, 0, 0x36, 1],
@@ -777,7 +779,7 @@ kernel_test_in!("modules/kabi", smoke_kabi_data_try_xmit_copy_charge_crosses);
 /// completion free a newly admitted owner in the same slab slot.
 fn smoke_kabi_data_copy_charges_retire_independently() -> TestResult {
     const TOKEN: u64 = 0xffff_ff38;
-    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
+    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_pci_netif_for_test(
         OWNER,
         TOKEN,
         [2, 0, 0, 0, 0x38, 1],
@@ -876,7 +878,7 @@ fn smoke_kabi_data_ring_rx_hands_over_module_buffer() -> TestResult {
     use crate::kabi_data_rx::*;
     const TOKEN: u64 = 0xffff_ff37;
     let dom = DomainId::DRIVER_0;
-    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
+    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_pci_netif_for_test(
         OWNER,
         TOKEN,
         [2, 0, 0, 0, 0x37, 1],

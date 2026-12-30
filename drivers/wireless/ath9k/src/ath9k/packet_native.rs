@@ -1595,7 +1595,8 @@ impl Port for Native {
                 }
                 let action = || {
                     self.physical_readback(active, periodic.is_some())?;
-                    if let Some(expected) = *self.ani_expected.lock() {
+                    let expected = *self.ani_expected.lock();
+                    if let Some(expected) = expected {
                         expected.readback(&ar9003_ani::Unchecked { native: self })?;
                     }
                     if self.manual.bound() {

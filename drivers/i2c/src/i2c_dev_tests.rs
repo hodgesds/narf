@@ -22,6 +22,7 @@ use super::*;
 use crate::smbus::{I2cFunc, SmbusOp};
 use crate::xfer::*;
 use crate::{I2cBus, I2cError, I2cOp};
+use narf_lib::tcb_arena::TcbArc;
 
 fn run<F: core::future::Future>(f: F) -> F::Output {
     narf_scheduler::block_on_spin(f)
@@ -140,6 +141,7 @@ struct Mem;
 
 impl IoctlContext for Mem {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address == 0 {
             return Err(FsError::BadAddress);
         }
@@ -156,6 +158,7 @@ impl IoctlContext for Mem {
     }
 
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address == 0 {
             return Err(FsError::BadAddress);
         }
@@ -171,7 +174,7 @@ impl IoctlContext for Mem {
     }
 }
 
-fn ioctl(f: &Arc<dyn FileOps>, cmd: u32, arg: u64) -> i64 {
+fn ioctl(f: &TcbArc<dyn FileOps>, cmd: u32, arg: u64) -> i64 {
     match run(f.ioctl_user(cmd, arg, &Mem)) {
         Ok(v) => v as i64,
         Err(_) => i64::MIN,
@@ -182,7 +185,7 @@ fn ptr<T>(v: &mut T) -> u64 {
     v as *mut T as u64
 }
 
-fn walk(path: &str) -> Option<Arc<Kobject>> {
+fn walk(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = get_root();
     for c in path.split('/').filter(|c| !c.is_empty()) {
         k = k.get_child(c)?;
@@ -218,7 +221,7 @@ struct RawSmbus {
     data: u64,
 }
 
-fn smbus(f: &Arc<dyn FileOps>, rw: u8, cmd: u8, size: u32, data: &mut [u8; 34]) -> i64 {
+fn smbus(f: &TcbArc<dyn FileOps>, rw: u8, cmd: u8, size: u32, data: &mut [u8; 34]) -> i64 {
     let mut a = RawSmbus {
         read_write: rw,
         command: cmd,
@@ -317,6 +320,117 @@ fn smoke_i2c_dev_numbers_and_publishes_adapters() -> TestResult {
 kernel_test_in!(
     "drivers-i2c/i2c-dev",
     smoke_i2c_dev_numbers_and_publishes_adapters
+);
+
+/// Run the other tasks until `done` holds; false when it does not within
+/// `ms`.
+fn rounds_until(ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = narf_time::Deadline::after_ms(ms);
+    while !done() {
+        if end.expired() {
+            return false;
+        }
+        let _ = narf_scheduler::poll_one_round();
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// `i2c_del_adapter` waits for whoever still uses the adapter, and the number
+/// is not given to another one before. A caller that cannot sleep goes on, and
+/// the bus gets nothing more from an open file.
+fn smoke_i2c_del_adapter_waits_for_its_users() -> TestResult {
+    let isolated = registry::__isolate_for_test();
+    let r = (|| {
+        let bus: Arc<dyn I2cBus> = FakeEeprom::new("first");
+        let first = registry::add_adapter(bus.clone()).ok_or("add the first")?;
+        let file = open_client(&first).map_err(|_| "open")?;
+        let client = client::new_client_device(&bus, 0x51, "24c02").map_err(|_| "client")?;
+        let got = registry::get_adapter(0).ok_or("get_adapter")?;
+        if ioctl(&file, I2C_SLAVE, 0x50) != 0 {
+            return Err("I2C_SLAVE 0x50");
+        }
+
+        let returned = Arc::new(AtomicU32::new(0));
+        let (task, going) = (returned.clone(), first.clone());
+        narf_scheduler::spawn_stackful_with_spec(
+            async move {
+                let removed = registry::del_adapter(&going);
+                task.store(if removed { 1 } else { 2 }, Ordering::Release);
+            },
+            narf_scheduler::TaskSpec::kernel_any(),
+            narf_scheduler::StackfulOptions::default(),
+        );
+        let back = || returned.load(Ordering::Acquire) != 0;
+        if !rounds_until(2_000, || lookup("i2c-0").is_none()) {
+            return Err("the node of a removed adapter stayed");
+        }
+        if rounds_until(20, back) {
+            return Err("the removal did not wait for its users");
+        }
+        // As in Linux, what was open goes on; nothing new begins.
+        if run(file.write(0, &[0x10, 0xaa])) != Ok(2) {
+            return Err("an open file stopped before its adapter was gone");
+        }
+        if registry::get_adapter(0).is_some()
+            || registry::count() != 0
+            || open_client(&first).is_ok()
+            || client::new_client_device(&bus, 0x52, "24c02").is_ok()
+        {
+            return Err("an adapter that is being removed took a new user");
+        }
+        let second = registry::add_adapter(FakeEeprom::new("second")).ok_or("add the second")?;
+        if second.nr() != 1 {
+            return Err("the number of an adapter in use was given away");
+        }
+        drop(client);
+        drop(got);
+        if rounds_until(20, back) {
+            return Err("the removal did not wait for the open file");
+        }
+        drop(file);
+        if !rounds_until(2_000, back) || returned.load(Ordering::Acquire) != 1 {
+            return Err("the removal did not end with its last user");
+        }
+
+        // This caller has no stack to sleep on.
+        let file = open_client(&second).map_err(|_| "open the second")?;
+        if !registry::del_adapter(&second) || registry::del_adapter(&second) {
+            return Err("an adapter is removed once");
+        }
+        if run(file.write(0, &[0x10, 0xaa])) != Err(FsError::NoDevice) {
+            return Err("a transfer reached the bus of a removed adapter");
+        }
+        let third = registry::add_adapter(FakeEeprom::new("third")).ok_or("add the third")?;
+        let fourth = registry::add_adapter(FakeEeprom::new("fourth")).ok_or("add the fourth")?;
+        if (third.nr(), fourth.nr()) != (0, 2) {
+            return Err("only the number of the open adapter is taken");
+        }
+        drop(file);
+        let mut freed = false;
+        for _ in 0..100 {
+            let _ = rounds_until(5, || false);
+            let next = registry::add_adapter(FakeEeprom::new("next")).ok_or("add the next")?;
+            freed = next.nr() == 1;
+            registry::del_adapter(&next);
+            if freed {
+                break;
+            }
+        }
+        if !freed {
+            return Err("the last close did not free the number");
+        }
+        Ok(())
+    })();
+    drop(isolated);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers-i2c/i2c-dev",
+    smoke_i2c_del_adapter_waits_for_its_users
 );
 
 fn smoke_i2c_dev_ioctls_round_trip_eeprom() -> TestResult {

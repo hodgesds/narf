@@ -6,11 +6,11 @@
 //! frame crate owns the proc registry and installs the two hooks.
 
 use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt::Write;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use super::options::{opt_val_name, Opt};
 use super::{
@@ -33,7 +33,7 @@ static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(Non
 /// for bonds that already exist.
 pub fn install_proc_hooks(add: fn(&str, u64), remove: fn(&str)) {
     *PROC_HOOKS.lock() = Some((add, remove));
-    let bonds: Vec<Arc<BondDev>> = BONDS.lock().iter().cloned().collect();
+    let bonds: TcbChunks<TcbArc<BondDev>> = BONDS.lock().iter().cloned().collect();
     for bond in bonds {
         if let Some(dev) = bond.dev() {
             add(&bond.name, dev.net_ns_id);
@@ -99,7 +99,7 @@ pub fn proc_dev_show(name: &str, net_admin: bool) -> String {
         if ad {
             let _ = show_ad_master(&mut out, name, &s, net_admin);
         }
-        let slaves: Vec<DevUid> = s.slaves.iter().map(|sl| sl.uid).collect();
+        let slaves: TcbChunks<DevUid> = s.slaves.iter().map(|sl| sl.uid).collect();
         (ad, slaves)
     };
     // One slave at a time: the lock keeps interrupts off.

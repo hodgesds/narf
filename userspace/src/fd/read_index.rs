@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::FileOps;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 const COLD: u8 = 0;
 const LIVE: u8 = 1;
@@ -40,6 +41,7 @@ impl SharedTable {
         let id = NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed);
         table.read_view = Some(Arc::clone(&view));
         table.owner_id = id;
+        table.charge_extent();
         Self {
             inner: IrqSafeSpinLock::new(table),
             view,
@@ -102,11 +104,11 @@ impl SharedTable {
     }
 }
 
-impl Drop for SharedTable {
-    fn drop(&mut self) {
-        // The last user has closed the files (`put_files`). What can be left is
-        // what a lookup that raced with that still installed, or a whole table
-        // dropped by a test.
+impl SharedTable {
+    /// Take out the files that are left, in descriptor order, and end the record locks
+    /// that the table holds. What a file has registered is still to be released
+    /// ([`super::release_registration`]).
+    pub(super) fn take_left(&mut self) -> Vec<TcbArc<dyn FileOps>> {
         let table =
             core::mem::replace(&mut self.inner, IrqSafeSpinLock::new(FdTable::new())).into_inner();
         let FdTable {
@@ -121,8 +123,23 @@ impl Drop for SharedTable {
         if record_locks {
             locks::release_posix_owner(self.id);
         }
-        for entry in slots.into_iter().flatten() {
-            super::release_registration(self.cleanup_task, &entry.ops);
+        slots.into_iter().flatten().map(|entry| entry.ops).collect()
+    }
+
+    /// The task that was the first to use this table.
+    pub(super) fn cleanup_task(&self) -> u64 {
+        self.cleanup_task
+    }
+}
+
+impl Drop for SharedTable {
+    fn drop(&mut self) {
+        // The last user has closed the files (`put_files`). What can be left is
+        // what a lookup that raced with that still installed. The lookup may be deep
+        // in its task's stack, and the end of a socket goes deep itself.
+        let left = self.take_left();
+        if left.iter().any(|ops| super::registered(ops).is_some()) {
+            super::release_later(self.cleanup_task, left);
         }
     }
 }
@@ -168,7 +185,7 @@ impl Drop for TableGuard<'_> {
 
 /// Owned fdget result. No RCU borrow escapes into I/O or a park boundary.
 pub(crate) struct ResolvedFd {
-    pub ops: Arc<dyn FileOps>,
+    pub ops: TcbArc<dyn FileOps>,
     pub description: Description,
     pub flags: u32,
 }
@@ -185,7 +202,7 @@ impl core::fmt::Debug for ResolvedFd {
 impl ResolvedFd {
     fn from_table(table: &FdTable, fd: u32) -> Option<Self> {
         Some(Self {
-            ops: Arc::clone(&table.get(fd)?.ops),
+            ops: TcbArc::clone(&table.get(fd)?.ops),
             description: table.description(fd)?,
             flags: table.get(fd)?.flags,
         })
@@ -194,7 +211,7 @@ impl ResolvedFd {
 
 #[derive(Debug)]
 struct Slot {
-    ops: Weak<dyn FileOps>,
+    ops: TcbWeak<dyn FileOps>,
     description: Weak<OpenFileDescription>,
     flags: u32,
 }
@@ -202,7 +219,7 @@ struct Slot {
 impl Slot {
     fn new(entry: &FdEntry, description: &Description) -> Self {
         Self {
-            ops: Arc::downgrade(&entry.ops),
+            ops: TcbArc::downgrade(&entry.ops),
             description: Arc::downgrade(description),
             flags: entry.flags,
         }
@@ -210,7 +227,7 @@ impl Slot {
 
     fn same_as(&self, other: &Self) -> bool {
         self.flags == other.flags
-            && Weak::ptr_eq(&self.ops, &other.ops)
+            && TcbWeak::ptr_eq(&self.ops, &other.ops)
             && Weak::ptr_eq(&self.description, &other.description)
     }
 }
@@ -429,11 +446,11 @@ mod tests {
     use super::*;
     use crate::abi_test_support::*;
 
-    fn file() -> Arc<dyn FileOps> {
-        Arc::new(crate::fd::ConsoleFile::new())
+    fn file() -> TcbArc<dyn FileOps> {
+        TcbArc::new(crate::fd::ConsoleFile::new())
     }
 
-    fn entry(ops: Arc<dyn FileOps>) -> FdEntry {
+    fn entry(ops: TcbArc<dyn FileOps>) -> FdEntry {
         FdEntry {
             ops,
             offset: 0,
@@ -442,7 +459,7 @@ mod tests {
         }
     }
 
-    fn table(ops: Arc<dyn FileOps>) -> Arc<SharedTable> {
+    fn table(ops: TcbArc<dyn FileOps>) -> Arc<SharedTable> {
         let mut table = FdTable::new();
         table.set(4, entry(ops));
         Arc::new(SharedTable::new(table, 0))
@@ -450,8 +467,8 @@ mod tests {
 
     fn smoke_fd_rcu_mutation_and_reuse() -> TestResult {
         let first = file();
-        let table = table(Arc::clone(&first));
-        if !Arc::ptr_eq(&lookup(&table, 4).unwrap().ops, &first) {
+        let table = table(TcbArc::clone(&first));
+        if !TcbArc::ptr_eq(&lookup(&table, 4).unwrap().ops, &first) {
             return TestResult::Fail("initial lookup changed file identity");
         }
         {
@@ -462,9 +479,9 @@ mod tests {
             return TestResult::Fail("mutable descriptor flags were not published");
         }
         let second = file();
-        table.lock().set(4, entry(Arc::clone(&second)));
+        table.lock().set(4, entry(TcbArc::clone(&second)));
         let resolved = lookup(&table, 4).unwrap();
-        if !Arc::ptr_eq(&resolved.ops, &second) || resolved.flags != 0 {
+        if !TcbArc::ptr_eq(&resolved.ops, &second) || resolved.flags != 0 {
             return TestResult::Fail("reused slot retained the previous descriptor");
         }
         table.lock().take(4);
@@ -624,12 +641,63 @@ mod tests {
     }
     kernel_test_in!("syscall_abi/fd_rcu", smoke_fd_rcu_last_exit_releases_socket);
 
+    /// A table that goes with the last lookup, and has a socket in it: a kernel task
+    /// releases the name of that.
+    fn smoke_fd_rcu_last_lookup_leaves_the_socket_to_a_task() -> TestResult {
+        with_setup(|| {
+            let path = b"\0fd-rcu-last-lookup";
+            let mut addr = [0u8; 64];
+            addr[..2].copy_from_slice(&1u16.to_ne_bytes());
+            addr[2..2 + path.len()].copy_from_slice(path);
+            let open = || {
+                call(Syscall::SocketOpen.raw(), a2(1, 1, 0))
+                    .filter(|&fd| fd >= 0)
+                    .ok_or("a socket did not open")
+            };
+            let bind = |fd: i64| {
+                call(
+                    Syscall::SocketBind.raw(),
+                    a2(fd as u64, addr.as_ptr() as u64, (2 + path.len()) as u64),
+                )
+            };
+            let (first, second) = (open()?, open()?);
+            if bind(first) != Some(0) {
+                return Err("first bind failed");
+            }
+            // Out of the task's table without what a close does.
+            let closed = crate::fd::with_table(FAKE_TASK, |t| t.take(first as u32))
+                .flatten()
+                .ok_or("the first socket has no file")?;
+            let held = table(TcbArc::clone(&closed.ops));
+            drop(closed);
+            if bind(second) == Some(0) {
+                return Err("a held table did not keep the name of its socket");
+            }
+            narf_scheduler::__reset_queues_for_test();
+            let released = narf_scheduler::__wait_off_this_cpu_for_test(
+                || drop(held),
+                || bind(second) == Some(0),
+                5_000_000_000,
+            );
+            crate::fd::detach(FAKE_TASK);
+            if released {
+                Ok(())
+            } else {
+                Err("the end of a table left the name of its socket behind")
+            }
+        })
+    }
+    kernel_test_in!(
+        "syscall_abi/fd_rcu",
+        smoke_fd_rcu_last_lookup_leaves_the_socket_to_a_task
+    );
+
     fn smoke_fd_rcu_fork_share_and_unshare() -> TestResult {
         with_setup(|| {
             let shared = FAKE_TASK + 1;
             let forked = FAKE_TASK + 2;
             let first = file();
-            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(Arc::clone(&first))));
+            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(TcbArc::clone(&first))));
             drop(crate::fd::lookup(FAKE_TASK, 4));
             crate::fd::share(FAKE_TASK, shared);
             drop(crate::fd::lookup(shared, 4));
@@ -642,9 +710,9 @@ mod tests {
                 return Err("forked table was skipped by the file alias check");
             }
             let second = file();
-            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(Arc::clone(&second))));
-            if !Arc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
-                || !Arc::ptr_eq(&crate::fd::lookup(forked, 4).unwrap().ops, &first)
+            crate::fd::with_table(FAKE_TASK, |t| t.set(4, entry(TcbArc::clone(&second))));
+            if !TcbArc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
+                || !TcbArc::ptr_eq(&crate::fd::lookup(forked, 4).unwrap().ops, &first)
             {
                 return Err("fork/shared table read views have incorrect ownership");
             }
@@ -657,7 +725,7 @@ mod tests {
             drop(crate::fd::lookup(shared, 4));
             crate::fd::with_table(FAKE_TASK, |t| t.close_range(4, 4, false));
             if crate::fd::lookup(FAKE_TASK, 4).is_some()
-                || !Arc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
+                || !TcbArc::ptr_eq(&crate::fd::lookup(shared, 4).unwrap().ops, &second)
             {
                 return Err("parent close changed the unshared read view");
             }

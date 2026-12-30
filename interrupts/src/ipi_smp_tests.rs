@@ -41,9 +41,14 @@ use narf_scheduler::{Affinity, CpuId, TaskSpec};
 
 use crate::{VECTOR_RESCHED, VECTOR_TLB_SHOOTDOWN};
 
+/// Wait up to `ns` for `done`, serving other CPUs' requests as any masked wait
+/// must. The harness may run this CPU with interrupts masked, and a peer whose
+/// last task just ended may be waiting for it to answer a flush: until it does,
+/// the peer does not start the next task.
 fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
     let deadline = narf_time::now_cycles().saturating_add(narf_time::ns_to_cycles(ns));
     loop {
+        narf_lib::sync::service_masked_spin();
         if done() {
             return true;
         }
@@ -309,6 +314,23 @@ fn smoke_ipi_polling_idle_wakes_on_irq() -> TestResult {
 }
 kernel_test_in!("interrupts/ipi_rate", smoke_ipi_polling_idle_wakes_on_irq);
 
+/// Unmap `pages` pages from `base` as the drain of a `vfree` does, and free
+/// their frames. `vfree` itself only queues the range (`deferred_free`), and any
+/// CPU may be the one that drains the queue. Returns how many were mapped.
+///
+/// # Safety
+/// `root` is the live kernel root, and `base` a live `valloc` allocation of that
+/// many pages which nothing references any more. The caller still owes its
+/// `vfree`, which skips the pages that are gone.
+unsafe fn unmap_as_vfree(root: PhysAddr, base: u64, pages: u64) -> u64 {
+    // SAFETY: forwarded; `valloc` maps no global leaf.
+    unsafe {
+        narf_memory::paging::unmap_kernel_pages(root, VirtAddr::new(base), pages, &mut |pa| {
+            narf_memory::frame::free_frame(narf_memory::frame::PhysFrame::new(pa))
+        })
+    }
+}
+
 /// Unmapping a 200-page kernel range sends one shootdown per peer, not one
 /// per page or per lock hold (Linux: one `flush_tlb_kernel_range` per
 /// `vunmap`).
@@ -318,6 +340,9 @@ fn smoke_ipi_rate_kernel_unmap_is_one_shootdown() -> TestResult {
         return TestResult::Skip("needs a second CPU");
     }
     let me = narf_lib::percpu::current_cpu() as u32;
+    let Some(root) = narf_memory::bpf_text::kernel_root_for_mapping() else {
+        return TestResult::Skip("no kernel root");
+    };
     let Some(ptr) = narf_memory::vmalloc::valloc(PAGES * 4096) else {
         return TestResult::Skip("vmalloc window exhausted");
     };
@@ -325,18 +350,20 @@ fn smoke_ipi_rate_kernel_unmap_is_one_shootdown() -> TestResult {
     unsafe { core::ptr::write_bytes(ptr.as_ptr(), 0x5a, PAGES * 4096) };
     let before = crate::x86_64::ipi::cpu_stats(me);
     // SAFETY: allocated above with this size and no longer referenced.
-    unsafe { narf_memory::vmalloc::vfree(ptr, PAGES * 4096) };
+    let unmapped = unsafe { unmap_as_vfree(root, ptr.as_ptr() as u64, PAGES as u64) };
     let after = crate::x86_64::ipi::cpu_stats(me);
+    // SAFETY: as above. Only the addresses and the page tables are left.
+    unsafe { narf_memory::vmalloc::vfree(ptr, PAGES * 4096) };
     let requests = after.kernel_requests - before.kernel_requests;
     report(format_args!(
-        "vfree of {PAGES} pages: {requests} kernel shootdown requests, {} IPIs",
+        "unmap of {unmapped} pages: {requests} kernel shootdown requests, {} IPIs",
         after.ipis_sent - before.ipis_sent
     ));
-    // One for the leaves, plus at most one for each page table that the vfree
-    // emptied and freed.
-    let first = ptr.as_ptr() as u64;
-    let tables = ((first + PAGES as u64 * 4096 - 1) >> 21) - (first >> 21) + 1;
-    if requests > 1 + tables {
+    if unmapped != PAGES as u64 {
+        return TestResult::Fail("the unmap did not find every page");
+    }
+    // None if the host has every peer scheduled out (`try_flush_preempted`).
+    if requests > 1 {
         return TestResult::Fail("a kernel unmap sent more than one shootdown");
     }
     TestResult::Pass
@@ -356,15 +383,6 @@ static MASKED_BOOT_CPU: AtomicUsize = AtomicUsize::new(0);
 
 fn call_nop(arg: u64) -> u64 {
     arg
-}
-
-/// Serve other CPUs' requests until `done`, as any masked wait must. The
-/// test harness may run the boot CPU with interrupts masked.
-fn serve_until(ns: u64, done: impl Fn() -> bool) -> bool {
-    wait_for(ns, || {
-        narf_lib::sync::service_masked_spin();
-        done()
-    })
 }
 
 /// The boot CPU sends shootdowns to a peer while the peer runs `request`
@@ -391,7 +409,7 @@ fn shoot_against(cpu: usize, request: fn(usize) -> bool) -> Result<u64, &'static
         },
         pinned(cpu),
     );
-    if !serve_until(1_000_000_000, || MASKED_READY.load(Ordering::SeqCst)) {
+    if !wait_for(1_000_000_000, || MASKED_READY.load(Ordering::SeqCst)) {
         return Err("the peer never started");
     }
     let target = narf_lib::cpumask::CpuMask::single(cpu);
@@ -402,7 +420,7 @@ fn shoot_against(cpu: usize, request: fn(usize) -> bool) -> Result<u64, &'static
             unsafe { crate::x86_64::ipi::shoot_range_mask(USER_VA, 1, 0, &target) };
         }
     });
-    if !serve_until(20_000_000_000, || MASKED_DONE.load(Ordering::SeqCst)) {
+    if !wait_for(20_000_000_000, || MASKED_DONE.load(Ordering::SeqCst)) {
         return Err("the peer never finished");
     }
     Ok(MASKED_FAILED.load(Ordering::SeqCst))
@@ -475,7 +493,7 @@ fn smoke_hrtimer_cancel_serves_the_callback() -> TestResult {
     let at = narf_time::monotonic_ns() + 1_000_000;
     // SAFETY: the timer is a static.
     unsafe { hrtimer_start_on(&CANCEL_TIMER, cpu, at, 0, HrtimerMode::ABS) };
-    let running = serve_until(1_000_000_000, || {
+    let running = wait_for(1_000_000_000, || {
         CANCEL_CALLBACK.load(Ordering::SeqCst) == 1
     });
     narf_lib::sync::without_interrupts(|| hrtimer_cancel(&CANCEL_TIMER));
@@ -1475,6 +1493,9 @@ fn smoke_tlb_flush_cannot_move_between_its_halves() -> TestResult {
     let Some(&cpu) = peers().first() else {
         return TestResult::Skip("needs a second CPU");
     };
+    let Some(root) = narf_memory::bpf_text::kernel_root_for_mapping() else {
+        return TestResult::Skip("no kernel root");
+    };
     let Some(ptr) = narf_memory::vmalloc::valloc(4096) else {
         return TestResult::Skip("vmalloc window exhausted");
     };
@@ -1500,27 +1521,26 @@ fn smoke_tlb_flush_cannot_move_between_its_halves() -> TestResult {
                     1 => unsafe { paging::invlpg_global_range(va, 1) },
                     // SAFETY: CPL=0.
                     2 => unsafe { paging::flush_user_tlb_all_cpus() },
-                    3 => {
-                        if let Some(ptr) = core::ptr::NonNull::new(kva as *mut u8) {
-                            // SAFETY: allocated with this size and not used again.
-                            unsafe { narf_memory::vmalloc::vfree(ptr, 4096) };
-                        }
-                    }
+                    // SAFETY: allocated with this size and not used again but
+                    // for the `vfree` below.
+                    3 => unsafe {
+                        unmap_as_vfree(root, kva, 1);
+                    },
                     4 => tlb_shootdown::shootdown(req),
                     5 => tlb_shootdown::shootdown_owned(0, req),
                     _ => tlb_shootdown::shootdown_owned_freeing_tables(0, req),
                 }
             }
             SECTION_STEP.store(0, Ordering::SeqCst);
+            if let Some(ptr) = core::ptr::NonNull::new(kva as *mut u8) {
+                // SAFETY: allocated with this size and not used again.
+                unsafe { narf_memory::vmalloc::vfree(ptr, 4096) };
+            }
             SECTION_DONE.store(true, Ordering::SeqCst);
         },
         pinned(cpu),
     );
-    // The harness may run this CPU masked, and it is a target of each flush.
-    let done = wait_for(2_000_000_000, || {
-        narf_lib::sync::service_masked_spin();
-        SECTION_DONE.load(Ordering::SeqCst)
-    });
+    let done = wait_for(2_000_000_000, || SECTION_DONE.load(Ordering::SeqCst));
     install_senders(false);
     if !done {
         return TestResult::Fail("the peer did not finish its flushes");
@@ -1615,12 +1635,8 @@ fn smoke_tlb_long_kernel_range_drops_global_entries() -> TestResult {
         },
         pinned(cpu),
     );
-    let reached = |phase: usize| {
-        wait_for(2_000_000_000, || {
-            narf_lib::sync::service_masked_spin();
-            shared.0.load(Ordering::SeqCst) == phase
-        })
-    };
+    let reached =
+        |phase: usize| wait_for(2_000_000_000, || shared.0.load(Ordering::SeqCst) == phase);
     let cached = reached(1);
     let (first, here) = narf_lib::sync::without_interrupts(|| {
         let first = read_word(va);

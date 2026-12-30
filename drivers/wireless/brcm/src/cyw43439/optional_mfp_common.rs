@@ -11,11 +11,12 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::reg::{db::Database, RegFlags, RegRule, RegulatoryDomain};
 
 pub(super) trait Fixture {
     type Radio: Fullmac + 'static;
-    fn device(&self) -> &Arc<Device<Self::Radio>>;
+    fn device(&self) -> &TcbArc<Device<Self::Radio>>;
     fn configure(&self, plan: Conversation);
     fn commands(&self) -> Vec<(u32, Vec<u8>)>;
     fn scan(&self) -> Result<(), &'static str>;

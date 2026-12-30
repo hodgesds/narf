@@ -76,6 +76,7 @@ use narf_filesystem::sysfs::{
 use crate::ac::AcAdapter;
 use crate::acpi_thermal::{ThermalTripPoints, ThermalZone};
 use crate::battery::{BatteryDevice, BatteryStateBits};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Cooling-device state store ────────────────────────────────────────
 //
@@ -199,7 +200,8 @@ impl<T> SupplyCache<T> {
                 return cached.2.clone();
             }
         }
-        let value = Arc::new(refresh());
+        // The next reader may be in another protection domain.
+        let value = narf_lib::sync::with_shared_alloc(|| Arc::new(refresh()));
         let displaced = {
             let mut cached = self.value.lock();
             core::mem::replace(
@@ -530,7 +532,7 @@ fn parse_alarm_store(data: &[u8]) -> Result<u64, narf_filesystem::FsError> {
 struct BatterySupply {
     bat: BatteryDevice,
     cache: SupplyCache<BatteryReading>,
-    node: alloc::sync::Weak<narf_filesystem::sysfs::Kobject>,
+    node: narf_lib::tcb_arena::TcbWeak<narf_filesystem::sysfs::Kobject>,
     unit: core::sync::atomic::AtomicU8,
     unit_publishing: core::sync::atomic::AtomicBool,
     event_queued: core::sync::atomic::AtomicBool,
@@ -821,7 +823,7 @@ impl BatterySlot {
         let supply = Arc::new(BatterySupply {
             bat: self.bat.clone(),
             cache: SupplyCache::new(initial),
-            node: Arc::downgrade(&kobj),
+            node: TcbArc::downgrade(&kobj),
             unit: core::sync::atomic::AtomicU8::new(0xff),
             unit_publishing: core::sync::atomic::AtomicBool::new(false),
             event_queued: core::sync::atomic::AtomicBool::new(false),
@@ -945,7 +947,7 @@ pub fn register_ac_sysfs(adapter: AcAdapter) {
         }
         event
     });
-    let weak = Arc::downgrade(&kobj);
+    let weak = TcbArc::downgrade(&kobj);
     crate::ac::subscribe(move |_| {
         cache.invalidate();
         let weak = weak.clone();
@@ -1451,19 +1453,19 @@ fn parse_u64_store(data: &[u8]) -> Result<u64, narf_filesystem::FsError> {
 /// governor controls use the policy object, regardless of initcall order.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn cpufreq_policy(
-    cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>,
+    cpu_dir: &TcbTcbArc<narf_filesystem::sysfs::Kobject>,
     cpu: u32,
-) -> Arc<narf_filesystem::sysfs::Kobject> {
+) -> TcbArc<narf_filesystem::sysfs::Kobject> {
     cpufreq_policy_dir(cpu_dir, cpu, core::iter::once(cpu))
 }
 
 /// The directory of policy `number`, and the symlink to it from each of `cpus`, the
 /// CPUs that it governs (`add_cpu_dev_symlink` of drivers/cpufreq/cpufreq.c).
 pub(crate) fn cpufreq_policy_dir(
-    cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>,
+    cpu_dir: &TcbArc<narf_filesystem::sysfs::Kobject>,
     number: u32,
     cpus: impl Iterator<Item = u32>,
-) -> Arc<narf_filesystem::sysfs::Kobject> {
+) -> TcbArc<narf_filesystem::sysfs::Kobject> {
     let policies = get_or_create_child(cpu_dir, "cpufreq");
     let name = alloc::format!("policy{number}");
     let policy = get_or_create_child(&policies, &name);
@@ -1476,7 +1478,7 @@ pub(crate) fn cpufreq_policy_dir(
 
 /// Register the Linux cpufreq controls on this CPU's policy.
 #[cfg(target_arch = "x86_64")]
-pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu: u32) {
+pub fn register_cpufreq_cpu(cpu_dir: &TcbTcbArc<narf_filesystem::sysfs::Kobject>, cpu: u32) {
     use narf_filesystem::FsError;
     let policy = cpufreq_policy(cpu_dir, cpu);
 
@@ -1712,14 +1714,14 @@ mod tests {
 
     /// Invoke the registered show-fn for `attr` on `kobj` and return the
     /// raw string without the trailing newline, for cleaner assertions.
-    fn read_attr(kobj: &Arc<narf_filesystem::sysfs::Kobject>, attr: &str) -> Option<String> {
+    fn read_attr(kobj: &TcbTcbArc<narf_filesystem::sysfs::Kobject>, attr: &str) -> Option<String> {
         kobj.attr_show(attr)
             .map(|s| s.trim_end_matches('\n').to_string())
     }
 
     /// `/sys/devices/virtual/thermal/<name>`, where parentless thermal
     /// class devices live.
-    fn virtual_thermal_dir(name: &str) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+    fn virtual_thermal_dir(name: &str) -> Option<TcbTcbArc<narf_filesystem::sysfs::Kobject>> {
         narf_filesystem::sysfs::get_root()
             .get_child("devices")?
             .get_child("virtual")?
@@ -2005,7 +2007,7 @@ mod tests {
                 path: "\\_SB.BAT0".to_string(),
             },
             cache: SupplyCache::new(reading),
-            node: Arc::downgrade(&kobj),
+            node: TcbArc::downgrade(&kobj),
             // Unit 0 already matches the fixture, so reading()
             // skips unit publishing (and its scheduler spawn).
             unit: AtomicU8::new(0),
@@ -2729,7 +2731,7 @@ mod tests {
         populate_power_state();
     }
 
-    fn power_state_kobj() -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+    fn power_state_kobj() -> Option<TcbTcbArc<narf_filesystem::sysfs::Kobject>> {
         get_root().get_child("power")
     }
 
@@ -2967,7 +2969,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn cpufreq_test_policy(
         backend: crate::cpufreq::Backend,
-    ) -> Result<(u32, Arc<narf_filesystem::sysfs::Kobject>), &'static str> {
+    ) -> Result<(u32, TcbTcbArc<narf_filesystem::sysfs::Kobject>), &'static str> {
         use crate::cpufreq;
         use narf_filesystem::sysfs::Kobject;
         let cpu = if narf_lib::percpu::current_cpu() == 0 {

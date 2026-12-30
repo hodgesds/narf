@@ -17,7 +17,7 @@
 //! returns a *pending* future, so N callers have N commands at the device.
 //!
 //! The trait is object-safe (boxed futures) because registry devices are
-//! `Arc<dyn BlockDeviceSync>`; wrappers that window (partitions) or gate
+//! `TcbArc<dyn BlockDeviceSync>`; wrappers that window (partitions) or gate
 //! (disk policy) a device forward the queue through [`OffsetQueue`] and
 //! their own guard so every layer keeps its contract on the async path too.
 
@@ -265,6 +265,8 @@ impl Future for SyncSubmit {
         // box that is polled in place; neither variant is moved out of the
         // pinned enum.
         let this = unsafe { self.get_unchecked_mut() };
+        // Memory may have to be written to this very device to be free.
+        let _scope = narf_memory::context::MemallocScope::noio();
         match this {
             SyncSubmit::Ready(c) => Poll::Ready(c.take().expect("SyncSubmit polled after Ready")),
             SyncSubmit::Queued(f) => Pin::new(f).poll(cx),
@@ -300,6 +302,7 @@ impl Future for SyncFlush {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: as for `SyncSubmit`.
         let this = unsafe { self.get_unchecked_mut() };
+        let _scope = narf_memory::context::MemallocScope::noio();
         match this {
             SyncFlush::Ready(c) => Poll::Ready(c.take().expect("SyncFlush polled after Ready")),
             SyncFlush::Queued(f) => Pin::new(f).poll(cx),

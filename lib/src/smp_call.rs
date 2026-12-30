@@ -95,7 +95,7 @@ pub fn call_on_cpu(cpu: u32, func: CallFn, arg: u64) -> Result<u64, CallError> {
     }
     crate::sync::without_interrupts(|| {
         if crate::percpu::current_cpu() == target {
-            return Ok(func(arg));
+            return Ok(run(func, arg));
         }
         // It may have gone offline before interrupts were masked. From here on
         // it waits for this call before it stops.
@@ -152,6 +152,33 @@ fn call_remote(target: usize, func: CallFn, arg: u64) -> Result<u64, CallError> 
     }
 }
 
+#[cfg(not(test))]
+extern "Rust" {
+    fn narf_arch_routing_neutral() -> u16;
+    fn narf_arch_routing_restore(saved: u16);
+}
+
+/// Run `func` as the kernel, not as the domain that this CPU was in when the
+/// call came: a function that did allocate would otherwise fill the memory of
+/// whichever driver was interrupted, or was waiting for a lock. Interrupts are
+/// masked.
+#[cfg(not(test))]
+fn run(func: CallFn, arg: u64) -> u64 {
+    // SAFETY: supplied by narf-arch as `#[no_mangle] pub extern "Rust" fn`,
+    // like `narf_arch_shared_alloc_enter`. It exchanges one per-CPU word.
+    let saved = unsafe { narf_arch_routing_neutral() };
+    let result = func(arg);
+    // SAFETY: as above, on the same CPU.
+    unsafe { narf_arch_routing_restore(saved) };
+    result
+}
+
+/// Host tests have no domains.
+#[cfg(test)]
+fn run(func: CallFn, arg: u64) -> u64 {
+    func(arg)
+}
+
 /// Run the call waiting in this CPU's mailbox, if any. Idempotent; one
 /// load when nothing is pending. Called from
 /// [`crate::smp::service_pending_barriers`]: the barrier IPI handler, the
@@ -183,7 +210,7 @@ pub fn service_pending_calls() {
         // SAFETY: only `call_on_cpu` publishes a mailbox, always storing a
         // `CallFn` before the `PENDING` release this acquire pairs with.
         let func: CallFn = unsafe { core::mem::transmute::<usize, CallFn>(raw) };
-        let r = func(mb.arg.load(Ordering::Relaxed));
+        let r = run(func, mb.arg.load(Ordering::Relaxed));
         mb.result.store(r, Ordering::Relaxed);
         SERVICED.fetch_add(1, Ordering::Relaxed);
         mb.state.store(DONE, Ordering::Release);

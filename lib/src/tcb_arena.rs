@@ -24,27 +24,28 @@
 //! the arena provider (page allocation + keying, in
 //! `memory/src/tcb_arena.rs`) is installed here as function
 //! pointers, the same seam shape as the stack-domain hook.
-//! Before installation (early boot, host tests) allocation
-//! falls back to the global allocator and the buffer records
-//! that fact, so a later growth frees the fallback buffer to
-//! the global heap and moves the structure into the arena —
-//! never the reverse. On aarch64 there is no spare MTE tag for
-//! the TCB (tag 15 is the untagged value; FRAME is the domain
-//! given up), so arena pages stay untagged Normal memory:
-//! reachable from every scope exactly like FRAME, but never
-//! keyed to a registering domain.
+//! Before installation (early boot, host tests) allocation is
+//! bump-carved from a dedicated static early pool — never the
+//! global heap — and at install the provider adopts that pool
+//! (tags its pages, recycles its blocks, carves its remainder),
+//! so pre-install `TcbBox`/`TcbArc` payloads migrate into the
+//! arena by ownership transfer instead of staying FRAME-heap
+//! for life. On aarch64 confinement reclaims MTE tag 14 for
+//! the TCB (domains 1..=15 map to tags 0..=14, FRAME is the
+//! untagged value 15); without confinement or MTE the pages
+//! stay dedicated untagged pages, never caller-tagged.
 
-use core::alloc::Layout;
+use core::alloc::{AllocError, Allocator, Layout};
+use core::cell::UnsafeCell;
 use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Arena allocation: serve `layout` from TCB-keyed (or, with
-/// confinement off / on aarch64, dedicated shared) pages.
-/// Null on failure, including "provider not ready yet" — the
-/// caller then falls back to the global allocator for that
-/// buffer only.
+/// confinement off, dedicated shared) pages. Null on failure;
+/// the caller then fails the allocation — there is no
+/// global-heap fallback at any point in the boot.
 ///
 /// # Safety
 /// `layout` satisfies the `GlobalAlloc::alloc` contract.
@@ -52,45 +53,198 @@ pub type TcbAllocFn = unsafe fn(Layout) -> *mut u8;
 /// Arena deallocation of a pointer from [`TcbAllocFn`] with the
 /// same layout. Arena pages are never returned to the frame
 /// allocator (a keyed page must never be reused under its key);
-/// the provider recycles blocks internally.
+/// the provider recycles blocks internally. The provider also
+/// recycles early-pool blocks (see [`early_pool_range`]): at
+/// install it adopts the pool, so a pre-install block freed
+/// after install returns to the arena free lists, never to a
+/// caller-keyed heap.
 ///
 /// # Safety
-/// `ptr` came from the matching [`TcbAllocFn`] with `layout`.
+/// `ptr` came from the matching [`TcbAllocFn`] (or from the
+/// early pool before install) with `layout`.
 pub type TcbDeallocFn = unsafe fn(*mut u8, Layout);
 
 static ALLOC_HOOK: AtomicUsize = AtomicUsize::new(0);
 static DEALLOC_HOOK: AtomicUsize = AtomicUsize::new(0);
-/// Fallback (non-arena) buffers ever allocated / currently live,
-/// and how many were live when the provider installed. A
-/// fallback buffer is born on the global heap: pre-install that
-/// is FRAME boot context (shared heap, never a registering
-/// domain, because no domain scope exists before the MMU
-/// handoff install), and post-install it happens only when the
-/// provider refuses (out of pages / keying failure), and then the
-/// buffer comes from the shared heap too. Either way
-/// it is counted here, flagged in its owner, and migrates into
-/// the arena on first growth or explicit
-/// [`TcbVec::migrate_to_arena`]; `fallback_live` reaching the
-/// pre-install residue is the census that none is silently
-/// caller-keyed. `TcbBox`/`TcbArc` fallbacks cannot move (live
-/// shared pointers), so theirs stay FRAME-heap for life.
-static FALLBACK_TOTAL: AtomicUsize = AtomicUsize::new(0);
-static FALLBACK_LIVE: AtomicUsize = AtomicUsize::new(0);
-static FALLBACK_AT_INSTALL: AtomicUsize = AtomicUsize::new(0);
 
-/// Fallback census: (ever allocated, currently live, live at
-/// provider install).
-pub fn fallback_stats() -> (usize, usize, usize) {
+/// Pre-install storage: a dedicated static pool, never the
+/// global heap. Before the provider installs (early boot, host
+/// tests) every `Tcb*` allocation is bump-carved from here, so
+/// no registry buffer, `TcbBox`, or `TcbArc` payload is ever
+/// born on FRAME/caller-keyed heap — the for-life fallback the
+/// census used to name does not exist. At provider install the
+/// pool is adopted by the arena: the provider tags its pages
+/// `FRAME_TCB` (x86_64 leaf key on every alias; aarch64
+/// Tagged Normal + tag-14 granules, the pool being 2 MiB
+/// aligned and a whole number of 2 MiB blocks so no neighbour
+/// shares its blocks), recycles freed pool blocks through the
+/// arena free lists, and carves the pool remainder as arena
+/// chunk space. Live pre-install allocations therefore migrate
+/// into the arena at install by ownership transfer — their
+/// bytes do not move, because live `TcbArc`/`TcbBox` pointers
+/// cannot move; what changes is that their pages become
+/// TCB-tagged arena pages and their frees recycle as arena
+/// blocks. Exhaustion before install fails the allocation
+/// (callers panic, `Vec`-style, or refuse via `try_reserve`);
+/// it never spills to the global heap.
+pub const EARLY_POOL_BYTES: usize = 4 * 1024 * 1024;
+#[repr(align(2097152))]
+struct EarlyPool(UnsafeCell<[u8; EARLY_POOL_BYTES]>);
+// SAFETY: access is serialised by the EARLY_CURSOR claim
+// protocol in `early_alloc`: each caller exclusively owns the
+// span its compare-exchange claimed, and no other code touches
+// the pool bytes except the provider's install-time tagging
+// (which writes only allocation tags / leaf keys, not bytes).
+unsafe impl Sync for EarlyPool {}
+static EARLY_POOL: EarlyPool = EarlyPool(UnsafeCell::new([0; EARLY_POOL_BYTES]));
+static EARLY_CURSOR: AtomicUsize = AtomicUsize::new(0);
+static EARLY_TOTAL: AtomicUsize = AtomicUsize::new(0);
+static EARLY_LIVE: AtomicUsize = AtomicUsize::new(0);
+static EARLY_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static EARLY_AT_INSTALL: AtomicUsize = AtomicUsize::new(0);
+static EARLY_ADOPTED: AtomicBool = AtomicBool::new(false);
+/// Pre-install free lists by bucket (32 B ..= 64 KiB, the
+/// provider's bucket shape): a `TcbVec` that grows before
+/// install returns its old buffer here for reuse instead of
+/// retiring pool bytes, so boot churn cannot exhaust the pool
+/// by growth alone. Drained into the provider at install.
+static EARLY_FREE: crate::sync::IrqSafeSpinLock<[usize; 12]> =
+    crate::sync::IrqSafeSpinLock::new([0; 12]);
+
+fn early_bucket(carved: usize) -> Option<usize> {
+    if carved > 64 * 1024 {
+        return None;
+    }
+    Some((carved.trailing_zeros() - 5) as usize)
+}
+
+/// Early-pool census: (ever allocated, currently live, live at
+/// provider install). `live` reaching the at-install residue
+/// after install is the census that every pre-install
+/// allocation was adopted, not left on a heap.
+pub fn early_pool_stats() -> (usize, usize, usize) {
     (
-        FALLBACK_TOTAL.load(Ordering::Relaxed),
-        FALLBACK_LIVE.load(Ordering::Relaxed),
-        FALLBACK_AT_INSTALL.load(Ordering::Relaxed),
+        EARLY_TOTAL.load(Ordering::Relaxed),
+        EARLY_LIVE.load(Ordering::Relaxed),
+        EARLY_AT_INSTALL.load(Ordering::Relaxed),
     )
+}
+
+/// Bytes of live early-pool allocations, in the provider's
+/// accounting unit (`max(size, align, 32)`): the provider seeds
+/// its live-byte census with this at install so adopted blocks
+/// freed later balance.
+pub fn early_pool_live_bytes() -> usize {
+    EARLY_LIVE_BYTES.load(Ordering::Relaxed)
+}
+
+/// Whether the provider has adopted the early pool.
+pub fn early_pool_adopted() -> bool {
+    EARLY_ADOPTED.load(Ordering::Acquire)
+}
+
+/// The early pool's VA range and the bump cursor at call time:
+/// `(base, bytes, used)`. The provider tags `[base, base +
+/// bytes)` at install and adopts `[base + used, base + bytes)`
+/// as chunk space. On aarch64 `base` is the untagged image VA;
+/// handed-out pointers carry tag 14 (see `early_alloc`).
+pub fn early_pool_range() -> (u64, u64, u64) {
+    (
+        EARLY_POOL.0.get() as u64,
+        EARLY_POOL_BYTES as u64,
+        EARLY_CURSOR.load(Ordering::Acquire) as u64,
+    )
+}
+
+/// Whether `ptr` names early-pool storage (tag-insensitive on
+/// aarch64: the tag bits are masked before the range check).
+pub fn is_early_pool_ptr(ptr: *const u8) -> bool {
+    let (base, bytes, _) = early_pool_range();
+    let addr = (ptr as u64) & !(0xFu64 << 56);
+    let base = base & !(0xFu64 << 56);
+    (base..base + bytes).contains(&addr)
+}
+
+/// Carve `layout` from the early pool. Block carving mirrors
+/// the provider's bucket shape (power-of-two blocks, 32 B
+/// floor, page-rounded past 64 KiB) so an adopted block
+/// recycles through the arena free lists at its true size.
+/// Null when the pool is exhausted.
+fn early_alloc(layout: Layout) -> *mut u8 {
+    let need = layout.size().max(layout.align()).max(32);
+    let carved = if need <= 64 * 1024 {
+        need.next_power_of_two()
+    } else {
+        need.div_ceil(4096) * 4096
+    };
+    let align = layout.align().max(32);
+    if let Some(bucket) = early_bucket(carved) {
+        let head = {
+            let mut free = EARLY_FREE.lock();
+            let head = free[bucket];
+            if head != 0 && head % align == 0 {
+                // SAFETY: freed early block; first word is the
+                // next pointer written by `dealloc`.
+                free[bucket] = unsafe { *(head as *const usize) };
+                head
+            } else {
+                0
+            }
+        };
+        if head != 0 {
+            EARLY_TOTAL.fetch_add(1, Ordering::Relaxed);
+            EARLY_LIVE.fetch_add(1, Ordering::Relaxed);
+            EARLY_LIVE_BYTES.fetch_add(need, Ordering::Relaxed);
+            return head as *mut u8;
+        }
+    }
+    let mut cursor = EARLY_CURSOR.load(Ordering::Acquire);
+    loop {
+        let at = cursor.next_multiple_of(align);
+        let end = match at.checked_add(carved) {
+            Some(end) if end <= EARLY_POOL_BYTES => end,
+            _ => return core::ptr::null_mut(),
+        };
+        match EARLY_CURSOR.compare_exchange_weak(cursor, end, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                if ALLOC_HOOK.load(Ordering::Acquire) != 0 {
+                    // Install raced this claim: the provider is
+                    // adopting the pool remainder, so retire the
+                    // claimed span (never handed out) and let
+                    // `alloc` retry through the provider.
+                    return core::ptr::null_mut();
+                }
+                EARLY_TOTAL.fetch_add(1, Ordering::Relaxed);
+                EARLY_LIVE.fetch_add(1, Ordering::Relaxed);
+                EARLY_LIVE_BYTES.fetch_add(need, Ordering::Relaxed);
+                // SAFETY: the CAS claimed [at, end) exclusively;
+                // the pool is zero-initialised BSS and each span
+                // is handed out at most once before adoption.
+                let ptr = unsafe { EARLY_POOL.0.get().cast::<u8>().add(at) };
+                // aarch64: hand out tag-14 pointers from birth.
+                // Before adoption the pool pages are Normal
+                // (unchecked, TBI1 ignores the tag); at install
+                // the provider maps them Tagged Normal and
+                // stores tag 14 on every granule, so the same
+                // pointers become the checked path with no
+                // owner-visible change. An untagged alias then
+                // faults in a domain scope exactly like the
+                // arena window.
+                #[cfg(target_arch = "aarch64")]
+                let ptr = ((ptr as u64 & !(0xFu64 << 56)) | (14u64 << 56)) as *mut u8;
+                return ptr;
+            }
+            Err(next) => cursor = next,
+        }
+    }
 }
 
 /// Install the arena provider. First install wins; returns
 /// whether this call installed it. Boot-time only in
-/// production (frame, after the MMU handoff).
+/// production (frame, after the MMU handoff). Installing
+/// adopts the early pool (see [`EARLY_POOL_BYTES`]): the
+/// provider tags and recycles it, and this seam records the
+/// live-at-install census.
 pub fn install_tcb_arena(alloc: TcbAllocFn, dealloc: TcbDeallocFn) -> bool {
     if ALLOC_HOOK
         .compare_exchange(0, alloc as usize, Ordering::AcqRel, Ordering::Acquire)
@@ -99,53 +253,75 @@ pub fn install_tcb_arena(alloc: TcbAllocFn, dealloc: TcbDeallocFn) -> bool {
         return false;
     }
     DEALLOC_HOOK.store(dealloc as usize, Ordering::Release);
-    FALLBACK_AT_INSTALL.store(FALLBACK_LIVE.load(Ordering::Relaxed), Ordering::Release);
+    EARLY_AT_INSTALL.store(EARLY_LIVE.load(Ordering::Relaxed), Ordering::Release);
+    EARLY_ADOPTED.store(true, Ordering::Release);
+    // Drain the pre-install free lists into the provider: the
+    // provider tags the pool before calling here, so recycled
+    // pool blocks are TCB-tagged arena blocks from first reuse.
+    let heads = {
+        let mut free = EARLY_FREE.lock();
+        let heads = *free;
+        *free = [0; 12];
+        heads
+    };
+    for (bucket, mut head) in heads.into_iter().enumerate() {
+        while head != 0 {
+            // SAFETY: freed early block of this bucket; first
+            // word is the next pointer.
+            let next = unsafe { *(head as *const usize) };
+            let layout =
+                Layout::from_size_align(32usize << bucket, 32).expect("early bucket layout");
+            // SAFETY: block carved by `early_alloc` at this
+            // bucket size and freed exactly once.
+            unsafe { dealloc(head as *mut u8, layout) };
+            head = next;
+        }
+    }
     true
 }
 
 /// Whether an arena provider is installed. Buffers allocated
-/// before this turns true are global-heap buffers; they move
-/// into the arena on their next growth.
+/// before this turns true are early-pool buffers, adopted by
+/// the arena at install; they are never global-heap buffers.
 pub fn tcb_arena_installed() -> bool {
     ALLOC_HOOK.load(Ordering::Acquire) != 0
 }
 
-/// Allocate `layout`, preferring the arena. Returns the pointer
-/// and whether it is arena-backed (the flag the matching
-/// [`dealloc`] needs, since the provider may install between
-/// allocation and free). Null pointer on failure.
+/// Allocate `layout` from the arena, or from the early pool
+/// before the provider installs. Returns the pointer and
+/// whether it is arena-backed (provider or adopted early
+/// pool; the flag the matching [`dealloc`] needs). Null on
+/// failure — provider refusal and early-pool exhaustion both
+/// fail the allocation rather than spill to a caller-keyed
+/// heap.
 fn alloc(layout: Layout) -> (*mut u8, bool) {
     if layout.size() == 0 {
         return (NonNull::dangling().as_ptr(), false);
     }
-    let hook = ALLOC_HOOK.load(Ordering::Acquire);
-    if hook != 0 {
-        // SAFETY: installed by `install_tcb_arena` as a
-        // `TcbAllocFn`; layout contract forwarded.
-        let alloc_fn: TcbAllocFn = unsafe { core::mem::transmute(hook) };
-        // SAFETY: as above.
-        let ptr = unsafe { alloc_fn(layout) };
-        if !ptr.is_null() {
-            return (ptr, true);
+    loop {
+        let hook = ALLOC_HOOK.load(Ordering::Acquire);
+        if hook != 0 {
+            // SAFETY: installed by `install_tcb_arena` as a
+            // `TcbAllocFn`; layout contract forwarded.
+            let alloc_fn: TcbAllocFn = unsafe { core::mem::transmute(hook) };
+            // SAFETY: as above.
+            let ptr = unsafe { alloc_fn(layout) };
+            return (ptr, !ptr.is_null());
         }
-        // Provider not ready / out of pages: fall through to
-        // the global heap for this buffer rather than fail a
-        // registration the old `Vec` would have served. The
-        // buffer is flagged non-arena and migrates on growth.
+        let ptr = early_alloc(layout);
+        if !ptr.is_null() || ALLOC_HOOK.load(Ordering::Acquire) == 0 {
+            return (ptr, !ptr.is_null());
+        }
+        // Lost the install race in `early_alloc`; serve from
+        // the provider instead of failing the allocation. The
+        // hook is installed now, so the next turn returns.
     }
-    // The shared heap, as `FALLBACK_TOTAL` promises: the plain
-    // global allocator would serve this from the slab of whatever
-    // domain is current, whose key every other reader faults on.
-    // SAFETY: layout contract forwarded; size is non-zero.
-    let ptr = crate::sync::with_shared_alloc(|| unsafe { alloc::alloc::alloc(layout) });
-    if !ptr.is_null() {
-        FALLBACK_TOTAL.fetch_add(1, Ordering::Relaxed);
-        FALLBACK_LIVE.fetch_add(1, Ordering::Relaxed);
-    }
-    (ptr, false)
 }
 
-/// Free a pointer from [`alloc`] with its layout and arena flag.
+/// Free a pointer from [`alloc`] with its layout and arena
+/// flag. Early-pool blocks freed before install are retired
+/// in place (bump pool, censused); after install they recycle
+/// through the provider like any arena block.
 ///
 /// # Safety
 /// `ptr`/`layout`/`arena` are exactly what [`alloc`] returned
@@ -154,25 +330,93 @@ unsafe fn dealloc(ptr: *mut u8, layout: Layout, arena: bool) {
     if layout.size() == 0 || ptr.is_null() {
         return;
     }
-    if arena {
-        let hook = DEALLOC_HOOK.load(Ordering::Acquire);
-        debug_assert!(hook != 0, "arena buffer freed with no provider");
-        if hook != 0 {
-            // SAFETY: installed as a `TcbDeallocFn`; caller
-            // contract forwarded.
-            let dealloc_fn: TcbDeallocFn = unsafe { core::mem::transmute(hook) };
-            // SAFETY: as above.
-            unsafe { dealloc_fn(ptr, layout) };
-            return;
-        }
-        // Provider vanished (cannot happen: install is
-        // once-only and never cleared). Leak rather than hand
-        // a keyed page to the global heap.
+    if !arena {
+        // Zero-size dangling only; `alloc` never returns a
+        // non-arena heap buffer.
+        debug_assert!(layout.size() == 0, "non-arena Tcb buffer freed");
         return;
     }
-    FALLBACK_LIVE.fetch_sub(1, Ordering::Relaxed);
-    // SAFETY: caller contract forwarded.
-    unsafe { alloc::alloc::dealloc(ptr, layout) };
+    if is_early_pool_ptr(ptr) {
+        EARLY_LIVE.fetch_sub(1, Ordering::Relaxed);
+        EARLY_LIVE_BYTES.fetch_sub(layout.size().max(layout.align()).max(32), Ordering::Relaxed);
+        if !early_pool_adopted() {
+            // Pre-install: return the block to the early free
+            // lists for reuse (past-bucket spans retire in
+            // place; both stay pool bytes, never heap).
+            let need = layout.size().max(layout.align()).max(32);
+            let carved = if need <= 64 * 1024 {
+                need.next_power_of_two()
+            } else {
+                need.div_ceil(4096) * 4096
+            };
+            if let Some(bucket) = early_bucket(carved) {
+                let mut free = EARLY_FREE.lock();
+                // SAFETY: caller contract; block is at least
+                // 32 B, so the link word fits.
+                unsafe { *(ptr as *mut usize) = free[bucket] };
+                free[bucket] = ptr as usize;
+            }
+            return;
+        }
+        // Adopted: fall through to the provider recycle.
+    }
+    let hook = DEALLOC_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: installed as a `TcbDeallocFn`; caller
+        // contract forwarded.
+        let dealloc_fn: TcbDeallocFn = unsafe { core::mem::transmute(hook) };
+        // SAFETY: as above.
+        unsafe { dealloc_fn(ptr, layout) };
+    }
+    // Arena-backed but no provider: an early-pool block freed
+    // in the install race window. Retire it in place rather
+    // than hand pool bytes to any other allocator.
+}
+
+/// The arena for the collections of the standard library that take an allocator.
+/// They keep no flag of which heap a block came from, so it lies in front of the
+/// block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcbAlloc;
+
+impl TcbAlloc {
+    /// What to allocate for `layout` with the flag in front, and how far behind
+    /// the flag the block starts.
+    fn with_flag(layout: Layout) -> Option<(Layout, usize)> {
+        let flag = Layout::new::<bool>();
+        let (whole, at) = flag.extend(layout).ok()?;
+        Some((whole.pad_to_align(), at))
+    }
+}
+
+// SAFETY: a block is a fresh allocation of its own until `deallocate`, a copy of
+// `TcbAlloc` is the same allocator, and `layout` fits a block that it asked for.
+unsafe impl Allocator for TcbAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let (whole, at) = Self::with_flag(layout).ok_or(AllocError)?;
+        let (raw, arena) = alloc(whole);
+        let raw = NonNull::new(raw).ok_or(AllocError)?;
+        // SAFETY: `whole` is the flag and, `at` bytes behind it, a block of
+        // `layout`, both in the allocation just made.
+        let block = unsafe {
+            raw.cast::<bool>().write(arena);
+            raw.add(at)
+        };
+        Ok(NonNull::slice_from_raw_parts(block, layout.size()))
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        let Some((whole, at)) = Self::with_flag(layout) else {
+            return;
+        };
+        // SAFETY: `allocate` made this block for `layout`, so the same sum gives
+        // its flag and the allocation that both are in. The caller gives it up.
+        unsafe {
+            let raw = ptr.sub(at);
+            let arena = raw.cast::<bool>().read();
+            dealloc(raw.as_ptr(), whole, arena);
+        }
+    }
 }
 
 /// A `Vec`-shaped buffer whose storage lives in the TCB arena:
@@ -187,8 +431,8 @@ pub struct TcbVec<T> {
     ptr: NonNull<T>,
     len: usize,
     cap: usize,
-    /// Whether `ptr` is arena-backed (vs the pre-install
-    /// global-heap fallback). Meaningless when `cap == 0`.
+    /// Whether `ptr` is arena-backed (provider chunk or
+    /// adopted early pool). Meaningless when `cap == 0`.
     arena: bool,
     _marker: PhantomData<T>,
 }
@@ -221,20 +465,18 @@ impl<T> TcbVec<T> {
         self.cap
     }
 
-    /// Whether the current buffer is arena-backed. False for
-    /// an empty vec and for a pre-install fallback buffer that
-    /// has not grown since the provider installed.
+    /// Whether the current buffer is arena-backed (provider
+    /// chunk, or early-pool buffer adopted at install). False
+    /// only for an empty vec.
     pub fn is_arena_backed(&self) -> bool {
         self.cap != 0 && self.arena
     }
 
-    /// Move a fallback buffer into the arena now, without
-    /// waiting for growth. No-op when already arena-backed,
-    /// empty, or no provider is installed yet (the buffer is
-    /// then FRAME-born boot storage; call again after install).
-    /// Returns whether the buffer is arena-backed afterwards.
-    /// Registries that install late call this at provider
-    /// install so no live registry buffer stays on the heap.
+    /// Retained for call-site compatibility: every buffer is
+    /// arena- or early-pool-backed from birth and the pool is
+    /// adopted at provider install, so there is no heap buffer
+    /// left to move. Returns whether the buffer is
+    /// arena-backed.
     pub fn migrate_to_arena(&mut self) -> bool {
         if self.cap == 0 || self.arena || !tcb_arena_installed() {
             return self.is_arena_backed();
@@ -245,9 +487,8 @@ impl<T> TcbVec<T> {
             return false;
         };
         if !arena {
-            // Provider refused again: keep the old buffer
-            // rather than churn fallback for fallback.
-            // SAFETY: fresh fallback allocation, unused.
+            // Provider refused: keep the old buffer.
+            // SAFETY: fresh allocation, unused.
             unsafe { dealloc(raw, layout, false) };
             return false;
         }
@@ -280,7 +521,7 @@ impl<T> TcbVec<T> {
 
     /// Fallible `reserve` (`Vec::try_reserve` parity): the
     /// rmap/zram reservation paths must refuse, not panic, when
-    /// the arena and the global heap are both out.
+    /// the arena (or early pool) is out.
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), ()> {
         self.try_grow(additional, false)
     }
@@ -294,10 +535,9 @@ impl<T> TcbVec<T> {
     fn try_grow(&mut self, additional: usize, exact: bool) -> Result<(), ()> {
         let needed = self.len.checked_add(additional).ok_or(())?;
         if needed <= self.cap {
-            // A fallback buffer that never grows stays on the
-            // global heap. That is the pre-install boot state,
-            // where the registering context is FRAME; the first
-            // growth after install moves it into the arena.
+            // Room already: an early-pool buffer stays in the
+            // pool and is adopted at install; it never moves
+            // to a heap.
             return Ok(());
         }
         let new_cap = if exact {
@@ -697,10 +937,10 @@ impl<T, const N: usize> From<[T; N]> for TcbVec<T> {
 
 /// Arena-backed `Box`: a single escaping object (registry
 /// payload, device object) whose storage must not be keyed to
-/// its birth domain. Same fallback contract as [`TcbVec`],
-/// except a live box cannot migrate — a pre-install fallback
-/// box stays global-heap for its life (birth context then is
-/// FRAME boot code). `T: ?Sized` with unsize coercion, so
+/// its birth domain. Same early-pool contract as [`TcbVec`]:
+/// a pre-install box is early-pool storage adopted by the
+/// arena at install, never FRAME-heap for life. `T: ?Sized`
+/// with unsize coercion, so
 /// `TcbBox<dyn Trait>` registry payloads are arena-backed too
 /// (the escaping-Arc/Box shape the census named).
 pub struct TcbBox<T: ?Sized> {
@@ -724,18 +964,27 @@ impl<T: ?Sized + core::marker::Unsize<U>, U: ?Sized> core::ops::CoerceUnsized<Tc
 }
 impl<T> TcbBox<T> {
     pub fn new(value: T) -> Self {
+        match Self::try_new(value) {
+            Ok(boxed) => boxed,
+            Err(_) => panic!("TcbBox allocation failure"),
+        }
+    }
+    /// [`Self::new`], or `value` back where there is no memory for it.
+    pub fn try_new(value: T) -> Result<Self, T> {
         let layout = Layout::new::<T>();
         let (raw, arena) = alloc(layout);
-        let ptr = NonNull::new(raw.cast::<T>()).expect("TcbBox allocation failure");
+        let Some(ptr) = NonNull::new(raw.cast::<T>()) else {
+            return Err(value);
+        };
         // SAFETY: fresh allocation of T's layout (dangling for ZST).
         unsafe { ptr.as_ptr().write(value) };
-        Self {
+        Ok(Self {
             ptr,
             arena,
             size: layout.size(),
             align: layout.align(),
             _marker: PhantomData,
-        }
+        })
     }
     pub fn into_inner(self) -> T {
         // SAFETY: ptr holds a live T; forget prevents double drop.
@@ -798,6 +1047,10 @@ impl<T: ?Sized> Drop for TcbBox<T> {
     }
 }
 
+/// The weak count while `TcbArc::is_unique` looks at the strong one.
+const WEAK_LOCKED: usize = usize::MAX;
+
+#[repr(C)]
 struct TcbArcInner<T: ?Sized> {
     strong: AtomicUsize,
     weak: AtomicUsize,
@@ -818,11 +1071,14 @@ struct TcbArcInner<T: ?Sized> {
 /// registry payloads no longer need a caller-keyed `Arc`.
 pub struct TcbArc<T: ?Sized> {
     ptr: NonNull<TcbArcInner<T>>,
-    _marker: PhantomData<T>,
+    // `PhantomData<NonNull<T>>`, not `PhantomData<T>`: like
+    // `Arc`, a `TcbArc<dyn Trait>` stays `Unpin` (futures hold
+    // registry payloads across polls).
+    _marker: PhantomData<NonNull<T>>,
 }
 pub struct TcbWeak<T: ?Sized> {
     ptr: NonNull<TcbArcInner<T>>,
-    _marker: PhantomData<T>,
+    _marker: PhantomData<NonNull<T>>,
 }
 // SAFETY: like Arc, the payload is shared immutably across
 // threads and dropped on whichever thread releases the last
@@ -867,13 +1123,183 @@ impl<T> TcbArc<T> {
             _marker: PhantomData,
         }
     }
+
+    /// Fallible `Arc::try_new` shape for callers that report
+    /// allocation failure instead of panicking (procfs node
+    /// creation under memory pressure): the value comes back
+    /// untouched when the arena refuses the block. Never spills
+    /// to a caller-keyed heap.
+    pub fn try_new(value: T) -> Result<Self, T> {
+        let layout = Layout::new::<TcbArcInner<T>>();
+        let (raw, arena) = alloc(layout);
+        let Some(ptr) = NonNull::new(raw.cast::<TcbArcInner<T>>()) else {
+            return Err(value);
+        };
+        // SAFETY: fresh allocation; weak=1 is the implicit weak
+        // held by all strong refs (std Arc shape).
+        unsafe {
+            ptr.as_ptr().write(TcbArcInner {
+                strong: AtomicUsize::new(1),
+                weak: AtomicUsize::new(1),
+                arena,
+                size: layout.size(),
+                align: layout.align(),
+                data: value,
+            })
+        };
+        Ok(Self {
+            ptr,
+            _marker: PhantomData,
+        })
+    }
+}
+impl<T> TcbArc<T> {
+    /// `Arc::new_cyclic`: build a payload that holds a weak
+    /// reference to itself (packet sockets, device objects).
+    pub fn new_cyclic<F>(data_fn: F) -> Self
+    where
+        F: FnOnce(&TcbWeak<T>) -> T,
+    {
+        let layout = Layout::new::<TcbArcInner<T>>();
+        let (raw, arena) = alloc(layout);
+        let ptr = NonNull::new(raw.cast::<TcbArcInner<T>>()).expect("TcbArc allocation failure");
+        // SAFETY: fresh allocation; counts/flag/layout first,
+        // payload written once `data_fn` returns. The strong
+        // count is 0 until then, so `data_fn` cannot upgrade
+        // and read a payload that is not there. The weak count
+        // covers the implicit weak plus the cyclic weak handed
+        // to `data_fn` (dropped below, after any clones it
+        // stored have taken their own counts).
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).strong).write(AtomicUsize::new(0));
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).weak).write(AtomicUsize::new(2));
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).arena).write(arena);
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).size).write(layout.size());
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).align).write(layout.align());
+        }
+        let weak = TcbWeak {
+            ptr,
+            _marker: PhantomData,
+        };
+        let data = data_fn(&weak);
+        // SAFETY: payload slot is uninitialised and exclusively
+        // ours; no strong ref exists yet to observe it. Release
+        // pairs with the Acquire of an `upgrade` elsewhere.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).data).write(data);
+            ptr.as_ref().strong.store(1, Ordering::Release);
+        }
+        drop(weak);
+        Self {
+            ptr,
+            _marker: PhantomData,
+        }
+    }
+
+    /// `Arc::new_uninit`: an arena allocation whose payload slot
+    /// is uninitialised, for constructors too large to build by
+    /// value on the caller's stack. Write the payload through
+    /// [`Self::get_mut`] (the sole strong reference), then call
+    /// `assume_init`.
+    pub fn new_uninit() -> TcbArc<core::mem::MaybeUninit<T>> {
+        let layout = Layout::new::<TcbArcInner<core::mem::MaybeUninit<T>>>();
+        let (raw, arena) = alloc(layout);
+        let ptr = NonNull::new(raw.cast::<TcbArcInner<core::mem::MaybeUninit<T>>>())
+            .expect("TcbArc allocation failure");
+        // SAFETY: fresh allocation; counts/layout written, the
+        // payload slot stays uninitialised by design.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).strong).write(AtomicUsize::new(1));
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).weak).write(AtomicUsize::new(1));
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).arena).write(arena);
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).size).write(layout.size());
+            core::ptr::addr_of_mut!((*ptr.as_ptr()).align).write(layout.align());
+        }
+        TcbArc {
+            ptr,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Inner block pointer for a payload pointer from
+    /// [`Self::as_ptr`].
+    ///
+    /// # Safety
+    /// `data` came from a live `TcbArc<T>` allocation.
+    unsafe fn inner_from_data(data: *const T) -> NonNull<TcbArcInner<T>> {
+        let offset = core::mem::offset_of!(TcbArcInner<T>, data);
+        // SAFETY: caller contract; data sits `offset` bytes
+        // into its inner block.
+        unsafe {
+            NonNull::new_unchecked(
+                data.cast::<u8>()
+                    .sub(offset)
+                    .cast::<TcbArcInner<T>>()
+                    .cast_mut(),
+            )
+        }
+    }
+
+    /// `Arc::increment_strong_count`: take a strong reference
+    /// through a raw payload pointer (workqueue-held refs).
+    ///
+    /// # Safety
+    /// `data` came from [`Self::as_ptr`] of a live `TcbArc`
+    /// and the caller will eventually pair this with
+    /// [`Self::decrement_strong_count`] or [`Self::from_raw`].
+    pub unsafe fn increment_strong_count(data: *const T) {
+        // SAFETY: caller contract.
+        let inner = unsafe { Self::inner_from_data(data).as_ref() };
+        let old = inner.strong.fetch_add(1, Ordering::Relaxed);
+        assert!(old < usize::MAX / 2, "TcbArc refcount overflow");
+    }
+
+    /// `Arc::decrement_strong_count`: release a strong
+    /// reference taken through a raw payload pointer, dropping
+    /// the payload if it was the last.
+    ///
+    /// # Safety
+    /// A strong reference counted for `data` is being given
+    /// up and will not be used again.
+    pub unsafe fn decrement_strong_count(data: *const T) {
+        // SAFETY: caller contract; reconstructing the strong
+        // ref and dropping it is exactly the release.
+        drop(unsafe { Self::from_raw(data) });
+    }
+
+    /// `Arc::from_raw`: take ownership of a strong reference
+    /// through its payload pointer.
+    ///
+    /// # Safety
+    /// `data` came from [`Self::as_ptr`] / `into_raw` shape
+    /// and one strong reference is transferred to the result.
+    pub unsafe fn from_raw(data: *const T) -> Self {
+        Self {
+            // SAFETY: caller contract.
+            ptr: unsafe { Self::inner_from_data(data) },
+            _marker: PhantomData,
+        }
+    }
 }
 impl<T: ?Sized> TcbArc<T> {
     pub fn downgrade(this: &Self) -> TcbWeak<T> {
         // SAFETY: live inner while a strong ref exists.
-        unsafe { this.ptr.as_ref() }
-            .weak
-            .fetch_add(1, Ordering::Relaxed);
+        let weak = &unsafe { this.ptr.as_ref() }.weak;
+        let mut cur = weak.load(Ordering::Relaxed);
+        loop {
+            // `get_mut` on another CPU has the count locked while
+            // it looks whether it has the only reference.
+            if cur == WEAK_LOCKED {
+                crate::sync::service_masked_spin();
+                core::hint::spin_loop();
+                cur = weak.load(Ordering::Relaxed);
+                continue;
+            }
+            match weak.compare_exchange_weak(cur, cur + 1, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
         TcbWeak {
             ptr: this.ptr,
             _marker: PhantomData,
@@ -887,10 +1313,10 @@ impl<T: ?Sized> TcbArc<T> {
     pub fn weak_count(this: &Self) -> usize {
         // SAFETY: this strong ref holds the implicit weak, so
         // the inner block cannot be freed concurrently.
-        unsafe { this.ptr.as_ref() }
-            .weak
-            .load(Ordering::Acquire)
-            .saturating_sub(1)
+        match unsafe { this.ptr.as_ref() }.weak.load(Ordering::Acquire) {
+            WEAK_LOCKED => 0,
+            count => count.saturating_sub(1),
+        }
     }
     pub fn as_ptr(this: &Self) -> *const T {
         // SAFETY: the allocation outlives `this`; callers only
@@ -903,8 +1329,31 @@ impl<T: ?Sized> TcbArc<T> {
             other.ptr.as_ptr() as *const (),
         )
     }
+    /// Whether this is the only strong reference and there is no
+    /// weak one. Two loads would not do: another holder could turn
+    /// its strong reference into a weak one in between.
+    fn is_unique(this: &mut Self) -> bool {
+        // SAFETY: this strong ref keeps the inner block alive.
+        let inner = unsafe { this.ptr.as_ref() };
+        // An interrupt here that takes a weak ref through another
+        // strong one would wait for the count it interrupted.
+        crate::sync::without_interrupts(|| {
+            // Pairs with the Release of a dropped weak ref.
+            if inner
+                .weak
+                .compare_exchange(1, WEAK_LOCKED, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return false;
+            }
+            // Pairs with the Release of a dropped strong ref.
+            let unique = inner.strong.load(Ordering::Acquire) == 1;
+            inner.weak.store(1, Ordering::Release);
+            unique
+        })
+    }
     pub fn get_mut(this: &mut Self) -> Option<&mut T> {
-        if Self::strong_count(this) == 1 && Self::weak_count(this) == 0 {
+        if Self::is_unique(this) {
             // SAFETY: sole owner.
             Some(&mut unsafe { this.ptr.as_mut() }.data)
         } else {
@@ -917,6 +1366,148 @@ impl<T: ?Sized> TcbArc<T> {
         unsafe { self.ptr.as_ref() }.arena
     }
 }
+impl<T> TcbArc<core::mem::MaybeUninit<T>> {
+    /// `Arc::assume_init`: the payload slot was fully written.
+    ///
+    /// # Safety
+    /// The payload is fully initialised and no reference to the
+    /// `MaybeUninit` form remains.
+    pub unsafe fn assume_init(self) -> TcbArc<T> {
+        let this = core::mem::ManuallyDrop::new(self);
+        TcbArc {
+            ptr: this.ptr.cast::<TcbArcInner<T>>(),
+            _marker: PhantomData,
+        }
+    }
+}
+impl<T> TcbArc<T> {
+    /// `Arc::try_unwrap`: the payload when this is the sole
+    /// strong reference (weak refs may remain; they stop
+    /// upgrading), else the arc back.
+    pub fn try_unwrap(this: Self) -> Result<T, Self> {
+        // SAFETY: this strong ref keeps the inner alive.
+        let inner = unsafe { this.ptr.as_ref() };
+        if inner
+            .strong
+            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(this);
+        }
+        // SAFETY: sole strong ref claimed above; payload moves
+        // out exactly once, then the implicit weak releases.
+        let value = unsafe { core::ptr::read(core::ptr::addr_of!((*this.ptr.as_ptr()).data)) };
+        let ptr = this.ptr;
+        core::mem::forget(this);
+        drop_weak(ptr);
+        Ok(value)
+    }
+
+    /// `Arc::into_inner` (nightly shape): payload when sole
+    /// strong reference, else `None` and the arc drops.
+    pub fn into_inner(this: Self) -> Option<T> {
+        Self::try_unwrap(this).ok()
+    }
+
+    /// `Arc::make_mut`: mutable payload, cloning into a fresh
+    /// arena allocation when shared.
+    pub fn make_mut(this: &mut Self) -> &mut T
+    where
+        T: Clone,
+    {
+        if Self::strong_count(this) != 1 || Self::weak_count(this) != 0 {
+            *this = Self::new((**this).clone());
+        }
+        // SAFETY: sole owner after the clone-or-not above.
+        &mut unsafe { this.ptr.as_mut() }.data
+    }
+
+    /// `Arc::into_raw`: leak one strong reference as a payload
+    /// pointer, reclaimable with [`Self::from_raw`].
+    pub fn into_raw(this: Self) -> *const T {
+        let ptr = Self::as_ptr(&this);
+        core::mem::forget(this);
+        ptr
+    }
+}
+
+impl<T: Copy> TcbArc<[T]> {
+    /// Arena-backed shared slice copied from `slice`
+    /// (`Arc<[T]>` from a byte buffer shape: firmware tables).
+    pub fn from_slice(slice: &[T]) -> Self {
+        let offset = core::mem::offset_of!(TcbArcInner<T>, data);
+        let size = offset + core::mem::size_of_val(slice);
+        let align = core::mem::align_of::<usize>().max(core::mem::align_of::<T>());
+        let layout = Layout::from_size_align(size, align).expect("TcbArc slice layout");
+        let (raw, arena) = alloc(layout);
+        assert!(!raw.is_null(), "TcbArc slice allocation failure");
+        // SAFETY: fresh allocation of `layout`; header fields
+        // written individually, elements copied into the tail.
+        unsafe {
+            let fat: *mut TcbArcInner<[T]> =
+                core::ptr::slice_from_raw_parts_mut(raw.cast::<()>(), slice.len())
+                    as *mut TcbArcInner<[T]>;
+            core::ptr::addr_of_mut!((*fat).strong).write(AtomicUsize::new(1));
+            core::ptr::addr_of_mut!((*fat).weak).write(AtomicUsize::new(1));
+            core::ptr::addr_of_mut!((*fat).arena).write(arena);
+            core::ptr::addr_of_mut!((*fat).size).write(layout.size());
+            core::ptr::addr_of_mut!((*fat).align).write(layout.align());
+            core::ptr::copy_nonoverlapping(
+                slice.as_ptr(),
+                raw.add(offset).cast::<T>(),
+                slice.len(),
+            );
+            Self {
+                ptr: NonNull::new_unchecked(fat),
+                _marker: PhantomData,
+            }
+        }
+    }
+}
+
+impl<T: Copy> From<alloc::vec::Vec<T>> for TcbArc<[T]> {
+    fn from(vec: alloc::vec::Vec<T>) -> Self {
+        Self::from_slice(&vec)
+    }
+}
+
+impl<T: Default> Default for TcbArc<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+impl<T: ?Sized + PartialEq> PartialEq for TcbArc<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl<T: ?Sized + Eq> Eq for TcbArc<T> {}
+impl<T: ?Sized + PartialOrd> PartialOrd for TcbArc<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        (**self).partial_cmp(&**other)
+    }
+}
+impl<T: ?Sized + Ord> Ord for TcbArc<T> {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        (**self).cmp(&**other)
+    }
+}
+impl<T: ?Sized + core::hash::Hash> core::hash::Hash for TcbArc<T> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        (**self).hash(state);
+    }
+}
+impl<T: ?Sized + fmt::Display> fmt::Display for TcbArc<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+impl<T: ?Sized + fmt::Pointer> fmt::Pointer for TcbArc<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Pointer::fmt(&Self::as_ptr(self), f)
+    }
+}
+
 impl<T: ?Sized> Clone for TcbArc<T> {
     fn clone(&self) -> Self {
         // SAFETY: this strong ref keeps the inner block alive
@@ -966,6 +1557,32 @@ impl<T: ?Sized> Drop for TcbArc<T> {
             unsafe { core::ptr::drop_in_place(core::ptr::addr_of_mut!((*self.ptr.as_ptr()).data)) };
             drop_weak(self.ptr);
         }
+    }
+}
+impl TcbArc<dyn core::any::Any + Send + Sync> {
+    /// `Arc::downcast`: recover the concrete payload type.
+    pub fn downcast<T: core::any::Any + Send + Sync>(self) -> Result<TcbArc<T>, Self> {
+        if (*self).type_id() != core::any::TypeId::of::<T>() {
+            return Err(self);
+        }
+        // SAFETY: TypeId match proves the payload is `T`. The
+        // inner block is repr(C), so the header sits at the
+        // `data` offset of `TcbArcInner<T>` before the payload;
+        // the strong count transfers unchanged.
+        let data = TcbArc::as_ptr(&self) as *const u8;
+        let offset = core::mem::offset_of!(TcbArcInner<T>, data);
+        // SAFETY: `data` points into the live inner block at
+        // the payload offset, so subtracting that offset stays
+        // within the same allocation.
+        let ptr = unsafe { data.sub(offset).cast::<TcbArcInner<T>>().cast_mut() };
+        core::mem::forget(self);
+        // SAFETY: the inner block address derived above is
+        // non-null because `data` was a live payload pointer.
+        let ptr = unsafe { NonNull::new_unchecked(ptr) };
+        Ok(TcbArc {
+            ptr,
+            _marker: PhantomData,
+        })
     }
 }
 fn drop_weak<T: ?Sized>(ptr: NonNull<TcbArcInner<T>>) {
@@ -1045,6 +1662,12 @@ impl<T: ?Sized> TcbWeak<T> {
         // only the atomic strong count is read.
         unsafe { self.ptr.as_ref() }.strong.load(Ordering::Acquire)
     }
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        core::ptr::eq(
+            self.ptr.as_ptr() as *const (),
+            other.ptr.as_ptr() as *const (),
+        )
+    }
 }
 impl<T> Default for TcbWeak<T> {
     fn default() -> Self {
@@ -1123,8 +1746,7 @@ impl<T> TcbDeque<T> {
         if needed <= self.buf.capacity() {
             return Ok(());
         }
-        self.grow_to(needed.max(self.buf.capacity() * 2).max(8));
-        Ok(())
+        self.grow_to(needed.max(self.buf.capacity().saturating_mul(2)).max(8))
     }
     pub fn reserve(&mut self, additional: usize) {
         self.try_reserve(additional)
@@ -1134,11 +1756,12 @@ impl<T> TcbDeque<T> {
         if self.len < self.buf.capacity() {
             return;
         }
-        self.grow_to((self.buf.capacity() * 2).max(8));
+        self.grow_to((self.buf.capacity() * 2).max(8))
+            .expect("TcbDeque allocation failure");
     }
-    fn grow_to(&mut self, new_cap: usize) {
+    fn grow_to(&mut self, new_cap: usize) -> Result<(), ()> {
         let mut next: TcbVec<core::mem::MaybeUninit<T>> = TcbVec::new();
-        next.reserve(new_cap);
+        next.try_reserve_exact(new_cap)?;
         // Extend length over uninit slots; `resize_with`
         // needs no `T: Copy` bound (unlike `resize`).
         next.resize_with(new_cap, core::mem::MaybeUninit::uninit);
@@ -1150,6 +1773,7 @@ impl<T> TcbDeque<T> {
         }
         self.buf = next;
         self.head = 0;
+        Ok(())
     }
     pub fn push_back(&mut self, value: T) {
         self.grow_if_full();
@@ -1262,6 +1886,17 @@ impl<T> TcbDeque<T> {
         self.len -= 1;
         Some(value)
     }
+    /// Put `value` at logical `index`, shifting the tail up
+    /// (`VecDeque::insert` parity). Panics past the end.
+    pub fn insert(&mut self, index: usize, value: T) {
+        assert!(index <= self.len, "TcbDeque insert out of bounds");
+        self.push_back(value);
+        let cap = self.buf.capacity();
+        for i in (index + 1..self.len).rev() {
+            let (a, b) = ((self.head + i - 1) % cap, (self.head + i) % cap);
+            self.buf.as_mut_slice().swap(a, b);
+        }
+    }
     pub fn contains(&self, value: &T) -> bool
     where
         T: PartialEq,
@@ -1350,6 +1985,11 @@ pub struct TcbDequeIter<'a, T> {
     deque: &'a TcbDeque<T>,
     index: usize,
     end: usize,
+}
+impl<T> Clone for TcbDequeIter<'_, T> {
+    fn clone(&self) -> Self {
+        Self { ..*self }
+    }
 }
 impl<'a, T> Iterator for TcbDequeIter<'a, T> {
     type Item = &'a T;

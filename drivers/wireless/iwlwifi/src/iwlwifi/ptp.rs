@@ -10,6 +10,8 @@
 //! `HardwareClock` hook and is not provided.
 use alloc::sync::{Arc, Weak};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 /// `PTP_SCALE_FACTOR`: 1 ppm is 2^16 scaled_ppm, so the unit rate is
 /// 65536 * 10^6.
@@ -109,7 +111,7 @@ pub(super) trait Gp2: Send + Sync {
 
 /// The registered PHC (`ptp_clock_info`).
 pub(super) struct Phc {
-    device: Weak<dyn Gp2>,
+    device: TcbWeak<dyn Gp2>,
     clock: IrqSafeSpinLock<Clock>,
 }
 
@@ -171,19 +173,19 @@ static CLOCKS: IrqSafeSpinLock<alloc::vec::Vec<(usize, u32, Arc<Phc>)>> =
 /// Register the PHC of `device` (idempotent) and return its index. Out of
 /// line: it runs inside the async boot/publish chain (build/frame-budget.txt).
 #[inline(never)]
-pub(super) fn register(device: &Arc<dyn Gp2>) -> u32 {
-    let key = Arc::as_ptr(device) as *const () as usize;
+pub(super) fn register(device: &TcbArc<dyn Gp2>) -> u32 {
+    let key = TcbArc::as_ptr(device) as *const () as usize;
     if let Some((_, index, _)) = CLOCKS.lock().iter().find(|(k, _, _)| *k == key) {
         return *index;
     }
-    let phc = Arc::new(Phc {
-        device: Arc::downgrade(device),
+    let phc = narf_lib::sync::shared_arc(Phc {
+        device: TcbArc::downgrade(device),
         clock: IrqSafeSpinLock::new(Clock::new()),
     });
     let index = narf_time::phc::register(phc.clone());
     CLOCKS.lock().push((key, index, phc));
     // The ptp_data.dwork re-read: one task per clock while its device lives.
-    let watch = Arc::downgrade(device);
+    let watch = TcbArc::downgrade(device);
     let clock = CLOCKS
         .lock()
         .iter()

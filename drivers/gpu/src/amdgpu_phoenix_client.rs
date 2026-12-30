@@ -9,6 +9,7 @@
 use crate::amdgpu_kernel_memory::Memory;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_arch::barrier::dma_rmb;
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -124,8 +125,8 @@ impl Backend {
         writeback: impl Into<Memory>,
         bar2: MmioRegion,
         authority: Cap<BusDeviceCap, Write>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> narf_lib::tcb_arena::TcbArc<Self> {
+        narf_lib::tcb_arena::TcbArc::new(Self {
             queues: IrqSafeSpinLock::new(Queues { gfx, compute }),
             writeback: writeback.into(),
             bar2,
@@ -180,7 +181,7 @@ impl Backend {
                 // SAFETY: fixed slots in the owned coherent page; only the CP
                 // writes once published. A read does not retire any resource.
                 let v = unsafe { core::ptr::read_volatile(self.writeback.cpu_ptr_at::<u32>(at)) };
-                core::sync::atomic::compiler_fence(Ordering::Acquire);
+                dma_rmb();
                 Some(v)
             }))
             .ok()
@@ -247,7 +248,7 @@ impl RingBackend for Backend {
                     core::ptr::read_volatile(self.writeback.cpu_ptr_at::<u32>(vm)),
                 )
             };
-            core::sync::atomic::compiler_fence(Ordering::Acquire);
+            dma_rmb();
             let _ = writeln!(narf_console::Writer,
                 "amdgpu: Phoenix client timeout {ring:?} vmid={vmid} expected={sequence} job={completed} vm={vm_completed} job_addr={:#x} vm_addr={:#x}; retained startup queue follows",
                 self.writeback.gpu_address() + job, self.writeback.gpu_address() + vm);
@@ -343,7 +344,7 @@ fn ensure_card() -> Option<u32> {
         .flatten();
     let name = alloc::format!("card{}", crate::drm_registry::count());
     Some(crate::drm_registry::register_drm_card_with_state(
-        Arc::new(crate::drm_devfs_bridge::AmdgpuCard::new(
+        narf_lib::sync::shared_arc(crate::drm_devfs_bridge::AmdgpuCard::new(
             name,
             device.id.vendor,
             device.id.device,

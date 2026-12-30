@@ -40,7 +40,7 @@ use super::{
 use crate::platform::{self, bus as pbus, time, IrqSafeSpinLock};
 use alloc::sync::Arc;
 use core::fmt::Write as _;
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// KABI exports the PCI binding calls.
 mod ffi {
@@ -120,15 +120,7 @@ impl core::fmt::Debug for KabiBackplane {
 
 /// Order device-visible memory against the doorbell/index writes.
 fn barrier() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: order peripheral ownership across the outer-shareable domain.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 
 impl KabiBackplane {

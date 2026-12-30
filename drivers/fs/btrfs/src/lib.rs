@@ -23,6 +23,7 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{BlockDeviceSync, SyncBlock};
 use narf_filesystem::{FsError, FsInstance};
@@ -91,7 +92,7 @@ pub fn register_initcalls() {
 
 /// Root auto-mount factory: mount the btrfs volume on a synchronously-bridged
 /// block device.
-fn btrfs_factory(dev: Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn btrfs_factory(dev: TcbArc<dyn BlockDeviceSync>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let devices = discover_members(dev.clone());
     // A disk `narf.disks=` protects is mounted as it is, its log with it.
     let guarded = dev.is_read_only();
@@ -104,7 +105,7 @@ fn btrfs_factory(dev: Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, F
 /// Put the requested source first, then offer every other registered block
 /// device to the FSID/devid-aware mount path. Foreign filesystems are ignored.
 pub(crate) fn discover_members(
-    source: Arc<dyn BlockDeviceSync>,
+    source: TcbArc<dyn BlockDeviceSync>,
 ) -> alloc::vec::Vec<Arc<SyncBlock>> {
     let mut devices = alloc::vec![SyncBlock::new(source.clone())];
     for entry in narf_block::block_devices() {
@@ -113,7 +114,7 @@ pub(crate) fn discover_members(
         if !narf_block::disk_policy::automount_allowed(entry.name) {
             continue;
         }
-        if !Arc::ptr_eq(&source, &entry.dev) {
+        if !TcbArc::ptr_eq(&source, &entry.dev) {
             devices.push(SyncBlock::new(entry.dev));
         }
     }
@@ -132,7 +133,7 @@ pub fn parse_mount_subvol(options: &str) -> Result<Option<volume::Subvol>, FsErr
 /// and a read-only request (`MS_RDONLY`, `fsconfig(ro)`, or `ro` in the data).
 fn btrfs_fstype_builder(
     request: &narf_filesystem::MountRequest<'_>,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let options = mount_opts::parse(request.options)?;
     let source = request.source;
     let name = source.strip_prefix("/dev/").unwrap_or(source);

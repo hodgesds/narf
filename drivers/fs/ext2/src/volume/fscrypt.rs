@@ -30,6 +30,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDevice;
 use narf_filesystem::fscrypt::{fname, Context, FsParams, InodeKey, InodeKind, MasterKey, Setup};
@@ -254,16 +255,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// after locking what could be locked.
     pub(crate) async fn fscrypt_lock_files(&self, mk: &Arc<MasterKey>) -> Result<(), FsError> {
         let synced = self.sync_filesystem().await;
-        let nodes: Vec<_> = self
-            .icache
-            .lock()
-            .values()
-            .filter_map(|weak| weak.upgrade())
-            .filter(|node| node.fscrypt_uses(mk))
-            .collect();
+        let mut nodes = self.live_nodes();
+        nodes.retain(|node| node.fscrypt_uses(mk));
         let targets: Vec<usize> = nodes
             .iter()
-            .map(|node| Arc::as_ptr(node) as *const () as usize)
+            .map(|node| TcbArc::as_ptr(node) as *const () as usize)
             .collect();
         narf_filesystem::evict_inode_dentries(&targets).await;
         let mut result = synced;
@@ -271,7 +267,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             // The icache holds nodes weakly: this walk's reference is the
             // only one left on an inode nothing uses (Linux: `i_count`
             // dropped to zero, `fscrypt_drop_inode` evicts it).
-            if Arc::strong_count(&node) > 1 {
+            if TcbArc::strong_count(&node) > 1 {
                 continue;
             }
             if let Err(error) = node.fscrypt_lock(mk).await {

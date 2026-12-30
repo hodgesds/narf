@@ -22,6 +22,7 @@
 
 use alloc::sync::Arc;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -53,7 +54,7 @@ pub struct WriteCount {
     key: InodeKey,
     by: i64,
     /// Keeps the key from being used for another file.
-    _file: Arc<dyn FileOps>,
+    _file: TcbArc<dyn FileOps>,
 }
 
 impl fmt::Debug for WriteCount {
@@ -71,7 +72,7 @@ impl WriteCount {
     /// regular one can be run, and one without an inode number cannot be told
     /// from others.
     pub fn writer(
-        file: &Arc<dyn FileOps>,
+        file: &TcbArc<dyn FileOps>,
         active: Option<&SuperActive>,
     ) -> Result<Option<Self>, TextFileBusy> {
         Self::take(file, active, 1)
@@ -79,7 +80,7 @@ impl WriteCount {
 
     /// `deny_write_access` for the run of `file`, as for [`Self::writer`].
     pub fn runner(
-        file: &Arc<dyn FileOps>,
+        file: &TcbArc<dyn FileOps>,
         active: Option<&SuperActive>,
     ) -> Result<Option<Self>, TextFileBusy> {
         Self::take(file, active, -1)
@@ -102,7 +103,7 @@ impl WriteCount {
     }
 
     fn take(
-        file: &Arc<dyn FileOps>,
+        file: &TcbArc<dyn FileOps>,
         active: Option<&SuperActive>,
         by: i64,
     ) -> Result<Option<Self>, TextFileBusy> {
@@ -124,7 +125,7 @@ impl WriteCount {
             counts,
             key,
             by: 0,
-            _file: Arc::clone(file),
+            _file: TcbArc::clone(file),
         };
         count.add(by).map(Some)
     }

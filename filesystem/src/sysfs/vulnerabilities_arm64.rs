@@ -37,11 +37,11 @@
 //! The x86-only issues read `Not affected`, Linux's arm64 fallback.
 
 use super::{get_or_create_child, kobject_add_attr, Kobject};
-use alloc::sync::Arc;
 use narf_arch::aarch64::cpu_facts::{self, midr_model, CpuFacts};
 use narf_arch::aarch64::psci::{SMCCC_ARCH_WORKAROUND_RET_UNAFFECTED, SMCCC_RET_NOT_REQUIRED};
 use narf_arch::speculation::{self, State};
 use narf_lib::cpumask::CpuMask;
+use narf_lib::tcb_arena::TcbArc;
 
 const IMP_ARM: u32 = 0x41;
 const IMP_CAVIUM: u32 = 0x43;
@@ -282,7 +282,7 @@ fn live_view(cpu: usize) -> Option<CpuView> {
 }
 
 fn populate_with(
-    cpu_dir: &Arc<Kobject>,
+    cpu_dir: &TcbArc<Kobject>,
     online_mask: fn() -> CpuMask,
     get: fn(usize) -> Option<CpuView>,
 ) {
@@ -302,7 +302,7 @@ fn populate_with(
     }
 }
 
-pub(super) fn populate(cpu_dir: &Arc<Kobject>, online_mask: fn() -> CpuMask) {
+pub(super) fn populate(cpu_dir: &TcbArc<Kobject>, online_mask: fn() -> CpuMask) {
     populate_with(cpu_dir, online_mask, live_view);
 }
 

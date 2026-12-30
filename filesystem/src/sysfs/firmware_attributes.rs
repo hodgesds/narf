@@ -20,8 +20,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use super::{get_or_create_child, get_root, kobject_add_uevent_attr, kobject_emit_uevent, Kobject};
+use crate::published;
 use crate::uevent::UeventAction;
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `firmware_attributes_class.name`.
 pub const CLASS_NAME: &str = "firmware-attributes";
@@ -35,21 +37,21 @@ pub type Store = Arc<dyn Fn(&[u8]) -> Result<(), FsError> + Send + Sync>;
 #[derive(Clone, Debug)]
 pub struct ClassDevice {
     /// `/sys/devices/virtual/firmware-attributes/<name>`.
-    pub device: Arc<Kobject>,
+    pub device: TcbArc<Kobject>,
     /// `<device>/attributes` (`kset_create_and_add("attributes", …)`).
-    pub attributes: Arc<Kobject>,
+    pub attributes: TcbArc<Kobject>,
     /// `<device>/authentication`.
-    pub authentication: Arc<Kobject>,
+    pub authentication: TcbArc<Kobject>,
 }
 
-fn virtual_class_dir() -> Arc<Kobject> {
+fn virtual_class_dir() -> TcbArc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     let virtual_devices = get_or_create_child(&devices, "virtual");
     get_or_create_child(&virtual_devices, CLASS_NAME)
 }
 
 /// `class_register(&firmware_attributes_class)`: `/sys/class/firmware-attributes/`.
-pub fn class() -> Arc<Kobject> {
+pub fn class() -> TcbArc<Kobject> {
     super::class_register(CLASS_NAME)
 }
 
@@ -107,7 +109,7 @@ pub fn eio() -> FsError {
 }
 
 /// The registered device `name`, if any.
-pub fn find_device(name: &str) -> Option<Arc<Kobject>> {
+pub fn find_device(name: &str) -> Option<TcbArc<Kobject>> {
     virtual_class_dir().get_child(name)
 }
 
@@ -129,15 +131,19 @@ pub fn add_attr(
     show: Option<Show>,
     store: Option<Store>,
 ) {
-    let show: Show = show.unwrap_or_else(|| Arc::new(|| Err(eio())));
-    kobj.attrs.lock().insert(name, show);
-    match store {
+    // The device's callbacks may be its driver's memory.
+    let show = match show {
+        Some(show) => published::show(move || show()),
+        None => published::show(|| Err(eio())),
+    };
+    // The callbacks before are dropped at the end, with no lock held.
+    let _show = kobj.attrs.lock().insert(name, show);
+    let _store = match store {
         Some(store) => {
-            kobj.store_attrs.lock().insert(name, store);
+            let store = published::store(move |data: &[u8]| store(data));
+            kobj.store_attrs.lock().insert(name, store)
         }
-        None => {
-            kobj.store_attrs.lock().remove(name);
-        }
-    }
+        None => kobj.store_attrs.lock().remove(name),
+    };
     kobj.modes.lock().insert(name, mode);
 }

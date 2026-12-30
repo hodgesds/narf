@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 #[inline]
@@ -26,7 +27,7 @@ fn dirent_type(ftype: narf_filesystem::FileType) -> u8 {
 /// One `->iterate_shared` batch of `dir`, open with per-open state
 /// `stream`, from directory position `pos`.
 fn readdir_batch(
-    dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    dir: &TcbArc<dyn narf_filesystem::DirOps>,
     stream: &narf_filesystem::DirStream,
     pos: u64,
     max: usize,
@@ -56,7 +57,7 @@ const MOUNT_POS_SPAN: u64 = 1 << 16;
 const DIR_POS_MOUNTS: u64 = narf_filesystem::DIR_POS_MAX - MOUNT_POS_SPAN;
 
 /// Whether `dir` itself holds an entry called `name`.
-fn fs_lists(dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>, name: &str) -> bool {
+fn fs_lists(dir: &TcbArc<dyn narf_filesystem::DirOps>, name: &str) -> bool {
     matches!(poll_blocking(dir.lookup_dir_async(name)), Some(Ok(_)))
         || matches!(poll_blocking(dir.lookup_async(name)), Some(Ok(_)))
 }
@@ -65,7 +66,7 @@ fn fs_lists(dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>, name: &str) -> 
 /// one the filesystem does not list being at `DIR_POS_MOUNTS + n`, starting
 /// with the one at `pos`.
 fn mount_entries(
-    dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    dir: &TcbArc<dyn narf_filesystem::DirOps>,
     mounts: &[(alloc::string::String, narf_filesystem::FileType)],
     pos: u64,
     max: usize,
@@ -103,7 +104,7 @@ const DOT_ENTRIES: usize = 2;
 /// with no inode number of its own keeps the position placeholder the other
 /// records use, so `d_ino` is never the 0 glibc's readdir skips.
 fn dot_inos(
-    ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
     path: Option<&str>,
 ) -> (u64, u64) {
     let own = match ops.ino() {

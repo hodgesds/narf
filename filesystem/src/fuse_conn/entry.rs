@@ -8,12 +8,12 @@
 //! ([`crate::DirOps::rcu_walkable`]).
 
 use crate::tcb_map::{ArenaString, TcbMap};
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use super::{FuseConnection, FuseInode};
 
@@ -27,9 +27,9 @@ type Name = (u64, ArenaString);
 
 struct Entry {
     /// Keeps the node of the directory known while it has names here.
-    parent: Arc<FuseInode>,
+    parent: TcbArc<FuseInode>,
     /// `None`: the server said that there is no such name.
-    node: Option<Arc<FuseInode>>,
+    node: Option<TcbArc<FuseInode>>,
     /// Until when that holds, as [`FuseConnection::valid_until`].
     valid: u64,
     /// [`FuseConnection::notify_epoch`] when the server said so.
@@ -103,18 +103,26 @@ impl FuseConnection {
 
     /// `fuse_try_prune_one_inode`: forget the names of `nodes`.
     pub(super) fn prune_entries(&self, nodes: &[u64]) {
-        let gone: Vec<Entry> = {
+        let is_of_them =
+            |entry: &Entry| (entry.node.as_ref()).is_some_and(|node| nodes.contains(&node.nodeid));
+        let names: Vec<Name> = narf_lib::sync::snapshot_pre_reserved(
+            || self.entries.lock(),
+            |cache| cache.entries.values().filter(|e| is_of_them(e)).count(),
+            |cache, names| {
+                let of_them = cache.entries.iter().filter(|(_, e)| is_of_them(e));
+                names.extend(of_them.map(|(name, _)| name.clone()));
+            },
+        );
+        let mut gone: Vec<Entry> = Vec::with_capacity(names.len());
+        {
             let mut cache = self.entries.lock();
-            let names: Vec<Name> = cache
-                .entries
-                .iter()
-                .filter(|(_, entry)| {
-                    (entry.node.as_ref()).is_some_and(|node| nodes.contains(&node.nodeid))
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            names.iter().filter_map(|name| cache.remove(name)).collect()
-        };
+            for name in &names {
+                // One that has another node by now is new.
+                if cache.entries.get(name).is_some_and(is_of_them) {
+                    gone.extend(cache.remove(name));
+                }
+            }
+        }
         drop(gone);
     }
 }
@@ -129,14 +137,14 @@ impl FuseInode {
     /// keeps a node that does not until the server has said more: most likely it
     /// is still the one, and so are its pages.
     pub(super) fn known_entry(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         name: &str,
-    ) -> Option<(Option<Arc<FuseInode>>, bool)> {
+    ) -> Option<(Option<TcbArc<FuseInode>>, bool)> {
         let key = self.name(name);
         let epoch = self.conn.notify_epoch.load(Ordering::Acquire);
         let mut cache = self.conn.entries.lock();
         let entry = cache.entries.get(&key)?;
-        if Arc::ptr_eq(&entry.parent, self) {
+        if TcbArc::ptr_eq(&entry.parent, self) {
             let holds = entry.epoch >= epoch
                 && FuseConnection::holds(entry.valid)
                 && entry.node.as_ref().is_none_or(|node| !node.is_bad());
@@ -156,15 +164,15 @@ impl FuseInode {
     /// With `None` the caller has made the name itself, and what was asked for
     /// before is out of date.
     pub(super) fn remember(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         name: &str,
-        node: Option<&Arc<FuseInode>>,
+        node: Option<&TcbArc<FuseInode>>,
         valid: u64,
         changes: Option<u64>,
     ) {
         let key = self.name(name);
         let entry = Entry {
-            parent: Arc::clone(self),
+            parent: TcbArc::clone(self),
             node: node.cloned(),
             valid,
             epoch: self.conn.notify_epoch.load(Ordering::Acquire),
@@ -189,7 +197,7 @@ impl FuseInode {
 
     /// `fuse_invalidate_entry`: `name` in this directory is to be asked for
     /// again. Returns the node it had, `None` if the name was not known.
-    pub(super) fn forget_entry(&self, name: &str) -> Option<Option<Arc<FuseInode>>> {
+    pub(super) fn forget_entry(&self, name: &str) -> Option<Option<TcbArc<FuseInode>>> {
         let key = self.name(name);
         let gone = {
             let mut cache = self.conn.entries.lock();
@@ -211,14 +219,14 @@ impl FuseInode {
 
     /// `d_move` after a rename: `name` here is `new_name` in `target` now, for
     /// as long as it held before.
-    pub(super) fn move_entry(&self, name: &str, target: &Arc<FuseInode>, new_name: &str) {
+    pub(super) fn move_entry(&self, name: &str, target: &TcbArc<FuseInode>, new_name: &str) {
         let (key, new_key) = (self.name(name), target.name(new_name));
         let mut cache = self.conn.entries.lock();
         cache.changes += 1;
         let moved = cache.remove(&key);
         let gone = match moved {
             Some(mut entry) => {
-                let old = core::mem::replace(&mut entry.parent, Arc::clone(target));
+                let old = core::mem::replace(&mut entry.parent, TcbArc::clone(target));
                 let gone = cache.insert(new_key, entry);
                 drop(cache);
                 drop(old);
@@ -234,40 +242,61 @@ impl FuseInode {
     }
 }
 
-type SharedCache = Arc<IrqSafeSpinLock<EntryCache>>;
-static REGISTRY: IrqSafeSpinLock<TcbVec<Weak<IrqSafeSpinLock<EntryCache>>>> =
+type SharedCache = TcbArc<IrqSafeSpinLock<EntryCache>>;
+static REGISTRY: IrqSafeSpinLock<TcbVec<TcbWeak<IrqSafeSpinLock<EntryCache>>>> =
     IrqSafeSpinLock::new(TcbVec::new());
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn register(cache: &SharedCache) {
     {
-        let mut registry = REGISTRY.lock();
+        let mut registry = lock_with_spare(|| REGISTRY.lock(), 1);
         registry.retain(|weak| weak.strong_count() > 0);
-        registry.push(Arc::downgrade(cache));
+        registry.push(TcbArc::downgrade(cache));
     }
     if !REGISTERED.swap(true, Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "fuse-entries",
+            holds: narf_memory::reclaim::Holds::Heap,
             count: shrinker_count,
             scan: shrinker_scan,
         });
     }
 }
 
-fn shrinker_count(_ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
-    let registry = REGISTRY.lock();
-    registry
-        .iter()
-        .filter_map(Weak::upgrade)
-        .map(|cache| cache.lock().bytes / 4096)
-        .sum()
+/// A name that goes may be the last that holds an inode, and then its server hears of
+/// it: not for one who holds something of a filesystem (`super_cache_scan`).
+fn may_shrink(ctx: &narf_memory::reclaim::ReclaimCtx) -> bool {
+    !(ctx.flags).contains(narf_memory::reclaim::ReclaimFlags::NO_FS)
 }
 
-fn shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
+fn shrinker_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
+    if !may_shrink(ctx) {
+        return 0;
+    }
+    let registry = REGISTRY.lock();
+    let pages = registry
+        .iter()
+        .filter_map(TcbWeak::upgrade)
+        .map(|cache| cache.lock().bytes / 4096)
+        .sum();
+    narf_memory::slab::share_of_node(ctx, pages)
+}
+
+/// With a node in `ctx`, names that lie there go.
+fn shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
+    /// Names looked at under one hold of the lock.
+    const LOOK: usize = 256;
+    if !may_shrink(ctx) {
+        return 0;
+    }
     let mut freed_bytes = 0usize;
     let want = nr.saturating_mul(4096);
     while freed_bytes < want {
-        let caches: Vec<SharedCache> = REGISTRY.lock().iter().filter_map(Weak::upgrade).collect();
+        let caches: Vec<SharedCache> = narf_lib::sync::snapshot_pre_reserved(
+            || REGISTRY.lock(),
+            |caches| caches.len(),
+            |caches, live| live.extend(caches.iter().filter_map(TcbWeak::upgrade)),
+        );
         let mut progressed = false;
         for cache in caches {
             if freed_bytes >= want {
@@ -278,12 +307,14 @@ fn shrinker_scan(_ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
             let gone: Gone = {
                 let mut cache = cache.lock();
                 let mut gone = Vec::new();
-                while gone.len() < 64 && freed_bytes + gone_bytes(&gone) < want {
-                    let Some((_, oldest)) = cache.ages.pop_first() else {
-                        break;
-                    };
-                    cache.bytes -= oldest.1.len() + ENTRY_OVERHEAD;
-                    gone.extend(cache.entries.remove(&oldest));
+                let most = (want - freed_bytes).div_ceil(ENTRY_OVERHEAD).min(64);
+                let names: Vec<Name> = (cache.ages.values().take(LOOK))
+                    .filter(|name| narf_memory::slab::is_on_node(ctx, name.1.as_ptr()))
+                    .take(most)
+                    .cloned()
+                    .collect();
+                for name in names {
+                    gone.extend(cache.remove(&name));
                 }
                 gone
             };
@@ -304,4 +335,40 @@ fn gone_bytes(gone: &Gone) -> usize {
     // Entry does not retain its name; charge the overhead share. Name bytes
     // were already subtracted from the cache accounting.
     gone.len() * ENTRY_OVERHEAD
+}
+
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
+
+    /// Names are given up for memory, but not for an allocation that holds something of
+    /// a filesystem.
+    fn smoke_fuse_names_stay_in_a_nofs_scope() -> TestResult {
+        let cache = EntryCache {
+            // As if there were names. None are looked at.
+            bytes: 64 * 4096,
+            ..EntryCache::default()
+        };
+        let cache: SharedCache = TcbArc::new(IrqSafeSpinLock::new(cache));
+        REGISTRY.lock().push(TcbArc::downgrade(&cache));
+        let anywhere = ReclaimCtx::global(1);
+        let nofs = ReclaimCtx {
+            flags: ReclaimFlags::NO_FS,
+            ..anywhere
+        };
+        let counts = (shrinker_count(&anywhere), shrinker_count(&nofs));
+        let freed = shrinker_scan(&nofs, 1);
+        cache.lock().bytes = 0;
+        drop(cache);
+        REGISTRY.lock().retain(|weak| weak.strong_count() > 0);
+        if counts.0 < 64 {
+            return TestResult::Fail("the names do not count as memory that can be had");
+        }
+        if counts.1 != 0 || freed != 0 {
+            return TestResult::Fail("names went for one who holds something of a filesystem");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/fuse", smoke_fuse_names_stay_in_a_nofs_scope);
 }

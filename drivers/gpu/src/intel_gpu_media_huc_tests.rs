@@ -10,6 +10,7 @@
 // xe_guc_auth_huc, xe_query.c::query_uc_fw_version and regs/xe_guc_regs.h,
 // with every GuC register at the media GSI offset.
 use super::media_gt_sched::{media_tick, Hw};
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use crate::intel_gpu_engine::Engine;
 use crate::intel_gpu_exec::PpgttProbeResult;
@@ -18,7 +19,7 @@ use crate::intel_gpu_huc as huc;
 use crate::intel_gpu_render::{tests::User, DeviceInfo, RenderFile};
 use crate::intel_gpu_uapi::{put32, put64, u32_at};
 use crate::intel_gpu_user::{UserBackend, UserBatch, UserContext, UserStatus};
-use alloc::{boxed::Box, sync::Arc};
+use alloc::boxed::Box;
 use core::future::Future;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Waker};
@@ -269,7 +270,7 @@ fn xe_huc_query(version: Option<(u8, u8, u8)>) -> Result<(u32, u32, u32, u32), F
         hwconfig: None,
         topology: None,
         vram: None,
-        backend: Some(Arc::new(HucBackend(version))),
+        backend: Some(TcbArc::new(HucBackend(version))),
     };
     let file = RenderFile::new();
     let user = User::new();

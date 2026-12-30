@@ -7,6 +7,7 @@
 //! parent/child/daemon/source grants are the actual concrete registration.
 use super::*;
 use crate::mt7921::association::{Security, TxPermission};
+use narf_lib::tcb_arena::TcbArc;
 use narf_wifi_fixtures::FakeAp;
 #[path = "p2p_management_tests.rs"]
 mod management;
@@ -189,7 +190,7 @@ fn off_channel() -> Result<(), &'static str> {
     let authority = concrete.authority()?;
     let mut operation = Box::pin(boot_p2p::run_session(
         &mut session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         authority,
         P2pRequest::Roc {
             cookie: 91,
@@ -243,7 +244,7 @@ fn off_channel() -> Result<(), &'static str> {
     let authority = concrete.authority()?;
     let mut cancel = Box::pin(boot_p2p::run_session(
         &mut session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         authority,
         P2pRequest::Cancel(91),
         Arc::new(AtomicBool::new(true)),
@@ -300,7 +301,7 @@ fn source_loss() -> Result<(), &'static str> {
     let events = concrete.source.messages.lock().len();
     run(Box::pin(boot_p2p::maintain_session(
         &mut session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         concrete.binding.iface.mac(),
     )))
     .map_err(|_| "owned source-loss finite cleanup")?;
@@ -493,7 +494,7 @@ fn ap_request(
     request: crate::mt7921::firmware_transport::boot_ap::Request,
 ) -> Result<crate::mt7921::firmware_transport::boot_ap::Reply, Error> {
     use narf_wireless::ap_control::ApControlAuthority;
-    let iface: Arc<dyn WirelessNetIface> = concrete.binding.iface.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = concrete.binding.iface.clone();
     let index = narf_net::iface::lookup(iface.name())
         .ok_or(Error::Authority)?
         .ifindex;
@@ -511,7 +512,7 @@ fn ap_request(
     run(Box::pin(
         crate::mt7921::firmware_transport::boot_ap::run_session(
             session,
-            Arc::downgrade(&concrete.binding.iface),
+            TcbArc::downgrade(&concrete.binding.iface),
             authority,
             request,
             Arc::new(AtomicBool::new(true)),
@@ -574,7 +575,7 @@ fn ap_home() -> Result<(), &'static str> {
     {
         return Err("off-channel AP data pause revoked current AP owner/epoch");
     }
-    let iface: Arc<dyn WirelessNetIface> = concrete.binding.iface.clone();
+    let iface: TcbArc<dyn WirelessNetIface> = concrete.binding.iface.clone();
     let index = narf_net::iface::lookup(iface.name())
         .ok_or("actual AP index")?
         .ifindex;

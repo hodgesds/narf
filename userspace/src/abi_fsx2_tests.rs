@@ -10,8 +10,8 @@
 //!     name in the get/list/remove cores, ERANGE on an undersized *get*
 //!     buffer (the first file only pins ERANGE on the *list* path), and the
 //!     XATTR_CREATE/XATTR_REPLACE flag branches (EEXIST / ENODATA).
-//!   - name_to_handle_at: EINVAL (empty path), EFAULT (bad handle buf),
-//!     EOVERFLOW (caller capacity smaller than the path).
+//!   - name_to_handle_at: ENOENT (empty path), EFAULT (bad handle buf),
+//!     EOVERFLOW (caller capacity smaller than the handle).
 //!   - open_by_handle_at: EINVAL (right handle type, zero handle_bytes),
 //!     EFAULT (unreadable handle pointer).
 //!   - mount: bind-mount success path; -1 sentinel on an unreadable target.
@@ -817,67 +817,51 @@ fn smoke_abi_fsx2_name_to_handle_at_einval_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_einval_neg);
 
-// ── name_to_handle_at: EOVERFLOW when capacity < path length ──────────
+// ── name_to_handle_at: EOVERFLOW when the handle does not fit ─────────
 //
-// Existing path, but the caller's handle_bytes (first u32 of arg2) is
-// smaller than the path length → the handler writes the needed size back
-// and returns -EOVERFLOW. "/abi/f" is 6 bytes; advertise capacity 2.
+// `do_sys_name_to_handle`: a buffer that is too small gets the size of the
+// handle and FILEID_INVALID with -EOVERFLOW, and one of that size is enough. The
+// mount id is told in both cases.
+// Eight bytes hold a handle of cgroupfs, which is the inode number alone
+// (smoke_abi_fsx_name_to_handle_at_cgroup_dir_id), but none of tmpfs, which has
+// a generation too.
 
 fn smoke_abi_fsx2_name_to_handle_at_overflow_neg() -> TestResult {
     with_memfs("/abi", "abi", &[("f", b"hi")], || {
+        const FILEID_INVALID: u32 = 0xff;
         let path = b"/abi/f\0";
-        let mut hbuf = [0u8; 64];
-        let cap: u32 = 2; // < 6 → EOVERFLOW
-        hbuf[0..4].copy_from_slice(&cap.to_ne_bytes());
-        let args = a3(0, path.as_ptr() as u64, hbuf.as_mut_ptr() as u64, 0);
-        match call(Syscall::NameToHandleAt.raw(), args) {
-            Some(v) if v == EOVERFLOW => {
-                // Handler should have written the required size (6) back.
-                let needed = u32::from_ne_bytes(hbuf[0..4].try_into().unwrap());
-                if needed == 6 {
-                    Ok(())
-                } else {
-                    Err("name_to_handle_at EOVERFLOW should report the required size")
-                }
+        let encode = |room: u32| {
+            let mut handle = [0u8; 8 + 128];
+            handle[0..4].copy_from_slice(&room.to_ne_bytes());
+            let mut mount_id = [0u8; 4];
+            let args = a3(
+                0,
+                path.as_ptr() as u64,
+                handle.as_mut_ptr() as u64,
+                mount_id.as_mut_ptr() as u64,
+            );
+            let result = call(Syscall::NameToHandleAt.raw(), args);
+            let result = result.filter(|_| i32::from_ne_bytes(mount_id) > 0);
+            let word = |at: usize| u32::from_ne_bytes(handle[at..at + 4].try_into().unwrap());
+            (result, word(0), word(4))
+        };
+        for room in [2, 8] {
+            let (result, needed, kind) = encode(room);
+            if result != Some(EOVERFLOW) {
+                return Err("want -EOVERFLOW and the mount id for a handle that does not fit");
             }
-            _ => Err("name_to_handle_at with too-small capacity must return -EOVERFLOW"),
+            if needed <= room || kind != FILEID_INVALID {
+                return Err("name_to_handle_at EOVERFLOW should report the required size");
+            }
+            let (result, size, kind) = encode(needed);
+            if (result, size) != (Some(0), needed) || kind == FILEID_INVALID {
+                return Err("a buffer of the size that name_to_handle_at asked for did not do");
+            }
         }
+        Ok(())
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_overflow_neg);
-
-// ── name_to_handle_at: 8-byte inode handle when capacity is exactly 8 ──
-//
-// A caller advertising an exactly-8-byte f_handle (e.g. systemd's
-// cg_path_get_cgroupid) gets the object's inode in a single u64, as Linux
-// returns, rather than the path-carrying handle form.
-
-fn smoke_abi_fsx2_name_to_handle_at_inode_form() -> TestResult {
-    with_memfs("/abi", "abi", &[("f", b"hi")], || {
-        let path = b"/abi/f\0";
-        let mut hbuf = [0u8; 64];
-        let cap: u32 = 8;
-        hbuf[0..4].copy_from_slice(&cap.to_ne_bytes());
-        let args = a3(0, path.as_ptr() as u64, hbuf.as_mut_ptr() as u64, 0);
-        match call(Syscall::NameToHandleAt.raw(), args) {
-            Some(0) => {
-                // handle_bytes must read back as exactly 8, and the 8-byte
-                // f_handle (the inode) must be nonzero.
-                let hb = u32::from_ne_bytes(hbuf[0..4].try_into().unwrap());
-                let ino = u64::from_ne_bytes(hbuf[8..16].try_into().unwrap());
-                if hb != 8 {
-                    Err("cap==8 handle_bytes not 8")
-                } else if ino == 0 {
-                    Err("cap==8 inode handle is zero")
-                } else {
-                    Ok(())
-                }
-            }
-            _ => Err("name_to_handle_at cap==8 did not succeed"),
-        }
-    })
-}
-kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_inode_form);
 
 // ── open(O_WRONLY) then fcntl(F_GETFL) reports the access mode ─────────
 //
@@ -944,6 +928,43 @@ fn smoke_abi_fsx2_name_to_handle_at_efault_neg() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx2_name_to_handle_at_efault_neg);
 
+// ── name_to_handle_at: EFAULT without a place for the mount id ────────
+//
+// `do_sys_name_to_handle` writes the mount id with put_user and has no case for a
+// null pointer, so that is -EFAULT like every pointer that does not lead to memory,
+// and the handle is not written then. It comes before the -EOVERFLOW of a handle
+// that does not fit.
+
+fn smoke_abi_fsx2_name_to_handle_at_mount_id_efault_neg() -> TestResult {
+    with_memfs("/abi", "abi", &[("f", b"hi")], || {
+        let path = b"/abi/f\0";
+        for mount_id in [0, 0x0001_0000_0000_0000] {
+            for room in [2u32, 128] {
+                let mut handle = [0u8; 8 + 128];
+                handle[0..4].copy_from_slice(&room.to_ne_bytes());
+                let before = handle;
+                let args = a3(
+                    0,
+                    path.as_ptr() as u64,
+                    handle.as_mut_ptr() as u64,
+                    mount_id,
+                );
+                if call(Syscall::NameToHandleAt.raw(), args) != Some(EFAULT) {
+                    return Err("want -EFAULT when the mount id cannot be written");
+                }
+                if handle != before {
+                    return Err("name_to_handle_at wrote a handle after the mount id faulted");
+                }
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fsx2_name_to_handle_at_mount_id_efault_neg
+);
+
 // ── open_by_handle_at: EINVAL on zero handle_bytes (right type) ───────
 //
 // htype is one that name_to_handle_at gives, but handle_bytes == 0 → -EINVAL. The
@@ -956,7 +977,13 @@ fn smoke_abi_fsx2_open_by_handle_at_einval_neg() -> TestResult {
         let path = b"/abi/f\0";
         let mut hbuf = [0u8; 64];
         hbuf[0..4].copy_from_slice(&56u32.to_ne_bytes());
-        let nargs = a3(0, path.as_ptr() as u64, hbuf.as_mut_ptr() as u64, 0);
+        let mut mount_id = 0i32;
+        let nargs = a3(
+            0,
+            path.as_ptr() as u64,
+            hbuf.as_mut_ptr() as u64,
+            &mut mount_id as *mut i32 as u64,
+        );
         if call(Syscall::NameToHandleAt.raw(), nargs) != Some(0) {
             return Err("name_to_handle_at setup failed");
         }
@@ -1474,10 +1501,10 @@ fn smoke_abi_fsx2_mount_namespace_stack_pos() -> TestResult {
     with_setup(|| {
         let ns = narf_filesystem::MountNamespace::snapshot_global();
         let auth = narf_filesystem::bootstrap_mount_authority();
-        let first: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-            alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("stack-first"));
-        let second: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-            alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("stack-second"));
+        let first: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("stack-first"));
+        let second: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("stack-second"));
         if ns.mount_arc(&auth, "/abi-private-stack", first).is_err() {
             return Err("first private namespace mount failed");
         }
@@ -1508,8 +1535,8 @@ fn smoke_abi_fsx2_mount_namespace_move_pos() -> TestResult {
     with_setup(|| {
         let ns = narf_filesystem::MountNamespace::snapshot_global();
         let auth = narf_filesystem::bootstrap_mount_authority();
-        let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-            alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("move-source"));
+        let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("move-source"));
         if ns.mount_arc(&auth, "/abi-move-source", fs).is_err() {
             return Err("private namespace move setup failed");
         }
@@ -1943,8 +1970,8 @@ fn smoke_abi_fsx2_rename_resolves_in_private_mount_namespace() -> TestResult {
             // Mounted ONLY in this namespace — the global registry never
             // learns about it, which is the whole point.
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::MemFs::with_seeds("nsdata", &[]));
+            let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::MemFs::with_seeds("nsdata", &[]));
             if ns.mount_arc(&auth, "/abi-nsdata", fs).is_err() {
                 return Err("private-namespace mount setup failed");
             }
@@ -2011,8 +2038,8 @@ fn smoke_abi_fsx2_mutations_resolve_in_private_mount_namespace() -> TestResult {
                 None => return Err("unshare did not install a mount namespace"),
             };
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::MemFs::with_seeds("nsmut", &[]));
+            let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::MemFs::with_seeds("nsmut", &[]));
             if ns.mount_arc(&auth, "/abi-nsmut", fs).is_err() {
                 return Err("private-namespace mount setup failed");
             }
@@ -2117,8 +2144,8 @@ fn smoke_abi_fsx2_cross_dir_rename_in_private_mount_namespace() -> TestResult {
                 None => return Err("unshare did not install a mount namespace"),
             };
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::MemFs::with_seeds("nsxdir", &[]));
+            let fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::MemFs::with_seeds("nsxdir", &[]));
             if ns.mount_arc(&auth, "/abi-nsxdir", fs).is_err() {
                 return Err("private-namespace mount setup failed");
             }
@@ -2266,10 +2293,10 @@ fn smoke_abi_fsx2_open_tree_clone_recursion() -> TestResult {
                 None => return Err("unshare did not install a mount namespace"),
             };
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let root: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("tree-root"));
-            let child: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("tree-child"));
+            let root: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("tree-root"));
+            let child: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("tree-child"));
             if ns.mount_arc(&auth, "/abi-tree-source", root).is_err()
                 || ns
                     .mount_arc(&auth, "/abi-tree-source/run/incoming", child)
@@ -2338,10 +2365,12 @@ fn smoke_abi_fsx2_recursive_bind_preserves_descendant_mounts_pos() -> TestResult
                 None => return Err("unshare did not install a mount namespace"),
             };
             let auth = narf_filesystem::bootstrap_mount_authority();
-            let root: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("rbind-root"));
-            let child: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
-                alloc::sync::Arc::new(narf_filesystem::VirtiofsMount::new("rbind-child"));
+            let root: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("rbind-root"));
+            let child: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new(
+                    "rbind-child",
+                ));
             if ns.mount_arc(&auth, "/abi-rbind-source", root).is_err()
                 || ns
                     .mount_arc(&auth, "/abi-rbind-source/sys/fs/cgroup", child)
@@ -2355,9 +2384,9 @@ fn smoke_abi_fsx2_recursive_bind_preserves_descendant_mounts_pos() -> TestResult
             // passed only when an earlier test had left a filesystem stacked
             // on `/` that answered for any name — it failed or passed with the
             // link order of the test registry.
-            let scratch: alloc::sync::Arc<dyn narf_filesystem::FsInstance> =
+            let scratch: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
                 match narf_filesystem::TmpFs::from_options("mode=0755", 0, 0) {
-                    Ok(fs) => alloc::sync::Arc::new(fs),
+                    Ok(fs) => narf_lib::tcb_arena::TcbArc::new(fs),
                     Err(_) => return Err("tmpfs for the bind target failed"),
                 };
             if ns.mount_arc(&auth, "/abi-rbind-dst", scratch).is_err() {
@@ -2839,37 +2868,42 @@ fn smoke_abi_fsx2_mount_listings_print_linux_fs_types() -> TestResult {
         }
         let auth = bootstrap_mount_authority();
         let fuse = |subtype: &'static str| {
-            let conn = alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseConnection::new());
-            alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
-                as alloc::sync::Arc<dyn narf_filesystem::FsInstance>
+            let conn =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseConnection::new());
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
+                as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>
         };
         let upper = narf_filesystem::FsInstance::root(&MemFs::new("abi-fstn-upper"));
         let lower = narf_filesystem::FsInstance::root(&MemFs::new("abi-fstn-lower"));
         let overlay =
             narf_filesystem::OverlayFs::new("abi-fstn-overlay", upper, alloc::vec![lower]);
-        let installed = alloc::sync::Arc::new(MemFs::new("btrfs"));
+        let installed = narf_lib::tcb_arena::TcbArc::new(MemFs::new("btrfs"));
         let root_overlay = narf_filesystem::root_mount::tmpfs_overlay_root(installed)
             .map_err(|_| "could not build the root overlay")?;
         let fixtures: [(
             &str,
-            alloc::sync::Arc<dyn narf_filesystem::FsInstance>,
+            narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>,
             &str,
         ); 6] = [
             // An in-memory tree under a label is tmpfs to Linux.
             (
                 "/abi-fstn-mem",
-                alloc::sync::Arc::new(MemFs::new("abi-fstn-label")),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::new("abi-fstn-label")),
                 "tmpfs",
             ),
             // One standing in for a Linux pseudo-filesystem keeps its type.
             (
                 "/abi-fstn-sec",
-                alloc::sync::Arc::new(MemFs::new("securityfs")),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::new("securityfs")),
                 "securityfs",
             ),
             ("/abi-fstn-fuse", fuse("portal"), "fuse.portal"),
             ("/abi-fstn-fuse-plain", fuse("fuse"), "fuse"),
-            ("/abi-fstn-ovl", alloc::sync::Arc::new(overlay), "overlay"),
+            (
+                "/abi-fstn-ovl",
+                narf_lib::tcb_arena::TcbArc::new(overlay),
+                "overlay",
+            ),
             // The session overlay over an installed root stands in for it.
             ("/abi-fstn-rootov", root_overlay, "btrfs"),
         ];
@@ -3964,16 +3998,20 @@ fn smoke_abi_fsx2_statmount_reports_fs_type_and_subtype_apart() -> TestResult {
         }
         let auth = bootstrap_mount_authority();
         let fuse = |subtype: &'static str| {
-            let conn = alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseConnection::new());
-            alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
-                as alloc::sync::Arc<dyn narf_filesystem::FsInstance>
+            let conn =
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseConnection::new());
+            narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
+                as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>
         };
-        let fixtures: [(&str, alloc::sync::Arc<dyn narf_filesystem::FsInstance>); 3] = [
+        let fixtures: [(
+            &str,
+            narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>,
+        ); 3] = [
             ("/abi-smst-portal", fuse("portal")),
             ("/abi-smst-fuse", fuse("fuse")),
             (
                 "/abi-smst-mem",
-                alloc::sync::Arc::new(MemFs::new("abi-smst-label")),
+                narf_lib::tcb_arena::TcbArc::new(MemFs::new("abi-smst-label")),
             ),
         ];
         for (path, fs) in fixtures {
@@ -4708,14 +4746,11 @@ fn smoke_abi_fsx2_cachestat_counts_resident_pages() -> TestResult {
         if all[0] != 3 {
             return Err("cachestat did not count every resident page of the file");
         }
-        // tmpfs pages have nowhere to be written back to, so Linux marks
-        // them dirty; reporting 0 would say they could be dropped cheaply,
-        // which is the one thing never true of them.
-        if all[1] != 3 {
-            return Err("tmpfs pages must report as dirty — they have no backing store");
+        // `noop_dirty_folio` of `shmem_aops` leaves no tag for `filemap_cachestat`.
+        if all[1] != 0 {
+            return Err("pages of a tmpfs must not report as dirty");
         }
-        // Nothing is under writeback, and nothing is ever evicted: NARF has
-        // no reclaim and no swap, so these are honest zeroes.
+        // Nothing is under writeback, and nothing was evicted.
         if all[2] != 0 || all[3] != 0 || all[4] != 0 {
             return Err("writeback/evicted must be zero without reclaim or swap");
         }

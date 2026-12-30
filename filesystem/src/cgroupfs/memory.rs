@@ -12,8 +12,7 @@
 //! the frame's final free uncharges that cgroup, whoever frees it. The kernel's
 //! allocators charge nothing by themselves (Linux charges kernel memory only
 //! with `__GFP_ACCOUNT`): an object that a task has the kernel make is charged
-//! by its owner with a `narf_memory::KernelCharge`. A pid-keyed charge hook
-//! remains for BPF maps and zswap payloads.
+//! by its owner (`narf_memory::kmem`).
 //!
 //! # What is enforced vs accounting-only
 //!
@@ -34,37 +33,49 @@
 //!
 //! ## Reclaim scope + limitations
 //!
-//! `narf_memory::memcg` has the engine. It swaps out private anonymous memory
-//! and drops clean, unmapped page cache, by the cgroup each page is charged
-//! to. Pages still shared after a fork, tmpfs pages and mapped or dirty file
-//! pages stay. There is no LRU list per cgroup: page-out walks the address
-//! spaces of the cgroup's processes, and the page cache its one clock.
+//! `narf_memory::memcg` has the engine. Each cgroup has lists of its pages for each
+//! node, in the order of their last use (`narf_memory::lru`), and reclaim takes from the
+//! old end of those of the cgroup and of the ones below it: anonymous and shared memory,
+//! which goes to swap, and the pages of files. When a cgroup is removed, its pages go to
+//! the lists of its parent.
 //! LINUX-GAP: a cgroup over `memory.high` or `memory.swap.high` is not
 //! throttled further when reclaim does not help.
 //! * **`memory.current` / `memory.peak` — REAL.** Live charged-byte
 //!   totals, summed from actual frame allocations attributed to the
 //!   cgroup's tasks (no fabricated numbers).
-//! * **`memory.min` / `memory.low` — reclaim protection.** The
-//!   effective protection (own value capped by ancestors and by
-//!   usage) bounds the background-reclaim deficit a charge may
-//!   publish: reclaim stops at `low` under normal pressure. Otherwise they
-//!   are accepted and echoed back but have no runtime effect.
+//! * **`memory.min` / `memory.low` — reclaim protection.** What of it a
+//!   cgroup has is as much as those above it have for it: siblings that use
+//!   more protection than the one above them has get it in proportion
+//!   (`mm/page_counter.c`, `effective_protection`), and with
+//!   `memory_recursiveprot` what they do not claim goes to all of them.
+//!   Reclaim for a cgroup above, or for the whole machine, takes
+//!   nothing from a cgroup within its `min`, and from one within its `low`
+//!   only when no other has anything left to give (`narf_memory::vmscan`).
 //! * **`memory.stat` / `memory.numa_stat` — REAL page split.** The frame
 //!   records what kind of user page it is beside its cgroup id: anonymous
 //!   memory (`anon`), page cache (`file`) or tmpfs/shared-anonymous memory
 //!   (`file` and `shmem`, as in Linux), counted per NUMA node and moved with
 //!   a page that migrates between nodes. `kernel` is what else is charged
-//!   (what a `KernelCharge` holds, and the pid-keyed zswap-payload charges),
-//!   and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
-//!   With no per-cgroup
-//!   LRU aging every page reads as active. Keys NARF does not track per
-//!   cgroup (dirty/writeback, THP, slab, workingset, reclaim and fault
-//!   counters) read `0`, in Linux's order.
+//!   (what `narf_memory::kmem` is asked to charge), and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
+//!   The lists that reclaim takes pages from (`inactive_anon` to `unevictable`) are
+//!   those of `narf_memory::lru`, and a page counts there once it left the batch of
+//!   its CPU. Per node and cgroup count too the pages of files that a program has mapped, that are dirty, and
+//!   that are being written (`file_mapped`, `file_dirty`, `file_writeback`).
+//!   The locked ones are `unevictable`, beside shared memory without swap.
+//!   Keys of what NARF does not have (those of zswap) read `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
+//!   takes (`pgsteal`) count in the cgroup they are charged to and its
+//!   ancestors, by who reclaims: kswapd, a task that needs the memory or
+//!   lowers a limit (`direct`), or `memory.reclaim` (`proactive`). So do those
+//!   that become active or inactive (`pgactivate`, `pgdeactivate`, `pgrefill`),
+//!   that come back after reclaim took them (`workingset_*`), that go to
+//!   swap and come from there (`pswpout`, `pswpin`), and that a program gives
+//!   up with `MADV_FREE` and reclaim takes then (`pglazyfree`, `pglazyfreed`).
+//!   Page faults (`pgfault`, `pgmajfault`) count for the cgroup of the process.
 //! * **`memory.events` / `memory.events.local` — Linux split.** An event
 //!   counts in `.local` of the cgroup it happened in and in `memory.events`
 //!   of that cgroup and every ancestor (`memcg_memory_event`). `oom_kill`
-//!   counts on the victim's own cgroup. `low` stays 0
-//!   (`memory.low` is not acted on); `oom_group_kill` counts
+//!   counts on the victim's own cgroup. `low` counts how often reclaim
+//!   took pages that `memory.low` would protect; `oom_group_kill` counts
 //!   group kills under `memory.oom.group=1`, which the memcg
 //!   OOM hook acts on by queueing every member for the reaper.
 //! * **`memory.swap.*` — REAL.** A page that is swapped out counts in
@@ -73,7 +84,8 @@
 //!   cgroup again. A page that would exceed `memory.swap.max` stays in memory
 //!   and counts as `max` and `fail` in `memory.swap.events`. Going over
 //!   `memory.swap.high` counts as `high` and has no other effect.
-//! * **zswap — accounting-only zero.** `memory.zswap.current` stays `0` and
+//! * **zswap — accounting-only zero.** No swap area is put behind
+//!   `narf_memory::zswap`, so `memory.zswap.current` stays `0` and
 //!   `memory.zswap.max` stores its limit without effect. (They are present so
 //!   systemd and container runtimes can read the knobs back rather than
 //!   seeing ENOENT.)
@@ -86,18 +98,24 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
-use narf_memory::memcg::{MemcgOps, MemcgUsage, ReclaimRounds};
+use narf_memory::kmem::KernelItem;
+use narf_memory::lru::Lru;
+use narf_memory::memcg::{FileUse, MemcgOps, MemcgUsage, ReclaimRounds};
+use narf_memory::reclaim::ReclaimFlags;
+use narf_memory::vmstat::VmEvent;
 use narf_memory::MemcgPageKind;
 
 use super::controller::{Controller, ControllerState};
+use super::{memory_notify, root_flags, Css, CssRef};
 use crate::killable::SignalWatch;
 use crate::FsError;
 
@@ -124,92 +142,111 @@ const FILES: &[&str] = &[
     "memory.zswap.writeback",
 ];
 
-/// `memory.stat` keys between `shmem` and the LRU lists that NARF does not
-/// track per cgroup (Linux `memory_stats[]`).
-const STAT_ZERO_MID: &[&str] = &[
-    "zswap",
-    "zswapped",
-    "file_mapped",
-    "file_dirty",
-    "file_writeback",
-    "swapcached",
-    "anon_thp",
-    "file_thp",
-    "shmem_thp",
-];
+/// `memory.stat` keys after `shmem` that NARF does not track per cgroup (Linux
+/// `memory_stats[]`).
+const STAT_ZERO_MID: &[&str] = &["zswap", "zswapped", "zswap_incomp"];
 
-/// `memory.stat` keys after the LRU lists: untracked state, then the event
-/// counters Linux appends (`memcg_vm_event_stat`).
-const STAT_ZERO_TAIL: &[&str] = &[
-    "unevictable",
+/// What is done with the pages of files, and what the swap cache has
+/// ([`MemoryState::file_uses`]), in the order of [`FileUse`], for `memory.stat` and
+/// `memory.numa_stat`.
+const FILE_USES: [&str; 4] = ["file_mapped", "file_dirty", "file_writeback", "swapcached"];
+/// [`FileUse`] has one more, which has no row of its own: pages of the swap cache that
+/// nobody has mapped are not `anon` (`NR_ANON_MAPPED`).
+const FILE_USES_COUNTED: usize = FileUse::ShmemStays as usize + 1;
+
+/// Memory of the kernel ([`MemoryState::kernel`]), in the order of [`KernelItem`].
+const KERNEL_ROWS: [&str; KernelItem::COUNT] = [
+    "kernel_stack",
+    "pagetables",
+    "sec_pagetables",
+    "percpu",
+    "vmalloc",
     "slab_reclaimable",
     "slab_unreclaimable",
-    "slab",
-    "hugetlb",
-    "workingset_refault_anon",
-    "workingset_refault_file",
-    "workingset_activate_anon",
-    "workingset_activate_file",
-    "workingset_restore_anon",
-    "workingset_restore_file",
-    "workingset_nodereclaim",
-    "pgdemote_kswapd",
-    "pgdemote_direct",
-    "pgdemote_khugepaged",
-    "pgpromote_success",
-    "pgscan",
-    "pgsteal",
-    "pgscan_kswapd",
-    "pgscan_direct",
-    "pgscan_khugepaged",
-    "pgsteal_kswapd",
-    "pgsteal_direct",
-    "pgsteal_khugepaged",
-    "pgfault",
-    "pgmajfault",
-    "pgrefill",
-    "pgactivate",
-    "pgdeactivate",
-    "pglazyfree",
-    "pglazyfreed",
-    "zswpin",
-    "zswpout",
-    "zswpwb",
-    "thp_fault_alloc",
-    "thp_collapse_alloc",
-    "thp_swpout",
-    "thp_swpout_fallback",
 ];
 
-/// `memory.numa_stat` keys between `shmem` and the LRU lists (node-level
-/// entries of `memory_stats[]` only).
-const NUMA_ZERO_MID: &[&str] = &[
-    "file_mapped",
-    "file_dirty",
-    "file_writeback",
-    "swapcached",
-    "anon_thp",
-    "file_thp",
-    "shmem_thp",
+/// The keys of the lists of pages, in the order of `enum lru_list`.
+const LISTS: [(&str, Lru); 5] = [
+    ("inactive_anon", Lru::InactiveAnon),
+    ("active_anon", Lru::ActiveAnon),
+    ("inactive_file", Lru::InactiveFile),
+    ("active_file", Lru::ActiveFile),
+    ("unevictable", Lru::Unevictable),
 ];
 
-/// `memory.numa_stat` keys after the LRU lists.
-const NUMA_ZERO_TAIL: &[&str] = &[
-    "unevictable",
-    "slab_reclaimable",
-    "slab_unreclaimable",
-    "hugetlb",
-    "workingset_refault_anon",
-    "workingset_refault_file",
-    "workingset_activate_anon",
-    "workingset_activate_file",
-    "workingset_restore_anon",
-    "workingset_restore_file",
-    "workingset_nodereclaim",
-    "pgdemote_kswapd",
-    "pgdemote_direct",
-    "pgdemote_khugepaged",
-    "pgpromote_success",
+/// The keys after these, before the LRU lists. There is no huge page of a program.
+const NO_SUCH_PAGES: &[&str] = &["anon_thp", "file_thp", "shmem_thp"];
+
+/// A counter of what happened to pages: its key, and the event that counts there. `None`
+/// is not tracked.
+type EventRow = (&'static str, Option<VmEvent>);
+
+/// The rest of `memory_stats[]`, which counts by node, for `memory.stat` and
+/// `memory.numa_stat`. All count pages and not bytes (`memcg_page_state_output_unit`).
+const NODE_EVENTS: [EventRow; 21] = [
+    (
+        "workingset_refault_anon",
+        Some(VmEvent::WorkingsetRefaultAnon),
+    ),
+    (
+        "workingset_refault_file",
+        Some(VmEvent::WorkingsetRefaultFile),
+    ),
+    (
+        "workingset_activate_anon",
+        Some(VmEvent::WorkingsetActivateAnon),
+    ),
+    (
+        "workingset_activate_file",
+        Some(VmEvent::WorkingsetActivateFile),
+    ),
+    (
+        "workingset_restore_anon",
+        Some(VmEvent::WorkingsetRestoreAnon),
+    ),
+    (
+        "workingset_restore_file",
+        Some(VmEvent::WorkingsetRestoreFile),
+    ),
+    ("workingset_nodereclaim", None),
+    ("pgdemote_kswapd", None),
+    ("pgdemote_direct", None),
+    ("pgdemote_khugepaged", None),
+    ("pgdemote_proactive", None),
+    ("pgsteal_kswapd", Some(VmEvent::PgstealKswapd)),
+    ("pgsteal_direct", Some(VmEvent::PgstealDirect)),
+    ("pgsteal_khugepaged", None),
+    ("pgsteal_proactive", Some(VmEvent::PgstealProactive)),
+    ("pgscan_kswapd", Some(VmEvent::PgscanKswapd)),
+    ("pgscan_direct", Some(VmEvent::PgscanDirect)),
+    ("pgscan_khugepaged", None),
+    ("pgscan_proactive", Some(VmEvent::PgscanProactive)),
+    ("pgrefill", Some(VmEvent::Pgrefill)),
+    ("pgpromote_success", None),
+];
+
+/// `memcg_vm_event_stat`, which ends `memory.stat`.
+const VM_EVENTS: [EventRow; 20] = [
+    ("pswpin", Some(VmEvent::Pswpin)),
+    ("pswpout", Some(VmEvent::Pswpout)),
+    ("pgfault", Some(VmEvent::Pgfault)),
+    ("pgmajfault", Some(VmEvent::Pgmajfault)),
+    ("pgactivate", Some(VmEvent::Pgactivate)),
+    ("pgdeactivate", Some(VmEvent::Pgdeactivate)),
+    ("pglazyfree", Some(VmEvent::Pglazyfree)),
+    ("pglazyfreed", Some(VmEvent::Pglazyfreed)),
+    ("swpin_zero", None),
+    ("swpout_zero", None),
+    ("zswpin", None),
+    ("zswpout", None),
+    ("zswpwb", None),
+    ("thp_fault_alloc", None),
+    ("thp_collapse_alloc", None),
+    ("thp_swpout", None),
+    ("thp_swpout_fallback", None),
+    ("numa_pages_migrated", None),
+    ("numa_pte_updates", None),
+    ("numa_hint_faults", None),
 ];
 
 /// Guards the one-time install of the allocator charge hook. Set the
@@ -302,7 +339,7 @@ fn charge_hook(pid: u64, delta_bytes: i64) -> bool {
     }
 
     struct ChargeLevel {
-        state: Arc<dyn ControllerState>,
+        state: TcbArc<dyn ControllerState>,
         reserved_current: u64,
     }
 
@@ -415,6 +452,7 @@ fn ensure_hook_installed() {
         .is_ok()
     {
         init_memcg_ids();
+        memory_notify::init();
         narf_memory::install_cgroup_charge_hook(charge_hook);
         narf_memory::install_page_charge_hooks(
             charge_page_hook,
@@ -447,7 +485,7 @@ const MEMCG_ID_MAX: usize = 65535;
 
 #[derive(Debug)]
 struct MemcgEntry {
-    state: Arc<dyn ControllerState>,
+    state: TcbArc<dyn ControllerState>,
     /// Id of the nearest ancestor with a memory state; 0 for the top.
     parent: narf_memory::MemcgId,
     /// The cgroup is gone; release the id once nothing is charged to it.
@@ -489,9 +527,12 @@ fn init_memcg_ids() {
 }
 
 /// Give `state` an id. `parent` is the nearest ancestor's memory state. A
-/// full table leaves the state with id 0: its pages are then charged to the
+/// full table, or no memory for its lists of pages, leaves the state with id 0: its pages are then charged to the
 /// nearest ancestor that has an id (see `charge_page_hook`).
-fn register_memcg(state: &Arc<dyn ControllerState>, parent: Option<&Arc<dyn ControllerState>>) {
+fn register_memcg(
+    state: &TcbArc<dyn ControllerState>,
+    parent: Option<&TcbArc<dyn ControllerState>>,
+) {
     let Some(slots) = memcg_slots() else {
         return;
     };
@@ -515,6 +556,14 @@ fn register_memcg(state: &Arc<dyn ControllerState>, parent: Option<&Arc<dyn Cont
             }
         }
     };
+    // The lists that its pages will be on (`alloc_mem_cgroup_per_node_info`).
+    if !narf_memory::lru::memcg_online(id, parent_id) {
+        let mut free = MEMCG_FREE_IDS.lock();
+        if free.len() < free.capacity() {
+            free.push(id);
+        }
+        return;
+    }
     *slots[id as usize - 1].entry.lock() = Some(MemcgEntry {
         state: state.clone(),
         parent: parent_id,
@@ -526,10 +575,18 @@ fn register_memcg(state: &Arc<dyn ControllerState>, parent: Option<&Arc<dyn Cont
 /// Take `state`'s cgroup offline: it has been removed from the hierarchy.
 /// Its id is released now if nothing is charged to it, else by the uncharge
 /// that brings it to zero.
-pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>) {
+///
+/// `css` says that the cgroup is dying and not gone. The sockets that are charged to it
+/// keep that so (`mem_cgroup_sk_alloc`). The pages do not: on Linux they are its parent's
+/// from now on (`memcg_reparent_objcgs`), which counts them already.
+pub(super) fn offline_memcg(state: &TcbArc<dyn ControllerState>, css: Option<Arc<Css>>) {
     let Some(memory) = state.as_any().downcast_ref::<MemoryState>() else {
         return;
     };
+    {
+        *memory.dying.lock() = css;
+    }
+    memory.gone_without_sockets();
     let id = memory.memcg_id();
     let Some(slots) = memcg_slots() else {
         return;
@@ -540,6 +597,11 @@ pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>) {
     if let Some(entry) = slots[id as usize - 1].entry.lock().as_mut() {
         entry.offline = true;
     }
+    // `mem_cgroup_css_offline`
+    memory.set_protection(MIN, 0);
+    memory.set_protection(LOW, 0);
+    // Its pages are on the lists of its parent from now on (`memcg_reparent_objcgs`).
+    narf_memory::lru::memcg_offline(id);
     narf_memory::sock_memcg::drain(id);
     release_if_drained(id);
 }
@@ -606,7 +668,7 @@ fn charge_page_hook(
     }
     let _guard = Guard(cpu);
 
-    let mut levels: Vec<Arc<dyn ControllerState>> = Vec::new();
+    let mut levels: Vec<TcbArc<dyn ControllerState>> = Vec::new();
     super::with_chain_states(pid, "memory", |state| levels.push(state.clone()));
     // The id the page records: the nearest level that has one. Every level
     // from it up is charged, and its uncharge walks the same levels.
@@ -634,7 +696,7 @@ fn charge_page_hook(
         match m.try_reserve_charge(bytes) {
             Ok(_) => {}
             Err(_) if force => {
-                m.current.fetch_add(bytes, Ordering::AcqRel);
+                m.charge_past_max(bytes);
                 m.note_max_event();
                 narf_memory::memcg::request_overrun_reclaim(m.memcg_id());
             }
@@ -717,7 +779,7 @@ fn walk_levels(id: narf_memory::MemcgId, mut visit: impl FnMut(&MemoryState) -> 
 }
 
 /// The state of memory cgroup `id`, and whether the cgroup is gone.
-fn memcg_by_id(id: narf_memory::MemcgId) -> Option<(Arc<dyn ControllerState>, bool)> {
+fn memcg_by_id(id: narf_memory::MemcgId) -> Option<(TcbArc<dyn ControllerState>, bool)> {
     let slot = memcg_slots()?.get((id as usize).checked_sub(1)?)?;
     let entry = slot.entry.lock();
     entry.as_ref().map(|e| (e.state.clone(), e.offline))
@@ -734,6 +796,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     swap_charge: charge_swap,
     swap_uncharge: uncharge_swap,
     swap_room,
+    swap_full,
     swap_failed,
     sock_get,
     sock_put,
@@ -742,6 +805,15 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     sock_uncharge: uncharge_sock,
     sock_pressure,
     note_sock_pressure,
+    count_event,
+    count_task_event,
+    count_file_use,
+    kernel_of,
+    kernel_charge,
+    kernel_uncharge,
+    count_kernel,
+    protection: memcg_protection,
+    note_low,
 };
 
 /// `mem_cgroup_is_descendant`.
@@ -770,11 +842,21 @@ fn memcg_usage(id: u32) -> Option<MemcgUsage> {
     let m = state.as_any().downcast_ref::<MemoryState>()?;
     let high = *m.high.lock();
     let max = *m.max.lock();
+    let row = KernelItem::SlabReclaimable as usize;
+    let mut slab: i64 = (m.kernel.iter())
+        .map(|rows| rows[row].load(Ordering::Relaxed) as i64)
+        .sum();
+    narf_memory::kmem::stocked(id, |_, item, bytes| {
+        if item == KernelItem::SlabReclaimable {
+            slab += bytes;
+        }
+    });
     Some(MemcgUsage {
         current: m.current_bytes(),
         high: high.unwrap_or(u64::MAX),
         max: max.unwrap_or(u64::MAX),
         file: m.total_pages(MemcgPageKind::File),
+        slab: slab.max(0) as u64,
     })
 }
 
@@ -905,12 +987,92 @@ fn swap_room(id: u32) -> u64 {
     room
 }
 
+/// `mem_cgroup_swap_full`: whether cgroup `id`, or one above it, has used half of the swap
+/// that it may.
+fn swap_full(id: u32) -> bool {
+    let mut full = false;
+    walk_levels(id, |m| {
+        let used = m.swap_current.load(Ordering::Acquire);
+        let high = *m.swap_high.lock();
+        let max = *m.swap_max.lock();
+        full = [high, max]
+            .into_iter()
+            .flatten()
+            .any(|limit| used.saturating_mul(2) >= limit);
+        !full
+    });
+    full
+}
+
 fn swap_failed(id: u32, pages: u64) {
     if let Some((state, _)) = memcg_by_id(id) {
         if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
             m.memory_events(MemoryEvent::SwapFail, pages);
         }
     }
+}
+
+/// `count_memcg_events` and `mod_memcg_lruvec_state`. Runs with any lock held.
+fn count_event(id: u32, node: usize, event: VmEvent, pages: u64) {
+    let row_in = |rows: &[EventRow]| rows.iter().position(|row| row.1 == Some(event));
+    let (of_node, of_all) = (row_in(&NODE_EVENTS), row_in(&VM_EVENTS));
+    let node = node.min(MAX_NUMA_NODES - 1);
+    walk_levels(id, |m| {
+        if let Some(row) = of_node {
+            m.node_events[node][row].fetch_add(pages, Ordering::Relaxed);
+        }
+        if let Some(row) = of_all {
+            m.vm_events[row].fetch_add(pages, Ordering::Relaxed);
+        }
+        true
+    });
+}
+
+/// `count_memcg_event_mm`, for the cgroup of `pid` and those above it. Runs with any lock
+/// held but those of who is in which cgroup.
+fn count_task_event(pid: u64, event: VmEvent, n: u64) {
+    let Some(row) = VM_EVENTS.iter().position(|row| row.1 == Some(event)) else {
+        return;
+    };
+    super::with_existing_chain_states(pid, "memory", |state| {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            m.vm_events[row].fetch_add(n, Ordering::Relaxed);
+        }
+    });
+}
+
+/// `mem_cgroup_calculate_protection`.
+fn memcg_protection(root: u32, id: u32) -> Option<narf_memory::memcg::Protection> {
+    let (state, _) = memcg_by_id(id)?;
+    let memory = state.as_any().downcast_ref::<MemoryState>()?;
+    let usage = memory.current_bytes();
+    let kept = memory.effective_protection_below((root != 0).then_some(root));
+    let pages = |bytes: u64| bytes / narf_memory::PAGE_SIZE;
+    Some(narf_memory::memcg::Protection {
+        usage: pages(usage),
+        min: pages(kept.min),
+        low: pages(kept.low),
+    })
+}
+
+/// `memcg_memory_event` of `MEMCG_LOW`.
+fn note_low(id: u32) {
+    if let Some((state, _)) = memcg_by_id(id) {
+        if let Some(memory) = state.as_any().downcast_ref::<MemoryState>() {
+            memory.memory_event(MemoryEvent::Low);
+        }
+    }
+}
+
+/// `mod_memcg_lruvec_state` for the rows of [`FILE_USES`]. Runs with any lock held.
+fn count_file_use(id: u32, node: usize, file_use: FileUse, pages: i64) {
+    let node = node.min(MAX_NUMA_NODES - 1);
+    // Negative ones wrap round, and so does the sum, back to what it is.
+    let bytes = (pages as u64).wrapping_mul(narf_memory::PAGE_SIZE);
+    walk_levels(id, |m| {
+        m.file_uses[node][file_use as usize].fetch_add(bytes, Ordering::Relaxed);
+        true
+    });
 }
 
 // ── Socket memory (`narf_memory::sock_memcg`) ────────────────────────────
@@ -976,8 +1138,9 @@ fn sock_put(id: u32) -> bool {
     memcg_by_id(id).is_some_and(|(_, offline)| offline)
 }
 
-/// `mem_cgroup_sk_charge`, without the stock of the CPU.
-fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
+/// Charge `bytes` of memory of the kernel to `id` and those above it, removed or not. With
+/// `force` past any `memory.max`. Returns how many levels there are.
+fn charge_levels(id: u32, bytes: u64, force: bool) -> Result<usize, u32> {
     let mut charged = 0usize;
     let mut breach = None;
     walk_levels(id, |m| {
@@ -987,7 +1150,7 @@ fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
                 return false;
             }
             m.note_max_event();
-            m.current.fetch_add(bytes, Ordering::AcqRel);
+            m.charge_past_max(bytes);
             narf_memory::memcg::request_overrun_reclaim(m.memcg_id());
         }
         charged += 1;
@@ -997,12 +1160,90 @@ fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
         undo_levels(id, charged, |m| m.uncharge(bytes));
         return Err(breach);
     }
+    Ok(charged)
+}
+
+/// `mem_cgroup_sk_charge`, without the stock of the CPU.
+fn charge_sock(id: u32, bytes: u64, force: bool) -> Result<(), u32> {
+    charge_levels(id, bytes, force)?;
     walk_levels(id, |m| {
         m.sock.fetch_add(bytes, Ordering::AcqRel);
         finish_charge(m, 0);
         true
     });
     Ok(())
+}
+
+/// The memory cgroup that `pid` is in, for memory of the kernel; 0 in the root cgroup.
+/// Runs with any lock held but those of who is in which cgroup.
+fn kernel_of(pid: u64) -> u32 {
+    let mut id = None;
+    super::with_existing_chain_states(pid, "memory", |state| {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            // Only the root cgroup has none above it.
+            id.get_or_insert(if m.parent.is_some() { m.memcg_id() } else { 0 });
+        }
+    });
+    id.unwrap_or(0)
+}
+
+/// `__obj_cgroup_charge`, without the stock of the CPU: whole pages are charged.
+fn kernel_charge(id: u32, bytes: u64, force: bool) -> Result<bool, u32> {
+    let pages = bytes.next_multiple_of(narf_memory::PAGE_SIZE);
+    if id == 0 || charge_levels(id, pages, force)? == 0 {
+        return Ok(false);
+    }
+    walk_levels(id, |m| {
+        finish_charge(m, 0);
+        true
+    });
+    if pages != bytes {
+        kernel_uncharge(id, pages - bytes);
+    }
+    Ok(true)
+}
+
+/// `obj_cgroup_uncharge_pages`, for what `drain_obj_stock_slot` has: whole pages go back,
+/// and the bytes that do not make one wait in the cgroup for others that do. Runs with any
+/// lock held.
+fn kernel_uncharge(id: u32, bytes: u64) {
+    const PAGE: u64 = narf_memory::PAGE_SIZE;
+    let mut pages = bytes - bytes % PAGE;
+    if bytes % PAGE != 0 {
+        let Some((state, _)) = memcg_by_id(id) else {
+            return;
+        };
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            let before = m
+                .loose
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |loose| {
+                    Some((loose + bytes % PAGE) % PAGE)
+                });
+            // It always succeeds.
+            if before.is_ok_and(|loose| loose + bytes % PAGE >= PAGE) {
+                pages += PAGE;
+            }
+        }
+    }
+    if pages != 0 {
+        walk_levels(id, |m| {
+            m.uncharge(pages);
+            true
+        });
+    }
+}
+
+/// `mod_lruvec_page_state` for the rows of [`KERNEL_ROWS`]. Runs with any lock held.
+fn count_kernel(id: u32, node: usize, item: KernelItem, bytes: i64) {
+    if item == KernelItem::Other {
+        return;
+    }
+    let node = node.min(MAX_NUMA_NODES - 1);
+    walk_levels(id, |m| {
+        // As in `count_file_use`.
+        m.kernel[node][item as usize].fetch_add(bytes as u64, Ordering::Relaxed);
+        true
+    });
 }
 
 fn sock_refused(id: u32) {
@@ -1054,6 +1295,17 @@ fn note_sock_pressure(id: u32) {
             let until = narf_time::monotonic_ns().saturating_add(SOCK_PRESSURE_NS);
             m.sock_pressure_until.store(until, Ordering::Relaxed);
             SOCK_PRESSURE_UNTIL.fetch_max(until, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Tell the watchers of the event files of cgroup `id` that have changed. With no lock held.
+pub(super) fn tell_of_events(id: u32) {
+    if let Some((state, _)) = memcg_by_id(id) {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            for file in m.changed.take() {
+                m.css.notify(file);
+            }
         }
     }
 }
@@ -1177,6 +1429,13 @@ pub fn uncharge_page_for_test(id: u32, bytes: u64) {
     uncharge_page_hook(id, bytes);
 }
 
+/// Test seam: `mem_cgroup_calculate_protection` for cgroup `id` in a pass for `root`, 0 for all.
+/// Its `memory.min` and `memory.low` in pages.
+#[doc(hidden)]
+pub fn protection_for_test(root: u32, id: u32) -> Option<[u64; 2]> {
+    memcg_protection(root, id).map(|kept| [kept.min, kept.low])
+}
+
 /// Test seams for the swap accounting.
 #[doc(hidden)]
 pub fn charge_swap_for_test(id: u32, pages: u64) -> u64 {
@@ -1201,14 +1460,18 @@ impl Controller for MemoryController {
         "memory"
     }
 
-    fn new_state(&self, parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
+    fn new_state(
+        &self,
+        parent: Option<TcbArc<dyn ControllerState>>,
+    ) -> TcbArc<dyn ControllerState> {
         ensure_hook_installed();
         let above = parent
             .as_ref()
             .and_then(|p| p.as_any().downcast_ref::<MemoryState>())
             .and_then(|p| p.me.upgrade());
-        let state: Arc<dyn ControllerState> =
-            Arc::new_cyclic(|me: &Weak<MemoryState>| MemoryState {
+        let state: TcbArc<dyn ControllerState> =
+            TcbArc::new_cyclic(|me: &TcbWeak<MemoryState>| MemoryState {
+                css: CssRef::new(),
                 id: AtomicU32::new(0),
                 me: me.clone(),
                 parent: above,
@@ -1218,10 +1481,12 @@ impl Controller for MemoryController {
                 swap_peak: AtomicU64::new(0),
                 sock: AtomicU64::new(0),
                 pins: AtomicU64::new(0),
+                dying: IrqSafeSpinLock::new(None),
                 sock_pressure_until: AtomicU64::new(0),
                 zswap_current: AtomicU64::new(0),
-                min: IrqSafeSpinLock::new(0),
-                low: IrqSafeSpinLock::new(0),
+                protection: [const { AtomicU64::new(0) }; 2],
+                protected: [const { AtomicU64::new(0) }; 2],
+                children_protected: [const { AtomicU64::new(0) }; 2],
                 high: IrqSafeSpinLock::new(None),
                 max: IrqSafeSpinLock::new(None),
                 swap_high: IrqSafeSpinLock::new(None),
@@ -1230,6 +1495,12 @@ impl Controller for MemoryController {
                 events: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
+                node_events: by_node(),
+                file_uses: by_node(),
+                kernel: by_node(),
+                loose: AtomicU64::new(0),
+                vm_events: [const { AtomicU64::new(0) }; VM_EVENTS.len()],
+                changed: memory_notify::Changed::new(),
                 oom_group: AtomicBool::new(false),
                 oom_victim: IrqSafeSpinLock::new(None),
                 zswap_writeback: AtomicBool::new(true),
@@ -1239,14 +1510,27 @@ impl Controller for MemoryController {
     }
 }
 
+/// `ROWS` counters for each node, of a new cgroup.
+fn by_node<const ROWS: usize>() -> TcbVec<[AtomicU64; ROWS]> {
+    let mut nodes = TcbVec::new();
+    nodes.reserve(MAX_NUMA_NODES);
+    nodes.resize_with(MAX_NUMA_NODES, || [const { AtomicU64::new(0) }; ROWS]);
+    nodes
+}
+
+/// The rows of [`MemoryState::protection`].
+const MIN: usize = 0;
+const LOW: usize = 1;
+
 #[derive(Debug)]
 pub struct MemoryState {
+    css: CssRef,
     /// This cgroup's `MemcgId` (0 = none: id table full, or released).
     id: AtomicU32,
     /// This state, for a child that is made to refer to it.
-    me: Weak<MemoryState>,
+    me: TcbWeak<MemoryState>,
     /// The nearest ancestor's memory state; events propagate up through it.
-    parent: Option<Arc<MemoryState>>,
+    parent: Option<TcbArc<MemoryState>>,
     /// `memory.current` — live charged bytes for this level.
     current: AtomicU64,
     /// `memory.peak` — high-water mark of `current`.
@@ -1259,13 +1543,20 @@ pub struct MemoryState {
     /// Sockets charged here or below, each of which keeps the id
     /// (`css_tryget`).
     pins: AtomicU64,
+    /// Once the cgroup was removed: that these sockets keep it from being gone.
+    dying: IrqSafeSpinLock<Option<Arc<Css>>>,
     /// `memcg->socket_pressure` (`CLOCK_MONOTONIC`, ns).
     sock_pressure_until: AtomicU64,
     /// `memory.zswap.current` — accounting-only (no zswap seam in the
     /// allocator), so this stays 0 like `swap_current`.
     zswap_current: AtomicU64,
-    min: IrqSafeSpinLock<u64>,
-    low: IrqSafeSpinLock<u64>,
+    /// `memory.min` and `memory.low`, by [`MIN`] and [`LOW`]; `u64::MAX` for `max`.
+    protection: [AtomicU64; 2],
+    /// `min_usage`, `low_usage`: how much of these is in use here.
+    protected: [AtomicU64; 2],
+    /// `children_min_usage`, `children_low_usage`: the sums of `protected` of the cgroups
+    /// right below.
+    children_protected: [AtomicU64; 2],
     /// `None` = "max".
     high: IrqSafeSpinLock<Option<u64>>,
     max: IrqSafeSpinLock<Option<u64>>,
@@ -1285,6 +1576,22 @@ pub struct MemoryState {
     /// Charged user-page bytes by node and [`MemcgPageKind`], this cgroup's
     /// and every descendant's: `memory.stat` and `memory.numa_stat`.
     pages: [[AtomicU64; PAGE_KINDS]; MAX_NUMA_NODES],
+    /// Bytes of `pages` by what is done with them, by node and by the row of
+    /// [`FILE_USES`].
+    file_uses: TcbVec<[AtomicU64; FILE_USES_COUNTED]>,
+    /// Bytes of memory of the kernel charged here and below, by node and by the row of
+    /// [`KERNEL_ROWS`].
+    kernel: TcbVec<[AtomicU64; KERNEL_ROWS.len()]>,
+    /// `nr_charged_bytes`: bytes of `current` that no object has and no CPU keeps, less than
+    /// a page, since only whole pages are charged and given back.
+    loose: AtomicU64,
+    /// What happened to pages charged here and below, by node and by the row of
+    /// [`NODE_EVENTS`].
+    node_events: TcbVec<[AtomicU64; NODE_EVENTS.len()]>,
+    /// The same on all nodes, by the row of [`VM_EVENTS`].
+    vm_events: [AtomicU64; VM_EVENTS.len()],
+    /// The event files whose watchers are yet to be told.
+    changed: memory_notify::Changed,
     /// `memory.oom.group` — kill the cgroup as a unit on OOM
     /// (systemd `OOMPolicy=kill`). Acted on in
     /// [`memcg_oom_hook`]: every member is queued for the OOM
@@ -1300,7 +1607,7 @@ impl Drop for MemoryState {
     /// and no call per level.
     #[inline(never)]
     fn drop(&mut self) {
-        super::drop_parents(self.parent.take(), |state| state.parent.take());
+        super::drop_parents_tcb(self.parent.take(), |state| state.parent.take());
     }
 }
 
@@ -1325,7 +1632,11 @@ const MEMORY_EVENTS: usize = MemoryEvent::SwapFail as usize + 1;
 const PAGE_KINDS: usize = 3;
 
 fn kind_index(kind: MemcgPageKind) -> usize {
-    kind as usize
+    match kind {
+        MemcgPageKind::Anon => 0,
+        MemcgPageKind::File => 1,
+        MemcgPageKind::Shmem => 2,
+    }
 }
 
 /// `narf_memory` page-statistics hook: a charged user page of `kind` on
@@ -1363,9 +1674,8 @@ fn locked_max_line(limit: &IrqSafeSpinLock<Option<u64>>) -> String {
     locked_max_line_with(limit, || {})
 }
 
-fn locked_u64_line(value: &IrqSafeSpinLock<u64>) -> String {
-    let value = *value.lock();
-    match value {
+fn protection_line(value: &AtomicU64) -> String {
+    match value.load(Ordering::Relaxed) {
         u64::MAX => "max\n".into(),
         value => format!("{value}\n"),
     }
@@ -1462,7 +1772,10 @@ impl MemoryState {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(next),
+                Ok(_) => {
+                    self.note_protected(next);
+                    return Ok(next);
+                }
                 Err(actual) => current = actual,
             }
         }
@@ -1473,46 +1786,90 @@ impl MemoryState {
     /// event decision.
     fn finish_reserved_charge(&self, now: u64) -> u64 {
         self.peak.fetch_max(now, Ordering::AcqRel);
-        if let Some(high) = *self.high.lock() {
+        let high = *self.high.lock();
+        if let Some(high) = high {
             if now > high {
                 // high is a throttle, not a wall: record only.
                 self.memory_event(MemoryEvent::High);
-                // memory.min/low protection (#4117): background
-                // reclaim may only take what is above the
-                // effective low floor, so the published deficit
-                // is capped at the reclaimable bytes.
-                let reclaimable =
-                    memory_reclaimable(now, self.effective_protection(now), MemoryPressure::Normal);
-                return (now - high).min(reclaimable);
+                // Against its own limit nothing protects it (`reclaim_high`).
+                return now - high;
             }
         }
         0
     }
 
-    /// Effective `memory.min`/`memory.low` protection for this
-    /// level at `usage`: own values capped by every ancestor's
-    /// effective protection and by usage (Linux
-    /// `effective_protection`).
-    fn effective_protection(&self, usage: u64) -> MemoryProtection {
-        // `memory_effective_protection` at each level from the top down, put
-        // together on the way up: a page being charged asks, so there is no
-        // list of the levels. `lifted` is what an ancestor's `min` raises
-        // `low` to, within the `min` of every level above that one.
-        let mut min = *self.min.lock();
-        let mut low = *self.low.lock();
-        let mut lifted = min;
-        let mut level = self.parent.as_deref();
-        while let Some(m) = level {
-            let (own_min, own_low) = (*m.min.lock(), *m.low.lock());
-            lifted = lifted.max(low).min(own_min);
-            min = min.min(own_min);
-            low = low.min(own_low);
-            level = m.parent.as_deref();
+    /// `page_counter_charge`: past `memory.max`, for what cannot wait.
+    fn charge_past_max(&self, amount: u64) {
+        let before = self.current.fetch_add(amount, Ordering::AcqRel);
+        self.note_protected(before.wrapping_add(amount));
+    }
+
+    /// `propagate_protected_usage`: `usage` bytes are charged here now. For any context.
+    fn note_protected(&self, usage: u64) {
+        let Some(parent) = self.parent.as_deref() else {
+            return;
+        };
+        for kind in [MIN, LOW] {
+            let protected = usage.min(self.protection[kind].load(Ordering::Relaxed));
+            if self.protected[kind].load(Ordering::Relaxed) != protected {
+                let before = self.protected[kind].swap(protected, Ordering::Relaxed);
+                // A smaller one wraps round, and so does the sum, back to what it is.
+                let more = protected.wrapping_sub(before);
+                parent.children_protected[kind].fetch_add(more, Ordering::Relaxed);
+            }
         }
-        MemoryProtection {
-            min: min.min(usage),
-            low: low.max(lifted).min(usage),
+    }
+
+    /// `page_counter_set_min`, `page_counter_set_low`: `kind` is [`MIN`] or [`LOW`].
+    fn set_protection(&self, kind: usize, bytes: u64) {
+        self.protection[kind].store(bytes, Ordering::Relaxed);
+        for level in self.up() {
+            level.note_protected(level.current_bytes());
         }
+    }
+
+    /// This cgroup and those above it, up to the root.
+    fn up(&self) -> impl Iterator<Item = &Self> {
+        core::iter::successors(Some(self), |level| level.parent.as_deref())
+    }
+
+    /// `page_counter_calculate_protection` for each level below `root`, or below the root
+    /// of all, from the top down: what of this cgroup reclaim for `root` leaves alone. That
+    /// is nothing if it is `root` itself. Runs in reclaim, so it allocates nothing.
+    fn effective_protection_below(&self, root: Option<u32>) -> MemoryProtection {
+        /// Levels found by one way up.
+        const STEP: usize = 16;
+        let levels = || {
+            self.up().take_while(move |level| {
+                level.parent.is_some() && root.is_none_or(|root| level.memcg_id() != root)
+            })
+        };
+        let recursive = root_flags::flags() & root_flags::MEMORY_RECURSIVE_PROT != 0;
+        // Those above the ones that are yet to come, and what the lowest of them has.
+        let mut above: Option<(&Self, [u64; 2])> = None;
+        let mut left = levels().count();
+        while left != 0 {
+            let first = left.saturating_sub(STEP);
+            let mut part: [Option<&Self>; STEP] = [None; STEP];
+            for (place, level) in part.iter_mut().zip(levels().skip(first).take(left - first)) {
+                *place = Some(level);
+            }
+            for level in part.into_iter().rev().flatten() {
+                let kept = [MIN, LOW].map(|kind| {
+                    let own = level.protection[kind].load(Ordering::Relaxed);
+                    let Some((parent, parent_has)) = above else {
+                        return own;
+                    };
+                    let siblings = parent.children_protected[kind].load(Ordering::Relaxed);
+                    let usage = [level, parent].map(Self::current_bytes);
+                    effective_protection(usage, own, parent_has[kind], siblings, recursive)
+                });
+                above = Some((level, kept));
+            }
+            left = first;
+        }
+        let [min, low] = above.map_or([0; 2], |(_, kept)| kept);
+        MemoryProtection { min, low }
     }
 
     /// Deterministically place a competing current update after this caller's
@@ -1520,7 +1877,7 @@ impl MemoryState {
     #[doc(hidden)]
     pub fn reservation_interleaving_for_test(&self, amount: u64) -> bool {
         let result = self.try_reserve_charge_with(amount, || {
-            self.current.fetch_add(amount, Ordering::AcqRel);
+            self.charge_past_max(amount);
         });
         let current = self.current.load(Ordering::Acquire);
         self.uncharge(amount);
@@ -1530,11 +1887,13 @@ impl MemoryState {
     /// Uncharge `amount` bytes, saturating at 0 so a free that races a
     /// fresh/zeroed state can never underflow.
     fn uncharge(&self, amount: u64) {
-        let _ = self
+        let before = self
             .current
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
                 Some(now.saturating_sub(amount))
             });
+        let (Ok(before) | Err(before)) = before;
+        self.note_protected(before.saturating_sub(amount));
     }
 
     /// Nothing is charged here any more, in memory or in swap, and no socket
@@ -1547,6 +1906,16 @@ impl MemoryState {
 
     fn unpin(&self) {
         self.pins.fetch_sub(1, Ordering::AcqRel);
+        self.gone_without_sockets();
+    }
+
+    /// Nothing says any more that a removed cgroup is dying, unless sockets are charged
+    /// to it. Asked after either has changed, so that the later one finds it.
+    fn gone_without_sockets(&self) {
+        if self.pins.load(Ordering::Acquire) == 0 {
+            let css = { self.dying.lock().take() };
+            drop(css);
+        }
     }
 
     /// Charge `amount` bytes of swap to this level, or return how many still
@@ -1644,28 +2013,13 @@ impl MemoryState {
         }
     }
 
-    /// `memory_reclaim`: "<size>[ swappiness=<0..=200>]". `EAGAIN` when less
-    /// than that much could be reclaimed.
+    /// `memory_reclaim` ([`crate::proactive_reclaim`]). `EAGAIN` when less
+    /// than what was asked for could be reclaimed.
     fn write_reclaim(&self, buf: &[u8]) -> Result<(), FsError> {
-        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
-        let mut words = text.split_whitespace();
-        let bytes = words
-            .next()
-            .filter(|size| *size != "max")
-            .and_then(memory_parse_limit)
-            .ok_or(FsError::InvalidData)?;
-        let mut swappiness = None;
-        for word in words {
-            let value = word
-                .strip_prefix("swappiness=")
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|value| *value <= 200)
-                .ok_or(FsError::InvalidData)?;
-            swappiness = Some(value);
-        }
-        let mut left = usize::try_from(bytes / narf_memory::PAGE_SIZE).unwrap_or(usize::MAX);
+        let (mut left, swappiness) = crate::proactive_reclaim::parse(buf)?;
         let signals = SignalWatch::new();
-        let mut rounds = ReclaimRounds::new(self.memcg_id(), swappiness);
+        let mut rounds =
+            ReclaimRounds::new(self.memcg_id(), swappiness).with_flags(ReclaimFlags::PROACTIVE);
         while left != 0 {
             if signals.interrupted() {
                 return Err(FsError::Interrupted);
@@ -1692,11 +2046,21 @@ impl MemoryState {
 
     /// `count` of [`Self::memory_event`].
     fn memory_events(&self, event: MemoryEvent, count: u64) {
+        let file = match event {
+            MemoryEvent::SwapHigh | MemoryEvent::SwapMax | MemoryEvent::SwapFail => {
+                memory_notify::SWAP
+            }
+            _ => memory_notify::EVENTS,
+        };
         let event = event as usize;
         self.events_local[event].fetch_add(count, Ordering::Relaxed);
+        if file == memory_notify::EVENTS {
+            self.changed.note(self.memcg_id(), memory_notify::LOCAL);
+        }
         let mut level = Some(self);
         while let Some(m) = level {
             m.events[event].fetch_add(count, Ordering::Relaxed);
+            m.changed.note(m.memcg_id(), file);
             level = m.parent.as_deref();
         }
     }
@@ -1722,6 +2086,16 @@ impl MemoryState {
         (0..MAX_NUMA_NODES)
             .map(|node| self.node_pages(node, kind))
             .sum()
+    }
+
+    /// The bytes on list `lru` of the cgroup and those below it on `node`
+    /// (`lruvec_page_state`).
+    fn node_list(&self, node: usize, lru: Lru) -> u64 {
+        match self.memcg_id() {
+            // Its pages are its parent's.
+            0 => 0,
+            id => narf_memory::lru::pages_within(id, node, lru) * narf_memory::PAGE_SIZE,
+        }
     }
 
     /// Charge (`delta > 0`) or uncharge (`delta < 0`) this single level,
@@ -1772,10 +2146,17 @@ impl MemoryState {
         let file = file_only + shmem;
         let current = self.current.load(Ordering::Acquire);
         let all_sock = self.sock.load(Ordering::Acquire);
-        // What is charged but is neither a user page nor socket memory: what a
-        // `KernelCharge` holds and the pid-keyed charges (zswap payloads).
-        // Linux counts such charges as kernel memory.
-        let kernel = current.saturating_sub(anon + file + all_sock);
+        // `MEMCG_KMEM`, in whole pages: what is charged but is neither a user page nor
+        // socket memory, and not kept ready by a CPU. That is stacks, page tables and
+        // what a `KernelCharge` holds.
+        let (kernel_on, ready) = self.kernel_on_nodes();
+        let kernel = current
+            .saturating_sub(anon + file + all_sock + ready)
+            .next_multiple_of(narf_memory::PAGE_SIZE);
+        let of_kernel = |item: KernelItem| -> u64 {
+            let sum: i64 = kernel_on.iter().map(|rows| rows[item as usize]).sum();
+            sum.max(0) as u64
+        };
         // `MEMCG_SOCK`: what sockets have, without what CPUs keep for them.
         let stocked = narf_memory::sock_memcg::stocked(self.memcg_id());
         let sock = all_sock.saturating_sub(stocked * narf_memory::PAGE_SIZE);
@@ -1785,29 +2166,93 @@ impl MemoryState {
             s.push(' ');
             s.push_str(&format!("{value}\n"));
         };
-        line("anon", anon);
+        let cache_only: u64 = (0..MAX_NUMA_NODES)
+            .map(|nid| self.swap_cache_only(nid))
+            .sum();
+        line("anon", anon.saturating_sub(cache_only));
         line("file", file);
         line("kernel", kernel);
-        for key in ["kernel_stack", "pagetables", "sec_pagetables", "percpu"] {
-            line(key, 0);
+        for item in [
+            KernelItem::Stack,
+            KernelItem::PageTables,
+            KernelItem::SecPageTables,
+            KernelItem::Percpu,
+        ] {
+            line(KERNEL_ROWS[item as usize], of_kernel(item));
         }
         line("sock", sock);
-        line("vmalloc", 0);
+        line("vmalloc", of_kernel(KernelItem::Vmalloc));
         line("shmem", shmem);
         for key in STAT_ZERO_MID {
             line(key, 0);
         }
-        // No per-cgroup LRU aging: every charged page reads as active, so the
-        // working set (usage minus inactive_file) stays the usage. Shmem is
-        // swap-backed and sits on the anon lists, as in Linux.
-        line("inactive_anon", 0);
-        line("active_anon", anon + shmem);
-        line("inactive_file", 0);
-        line("active_file", file_only);
-        for key in STAT_ZERO_TAIL {
+        for (row, key) in FILE_USES.iter().enumerate() {
+            line(
+                key,
+                (0..MAX_NUMA_NODES).map(|nid| self.file_use(nid, row)).sum(),
+            );
+        }
+        for key in NO_SUCH_PAGES {
             line(key, 0);
         }
+        for (key, lru) in LISTS {
+            let on = |nid| self.node_list(nid, lru);
+            line(key, (0..MAX_NUMA_NODES).map(on).sum());
+        }
+        // `hugetlb` is a key only with the mount option `memory_hugetlb_accounting`
+        // (`memcg_accounts_hugetlb`), which there is not.
+        let reclaimable = of_kernel(KernelItem::SlabReclaimable);
+        let unreclaimable = of_kernel(KernelItem::SlabUnreclaimable);
+        line("slab_reclaimable", reclaimable);
+        line("slab_unreclaimable", unreclaimable);
+        line("slab", reclaimable + unreclaimable);
+        for (row, (key, _)) in NODE_EVENTS.iter().enumerate() {
+            line(key, self.node_event(row));
+        }
+        line("pgscan", self.node_events_of("pgscan_"));
+        line("pgsteal", self.node_events_of("pgsteal_"));
+        for ((key, _), count) in VM_EVENTS.iter().zip(&self.vm_events) {
+            line(key, count.load(Ordering::Relaxed));
+        }
         s
+    }
+
+    /// The bytes that `row` of [`FILE_USES`] has on `node`. While some come and go on
+    /// different CPUs their sum can be below 0 for a moment.
+    fn file_use(&self, node: usize, row: usize) -> u64 {
+        let bytes = self.file_uses[node][row].load(Ordering::Relaxed);
+        (bytes as i64).max(0) as u64
+    }
+
+    /// The bytes of the swap cache on `node` that nobody has mapped.
+    fn swap_cache_only(&self, node: usize) -> u64 {
+        self.file_use(node, FileUse::SwapCacheOnly as usize)
+    }
+
+    /// The bytes of memory of the kernel, by node and by the row of [`KERNEL_ROWS`], with
+    /// what the CPUs have not told `kernel` yet, and how many bytes they keep ready.
+    fn kernel_on_nodes(&self) -> (Vec<[i64; KERNEL_ROWS.len()]>, u64) {
+        let mut nodes: Vec<[i64; KERNEL_ROWS.len()]> = (self.kernel.iter())
+            .map(|rows| core::array::from_fn(|row| rows[row].load(Ordering::Relaxed) as i64))
+            .collect();
+        let ready = narf_memory::kmem::stocked(self.memcg_id(), |node, item, bytes| {
+            nodes[node][item as usize] += bytes;
+        });
+        (nodes, ready)
+    }
+
+    /// What `row` of [`NODE_EVENTS`] counts on all nodes.
+    fn node_event(&self, row: usize) -> u64 {
+        let nodes = self.node_events.iter();
+        nodes.map(|rows| rows[row].load(Ordering::Relaxed)).sum()
+    }
+
+    /// The sum of the rows of [`NODE_EVENTS`] whose keys begin with `prefix`.
+    fn node_events_of(&self, prefix: &str) -> u64 {
+        (0..NODE_EVENTS.len())
+            .filter(|row| NODE_EVENTS[*row].0.starts_with(prefix))
+            .map(|row| self.node_event(row))
+            .sum()
     }
 
     /// `memory.numa_stat`: each node-level `memory.stat` key, one ` N<nid>=`
@@ -1828,21 +2273,38 @@ impl MemoryState {
         let anon = |nid| self.node_pages(nid, MemcgPageKind::Anon);
         let file_only = |nid| self.node_pages(nid, MemcgPageKind::File);
         let shmem = |nid| self.node_pages(nid, MemcgPageKind::Shmem);
-        line("anon", &anon);
+        let (kernel_on, _) = self.kernel_on_nodes();
+        let of_kernel = |nid: usize, item: KernelItem| kernel_on[nid][item as usize].max(0) as u64;
+        line("anon", &|nid| {
+            anon(nid).saturating_sub(self.swap_cache_only(nid))
+        });
         line("file", &|nid| file_only(nid) + shmem(nid));
-        for key in ["kernel_stack", "pagetables", "sec_pagetables"] {
-            line(key, &|_| 0);
+        for item in [
+            KernelItem::Stack,
+            KernelItem::PageTables,
+            KernelItem::SecPageTables,
+            KernelItem::Vmalloc,
+        ] {
+            line(KERNEL_ROWS[item as usize], &|nid| of_kernel(nid, item));
         }
         line("shmem", &shmem);
-        for key in NUMA_ZERO_MID {
+        for (row, key) in FILE_USES.iter().enumerate() {
+            line(key, &|nid| self.file_use(nid, row));
+        }
+        for key in NO_SUCH_PAGES {
             line(key, &|_| 0);
         }
-        line("inactive_anon", &|_| 0);
-        line("active_anon", &|nid| anon(nid) + shmem(nid));
-        line("inactive_file", &|_| 0);
-        line("active_file", &file_only);
-        for key in NUMA_ZERO_TAIL {
-            line(key, &|_| 0);
+        for (key, lru) in LISTS {
+            line(key, &|nid| self.node_list(nid, lru));
+        }
+        for item in [KernelItem::SlabReclaimable, KernelItem::SlabUnreclaimable] {
+            line(KERNEL_ROWS[item as usize], &|nid| of_kernel(nid, item));
+        }
+        line("hugetlb", &|_| 0);
+        for (row, (key, _)) in NODE_EVENTS.iter().enumerate() {
+            line(key, &|nid: usize| {
+                self.node_events[nid][row].load(Ordering::Relaxed)
+            });
         }
         s
     }
@@ -1857,8 +2319,8 @@ impl ControllerState for MemoryState {
         match file {
             "memory.current" => format!("{}\n", self.current.load(Ordering::Acquire)),
             "memory.peak" => format!("{}\n", self.peak.load(Ordering::Acquire)),
-            "memory.min" => locked_u64_line(&self.min),
-            "memory.low" => locked_u64_line(&self.low),
+            "memory.min" => protection_line(&self.protection[MIN]),
+            "memory.low" => protection_line(&self.protection[LOW]),
             "memory.high" => locked_max_line(&self.high),
             "memory.max" => locked_max_line(&self.max),
             "memory.swap.current" => format!("{}\n", self.swap_current.load(Ordering::Acquire)),
@@ -1897,11 +2359,11 @@ impl ControllerState for MemoryState {
     fn write(&self, file: &str, buf: &[u8]) -> Result<(), FsError> {
         match file {
             "memory.min" => {
-                *self.min.lock() = parse_limit(buf)?.unwrap_or(u64::MAX);
+                self.set_protection(MIN, parse_limit(buf)?.unwrap_or(u64::MAX));
                 Ok(())
             }
             "memory.low" => {
-                *self.low.lock() = parse_limit(buf)?.unwrap_or(u64::MAX);
+                self.set_protection(LOW, parse_limit(buf)?.unwrap_or(u64::MAX));
                 Ok(())
             }
             "memory.high" => {
@@ -1967,86 +2429,49 @@ impl ControllerState for MemoryState {
         )
     }
 
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
-/// cgroup-v2 `memory.min` / `memory.low` reclaim protection
-/// (#4117; Linux memcg `mem_cgroup_protection` / `effective_protection`,
-/// mm/memcontrol.c): min is hard protection (reclaim only if nothing
-/// else can be reclaimed), low is best-effort. A child's effective
-/// protection is bounded by its parent's: protection cannot be
-/// created by nesting. This is the computation reclaim must consult;
-/// storing the values without it is the current gap.
+/// How much of a cgroup reclaim leaves alone (`mem_cgroup_protection`): `min` always, `low` as
+/// long as other cgroups have pages to give.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MemoryProtection {
-    pub min: u64,
-    pub low: u64,
+struct MemoryProtection {
+    min: u64,
+    low: u64,
 }
 
-/// Effective protection of a node given its parent's effective
-/// protection and the node's current usage: Linux caps each level at
-/// `min(own, parent_effective)` and never protects more than is in
-/// use. `low` is additionally capped at `min`'s level semantics:
-/// effective low is at least effective min.
-pub fn memory_effective_protection(
-    own: MemoryProtection,
-    parent_effective: MemoryProtection,
-    usage: u64,
-) -> MemoryProtection {
-    let min = own.min.min(parent_effective.min).min(usage);
-    let low = own
-        .low
-        .min(parent_effective.low.max(parent_effective.min))
-        .min(usage)
-        .max(min);
-    MemoryProtection { min, low }
-}
-
-/// Reclaim pressure classification for a cgroup at `usage` bytes:
-/// below min is protected, between min and low is best-effort
-/// protected, above low is fully reclaimable. When the whole system
-/// is under pressure and nothing unprotected remains, Linux reclaims
-/// past low, then past min as a last resort.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemoryReclaimClass {
-    BelowMin,
-    BelowLow,
-    AboveLow,
-}
-
-pub fn memory_reclaim_class(usage: u64, effective: MemoryProtection) -> MemoryReclaimClass {
-    if usage <= effective.min {
-        MemoryReclaimClass::BelowMin
-    } else if usage <= effective.low {
-        MemoryReclaimClass::BelowLow
-    } else {
-        MemoryReclaimClass::AboveLow
-    }
-}
-
-/// Bytes reclaim may take from this cgroup in one pass given the
-/// pressure level: normal reclaim stops at low, forced reclaim
-/// (nothing else left) stops at min, emergency reclaim takes all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemoryPressure {
-    Normal,
-    Forced,
-    Emergency,
-}
-
-pub fn memory_reclaimable(
-    usage: u64,
-    effective: MemoryProtection,
-    pressure: MemoryPressure,
+/// `effective_protection` of `mm/page_counter.c`: what a cgroup has of the protection
+/// `setting`, if the one above it has `parent_has` for all of its children, and these use
+/// `siblings` of their own settings. `usage` is that of the cgroup and of the one above it.
+fn effective_protection(
+    [usage, parent_usage]: [u64; 2],
+    setting: u64,
+    parent_has: u64,
+    siblings: u64,
+    recursive: bool,
 ) -> u64 {
-    let floor = match pressure {
-        MemoryPressure::Normal => effective.low,
-        MemoryPressure::Forced => effective.min,
-        MemoryPressure::Emergency => 0,
+    // `mul_u64_u64_div_u64`. No share is larger than the whole.
+    let share = |of: u64, part: u64, whole: u64| {
+        let share = u128::from(of) * u128::from(part) / u128::from(whole);
+        u64::try_from(share).unwrap_or(u64::MAX)
     };
-    usage.saturating_sub(floor)
+    let protected = usage.min(setting);
+    if siblings > parent_has {
+        return share(protected, parent_has, siblings);
+    }
+    if !(recursive && parent_has > siblings && parent_usage > siblings && usage > protected) {
+        return protected;
+    }
+    // What the children do not claim goes to their other memory, in proportion.
+    let parent_unprotected = parent_usage - siblings;
+    let unprotected = (usage - protected).min(parent_unprotected);
+    protected + share(parent_has - siblings, unprotected, parent_unprotected)
 }
 
 /// `memory.oom.group` decision: when set, the OOM killer kills the
@@ -2094,26 +2519,17 @@ mod wave3_cgroup_memory_protection_tests {
     use super::*;
 
     #[test]
-    fn effective_protection_capped_by_parent_and_usage() {
-        let own = MemoryProtection { min: 500, low: 800 };
-        let parent = MemoryProtection { min: 300, low: 400 };
-        let eff = memory_effective_protection(own, parent, 1000);
-        assert_eq!(eff.min, 300);
-        assert_eq!(eff.low, 400);
-        let eff = memory_effective_protection(own, parent, 200);
-        assert_eq!(eff, MemoryProtection { min: 200, low: 200 });
-    }
-
-    #[test]
-    fn reclaim_classes_and_amounts() {
-        let eff = MemoryProtection { min: 100, low: 200 };
-        assert_eq!(memory_reclaim_class(50, eff), MemoryReclaimClass::BelowMin);
-        assert_eq!(memory_reclaim_class(150, eff), MemoryReclaimClass::BelowLow);
-        assert_eq!(memory_reclaim_class(250, eff), MemoryReclaimClass::AboveLow);
-        assert_eq!(memory_reclaimable(250, eff, MemoryPressure::Normal), 50);
-        assert_eq!(memory_reclaimable(250, eff, MemoryPressure::Forced), 150);
-        assert_eq!(memory_reclaimable(250, eff, MemoryPressure::Emergency), 250);
-        assert_eq!(memory_reclaimable(50, eff, MemoryPressure::Normal), 0);
+    fn protection_is_shared_by_use() {
+        // Within what the parent has, each has what it claims and uses.
+        assert_eq!(effective_protection([50, 90], 80, 100, 50, false), 50);
+        assert_eq!(effective_protection([100, 150], 80, 100, 100, false), 80);
+        // Beyond that, in proportion.
+        assert_eq!(effective_protection([100, 400], 100, 100, 400, false), 25);
+        assert_eq!(effective_protection([10, 10], u64::MAX, 0, 10, false), 0);
+        // The rest goes to those that claim nothing only if the hierarchy says so.
+        assert_eq!(effective_protection([60, 100], 0, 40, 0, false), 0);
+        assert_eq!(effective_protection([60, 100], 0, 40, 0, true), 24);
+        assert_eq!(effective_protection([200, 100], 0, 40, 0, true), 40);
     }
 
     #[test]

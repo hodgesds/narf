@@ -33,6 +33,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat, POLL_OUT,
@@ -45,8 +46,7 @@ use crate::{
 // discovers via a coldplug uevent that has no built-in node still needs one to
 // EXIST and `stat` as the right char/block device with the right `st_rdev`, or
 // `udevadm test` / a driver's open() fails. These dynamically-created nodes
-// live in a small in-memory registry keyed by name; `DevDir::lookup`/
-// `enumerate` surface them alongside the static entries. Linux ref:
+// live beside the static entries in the directories of `tree`. Linux ref:
 // `drivers/base/devtmpfs.c` (the kernel's own devtmpfs mknod bookkeeping).
 
 /// Linux's compact dev_t encoding for majors below 4096. The high minor bits
@@ -104,25 +104,6 @@ pub(crate) struct MknodNode {
     metadata: IrqSafeSpinLock<MknodMetadata>,
 }
 
-#[derive(Clone)]
-pub(crate) enum DynamicNode {
-    Node(Arc<MknodNode>),
-    Symlink { target: ArenaString, inode: u64 },
-    Directory(Arc<DynamicDirectory>),
-}
-
-pub(crate) type DynamicMap = TcbMap<ArenaString, DynamicNode>;
-
-pub(crate) struct DynamicDirectory {
-    inode: u64,
-    perms: IrqSafeSpinLock<u16>,
-    entries: IrqSafeSpinLock<DynamicMap>,
-}
-
-/// Runtime-created devtmpfs entries. Keeping devices and symlinks in one map
-/// makes name creation, replacement, rename, and unlink atomic across types.
-static DYNAMIC_NODES: IrqSafeSpinLock<DynamicMap> = IrqSafeSpinLock::new(TcbMap::new());
-
 static NEXT_DYNAMIC_INO: AtomicU64 = AtomicU64::new(0x1000);
 
 /// Metadata shared by lookups of a runtime device or pathname socket.
@@ -131,7 +112,7 @@ struct MknodFile {
 }
 
 impl FileOps for MknodFile {
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         // `mknod` records a dev_t before a driver has necessarily bound it.
         // Preserve that node for stat, udev ownership rules and O_PATH, but
         // never turn an unclaimed char/block number into a fake EOF or
@@ -181,52 +162,10 @@ impl FileOps for MknodFile {
     }
 }
 
-fn mknod_register(
-    nodes: &IrqSafeSpinLock<DynamicMap>,
-    name: &str,
-    metadata: MknodMetadata,
-) -> Result<Arc<dyn FileOps>, FsError> {
-    if !valid_leaf_name(name) {
-        return Err(FsError::InvalidPath);
-    }
-    let mut nodes = nodes.lock();
-    if nodes.contains_key(name) {
-        return Err(FsError::Busy);
-    }
-    let node = Arc::new(MknodNode {
-        inode: NEXT_DYNAMIC_INO.fetch_add(1, Ordering::Relaxed),
-        metadata: IrqSafeSpinLock::new(metadata),
-    });
-    nodes.insert(name.into(), DynamicNode::Node(node.clone()));
-    Ok(Arc::new(MknodFile { node }))
-}
-
-fn dynamic_socket<'a>(
-    nodes: &'a IrqSafeSpinLock<DynamicMap>,
-    name: &'a str,
-    perms: u16,
-    uid: u32,
-    gid: u32,
-) -> FsFuture<'a, Arc<dyn FileOps>> {
-    Box::pin(async move {
-        mknod_register(
-            nodes,
-            name,
-            MknodMetadata {
-                file_type: FileType::Socket,
-                rdev: 0,
-                perms: perms & 0o7777,
-                uid,
-                gid,
-            },
-        )
-    })
-}
-
-/// Reset the dynamic-node registry (test isolation).
+/// Forget what programs made in devtmpfs (test isolation).
 #[doc(hidden)]
 pub fn __reset_mknod_for_test() {
-    DYNAMIC_NODES.lock().clear();
+    tree::reset_for_test();
     NEXT_DYNAMIC_INO.store(0x1000, Ordering::Relaxed);
 }
 
@@ -702,7 +641,7 @@ impl FileOps for DevFuseNode {
     fn ino(&self) -> u64 {
         device_inode(self.rdev(), 1)
     }
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         Some(crate::fuse_conn::DevFuse::open_new())
     }
 }
@@ -712,18 +651,19 @@ impl FileOps for DevFuseNode {
 /// Optional `FileOps` delegate for `/dev/fb0`. Installed by the FB
 /// initcall when a scanout is active. Exposes the active framebuffer
 /// as a Linux-compatible character device.
-static FB0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
+static FB0_NODE: IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register the `/dev/fb0` file node. Called from the `fb-devfs`
 /// initcall after the scanout-picker confirms a backend is active.
-pub fn register_fb0(node: Arc<dyn FileOps>) {
+pub fn register_fb0(node: TcbArc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*node);
     *FB0_NODE.lock() = Some(node);
 }
 
 /// Test hook: another `/dev/fb0` file node, or none. Returns the one before, for
 /// the case to put back.
 #[doc(hidden)]
-pub fn __test_swap_fb0(node: Option<Arc<dyn FileOps>>) -> Option<Arc<dyn FileOps>> {
+pub fn __test_swap_fb0(node: Option<TcbArc<dyn FileOps>>) -> Option<TcbArc<dyn FileOps>> {
     core::mem::replace(&mut *FB0_NODE.lock(), node)
 }
 
@@ -810,7 +750,7 @@ pub fn install_video_hooks(
 /// circular dependency between `narf-filesystem` and `narf-drivers-gpu`.
 ///
 /// Linux ref: `drivers/gpu/drm/drm_drv.c::drm_dev_register` — minor allocation.
-static DRI_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(None);
+static DRI_DIR: IrqSafeSpinLock<Option<TcbArc<dyn DirOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register (or replace) the `/dev/dri/` directory delegate.
 ///
@@ -818,13 +758,9 @@ static DRI_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(
 /// Idempotent.
 ///
 /// Linux ref: `drm_dev_register` (drivers/gpu/drm/drm_drv.c).
-pub fn register_dri_dir(dir: Arc<dyn DirOps>) {
-    // udev manages `/dev/dri/by-path` itself; see `devfs/delegate.rs`.
-    *DRI_DIR.lock() = Some(Arc::new(delegate::DelegateDir {
-        inner: dir,
-        inode: named_inode("dri", 3),
-        overlay: &delegate::DRI_DYNAMIC,
-    }));
+pub fn register_dri_dir(dir: TcbArc<dyn DirOps>) {
+    narf_memory::debug_assert_shared(&*dir);
+    *DRI_DIR.lock() = Some(dir);
 }
 
 // ── /dev/snd/ delegate ────────────────────────────────────────────────
@@ -833,19 +769,15 @@ pub fn register_dri_dir(dir: Arc<dyn DirOps>) {
 ///
 /// Same hook/delegate pattern as the fingerprint provider to avoid a
 /// circular dependency between `narf-filesystem` and `narf-drivers-sound`.
-static SND_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(None);
+static SND_DIR: IrqSafeSpinLock<Option<TcbArc<dyn DirOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register (or replace) the `/dev/snd/` directory delegate.
 ///
 /// Called once from `narf_drivers_sound::sound_fs_initcall()` after the
 /// first card is probed.  Idempotent.
-pub fn register_snd_dir(dir: Arc<dyn DirOps>) {
-    // udev manages `/dev/snd/by-path` itself; see `devfs/delegate.rs`.
-    *SND_DIR.lock() = Some(Arc::new(delegate::DelegateDir {
-        inner: dir,
-        inode: named_inode("snd", 3),
-        overlay: &delegate::SND_DYNAMIC,
-    }));
+pub fn register_snd_dir(dir: TcbArc<dyn DirOps>) {
+    narf_memory::debug_assert_shared(&*dir);
+    *SND_DIR.lock() = Some(dir);
 }
 
 /// `/dev/fb0` — proxy to the installed FB FileOps.
@@ -896,14 +828,16 @@ impl FileOps for DevFb0Proxy {
     }
     fn mmap_frames(&self, offset: u64, len: usize) -> Result<alloc::vec::Vec<u64>, FsError> {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        match FB0_NODE.lock().clone() {
+        let fb0_node = FB0_NODE.lock().clone();
+        match fb0_node {
             Some(n) => n.mmap_frames(offset, len),
             None => Err(FsError::Unsupported),
         }
     }
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        match FB0_NODE.lock().clone() {
+        let fb0_node = FB0_NODE.lock().clone();
+        match fb0_node {
             Some(node) => node.mmap_backing(offset, len),
             None => Err(FsError::Unsupported),
         }
@@ -949,7 +883,7 @@ impl FileOps for DevFb0Proxy {
 /// checks).
 #[derive(Clone)]
 struct NvmeCtrlNode {
-    node: Arc<dyn FileOps>,
+    node: TcbArc<dyn FileOps>,
     namespaces: narf_lib::tcb_arena::TcbVec<&'static str>,
 }
 
@@ -968,9 +902,10 @@ static NVME_CTRL_NODES: IrqSafeSpinLock<TcbMap<u32, NvmeCtrlNode>> =
 /// registry names of the controller's namespaces (`nvme<C>n<N>`).
 pub fn register_nvme_controller(
     instance: u32,
-    node: Arc<dyn FileOps>,
+    node: TcbArc<dyn FileOps>,
     namespaces: Vec<&'static str>,
 ) {
+    narf_memory::debug_assert_shared(&*node);
     NVME_CTRL_NODES.lock().insert(
         instance,
         NvmeCtrlNode {
@@ -993,7 +928,7 @@ pub fn unregister_nvme_controller(instance: u32) {
 
 /// Register (or replace) `/dev/nvme0` with no namespace list: its
 /// passthrough is then writable only under `narf.disks=all`.
-pub fn register_nvme0(node: Arc<dyn FileOps>) {
+pub fn register_nvme0(node: TcbArc<dyn FileOps>) {
     register_nvme_controller(0, node, Vec::new());
 }
 
@@ -1015,12 +950,12 @@ fn nvme_ctrl_instance(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-fn nvme_ctrl_lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn nvme_ctrl_lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let instance = nvme_ctrl_instance(name)?;
     NVME_CTRL_NODES
         .lock()
         .contains_key(&instance)
-        .then(|| Arc::new(DevNvmeCtrlProxy { instance }) as Arc<dyn FileOps>)
+        .then(|| TcbArc::new(DevNvmeCtrlProxy { instance }) as TcbArc<dyn FileOps>)
 }
 
 fn nvme_ctrl_enumerate() -> Vec<(String, FileType)> {
@@ -1150,11 +1085,12 @@ pub fn __nvme_passthrough_allowed_for_test(instance: u32, cmd: u32) -> Option<bo
 /// stays the block registry's; `devfs_block` delegates 'N'-magic
 /// ioctls here. Same writable gate as the controller node, scoped
 /// to this one namespace; `NVME_IOCTL_ID` is always allowed.
-static NVME_NS_NODES: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn FileOps>>> =
+static NVME_NS_NODES: IrqSafeSpinLock<TcbMap<&'static str, TcbArc<dyn FileOps>>> =
     IrqSafeSpinLock::new(TcbMap::new());
 
 /// Register the namespace ioctl handler for block name `name`.
-pub fn register_nvme_namespace(name: &'static str, node: Arc<dyn FileOps>) {
+pub fn register_nvme_namespace(name: &'static str, node: TcbArc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*node);
     NVME_NS_NODES.lock().insert(name, node);
 }
 
@@ -1195,14 +1131,16 @@ pub fn nvme_ns_ioctl<'a>(
 /// `/dev/tpm0` route to the TPM2 command/response path.
 ///
 /// Linux ref: `drivers/char/tpm/tpm-dev.c` — per-fd buffer model.
-static TPM0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
+static TPM0_NODE: IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
 
 /// Optional `FileOps` delegate for `/dev/tpmrm0`.  Tracks transient
 /// handles and flushes them on close.
-static TPMRM0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
+static TPMRM0_NODE: IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>> = IrqSafeSpinLock::new(None);
 
 /// Register both TPM device nodes at once.  Called by `tpm::devfs_bridge::register_dev_nodes()`.
-pub fn register_tpm(tpm0: Arc<dyn FileOps>, tpmrm0: Arc<dyn FileOps>) {
+pub fn register_tpm(tpm0: TcbArc<dyn FileOps>, tpmrm0: TcbArc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*tpm0);
+    narf_memory::debug_assert_shared(&*tpmrm0);
     *TPM0_NODE.lock() = Some(tpm0);
     *TPMRM0_NODE.lock() = Some(tpmrm0);
 }
@@ -1237,7 +1175,7 @@ impl FileOps for DevTpm0Proxy {
         })
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         // Forward the per-open clone to the installed delegate
         // (#940): the TPM nodes carry per-fd state (response slot;
         // the RM node's transient-handle set, flushed at close), so
@@ -1308,7 +1246,7 @@ impl FileOps for DevTpmRm0Proxy {
         })
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         // Forward the per-open clone to the installed delegate
         // (#940) — see `DevTpm0Proxy::open_instance`.
         let node = TPMRM0_NODE.lock().clone()?;
@@ -1417,9 +1355,9 @@ impl DevConsole {
 /// `/dev/ttyS0` for the UART's, `/dev/ttyS<n>` for a probed UART's):
 /// what `/dev/tty` opens for a process whose controlling terminal is
 /// that tty.
-pub fn console_tty_node(id: u32) -> Option<Arc<dyn FileOps>> {
+pub fn console_tty_node(id: u32) -> Option<TcbArc<dyn FileOps>> {
     if let Some(n) = crate::vt_of_tty_id(id) {
-        return Some(Arc::new(DevConsole::node(ConsoleNodeKind::Virtual(n))));
+        return Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::Virtual(n))));
     }
     let kind = match id {
         crate::TTY_ID_SERIAL0 => ConsoleNodeKind::Serial(0),
@@ -1430,7 +1368,7 @@ pub fn console_tty_node(id: u32) -> Option<Arc<dyn FileOps>> {
         }
         _ => return None,
     };
-    Some(Arc::new(DevConsole::node(kind)))
+    Some(TcbArc::new(DevConsole::node(kind)))
 }
 
 /// Install the console's signal-character hook. Compatibility shim —
@@ -1459,8 +1397,8 @@ impl FileOps for DevConsole {
     /// name the VT in the foreground at the time of the open, and the open
     /// file keeps it when another VT comes to the foreground. Every open file
     /// counts on its tty.
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(Self {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::new(Self {
             kind: self.kind,
             opened: Some(crate::console_tty::OpenTty::new(self.port())),
         }))
@@ -1551,7 +1489,7 @@ impl FileOps for DevConsole {
     fn tty_write_lock(&self) -> Option<crate::devfs_pty::PtyWriter<'_>> {
         self.port().write_lock()
     }
-    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+    fn tty_redirect(&self) -> Option<TcbArc<dyn FileOps>> {
         matches!(self.kind, ConsoleNodeKind::Console)
             .then(crate::console_tty::redirect)
             .flatten()
@@ -2018,8 +1956,8 @@ struct DevSymlink {
     inode: u64,
 }
 
-pub(crate) fn symlink_file(name: &str, target: String) -> Arc<dyn FileOps> {
-    Arc::new(DevSymlink {
+pub(crate) fn symlink_file(name: &str, target: String) -> TcbArc<dyn FileOps> {
+    TcbArc::new(DevSymlink {
         target: ArenaString::copy_from_str(&target),
         inode: named_inode(name, 2),
     })
@@ -2075,7 +2013,7 @@ impl DirOps for DevEmptyDir {
     fn ino(&self) -> u64 {
         self.inode
     }
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
     fn iter(&self) -> Box<dyn Iterator<Item = crate::DirEntry> + '_> {
@@ -2084,257 +2022,19 @@ impl DirOps for DevEmptyDir {
     fn enumerate(&self, _cursor: usize, _max: usize) -> Vec<(String, FileType)> {
         Vec::new()
     }
-    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move { Err(FsError::ReadOnly) })
-    }
 }
 
 fn valid_leaf_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
 }
 
-pub(crate) fn dynamic_lookup_file(
-    nodes: &IrqSafeSpinLock<DynamicMap>,
-    name: &str,
-) -> Option<Arc<dyn FileOps>> {
-    match nodes.lock().get(name).cloned()? {
-        DynamicNode::Node(node) => Some(Arc::new(MknodFile { node }) as Arc<dyn FileOps>),
-        DynamicNode::Symlink { target, inode } => {
-            Some(Arc::new(DevSymlink { target, inode }) as Arc<dyn FileOps>)
-        }
-        DynamicNode::Directory(_) => None,
-    }
-}
-
-fn dynamic_lookup_dir(nodes: &IrqSafeSpinLock<DynamicMap>, name: &str) -> Option<Arc<dyn DirOps>> {
-    match nodes.lock().get(name).cloned()? {
-        DynamicNode::Directory(dir) => Some(dir as Arc<dyn DirOps>),
-        DynamicNode::Node(_) | DynamicNode::Symlink { .. } => None,
-    }
-}
-
-pub(crate) fn dynamic_enumerate(nodes: &IrqSafeSpinLock<DynamicMap>) -> Vec<(String, FileType)> {
-    nodes
-        .lock()
-        .iter()
-        .map(|(name, node)| {
-            let file_type = match node {
-                DynamicNode::Node(node) => node.metadata.lock().file_type,
-                DynamicNode::Symlink { .. } => FileType::Symlink,
-                DynamicNode::Directory(_) => FileType::Dir,
-            };
-            (String::from(name.as_str()), file_type)
-        })
-        .collect()
-}
-
-pub(crate) fn dynamic_symlink(
-    nodes: &IrqSafeSpinLock<DynamicMap>,
-    name: &str,
-    target: &str,
-) -> Result<Arc<dyn FileOps>, FsError> {
-    if !valid_leaf_name(name) {
-        return Err(FsError::InvalidPath);
-    }
-    let mut entries = nodes.lock();
-    if entries.contains_key(name) {
-        return Err(FsError::Busy);
-    }
-    let inode = NEXT_DYNAMIC_INO.fetch_add(1, Ordering::Relaxed);
-    entries.insert(
-        name.into(),
-        DynamicNode::Symlink {
-            target: target.into(),
-            inode,
-        },
-    );
-    Ok(Arc::new(DevSymlink {
-        target: target.into(),
-        inode,
-    }) as Arc<dyn FileOps>)
-}
-
-fn dynamic_mkdir(
-    nodes: &IrqSafeSpinLock<DynamicMap>,
-    name: &str,
-    perms: u16,
-) -> Result<Arc<dyn DirOps>, FsError> {
-    if !valid_leaf_name(name) {
-        return Err(FsError::InvalidPath);
-    }
-    let mut entries = nodes.lock();
-    if entries.contains_key(name) {
-        return Err(FsError::Busy);
-    }
-    let dir = Arc::new(DynamicDirectory {
-        inode: NEXT_DYNAMIC_INO.fetch_add(1, Ordering::Relaxed),
-        perms: IrqSafeSpinLock::new(perms & 0o7777),
-        entries: IrqSafeSpinLock::new(TcbMap::new()),
-    });
-    entries.insert(name.into(), DynamicNode::Directory(dir.clone()));
-    Ok(dir as Arc<dyn DirOps>)
-}
-
-pub(crate) fn dynamic_unlink(
-    nodes: &IrqSafeSpinLock<DynamicMap>,
-    name: &str,
-) -> Result<(), FsError> {
-    let mut entries = nodes.lock();
-    match entries.get(name) {
-        Some(DynamicNode::Directory(_)) => Err(FsError::Busy),
-        Some(_) => {
-            entries.remove(name);
-            Ok(())
-        }
-        None => Err(FsError::NotFound),
-    }
-}
-
-fn dynamic_rmdir(nodes: &IrqSafeSpinLock<DynamicMap>, name: &str) -> Result<(), FsError> {
-    let mut entries = nodes.lock();
-    match entries.get(name) {
-        Some(DynamicNode::Directory(dir)) if dir.entries.lock().is_empty() => {
-            entries.remove(name);
-            Ok(())
-        }
-        Some(DynamicNode::Directory(_)) => Err(FsError::Busy),
-        Some(_) => Err(FsError::InvalidPath),
-        None => Err(FsError::NotFound),
-    }
-}
-
-pub(crate) fn dynamic_rename(
-    nodes: &IrqSafeSpinLock<DynamicMap>,
-    old_name: &str,
-    new_name: &str,
-) -> Result<(), FsError> {
-    if !valid_leaf_name(new_name) {
-        return Err(FsError::InvalidPath);
-    }
-    let mut entries = nodes.lock();
-    if old_name == new_name {
-        return if entries.contains_key(old_name) {
-            Ok(())
-        } else {
-            Err(FsError::NotFound)
-        };
-    }
-    let source = entries.get(old_name).cloned().ok_or(FsError::NotFound)?;
-    if let Some(target) = entries.get(new_name) {
-        let source_is_dir = matches!(source, DynamicNode::Directory(_));
-        let target_is_dir = matches!(target, DynamicNode::Directory(_));
-        if source_is_dir != target_is_dir {
-            return Err(FsError::Busy);
-        }
-        if let DynamicNode::Directory(dir) = target {
-            if !dir.entries.lock().is_empty() {
-                return Err(FsError::Busy);
-            }
-        }
-    }
-    entries.remove(old_name);
-    entries.insert(new_name.into(), source);
-    Ok(())
-}
-
-impl DirOps for DynamicDirectory {
-    fn ino(&self) -> u64 {
-        self.inode
-    }
-
-    fn dir_mode(&self) -> u16 {
-        *self.perms.lock()
-    }
-
-    fn set_dir_mode(&self, perms: u16) {
-        *self.perms.lock() = perms & 0o7777;
-    }
-
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        dynamic_lookup_file(&self.entries, name)
-    }
-
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        dynamic_lookup_dir(&self.entries, name)
-    }
-
-    fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
-        Box::new(
-            self.enumerate(0, usize::MAX)
-                .into_iter()
-                .map(|(name, file_type)| DirEntry {
-                    name: alloc::borrow::Cow::Owned(name),
-                    file_type,
-                }),
-        )
-    }
-
-    fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        dynamic_enumerate(&self.entries)
-            .into_iter()
-            .skip(cursor)
-            .take(max)
-            .collect()
-    }
-
-    fn mknod<'a>(
-        &'a self,
-        name: &'a str,
-        file_type: FileType,
-        rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move {
-            if !matches!(file_type, FileType::Special | FileType::Block) {
-                return Err(FsError::Unsupported);
-            }
-            mknod_register(&self.entries, name, MknodMetadata::device(file_type, rdev))
-        })
-    }
-
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
-        self.create_socket_with_attrs(name, perms, 0, 0)
-    }
-
-    fn create_socket_with_attrs<'a>(
-        &'a self,
-        name: &'a str,
-        perms: u16,
-        uid: u32,
-        gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
-        dynamic_socket(&self.entries, name, perms, uid, gid)
-    }
-
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        let result = dynamic_symlink(&self.entries, name, target);
-        Box::pin(async move { result })
-    }
-
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
-        let result = dynamic_mkdir(&self.entries, name, 0o755);
-        Box::pin(async move { result })
-    }
-
-    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let result = dynamic_unlink(&self.entries, name);
-        Box::pin(async move { result })
-    }
-
-    fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let result = dynamic_rmdir(&self.entries, name);
-        Box::pin(async move { result })
-    }
-
-    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        let result = dynamic_rename(&self.entries, old_name, new_name);
-        Box::pin(async move { result })
-    }
-}
-
 // A static node has one descriptor for lookup, visibility, type and readdir.
 // Device-family extensions live in the provider registry.
-mod delegate;
 mod entries;
+mod tree;
+
+pub use tree::DynamicDirectory;
+pub(crate) use tree::{directory_of, follows_devices, node_added, node_removed};
 
 fn static_entry_type(name: &str) -> Option<FileType> {
     entries::find(name)
@@ -2376,112 +2076,18 @@ fn serial_number(name: &str) -> Option<u32> {
     value.parse().ok().filter(|&n| n >= 1)
 }
 
-/// `DevFs` root directory. Static device paths have precedence, while the
-/// runtime tree accepts udev-style device nodes, directories, and symlinks.
-struct DevDir;
+/// What the kernel has in the root of devtmpfs. Programs see it, and what they
+/// made of it, through [`tree`].
+struct KernelRoot;
 
-impl DirOps for DevDir {
-    fn ino(&self) -> u64 {
-        2
-    }
-
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
-        self.create_socket_with_attrs(name, perms, 0, 0)
-    }
-
-    fn create_socket_with_attrs<'a>(
-        &'a self,
-        name: &'a str,
-        perms: u16,
-        uid: u32,
-        gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
-        if static_entry_type(name).is_some()
-            || self.lookup(name).is_some()
-            || self.lookup_dir(name).is_some()
-        {
-            return Box::pin(async { Err(FsError::Busy) });
-        }
-        dynamic_socket(&DYNAMIC_NODES, name, perms, uid, gid)
-    }
-
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        if !valid_leaf_name(name) || static_entry_type(name).is_some() {
-            return Box::pin(async move { Err(FsError::Busy) });
-        }
-        let result = dynamic_symlink(&DYNAMIC_NODES, name, target);
-        Box::pin(async move { result })
-    }
-
-    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let result = dynamic_unlink(&DYNAMIC_NODES, name);
-        Box::pin(async move { result })
-    }
-
-    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        if !valid_leaf_name(new_name) {
-            return Box::pin(async { Err(FsError::Busy) });
-        }
-        if static_entry_type(new_name).is_some() {
-            return Box::pin(async move {
-                // udev stages every alias and then renameat()s it, including
-                // /dev/rtc -> rtc0. Static paths remain protected: only an
-                // equivalent symlink is an idempotent success. Consume the
-                // staged link without replacing the static inode or target.
-                let entry = entries::find(new_name).ok_or(FsError::Busy)?;
-                if entry.file_type != FileType::Symlink {
-                    return Err(FsError::Busy);
-                }
-                let node = (entry.file)().ok_or(FsError::Busy)?;
-                let size = usize::try_from(node.stat().size).map_err(|_| FsError::Busy)?;
-                if size > 4096 {
-                    return Err(FsError::Busy);
-                }
-                let mut target = alloc::vec![0; size];
-                if node.read(0, &mut target).await? != size {
-                    return Err(FsError::Busy);
-                }
-                let target = core::str::from_utf8(&target).map_err(|_| FsError::Busy)?;
-                let mut entries = DYNAMIC_NODES.lock();
-                match entries.get(old_name) {
-                    Some(DynamicNode::Symlink { target: source, .. })
-                        if source == target
-                            || (!source.starts_with('/')
-                                && target.strip_prefix("/dev/") == Some(source.as_str())) =>
-                    {
-                        entries.remove(old_name);
-                        Ok(())
-                    }
-                    _ => Err(FsError::Busy),
-                }
-            });
-        }
-        let result = dynamic_rename(&DYNAMIC_NODES, old_name, new_name);
-        Box::pin(async move { result })
-    }
-
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
-        if !valid_leaf_name(name) || static_entry_type(name).is_some() {
-            return Box::pin(async { Err(FsError::Busy) });
-        }
-        let result = dynamic_mkdir(&DYNAMIC_NODES, name, 0o755);
-        Box::pin(async move { result })
-    }
-
-    fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        if static_entry_type(name).is_some() {
-            return Box::pin(async { Err(FsError::Busy) });
-        }
-        let result = dynamic_rmdir(&DYNAMIC_NODES, name);
-        Box::pin(async move { result })
-    }
-
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+impl KernelRoot {
+    /// The node `name` of the kernel.
+    fn kernel_file(name: &str) -> Option<TcbArc<dyn FileOps>> {
         if let Some(entry) = entries::find(name) {
             return (entry.file)();
         }
         if let Some(vt) = vt_number(name) {
-            return Some(Arc::new(DevConsole::node(ConsoleNodeKind::Virtual(vt))));
+            return Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::Virtual(vt))));
         }
         // Probed-UART ttys: only when the port exists, so opening a
         // `ttyS<n>` with no such UART is ENOENT, never an alias of
@@ -2489,61 +2095,45 @@ impl DirOps for DevDir {
         // resolve on open but are not enumerated in readdir.)
         if let Some(n) = serial_number(name) {
             if crate::console_tty::serial_port_by_index(n).is_some() {
-                return Some(Arc::new(DevConsole::node(ConsoleNodeKind::Serial(n))));
+                return Some(TcbArc::new(DevConsole::node(ConsoleNodeKind::Serial(n))));
             }
         }
         if let Some(id) = crate::devfs_rtc::secondary_rtc_id(name) {
-            return Some(Arc::new(crate::devfs_rtc::DevRtcSecondary { id }));
+            return Some(TcbArc::new(crate::devfs_rtc::DevRtcSecondary { id }));
         }
         if let Some((kind, vt)) = crate::devfs_vt::parse_vcs(name) {
-            return Some(Arc::new(crate::devfs_vt::DevVcs::new(kind, vt)));
+            return Some(TcbArc::new(crate::devfs_vt::DevVcs::new(kind, vt)));
         }
         providers::lookup(name)
             .or_else(|| crate::devfs_loop::lookup_loop_file(name))
             .or_else(|| crate::devfs_zram::lookup_zram_file(name))
             .or_else(|| crate::devfs_block::lookup_block_file(name))
-            .or_else(|| dynamic_lookup_file(&DYNAMIC_NODES, name))
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    /// The directory `name` of the kernel.
+    fn kernel_dir(name: &str) -> Option<TcbArc<dyn DirOps>> {
         if let Some(entry) = entries::find(name) {
             return (entry.directory)();
         }
-        providers::lookup_dir(name).or_else(|| dynamic_lookup_dir(&DYNAMIC_NODES, name))
+        providers::lookup_dir(name)
+    }
+}
+
+impl DirOps for KernelRoot {
+    fn ino(&self) -> u64 {
+        2
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
+        Self::kernel_file(name)
+    }
+
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
+        Self::kernel_dir(name)
+    }
+
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
-    }
-
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
-        Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
-    }
-
-    /// `mknod(/dev/<name>, S_IFCHR|S_IFBLK, dev_t)` — udev's coldplug node
-    /// creation. Registers a dynamic node that `stat`s as the right special
-    /// device with `st_rdev == rdev`; the node is then visible via `lookup`
-    /// and `enumerate`. A static name of the same basename wins on lookup, so
-    /// a re-mknod of e.g. "null" is inert. Linux ref: `devtmpfs`'s mknod path.
-    fn mknod<'a>(
-        &'a self,
-        name: &'a str,
-        file_type: FileType,
-        rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move {
-            // Char/block only — a FIFO/socket/regular mknod under /dev is not a
-            // device node; reject so the caller falls back to a plain file.
-            if !matches!(file_type, FileType::Special | FileType::Block) {
-                return Err(FsError::Unsupported);
-            }
-            if !valid_leaf_name(name) || static_entry_type(name).is_some() {
-                return Err(FsError::Busy);
-            }
-            // Linux devtmpfs's conservative root-owned mode, which the caller's
-            // mode and owners follow (`DirOps::mknod_with_attrs`).
-            mknod_register(&DYNAMIC_NODES, name, MknodMetadata::device(file_type, rdev))
-        })
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -2570,13 +2160,6 @@ impl DirOps for DevDir {
             .into_iter()
             .map(|name| (name, FileType::Special))
             .collect();
-        // Runtime-created files, symlinks, and directories that don't collide
-        // with a static name.
-        let dynamic_extras: Vec<(String, FileType)> = dynamic_enumerate(&DYNAMIC_NODES)
-            .into_iter()
-            .filter(|(name, _)| static_entry_type(name).is_none())
-            .collect();
-
         let tty_extras =
             (2..=crate::vt::MAX_VT).map(|v| (alloc::format!("tty{v}"), FileType::Special));
         let mut seen = alloc::collections::BTreeSet::new();
@@ -2593,7 +2176,6 @@ impl DirOps for DevDir {
             .chain(block_extras)
             .chain(vcs_extras)
             .chain(tty_extras)
-            .chain(dynamic_extras)
             .filter(|(name, _)| seen.insert(name.clone()))
             .skip(cursor)
             .take(max)
@@ -2632,8 +2214,8 @@ impl Default for DevFs {
 }
 
 impl FsInstance for DevFs {
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(DevDir)
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        tree::root()
     }
     fn name(&self) -> &str {
         &self.name
@@ -2683,7 +2265,7 @@ fn poll_once_devfs<F: core::future::Future>(fut: F) -> Option<F::Output> {
 
 /// Smoke: /dev/fd lookup returns a Symlink-typed node.
 fn smoke_dev_fd_is_symlink() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     match dir.lookup("fd") {
         Some(f) if f.stat().mode.file_type == FileType::Symlink => TestResult::Pass,
         Some(_) => TestResult::Fail("/dev/fd not reported as a symlink"),
@@ -2949,7 +2531,7 @@ kernel_test_in!(
 
 /// devtmpfs is writable for runtime aliases such as journald's `/dev/log`.
 fn smoke_dev_runtime_symlink_create_lookup_unlink() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let name = "log-test";
     let target = "/run/systemd/journal/dev-log";
     let created = poll_once_devfs(dir.symlink(name, target));
@@ -2976,7 +2558,7 @@ kernel_test_in!(
 
 /// sysklogd binds its datagram socket and chmods the resulting /dev/log.
 fn smoke_dev_pathname_socket() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let name = "syslog-test.sock";
     let socket = match poll_once_devfs(dir.create_socket_with_attrs(name, 0o700, 8, 9)) {
         Some(Ok(file)) => file,
@@ -3019,7 +2601,7 @@ kernel_test_in!("filesystem/devfs", smoke_dev_pathname_socket);
 /// directories that an init O_PATH-opens to mount tmpfs / mqueue /
 /// hugetlbfs over.
 fn smoke_dev_mountpoint_stub_dirs() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     for name in ["shm", "mqueue", "hugepages"] {
         match dir.lookup_dir(name) {
             Some(d) => {
@@ -3031,7 +2613,7 @@ fn smoke_dev_mountpoint_stub_dirs() -> TestResult {
         }
     }
     // And they must appear in the /dev enumeration so `ls /dev` shows them.
-    let listed = DevDir.enumerate(0, 256);
+    let listed = tree::root().enumerate(0, 256);
     for name in ["shm", "mqueue", "hugepages"] {
         if !listed.iter().any(|(n, t)| n == name && *t == FileType::Dir) {
             return TestResult::Fail("mountpoint stub dir not enumerated");
@@ -3048,7 +2630,7 @@ kernel_test_in!("filesystem/devfs", smoke_dev_mountpoint_stub_dirs);
 /// ENXIO instead of providing fabricated I/O.
 fn smoke_dev_mknod_char_node() -> TestResult {
     __reset_mknod_for_test();
-    let dir = DevDir;
+    let dir = tree::root();
     // dev_t for a char device, e.g. major 10 / minor 200 → (10<<8)|200.
     let rdev: u64 = (10u64 << 8) | 200;
     let node = match poll_once_devfs(dir.mknod("coldplug-char0", FileType::Special, rdev)) {
@@ -3110,7 +2692,7 @@ kernel_test_in!("filesystem/devfs", smoke_dev_console_vt_fchmod_accepted);
 /// the EOF mark). The node used to consume the EOF latch and then report
 /// "would block", so `cat` on the console never ended on `^D`.
 fn smoke_dev_ttys0_ctrl_d_reads_eof() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let Some(node) = dir.lookup("ttyS0") else {
         return TestResult::Fail("/dev/ttyS0 missing");
     };
@@ -3136,7 +2718,7 @@ kernel_test_in!("filesystem/devfs", smoke_dev_ttys0_ctrl_d_reads_eof);
 /// `agetty ttyS0`): a tty identity distinct from the VTs', and the VT/KD
 /// ioctls answer -ENOTTY as on a Linux UART.
 fn smoke_dev_ttys0_is_the_uart_tty() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let Some(node) = dir.lookup("ttyS0") else {
         return TestResult::Fail("/dev/ttyS0 missing");
     };
@@ -3181,7 +2763,11 @@ fn smoke_console_hangup_ends_the_open_files() -> TestResult {
     crate::vt::__reset_for_test();
     __test_reset_raw();
     let saved = __test_swap_config(Some(parse_console_config("console=tty2")));
-    let open = |name: &str| DevDir.lookup(name).and_then(|node| node.open_instance());
+    let open = |name: &str| {
+        tree::root()
+            .lookup(name)
+            .and_then(|node| node.open_instance())
+    };
     let files = ["tty2", "console", "tty3"].map(open);
     let _ = crate::vt::activate(2);
     let _ = narf_input::push_global(InputEvent::Key(KeyEvent {
@@ -3238,7 +2824,7 @@ kernel_test_in!("filesystem/devfs", smoke_console_hangup_ends_the_open_files);
 fn smoke_dev_tty0_opens_the_foreground_vt() -> TestResult {
     use crate::console_tty::{__test_swap_config, parse_console_config};
     use crate::devfs_pty::{KDGETMODE, KDSETMODE};
-    let dir = DevDir;
+    let dir = tree::root();
     let (Some(tty0), Some(console)) = (dir.lookup("tty0"), dir.lookup("console")) else {
         return TestResult::Fail("/dev/tty0 or /dev/console missing");
     };
@@ -3250,7 +2836,7 @@ fn smoke_dev_tty0_opens_the_foreground_vt() -> TestResult {
     let on_one = [tty0.open_instance(), console.open_instance()];
     let switched = crate::vt::activate(3).is_ok();
     let on_three = [tty0.open_instance(), console.open_instance()];
-    let ids = |files: &[Option<Arc<dyn FileOps>>; 2]| {
+    let ids = |files: &[Option<TcbArc<dyn FileOps>>; 2]| {
         [0, 1].map(|i| files[i].as_ref().and_then(|file| file.tty_id()))
     };
     let (old, new) = (ids(&on_one), ids(&on_three));
@@ -3302,7 +2888,7 @@ fn smoke_dev_ioctls_refuse_non_user_pointers() -> TestResult {
     if !is_kernel_address(arg) {
         return TestResult::Skip("the heap is not in the kernel half here");
     }
-    let dir = DevDir;
+    let dir = tree::root();
     let cases: &[(&str, &[u32])] = &[
         ("random", &[RNDGETENTCNT]),
         ("urandom", &[RNDGETENTCNT]),
@@ -3353,7 +2939,7 @@ kernel_test_in!(
 /// usual single-directory rename/unlink rules atomically.
 fn smoke_dev_mknod_linux_metadata_and_mutation() -> TestResult {
     __reset_mknod_for_test();
-    let dir = DevDir;
+    let dir = tree::root();
     let rdev = linux_makedev(259, 513);
     let node = match poll_once_devfs(dir.mknod("coldplug-block0", FileType::Block, rdev)) {
         Some(Ok(node)) => node,
@@ -3412,7 +2998,7 @@ kernel_test_in!(
 /// Pin nested mkdir, symlink, readdir, non-empty-rmdir, and cleanup behavior.
 fn smoke_dev_dynamic_directory_tree() -> TestResult {
     __reset_mknod_for_test();
-    let root = DevDir;
+    let root = tree::root();
     let char_dir = match poll_once_devfs(root.mkdir("char-test")) {
         Some(Ok(dir)) => dir,
         _ => return TestResult::Fail("devtmpfs mkdir failed"),
@@ -3448,10 +3034,134 @@ fn smoke_dev_dynamic_directory_tree() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs", smoke_dev_dynamic_directory_tree);
 
+/// `shmem_rename2` on devtmpfs: the flags, within a directory and between two.
+fn smoke_dev_rename_flags() -> TestResult {
+    __reset_mknod_for_test();
+    let result = dev_rename_flags();
+    __reset_mknod_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("filesystem/devfs", smoke_dev_rename_flags);
+
+fn dev_rename_flags() -> Result<(), &'static str> {
+    const RENAME_NOREPLACE: u32 = 1;
+    const RENAME_EXCHANGE: u32 = 2;
+    let root = tree::root();
+    let done = |result: Option<Result<(), FsError>>| result == Some(Ok(()));
+    let link_of = |dir: &dyn DirOps, name: &str| {
+        let node = dir.lookup(name)?;
+        let mut target = [0u8; 16];
+        let len = poll_once_devfs(node.read(0, &mut target))?.ok()?;
+        Some(String::from_utf8_lossy(&target[..len]).into_owned())
+    };
+    let holds = |dir: &dyn DirOps, name: &str, want: &str| {
+        link_of(dir, name).is_some_and(|target| target == want)
+    };
+    let (Some(Ok(one)), Some(Ok(two))) = (
+        poll_once_devfs(root.mkdir("rename-one")),
+        poll_once_devfs(root.mkdir("rename-two")),
+    ) else {
+        return Err("mkdir failed");
+    };
+    let Some(Ok(inner)) = poll_once_devfs(one.mkdir("inner")) else {
+        return Err("nested mkdir failed");
+    };
+    for (dir, name) in [(&one, "a"), (&one, "b"), (&two, "c")] {
+        if poll_once_devfs(dir.symlink(name, name)).is_none_or(|made| made.is_err()) {
+            return Err("symlink failed");
+        }
+    }
+    if poll_once_devfs(one.rename_to("a", &*two, "c", RENAME_NOREPLACE))
+        != Some(Err(FsError::AlreadyExists))
+        || !holds(&*one, "a", "a")
+        || !holds(&*two, "c", "c")
+    {
+        return Err("RENAME_NOREPLACE replaced a name");
+    }
+    if !done(poll_once_devfs(one.rename_to(
+        "a",
+        &*one,
+        "b",
+        RENAME_EXCHANGE,
+    ))) || !holds(&*one, "a", "b")
+        || !holds(&*one, "b", "a")
+    {
+        return Err("an exchange within a directory failed");
+    }
+    if !done(poll_once_devfs(one.rename_to(
+        "a",
+        &*two,
+        "c",
+        RENAME_EXCHANGE,
+    ))) || !holds(&*one, "a", "c")
+        || !holds(&*two, "c", "b")
+    {
+        return Err("an exchange between two directories failed");
+    }
+    if poll_once_devfs(one.rename_to("a", &*two, "absent", RENAME_EXCHANGE))
+        != Some(Err(FsError::NotFound))
+    {
+        return Err("an exchange with a name that is not there was not NotFound");
+    }
+    // A directory does not go below itself, in either direction.
+    if poll_once_devfs(root.rename_to("rename-one", &*inner, "loop", 0))
+        != Some(Err(FsError::InvalidPath))
+    {
+        return Err("a directory moved below itself");
+    }
+    if !done(poll_once_devfs(two.rename_to("c", &*inner, "c", 0)))
+        || poll_once_devfs(inner.rename_to("c", &*root, "rename-one", RENAME_EXCHANGE))
+            != Some(Err(FsError::InvalidPath))
+    {
+        return Err("an exchange put a directory below itself");
+    }
+    // It goes elsewhere, and what is in it goes along.
+    if !done(poll_once_devfs(one.rename_to("inner", &*two, "inner", 0)))
+        || one.lookup_dir("inner").is_some()
+        || !(two.lookup_dir("inner")).is_some_and(|dir| holds(&*dir, "c", "b"))
+        || poll_once_devfs(root.rename_to("rename-two", &*inner, "loop", 0))
+            != Some(Err(FsError::InvalidPath))
+    {
+        return Err("a directory did not move between two directories");
+    }
+    // The whiteout is a character device 0/0 with no mode.
+    if !done(poll_once_devfs(one.rename_whiteout(
+        "a",
+        &*two,
+        "a",
+        true,
+        (7, 8),
+    ))) || !holds(&*two, "a", "c")
+    {
+        return Err("RENAME_WHITEOUT did not move the name");
+    }
+    let whiteout = one.lookup("a").is_some_and(|node| {
+        let mode = node.stat().mode;
+        mode.file_type == FileType::Special
+            && mode.perms == 0
+            && node.rdev() == 0
+            && node.owners() == (7, 8)
+    });
+    if !whiteout {
+        return Err("RENAME_WHITEOUT left no whiteout");
+    }
+    // A removed directory takes no name.
+    if !done(poll_once_devfs(inner.unlink("c")))
+        || !done(poll_once_devfs(two.rmdir("inner")))
+        || poll_once_devfs(one.rename_to("b", &*inner, "b", 0)) != Some(Err(FsError::NotFound))
+    {
+        return Err("a name moved into a removed directory");
+    }
+    Ok(())
+}
+
 /// Pin the Linux device identities and stable path inodes used by libc,
 /// udev, and init-system probes.
 fn smoke_dev_static_linux_metadata() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let expected = [
         ("null", linux_makedev(1, 3), 0o666),
         ("zero", linux_makedev(1, 5), 0o666),
@@ -3488,63 +3198,39 @@ fn smoke_dev_static_linux_metadata() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs", smoke_dev_static_linux_metadata);
 
-fn smoke_static_alias_udev_rename_preserves_protection() -> TestResult {
-    let dir = DevDir;
+/// udev publishes `/dev/rtc` too as a symlink of another name that it renames.
+/// It takes the place of the one that the kernel has.
+fn smoke_static_alias_udev_rename() -> TestResult {
+    __reset_mknod_for_test();
+    let dir = tree::root();
     let staged = ".#narf-static-alias-stage";
-    let Some(original) = dir.lookup("rtc") else {
-        return TestResult::Fail("static RTC alias missing");
-    };
     let result = (|| {
         for target in ["rtc0", "/dev/rtc0"] {
-            if !matches!(poll_once_devfs(dir.symlink(staged, target)), Some(Ok(_)))
-                || !matches!(poll_once_devfs(dir.rename(staged, "rtc")), Some(Ok(())))
+            let Some(Ok(link)) = poll_once_devfs(dir.symlink(staged, target)) else {
+                return TestResult::Fail("staged symlink failed");
+            };
+            if !matches!(poll_once_devfs(dir.rename(staged, "rtc")), Some(Ok(())))
                 || dir.lookup(staged).is_some()
+                || dir.lookup("rtc").map(|node| node.ino()) != Some(link.ino())
             {
-                return TestResult::Fail("equivalent RTC alias could not be published by udev");
+                return TestResult::Fail("an RTC alias could not be published by udev");
             }
         }
-        let Some(current) = dir.lookup("rtc") else {
-            return TestResult::Fail("idempotent rename removed the static RTC alias");
-        };
-        let mut target = [0; 32];
-        if current.ino() != original.ino()
-            || !matches!(poll_once_devfs(current.read(0, &mut target)), Some(Ok(n))
-                if &target[..n] == b"/dev/rtc0")
-        {
-            return TestResult::Fail("idempotent rename replaced the static RTC inode or target");
-        }
-        for (target, name) in [
-            ("zero", "rtc"),
-            ("zero", "null"),
-            ("/dev//proc/self/fd", "fd"),
-            ("/dev/proc/self/fd", "fd"),
-            ("/dev//rtc0", "rtc"),
-        ] {
-            if !matches!(poll_once_devfs(dir.symlink(staged, target)), Some(Ok(_)))
-                || !matches!(
-                    poll_once_devfs(dir.rename(staged, name)),
-                    Some(Err(FsError::Busy))
-                )
-                || dir.lookup(staged).is_none()
-            {
-                return TestResult::Fail("unrelated static target consumed the staged symlink");
-            }
-            let _ = poll_once_devfs(dir.unlink(staged));
+        let listed = dir.enumerate(0, usize::MAX);
+        if listed.iter().filter(|(name, _)| name == "rtc").count() != 1 {
+            return TestResult::Fail("the RTC alias is not listed once");
         }
         TestResult::Pass
     })();
-    let _ = poll_once_devfs(dir.unlink(staged));
+    __reset_mknod_for_test();
     result
 }
-kernel_test_in!(
-    "filesystem/devfs_alias",
-    smoke_static_alias_udev_rename_preserves_protection
-);
+kernel_test_in!("filesystem/devfs_alias", smoke_static_alias_udev_rename);
 
 /// Readdir must agree with lookup and must not advertise optional hardware
 /// nodes until their driver has actually registered a backing object.
 fn smoke_dev_enumeration_has_no_phantom_nodes() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let entries = dir.enumerate(0, 512);
     for required in ["kmsg", "pts", "shm", "mqueue", "hugepages"] {
         if !entries.iter().any(|(name, _)| name == required) {
@@ -3578,7 +3264,7 @@ kernel_test_in!("filesystem/devfs", smoke_devfs_reports_devtmpfs_name);
 /// no state; its `open_instance` hands out a pre-made distinct
 /// instance so the test can tell forwarding apart from fallback.
 struct TpmProxyStub {
-    opened: Option<Arc<dyn FileOps>>,
+    opened: Option<TcbArc<dyn FileOps>>,
 }
 
 impl FileOps for TpmProxyStub {
@@ -3599,7 +3285,7 @@ impl FileOps for TpmProxyStub {
             mtime_cycles: 0,
         }
     }
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         self.opened.clone()
     }
 }
@@ -3613,21 +3299,21 @@ impl FileOps for TpmProxyStub {
 fn smoke_dev_tpm_proxy_forwards_open_instance() -> TestResult {
     // tpm0 delegate WITH per-open state; tpmrm0 delegate WITHOUT
     // (the fallback case).
-    let opened0: Arc<dyn FileOps> = Arc::new(TpmProxyStub { opened: None });
-    let proto0: Arc<dyn FileOps> = Arc::new(TpmProxyStub {
+    let opened0: TcbArc<dyn FileOps> = TcbArc::new(TpmProxyStub { opened: None });
+    let proto0: TcbArc<dyn FileOps> = TcbArc::new(TpmProxyStub {
         opened: Some(opened0.clone()),
     });
-    let proto_rm: Arc<dyn FileOps> = Arc::new(TpmProxyStub { opened: None });
+    let proto_rm: TcbArc<dyn FileOps> = TcbArc::new(TpmProxyStub { opened: None });
     register_tpm(proto0, proto_rm.clone());
 
-    let dir = DevDir;
+    let dir = tree::root();
     let result = (|| -> Result<(), &'static str> {
         let node = dir.lookup("tpm0").ok_or("tpm0 lookup failed")?;
         let fd = node
             .open_instance_checked(false)
             .map_err(|_| "tpm0 open_instance_checked errored")?
             .ok_or("tpm0 proxy did not forward open_instance")?;
-        if !Arc::ptr_eq(&fd, &opened0) {
+        if !TcbArc::ptr_eq(&fd, &opened0) {
             return Err("tpm0 fd is not the delegate's per-open instance");
         }
         let rm = dir.lookup("tpmrm0").ok_or("tpmrm0 lookup failed")?;
@@ -3637,7 +3323,7 @@ fn smoke_dev_tpm_proxy_forwards_open_instance() -> TestResult {
             Ok(None) => rm.clone(),
             Err(_) => return Err("tpmrm0 open_instance_checked errored"),
         };
-        if !Arc::ptr_eq(&fd_rm, &proto_rm) {
+        if !TcbArc::ptr_eq(&fd_rm, &proto_rm) {
             return Err("tpmrm0 fd did not fall back to the delegate");
         }
         Ok(())
@@ -3655,7 +3341,7 @@ kernel_test_in!(
 
 /// Smoke: /dev/stdin resolves to /proc/self/fd/0.
 fn smoke_dev_stdin_target() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let node = match dir.lookup("stdin") {
         Some(n) => n,
         None => return TestResult::Fail("/dev/stdin lookup returned None"),
@@ -3680,7 +3366,7 @@ kernel_test_in!("filesystem/devfs", smoke_dev_stdin_target);
 
 /// Smoke: /dev/stdout resolves to /proc/self/fd/1.
 fn smoke_dev_stdout_target() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let node = match dir.lookup("stdout") {
         Some(n) => n,
         None => return TestResult::Fail("/dev/stdout lookup returned None"),
@@ -3702,7 +3388,7 @@ kernel_test_in!("filesystem/devfs", smoke_dev_stdout_target);
 
 /// Smoke: /dev/stderr resolves to /proc/self/fd/2.
 fn smoke_dev_stderr_target() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let node = match dir.lookup("stderr") {
         Some(n) => n,
         None => return TestResult::Fail("/dev/stderr lookup returned None"),
@@ -3724,7 +3410,7 @@ kernel_test_in!("filesystem/devfs", smoke_dev_stderr_target);
 
 /// Smoke: /dev/fd stat().size == len("/proc/self/fd") = 13.
 fn smoke_dev_fd_stat_size() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let node = match dir.lookup("fd") {
         Some(n) => n,
         None => return TestResult::Fail("/dev/fd lookup returned None"),
@@ -3741,7 +3427,7 @@ kernel_test_in!("filesystem/devfs", smoke_dev_fd_stat_size);
 
 /// Smoke: iter() lists fd/stdin/stdout/stderr as Symlink entries.
 fn smoke_dev_dir_iter_contains_symlinks() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     let mut found_fd = false;
     let mut found_stdin = false;
     let mut found_stdout = false;
@@ -3853,13 +3539,13 @@ kernel_test_in!("filesystem/devfs", smoke_dev_kmsg_empty_read_would_block);
 ///     directory
 /// ```
 ///
-/// The two steps exercise DIFFERENT DirOps impls — `DevDir::mkdir` for the
-/// directory, then `DynamicDirectory::symlink` for the entry inside it — which
+/// The two steps exercise DIFFERENT directories — a `mkdir` in the root,
+/// then a `symlink` for the entry inside the new directory — which
 /// is exactly the seam where "the root supports it" stops implying "the child
 /// does". Asserting only the mkdir, or only a symlink at the /dev root, would
 /// miss the case udev actually performs.
 fn smoke_dev_mkdir_then_symlink_inside_like_udev() -> TestResult {
-    let dir = DevDir;
+    let dir = tree::root();
     // Unique name so repeated runs in one kernel image don't collide.
     let sub = "narf-test-char";
     let _ = poll_once_devfs(dir.rmdir(sub));
@@ -3939,7 +3625,7 @@ fn smoke_dev_fb0_preserves_mapping_attributes() -> TestResult {
             })
         }
     }
-    let prior = FB0_NODE.lock().replace(Arc::new(TypedFramebuffer));
+    let prior = FB0_NODE.lock().replace(TcbArc::new(TypedFramebuffer));
     let backing = DevFb0Proxy.mmap_backing(4096, 4096);
     let rejected = DevFb0Proxy.mmap_backing(0, 4096);
     *FB0_NODE.lock() = prior;

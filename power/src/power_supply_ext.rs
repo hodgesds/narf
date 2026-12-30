@@ -25,7 +25,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use narf_filesystem::sysfs::{
@@ -34,6 +33,8 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::{FsError, UeventAction};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 // ── Properties and their text values ──────────────────────────────────
@@ -266,8 +267,8 @@ pub trait PowerSupplyExt: Send + Sync {
 struct Supply {
     name: TcbString,
     path: TcbString,
-    kobj: Weak<Kobject>,
-    exts: TcbVec<Arc<dyn PowerSupplyExt>>,
+    kobj: TcbWeak<Kobject>,
+    exts: TcbVec<TcbArc<dyn PowerSupplyExt>>,
 }
 
 static SUPPLIES: IrqSafeSpinLock<TcbVec<Supply>> = IrqSafeSpinLock::new(TcbVec::new());
@@ -280,7 +281,7 @@ pub struct PublishedBattery {
     /// The battery's ACPI namespace path.
     pub path: String,
     /// `/sys/class/power_supply/<name>`.
-    pub kobj: Arc<Kobject>,
+    pub kobj: TcbArc<Kobject>,
 }
 
 impl core::fmt::Debug for PublishedBattery {
@@ -308,13 +309,13 @@ static LISTENERS: IrqSafeSpinLock<TcbVec<BatteryListener>> = IrqSafeSpinLock::ne
 /// The ACPI battery driver published `name` (`sysfs_add_battery` then
 /// `battery_hook_add_battery`): record it, create its `extensions`
 /// group, and tell the hook registry.
-pub fn battery_published(name: &str, path: &str, kobj: &Arc<Kobject>) {
+pub fn battery_published(name: &str, path: &str, kobj: &TcbArc<Kobject>) {
     // `power_supply_extension_group`: present on every supply.
     let _ = get_or_create_child(kobj, "extensions");
     SUPPLIES.lock().push(Supply {
         name: TcbString::copy_from_str(name),
         path: TcbString::copy_from_str(path),
-        kobj: Arc::downgrade(kobj),
+        kobj: TcbArc::downgrade(kobj),
         exts: TcbVec::new(),
     });
     let battery = PublishedBattery {
@@ -381,10 +382,11 @@ pub fn eio() -> FsError {
 /// same name or one providing any of the same properties is already
 /// registered on `supply`; EINVAL without properties; ENODEV for an
 /// unknown supply.
-pub fn register_extension(supply: &str, ext: Arc<dyn PowerSupplyExt>) -> Result<(), FsError> {
+pub fn register_extension(supply: &str, ext: TcbArc<dyn PowerSupplyExt>) -> Result<(), FsError> {
     if ext.properties().is_empty() {
         return Err(FsError::InvalidData);
     }
+    narf_memory::debug_assert_shared(&*ext);
     let kobj = {
         let mut supplies = SUPPLIES.lock();
         let s = supplies
@@ -462,7 +464,7 @@ pub fn store_property(
     ext.set_property(supply, prop, value)
 }
 
-fn add_property_attr(kobj: &Kobject, supply: &str, ext: &Arc<dyn PowerSupplyExt>, prop: Prop) {
+fn add_property_attr(kobj: &Kobject, supply: &str, ext: &TcbArc<dyn PowerSupplyExt>, prop: Prop) {
     // Mode 0444, plus 0200 when writeable (`power_supply_attr_is_visible`).
     if ext.property_is_writeable(supply, prop) {
         let store_ext = ext.clone();
@@ -483,7 +485,7 @@ fn add_property_attr(kobj: &Kobject, supply: &str, ext: &Arc<dyn PowerSupplyExt>
 /// with `uevent = true`: an enum is its bare label, unescaped; a property
 /// whose read fails is left out).
 pub fn uevent_lines(supply: &str) -> String {
-    let exts: Vec<Arc<dyn PowerSupplyExt>> = SUPPLIES
+    let exts: Vec<TcbArc<dyn PowerSupplyExt>> = SUPPLIES
         .lock()
         .iter()
         .find(|s| s.name.as_str() == supply)

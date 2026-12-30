@@ -656,6 +656,43 @@ kernel_test_in!(
 
 // ── mtd_device_parse_register + mtdram ─────────────────────────────
 
+/// A flash that its driver registers from its own domain, with partitions, is
+/// read and taken away by system calls.
+fn smoke_mtd_device_of_a_driver() -> TestResult {
+    use narf_filesystem::ioctl_domain::enter_instance;
+    use narf_lib::id::DomainId;
+    let _g = RegistryGuard::new();
+    let made = {
+        let _driver = enter_instance(DomainId::DRIVER_3);
+        mtdram::new_device("dom", 1 << 20, 64 * 1024).and_then(|ram| {
+            let data = ParserData {
+                of_node: None,
+                mtdparts: Some("dom:512k(first),-(rest)"),
+            };
+            let parts = partitions::device_parse_register(&ram, None, &data, &[])?;
+            Ok((ram, parts.len()))
+        })
+    };
+    let _task = enter_instance(DomainId::USERSPACE_K);
+    let Ok((ram, 2)) = made else {
+        return TestResult::Fail("the driver's flash did not get its partitions");
+    };
+    let Some(first) = registry::get_by_name("first") else {
+        return TestResult::Fail("the partition is not there");
+    };
+    if !narf_memory::is_shared(&*first) || !narf_memory::is_shared(first.name()) {
+        return TestResult::Fail("a partition is the driver's own memory");
+    }
+    let mut b = [0u8; 2];
+    kt_assert_eq!(first.write(0, &[0x12, 0x34]), Ok(2));
+    kt_assert!(first.read(0, &mut b).is_ok());
+    kt_assert_eq!(b, [0x12, 0x34]);
+    drop(first);
+    kt_assert_eq!(partitions::device_unregister(&ram), Ok(()));
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/mtd", smoke_mtd_device_of_a_driver);
+
 fn smoke_mtd_device_parse_register_order_and_mtdram() -> TestResult {
     let _g = RegistryGuard::new();
     let blob = flash_blob(Some("fixed-partitions"));
@@ -936,11 +973,13 @@ impl UserMem {
 
 impl IoctlContext for UserMem {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let r = self.range(address, destination.len())?;
         destination.copy_from_slice(&self.mem.lock()[r]);
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let r = self.range(address, source.len())?;
         self.mem.lock()[r].copy_from_slice(source);
         Ok(())

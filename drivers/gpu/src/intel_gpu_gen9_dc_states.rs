@@ -171,6 +171,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::SharedRegistryLock;
 
@@ -2059,9 +2060,9 @@ pub(crate) fn install(
         arming: AtomicBool::new(false),
     }));
     drop(slot);
-    narf_power::system_pm::register_async_system_pm(PM_NAME, Arc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm(PM_NAME, TcbArc::new(SystemPm));
     // The late step (DC9) runs in the device-PM fan-out, interrupts gated.
-    narf_power::device_pm::register_device_pm_ops(PM_NAME, Arc::new(SystemPm));
+    narf_power::device_pm::register_device_pm_ops(PM_NAME, TcbArc::new(SystemPm));
 }
 
 /// End of probe (`intel_display_power_enable` dropping the init
@@ -2108,6 +2109,9 @@ const PM_NAME: &str = "intel-gen9-dc";
 struct SystemPm;
 
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
         Box::pin(async {
             suspend_begin().map_err(|_| narf_power::device_pm::DeviceSuspendError::DriverError)
@@ -2122,6 +2126,9 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
 }
 
 impl narf_power::device_pm::DevicePmOps for SystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     /// `intel_display_power_suspend_late`: the DC9 attempt, where device and
     /// CPU interrupts are gated. A refusal leaves DC0 and the suspend
     /// proceeds.

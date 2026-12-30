@@ -21,7 +21,8 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_block::knobs::{DeviceLimits, Feature, KnobError, QueueKnobs, Scheduler};
 use narf_block::mq_deadline::Tunable;
@@ -30,13 +31,14 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     get_or_create_child, kobject_add_attr, kobject_add_writable_attr, kstrtoull10, Kobject,
+    SettleRemovals,
 };
 use crate::FsError;
 
 /// Linux `DISK_MAX_PARTS` (include/linux/blkdev.h).
 const DISK_MAX_PARTS: u32 = 256;
 
-fn limits_of(dev: &Weak<dyn BlockDeviceSync>) -> Option<DeviceLimits> {
+fn limits_of(dev: &TcbWeak<dyn BlockDeviceSync>) -> Option<DeviceLimits> {
     dev.upgrade().map(|dev| DeviceLimits::read(&*dev))
 }
 
@@ -61,7 +63,7 @@ fn knob_err(e: KnobError) -> FsError {
 fn limit_attr(
     kobj: &Kobject,
     name: &'static str,
-    dev: &Weak<dyn BlockDeviceSync>,
+    dev: &TcbWeak<dyn BlockDeviceSync>,
     show: impl Fn(&DeviceLimits) -> String + Send + Sync + 'static,
 ) {
     let dev = dev.clone();
@@ -72,7 +74,7 @@ fn limit_attr(
 
 /// The disk's knobs with its limits re-read; `None` once the device is
 /// gone.
-fn live(dev: &Weak<dyn BlockDeviceSync>, knobs: &Arc<QueueKnobs>) -> Option<Arc<QueueKnobs>> {
+fn live(dev: &TcbWeak<dyn BlockDeviceSync>, knobs: &Arc<QueueKnobs>) -> Option<Arc<QueueKnobs>> {
     let dev = dev.upgrade()?;
     knobs.refresh(&*dev);
     Some(knobs.clone())
@@ -82,7 +84,7 @@ fn live(dev: &Weak<dyn BlockDeviceSync>, knobs: &Arc<QueueKnobs>) -> Option<Arc<
 fn knob_attr(
     kobj: &Kobject,
     name: &'static str,
-    dev: &Weak<dyn BlockDeviceSync>,
+    dev: &TcbWeak<dyn BlockDeviceSync>,
     knobs: &Arc<QueueKnobs>,
     show: impl Fn(&QueueKnobs) -> String + Send + Sync + 'static,
     store: impl Fn(&QueueKnobs, &[u8]) -> Result<(), FsError> + Send + Sync + 'static,
@@ -104,7 +106,7 @@ fn knob_attr(
 fn feature_attr(
     kobj: &Kobject,
     name: &'static str,
-    dev: &Weak<dyn BlockDeviceSync>,
+    dev: &TcbWeak<dyn BlockDeviceSync>,
     knobs: &Arc<QueueKnobs>,
     flag: Feature,
 ) {
@@ -124,11 +126,11 @@ fn feature_attr(
 
 /// `queue/scheduler`: `elv_iosched_show` / `elv_iosched_store`.
 fn add_scheduler_attr(
-    queue: &Arc<Kobject>,
-    dev: &Weak<dyn BlockDeviceSync>,
+    queue: &TcbArc<Kobject>,
+    dev: &TcbWeak<dyn BlockDeviceSync>,
     knobs: &Arc<QueueKnobs>,
 ) {
-    let dir = Arc::downgrade(queue);
+    let dir = TcbArc::downgrade(queue);
     let (iosched_dev, iosched_knobs) = (dev.clone(), knobs.clone());
     knob_attr(
         queue,
@@ -172,9 +174,14 @@ fn add_scheduler_attr(
 
 /// `queue/iosched/` (`elv_register_queue`): the settings of the disk's
 /// scheduler, while it has one.
-fn update_iosched(queue: &Arc<Kobject>, dev: &Weak<dyn BlockDeviceSync>, knobs: &Arc<QueueKnobs>) {
+fn update_iosched(
+    queue: &TcbArc<Kobject>,
+    dev: &TcbWeak<dyn BlockDeviceSync>,
+    knobs: &Arc<QueueKnobs>,
+) {
     /// Of two stores at once, the later one here sees both choices made.
     static UPDATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+    let _settle = SettleRemovals::after_unlock();
     let _guard = UPDATE.lock();
     if knobs.scheduler() != Some(Scheduler::MqDeadline) {
         queue.remove_child("iosched");
@@ -201,9 +208,9 @@ fn update_iosched(queue: &Arc<Kobject>, dev: &Weak<dyn BlockDeviceSync>, knobs: 
 }
 
 /// Populate a whole disk's `queue/` directory (`blk_register_queue`).
-fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
+fn add_queue_attrs(queue: &TcbArc<Kobject>, entry: &RegisteredBlockDevice) {
     let knobs = &entry.knobs;
-    let dev: Weak<dyn BlockDeviceSync> = Arc::downgrade(&entry.dev);
+    let dev: TcbWeak<dyn BlockDeviceSync> = TcbArc::downgrade(&entry.dev);
 
     add_scheduler_attr(queue, &dev, knobs);
     let logical = dev.clone();
@@ -393,7 +400,7 @@ fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
 /// with an inline encryption profile, its attributes and `modes/` files
 /// as visible for the profile's capabilities, which are fixed for the
 /// disk's lifetime.
-fn add_crypto_attrs(queue: &Arc<Kobject>, dev: &dyn BlockDeviceSync) {
+fn add_crypto_attrs(queue: &TcbArc<Kobject>, dev: &dyn BlockDeviceSync) {
     let Some(profile) = dev.crypto_profile() else {
         return;
     };
@@ -435,8 +442,8 @@ fn add_inflight(kobj: &Kobject, entry: &RegisteredBlockDevice) {
 }
 
 /// The gendisk attributes of a whole disk (`disk_attrs`, `disk_events_attrs`).
-pub(super) fn add_disk_attrs(kobj: &Arc<Kobject>, entry: &RegisteredBlockDevice, no_part: bool) {
-    let dev: Weak<dyn BlockDeviceSync> = Arc::downgrade(&entry.dev);
+pub(super) fn add_disk_attrs(kobj: &TcbArc<Kobject>, entry: &RegisteredBlockDevice, no_part: bool) {
+    let dev: TcbWeak<dyn BlockDeviceSync> = TcbArc::downgrade(&entry.dev);
     add_inflight(kobj, entry);
     // `bdev_alignment_offset(disk->part0)` / `bdev_discard_alignment`:
     // the whole disk's own offsets (a device stacked on a window carries
@@ -488,8 +495,8 @@ pub(super) fn add_disk_attrs(kobj: &Arc<Kobject>, entry: &RegisteredBlockDevice,
 
 /// The attributes of a partition (`part_attrs`): its start and its
 /// alignment relative to the disk's physical blocks and discard granules.
-pub(super) fn add_partition_attrs(kobj: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
-    let dev: Weak<dyn BlockDeviceSync> = Arc::downgrade(&entry.dev);
+pub(super) fn add_partition_attrs(kobj: &TcbArc<Kobject>, entry: &RegisteredBlockDevice) {
+    let dev: TcbWeak<dyn BlockDeviceSync> = TcbArc::downgrade(&entry.dev);
     add_inflight(kobj, entry);
     limit_attr(kobj, "start", &dev, |l| line(l.topo.start_sector));
     limit_attr(kobj, "alignment_offset", &dev, |l| {
@@ -548,12 +555,12 @@ fn smoke_sysfs_block_queue_limits_and_knobs() -> narf_kernel_test::TestResult {
     // The guard offers discard only where writes are allowed.
     use narf_block::disk_policy::{DiskPolicy, __set_policy_for_test};
     __set_policy_for_test(Some(DiskPolicy::All));
-    let disk: Arc<dyn BlockDeviceSync> = Arc::new(TopoDisk);
+    let disk: TcbArc<dyn BlockDeviceSync> = TcbArc::new(TopoDisk);
     narf_block::registry::register_block_device("smoke-topo0", disk.clone());
     narf_block::registry::register_partition_device(
         "smoke-topo0p1",
         "smoke-topo0",
-        Arc::new(narf_block::partition::PartitionBlockDevice::new(
+        TcbArc::new(narf_block::partition::PartitionBlockDevice::new(
             disk, 2047, 4096,
         )),
         None,
@@ -725,8 +732,8 @@ fn smoke_sysfs_block_queue_crypto() -> narf_kernel_test::TestResult {
     let snap = narf_block::registry::__snapshot_for_test();
     narf_block::registry::__reset_for_test();
     let profile = CryptoProfile::new(engine, caps.num_slots, caps.caps);
-    narf_block::registry::register_block_device("smoke-ice0", Arc::new(CryptoDisk(profile)));
-    narf_block::registry::register_block_device("smoke-plain0", Arc::new(TopoDisk));
+    narf_block::registry::register_block_device("smoke-ice0", TcbArc::new(CryptoDisk(profile)));
+    narf_block::registry::register_block_device("smoke-plain0", TcbArc::new(TopoDisk));
     super::refresh_block_devices();
     let result = (|| -> Result<(), &'static str> {
         let virt = super::get_root()

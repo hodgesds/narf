@@ -33,8 +33,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{build_ext4_extent_image_sized, poll_once, put_u32};
 use crate::volume::Ext2Volume;
+use narf_lib::tcb_arena::TcbArc;
 
-type Volume = Arc<Ext2Volume<RamBlockDevice>>;
+type Volume = TcbArc<Ext2Volume<RamBlockDevice>>;
 
 const ADD_KEY: u32 = 0xc050_6617;
 const REMOVE_KEY: u32 = 0xc040_6618;
@@ -122,6 +123,7 @@ impl Cx {
 
 impl IoctlContext for Cx {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let off = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let m = self.0.lock();
         let src = m
@@ -131,6 +133,7 @@ impl IoctlContext for Cx {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let off = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let mut m = self.0.lock();
         let dst = m
@@ -200,16 +203,16 @@ fn mount(device: Arc<RamBlockDevice>) -> Result<Volume, &'static str> {
 }
 
 fn dir<B: BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
-    parent: &Arc<dyn DirOps>,
+    volume: &TcbArc<Ext2Volume<B>>,
+    parent: &TcbArc<dyn DirOps>,
     name: &str,
-) -> Option<Arc<dyn DirOps>> {
+) -> Option<TcbArc<dyn DirOps>> {
     let _ = volume;
     poll_once(parent.lookup_dir_async(name))?.ok()
 }
 
 fn ino_of<B: BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     dir_ino: u32,
     disk_name: &[u8],
 ) -> Option<u32> {
@@ -219,7 +222,7 @@ fn ino_of<B: BlockDevice + 'static>(
 }
 
 fn set_context<B: BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     ino: u32,
     ctx: &[u8],
 ) -> bool {
@@ -236,7 +239,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn names(dir: &Arc<dyn DirOps>) -> Vec<alloc::string::String> {
+fn names(dir: &TcbArc<dyn DirOps>) -> Vec<alloc::string::String> {
     poll_once(dir.readdir_async(0, 64))
         .and_then(Result::ok)
         .map(|v| v.into_iter().map(|e| e.name).collect())
@@ -247,7 +250,7 @@ fn names(dir: &Arc<dyn DirOps>) -> Vec<alloc::string::String> {
 /// `hello.txt` (file nonce fixed, one block of the plaintext), and
 /// `/plain/p` unencrypted. Returns `/enc`'s inode number.
 fn populate<B: BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     cx: &Cx,
 ) -> Result<u32, &'static str> {
     let root = volume.root();
@@ -623,7 +626,7 @@ kernel_test_in!(
 fn mount_inline<B: BlockDevice + 'static>(
     device: Arc<B>,
     inlinecrypt: bool,
-) -> Result<Arc<Ext2Volume<B>>, &'static str> {
+) -> Result<TcbArc<Ext2Volume<B>>, &'static str> {
     let policy = crate::mount_opts::PolicyOptions {
         inlinecrypt,
         ..Default::default()
@@ -656,7 +659,7 @@ fn reference_block(disk: &[u8]) -> Result<(), &'static str> {
 
 /// Unlock a fresh mount and read `hello.txt` back.
 fn read_back<B: BlockDevice + 'static>(
-    volume: &Arc<Ext2Volume<B>>,
+    volume: &TcbArc<Ext2Volume<B>>,
     cx: &Cx,
 ) -> Result<(), &'static str> {
     let root = volume.root();
@@ -790,7 +793,7 @@ fn smoke_ext4_fscrypt_hw_wrapped_key() -> TestResult {
         if id == KEY_IDENTIFIER {
             return Err("the wrapped key's identifier is the raw key's");
         }
-        let mkdir = |name: &str, ctx: &[u8]| -> Result<Arc<dyn DirOps>, &'static str> {
+        let mkdir = |name: &str, ctx: &[u8]| -> Result<TcbArc<dyn DirOps>, &'static str> {
             poll_once(root.mkdir(name))
                 .and_then(Result::ok)
                 .ok_or("mkdir failed")?;

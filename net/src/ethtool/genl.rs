@@ -1616,7 +1616,7 @@ mod notify_tests {
         let name = crate::iface::register(NAME, [2, 0x45, 0x4e, 0, 0, 1], send);
         crate::iface::set_device_control(
             &name,
-            alloc::sync::Arc::new(Nic(IrqSafeSpinLock::new((256, 256, 0)))),
+            narf_lib::tcb_arena::TcbArc::new(Nic(IrqSafeSpinLock::new((256, 256, 0)))),
         );
         take();
         CAPTURE.store(true, Ordering::Release);
@@ -1687,7 +1687,6 @@ mod notify_tests {
 #[cfg(any(test, feature = "kernel-test"))]
 mod push_tests {
     use super::*;
-    use alloc::sync::Arc;
     use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
@@ -1753,7 +1752,7 @@ mod push_tests {
     /// `ethnl_set_rings` with the transmit push attributes, and
     /// `use_adaptive_rx_coalesce` by ioctl and netlink.
     fn smoke_ethtool_push_and_adaptive() -> TestResult {
-        let dev = Arc::new(Nic(IrqSafeSpinLock::new(State {
+        let dev = narf_lib::tcb_arena::TcbArc::new(Nic(IrqSafeSpinLock::new(State {
             ring: nic::RingParam {
                 rx_pending: 512,
                 tx_pending: 512,

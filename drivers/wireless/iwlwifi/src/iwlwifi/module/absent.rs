@@ -16,7 +16,6 @@
 //! fences, power servicing, RX epoch selection) the module answers exactly
 //! what the built-in answers with no such role installed.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_wireless::reg::RegulatoryDomain;
@@ -24,6 +23,10 @@ use narf_wireless::reg::RegulatoryDomain;
 use super::super::native_band::Channel;
 use super::super::runtime::Hardware;
 use super::kernel::narf_net::native_emission::Lifetime;
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
+#[cfg(feature = "builtin")]
+use narf_lib::tcb_arena::TcbArc;
 
 /// No value: the role does not exist in the module build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +205,7 @@ impl Hardware {
         &mut self,
         plan: p2p_client::Plan,
         role: Lifetime,
-    ) -> Result<Arc<p2p_client::Native>, &'static str> {
+    ) -> Result<TcbArc<p2p_client::Native>, &'static str> {
         let _ = plan;
         match role {}
     }
@@ -223,7 +226,7 @@ impl Hardware {
         Err("further MLD links are built-in only")
     }
     /// No P2P client owner is installed.
-    pub(in crate::iwlwifi) fn p2p_client_native(&self) -> Option<Arc<p2p_client::Native>> {
+    pub(in crate::iwlwifi) fn p2p_client_native(&self) -> Option<TcbArc<p2p_client::Native>> {
         None
     }
     /// No P2P client receive filter awaits a native receipt.

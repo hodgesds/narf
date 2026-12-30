@@ -6,6 +6,7 @@
 //! RFH allocations. Only firmware execution/radio remain fixture supplied.
 use super::*;
 use narf_capabilities::{Cap, Invoke};
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{
     build_replies_with_endpoint, DeferredReplySink, ReplyOptions, RequestContext,
 };
@@ -291,11 +292,11 @@ impl Control {
             ifindex,
         })
     }
-    fn device(&self) -> &Arc<Device> {
+    fn device(&self) -> &TcbArc<Device> {
         self.fixture.as_ref().unwrap().device()
     }
     fn authority(&self) -> R<RadioControlAuthority> {
-        let iface: Arc<dyn WirelessNetIface> = self.device().clone();
+        let iface: TcbArc<dyn WirelessNetIface> = self.device().clone();
         RadioControlAuthority::bind(
             self.admin.clone(),
             &iface,
@@ -796,7 +797,7 @@ fn smoke_sc_scheduled_cache_callback_is_linearized_with_native_uid_retirement() 
     check(|| {
         let control = Control::new(configured(false))?;
         control.start()?;
-        let weak = Arc::downgrade(control.device());
+        let weak = TcbArc::downgrade(control.device());
         let audit = Arc::new(super::super::super::scheduled_epoch::Audit::new(
             control.device().scan_generation.clone(),
             move || weak.upgrade().is_some_and(|d| d.state.try_lock().is_some()),
@@ -921,7 +922,7 @@ fn smoke_sc_scheduled_forced_transport_stop_retires_held_passive_publication() -
                 .is_err(),
             "forced transport stop left old private scan epoch current",
         )?;
-        let weak = Arc::downgrade(control.device());
+        let weak = TcbArc::downgrade(control.device());
         let audit = Arc::new(super::super::super::scheduled_epoch::Audit::new(
             control.device().scan_generation.clone(),
             move || weak.upgrade().is_some_and(|d| d.state.try_lock().is_some()),

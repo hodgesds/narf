@@ -24,6 +24,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -41,17 +42,17 @@ fn lookup_coh_as() -> Option<Arc<AddressSpace>> {
 struct Fixture {
     /// The first open, read directly: the filesystem's own answer, with no
     /// file-cache overlay.
-    ops1: Arc<dyn FileOps>,
+    ops1: TcbArc<dyn FileOps>,
     aspace: Arc<AddressSpace>,
     fd1: u64,
     fd2: u64,
 }
 
-fn install_fd(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_fd(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
-            ops: Arc::clone(ops),
+            ops: TcbArc::clone(ops),
             offset: 0,
             flags: 0,
             status_flags: O_RDWR,
@@ -71,7 +72,7 @@ fn with_btrfs(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *COH_AS.lock() = Some(Arc::clone(&aspace));
+        drop(COH_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_coh_as);
         let result = (|| {
             // The free-space-tree fixture: the allocator the soak's root
@@ -94,11 +95,11 @@ fn with_btrfs(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
                 aspace,
                 fd1,
                 fd2,
-                ops1: Arc::clone(&ops1),
+                ops1: TcbArc::clone(&ops1),
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *COH_AS.lock() = None;
+        drop(COH_AS.replace(None));
         result
     })
 }
@@ -426,7 +427,8 @@ fn smoke_btrfs_pwrite_then_map_store_then_pread() -> TestResult {
             pread(fd, &mut buf, m_from)?;
             if let Some(at) = buf.iter().position(|b| *b != 0xaf) {
                 let verdict = diagnose(fx, 0, &model, m_from + at as u64, buf[at]);
-                if let Some(detail) = INTEG_VERDICT.lock().take() {
+                let detail = INTEG_VERDICT.lock().take();
+                if let Some(detail) = detail {
                     use core::fmt::Write as _;
                     let _ = writeln!(narf_console::Writer, "INTEG-CASE2 fd {fd}: {detail}");
                 }
@@ -830,7 +832,8 @@ fn smoke_btrfs_integrity_replay() -> TestResult {
         }
         Ok(())
     });
-    if let Some(verdict) = INTEG_VERDICT.lock().take() {
+    let verdict = INTEG_VERDICT.lock().take();
+    if let Some(verdict) = verdict {
         use core::fmt::Write as _;
         let _ = writeln!(narf_console::Writer, "INTEG-REPLAY {verdict}");
     }
@@ -1021,7 +1024,7 @@ fn killed_reader(device: &Arc<HangDevice>) -> Result<(), &'static str> {
     const LEN: usize = 64 * 1024;
     let want: alloc::vec::Vec<u8> = (0..LEN).map(|i| (i % 253) as u8).collect();
     type Volume = narf_drivers_fs_btrfs::volume::BtrfsVolume<HangDevice>;
-    let mount = || -> Result<Arc<Volume>, &'static str> {
+    let mount = || -> Result<TcbArc<Volume>, &'static str> {
         crate::handlers::poll_io_to_completion(Volume::mount(
             device.clone(),
             narf_lib::id::DomainId::DRIVER_0,

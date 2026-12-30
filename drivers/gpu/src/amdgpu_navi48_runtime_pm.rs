@@ -25,6 +25,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::FsError;
 use narf_lib::sync::SharedRegistryLock;
@@ -232,7 +233,7 @@ pub(crate) struct Navi48Pm {
     runpm: i32,
     mode: Mode,
     backend: Box<dyn Backend>,
-    device: SharedRegistryLock<Option<alloc::sync::Weak<RuntimePmDevice>>>,
+    device: SharedRegistryLock<Option<narf_lib::tcb_arena::TcbWeak<RuntimePmDevice>>>,
 }
 impl core::fmt::Debug for Navi48Pm {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -243,22 +244,22 @@ impl core::fmt::Debug for Navi48Pm {
     }
 }
 impl Navi48Pm {
-    pub(crate) fn new(runpm: i32, mode: Mode, backend: Box<dyn Backend>) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(runpm: i32, mode: Mode, backend: Box<dyn Backend>) -> TcbArc<Self> {
+        TcbArc::new(Self {
             runpm,
             mode,
             backend,
             device: SharedRegistryLock::new(None),
         })
     }
-    pub(crate) fn attach(&self, device: &Arc<RuntimePmDevice>) {
-        *self.device.lock() = Some(Arc::downgrade(device));
+    pub(crate) fn attach(&self, device: &TcbArc<RuntimePmDevice>) {
+        *self.device.lock() = Some(TcbArc::downgrade(device));
     }
-    fn device(&self) -> Option<Arc<RuntimePmDevice>> {
+    fn device(&self) -> Option<TcbArc<RuntimePmDevice>> {
         self.device
             .lock()
             .as_ref()
-            .and_then(alloc::sync::Weak::upgrade)
+            .and_then(narf_lib::tcb_arena::TcbWeak::upgrade)
     }
     /// amdgpu_pmops_runtime_checks: RUNPM_NONE refuses;
     /// `amdgpu_runtime_idle_check_display` against the published outputs;
@@ -275,6 +276,9 @@ impl Navi48Pm {
     }
 }
 impl RuntimePmOps for Navi48Pm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     /// amdgpu_pmops_runtime_idle: checks, then pm_runtime_autosuspend.
     fn runtime_idle(&self) -> RpmFuture<'_> {
         Box::pin(async {
@@ -332,7 +336,7 @@ impl RuntimePmOps for Navi48Pm {
 
 #[derive(Debug)]
 struct Registered {
-    device: Arc<RuntimePmDevice>,
+    device: TcbArc<RuntimePmDevice>,
     card: Option<u32>,
     mode: Mode,
 }
@@ -342,7 +346,7 @@ fn registered() -> Option<Arc<Registered>> {
     REGISTERED.lock().clone()
 }
 /// The runtime-PM device, once registered.
-pub fn device() -> Option<Arc<RuntimePmDevice>> {
+pub fn device() -> Option<TcbArc<RuntimePmDevice>> {
     registered().map(|r| r.device.clone())
 }
 /// The selected `AMDGPU_RUNPM_*` mode (None before registration).
@@ -373,7 +377,7 @@ pub fn apply_display_refs(delta: DisplayDelta) {
         apply_refs(&device, delta);
     }
 }
-pub(crate) fn apply_refs(device: &Arc<RuntimePmDevice>, delta: DisplayDelta) {
+pub(crate) fn apply_refs(device: &TcbArc<RuntimePmDevice>, delta: DisplayDelta) {
     for _ in 0..delta.get {
         device.get_noresume();
     }
@@ -392,7 +396,7 @@ pub(crate) fn apply_refs(device: &Arc<RuntimePmDevice>, delta: DisplayDelta) {
 /// VRAM and one per lit CRTC, then `use_autosuspend`, a 5000 ms delay,
 /// `pm_runtime_allow` and `pm_runtime_put_autosuspend` (dropping the probe
 /// reference).
-pub(crate) async fn configure(device: &Arc<RuntimePmDevice>, console_on_gpu: bool) {
+pub(crate) async fn configure(device: &TcbArc<RuntimePmDevice>, console_on_gpu: bool) {
     if console_on_gpu {
         // fbcon keeps its display lit, so Linux's runtime-idle check never
         // passes: hold the device active for the console's lifetime.
@@ -444,7 +448,8 @@ pub async unsafe fn register(runpm: i32, console_on_gpu: bool) -> Option<Mode> {
         return Some(mode);
     }
     let ops = Navi48Pm::new(runpm, mode, Box::new(Hardware { pci, authority }));
-    let env: Arc<dyn RpmEnv> = Arc::new(SchedulerEnv);
+    let env: narf_lib::tcb_arena::TcbArc<dyn RpmEnv> =
+        narf_lib::tcb_arena::TcbArc::new(SchedulerEnv);
     let node = narf_power::runtime_pm_pci::register_pci_device(
         "amdgpu-navi48",
         authority,

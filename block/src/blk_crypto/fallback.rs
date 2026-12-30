@@ -20,8 +20,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_crypto::api::{self, Dir, SkcipherTfm};
+use narf_lib::sync::{shared_arc, with_shared_alloc};
 
 use super::{dun_increment, dun_to_iv, BioCryptContext, BlkCryptoKey, CryptoMode, KeyType};
+use crate::encrypted::KeysScope;
 use crate::{BlockCompletion, BlockDevice, BlockError, BlockOp, BlockRequest};
 
 /// Whether the crypto API has `mode`'s algorithm
@@ -30,9 +32,36 @@ pub(super) fn mode_available(mode: CryptoMode) -> bool {
     api::alloc_skcipher(mode.info().cipher_str).is_ok()
 }
 
+/// A transform keyed in KEYS. What it holds of the key is KEYS memory, so it
+/// is used, wiped and freed there, whoever submits and whoever is the last to
+/// let go of the key.
+pub(super) struct KeyedTfm(Option<SkcipherTfm>);
+
+impl KeyedTfm {
+    fn crypt_units(
+        &self,
+        ivs: &[u8],
+        unit: usize,
+        data: &mut [u8],
+        dir: Dir,
+    ) -> Result<(), BlockError> {
+        let tfm = self.0.as_ref().ok_or(BlockError::IOError)?;
+        let _keys = KeysScope::enter();
+        tfm.crypt_units_sync(ivs, unit, data, dir)
+            .map_err(|_| BlockError::IOError)
+    }
+}
+
+impl Drop for KeyedTfm {
+    fn drop(&mut self) {
+        let _keys = KeysScope::enter();
+        self.0 = None;
+    }
+}
+
 /// The fallback's transform for `key`, keyed on first use (the fallback's
 /// keyslot programming).
-fn tfm(key: &BlkCryptoKey) -> Result<Arc<SkcipherTfm>, BlockError> {
+fn tfm(key: &BlkCryptoKey) -> Result<Arc<KeyedTfm>, BlockError> {
     if key.config().key_type != KeyType::Raw {
         return Err(BlockError::IOError);
     }
@@ -41,8 +70,9 @@ fn tfm(key: &BlkCryptoKey) -> Result<Arc<SkcipherTfm>, BlockError> {
     }
     let mut tfm = api::alloc_skcipher(key.config().mode.info().cipher_str)
         .map_err(|_| BlockError::IOError)?;
-    tfm.setkey(key.bytes()).map_err(|_| BlockError::IOError)?;
-    let tfm = Arc::new(tfm);
+    let keyed = key.with_bytes(|bytes| tfm.setkey(bytes));
+    let tfm = shared_arc(KeyedTfm(Some(tfm)));
+    keyed.map_err(|_| BlockError::IOError)?;
     Ok(key
         .fallback_tfm
         .lock()
@@ -55,7 +85,8 @@ pub(super) fn evict_key(key: &BlkCryptoKey) {
     key.fallback_tfm.lock().take();
 }
 
-/// En/decrypt `data` (whole data units of `crypt`'s key) in place.
+/// En/decrypt `data` (whole data units of `crypt`'s key) in place. `data` is
+/// pages of a request, which every domain reaches.
 pub(super) fn crypt_in_place(
     crypt: &BioCryptContext,
     data: &mut [u8],
@@ -65,14 +96,14 @@ pub(super) fn crypt_in_place(
     let unit = crypt.key.config().data_unit_size as usize;
     let ivsize = crypt.key.config().mode.info().ivsize;
     let units = data.len() / unit;
-    let mut ivs = Vec::with_capacity(units * ivsize);
+    // Shared: the transform reads them in KEYS.
+    let mut ivs = with_shared_alloc(|| Vec::with_capacity(units * ivsize));
     let mut dun = crypt.dun;
     for _ in 0..units {
         ivs.extend_from_slice(&dun_to_iv(&dun, ivsize)[..ivsize]);
         dun_increment(&mut dun, 1);
     }
-    tfm.crypt_units_sync(&ivs, unit, data, dir)
-        .map_err(|_| BlockError::IOError)
+    tfm.crypt_units(&ivs, unit, data, dir)
 }
 
 fn failed(user_tag: u64) -> BlockCompletion {

@@ -27,7 +27,6 @@
 //!   parameters ([`autoconnect`]), reconnecting after link loss.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -38,6 +37,10 @@ use super::platform::narf_net::TxMeta;
 use super::platform::narf_wireless::WirelessNetIface;
 use super::platform::{self, narf_console};
 use super::station;
+#[cfg(not(feature = "builtin"))]
+use alloc::sync::Arc as TcbArc;
+#[cfg(feature = "builtin")]
+use narf_lib::tcb_arena::TcbArc;
 
 /// The shell's own name (the stack's name is the bridge's `wlan%d`).
 pub(super) const SHELL_NAME: &str = "wlan";
@@ -70,12 +73,12 @@ struct Netdev {
     lifetime: ProviderLifetime,
     carrier: AtomicBool,
     withdrawn: AtomicBool,
-    station: Arc<dyn WirelessNetIface>,
+    station: TcbArc<dyn WirelessNetIface>,
 }
 
-static NETDEV: IrqSafeSpinLock<Option<Arc<Netdev>>> = IrqSafeSpinLock::new(None);
+static NETDEV: IrqSafeSpinLock<Option<TcbArc<Netdev>>> = IrqSafeSpinLock::new(None);
 
-fn netdev(name: &str) -> Option<Arc<Netdev>> {
+fn netdev(name: &str) -> Option<TcbArc<Netdev>> {
     (name == SHELL_NAME)
         .then(|| NETDEV.lock().clone())
         .flatten()
@@ -84,7 +87,7 @@ fn netdev(name: &str) -> Option<Arc<Netdev>> {
 
 /// `interface::publish` for the module: register `wlan%d` for the shell.
 pub(super) fn publish<D: WirelessNetIface + 'static>(
-    station: Arc<D>,
+    station: TcbArc<D>,
     mac: [u8; 6],
     cookie: u64,
 ) -> Result<(), station::Error> {
@@ -101,10 +104,10 @@ pub(super) fn publish<D: WirelessNetIface + 'static>(
     };
     if rc != 0 {
         log(format_args!("netdev registration refused ({rc})"));
-        super::endpoints::remove(Arc::as_ptr(&station) as *const ());
+        super::endpoints::remove(TcbArc::as_ptr(&station) as *const ());
         return Err(station::Error::Profile);
     }
-    *NETDEV.lock() = Some(Arc::new(Netdev {
+    *NETDEV.lock() = Some(TcbArc::new(Netdev {
         mac,
         ifindex: AtomicU32::new(ifindex),
         cookie,
@@ -371,7 +374,7 @@ pub(super) mod autoconnect {
 
     /// Scan, then join `cfg.ssid` (if any) and hold the association,
     /// rejoining after link loss.
-    pub(crate) async fn run(station: Arc<dyn WirelessNetIface>, cfg: Cfg) {
+    pub(crate) async fn run(station: TcbArc<dyn WirelessNetIface>, cfg: Cfg) {
         loop {
             if station.connected_bssid().is_some() {
                 narf_module_rt::time::sleep_ms(1_000).await;

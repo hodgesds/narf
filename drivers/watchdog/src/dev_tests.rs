@@ -23,6 +23,7 @@ use crate::class::{
 };
 use crate::dev::{lookup, nodes, option, Node};
 use crate::i6300esb::{self, Esb, Regs};
+use narf_lib::tcb_arena::TcbArc;
 
 // ── the nodes over a model device ─────────────────────────────────────
 
@@ -100,12 +101,14 @@ impl User {
 }
 impl IoctlContext for User {
     fn read(&self, at: u64, to: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let b = self.0.lock();
         let at = at as usize;
         to.copy_from_slice(b.get(at..at + to.len()).ok_or(FsError::BadAddress)?);
         Ok(())
     }
     fn write(&self, at: u64, from: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mut b = self.0.lock();
         let at = at as usize;
         b.get_mut(at..at + from.len())
@@ -118,12 +121,12 @@ impl IoctlContext for User {
     }
 }
 
-fn ioctl(f: &Arc<dyn FileOps>, cmd: u32, arg: u32) -> Result<u32, FsError> {
+fn ioctl(f: &TcbArc<dyn FileOps>, cmd: u32, arg: u32) -> Result<u32, FsError> {
     let u = User::new(arg);
     narf_scheduler::block_on_spin(f.ioctl_user(cmd, 0, &u))?;
     Ok(u.word())
 }
-fn write(f: &Arc<dyn FileOps>, data: &[u8]) -> Result<usize, FsError> {
+fn write(f: &TcbArc<dyn FileOps>, data: &[u8]) -> Result<usize, FsError> {
     narf_scheduler::block_on_spin(f.write(0, data))
 }
 
@@ -138,13 +141,13 @@ impl Bench {
         let node = nodes().into_iter().find(|n| n.device().name() == "model")?;
         Some(Self { dev, node })
     }
-    fn open(&self) -> Result<Arc<dyn FileOps>, FsError> {
+    fn open(&self) -> Result<TcbArc<dyn FileOps>, FsError> {
         lookup(&self.node.name())
             .ok_or(FsError::NotFound)?
             .open_instance_checked(true)?
             .ok_or(FsError::NotFound)
     }
-    fn dir(&self) -> Option<Arc<Kobject>> {
+    fn dir(&self) -> Option<TcbArc<Kobject>> {
         // The class directory has a link to it.
         let name = self.node.name();
         narf_filesystem::sysfs::class_register("watchdog").get_symlink(&name)?;
@@ -449,3 +452,29 @@ fn smoke_i6300esb_live() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/watchdog", smoke_i6300esb_live);
+
+/// The node that the class makes for a timer whose driver registers it from
+/// its own domain is opened, and dropped, by a system call.
+fn smoke_watchdog_of_a_driver() -> TestResult {
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+    {
+        let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+        register_watchdog(narf_lib::sync::shared_arc(Model::default()));
+    }
+    let _task = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let device = watchdog_device("model");
+    let node = nodes()
+        .into_iter()
+        .find(|node| node.device().name() == "model");
+    unregister_watchdog("model");
+    let (Some(device), Some(node)) = (device, node) else {
+        return TestResult::Fail("the timer has no node");
+    };
+    kt_assert!(narf_memory::is_shared(&*device) && narf_memory::is_shared(&*node));
+    device.pet();
+    device.stop();
+    kt_assert!(!device.status().armed);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/watchdog", smoke_watchdog_of_a_driver);

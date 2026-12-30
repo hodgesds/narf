@@ -43,7 +43,7 @@ use core::sync::atomic::AtomicU64;
 
 use narf_aml::eval::evaluate_method_value;
 use narf_aml::{find_all_devices_by_hid, Value};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
 
 /// One AC adapter device.
@@ -363,7 +363,7 @@ pub fn subscribe<F>(cb: F)
 where
     F: Fn(&AcEvent) + Send + Sync + 'static,
 {
-    STATE.lock().subscribers.push(Arc::new(cb));
+    STATE.lock().subscribers.push(shared_arc(cb));
 }
 
 /// Number of registered subscribers. Mostly for tests.

@@ -68,6 +68,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockError;
 use narf_filesystem::{
@@ -1065,10 +1066,10 @@ impl TtyAcmFile {
 // ── devfs provider surface ────────────────────────────��────────
 
 /// Resolve `"ttyACM<N>"` to its file operations, or `None`.
-pub fn lookup_tty_acm(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_tty_acm(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let idx: usize = name.strip_prefix("ttyACM")?.parse().ok()?;
     let port = get_port(idx)?;
-    Some(Arc::new(TtyAcmFile { port, index: idx }) as Arc<dyn FileOps>)
+    Some(TcbArc::new(TtyAcmFile { port, index: idx }) as TcbArc<dyn FileOps>)
 }
 
 /// All published ttyACM nodes as `(name, FileType::Special)`.
@@ -1169,6 +1170,7 @@ mod tests {
 
     impl IoctlContext for FakeCtx {
         fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             if address < Self::BASE
                 || address as usize - Self::BASE as usize + destination.len() > 256
             {
@@ -1179,6 +1181,7 @@ mod tests {
             Ok(())
         }
         fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             if address < Self::BASE || address as usize - Self::BASE as usize + source.len() > 256 {
                 return Err(FsError::BadAddress);
             }
@@ -1196,7 +1199,7 @@ mod tests {
         narf_filesystem::sysfs::__reset_for_test();
     }
 
-    fn fresh_port() -> (usize, Arc<FakeTransport>, Arc<dyn FileOps>) {
+    fn fresh_port() -> (usize, Arc<FakeTransport>, TcbArc<dyn FileOps>) {
         reset();
         let fake = Arc::new(FakeTransport::default());
         let idx = register_tty_acm(fake.clone());
@@ -1204,7 +1207,7 @@ mod tests {
         (idx, fake, file)
     }
 
-    fn ioctl(fd: &Arc<dyn FileOps>, cmd: u32, arg: u64, ctx: &FakeCtx) -> Result<u64, FsError> {
+    fn ioctl(fd: &TcbArc<dyn FileOps>, cmd: u32, arg: u64, ctx: &FakeCtx) -> Result<u64, FsError> {
         narf_scheduler::block_on(fd.ioctl_user(cmd, arg, ctx))
     }
 

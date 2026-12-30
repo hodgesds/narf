@@ -15,6 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_net::iface::{self, DeviceConfig, DeviceControl, HwAddr, LinkDuplex};
@@ -586,7 +587,7 @@ kernel_test_in!("drivers/usb/asix", smoke_asix_sleep);
 /// An adapter with its interface and tasks.
 struct Rig {
     a: Arc<Adapter>,
-    port: Arc<Port>,
+    port: TcbArc<Port>,
 }
 
 impl Drop for Rig {
@@ -595,7 +596,7 @@ impl Drop for Rig {
         // The tasks see it, and let go of the port.
         self.a.change(|_| {});
         let port = &self.port;
-        wait(|| Arc::strong_count(port) == 1);
+        wait(|| TcbArc::strong_count(port) == 1);
         PUMPED.store(false, Ordering::Release);
     }
 }
@@ -978,6 +979,15 @@ fn smoke_asix_suspend() -> TestResult {
     STEP.store(0, Ordering::Release);
     let r = rig!(Family::Ax88772, |_| {});
     kt_assert!(r.link(true));
+    // The stack may have joined groups of its own once there was a link.
+    let Some(dev) = iface::lookup(r.port.name()) else {
+        return TestResult::Fail("asix: the interface is gone");
+    };
+    let group = [1, 0, 0x5e, 0, 0, 1];
+    // Busy while the stack sets the interface up.
+    let join = || iface::dev_hw_addr_add(dev.net_ns_id, dev.ifindex, group, false).is_ok();
+    kt_assert!(wait(join));
+    kt_assert!(wait(|| r.a.with(|s| s.rx_ctl) == 0x0098));
     let port = r.port.clone();
     narf_scheduler::spawn(async move {
         let _ = port.prepare_suspend().await;
@@ -989,7 +999,7 @@ fn smoke_asix_suspend() -> TestResult {
     kt_assert_eq!(r.a.with(|s| s.medium) & hw::medium::RE, 0);
     r.a.change(|s| s.incoming.push_back(hw::wrap(&frame(60, 0), 4096)));
     let before = r.stats().rx_packets;
-    r.a.with(|s| (s.rx_ctl, s.medium) = (0, 0));
+    r.a.with(|s| (s.rx_ctl, s.medium, s.hash) = (0, 0, None));
     let port = r.port.clone();
     narf_scheduler::spawn(async move {
         let _ = port.resume_from_suspend().await;
@@ -997,7 +1007,8 @@ fn smoke_asix_suspend() -> TestResult {
     });
     kt_assert!(wait(|| STEP.load(Ordering::Acquire) == 2));
     kt_assert!(wait(|| r.port.link_up()));
-    kt_assert_eq!(r.a.with(|s| s.rx_ctl), 0x0088);
+    // The filter for the groups is back too.
+    kt_assert_eq!(r.a.with(|s| (s.rx_ctl, s.hash.is_some())), (0x0098, true));
     kt_assert!(wait(|| r.stats().rx_packets == before + 1));
     TestResult::Pass
 }

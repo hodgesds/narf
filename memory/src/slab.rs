@@ -47,10 +47,11 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_kernel_test::kernel_test_in;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::alloc_lock::AllocLock;
 use crate::buddy::MAX_ORDER;
-use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, PhysFrame};
+use crate::frame::{alloc_frame, current_cpu_node, free_pages, PhysFrame};
+use crate::vmstat::NodeItem;
 use crate::PAGE_SIZE;
 
 mod central;
@@ -206,7 +207,7 @@ unsafe fn write_next(mut blk: NonNull<FreeBlock>, next: Option<NonZeroU64>) {
 // that value in a register while the block is being handed out.
 // rustc fills an enum's undefined padding lanes from whatever a
 // scratch register last held when a `Clone`/move writes the element
-// by value — and `Option<(Arc<dyn FileOps>, u64)>::None` defines only
+// by value — and `Option<(TcbArc<dyn FileOps>, u64)>::None` defines only
 // its niche pointer, leaving bytes 8..23 as padding. When
 // `canary_on_alloc` computed the expected value `addr ^ SALT` for its
 // compare, the very next thing the caller did (clone a `[None]` poll
@@ -1110,10 +1111,17 @@ impl CentralList {
         self.tail = Some(tail);
         self.len += count;
     }
-    /// Detach complete pages without holding a buddy/cgroup lock.
+    /// Detach complete pages without holding a buddy/cgroup lock, only those of
+    /// `node` if one is given.
     /// # Safety
     /// The owning class lock is held. Caller consumes each output exactly once.
-    unsafe fn detach_pages(&mut self, c: usize, frames: &mut [usize], node_budget: usize) -> usize {
+    unsafe fn detach_pages(
+        &mut self,
+        node: Option<usize>,
+        c: usize,
+        frames: &mut [usize],
+        node_budget: usize,
+    ) -> usize {
         if self.class == usize::MAX {
             self.class = c;
         }
@@ -1122,10 +1130,11 @@ impl CentralList {
         // their own chains within the same total per-acquisition node budget.
         // SAFETY: the class lock owns every tracked frame; caller consumes output.
         let (mut detached_pages, mut examined) =
-            unsafe { self.frames.detach(0, c, frames, node_budget) };
+            unsafe { self.frames.detach(node, 0, c, frames, node_budget) };
 
         while detached_pages < frames.len() && examined < node_budget {
-            if self.scan.active && self.scan.pending_count == n_blocks {
+            let whole = self.scan.active && self.scan.pending_count == n_blocks;
+            if whole && central::is_on(self.scan.frame_base, node) {
                 // A frame has exactly `n_blocks` slab objects.  Holding that many
                 // distinct central-free nodes from one frame proves no object in
                 // the frame is allocated or cached in a magazine.
@@ -1135,8 +1144,9 @@ impl CentralList {
                 continue;
             }
 
-            if self.scan.active && self.scan.remaining == 0 {
-                // One finite queue snapshot contained only part of this frame.
+            if self.scan.active && (whole || self.scan.remaining == 0) {
+                // One finite queue snapshot contained only part of this frame, or
+                // the frame is whole but of another node.
                 // Put the candidate back at the tail in O(1); later frees can then
                 // join it and a future pass can prove the frame complete.
                 let head = self.scan.pending_head;
@@ -1235,7 +1245,7 @@ unsafe impl Sync for Magazine {}
 /// weight: contention only matters when misses dominate, so
 /// the ratio is what tuning runs key on.
 struct SizeClass {
-    head: IrqSafeSpinLock<CentralList>,
+    head: AllocLock<CentralList>,
     /// Total blocks ever produced by this class (alloc-backed).
     grown: AtomicUsize,
     /// Free blocks on the central list. Updated only on batched slow paths;
@@ -1249,7 +1259,7 @@ struct SizeClass {
 impl SizeClass {
     const fn new(class: usize) -> Self {
         Self {
-            head: IrqSafeSpinLock::new(CentralList::new_for_class(class)),
+            head: AllocLock::new(CentralList::new_for_class(class)),
             grown: AtomicUsize::new(0),
             central_free: AtomicUsize::new(0),
             magazines: [const { Magazine::new() }; MAX_CPUS],
@@ -1283,7 +1293,7 @@ impl SizeClass {
     }
 }
 
-// SAFETY: the IrqSafeSpinLock guards the free list; the integer
+// SAFETY: the lock guards the free list; the integer
 // entries it holds reference frames the allocator owns for the
 // lifetime of the kernel.
 unsafe impl Sync for SizeClass {}
@@ -1327,16 +1337,27 @@ static LARGE_LIVE_BY_ORDER: [AtomicUsize; MAX_ORDER as usize + 1] =
 static LARGE_VMALLOC_LIVE: AtomicUsize = AtomicUsize::new(0);
 static LARGE_VMALLOC_FRAMES: AtomicUsize = AtomicUsize::new(0);
 
+/// The heap has taken `pages` pages at `frame` from the frame allocator, or with a
+/// negative number is about to give them back (`account_slab`). Call it with no lock of
+/// the allocator held: the node of memory that was plugged in is looked up under one.
+#[inline]
+pub(crate) fn count_pages(frame: PhysFrame, pages: i64) {
+    crate::vmstat::mod_node_of(frame.start_address(), NodeItem::Slab, pages);
+}
+
 /// Shared large-allocation accounting for the domain slab's large path, so
 /// `frames_held` / `large_detail` keep counting every buddy page the heap
 /// holds whichever slab served it.
-pub(crate) fn note_large_alloc(order: u8) {
+pub(crate) fn note_large_alloc(frame: PhysFrame, order: u8) {
+    count_pages(frame, 1 << order);
     LARGE_IN_USE.fetch_add(1, Ordering::Relaxed);
     LARGE_FRAMES.fetch_add(1usize << order, Ordering::Relaxed);
     LARGE_LIVE_BY_ORDER[order as usize].fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn note_large_free(order: u8) {
+/// [`note_large_alloc`]'s block at `frame` is about to be freed.
+pub(crate) fn note_large_free(frame: PhysFrame, order: u8) {
+    count_pages(frame, -(1 << order));
     LARGE_IN_USE.fetch_sub(1, Ordering::Relaxed);
     LARGE_FRAMES.fetch_sub(1usize << order, Ordering::Relaxed);
     LARGE_LIVE_BY_ORDER[order as usize].fetch_sub(1, Ordering::Relaxed);
@@ -1383,8 +1404,8 @@ fn kasan_free(ptr: NonNull<u8>, c: usize) {
 
 pub fn alloc(layout: Layout) -> Result<NonNull<u8>, SlabError> {
     // GFP_ATOMIC backstop: an IRQ/spinlock-held caller that spelled
-    // no flags still never blocks — it draws the reserves under
-    // try-locks and fails fallibly on exhaustion.
+    // no flags still never sleeps — it draws the reserves and fails
+    // fallibly on exhaustion.
     if crate::context::is_atomic_context() {
         return try_alloc_atomic(layout).ok_or(SlabError::NoMemory);
     }
@@ -1566,8 +1587,8 @@ pub unsafe fn dealloc(ptr: NonNull<u8>, layout: Layout) {
 
 /// Atomic-context allocation: the per-CPU magazine, then the central
 /// list, then one fresh page from the buddy, as Linux serves
-/// `GFP_ATOMIC`. Never reclaims, compacts, maps or waits: every lock
-/// on the way is a bounded try. `None` when a lock stays contended or
+/// `GFP_ATOMIC`. Never reclaims, compacts, maps or sleeps; for a lock
+/// that another CPU holds it waits ([`crate::alloc_lock`]). `None` when
 /// the buddy has nothing left.
 ///
 /// Targeted at IRQ handlers and other sections that hold an
@@ -1591,8 +1612,7 @@ pub fn try_alloc_atomic(layout: Layout) -> Option<NonNull<u8>> {
     // is the atomic path there: one reserve page per class is
     // pre-grown at ready and refilled by the maintenance drain, so a
     // cold domain's first IRQ/spinlock-held allocation pops the
-    // reserve under a try-lock instead of failing on a grow it may
-    // not perform.
+    // reserve instead of failing on a grow it may not perform.
     if domain::enabled() && domain::has_own_slab(narf_lib::assert::current_domain()) {
         return domain::try_alloc_atomic(layout, narf_lib::assert::current_domain());
     }
@@ -1822,7 +1842,7 @@ fn try_alloc_shared_atomic_inner(layout: Layout) -> Option<NonNull<u8>> {
 /// allocations may not draw it (Linux atomic-reserve headroom); only
 /// the atomic path pops, and the maintenance drain refills.
 const LARGE_RESERVE_TARGET: [usize; 4] = [4, 2, 1, 1];
-static LARGE_RESERVE: IrqSafeSpinLock<[[usize; 4]; 4]> = IrqSafeSpinLock::new([[0; 4]; 4]);
+static LARGE_RESERVE: AllocLock<[[usize; 4]; 4]> = AllocLock::new([[0; 4]; 4]);
 
 fn try_alloc_large_atomic(layout: Layout) -> Option<NonNull<u8>> {
     if layout.align() > PAGE_SIZE_USIZE {
@@ -1836,7 +1856,7 @@ fn try_alloc_large_atomic(layout: Layout) -> Option<NonNull<u8>> {
     // The reserve is empty until the first maintenance drain, which
     // needs the scheduler, and holds a handful of blocks after it.
     let frame = crate::frame::try_alloc_pages_atomic(order)?;
-    note_large_alloc(order);
+    note_large_alloc(frame, order);
     // SAFETY: a fresh block, page-aligned, through the kernel mapping.
     Some(unsafe { NonNull::new_unchecked(frame.start_address().kernel_mut_ptr::<u8>()) })
 }
@@ -1847,7 +1867,7 @@ fn pop_large_reserve(order: u8) -> Option<NonNull<u8>> {
     if row >= LARGE_RESERVE_TARGET.len() {
         return None;
     }
-    let mut slots = LARGE_RESERVE.try_lock()?;
+    let mut slots = LARGE_RESERVE.lock_atomic()?;
     let slot = slots[row].iter_mut().find(|s| **s != 0)?;
     let ptr = *slot;
     *slot = 0;
@@ -1860,14 +1880,19 @@ fn pop_large_reserve(order: u8) -> Option<NonNull<u8>> {
 /// buddy (Linux `new_slab` for `GFP_ATOMIC`), so what a lock holder can
 /// allocate does not depend on when the reserve was last refilled.
 ///
-/// The zone lock is only tried, so holding the class lock around it cannot
-/// deadlock whatever its holder does. IRQs are masked by the caller.
+/// It waits for the class lock and a zone's while another CPU holds them (see
+/// [`crate::alloc_lock`]), one at a time, as Linux takes a new slab's page with
+/// no `list_lock` held. IRQs are masked by the caller.
 fn central_alloc_atomic(c: usize) -> Option<NonNull<FreeBlock>> {
     let class = &CLASSES[c];
-    let mut g = crate::context::try_briefly(|| class.head.try_lock())?;
+    let mut g = class.head.lock_atomic()?;
     // SAFETY: class lock held; `front` validates the entry.
     if unsafe { g.front() }.is_none() {
+        drop(g);
         let frame = crate::frame::try_alloc_pages_atomic(0)?;
+        count_pages(frame, 1);
+        // This CPU has just had the lock, so it is not what an NMI interrupted.
+        g = class.head.lock();
         // SAFETY: a fresh frame, exclusively owned; class lock held.
         unsafe { carve_central_page(&mut g, c, frame) };
     }
@@ -1878,6 +1903,40 @@ fn central_alloc_atomic(c: usize) -> Option<NonNull<FreeBlock>> {
     class.central_free.fetch_sub(1, Ordering::Relaxed);
     Some(blk)
 }
+
+/// Regression: an allocation under a lock failed when its class's lock was
+/// taken for longer than 4096 looks, whatever memory was free.
+fn smoke_atomic_block_waits_for_a_class_held_elsewhere() -> narf_kernel_test::TestResult {
+    use crate::alloc_lock::tests::{got_by_waiting, may_wait, ASK_AGAIN, REFUSED};
+    fn ask(c: u64) -> u64 {
+        if !may_wait() {
+            return ASK_AGAIN;
+        }
+        let c = c as usize;
+        central_alloc_atomic(c).map_or(REFUSED, |blk| {
+            #[cfg(feature = "kasan")]
+            kasan_alloc(blk.cast(), c);
+            blk.as_ptr() as u64
+        })
+    }
+    let c = 6usize;
+    let Ok(layout) = Layout::from_size_align(class_size(c), 16) else {
+        return narf_kernel_test::TestResult::Fail("bad layout");
+    };
+    match got_by_waiting(|| CLASSES[c].head.lock(), ask, c as u64) {
+        Ok(blk) => {
+            let blk = NonNull::new(blk as *mut u8).expect("REFUSED is null");
+            // SAFETY: `ask` took this block of class `c` and gave it to us.
+            unsafe { dealloc_shared(blk, layout) };
+            narf_kernel_test::TestResult::Pass
+        }
+        Err(result) => result,
+    }
+}
+kernel_test_in!(
+    "memory",
+    smoke_atomic_block_waits_for_a_class_held_elsewhere
+);
 
 fn try_park_large_atomic(ptr: NonNull<u8>, layout: Layout) -> bool {
     if crate::vmalloc::is_valloc_ptr(ptr.as_ptr()) || (ptr.as_ptr() as usize) % PAGE_SIZE_USIZE != 0
@@ -1911,6 +1970,7 @@ fn try_park_large_atomic(ptr: NonNull<u8>, layout: Layout) -> bool {
 /// (maintenance refill only; sleepable, lock-free context).
 fn grow_shared_class_page(c: usize) -> Result<(), SlabError> {
     let frame = alloc_frame()?;
+    count_pages(frame, 1);
     narf_lib::sync::without_interrupts(|| {
         let mut g = CLASSES[c].head.lock();
         // SAFETY: fresh frame exclusively owned by this grow.
@@ -1920,7 +1980,8 @@ fn grow_shared_class_page(c: usize) -> Result<(), SlabError> {
     Ok(())
 }
 
-/// Cut `frame` into blocks of class `c` and put them all on the central list.
+/// Cut `frame`, which is counted already, into blocks of class `c` and put them all on the
+/// central list.
 ///
 /// # Safety
 /// `frame` is a fresh buddy frame the caller owns, and `g` guards class `c`.
@@ -2163,6 +2224,7 @@ fn alloc_class(c: usize) -> Result<NonNull<u8>, SlabError> {
     // half into the magazine + the rest onto central, return the last
     // block in the page.
     let frame: PhysFrame = alloc_frame()?;
+    count_pages(frame, 1);
     let base = frame.start_address().kernel_mut_ptr::<u8>();
     let block_size = class_size(c);
     let n_blocks = PAGE_SIZE_USIZE / block_size;
@@ -2347,13 +2409,11 @@ fn alloc_large(layout: Layout) -> Result<NonNull<u8>, SlabError> {
         return note_scattered(crate::vmalloc::valloc_large(layout.size()), n_pages);
     };
     // Fast path: a physically-contiguous buddy block, preferring
-    // the allocating CPU's node (alloc_pages_on falls back by
+    // the allocating CPU's node (alloc_pages_if_there falls back by
     // distance). Hard-coding node 0 put every large kernel
     // allocation on node 0 regardless of where it runs.
-    if let Ok(frame) = alloc_pages_on(current_cpu_node(), order) {
-        LARGE_IN_USE.fetch_add(1, Ordering::Relaxed);
-        LARGE_FRAMES.fetch_add(1usize << order, Ordering::Relaxed);
-        LARGE_LIVE_BY_ORDER[order as usize].fetch_add(1, Ordering::Relaxed);
+    if let Ok(frame) = crate::frame::alloc_pages_if_there(current_cpu_node(), order) {
+        note_large_alloc(frame, order);
         let p = frame.start_address().kernel_mut_ptr::<u8>();
         // SAFETY: `p` is reachable through the per-arch kernel
         // mapping + page-aligned to its order.
@@ -2434,10 +2494,8 @@ unsafe fn dealloc_large(ptr: NonNull<u8>, layout: Layout) {
     let frame = PhysFrame::new(phys);
     let n_pages = layout.size().div_ceil(PAGE_SIZE_USIZE);
     let order = pages_to_order(n_pages).unwrap_or(0);
+    note_large_free(frame, order);
     free_pages(frame, order);
-    LARGE_IN_USE.fetch_sub(1, Ordering::Relaxed);
-    LARGE_FRAMES.fetch_sub(1usize << order, Ordering::Relaxed);
-    LARGE_LIVE_BY_ORDER[order as usize].fetch_sub(1, Ordering::Relaxed);
 }
 
 /// Smallest buddy order that fits `n_pages`. Returns Err when the
@@ -2876,7 +2934,7 @@ fn drain_class_over_watermark(c: usize) -> bool {
         // SAFETY: `CLASSES[c]` indexed above, so `c < N_CLASSES`; the central
         // list holds only class `c`'s blocks. Called from the sleepable
         // maintenance context per the doc.
-        let freed = unsafe { reclaim_class_frames_keeping(c, target, keep_now) };
+        let freed = unsafe { reclaim_class_frames_keeping(None, c, target, keep_now) };
         shed += freed;
         if freed == 0 {
             return false;
@@ -2912,7 +2970,7 @@ pub fn shrink() -> usize {
     for c in 0..N_CLASSES {
         loop {
             // SAFETY: `c < N_CLASSES`; sleepable lock-free context per the doc.
-            let n = unsafe { reclaim_class_frames(c, SLAB_RECLAIM_BATCH_FRAMES) };
+            let n = unsafe { reclaim_class_frames(None, c, SLAB_RECLAIM_BATCH_FRAMES) };
             freed += n;
             if n == 0 {
                 break;
@@ -2920,7 +2978,7 @@ pub fn shrink() -> usize {
         }
     }
     if domain::ever_used() {
-        freed += domain::reclaim_all_domains(usize::MAX);
+        freed += domain::reclaim_all_domains(None, usize::MAX);
     }
     freed
 }
@@ -2935,6 +2993,7 @@ fn ensure_slab_shrinker_registered() {
     if !SLAB_SHRINKER_REGISTERED.swap(true, Ordering::AcqRel) {
         crate::reclaim::register_shrinker(crate::reclaim::Shrinker {
             name: "slab",
+            holds: crate::reclaim::Holds::Heap,
             count: slab_reclaimable_count,
             scan: slab_shrink,
         });
@@ -2980,8 +3039,9 @@ pub fn frames_held() -> usize {
 /// page reclaimer never mistakes (for example) 256 free 16-byte objects for
 /// 256 pages. Only blocks whose whole frame is central-resident are actually
 /// reclaimable, so this can still over-estimate; the reclaimer tolerates a
-/// shrinker returning less than its proportional share.
-fn slab_reclaimable_count(_ctx: &crate::reclaim::ReclaimCtx) -> usize {
+/// shrinker returning less than its proportional share. The free blocks are not
+/// counted by node: one node is taken to have as large a share of them as of the heap.
+fn slab_reclaimable_count(ctx: &crate::reclaim::ReclaimCtx) -> usize {
     let mut n = if domain::ever_used() {
         domain::reclaimable_pages()
     } else {
@@ -2993,21 +3053,58 @@ fn slab_reclaimable_count(_ctx: &crate::reclaim::ReclaimCtx) -> usize {
         let blocks_per_frame = PAGE_SIZE_USIZE / class_size(class_index);
         n = n.saturating_add(grown.saturating_sub(in_use) / blocks_per_frame);
     }
-    n
+    share_of_node(ctx, n)
+}
+
+/// `pages` pages of small blocks of the heap, or for a pass over one node those that
+/// lie there, if they are spread as the heap is. For caches that do not count them.
+pub fn share_of_node(ctx: &crate::reclaim::ReclaimCtx, pages: usize) -> usize {
+    let Some(node) = ctx.node else {
+        return pages;
+    };
+    let heap = |node| crate::vmstat::node_pages(node, NodeItem::Slab) as usize;
+    pages.saturating_mul(heap(Some(node))) / heap(None).max(1)
+}
+
+/// The node that the block of the heap at `block` lies on (Linux `page_to_nid` of
+/// `virt_to_page`), of a large one its first page. For the lists of a cache by node.
+pub fn node_of(block: *const u8) -> usize {
+    let page = block as usize & !(PAGE_SIZE_USIZE - 1);
+    let physical = central::physical_of(page).or_else(|| {
+        // Pages of the vmalloc area.
+        let root = crate::bpf_text::kernel_root_for_mapping()?;
+        // SAFETY: `root` is the live kernel root, and the walk only reads tables.
+        unsafe { crate::paging::translate(root, crate::VirtAddr::new(page as u64)) }
+    });
+    physical.map_or(0, |at| crate::frame::node_for_phys(at.raw()))
+}
+
+/// Whether a shrinker that is run for `ctx` may take the block at `block`.
+pub fn is_on_node(ctx: &crate::reclaim::ReclaimCtx, block: *const u8) -> bool {
+    ctx.node.is_none_or(|node| node_of(block) == node)
 }
 
 /// Shrinker `scan`: return at most `target_pages` fully-free frames to the
-/// buddy. Classes are visited largest-first, with the remaining page budget
-/// divided across all classes still to visit. This gives the 4 KiB class a
+/// buddy, for a pass over one node those of that node. Classes are visited
+/// largest-first, with the remaining page budget divided across all classes still to visit. This gives the 4 KiB class a
 /// reclaim opportunity on every pass without allowing it to consume the
 /// entire target while other classes hold reclaimable frames.
-fn slab_shrink(_ctx: &crate::reclaim::ReclaimCtx, target_pages: usize) -> usize {
-    let freed = slab_shrink_tallied(target_pages, &mut [0; N_CLASSES]);
+fn slab_shrink(ctx: &crate::reclaim::ReclaimCtx, target_pages: usize) -> usize {
+    let freed = slab_shrink_tallied(ctx.node, target_pages, &mut [0; N_CLASSES]);
     if freed < target_pages && domain::ever_used() {
-        freed + domain::reclaim_all_domains(target_pages - freed)
+        freed + domain::reclaim_all_domains(ctx.node, target_pages - freed)
     } else {
         freed
     }
+}
+
+/// Give back up to `target_pages` empty frames that lie on `node`.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn shrink_node(node: usize, target_pages: usize) -> usize {
+    slab_shrink(
+        &crate::reclaim::ReclaimCtx::for_node(node, target_pages),
+        target_pages,
+    )
 }
 
 /// [`slab_shrink`], also adding the pages each class gave up in this call to
@@ -3015,7 +3112,11 @@ fn slab_shrink(_ctx: &crate::reclaim::ReclaimCtx, target_pages: usize) -> usize 
 /// can see how the scan split its target across classes even while other CPUs
 /// grow or drain the same classes (their changes move `grown`, never this
 /// tally).
-fn slab_shrink_tallied(target_pages: usize, per_class: &mut [usize; N_CLASSES]) -> usize {
+fn slab_shrink_tallied(
+    node: Option<usize>,
+    target_pages: usize,
+    per_class: &mut [usize; N_CLASSES],
+) -> usize {
     if target_pages == 0 {
         return 0;
     }
@@ -3033,7 +3134,7 @@ fn slab_shrink_tallied(target_pages: usize, per_class: &mut [usize; N_CLASSES]) 
             let quota = remaining.saturating_add(classes_left - 1) / classes_left;
             // SAFETY: `c < N_CLASSES`; the central list holds only class `c`'s
             // blocks, and `quota` is no larger than the remaining page budget.
-            let shed = unsafe { reclaim_class_frames(c, quota) };
+            let shed = unsafe { reclaim_class_frames(node, c, quota) };
             per_class[c] += shed;
             freed += shed;
             classes_left -= 1;
@@ -3116,6 +3217,7 @@ pub fn reclaim_empty_frames_to_buddy(target_pages: usize) -> usize {
         if DIRECT_RECLAIM_ACTIVE[cpu].swap(true, Ordering::AcqRel) {
             return 0;
         }
+        crate::vmstat::count_event(crate::vmstat::VmEvent::AllocstallNormal, 1);
         let ctx = crate::reclaim::ReclaimCtx {
             flags: crate::reclaim::ReclaimFlags::GLOBAL.union(crate::reclaim::ReclaimFlags::DIRECT),
             ..crate::reclaim::ReclaimCtx::global(target_pages)
@@ -3126,7 +3228,8 @@ pub fn reclaim_empty_frames_to_buddy(target_pages: usize) -> usize {
     })
 }
 
-/// Detach up to `max_pages` fully-free frames of class `c` into `frames`,
+/// Detach up to `max_pages` fully-free frames of class `c` (on `node`, if one is
+/// given) into `frames`,
 /// leaving at least `keep_empty` tracked empty frames on the class. The class
 /// lock is released before returning; no buddy/cgroup operation is performed
 /// while it is held. Returns a base-page count.
@@ -3142,6 +3245,7 @@ pub fn reclaim_empty_frames_to_buddy(target_pages: usize) -> usize {
 /// the buddy exactly once. The central free list holds only this class's
 /// blocks.
 unsafe fn detach_class_frames_keeping(
+    node: Option<usize>,
     c: usize,
     max_pages: usize,
     frames: &mut [usize],
@@ -3151,7 +3255,7 @@ unsafe fn detach_class_frames_keeping(
     // SAFETY: forwarded caller contract; `g` is class `c`'s lock, held for
     // the whole call and released before the caller frees any frame.
     let detached_pages =
-        unsafe { detach_class_frames_locked(c, &mut g, max_pages, frames, keep_empty) };
+        unsafe { detach_class_frames_locked(node, c, &mut g, max_pages, frames, keep_empty) };
     drop(g);
     detached_pages
 }
@@ -3168,6 +3272,7 @@ unsafe fn detach_class_frames_keeping(
 /// list, reached through its held lock guard. The caller must release that
 /// lock before returning the detached frames to the buddy.
 unsafe fn detach_class_frames_locked(
+    node: Option<usize>,
     c: usize,
     central: &mut CentralList,
     max_pages: usize,
@@ -3190,7 +3295,7 @@ unsafe fn detach_class_frames_locked(
     // SAFETY: the caller holds the class lock, which owns both central
     // representations, and returns the detached frames after releasing it.
     let detached_pages =
-        unsafe { central.detach_pages(c, &mut frames[..limit], SLAB_RECLAIM_SCAN_BLOCKS) };
+        unsafe { central.detach_pages(node, c, &mut frames[..limit], SLAB_RECLAIM_SCAN_BLOCKS) };
 
     class
         .central_free
@@ -3218,7 +3323,9 @@ pub(crate) unsafe fn free_detached_slab_frames(frames: &[usize]) {
         unsafe {
             crate::kasan::unpoison(frame_base as u64, PAGE_SIZE_USIZE);
         }
-        crate::frame::free_frame(PhysFrame::new(phys));
+        let frame = PhysFrame::new(phys);
+        count_pages(frame, -1);
+        crate::frame::free_frame(frame);
     }
 }
 
@@ -3227,9 +3334,9 @@ pub(crate) unsafe fn free_detached_slab_frames(frames: &[usize]) {
 ///
 /// # Safety
 /// `c < N_CLASSES`. The central free list holds only this class's blocks.
-unsafe fn reclaim_class_frames(c: usize, max_pages: usize) -> usize {
+unsafe fn reclaim_class_frames(node: Option<usize>, c: usize, max_pages: usize) -> usize {
     // SAFETY: forwarded caller contract.
-    unsafe { reclaim_class_frames_keeping(c, max_pages, 0) }
+    unsafe { reclaim_class_frames_keeping(node, c, max_pages, 0) }
 }
 
 /// [`reclaim_class_frames`] that leaves `keep_empty` tracked empty frames
@@ -3237,11 +3344,17 @@ unsafe fn reclaim_class_frames(c: usize, max_pages: usize) -> usize {
 ///
 /// # Safety
 /// As [`reclaim_class_frames`].
-unsafe fn reclaim_class_frames_keeping(c: usize, max_pages: usize, keep_empty: usize) -> usize {
+unsafe fn reclaim_class_frames_keeping(
+    node: Option<usize>,
+    c: usize,
+    max_pages: usize,
+    keep_empty: usize,
+) -> usize {
     let mut frames = [0usize; SLAB_RECLAIM_BATCH_FRAMES];
     // SAFETY: caller proves the class index/list invariant; every detached
     // frame is consumed exactly once immediately below.
-    let detached = unsafe { detach_class_frames_keeping(c, max_pages, &mut frames, keep_empty) };
+    let detached =
+        unsafe { detach_class_frames_keeping(node, c, max_pages, &mut frames, keep_empty) };
     // SAFETY: exactly the initialized detached prefix is passed once.
     unsafe { free_detached_slab_frames(&frames[..detached]) };
     detached
@@ -4115,7 +4228,7 @@ kernel_test_in!("memory", smoke_slab_churn_no_double_issue);
 /// rustc is free to fill an enum's padding lanes from whatever a
 /// scratch register last held when a `Clone` writes the full element
 /// by value. `poll_scan`'s clone of a `[None]` poll-file vec did
-/// precisely that — `Option<(Arc<dyn FileOps>, u64)>::None` defines
+/// precisely that — `Option<(TcbArc<dyn FileOps>, u64)>::None` defines
 /// only the niche pointer, so bytes 8..23 of the element store came
 /// from leftovers of the allocation that had JUST checked this very
 /// block's canary. Result: a spurious kernel panic
@@ -4339,7 +4452,8 @@ fn slab_detaches_before_free_scenario(
         // SAFETY: `c < N_CLASSES`; `g` is class `c`'s held lock and the central
         // list holds only class `c`'s blocks. The lock is released below before
         // the initialized detached prefix is returned exactly once.
-        let detached = unsafe { detach_class_frames_locked(c, &mut g, 1, &mut detached_frames, 0) };
+        let detached =
+            unsafe { detach_class_frames_locked(None, c, &mut g, 1, &mut detached_frames, 0) };
         let grown_after = CLASSES[c].grown.load(Ordering::Relaxed);
         drop(g);
         (detached, grown_before.saturating_sub(grown_after))
@@ -4430,7 +4544,8 @@ fn smoke_slab_pagesize_detach_fast_path() -> narf_kernel_test::TestResult {
         // SAFETY: `c < N_CLASSES`; `g` is class `c`'s held lock and the central
         // list holds only class `c`'s blocks. The lock is released below before
         // the initialized detached prefix is returned exactly once.
-        let detached = unsafe { detach_class_frames_locked(c, &mut g, BATCH, &mut frames, 0) };
+        let detached =
+            unsafe { detach_class_frames_locked(None, c, &mut g, BATCH, &mut frames, 0) };
         let grown_after = CLASSES[c].grown.load(Ordering::Relaxed);
         let central_after = CLASSES[c].central_free.load(Ordering::Relaxed);
         drop(g);
@@ -4688,7 +4803,7 @@ fn slab_shrinker_mixed_class_progress_scenario(
     // the other way. Either lands between two `grown` samples and is not this
     // call's work. The tally holds this call's detaches and nothing else.
     let mut shed = [0usize; N_CLASSES];
-    let freed_pages = slab_shrink_tallied(2, &mut shed);
+    let freed_pages = slab_shrink_tallied(None, 2, &mut shed);
     if freed_pages != 2 {
         return TestResult::Fail("two-page slab target was not enforced exactly");
     }

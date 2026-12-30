@@ -29,11 +29,12 @@
 //! scan; the on-disk format is the same byte-level layout Tanenbaum
 //! describes.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_block::{BlockDevice, BlockOp, BlockRequest, QosHint};
 use narf_capabilities::{Cap, Read, Write};
@@ -43,6 +44,7 @@ use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance};
 use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use super::superblock::Superblock;
 
@@ -78,7 +80,7 @@ pub struct MinixVolume<B: BlockDevice> {
     pub device: Arc<B>,
     pub sb: Superblock,
     pub domain: DomainId,
-    pub self_weak: Weak<MinixVolume<B>>,
+    pub self_weak: TcbWeak<MinixVolume<B>>,
     /// Per-volume scratch buffer + cap. Serialised by an async
     /// mutex held across the whole submit + copy window in
     /// `read_sector` / `write_sector` (#1979): the buffer is shared
@@ -209,7 +211,7 @@ pub struct MinixVolume<B: BlockDevice> {
     inode_cells: IrqSafeSpinLock<BTreeMap<u64, Weak<InodeCell>>>,
     /// Inodes that were read and do not have the time of it on disk yet, each
     /// kept until they do (`mark_inode_dirty`).
-    read_inodes: IrqSafeSpinLock<VecDeque<Arc<InodeCell>>>,
+    read_inodes: IrqSafeSpinLock<TcbQueue<Arc<InodeCell>>>,
     /// Has the flusher write them.
     late_inodes: LateInodes,
 }
@@ -218,7 +220,7 @@ pub struct MinixVolume<B: BlockDevice> {
 #[derive(Debug)]
 struct Orphans {
     /// Those that nothing uses any more, to be freed.
-    queue: IrqSafeSpinLock<Vec<(u32, super::inode::Inode)>>,
+    queue: IrqSafeSpinLock<TcbChunks<(u32, super::inode::Inode)>>,
     /// All that are still allocated, whether they are in use or in the queue
     /// (`s_remove_count`).
     count: AtomicUsize,
@@ -409,7 +411,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
     /// Mount a MINIX volume. Reads the block at byte offset 1024 of
     /// the device, validates the magic, decodes the superblock, and
     /// returns an Arc-owned volume.
-    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<Arc<Self>, FsError> {
+    pub async fn mount(device: Arc<B>, domain: DomainId) -> Result<TcbArc<Self>, FsError> {
         let lbs = device.logical_block_size() as usize;
         if lbs == 0 || 1024 % lbs != 0 && lbs % 1024 != 0 {
             // We support LBS that evenly divides 1024 (e.g. 512) or
@@ -456,7 +458,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
         }
 
         let dev = narf_filesystem::inode_id::alloc_anon_dev();
-        let volume = Arc::new_cyclic(|self_weak: &Weak<Self>| MinixVolume {
+        let volume = TcbArc::new_cyclic(|self_weak: &TcbWeak<Self>| MinixVolume {
             device,
             sb,
             domain,
@@ -465,7 +467,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
             block_rmw: Mutex::new(()),
             update: Mutex::new(()),
             orphans: Arc::new(Orphans {
-                queue: IrqSafeSpinLock::new(Vec::new()),
+                queue: IrqSafeSpinLock::new(TcbChunks::new()),
                 count: AtomicUsize::new(0),
             }),
             rmw: Mutex::new(()),
@@ -474,7 +476,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             inode_cells: IrqSafeSpinLock::new(BTreeMap::new()),
-            read_inodes: IrqSafeSpinLock::new(VecDeque::new()),
+            read_inodes: IrqSafeSpinLock::new(TcbQueue::new()),
             late_inodes: LateInodes::new(&alloc::format!("minix-{dev}"), self_weak.clone()),
         });
         let root = volume.read_inode(super::MINIX_ROOT_INO).await?;
@@ -1185,7 +1187,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
         let Some(volume) = self.self_weak.upgrade() else {
             return false;
         };
-        let volume: Arc<dyn FsInstance> = volume;
+        let volume: TcbArc<dyn FsInstance> = volume;
         sb_flags::of(&volume) & sb_flags::RDONLY != 0
     }
 
@@ -1872,11 +1874,11 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for MinixVolume<B> {
 }
 
 impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
-    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<BackingDevInfo>> {
         Some(self.late_inodes.bdi())
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         // Root inode in MINIX is #1 — NOT 2 (that's ext2). Tanenbaum
         // §5: inode 0 is reserved (always-free in the bitmap), inode
         // 1 is the root directory.
@@ -1884,13 +1886,14 @@ impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
             .self_weak
             .upgrade()
             .expect("MinixVolume root called after drop");
-        match *self.root_inode.lock() {
-            Some(inode) => Arc::new(super::node::MinixNode::new_with_inode(
+        let root_inode = *self.root_inode.lock();
+        match root_inode {
+            Some(inode) => TcbArc::new(super::node::MinixNode::new_with_inode(
                 volume,
                 super::MINIX_ROOT_INO,
                 inode,
             )),
-            None => Arc::new(super::node::MinixNode::new(volume, super::MINIX_ROOT_INO)),
+            None => TcbArc::new(super::node::MinixNode::new(volume, super::MINIX_ROOT_INO)),
         }
     }
 
@@ -1940,10 +1943,11 @@ impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
     /// to free it, and the sync that comes next is the last chance to write.
     /// A node that is used after all, by an overlay, finds its file gone.
     fn kill_sb(&self) {
-        let cells: Vec<_> = {
-            let cells = self.inode_cells.lock();
-            cells.values().filter_map(Weak::upgrade).collect()
-        };
+        let cells = narf_lib::sync::snapshot_pre_reserved(
+            || self.inode_cells.lock(),
+            |cells| cells.len(),
+            |cells, live| live.extend(cells.values().filter_map(Weak::upgrade)),
+        );
         for cell in cells {
             cell.queue_orphan();
         }

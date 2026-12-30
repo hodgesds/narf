@@ -62,13 +62,12 @@
 //! Bring-up sequence per §7 "Driver Programming Note": program C+CR
 //! first, then CR (TE|RE), then the rest. RST is self-clearing.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
-
-use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::features::RegFile as _;
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_ipc::{channel, Consumer, Producer};
-use narf_net::iface::STACK_REGISTERS_MC_GROUPS;
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 // Driver-runtime abstraction — same import shape works for the
 // kernel runtime (`feature = "kernel"`, default) and a future
@@ -524,7 +523,7 @@ pub struct RtlNic {
     pump_halves: IrqSafeSpinLock<Option<PumpHalves>>,
     /// Weak self-reference, so `&self` callbacks (the TX watchdog) can
     /// spawn the asynchronous reset.
-    self_ref: IrqSafeSpinLock<Option<alloc::sync::Weak<RtlNic>>>,
+    self_ref: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbWeak<RtlNic>>>,
     /// Decoded MAC version (`RTL_GIGA_MAC_VER_*` number) from the
     /// TxConfig XID at bring-up, or `None` when the XID matches
     /// no known table entry (Linux then treats the chip as
@@ -613,7 +612,7 @@ impl RtlNic {
     pub unsafe fn bring_up(
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
-    ) -> Result<Arc<Self>, NicError> {
+    ) -> Result<TcbArc<Self>, NicError> {
         use crate::rtl8168::mac;
         let dma =
             narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| NicError::NoMemory)?;
@@ -691,7 +690,7 @@ impl RtlNic {
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
-        let rtl = Arc::new(Self {
+        let rtl = TcbArc::new(Self {
             counters,
             mmio,
             tx_ring,
@@ -744,7 +743,7 @@ impl RtlNic {
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
         });
-        *rtl.self_ref.lock() = Some(Arc::downgrade(&rtl));
+        *rtl.self_ref.lock() = Some(TcbArc::downgrade(&rtl));
         Ok(rtl)
     }
 
@@ -1000,7 +999,7 @@ impl RtlNic {
                 );
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
 
     /// `rtl_alloc_irq` (r8169_main.c:5322): one vector, trying the
@@ -1207,7 +1206,7 @@ impl RtlNic {
                 d.addr_hi,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // Post time for the watchdog (see `tx_stalled`), stamped under
         // `tx_head` and before OWN is published: once the chip can see
         // the descriptor it may complete it at once, and `reap_tx`
@@ -1223,7 +1222,7 @@ impl RtlNic {
                 d.flags_len,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         head_g.cur = head_g.cur.wrapping_add(1);
         let avail = RING_LEN - head_g.in_flight();
         drop(head_g);
@@ -1432,7 +1431,7 @@ impl RtlNic {
             }
             // dma_rmb: read nothing else from the descriptor or buffer
             // until OWN is known clear.
-            compiler_fence(Ordering::SeqCst);
+            dma_rmb();
             let out = rx_classify(status).map(|len| {
                 let mut v = alloc::vec::Vec::with_capacity(len);
                 // SAFETY: the slot's coherent buffer holds at least
@@ -1512,13 +1511,13 @@ impl RtlNic {
                     .cpu_mut_ptr_at::<u32>((desc_addr + 12) - (self.rx_ring).dma_addr().raw()),
                 (buf_phys >> 32) as u32,
             );
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
             core::ptr::write_volatile(
                 (self.rx_ring).cpu_mut_ptr_at::<u32>((desc_addr) - (self.rx_ring).dma_addr().raw()),
                 flags,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
 
     /// RX error/drop counters: `(rx_errors, rx_length_errors,
@@ -1941,7 +1940,7 @@ impl RtlNic {
         }
         if self.is_up() {
             let _stopped = self.poll_gate.stop();
-            run_sync(self.down());
+            narf_scheduler::block_on_any(self.down());
         }
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
@@ -1967,7 +1966,7 @@ impl RtlNic {
         }
         let _ = self.set_wol_opts(self.wol_opts());
         self.suspended.store(false, Ordering::Release);
-        let r = run_sync(self.up_path());
+        let r = narf_scheduler::block_on_any(self.up_path());
         crate::publish::publish_link(self.ifname(), r8169_link_sample(self.phy_status()));
         r
     }
@@ -2032,7 +2031,7 @@ impl RtlNic {
     pub fn shutdown(&self) {
         if self.is_up() {
             let _stopped = self.poll_gate.stop();
-            run_sync(self.down());
+            narf_scheduler::block_on_any(self.down());
         }
         let mut regs = crate::features::MmioRegs(&self.mmio);
         // SAFETY: this controller owns BAR2.
@@ -2059,7 +2058,7 @@ impl RtlNic {
 /// traffic instead of being dropped by a singleton slot (issue
 /// #795). The vec never shrinks, so a live controller's cookie
 /// stays valid for the kernel lifetime.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<RtlNic>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<RtlNic>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// `SendCtxFn` registered with `narf_net::iface` at probe time. Routes
@@ -2108,6 +2107,18 @@ fn r8169_link_sample(status: u8) -> crate::publish::LinkSample {
         media_available: None,
         phy_type: None,
         phy_type_name: None,
+    }
+}
+
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct RtlPm(TcbArc<RtlNic>);
+
+impl narf_power::device_pm::DevicePmOps for RtlPm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
     }
 }
 
@@ -2205,10 +2216,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 
 /// Publish an opened controller to the stack as `name` (reserved at probe,
 /// or `eth%d`) and start its pumps.
-fn publish_controller(dev: &Arc<RtlNic>, index: usize, name: &str) {
+fn publish_controller(dev: &TcbArc<RtlNic>, index: usize, name: &str) {
     // Publish to the kernel-side stack (issue #784): the name + carrier
     // metadata via the shared helper, keyed by the `CONTROLLERS` index so
     // each port's send path resolves to its own NIC (i40e pattern).
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name = crate::publish::publish_named_netdev(
         name,
         dev.mac(),
@@ -2220,7 +2232,7 @@ fn publish_controller(dev: &Arc<RtlNic>, index: usize, name: &str) {
 
     // Device-PM registration (#793): system suspend fans out through
     // `RtlNic::suspend` / `RtlNic::resume` via the `DevicePmOps` impl.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(RtlPm(dev.clone())));
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {
@@ -2242,7 +2254,7 @@ fn publish_controller(dev: &Arc<RtlNic>, index: usize, name: &str) {
     let name = dev.ifname();
     let _ = narf_net::iface::set_device_control(
         name,
-        Arc::new(RtlMtuControl {
+        TcbArc::new(RtlMtuControl {
             controller: dev.clone(),
             name,
         }),
@@ -2254,6 +2266,7 @@ fn publish_controller(dev: &Arc<RtlNic>, index: usize, name: &str) {
             rx_checksum: true,
             max_tso_bytes: TX_BUF_LEN as u32,
             vlan_insert: true,
+            ..narf_net::OffloadCapabilities::NONE
         });
     narf_net::iface::set_offloads(name, initial);
 
@@ -2286,21 +2299,9 @@ fn wol_regs_for(ver: u32) -> (crate::features::WolMagic, crate::features::WolPme
     (magic, pme)
 }
 
-/// Drive a chip future to completion from a synchronous PM / shutdown
-/// callback: the halting bridge (`block_on`, idles between interrupts)
-/// outside an executor poll, the spinning one inside (AGENTS.md bridge
-/// rules: `block_on` must never run inside a poll).
-fn run_sync<F: core::future::Future>(fut: F) -> F::Output {
-    if narf_scheduler::current_task_id() == narf_scheduler::TaskId::NONE {
-        narf_scheduler::block_on(fut)
-    } else {
-        narf_scheduler::block_on_spin(fut)
-    }
-}
-
 /// `rtl_shutdown` for every bound controller (reboot / power-off hook).
 fn shutdown_all() {
-    let all: alloc::vec::Vec<Arc<RtlNic>> = CONTROLLERS.lock().clone();
+    let all: alloc::vec::Vec<TcbArc<RtlNic>> = CONTROLLERS.lock().clone();
     for c in all {
         c.shutdown();
     }
@@ -2368,19 +2369,16 @@ const fn device_gone_txcfg(txcfg: u32) -> bool {
 /// RxErr | TxOK | TxErr | LinkChg.
 const IRQ_MASK: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0020;
 
-/// The receive filter at open. LINUX-GAP: Linux builds the hash from
-/// the device's multicast list, which on an up interface always holds
+/// The receive filter of a device that no group has been joined on. The stack
+/// gives it the multicast list, which on an up interface always holds
 /// the stack's own groups (IPv6 all-nodes / solicited-node, IGMP
-/// all-hosts) and those of sockets. NARF's stack does not register all
-/// of them (`STACK_REGISTERS_MC_GROUPS`), so a hash built from the list
-/// would filter some; the driver therefore accepts all multicast
-/// (`IFF_ALLMULTI`'s program) until it does.
+/// all-hosts) and those of sockets.
 pub(crate) fn default_rx_mode(ver: u32) -> crate::rtl8168::mac::RxMode {
-    crate::rtl8168::mac::rx_mode(ver, false, true, &[])
+    crate::rtl8168::mac::rx_mode(ver, false, false, &[])
 }
 
 fn spawn_pumps(
-    device: Arc<RtlNic>,
+    device: TcbArc<RtlNic>,
     rx_prod: Producer<Frame, RX_RING_N>,
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
@@ -2402,8 +2400,8 @@ fn spawn_pumps(
 
     // `dev_watchdog`: a timer every `watchdog_timeo` (5 s) that queues
     // the reset when a transmit is stuck; it stops with the device.
-    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
-        Arc::downgrade(&device) as _;
+    let weak: narf_lib::tcb_arena::TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> =
+        TcbArc::downgrade(&device) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
 }
 
@@ -2424,7 +2422,7 @@ const TX_STOP_THRS: usize = 18;
 /// completions (`rtl_tx`); receive up to the budget (`rtl_rx`); when the
 /// budget was not exhausted, sleep until the next interrupt instead of
 /// polling. A function that reads all-ones is treated as gone.
-async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
+async fn r8169_napi_pump(device: TcbArc<RtlNic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
     let mut last_sample = r8169_link_sample(device.phy_status());
     let mut resample = true;
     loop {
@@ -2533,7 +2531,7 @@ fn deliver_rx(
     );
 }
 
-async fn r8169_tx_pump(device: Arc<RtlNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn r8169_tx_pump(device: TcbArc<RtlNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         let _ = device.transmit(frame.payload(), &TxMeta::plain());
     }
@@ -2585,7 +2583,7 @@ pub fn register_pci_driver() {
 
 /// One probed port, as the net stack sees it.
 ///
-/// This owns its `Arc<RtlNic>` rather than looking the controller up
+/// This owns its `TcbArc<RtlNic>` rather than looking the controller up
 /// in a module-level static. That is what makes multiple ports work:
 /// `Interface::rx_ring` / `tx_ring` return references borrowed from
 /// `&self`, so an interface with no storage of its own has to hand
@@ -2595,7 +2593,7 @@ pub fn register_pci_driver() {
 #[derive(Debug)]
 pub struct Rtl8168Nic {
     /// This port's controller; the rings are borrowed out of it.
-    nic: Arc<RtlNic>,
+    nic: TcbArc<RtlNic>,
     /// Pre-publish fallback name, used by [`narf_net::Interface::name`]
     /// before probe publishes the dynamic `eth%d` name.
     name: &'static str,
@@ -2614,6 +2612,7 @@ fn offloads_for_program(program: crate::features::MtuProgram) -> narf_net::Offlo
         rx_checksum: true,
         max_tso_bytes: if program.tso { TX_BUF_LEN as u32 } else { 0 },
         vlan_insert: true,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 
@@ -2645,7 +2644,7 @@ const EINVAL: i32 = 22;
 /// lost a race to a rebind self-heals on the next request.
 #[derive(Debug)]
 pub struct RtlMtuControl {
-    controller: Arc<RtlNic>,
+    controller: TcbArc<RtlNic>,
     name: &'static str,
 }
 
@@ -2681,9 +2680,7 @@ impl narf_net::iface::DeviceControl for RtlMtuControl {
     }
 }
 
-/// The receive filter for a stack request: Linux's `rtl_set_rx_mode`
-/// computation, with all-multicast forced while the stack's own groups
-/// are not in the list (LINUX-GAP, see [`default_rx_mode`]). The RTL8126
+/// The receive filter for a stack request (`rtl_set_rx_mode`). The RTL8126
 /// and RTL8127 use it too.
 pub(crate) fn rx_mode_for(
     ver: u32,
@@ -2691,12 +2688,7 @@ pub(crate) fn rx_mode_for(
     allmulti: bool,
     multicast: &[[u8; 6]],
 ) -> crate::rtl8168::mac::RxMode {
-    crate::rtl8168::mac::rx_mode(
-        ver,
-        promisc,
-        allmulti || !STACK_REGISTERS_MC_GROUPS,
-        multicast,
-    )
+    crate::rtl8168::mac::rx_mode(ver, promisc, allmulti, multicast)
 }
 
 impl narf_net::Interface for Rtl8168Nic {
@@ -2735,6 +2727,7 @@ impl narf_net::Interface for Rtl8168Nic {
                 rx_checksum: true,
                 max_tso_bytes: 0,
                 vlan_insert: true,
+                ..narf_net::OffloadCapabilities::NONE
             })
     }
     fn rx_ring(&self) -> &IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>> {
@@ -2981,7 +2974,7 @@ pub fn is_probed() -> bool {
 /// The probed controller at `index`, if it exists. The index is the
 /// cookie probe assigned (see `CONTROLLERS`); it is stable for the
 /// kernel lifetime because the vec never shrinks.
-pub fn controller(index: usize) -> Option<Arc<RtlNic>> {
+pub fn controller(index: usize) -> Option<TcbArc<RtlNic>> {
     CONTROLLERS.lock().get(index).cloned()
 }
 
@@ -3258,7 +3251,7 @@ mod tests {
             }
             FIXTURE_MMIO.store(csr.virt, Ordering::Release);
             if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-                narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+                narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
             }
             let tx_ring = alloc_coherent(RING_BYTES, DomainId::DRIVER_0).unwrap();
             let rx_ring = alloc_coherent(RING_BYTES, DomainId::DRIVER_0).unwrap();
@@ -3626,7 +3619,7 @@ mod tests {
         }
         // Linux rtl_init_rxcfg (r8169_main.c:2594), VER_17:
         // RX_FIFO_THRESH (7 << 13) | RX_DMA_BURST (7 << 8) + accept bits.
-        if rcr != 0x0000_e700 | 0x0e {
+        if rcr != 0x0000_e700 | 0x0a {
             return TestResult::Fail("r8169 resume did not reprogram RxConfig");
         }
         TestResult::Pass
@@ -3643,12 +3636,10 @@ mod tests {
         if super::LNKCTL_ASPM_L1 != 0x0002 {
             return TestResult::Fail("ASPM L1 link-control bit mismatch");
         }
-        // LINUX-GAP pin: the open-time filter accepts all multicast
-        // (all-ones MAR, AcceptMulticast) because NARF's stack does not
-        // register its own groups; closing the gap must change this.
+        // Without a group there is no AcceptMulticast; the hash stays as Linux leaves it.
         let m = super::default_rx_mode(51);
-        if m.accept != 0x0e || m.mar0 != !0 || m.mar4 != !0 {
-            return TestResult::Fail("r8169 default RX filter is not accept-all-multicast");
+        if m.accept != 0x0a || m.mar0 != !0 || m.mar4 != !0 {
+            return TestResult::Fail("r8169 takes multicast before a group is joined");
         }
         TestResult::Pass
     }
@@ -3818,9 +3809,10 @@ mod tests {
         if unsafe { d.mmio.read32(0x44) } != 0x0000_cf0f {
             return TestResult::Fail("r8169 promiscuous filter mismatch");
         }
-        // Back to normal with a multicast list: LINUX-GAP keeps the
-        // all-ones hash (NARF's stack groups are not in the list).
-        d.set_rx_filter(false, false, &[[0x01, 0x00, 0x5e, 0, 0, 0xfb]]);
+        // Back to normal with a multicast list, whose hash is programmed.
+        let list = [[0x01, 0x00, 0x5e, 0, 0, 0xfb]];
+        let want = super::rx_mode_for(d.ver(), false, false, &list);
+        d.set_rx_filter(false, false, &list);
         // SAFETY: as above.
         let (rcr, mar0, mar4) = unsafe {
             (
@@ -3829,17 +3821,10 @@ mod tests {
                 d.mmio.read32(0x0c),
             )
         };
-        if rcr != 0x0000_cf0e || mar0 != !0 || mar4 != !0 {
-            return TestResult::Fail(
-                "r8169 multicast filter is not the allmulti LINUX-GAP program",
-            );
-        }
-        // The Linux hash itself is reachable once the gap closes
-        // (smoke_r8169_rx_mode_hash pins its values).
-        if super::STACK_REGISTERS_MC_GROUPS {
-            return TestResult::Fail(
-                "STACK_REGISTERS_MC_GROUPS flipped without updating this test",
-            );
+        // One bit (smoke_r8169_rx_mode_hash pins which).
+        let bits = mar0.count_ones() + mar4.count_ones();
+        if rcr != 0x0000_cf0e || (mar0, mar4) != (want.mar0, want.mar4) || bits != 1 {
+            return TestResult::Fail("r8169 does not filter for the groups of the stack");
         }
         TestResult::Pass
     }

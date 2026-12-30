@@ -11,12 +11,12 @@
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::mutex::MutexGuard;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -89,7 +89,7 @@ struct CacheRead {
 /// An open directory as the server knows it. Going, it is released
 /// (`fuse_dir_release`).
 pub(super) struct FuseDirHandle {
-    inode: Arc<FuseInode>,
+    inode: TcbArc<FuseInode>,
     /// `None`: the server has no open directories (`fc->no_opendir`), and reads
     /// pass 0.
     fh: Option<u64>,
@@ -316,7 +316,7 @@ impl FuseDir {
             sent &= !O_TRUNC;
         }
         let mut handle = FuseDirHandle {
-            inode: Arc::clone(inode),
+            inode: TcbArc::clone(inode),
             fh: None,
             open_flags: FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR,
             flags: sent,

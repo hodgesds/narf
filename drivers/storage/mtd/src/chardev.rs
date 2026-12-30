@@ -49,6 +49,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockError;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
@@ -364,7 +365,7 @@ impl Drop for MtdFile {
 
 /// `mtdchar_open()` for `minor` (device `minor >> 1`, read-only node
 /// when the low bit is set).
-pub fn open(minor: u32, write: bool) -> Result<Arc<MtdFile>, FsError> {
+pub fn open(minor: u32, write: bool) -> Result<TcbArc<MtdFile>, FsError> {
     if write && minor & 1 != 0 {
         return Err(FsError::PermissionDenied);
     }
@@ -375,7 +376,7 @@ pub fn open(minor: u32, write: bool) -> Result<Arc<MtdFile>, FsError> {
     if write && mtd.flags() & MTD_WRITEABLE == 0 {
         return Err(FsError::PermissionDenied);
     }
-    Ok(Arc::new(MtdFile {
+    Ok(TcbArc::new(MtdFile {
         mtd,
         minor,
         writable: write,
@@ -968,8 +969,8 @@ impl FileOps for MtdNode {
     fn ino(&self) -> u64 {
         narf_filesystem::devfs::char_device_inode(rdev(self.minor))
     }
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
-        open(self.minor, write).map(|f| Some(f as Arc<dyn FileOps>))
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        open(self.minor, write).map(|f| Some(f as TcbArc<dyn FileOps>))
     }
 }
 
@@ -994,10 +995,10 @@ pub fn minor_of(name: &str) -> Option<u32> {
     Some(n * 2 + u32::from(ro))
 }
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let minor = minor_of(name)?;
     crate::registry::get(minor >> 1)?;
-    Some(Arc::new(MtdNode { minor }) as Arc<dyn FileOps>)
+    Some(TcbArc::new(MtdNode { minor }) as TcbArc<dyn FileOps>)
 }
 
 fn enumerate() -> Vec<(String, FileType)> {

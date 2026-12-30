@@ -7,10 +7,11 @@
 
 use super::*;
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
 const PAGE: usize = 4096;
 
-type ReleaseVol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type ReleaseVol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 /// What one measured operation did: `Err` if it failed, else the chunks it
 /// added and the most tree blocks one of its steps reserved for its extents.
@@ -35,10 +36,10 @@ fn measure(vol: &ReleaseVol, op: impl FnOnce() -> bool) -> Outcome {
 /// Create `name` with `pages` single-page extents, committed.
 fn build_pages(
     vol: &ReleaseVol,
-    dir: &Arc<dyn narf_filesystem::DirOps>,
+    dir: &TcbArc<dyn narf_filesystem::DirOps>,
     name: &str,
     pages: usize,
-) -> Option<Arc<dyn narf_filesystem::FileOps>> {
+) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
     let file = poll_once(dir.create(name))?.ok()?;
     let mut body = [0u8; PAGE];
     for index in 0..pages {
@@ -696,7 +697,7 @@ fn smoke_btrfs_fallocate_reserves_in_steps() -> TestResult {
             return TestResult::Fail("fallocate: sync failed");
         }
         let span = (2 * pages * PAGE) as u64;
-        let ops: [(&Arc<dyn narf_filesystem::FileOps>, u32, u64); 3] = [
+        let ops: [(&TcbArc<dyn narf_filesystem::FileOps>, u32, u64); 3] = [
             (&punched, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, size),
             (&filled, 0, span),
             (&zeroed, FALLOC_FL_ZERO_RANGE, size),

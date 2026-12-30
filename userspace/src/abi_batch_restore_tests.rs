@@ -24,6 +24,7 @@
 
 use alloc::sync::Arc;
 use core::future::Future;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::ram::RamBlockDevice;
 use narf_block::{
@@ -159,7 +160,7 @@ fn with_fat_file(
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *BR_AS.lock() = Some(Arc::clone(&aspace));
+        drop(BR_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_br_as);
         let result = (|| {
             let device = Arc::new(CountingBlockDevice {
@@ -194,16 +195,16 @@ fn with_fat_file(
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *BR_AS.lock() = None;
+        drop(BR_AS.replace(None));
         result
     })
 }
 
-fn install_rdwr(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_rdwr(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
-            ops: Arc::clone(ops),
+            ops: TcbArc::clone(ops),
             offset: 0,
             flags: 0,
             status_flags: O_RDWR,

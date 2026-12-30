@@ -18,8 +18,8 @@ Supervisor protection keys (PKS) are the x86_64 domain enforcer
 - `CR4.PKS` (bit 24) enables the feature. This is not `CR4.PKE`
   (bit 22), which gates user-mode PKU/`PKRU`; the kernel sets both
   independently, each on its own CPUID bit.
-- `IA32_PKRS` (MSR `0x6E1`) holds two rights bits per key — WD
-  (write-disable) and AD (access-disable) — for 16 keys. PTE bits
+- `IA32_PKRS` (MSR `0x6E1`) holds two rights bits per key — AD
+  (access-disable, the lower one) and WD (write-disable) — for 16 keys. PTE bits
   59..=62 select the key a supervisor page belongs to. Key 0 is
   FRAME (ordinary kernel memory), key 15 is reclaimed as
   `FRAME_TCB` (IDT, GDT/TSS blocks, guarded trap stacks), keys
@@ -79,8 +79,8 @@ surfaces with a step that executes wherever the machine allows it
 and prints `SKIP` with the reason where it does not.
 
 The pre-existing smokes also assert less than the contract:
-`smoke_domain_heap_cross_domain_access_faults` checks only the
-fault vector, not the `PF_PK`/`PF_W` error-code bits, and nothing
+`smoke_domain_heap_cross_domain_access_faults` checks a read alone
+(vector, `PF_P` and `PF_PK`), not a write with `PF_W`, and nothing
 checked WD-only versus AD semantics or the per-CPU CR4 cache.
 
 ## The instrument
@@ -106,6 +106,7 @@ Steps, each printing one structured serial line:
 | `ap-live-pkrs-fault` | Work dispatched to every online CPU: live CR4.PKS, live PKRS readback, own access ok, deliberate cross-domain fault refused `0x21` on that CPU's trap stack, PKRS restored |
 | `wd-only-read-allowed-write-denied` | WD-only (the TCB-key shape): read ok, write refuses |
 | `ad-read-denied` | AD set: even a read refuses |
+| `tcb-arena-keyed` | A fresh TCB-arena registry buffer: WD-only on key 15 reads ok, write refuses `PF_PK` (chunk really keyed FRAME_TCB, not FRAME/caller); chunk/keyed counts and fallback census in the line. `SKIP` naming confinement-off dedicated-FRAME state when keying is off |
 | `frame-closed-trap-delivery` | Through `BuiltinDomainScope::enter_gated`: on a `Close` verdict, live PKRS is the FRAME-closed encoding and a foreign load faults `PF_PK` delivered through the read-only TCB tables onto the domain trap stack. While the gate refuses, `SKIP` with the missing-prerequisite mask |
 | `smap-pks-interaction` | SMAP supported+enabled; inside a STAC window the foreign page still refuses `PF_PK` (AC does not bypass keys), own page reads, AC clear afterwards. `SKIP` if SMAP is not advertised |
 | `cet-pks-interaction` | With CR4.CET live, `IA32_S_CET` reads back and the foreign fault still refuses `PF_PK` through trap delivery/recovery. `SKIP` while the kernel does not enable CET, with the CPU's CET caps in the line |

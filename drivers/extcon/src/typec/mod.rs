@@ -63,6 +63,7 @@ use crate::cable::Cable;
 use crate::class::{ExtconDevice, ExtconEventSink};
 use crate::fwnode::Fwnode;
 use crate::usb_role::{fwnode_usb_role_switch_get, UsbRole, UsbRoleSwitch};
+use narf_lib::tcb_arena::TcbArc;
 
 pub use altmode::AltMode;
 pub use altmodes::{AltmodeParent, TypecAltmode, TypecAltmodeDesc};
@@ -254,7 +255,7 @@ struct ConnectorState {
     /// applied when a switch registers.
     usb_role_deferred: bool,
     /// The port's sysfs node, for `data_role` change notification.
-    kobj: Option<alloc::sync::Weak<narf_filesystem::sysfs::Kobject>>,
+    kobj: Option<narf_lib::tcb_arena::TcbWeak<narf_filesystem::sysfs::Kobject>>,
     /// The orientation switch and mode mux (`typec_port.sw` / `.mux`).
     port_mux: port_mux::PortMux,
     /// The port's, partner's and plugs' alternate-mode devices.
@@ -514,8 +515,8 @@ impl TypecConnector {
     }
 
     /// Record the sysfs node `data_role` changes are announced on.
-    pub fn set_kobject(&self, kobj: &Arc<narf_filesystem::sysfs::Kobject>) {
-        self.inner.lock().kobj = Some(Arc::downgrade(kobj));
+    pub fn set_kobject(&self, kobj: &TcbArc<narf_filesystem::sysfs::Kobject>) {
+        self.inner.lock().kobj = Some(TcbArc::downgrade(kobj));
     }
 
     /// Bind a USB role switch found by other means than the port's firmware

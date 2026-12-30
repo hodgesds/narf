@@ -241,8 +241,8 @@ struct WakerShard {
     pending: alloc::collections::BTreeSet<u64>,
 }
 
-static IO_WAKERS: [narf_lib::sync::IrqSafeSpinLock<Option<WakerShard>>; WAKE_SHARDS] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+static IO_WAKERS: [narf_lib::sync::SharedRegistryLock<Option<WakerShard>>; WAKE_SHARDS] =
+    [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 pub fn io_waker_init() {
     for shard in IO_WAKERS.iter() {
@@ -287,9 +287,9 @@ pub(crate) fn io_waiters_registered() -> bool {
 // (`epoll_park_gen`) covers the check→park race, so targeting can't
 // strand a parked task.
 #[allow(clippy::type_complexity)]
-static TCB_OWNER: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_OWNER: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, u64>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Record that `task_id` owns the socket backed by kernel `tcb_id`.
 pub fn set_tcb_owner(tcb_id: u32, task_id: u64) {
@@ -304,9 +304,9 @@ pub fn set_tcb_owner(tcb_id: u32, task_id: u64) {
 /// accept, connect) and dropped with [`clear_tcb_owner`] on close, so a TCB
 /// that outlives its socket (FIN_WAIT, TIME_WAIT) reports 0/0 as on Linux.
 #[allow(clippy::type_complexity)]
-static TCB_SOCKET: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_SOCKET: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, (u32, u64)>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Record the socket identity `(uid, inode)` backed by kernel `tcb_id`.
 pub fn set_tcb_socket(tcb_id: u32, uid: u32, inode: u64) {
@@ -361,9 +361,9 @@ fn tcb_owner(tcb_id: u32) -> Option<u64> {
 /// Populated lazily by [`tcb_cell`] the first time a socket arms/polls; dropped
 /// by [`clear_tcb_owner`].
 #[allow(clippy::type_complexity)]
-static TCB_CELL: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_CELL: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, alloc::sync::Arc<narf_lib::readiness::Readiness>>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Get-or-create the durable readiness cell for `tcb_id`. Its initial
 /// `POLL_OUT` level follows the live TCP send-buffer capacity; a full buffer
@@ -427,6 +427,17 @@ pub fn register_io_waiter(task_id: u64, waker: core::task::Waker) -> bool {
         }
     }
     false
+}
+
+/// Test-only: whether every domain can read the wake that is latched for
+/// `task_id`; `None` without one.
+#[doc(hidden)]
+pub fn __io_wake_latch_is_shared(task_id: u64) -> Option<bool> {
+    let g = IO_WAKERS[io_waker_shard(task_id)].lock();
+    g.as_ref()?
+        .pending
+        .get(&task_id)
+        .map(narf_memory::is_shared::<u64>)
 }
 
 /// Remove `task_id`'s I/O waker without firing it (the task woke for
@@ -597,7 +608,8 @@ pub(crate) fn wake_io_owner(owner: u64) {
 fn wake_all_io_waiters() {
     // Snapshot + clear EVERY shard under its own lock, then wake outside the
     // locks (wake() may re-enter scheduling / drop an Arc).
-    let mut wakers: alloc::vec::Vec<(u64, core::task::Waker)> = alloc::vec::Vec::new();
+    let mut wakers: narf_lib::tcb_map::TcbChunks<(u64, core::task::Waker)> =
+        narf_lib::tcb_map::TcbChunks::new();
     for shard in IO_WAKERS.iter() {
         let mut g = shard.lock();
         if let Some(s) = g.as_mut() {
@@ -862,7 +874,8 @@ pub(crate) fn parked_wait_site(task: u64) -> Option<alloc::string::String> {
         return None;
     }
     let text = location_text(site)?;
-    Some(match PARKED_WAITER.lock().get(&task).copied() {
+    let waiter = PARKED_WAITER.lock().get(&task).copied();
+    Some(match waiter {
         Some(w) if w != 0 => alloc::format!("{text} waiter {w}"),
         _ => text,
     })
@@ -1026,6 +1039,11 @@ fn note_fallback_wait(caller: &core::panic::Location<'_>) {
     );
 }
 
+/// How often [`poll_blocking`] polls where no task can park. A test sets it for a
+/// future that takes longer.
+pub(crate) static FALLBACK_POLLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(4_000_000);
+
 /// Drive a filesystem Future to completion inside a synchronous syscall.
 /// `Pending` parks a stackful user task until the future's registered waker
 /// fires. Outside that execution model, retain a bounded spin-pump solely for
@@ -1059,7 +1077,7 @@ pub(crate) fn poll_blocking<F: core::future::Future>(mut fut: F) -> Option<F::Ou
                 sleep_pumps::run();
                 core::hint::spin_loop();
                 fallback_polls += 1;
-                if fallback_polls == 4_000_000 {
+                if fallback_polls >= FALLBACK_POLLS.load(Ordering::Relaxed) {
                     return None;
                 }
             }
@@ -1656,7 +1674,8 @@ fn proc_net_namespace(
     #[cfg(feature = "container")]
     let namespace = crate::namespaces::current_net_ns(task).map_or(TableNamespace::Initial, |ns| {
         let root = ns.root_ids();
-        TableNamespace::Private(ns, root)
+        let of_host_users = ns.owner_user_ns().is_initial();
+        TableNamespace::Private(ns, root, of_host_users)
     });
     #[cfg(not(feature = "container"))]
     let namespace = TableNamespace::Initial;
@@ -1664,16 +1683,6 @@ fn proc_net_namespace(
         return None;
     }
     Some(namespace)
-}
-
-/// Whether the caller has CAP_NET_ADMIN over its network namespace.
-fn proc_net_admin() -> bool {
-    let task = current_task_id();
-    #[cfg(feature = "container")]
-    if let Some(ns) = crate::namespaces::current_net_ns(task) {
-        return task_ns_capable(task, &ns.owner_user_ns(), CAP_NET_ADMIN);
-    }
-    task_capable(task, CAP_NET_ADMIN)
 }
 
 pub fn init_per_task_state() {
@@ -1721,17 +1730,23 @@ pub fn init_per_task_state() {
         crate::proc_ipc_limit_write,
     );
     narf_filesystem::procfs::net::install_namespace_resolver(proc_net_namespace);
-    narf_filesystem::procfs::net::install_net_admin(proc_net_admin);
     // securityfs `lsm` lists the modules `lsm_list_modules(2)` reports;
     // same reasoning as the UTS hooks above.
     crate::lsm::register_securityfs();
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    narf_filesystem::net_owner::install_administers(|net_ns_id| {
+        net_ns_capable(net_ns_id, CAP_NET_ADMIN)
+    });
+    narf_filesystem::procfs::sys::install_callers_bits(callers_sysctl_bits);
+    // `/proc/net/ip6_flowlabel`; same reasoning.
+    crate::flow_label_files::install();
     // What BPF programs do with perf events; same reasoning.
     crate::perf_event::install_bpf_ops();
     // `net.ipv4.ip_local_port_range` and its like; same reasoning.
     crate::local_port_files::install();
+    crate::ip_sysctl_files::install();
     // `no_file_caps` and `/sys/kernel/fscaps`; same reasoning.
     crate::file_caps::install();
     // `/proc/net/vlan` (8021q's `vlan_proc_init`); same reasoning.
@@ -1744,6 +1759,16 @@ pub fn init_per_task_state() {
         "net/unix",
         crate::socket::proc_sockets::render_unix,
     );
+    // `/proc/net/icmp` (`ping_proc_init`), `/proc/net/icmp6` (`pingv6_init`).
+    narf_filesystem::procfs::net::register_table("net/icmp", crate::socket::ping::render_icmp);
+    narf_filesystem::procfs::net::register_table("net/icmp6", crate::socket::ping::render_icmp6);
+    // `/proc/net/stat/arp_cache`, `ndisc_cache` (`neigh_table_init`).
+    narf_filesystem::procfs::net::register_table("net/stat/arp_cache", |net_ns_id| {
+        narf_net::netlink_route::neigh_proc_stat(net_ns_id, 2).into_bytes()
+    });
+    narf_filesystem::procfs::net::register_table("net/stat/ndisc_cache", |net_ns_id| {
+        narf_net::netlink_route::neigh_proc_stat(net_ns_id, 10).into_bytes()
+    });
     // `/proc/net/tls_stat` (`tls_proc_init`).
     narf_filesystem::procfs::net::register_table("net/tls_stat", crate::socket::render_tls_stat);
     // `/proc/net/xfrm_stat` (`xfrm_proc_init`).
@@ -1751,8 +1776,14 @@ pub fn init_per_task_state() {
     // `net.ipv4.ping_group_range`, whose groups the caller's user namespace
     // numbers.
     crate::ping_group::install();
+    // `net.core.optmem_max` and `net.unix.max_dgram_qlen`, one for each network
+    // namespace; same reasoning.
+    crate::net_sysctl::install();
     // `net.netfilter.nf_conntrack_*`, which each network namespace has its own of.
     crate::conntrack_sysctl::install();
+    // `net.ipv4.nexthop_compat_mode`, likewise.
+    crate::nexthop_compat::install();
+    crate::tcp_sysctl::install();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
     narf_filesystem::procfs::register_proc("narf/tasks", Arc::new(NarfTasksFile));
@@ -2040,7 +2071,7 @@ fn proc_namespace_fd_from_path(
     path: &str,
     proc_prefix: &str,
     creds: PtraceCreds,
-) -> Result<Option<alloc::sync::Arc<crate::namespaces::NsFd>>, i64> {
+) -> Result<Option<narf_lib::tcb_arena::TcbArc<crate::namespaces::NsFd>>, i64> {
     let Some((owner, flavour)) = proc_namespace_link(caller, path, proc_prefix) else {
         return Ok(None);
     };
@@ -2159,6 +2190,11 @@ fn open_impl(
             return;
         }
     };
+    // `alloc_empty_file`, before the lookup as well.
+    if !narf_memory::kmem::charge_first(fd::OPEN_FILE_BYTES) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     open_impl_reserved(
         ctx,
         path_owned_raw,
@@ -2628,7 +2664,7 @@ fn open_impl_reserved(
             }
         };
         if let Some(nsfd) = nsfd {
-            let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
+            let ops: TcbArc<dyn narf_filesystem::FileOps> = nsfd;
             let new_fd = reservation.install(crate::fd::FdEntry {
                 ops,
                 offset: 0,
@@ -2843,11 +2879,11 @@ fn open_impl_reserved(
     let mut walk_failure: Option<narf_filesystem::FsError> = None;
     // The directory the walk found the file in (Linux `dget_parent` of the
     // opened dentry), for the open's check against it below.
-    let mut open_parent: Option<Arc<dyn narf_filesystem::DirOps>> = None;
+    let mut open_parent: Option<TcbArc<dyn narf_filesystem::DirOps>> = None;
     let ops =
         if let Some(FastCreateResolution::Existing { node, parent, .. }) = fast_create.as_ref() {
-            open_parent = Some(Arc::clone(parent));
-            Some(Arc::clone(node))
+            open_parent = Some(TcbArc::clone(parent));
+            Some(TcbArc::clone(node))
         } else if fast_create.is_some() {
             None
         } else if mnt_len == 0 {
@@ -3115,6 +3151,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::AlreadyStarted => 114, // EALREADY
                         narf_filesystem::FsError::ConnectionRefused => 111, // ECONNREFUSED
                         narf_filesystem::FsError::ConnectionAborted => 103, // ECONNABORTED
+                        narf_filesystem::FsError::ConnectionReset => 104, // ECONNRESET
                         narf_filesystem::FsError::AddressNotAvailable => 99, // EADDRNOTAVAIL
                         narf_filesystem::FsError::NoSpace => 28,
                         narf_filesystem::FsError::NoDevice => 19, // ENODEV
@@ -3124,6 +3161,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::OutOfMemory => 12,
                         narf_filesystem::FsError::QuotaExceeded => 122,
                         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
+                        narf_filesystem::FsError::MessageTooLong => 90, // EMSGSIZE
                         narf_filesystem::FsError::ArgumentListTooLong => 7, // E2BIG
                         // ENOTCONN. No `open` path produces it today — it is
                         // the qgroup ioctls' answer for "quotas are off" — but
@@ -3206,7 +3244,7 @@ fn open_impl_reserved(
     // still -EBADF, as `fdget` masks FMODE_PATH — see sys_getdents_common).
     if flags & O_PATH != 0 {
         let ops = if let Some(dirops) = ops.as_dir() {
-            alloc::sync::Arc::new(DirFdFile { dir: dirops }) as Arc<dyn narf_filesystem::FileOps>
+            TcbArc::new(DirFdFile { dir: dirops }) as TcbArc<dyn narf_filesystem::FileOps>
         } else {
             ops
         };
@@ -3234,7 +3272,7 @@ fn open_impl_reserved(
     // above; a real open selects the console or live PTY slave recorded by
     // TIOCSCTTY. A session with no controlling terminal gets Linux ENXIO.
     let ops = if mnt_len == 0 && chroot_path_matches(task, path, "/dev/tty", false) {
-        let selected: Arc<dyn narf_filesystem::FileOps> = match task_ctty(task) {
+        let selected: TcbArc<dyn narf_filesystem::FileOps> = match task_ctty(task) {
             Some(id) if narf_filesystem::is_console_tty_id(id) => {
                 match narf_filesystem::devfs::console_tty_node(id) {
                     Some(node) => node.open_instance().unwrap_or(node),
@@ -3242,7 +3280,7 @@ fn open_impl_reserved(
                 }
             }
             Some(id) => match narf_filesystem::devfs_pty::pty_by_id(id) {
-                Some(pty) => Arc::new(narf_filesystem::devfs_pty::PtySlave::new(pty)),
+                Some(pty) => TcbArc::new(narf_filesystem::devfs_pty::PtySlave::new(pty)),
                 None => {
                     ctx.set_return(errno_ret(ENXIO)); // -ENXIO
                     return;
@@ -3253,10 +3291,10 @@ fn open_impl_reserved(
                 return;
             }
         };
-        Arc::new(CurrentTtyFile {
+        TcbArc::new(CurrentTtyFile {
             inner: selected,
             inode: ops.ino(),
-        }) as Arc<dyn narf_filesystem::FileOps>
+        }) as TcbArc<dyn narf_filesystem::FileOps>
     } else {
         ops
     };
@@ -3558,7 +3596,7 @@ fn open_impl_reserved(
                 return;
             }
         };
-        alloc::sync::Arc::new(DirFdFile { dir: dirops }) as Arc<dyn narf_filesystem::FileOps>
+        TcbArc::new(DirFdFile { dir: dirops }) as TcbArc<dyn narf_filesystem::FileOps>
     } else {
         ops
     };
@@ -3578,7 +3616,7 @@ fn open_impl_reserved(
         open_fifo(
             ctx,
             shared,
-            Arc::clone(&ops),
+            TcbArc::clone(&ops),
             node_ino,
             perms,
             fifo_uid,
@@ -3653,10 +3691,10 @@ fn served_create_flags(flags: u64) -> u32 {
 /// positive errno.
 #[inline(never)]
 pub(crate) fn open_served_file(
-    ops: Arc<dyn narf_filesystem::FileOps>,
+    ops: TcbArc<dyn narf_filesystem::FileOps>,
     flags: u64,
     made: bool,
-) -> Result<Arc<dyn narf_filesystem::FileOps>, i64> {
+) -> Result<TcbArc<dyn narf_filesystem::FileOps>, i64> {
     let opened = match ops.open_file(served_open_flags(flags), made) {
         None => None,
         Some(opened) => Some(poll_blocking(opened).ok_or(EIO)?.map_err(copy_fs_errno)?),
@@ -3669,7 +3707,7 @@ pub(crate) fn open_served_file(
 fn open_served_dir(
     dir: &dyn narf_filesystem::DirOps,
     flags: u64,
-) -> Result<Option<Arc<dyn narf_filesystem::DirOps>>, i64> {
+) -> Result<Option<TcbArc<dyn narf_filesystem::DirOps>>, i64> {
     dir.open_dir(served_open_flags(flags))
         .map(|opened| poll_blocking(opened).ok_or(EIO)?.map_err(copy_fs_errno))
         .transpose()
@@ -3678,9 +3716,9 @@ fn open_served_dir(
 /// [`open_served_file`] for a file that may be a directory as well.
 #[inline(never)]
 pub(crate) fn open_served(
-    ops: Arc<dyn narf_filesystem::FileOps>,
+    ops: TcbArc<dyn narf_filesystem::FileOps>,
     flags: u64,
-) -> Result<Arc<dyn narf_filesystem::FileOps>, i64> {
+) -> Result<TcbArc<dyn narf_filesystem::FileOps>, i64> {
     match ops.as_dir() {
         Some(dir) => Ok(open_served_dir(&*dir, flags)?.map_or(ops, directory_file)),
         None => open_served_file(ops, flags, false),
@@ -3745,10 +3783,13 @@ fn mode_permits_open(
     want_r: bool,
     may_write: bool,
 ) -> Result<(), i64> {
+    if let Some(may) = ops.permission(want_r, may_write) {
+        return if may { Ok(()) } else { Err(EACCES) };
+    }
     let stat = ops.stat();
     let (file_uid, file_gid) = ops.owners();
     let wanted = u16::from(want_r) * 0o4 + u16::from(may_write) * 0o2;
-    let owner = current_host_fsuid(task) == file_uid || ops.grants_owner_mode();
+    let owner = current_host_fsuid(task) == file_uid;
     // Linux tests inode ownership before `check_acl`: ACL_USER_OBJ is
     // already mirrored into the mode's owner triplet, and no named ACL
     // entry may override it. The overwhelmingly common open-by-owner can
@@ -3842,9 +3883,9 @@ fn noatime_refuses_open(task: u64, flags: u64, (uid, gid): (u32, u32)) -> bool {
 #[inline(never)]
 fn truncate_on_open(
     task: u64,
-    ops: &Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
     path: Option<&str>,
-    active: Option<Arc<narf_filesystem::SuperActive>>,
+    active: Option<TcbArc<narf_filesystem::SuperActive>>,
     denied: u32,
 ) -> Result<u32, i64> {
     let stat = ops.stat();
@@ -3905,8 +3946,8 @@ fn truncate_event(changed_mode: bool) -> u32 {
 #[inline(never)]
 fn read_only_mount_errno(
     task: u64,
-    ops: &Arc<dyn narf_filesystem::FileOps>,
-    active: Option<Arc<narf_filesystem::SuperActive>>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
+    active: Option<TcbArc<narf_filesystem::SuperActive>>,
     flags: u64,
 ) -> i64 {
     const O_TRUNC: u64 = 0o1000;
@@ -3928,7 +3969,7 @@ fn read_only_mount_errno(
 fn open_again(
     ctx: &mut dyn TrapContext,
     task: u64,
-    (mut ops, source): (Arc<dyn narf_filesystem::FileOps>, crate::fd::Description),
+    (mut ops, source): (TcbArc<dyn narf_filesystem::FileOps>, crate::fd::Description),
     flags: u64,
     mut reservation: fd::FdReservation,
 ) {
@@ -4010,7 +4051,7 @@ fn open_again(
 /// memory and inodes) have nothing to ask. Errors are POSITIVE errnos.
 fn may_reopen(
     task: u64,
-    file: &Arc<dyn narf_filesystem::FileOps>,
+    file: &TcbArc<dyn narf_filesystem::FileOps>,
     source: &crate::fd::OpenFileDescription,
     flags: u64,
 ) -> Result<(), i64> {
@@ -4053,10 +4094,10 @@ fn may_reopen(
             return Err(EROFS);
         }
     }
+    if device && mnt & narf_filesystem::mnt_flags::NODEV != 0 {
+        return Err(EACCES);
+    }
     if device {
-        if mnt & narf_filesystem::mnt_flags::NODEV != 0 {
-            return Err(EACCES);
-        }
         #[cfg(feature = "cgroup")]
         {
             let dev_type = if kind == FileType::Block {
@@ -4103,7 +4144,7 @@ fn may_reopen(
 fn open_fifo(
     ctx: &mut dyn TrapContext,
     shared: Arc<narf_filesystem::fifo::FifoShared>,
-    inode_owner: Arc<dyn narf_filesystem::FileOps>,
+    inode_owner: TcbArc<dyn narf_filesystem::FileOps>,
     node_ino: u64,
     perms: u16,
     uid: u32,
@@ -4135,7 +4176,7 @@ fn open_fifo(
 
     // Build + install the per-open handle. This registers the direction's
     // open count, which is exactly what the peer rendezvous observes.
-    let handle = Arc::new(narf_filesystem::fifo::FifoHandle::open_owned(
+    let handle = TcbArc::new(narf_filesystem::fifo::FifoHandle::open_owned(
         shared.clone(),
         inode_owner,
         node_ino,
@@ -4661,7 +4702,11 @@ fn mknod_common(raw_path: &str, start: WalkStart, mode: u64, dev: u64) -> Syscal
     if let Err(errno) = mnt_want_write(path_ref) {
         return SyscallReturn::ok(errno as u64);
     }
+    // `WHITEOUT_DEV`: no device, but the mark of a deleted name in an overlay.
+    let is_whiteout = fmt == S_IFCHR && dev == 0;
     let kind = match fmt {
+        // `get_mode_access`: "Whiteout objects are guarded with MAKE_REG."
+        _ if is_whiteout => narf_filesystem::FileType::File,
         S_IFCHR => narf_filesystem::FileType::Special,
         S_IFBLK => narf_filesystem::FileType::Block,
         S_IFIFO => narf_filesystem::FileType::Fifo,
@@ -4687,15 +4732,15 @@ fn mknod_common(raw_path: &str, start: WalkStart, mode: u64, dev: u64) -> Syscal
     // task that could mknod its own `/dev/sda` would read the disk past
     // every file permission on it. FIFOs and sockets are NOT covered —
     // they carry no such authority, which is why the check names only the
-    // two device types.
-    if (fmt == S_IFCHR || fmt == S_IFBLK) && !capable(CAP_MKNOD) {
+    // two device types. Nor does a whiteout.
+    if (fmt == S_IFCHR || fmt == S_IFBLK) && !is_whiteout && !capable(CAP_MKNOD) {
         return errno_ret(EPERM); // -EPERM
     }
     // `devcgroup_inode_mknod`: the device controller (a cgroup's
     // `BPF_CGROUP_DEVICE` programs) must allow `BPF_DEVCG_ACC_MKNOD` on the
     // node's major:minor. A character whiteout (0:0) is not a device.
     #[cfg(feature = "cgroup")]
-    if (fmt == S_IFCHR && dev != 0) || fmt == S_IFBLK {
+    if (fmt == S_IFCHR && !is_whiteout) || fmt == S_IFBLK {
         let (major, minor) = crate::cgroup_bpf::decode_dev(dev);
         let dev_type = if fmt == S_IFBLK {
             crate::cgroup_bpf::DEVCG_DEV_BLOCK
@@ -4739,7 +4784,7 @@ fn create_file_in(
     flags: u64,
     mode: u16,
     task: u64,
-) -> Option<Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>> {
+) -> Option<Result<TcbArc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>> {
     // `security_path_mknod` comes before the permission check and before there
     // is a file. The rights to the file itself are checked when it is opened.
     let kind = narf_filesystem::FileType::File;
@@ -4788,7 +4833,7 @@ fn make_tmpfile(
     dir: &dyn narf_filesystem::DirOps,
     flags: u64,
     mode: u16,
-) -> Result<Arc<dyn narf_filesystem::FileOps>, i64> {
+) -> Result<TcbArc<dyn narf_filesystem::FileOps>, i64> {
     let inherited = inherit_acls_from_parent(dir, mode, false);
     let what = narf_filesystem::ServedCreate::Tmpfile {
         flags: served_open_flags(flags),
@@ -4848,8 +4893,8 @@ fn may_mknod(mode: u64) -> Result<(), i64> {
 /// the errno it refuses with: EEXIST for a name that was taken since it was
 /// looked up.
 fn made_or_refused(
-    made: Option<Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>>,
-) -> Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> {
+    made: Option<Result<TcbArc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError>>,
+) -> Result<Option<TcbArc<dyn narf_filesystem::FileOps>>, i64> {
     match made {
         Some(Ok(node)) => Ok(Some(node)),
         Some(Err(narf_filesystem::FsError::Busy | narf_filesystem::FsError::AlreadyExists)) => {
@@ -4918,7 +4963,7 @@ fn mknod_create(
     };
     let served = parent.create_served(what, served_mode((mode & 0o7777) as u16, &inherited));
     let is_served = served.is_some();
-    let node: Result<Option<Arc<dyn narf_filesystem::FileOps>>, i64> = match fmt {
+    let node: Result<Option<TcbArc<dyn narf_filesystem::FileOps>>, i64> = match fmt {
         _ if is_served => made_or_refused(served.and_then(poll_blocking)),
         // A char/block device node (udev coldplug creating /dev/<name>). Route
         // to the directory's `mknod` so a devfs parent materialises a node that
@@ -5505,7 +5550,7 @@ fn stat_linux_common(ctx: &mut dyn TrapContext, path_ptr: u64, out_arg: u64, fol
 #[cfg(feature = "container")]
 fn stat_linux_ops(
     ctx: &mut dyn TrapContext,
-    ops: &Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
     out_ptr: *mut linux_compat::Stat,
 ) {
     if let Err(errno) = getattr(&**ops, StatRequest::STAT) {
@@ -5592,7 +5637,7 @@ fn stat_linux_path(
         let proc_prefix = apply_chroot("/proc");
         match proc_namespace_fd_from_path(task, &walked, &proc_prefix, PtraceCreds::Fs) {
             Ok(Some(nsfd)) => {
-                let ops: Arc<dyn narf_filesystem::FileOps> = nsfd;
+                let ops: TcbArc<dyn narf_filesystem::FileOps> = nsfd;
                 stat_linux_ops(ctx, &ops, out_ptr);
                 return;
             }
@@ -5705,16 +5750,16 @@ fn stat_linux_path(
 static MEMFD_ARCS: ArcShardTable<crate::linux_compat::MemFdFile> =
     [const { ArcShard::new() }; ARC_SHARDS];
 
-fn memfd_arc_register(arc: &alloc::sync::Arc<crate::linux_compat::MemFdFile>) {
+fn memfd_arc_register(arc: &narf_lib::tcb_arena::TcbArc<crate::linux_compat::MemFdFile>) {
     arc_shard_register(&MEMFD_ARCS, arc);
 }
 
 pub(crate) fn memfd_arc_from_fd(
     task: u64,
     fd: u32,
-) -> Option<alloc::sync::Arc<crate::linux_compat::MemFdFile>> {
+) -> Option<narf_lib::tcb_arena::TcbArc<crate::linux_compat::MemFdFile>> {
     let arc_ops = fd::with_table(task, |t| t.get(fd).map(|e| e.ops.clone())).flatten()?;
-    let raw = alloc::sync::Arc::as_ptr(&arc_ops) as *const () as usize;
+    let raw = TcbArc::as_ptr(&arc_ops) as *const () as usize;
     arc_shard_get(&MEMFD_ARCS, raw)
 }
 
@@ -6095,7 +6140,7 @@ fn filename_create_check(path: &str, last: LastComponent) -> Result<(), i64> {
 pub(crate) fn resolve_parent_dir_async(
     abs: &str,
 ) -> Option<(
-    alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DirOps>,
     alloc::string::String,
 )> {
     let (dir, leaf, ()) = resolve_parent_dir_and(abs, |_| ())?;
@@ -6108,7 +6153,7 @@ fn resolve_parent_dir_and<R>(
     abs: &str,
     about: impl FnOnce(&dyn narf_filesystem::FsInstance) -> R,
 ) -> Option<(
-    alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DirOps>,
     alloc::string::String,
     R,
 )> {
@@ -6255,11 +6300,11 @@ pub(crate) type UnixNodeKey = (
 
 /// The [`UnixNodeKey`] of an inode.
 fn unix_inode_key(
-    superblock: &alloc::sync::Arc<narf_filesystem::SuperActive>,
+    superblock: &narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>,
     inode: narf_filesystem::InodeKey,
 ) -> UnixNodeKey {
     (
-        alloc::sync::Arc::as_ptr(superblock) as usize,
+        TcbArc::as_ptr(superblock) as usize,
         inode,
         None,
         alloc::string::String::new(),
@@ -6334,9 +6379,9 @@ pub(crate) fn unix_find_path(path: &str) -> Result<(Option<UnixNodeKey>, Option<
 
 /// The inode of a socket that [`unix_find_path`] found, on its mount.
 pub(crate) struct UnixInode {
-    node: alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    node: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
     mnt_flags: u64,
-    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    active: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
 }
 
 impl UnixInode {
@@ -6355,7 +6400,7 @@ impl UnixInode {
 fn unix_node_at(
     path_ref: &str,
 ) -> Option<(
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
     Option<UnixNodeKey>,
 )> {
     // Linux pathname AF_UNIX sockets are named by their dentry/inode.  This
@@ -6420,7 +6465,7 @@ pub(crate) fn unix_socket_node(
     path: &str,
 ) -> Option<(
     alloc::string::String,
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
     Option<UnixNodeKey>,
 )> {
     let abs = resolve_from_pin(current_task_id(), path);
@@ -7007,7 +7052,7 @@ fn link_fd_node_impl(
         Some(Err(narf_filesystem::FsError::Unsupported)) => -EPERM,
         // `vfs_link`'s `if (dir->i_sb != inode->i_sb) return -EXDEV;`. The
         // comparison happens in the backend, which is the only place that
-        // knows which filesystem an `Arc<dyn FileOps>` belongs to; it reports
+        // knows which filesystem an `TcbArc<dyn FileOps>` belongs to; it reports
         // the mismatch as `CrossDevice` and this turns it into the errno `cp`
         // and `mv` look for before falling back to a copy.
         Some(Err(narf_filesystem::FsError::CrossDevice)) => -EXDEV,
@@ -7135,7 +7180,7 @@ fn readlink_impl(
 /// symlink, then the target copied out (EFAULT only at the copy).
 fn readlink_node(
     ctx: &mut dyn TrapContext,
-    file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    file: &narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
     buf_ptr: *mut u8,
     buf_len: usize,
 ) {
@@ -7345,7 +7390,7 @@ fn tell_socket_transfer(ctx: &dyn TrapContext, fd: u32, mask: u32) {
 /// redirect an update to an unrelated file.
 #[derive(Clone)]
 struct CopyFdEndpoint {
-    ops: Arc<dyn narf_filesystem::FileOps>,
+    ops: TcbArc<dyn narf_filesystem::FileOps>,
     description: crate::fd::Description,
     status_flags: u32,
 }
@@ -7418,6 +7463,19 @@ impl CopyFdEndpoint {
     }
 }
 
+/// A read or write of `ops` that ends with what it has done so far came upon `error`: a
+/// reset is for the next call then, as `sk_err` stays.
+fn keep_reset(
+    ops: &narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
+    error: narf_filesystem::FsError,
+) {
+    if error == narf_filesystem::FsError::ConnectionReset {
+        if let Some(sock) = socket_from_file_ops(ops.clone()) {
+            sock.keep_reset();
+        }
+    }
+}
+
 pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
     match error {
         narf_filesystem::FsError::NotFound => 2,
@@ -7444,6 +7502,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::OutOfMemory => 12,
         narf_filesystem::FsError::QuotaExceeded => 122,
         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
+        narf_filesystem::FsError::MessageTooLong => 90, // EMSGSIZE
         narf_filesystem::FsError::ArgumentListTooLong => 7, // E2BIG
         // ENOTCONN — see `FsError::NotConnected`.
         narf_filesystem::FsError::NotConnected => 107,
@@ -7478,6 +7537,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::AlreadyStarted => narf_lib::errno::EALREADY,
         narf_filesystem::FsError::ConnectionRefused => narf_lib::errno::ECONNREFUSED,
         narf_filesystem::FsError::ConnectionAborted => narf_lib::errno::ECONNABORTED,
+        narf_filesystem::FsError::ConnectionReset => narf_lib::errno::ECONNRESET,
         narf_filesystem::FsError::AddressNotAvailable => 99, // EADDRNOTAVAIL
         narf_filesystem::FsError::Deadlock => EDEADLK,
         narf_filesystem::FsError::NoLocks => ENOLCK,
@@ -9101,6 +9161,31 @@ pub(crate) fn task_capable_over(task: u64, target: u64, cap: u32) -> bool {
     }
 }
 
+/// `test_perm`: the three bits of a sysctl's `mode` that are the caller's.
+fn callers_sysctl_bits(mode: u16) -> u16 {
+    let task = current_task_id();
+    let ids = read_uidgid(task);
+    if ids.euid == 0 {
+        mode >> 6
+    } else if ids.egid == 0 || in_supplementary_groups(task, 0) {
+        mode >> 3
+    } else {
+        mode
+    }
+}
+
+/// `ns_capable(net->user_ns, cap)` of the caller: `cap` over the network namespace
+/// `net_ns_id`, whichever one the caller is in. Nobody has it over one that ended.
+pub fn net_ns_capable(net_ns_id: u64, cap: u32) -> bool {
+    #[cfg(feature = "container")]
+    if net_ns_id != 0 {
+        let owner = crate::namespaces::net_ns_owner(net_ns_id);
+        return owner.is_some_and(|owner| ns_capable(&owner, cap));
+    }
+    let _ = net_ns_id;
+    capable(cap)
+}
+
 /// CAP_SYS_ADMIN with respect to `task`'s MOUNT namespace — the check
 /// `mount(2)` requires (`fs/namespace.c::may_mount`):
 ///
@@ -9132,30 +9217,96 @@ pub(crate) fn mount_admin(task: u64) -> bool {
     }
 }
 
+/// The namespaces that a filesystem context has of who made it
+/// (`alloc_fs_context`), whatever its user joins afterwards.
+#[derive(Clone)]
+pub(crate) struct ContextNamespaces {
+    /// `fc->cred->user_ns`.
+    #[cfg(feature = "container")]
+    user: Arc<crate::namespaces::UserNamespace>,
+    /// `fc->net_ns`, `None` for the initial one.
+    #[cfg(feature = "container")]
+    net: Option<Arc<crate::namespaces::NetNamespace>>,
+    /// `proc_fs_context::pid_ns`, which the filesystem then shows to every reader.
+    #[cfg(feature = "container")]
+    pid: Arc<crate::pid_ns::PidNamespace>,
+    /// `mqueue_fs_context::ipc_ns`.
+    #[cfg(feature = "container")]
+    ipc: Arc<crate::namespaces::IpcNamespace>,
+    /// `cgroup_fs_context::ns`.
+    #[cfg(feature = "cgroup")]
+    cgroup: Arc<narf_filesystem::cgroupfs::CgroupNamespace>,
+}
+
+impl ContextNamespaces {
+    #[inline(never)]
+    pub(crate) fn of_caller() -> Self {
+        #[cfg(any(feature = "container", feature = "cgroup"))]
+        let task = current_task_id();
+        Self {
+            #[cfg(feature = "container")]
+            user: crate::namespaces::current_user_ns(task),
+            #[cfg(feature = "container")]
+            net: crate::namespaces::current_net_ns(task),
+            #[cfg(feature = "container")]
+            pid: crate::pid_ns::current_pid_ns(task),
+            #[cfg(feature = "container")]
+            ipc: crate::namespaces::current_ipc_namespace(task),
+            #[cfg(feature = "cgroup")]
+            cgroup: narf_filesystem::cgroupfs::cgroup_namespace_of(
+                task_to_pid_raw(task).unwrap_or(task),
+            ),
+        }
+    }
+
+    /// Those that a filesystem can show.
+    pub(crate) fn shown(&self) -> narf_filesystem::MadeIn {
+        #[cfg(feature = "container")]
+        let shown = {
+            let net_ns = self.net.as_ref().map_or(0, |net| net.id());
+            narf_filesystem::MadeIn::new(net_ns, Some(self.ipc.id()))
+                .in_pid_ns(crate::pid_ns::proc_view(Arc::clone(&self.pid)))
+        };
+        #[cfg(not(feature = "container"))]
+        let shown = narf_filesystem::MadeIn::default();
+        #[cfg(feature = "cgroup")]
+        let shown = shown.in_cgroup_ns(Arc::clone(&self.cgroup));
+        shown
+    }
+
+    /// `kobj_ns_current_may_mount`, which the context of a type that shows a
+    /// network namespace asks for when it is made, of the caller's.
+    pub(crate) fn may_have(&self, fs_type: &narf_filesystem::FileSystemType) -> bool {
+        fs_type.owner != narf_filesystem::MountOwner::Net || mount_capable(fs_type, self)
+    }
+}
+
 /// `fs/super.c::mount_capable` — may the current task make a new instance of
-/// `fs_type`? Asked beside [`mount_admin`], which is about where the instance
+/// `fs_type` with a context that was made in `made_in`? Asked beside
+/// [`mount_admin`], which is about where the instance
 /// goes. A type that is not made for user namespaces takes the host's
 /// CAP_SYS_ADMIN, whoever owns the mount namespace.
-pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
+pub(crate) fn mount_capable(
+    fs_type: &narf_filesystem::FileSystemType,
+    made_in: &ContextNamespaces,
+) -> bool {
     #[cfg(feature = "container")]
     {
         use narf_filesystem::MountOwner;
         let task = current_task_id();
         let owner = match fs_type.owner {
             MountOwner::Host => return capable(CAP_SYS_ADMIN),
-            MountOwner::User => crate::namespaces::current_user_ns(task),
-            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
+            MountOwner::User => Arc::clone(&made_in.user),
+            MountOwner::Pid => made_in.pid.owner_user_ns(),
             // No network namespace of its own: the host's.
-            MountOwner::Net => match crate::namespaces::current_net_ns(task) {
+            MountOwner::Net => match &made_in.net {
                 Some(net_ns) => net_ns.owner_user_ns(),
                 None => return capable(CAP_SYS_ADMIN),
             },
-            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+            MountOwner::Ipc => made_in.ipc.owner_user_ns(),
             #[cfg(feature = "cgroup")]
             MountOwner::Cgroup => {
-                let pid = task_to_pid_raw(task).unwrap_or(task);
-                let cgroup_ns = narf_filesystem::cgroupfs::cgroup_namespace_of(pid);
-                return match cgroup_ns.owner().and_then(|owner| {
+                return match made_in.cgroup.owner().and_then(|owner| {
                     owner
                         .as_any()
                         .downcast_ref::<crate::namespaces::UserNamespace>()
@@ -9172,7 +9323,7 @@ pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
     #[cfg(not(feature = "container"))]
     {
         // Every namespace is the host's.
-        let _ = fs_type;
+        let _ = (fs_type, made_in);
         capable(CAP_SYS_ADMIN)
     }
 }
@@ -9183,16 +9334,16 @@ pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
 /// superblock (`fc->global`: sysfs, cgroup) is the host's, whoever mounts it.
 pub(crate) fn new_superblock_owner(
     fs_type: &narf_filesystem::FileSystemType,
+    made_in: &ContextNamespaces,
 ) -> Option<Arc<dyn narf_filesystem::NsOwner>> {
     #[cfg(feature = "container")]
     {
         use narf_filesystem::MountOwner;
-        let task = current_task_id();
         let owner = match fs_type.owner {
             MountOwner::Host | MountOwner::Net | MountOwner::Cgroup => return None,
-            MountOwner::User => crate::namespaces::current_user_ns(task),
-            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
-            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+            MountOwner::User => Arc::clone(&made_in.user),
+            MountOwner::Pid => made_in.pid.owner_user_ns(),
+            MountOwner::Ipc => made_in.ipc.owner_user_ns(),
         };
         if owner.is_initial() {
             return None;
@@ -9202,7 +9353,7 @@ pub(crate) fn new_superblock_owner(
     #[cfg(not(feature = "container"))]
     {
         // Every namespace is the host's.
-        let _ = fs_type;
+        let _ = (fs_type, made_in);
         None
     }
 }
@@ -10955,15 +11106,17 @@ fn xattr_side_remove(path: &str, name: &str) -> bool {
 
 /// The attribute names the side table holds for `path`.
 fn xattr_side_names(path: &str) -> alloc::vec::Vec<alloc::string::String> {
-    let g = XATTR_TABLE.lock();
-    match g.as_ref() {
-        Some(m) => m
-            .keys()
-            .filter(|(p, _)| p == path)
-            .map(|(_, n)| n.clone())
-            .collect(),
-        None => alloc::vec::Vec::new(),
-    }
+    narf_lib::sync::snapshot_pre_reserved(
+        || XATTR_TABLE.lock(),
+        |table| {
+            let names = table.iter().flat_map(|m| m.keys());
+            names.filter(|(p, _)| p == path).count()
+        },
+        |table, out| {
+            let names = table.iter().flat_map(|m| m.keys());
+            out.extend(names.filter(|(p, _)| p == path).map(|(_, n)| n.clone()));
+        },
+    )
 }
 
 /// Seed a side-table entry directly. Staging the overlay copy-up state
@@ -10990,7 +11143,7 @@ const XATTR_REPLACE: u64 = 2;
 /// other files may have too: it is reached as an object ([`xattr_at_path`]).
 fn xattr_fd_key(
     fd: u32,
-    ops: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    ops: Option<&narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Option<alloc::string::String> {
     let task = current_task_id();
     crate::mqueue::fd_name(task, fd)
@@ -11002,7 +11155,7 @@ fn xattr_fd_key(
 /// once that name is gone.
 fn xattr_name_key(
     name: &crate::fd::names::FileName,
-    ops: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    ops: Option<&narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Option<alloc::string::String> {
     if ops.is_some_and(|ops| leads_to(name, ops, false)) {
         Some(alloc::string::String::from(&*name.path))
@@ -11528,8 +11681,8 @@ fn chown_setattr_check(
 /// attributes, but path resolution hands back `DirOps` for one, so the
 /// `FileOps` form alone can never see it.
 pub(crate) enum XattrTarget {
-    File(alloc::sync::Arc<dyn narf_filesystem::FileOps>),
-    Dir(alloc::sync::Arc<dyn narf_filesystem::DirOps>),
+    File(narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>),
+    Dir(narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DirOps>),
 }
 
 /// The inode of a descriptor that an xattr call is about, and the open file.
@@ -11555,7 +11708,7 @@ fn xattr_want_write(path: &str, held: Option<&HeldXattr>) -> Result<(), i64> {
 }
 
 impl XattrTarget {
-    fn of(file: alloc::sync::Arc<dyn narf_filesystem::FileOps>) -> Self {
+    fn of(file: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>) -> Self {
         match file.as_dir() {
             Some(dir) => Self::Dir(dir),
             None => Self::File(file),
@@ -11967,7 +12120,7 @@ fn xattr_caps_remove_check(name: &str, target: Option<&XattrTarget>, task: u64) 
 /// filesystem the link lives on, because only it holds the mount table. The
 /// in-filesystem resolver restarts an absolute target at its own mount root,
 /// which is correct for what it can see and wrong for anything else.
-fn xattr_file(path: &str) -> Option<alloc::sync::Arc<dyn narf_filesystem::FileOps>> {
+fn xattr_file(path: &str) -> Option<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>> {
     // Resolve in the CALLER's mount namespace, not the global registry: a
     // sandboxed service (e.g. the udev worker) names a node through its private
     // namespace (`/run/systemd/mount-rootfs/dev/dri/card0`), which the global
@@ -12342,16 +12495,9 @@ fn xattr_list_core(path: CheckedPath, held: Option<HeldXattr>, ctx: &mut dyn Tra
         None => {}
     }
     let mut names: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    {
-        let g = XATTR_TABLE.lock();
-        if let Some(m) = g.as_ref() {
-            for (p, n) in m.keys() {
-                if **p == *path {
-                    names.extend_from_slice(n.as_bytes());
-                    names.push(0);
-                }
-            }
-        }
+    for name in xattr_side_names(&path) {
+        names.extend_from_slice(name.as_bytes());
+        names.push(0);
     }
     hide_trusted_names(&mut names);
     if size == 0 {
@@ -12772,7 +12918,7 @@ fn utimes_fd(
     ctx: &mut dyn TrapContext,
     task: u64,
     (ops, description): (
-        alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+        narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
         alloc::sync::Arc<fd::OpenFileDescription>,
     ),
     times: UtimesSpec,
@@ -12836,25 +12982,9 @@ pub(crate) fn utimes_read_timeval(tv_ptr: u64) -> Result<UtimesSpec, i64> {
     Ok(Some([(s0, u0 * 1_000), (s1, u1 * 1_000)]))
 }
 
-// ── iovec / mm helpers shared by process_madvise and migrate_pages ───
+// ── mm helpers shared by process_madvise and migrate_pages ───────────
 //
 // process_vm_readv / process_vm_writev live in `remote_vm.rs`.
-
-/// Read `count` `struct iovec { void *base; size_t len; }` (16 B each).
-fn read_iovecs(arr_ptr: u64, count: usize) -> Option<alloc::vec::Vec<(u64, u64)>> {
-    let mut out = alloc::vec::Vec::with_capacity(count);
-    for i in 0..count {
-        let entry = arr_ptr.checked_add((i as u64) * 16)?;
-        let mut buf = [0u8; 16];
-        // SAFETY: copy_from_user range-validates `entry` and SMAP-brackets
-        // the 16-byte iovec read in the caller's address space.
-        unsafe { copy_from_user(&mut buf, entry) }.ok()?;
-        let base = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let len = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        out.push((base, len));
-    }
-    Some(out)
-}
 
 /// Do `a` and `b` share one `mm`? Always true within a thread group
 /// (CLONE_THREAD requires CLONE_VM); otherwise compare address spaces, which
@@ -13241,9 +13371,15 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
         && (targets >> local) & 1 != 0
         && before.is_some_and(|(_, node)| node != local);
     if misplaced {
-        // SAFETY: the sampled page belongs to the active address space and
-        // remains resident/owned while its leaf is temporarily absent.
-        let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
+        use narf_memory::migrate::{migrate_misplaced_shared_page, shared_private_page};
+        if let Some(phys) = shared_private_page(&as_ref, page) {
+            // Others have it too since it was sampled: it moves for all of them.
+            let _ = migrate_misplaced_shared_page(&as_ref, page, phys, local);
+        } else {
+            // SAFETY: the sampled page belongs to the active address space and
+            // remains resident/owned while its leaf is temporarily absent.
+            let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
+        }
     }
     if let (Some((_, before)), Some((perms, node))) = (before, node()) {
         let scope = as_ref.identity();
@@ -14247,6 +14383,10 @@ fn hugetlb_policy_nodes() -> Option<u64> {
 fn mapping_page_index(va: u64) -> u64 {
     crate::mapped_file::interleave_position(mbind_scope(), va)
         .or_else(|| {
+            let (handle, offset) = shm_object_at(mbind_scope(), va)?;
+            Some(handle.wrapping_add(offset >> 12))
+        })
+        .or_else(|| {
             let phys = mapped_phys(current_address_space()?.as_ref(), va)?;
             (shmem_vtable()?.frame_position)(phys)
         })
@@ -14737,6 +14877,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
             handler_sys_read::wait_for_message(ctx, &endpoint);
             return;
         }
+        Err(errno) if is_write && handler_sys_write::waits_for_room(&endpoint, errno) => {
+            handler_sys_write::wait_for_room(ctx, &endpoint);
+            return;
+        }
         Err(narf_lib::errno::ERESTARTSYS) => {
             handler_sys_read::restart_read(ctx);
             return;
@@ -14857,12 +15001,10 @@ fn transfer_iovecs_at(
 ) -> Result<(u64, usize), i64> {
     if let Some(device) = endpoint.ops.message_ops() {
         let moved = if is_write {
-            handler_sys_write::write_message(endpoint, device, count, |at, part| {
-                handler_sys_writev::fill_from_iovecs(iovecs, at, part)
-            })?
+            handler_sys_writev::write_message_vector(endpoint, device, iovecs)?
         } else {
-            handler_sys_read::read_message(device, count, |message| {
-                handler_sys_readv::scatter_to_iovecs(iovecs, 0, message)
+            handler_sys_read::read_message(device, count, |at, part| {
+                handler_sys_readv::scatter_to_iovecs(iovecs, at, part)
             })?
         };
         return Ok((pos, moved));
@@ -15176,6 +15318,10 @@ fn current_process_id() -> u64 {
     task_to_pid_raw(task).unwrap_or(task)
 }
 
+/// Calls the function with the policies that a shared segment has for its pages.
+pub type SegmentPolicyFn =
+    fn(handle: u64, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool;
+
 // ── Shmem syscalls ─────────────────────────────────────────────────
 //
 // Three syscalls (Create / Map / Destroy) form the shared-memory
@@ -15190,7 +15336,24 @@ pub struct ShmemSyscallVtable {
     /// Create an unnamed MAP_SHARED object. Returned frames each carry one
     /// creator reference which the caller releases after VMA publication.
     pub create_anonymous: fn(len: u64, out: &mut alloc::vec::Vec<u64>) -> bool,
-    /// Largest supported handle, used for SysV SHMMAX/SHMALL reporting.
+    /// The backing of a System V segment, which no process owns: its pages come at their
+    /// first touch. With `by_page` each of them counts in `vm_committed_as` from then on, else
+    /// the caller has all of it there. 0 on failure.
+    pub create_segment: fn(len: u64, by_page: bool) -> u64,
+    /// The page at `offset` of a segment, with a reference for the mapping that faults
+    /// there. It may sleep.
+    pub fault: fn(handle: u64, offset: u64) -> Result<u64, narf_memory::shmem::ShmemError>,
+    /// How many of the pages `[first, end)` of a segment are in memory, and how many in swap.
+    pub usage: fn(handle: u64, first: u64, end: u64) -> (u64, u64),
+    /// Call the function with the policies that a segment has for its pages. `false` if there
+    /// is no such segment.
+    pub policy: SegmentPolicyFn,
+    /// The page at `phys` is to move: nobody new maps it until `replace_frame` or
+    /// `end_move`. `false` if it can't move now.
+    pub begin_move: fn(phys: u64) -> bool,
+    /// It stays where it is.
+    pub end_move: fn(phys: u64),
+    /// The longest segment that [`Self::create_segment`] makes.
     pub max_len: fn() -> u64,
     pub len_of: fn(handle: u64) -> u64,
     pub frames: fn(handle: u64, out: &mut alloc::vec::Vec<u64>) -> bool,
@@ -15276,13 +15439,6 @@ pub fn __test_swap_shmem_vtable(
     }
 }
 
-/// The largest segment the shmem backing can hold — `shm_ctlmax`'s default
-/// and its hard ceiling, since a tuned `shmmax` above it cannot be honoured
-/// by the allocator. `0` before the shmem registry is installed.
-pub fn shm_backing_max_len() -> u64 {
-    shmem_vtable().map_or(0, |v| (v.max_len)())
-}
-
 pub(crate) fn shmem_vtable() -> Option<&'static ShmemSyscallVtable> {
     let p = SHMEM_VTABLE.load(core::sync::atomic::Ordering::Acquire);
     if p.is_null() {
@@ -15294,6 +15450,9 @@ pub(crate) fn shmem_vtable() -> Option<&'static ShmemSyscallVtable> {
 }
 
 pub fn retain_external_shared_frame(phys: u64) {
+    if narf_memory::shmem::retain_mapping(phys) {
+        return;
+    }
     if narf_filesystem::mmap_relocation::retain_alias(phys) {
         return;
     }
@@ -15309,6 +15468,9 @@ pub fn retain_external_shared_frame(phys: u64) {
 }
 
 pub fn release_external_shared_frame(phys: u64) {
+    if narf_memory::shmem::release_mapping(phys) {
+        return;
+    }
     if narf_filesystem::mmap_relocation::release_alias(phys) {
         return;
     }
@@ -15378,8 +15540,9 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 ///     (`mprotect_errno`), or of a mapping whose driver refuses splits.
 ///
 /// `do_mprotect_pkey` walks the range's VMAs in address order and stops at
-/// the first error, leaving the VMAs before it changed. That only shows here
-/// for a mapping whose driver's `vm_ops->may_split` refuses every split
+/// the first error, leaving the VMAs before it changed, and so does this. One
+/// error is not for the address space to find, that of a mapping whose driver's
+/// `vm_ops->may_split` refuses every split
 /// (`perf_mmap_may_split`): `mprotect_fixup` leaves such a VMA alone when its
 /// flags would not change, and otherwise its split is EINVAL after that VMA's
 /// own `VM_MAYWRITE` and MDWE checks and the change of the VMAs before it.
@@ -15389,44 +15552,30 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 /// and the address space asks it under the locks that publish the change. It
 /// takes its VMA transaction inside each change here, so the whole call holds
 /// [`crate::mapped_file::with_unsplittable_lock`] instead: a CLONE_VM sibling
-/// cannot map or move a perf ring into the range's ends between the check and
-/// the change that would cut it.
-fn mprotect_core(
-    as_ref: &Arc<AddressSpace>,
-    base: VirtAddr,
-    len: u64,
-    prot: u32,
-    key: Option<u8>,
-) -> Result<(), i64> {
-    let _quiesced = as_ref.quiesce_swap();
-    crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
-        mprotect_unsplit(as_ref, base, len, prot, key)
-    })
-}
-
-/// [`mprotect_core`] with the address space's unsplittable mappings held in
-/// place.
+/// cannot map or move a perf ring into the range's ends, or seal a part of it,
+/// between the check and the change.
+///
+/// The caller took that lock, after [`AddressSpace::quiesce_swap`].
 fn mprotect_unsplit(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
-    prot: u32,
-    key: Option<u8>,
+    access: MprotectAccess,
 ) -> Result<(), i64> {
     let start = base.as_u64();
     let end = start + len;
     let cuts = crate::mapped_file::unsplittable_cuts(as_ref.identity(), start, end);
     if cuts[0].is_none() {
-        return mprotect_apply(as_ref, base, len, prot, key);
+        return mprotect_apply(as_ref, base, len, access);
     }
-    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
+    let (asked, execute_only) = mprotect_perms(as_ref, access);
     let task = current_task_id();
     let mut next = start;
     for cut in cuts.into_iter().flatten() {
         let lo = cut.base.max(start);
         let hi = cut.base.saturating_add(cut.len).min(end);
         if next < lo {
-            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, prot, key)?;
+            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, access)?;
         }
         let Some(old) = as_ref
             .perms_intersecting(VirtAddr::new(lo), hi - lo)
@@ -15435,12 +15584,13 @@ fn mprotect_unsplit(
         else {
             return Err(ENOMEM);
         };
+        let perms = access.for_mapping(asked, old);
         if !old.may(perms) || mdwe_denies(task, old, perms.prot_only()) {
             return Err(EACCES);
         }
         // `if (newflags == oldflags)`: the protection bits and, as
         // `__arch_override_mprotect_pkey` picks it, the key.
-        let new_key = match key {
+        let new_key = match access.key {
             Some(key) => key,
             None => {
                 let execute_only = execute_only.filter(|&key| key != 0);
@@ -15459,9 +15609,27 @@ fn mprotect_unsplit(
         next = hi;
     }
     if next < end {
-        mprotect_apply(as_ref, VirtAddr::new(next), end - next, prot, key)?;
+        mprotect_apply(as_ref, VirtAddr::new(next), end - next, access)?;
     }
     Ok(())
+}
+
+/// What a call of `mprotect` or `pkey_mprotect` asks for.
+#[derive(Clone, Copy, Debug)]
+struct MprotectAccess {
+    prot: u32,
+    key: Option<u8>,
+    /// Each mapping gets `PROT_EXEC` too that may have it (`READ_IMPLIES_EXEC`).
+    implies_exec: bool,
+}
+
+impl MprotectAccess {
+    /// What a mapping with `old` gets, of `asked` ([`mprotect_perms`]).
+    fn for_mapping(self, asked: RegionPerms, old: RegionPerms) -> RegionPerms {
+        narf_memory::pkeys::Protection::from(asked)
+            .with_implied_exec(self.implies_exec)
+            .prot_for(old)
+    }
 }
 
 /// The `RegionPerms` of `mprotect`'s `prot` and the address space's
@@ -15469,8 +15637,7 @@ fn mprotect_unsplit(
 /// as `execute_only_pkey` does).
 fn mprotect_perms(
     as_ref: &Arc<AddressSpace>,
-    prot: u32,
-    key: Option<u8>,
+    MprotectAccess { prot, key, .. }: MprotectAccess,
 ) -> (RegionPerms, Option<u8>) {
     let mut perms = RegionPerms(0);
     if prot & 0b001 != 0 {
@@ -15490,100 +15657,118 @@ fn mprotect_perms(
     (perms, execute_only)
 }
 
-/// [`mprotect_core`] for a range no unsplittable mapping is cut by.
+/// Whether policy keeps `mprotect` from giving a mapping that has `old` the access
+/// `new`: `EACCES`.
+///
+/// `mm/mprotect.c`, inside the per-VMA loop:
+///
+///     if (map_deny_write_exec(vma->vm_flags, newflags)) {
+///             error = -EACCES;
+///             break;
+///     }
+///
+/// MDWE sits ABOVE the W^X policy and refuses both JIT shapes the JIT capability
+/// would otherwise permit: a W|X end state, and a mapping that is not currently
+/// executable BECOMING executable (the RW->RX flip). A sandbox that asked for MDWE and
+/// still got either was told it was protected when it was not.
+///
+/// W^X: `CapKind::Jit` gates both JIT shapes, the **RW → RX flip** (SpiderMonkey) and a
+/// **W|X end state** (V8 makes its whole code range RWX with one `pkey_mprotect` and
+/// CHECK-fails on anything but ENOMEM). A task that can write a page and then make it
+/// executable has the same power as one holding RWX, so the two take the same
+/// capability. Linux grants both unless MDWE is set.
+fn mprotect_denies(task: u64, old: RegionPerms, new: RegionPerms) -> bool {
+    use narf_memory::wx::{classify_mprotect, jit_cap_default_policy, WxTransition};
+
+    mdwe_denies(task, old, new)
+        || match classify_mprotect(old.prot_only(), new) {
+            WxTransition::Allow => false,
+            WxTransition::NeedsCapJit => jit_cap_default_policy(task).is_none(),
+            WxTransition::DenyWX | WxTransition::DenyXtoWX => true,
+        }
+}
+
+/// [`mprotect_unsplit`] for a range no unsplittable mapping is cut by.
 fn mprotect_apply(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
-    prot: u32,
-    key: Option<u8>,
+    access: MprotectAccess,
 ) -> Result<(), i64> {
-    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
-    let data =
-        read_rlimit(current_task_id(), RLIMIT_DATA).unwrap_or(default_rlimits()[RLIMIT_DATA]);
+    let (perms, execute_only) = mprotect_perms(as_ref, access);
+    let task = current_task_id();
+    let limit =
+        |resource: usize| read_rlimit(task, resource).unwrap_or(default_rlimits()[resource]);
+    let data = limit(RLIMIT_DATA);
     let protection = narf_memory::pkeys::Protection::from(perms)
-        .with_keys(key, execute_only)
-        .with_data_limit(data.cur, data.max);
-    // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
-    // region cleanly when the request covers only a slice; the legacy
-    // `change_perms_range` is whole-region only.
-    {
-        // W^X. `CapKind::Jit` gates both JIT shapes: the **RW → RX flip**
-        // (SpiderMonkey) and a **W|X end state** (V8 makes its whole code
-        // range RWX with one `pkey_mprotect` and CHECK-fails on anything but
-        // ENOMEM). A task that can write a page and then make it executable
-        // has the same power as one holding RWX, so the two take the same
-        // capability. Linux grants both unless MDWE is set, which is checked
-        // first below.
-        //
-        // Classified before any mutation so a capability-gated request is
-        // never partially applied by the ungated path first.
-        //
-        // Classified over *every* intersecting region, not a single covering
-        // one. Requiring one region to span the whole request narrowed
-        // `mprotect(2)` to single-region ranges: a range crossing two adjacent
-        // mappings, or one an earlier `mprotect` had already split, returned
-        // `Err` where it used to succeed. The fold takes the strictest verdict
-        // any region produces, so a request that would flip even one RW region
-        // to RX needs the capability and one that would produce W|X anywhere is
-        // refused — while an all-`Allow` range behaves exactly as before.
-        //
-        // An empty set means nothing is mapped in the range; that is
-        // `mprotect_range`'s error to report, and routing it there keeps the
-        // pre-existing errno rather than inventing one here.
-        let intersecting = as_ref.perms_intersecting(base, len);
-        // `mm/mprotect.c`, inside the per-VMA loop and before any change is
-        // applied:
-        //
-        //     if (map_deny_write_exec(vma->vm_flags, newflags)) {
-        //             error = -EACCES;
-        //             break;
-        //     }
-        //
-        // MDWE sits ABOVE the W^X policy below and refuses both JIT shapes
-        // the JIT capability would otherwise permit: a W|X end state, and a
-        // mapping that is not currently executable BECOMING executable (the
-        // RW->RX flip). A sandbox that asked for MDWE and still got either
-        // was told it was protected when it was not.
-        //
-        // Checked over every intersecting region, like the classification
-        // below, so a range crossing one already-executable and one
-        // non-executable mapping is refused rather than half-applied.
-        let task = current_task_id();
-        if intersecting
-            .iter()
-            .any(|old| mdwe_denies(task, *old, perms.prot_only()))
-        {
-            return Err(EACCES);
-        }
-        let transition =
-            narf_memory::wx::classify_mprotect_range(intersecting.into_iter(), perms.prot_only());
-        match transition {
-            // W^X refusals, whatever the caller holds → EACCES.
-            narf_memory::wx::WxTransition::DenyWX | narf_memory::wx::WxTransition::DenyXtoWX => {
-                Err(EACCES)
+        .with_implied_exec(access.implies_exec)
+        .with_keys(access.key, execute_only)
+        .with_data_limit(data.cur, data.max)
+        .with_address_space_limit(limit(RLIMIT_AS).cur);
+    // What policy refuses is asked before the first change, so that a
+    // capability-gated request is never partly applied by the ungated path first.
+    // Then, as in Linux's walk, the mappings before the first refused one change, and
+    // an error among them (a hole) comes before the refusal.
+    let start = base.as_u64();
+    let denied = as_ref
+        .regions_metadata_intersecting(base, len)
+        .iter()
+        .find(|region| mprotect_denies(task, region.perms, protection.prot_for(region.perms)))
+        .map(|region| region.base.as_u64().max(start));
+    match denied {
+        None => mprotect_permitted(as_ref, base, len, protection),
+        Some(at) => {
+            if at > start {
+                mprotect_permitted(as_ref, base, at - start, protection)?;
             }
-            narf_memory::wx::WxTransition::NeedsCapJit => {
-                let Some(cap) = narf_memory::wx::jit_cap_default_policy(current_task_id()) else {
-                    // No JIT capability for the RW→RX flip → EACCES.
-                    return Err(EACCES);
-                };
-                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| {
-                    match e {
-                        // W^X / revoked capability: a policy denial, as MDWE's
-                        // `error = -EACCES` (mm/mprotect.c).
-                        narf_memory::wx::WxError::DenyWX
-                        | narf_memory::wx::WxError::DenyXtoWX
-                        | narf_memory::wx::WxError::CapRevoked => EACCES,
-                        narf_memory::wx::WxError::Unmapped => ENOMEM,
-                        narf_memory::wx::WxError::AddressSpace(e) => mprotect_errno(e),
-                    }
-                })
-            }
-            narf_memory::wx::WxTransition::Allow => as_ref
-                .mprotect_range(base, len, protection)
-                .map_err(mprotect_errno),
+            Err(EACCES)
         }
+    }
+}
+
+/// [`mprotect_apply`] for a range where [`mprotect_denies`] refuses nothing.
+fn mprotect_permitted(
+    as_ref: &Arc<AddressSpace>,
+    base: VirtAddr,
+    len: u64,
+    protection: narf_memory::pkeys::Protection,
+) -> Result<(), i64> {
+    // Classified over *every* intersecting region, not a single covering
+    // one. The fold takes the strictest verdict any region produces, so a request
+    // that would flip even one RW region to RX goes through the capability, while an
+    // all-`Allow` range needs none.
+    //
+    // `do_mprotect_pkey` looks for a mapping before it asks for any access.
+    let intersecting = as_ref.perms_intersecting(base, len);
+    if intersecting.is_empty() && !as_ref.huge_intersects(base, len) {
+        return Err(ENOMEM);
+    }
+    let transition = narf_memory::wx::classify_protection(intersecting.into_iter(), &protection);
+    match transition {
+        // W^X refusals, whatever the caller holds → EACCES.
+        narf_memory::wx::WxTransition::DenyWX | narf_memory::wx::WxTransition::DenyXtoWX => {
+            Err(EACCES)
+        }
+        narf_memory::wx::WxTransition::NeedsCapJit => {
+            let Some(cap) = narf_memory::wx::jit_cap_default_policy(current_task_id()) else {
+                // No JIT capability for the RW→RX flip → EACCES.
+                return Err(EACCES);
+            };
+            narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| {
+                match e {
+                    // W^X / revoked capability: a policy denial, as MDWE's
+                    // `error = -EACCES` (mm/mprotect.c).
+                    narf_memory::wx::WxError::DenyWX
+                    | narf_memory::wx::WxError::DenyXtoWX
+                    | narf_memory::wx::WxError::CapRevoked => EACCES,
+                    narf_memory::wx::WxError::Unmapped => ENOMEM,
+                    narf_memory::wx::WxError::AddressSpace(e) => mprotect_errno(e),
+                }
+            })
+        }
+        narf_memory::wx::WxTransition::Allow => as_ref
+            .mprotect_range(base, len, protection)
+            .map_err(mprotect_errno),
     }
 }
 
@@ -16413,6 +16598,9 @@ pub(crate) fn vfork_parent_wait(ctx: &mut dyn TrapContext, child_pid: u64, paren
         // interruptible signal rule (see `UserTaskCtx::vfork_wait_child`).
         uc.vfork_wait_child
             .store(child_pid, core::sync::atomic::Ordering::Release);
+        // `wait_for_vfork_done`: it runs nothing until the child is done, so its
+        // cgroup need not wait for it to freeze.
+        crate::jobctl::enter_frozen(parent_task);
         loop {
             // Arm before inspecting the row: vfork_child_release removes the
             // row before waking us, so this closes the final check-to-sleep
@@ -16430,6 +16618,7 @@ pub(crate) fn vfork_parent_wait(ctx: &mut dyn TrapContext, child_pid: u64, paren
             }
             crate::user_task::own_stack_park();
         }
+        crate::jobctl::leave_frozen(parent_task, false);
         uc.vfork_wait_child
             .store(0, core::sync::atomic::Ordering::Release);
         uc.sleep_deadline_ns
@@ -16707,6 +16896,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     };
 
+    // `dup_task_struct`: the memory cgroup of the caller pays for the kernel stack.
+    let Some(kernel_stack) = narf_scheduler::stackful::UserStack::new() else {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    };
+
     // `copy_creds`: the user namespace of the child, which is gone again if the
     // clone fails.
     #[cfg(feature = "container")]
@@ -16742,7 +16937,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ctx.set_return(errno_ret(EAGAIN));
         return;
     }
-    // `copy_net_ns`: the caller's memory cgroup pays for the namespace.
+    // `create_new_namespaces`: the caller's memory cgroup pays for them.
+    #[cfg(feature = "container")]
+    if !crate::namespaces::room_for(flags) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     #[cfg(feature = "container")]
     let net_memory = if flags & crate::namespaces::CLONE_NEWNET != 0 {
         let Some(memory) = crate::namespaces::NetNamespace::memory() else {
@@ -16840,6 +17040,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         parent_as.mark_vm_shared();
         parent_as.clone()
     } else {
+        // `dup_mm`: the memory cgroup has no room for the copy → ENOMEM.
+        if !narf_memory::kmem::charge_first(parent_as.fork_bytes()) {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
         // SAFETY: paging is live and `parent_as` is the caller's current
         // AddressSpace; clone_for_fork duplicates its region table for the child.
         // SAFETY: Valid memory or trusted environment
@@ -16851,8 +17056,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 return;
             }
         };
-        // dup_mmap leaves VM_DONTCOPY VMAs out of the child.
-        if crate::mapped_file::finish_fork_address_space(&dup).is_err() {
+        // Its page tables may have taken the cgroup past its `memory.max`. dup_mmap
+        // leaves VM_DONTCOPY VMAs out of the child.
+        if !narf_memory::kmem::make_up_for_tables()
+            || crate::mapped_file::finish_fork_address_space(&dup).is_err()
+        {
             ctx.set_return(errno_ret(ENOMEM));
             return;
         }
@@ -16867,6 +17075,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // `clone_for_fork` has already write-protected only the present parent
         // leaves whose backing became newly shared.
         let dup = alloc::sync::Arc::new(dup);
+        narf_memory::AddressSpace::join_fork_family(&parent_as, &dup);
         narf_memory::ksm::fork(&parent_as, &dup);
         narf_memory::as_origin::note_arc(&dup);
         dup
@@ -16981,7 +17190,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // through `pid_owner` below; UTS/IPC/net read the child's installed
     // credential, which is this namespace too.
     #[cfg(feature = "container")]
-    let child_ns_owner: Option<alloc::sync::Arc<dyn narf_filesystem::NsOwner>> =
+    let child_ns_owner: Option<Arc<dyn narf_filesystem::NsOwner>> =
         match prepared_user_ns.as_ref() {
             Some(user_ns) => Some(user_ns.clone()),
             None => ns_owner_for(parent_pid),
@@ -17287,9 +17496,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // clear_child_tid futex word after the slot is reaped.
     let child_ctid_space = Arc::downgrade(&child_as);
     let child_futex_namespace = futex_namespace_for_address_space(&child_as);
-    // The child's System V attachments are recorded further down
-    // (`shm_fork_process`), so a shared word is asked for in the parent, where it
-    // is the same object.
+    // A shared word is the same object in parent and child.
     let parent_ctid_key = clear_child_tid_shared_key(&parent_as, ca.child_tid);
     let child_ctid_shared_key = if futex_ns_is_mm_scoped(parent_ctid_key.namespace) {
         clear_child_tid_shared_key(&child_as, ca.child_tid)
@@ -17341,6 +17548,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ),
         None => crate::user_task::prepare_user_process_initial(proc, child_spec),
     };
+    pending_child.set_kernel_stack(kernel_stack);
     let child_tid = pending_child.task_id();
     // Inherit policy before publishing the PID/TID. A remote setter must
     // not have an accepted update overwritten by late fork inheritance.
@@ -17448,8 +17656,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // it; a CLONE_FILES child sees it through the intentionally shared table,
     // matching Linux copy_files followed by pidfd_prepare.
     if let (Some(st), Some(reserved_fd)) = (pidfd_state, reserved_pidfd) {
-        let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> =
-            alloc::sync::Arc::new(crate::pidfd::PidFdFile::new(st));
+        let file: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps> =
+            TcbArc::new(crate::pidfd::PidFdFile::new(st));
         let installed = crate::fd::with_table(parent_pid, |table| {
             table.install_reserved_batch(alloc::vec![(
                 reserved_fd,
@@ -17656,7 +17864,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // TaskId, including the copied fd table used by the immediate executor
     // fexecve, has been installed above.
     if !share_thread {
-        shm_fork_process(&parent_as, &child_as, child_visible_pid, share_vm);
+        shm_fork_process(&parent_as, &child_as, child_visible_pid);
     }
     // ptrace auto-attach (TRACEFORK/VFORK/CLONE or CLONE_PTRACE) before the
     // child can run; the parent's event stop after it is running.
@@ -17668,21 +17876,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         crate::jobctl::join(parent_pid, child_tid.raw());
     }
     #[cfg(feature = "cgroup")]
-    if share_thread {
-        cgroup_post_fork(
-            child_tid.raw(),
-            allocated_linux_id,
-            task_to_pid_raw(parent_pid).unwrap_or(parent_pid),
-            cgroup_fork.take(),
-        );
-    } else {
-        cgroup_post_fork(
-            child_tid.raw(),
-            child_visible_pid,
-            child_visible_pid,
-            cgroup_fork.take(),
-        );
-    }
+    cgroup_post_fork(child_tid.raw(), allocated_linux_id, cgroup_fork.take());
     #[cfg(feature = "container")]
     if pid_plan.is_closed() {
         raise_group_signal(child_tid.raw(), 9, GroupSigInfo::Kernel);
@@ -17882,7 +18076,8 @@ struct PendingExit {
     ptraced: bool,
 }
 
-type PendingExitMap = BTreeMap<u64, alloc::vec::Vec<PendingExit>>;
+/// A program may leave as many children unwaited for as it can make.
+type PendingExitMap = BTreeMap<u64, narf_lib::tcb_map::TcbChunks<PendingExit>>;
 const PENDING_EXIT_SHARDS: usize = 64;
 
 #[repr(align(64))]
@@ -18744,6 +18939,7 @@ pub fn wait_init() {
     // slot, so its dirty-page accounting does not linger for the next
     // task to claim the slot (see `dirty_throttle::release_task_throttle`).
     crate::user_task::register_thread_exit_observer(throttle_exit_observer);
+    crate::user_task::register_thread_exit_observer(exit_shm);
     // PROCESS-scoped (last thread of the group only): hand the process
     // to its parent (wait4 reap + SIGCHLD + waker) or auto-release if
     // orphaned. Gated on `group_dead` so a multi-threaded exit_group
@@ -18755,6 +18951,11 @@ pub fn wait_init() {
     crate::user_task::register_process_exit_observer(release_exiting_process_mm);
     #[cfg(feature = "container")]
     crate::user_task::register_process_exit_observer(zap_pid_ns_processes);
+    // Before the parent hears of the exit and may reap the process, or nobody waits for it
+    // and it is released: its pid is its own until it has left its cgroup, and what counts
+    // it from there on is told when the pid goes back.
+    #[cfg(feature = "cgroup")]
+    crate::user_task::register_process_exit_observer(cgroup_exit_observer);
     crate::user_task::register_process_exit_observer(on_child_exit);
     crate::user_task::register_wait_child_check(wait_child_check_fn);
     crate::user_task::wait_child_waker_init();
@@ -18779,16 +18980,16 @@ pub fn wait_init() {
         clear_child_tid_init();
         install_clear_child_tid_observer();
     }
-    // cgroup-v2: drop a process's membership when it exits so the
-    // `populated` state of its cgroup chain can fall to 0 — the edge
-    // an init system's empty-cgroup notification keys on. Also wire the
-    // freeze/kill hooks so cgroup.freeze / cgroup.kill deliver real
-    // signals through the signal subsystem.
+    // cgroup-v2: wire the freeze/kill hooks so cgroup.freeze / cgroup.kill
+    // deliver real signals through the signal subsystem. A process leaves its
+    // cgroup among the exit observers above, so that the `populated` state of
+    // its cgroup chain can fall to 0 — the edge an init system's empty-cgroup
+    // notification keys on.
     #[cfg(feature = "cgroup")]
     {
-        crate::user_task::register_process_exit_observer(cgroup_exit_observer);
         narf_filesystem::cgroupfs::install_kill_hook(cgroup_kill_hook);
         narf_filesystem::cgroupfs::install_freeze_hook(cgroup_freeze_hook);
+        narf_filesystem::cgroupfs::install_exiting_hook(cgroup_task_exiting);
         narf_filesystem::cgroupfs::install_current_cred_hook(cgroup_current_cred);
         crate::perf_event::install_cgroup_hooks();
     }
@@ -18834,12 +19035,31 @@ pub fn wait_init() {
 /// thread exiting doesn't prematurely vacate the whole process's
 /// membership.
 #[cfg(feature = "cgroup")]
-fn cgroup_exit_observer(pid: u64, _tid: u64) {
+pub(crate) fn cgroup_exit_observer(pid: u64, _tid: u64) {
     // PROCESS-scoped: fires once, on `group_dead`. No leader-guard —
     // the group-dead gate already ensures a single call, and the last
     // thread of the group need not be the registered leader (a
     // `pid_to_task_raw(pid) == tid` check would then wrongly skip it).
+    if let Some(group) = pid_to_task_raw(pid).and_then(crate::group_exec::of) {
+        group.left_cgroup.store(true, Ordering::Release);
+    }
     narf_filesystem::cgroupfs::task_exited(pid);
+}
+
+/// Whether the process or thread `id` left its cgroup by exiting. A process is
+/// known by its leader until it is reaped, another thread by its tid until it
+/// is released, which it leaves the task registry shortly before.
+#[cfg(feature = "cgroup")]
+pub(crate) fn cgroup_task_exiting(id: u64) -> bool {
+    match linux_tid_to_task_raw(id) {
+        Some(task) => crate::task::with_task_ref(task, |t| {
+            t.state.load(Ordering::Acquire) == crate::task::TASK_ZOMBIE
+        })
+        .unwrap_or(true),
+        None => pid_to_task_raw(id)
+            .and_then(crate::group_exec::of)
+            .is_some_and(|group| group.left_cgroup.load(Ordering::Acquire)),
+    }
 }
 
 /// `cgroup.kill` hook — SIGKILL (9) the named process.
@@ -18861,7 +19081,7 @@ fn cgroup_kill_hook(pid: u64) {
 #[cfg(feature = "cgroup")]
 fn cgroup_freeze_hook(tid: u64, freeze: bool) {
     // A thread not yet published (clone places it before its tid is mapped)
-    // is caught by `cgroup_post_fork` before it first runs.
+    // is told by `post_fork` before it first runs.
     if let Some(task) = linux_id_to_task_raw(tid) {
         crate::jobctl::set_cgroup_freeze(task, freeze);
     }
@@ -18875,13 +19095,9 @@ fn cgroup_freeze_hook(tid: u64, freeze: bool) {
 pub(crate) fn cgroup_post_fork(
     child_task: u64,
     child_tid: u64,
-    child_tgid: u64,
     fork: Option<narf_filesystem::cgroupfs::Fork>,
 ) {
     narf_filesystem::cgroupfs::post_fork(child_tid);
-    if narf_filesystem::cgroupfs::thread_frozen(child_tid, child_tgid) {
-        crate::jobctl::set_cgroup_freeze(child_task, true);
-    }
     if fork.is_some_and(|fork| fork.is_killed()) {
         raise_group_signal(child_task, 9, GroupSigInfo::Kernel);
     }
@@ -19591,7 +19807,7 @@ fn park_reexecute_on_io_until(
 /// keyed registration.
 pub(crate) fn park_on_wait_entry(
     ctx: &mut dyn TrapContext,
-    owner: impl FnOnce() -> Option<alloc::sync::Arc<dyn narf_lib::readiness::ReadinessOwner>>,
+    owner: impl FnOnce() -> Option<Arc<dyn narf_lib::readiness::ReadinessOwner>>,
     interest: u32,
     deadline: u64,
 ) -> Option<bool> {
@@ -19800,14 +20016,12 @@ pub fn __test_stage_pending_exit_with_signal(
         *g = Some(BTreeMap::new());
     }
     if let Some(m) = g.as_mut() {
-        m.entry(parent)
-            .or_insert_with(alloc::vec::Vec::new)
-            .push(PendingExit {
-                child_pid: child,
-                status,
-                exit_signal,
-                ptraced: false,
-            });
+        m.entry(parent).or_default().push(PendingExit {
+            child_pid: child,
+            status,
+            exit_signal,
+            ptraced: false,
+        });
     }
 }
 
@@ -20077,13 +20291,12 @@ pub fn __test_parent_of_set_with_signal(child: u64, parent: u64, exit_signal: u8
 /// `task->children`: the processes that `task` itself created and that were not
 /// waited for yet, in the order of their pids.
 pub(crate) fn children_of(task: u64) -> alloc::vec::Vec<u64> {
-    let links = PARENT_OF.lock();
-    links.as_ref().map_or_else(alloc::vec::Vec::new, |map| {
-        map.iter()
-            .filter(|(_, link)| link.parent == task)
-            .map(|(&child, _)| child)
-            .collect()
-    })
+    let own = |(&child, link): (&u64, &ChildLink)| (link.parent == task).then_some(child);
+    narf_lib::sync::snapshot_pre_reserved(
+        || PARENT_OF.lock(),
+        |links| links.iter().flatten().filter_map(own).count(),
+        |links, out| out.extend(links.iter().flatten().filter_map(own)),
+    )
 }
 
 pub(crate) fn parent_of_remove(child: u64) {
@@ -20559,7 +20772,7 @@ fn move_children(
     // Already-exited, never-reaped children move to the selected reaper. A
     // same-thread-group transfer preserves the clone exit signal; an external
     // reparent resets it to SIGCHLD, exactly like Linux reparent_leader.
-    let stale: alloc::vec::Vec<PendingExit> = {
+    let stale: narf_lib::tcb_map::TcbChunks<PendingExit> = {
         let mut g = PENDING_EXITS[pending_exit_shard(parent_tid)].map.lock();
         g.as_mut()
             .and_then(|m| m.remove(&parent_tid))
@@ -20634,17 +20847,7 @@ fn move_children(
 
     // Still-running children: deliver each one's PR_SET_PDEATHSIG before the
     // rows move, then retarget them to the selected reaper.
-    let children: alloc::vec::Vec<u64> = {
-        let g = PARENT_OF.lock();
-        g.as_ref()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, link)| link.parent == parent_tid)
-                    .map(|(&c, _)| c)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let children = children_of(parent_tid);
     for child_pid in &children {
         let child_tid = pid_to_task_raw(*child_pid).unwrap_or(*child_pid);
         let sig = read_prctl(child_tid).pdeathsig;
@@ -20713,6 +20916,10 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     else {
         return;
     };
+    #[cfg(feature = "cgroup")]
+    if let Some(tid) = task_to_linux_tid_raw(task) {
+        narf_filesystem::cgroupfs::thread_becomes_leader(tid, pid);
+    }
     sched_exec_adopt(task, leader);
     let ids = [task, leader].map(narf_scheduler::TaskId);
     // The thread keeps its core scheduling cookie across the exec.
@@ -20765,6 +20972,8 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     // The thread goes on as the leader, traced as it was, with its stops.
     crate::ptrace::exec_transfer(task_to_linux_tid_raw(task).unwrap_or(task), pid);
     crate::jobctl::exec_transfer(task, leader);
+    #[cfg(feature = "cgroup")]
+    narf_filesystem::cgroupfs::leader_replaced(pid);
     crate::perf_event::exec_transfer(task, leader);
     TRACED_THREAD_EXIT.lock().remove(&leader);
     // The leader's own exit(2) status is not the process's any more.
@@ -21216,12 +21425,17 @@ pub(crate) fn for_each_group_member(tgid: u64, mut f: impl FnMut(u64) -> bool) {
 /// May include a task that has since exited (best-effort removal); callers
 /// re-check liveness. Replaces `task_pid_snapshot().filter(pid == tgid)`.
 pub(crate) fn thread_group_members(tgid: u64) -> alloc::vec::Vec<u64> {
-    TGID_MEMBERS
-        .lock()
-        .as_ref()
-        .and_then(|m| m.get(&tgid))
-        .map(|s| s.iter().copied().collect())
-        .unwrap_or_default()
+    narf_lib::sync::snapshot_pre_reserved(
+        || TGID_MEMBERS.lock(),
+        |groups| {
+            let group = groups.as_ref().and_then(|m| m.get(&tgid));
+            group.map_or(0, |tasks| tasks.len())
+        },
+        |groups, out| {
+            let group = groups.as_ref().and_then(|m| m.get(&tgid));
+            out.extend(group.into_iter().flatten().copied());
+        },
+    )
 }
 
 /// Test-only: drop a task's TASK_TO_PID row and its [`TGID_MEMBERS`] entry, so a
@@ -21281,13 +21495,21 @@ fn pid_task_shard(id: u64) -> usize {
 /// order. Group-wide signal and /proc walks need one coherent registry view;
 /// point lookups and mutations take only their key's shard.
 fn pid_task_snapshot() -> alloc::vec::Vec<(u64, u64)> {
-    let _mutation = PID_TASK_MUTATION.lock();
     let mut snapshot = alloc::vec::Vec::new();
+    let processes = || {
+        let shards = PID_TO_TASK.iter();
+        shards
+            .map(|shard| shard.map.lock().as_ref().map_or(0, |map| map.len()))
+            .sum::<usize>()
+    };
+    let mutation =
+        narf_lib::sync::lock_with_room(|| PID_TASK_MUTATION.lock(), &mut snapshot, |_| processes());
     for shard in PID_TO_TASK.iter() {
         if let Some(map) = shard.map.lock().as_ref() {
             snapshot.extend(map.iter().map(|(&pid, &task)| (pid, task)));
         }
     }
+    drop(mutation);
     snapshot.sort_unstable_by_key(|&(pid, _)| pid);
     snapshot
 }
@@ -21701,7 +21923,15 @@ pub fn task_to_pid_raw(task_raw: u64) -> Option<u64> {
 /// TaskId, so a `CLONE_THREAD` sibling releases its OWN fd-table ref
 /// and job-control state; the shared fd table (one `Arc` per thread)
 /// frees when the last sibling detaches.
-fn on_thread_exit(_pid: u64, tid: u64) {
+fn on_thread_exit(pid: u64, tid: u64) {
+    // Before the others can be the last: a main thread that goes first leaves a process
+    // that its cgroup can freeze without it.
+    #[cfg(feature = "cgroup")]
+    if thread_group_live_count(pid) > 1 && pid_to_task_raw(pid) == Some(tid) {
+        narf_filesystem::cgroupfs::leader_exited(pid);
+    }
+    #[cfg(not(feature = "cgroup"))]
+    let _ = pid;
     // A task that ran its own exit gave its descriptor table up there
     // (`group_exec::finish_exit`). One that the executor dropped did not, and
     // has no stack to wait on a filesystem with.
@@ -22073,15 +22303,12 @@ fn session_of_pgrp(pgrp: u64) -> Option<u64> {
         return Some(read_sid(current));
     }
 
-    let members: alloc::vec::Vec<u64> = PGID_TABLE
-        .lock()
-        .as_ref()
-        .map(|m| {
-            m.iter()
-                .filter_map(|(&task, &group)| (group == pgrp).then_some(task))
-                .collect()
-        })
-        .unwrap_or_default();
+    let member = |(&task, &group): (&u64, &u64)| (group == pgrp).then_some(task);
+    let members = narf_lib::sync::snapshot_pre_reserved(
+        || PGID_TABLE.lock(),
+        |groups| groups.iter().flatten().filter_map(member).count(),
+        |groups, out| out.extend(groups.iter().flatten().filter_map(member)),
+    );
     members
         .into_iter()
         .find(|&task| crate::task::task_get(task).is_some())
@@ -23414,8 +23641,8 @@ impl narf_filesystem::cgroupfs::Credential for CgroupCred {
 
 /// `current_cred()` for a cgroup file that is opened or a clone into a cgroup.
 #[cfg(feature = "cgroup")]
-fn cgroup_current_cred() -> Arc<dyn narf_filesystem::cgroupfs::Credential> {
-    Arc::new(CgroupCred(crate::cred::snapshot(current_task_id())))
+fn cgroup_current_cred() -> TcbArc<dyn narf_filesystem::cgroupfs::Credential> {
+    TcbArc::new(CgroupCred(crate::cred::snapshot(current_task_id())))
 }
 
 /// Calling task's fsuid in the host inode-id space, without materialising the
@@ -23684,7 +23911,7 @@ fn refresh_dir_mode(dir: &dyn narf_filesystem::DirOps) -> Result<(), narf_filesy
 
 /// The directory that `file` is, where more than its mode has a say in what a
 /// caller may do.
-fn served_dir(file: &dyn narf_filesystem::FileOps) -> Option<Arc<dyn narf_filesystem::DirOps>> {
+fn served_dir(file: &dyn narf_filesystem::FileOps) -> Option<TcbArc<dyn narf_filesystem::DirOps>> {
     file.as_dir()
         .filter(|dir| dir.mode_check() != narf_filesystem::ModeCheck::Vfs)
 }
@@ -25079,6 +25306,11 @@ fn mapping_limits(task: u64, authority: MlockAuthority) -> narf_memory::MremapLi
     }
 }
 
+/// [`mapping_limits`] of the running task, for the memory of the program it executes.
+pub(crate) fn current_mapping_limits() -> narf_memory::MremapLimits {
+    mapping_limits(current_task_id(), current_mlock_authority())
+}
+
 /// Resolve Linux prlimit's pid argument to a live task. A non-container build
 /// must still reject unregistered numeric IDs rather than manufacturing a
 /// default rlimit row for a phantom process.
@@ -25885,6 +26117,9 @@ struct ShmSegment {
     mode: u32,
     /// Creator's OUTER ProcessId (shmid_ds.shm_cpid), set at shmget.
     cpid: u64,
+    /// The task that made it, until that exits (`shm_creator`): it is among
+    /// the task's in [`SHM_CREATED`] while this is set.
+    creator: Option<u64>,
     /// OUTER ProcessId of the last shmat (shmid_ds.shm_lpid); 0 until the
     /// first attach. Rendered — translated into the reader's ns — by shmctl
     /// IPC_STAT. shmdt unmaps by address (no shmid in hand) so it is not
@@ -25894,12 +26129,16 @@ struct ShmSegment {
     dtime: i64,
     ctime: i64,
     nattch: u64,
-    /// Linux SHM_LOCKED state. Backing is eagerly resident; the shmem vtable
-    /// additionally blocks explicit frame migration while this is set.
+    /// Linux SHM_LOCKED state. The shmem vtable keeps the pages out of swap and
+    /// blocks explicit frame migration while this is set.
     locked: bool,
     /// `IPC_RMID` removes the id/key immediately but retains the backing and
     /// metadata until the last live (or in-progress) attachment is gone.
     removed: bool,
+    /// The pages it holds of `vm_committed_as`. A copy of this record holds none.
+    _commit: narf_memory::commit::Committed,
+    /// `newseg`: the memory cgroup of the task that made it pays for this record.
+    _memory: alloc::sync::Arc<narf_memory::KernelCharge>,
 }
 
 #[derive(Clone)]
@@ -25912,28 +26151,40 @@ struct ShmAttachment {
     /// The byte of the segment that is mapped at `base` (`vm_pgoff`): not 0 for
     /// an attachment that `mremap` made of the middle of another.
     offset: u64,
-    fragments: alloc::vec::Vec<(u64, u64)>,
+    fragments: ShmFragments,
     /// A destination record prepared before a shared `MREMAP_DONTUNMAP`
-    /// transaction mutates page tables. The per-address-space SysV mapping
+    /// transaction, or `shmat`, mutates page tables. The per-address-space SysV mapping
     /// transaction keeps this record private until commit; fixed-target punch
     /// accounting must preserve it while retiring the previous destination.
     pending_mremap: Option<u64>,
 }
 
+/// `(base, length)`. Holes make as many as a process may have mappings.
+type ShmFragments = narf_lib::tcb_map::TcbChunks<(u64, u64)>;
+
 type ShmAttachmentKey = (u64, u64); // (address-space incarnation, detach base)
+
+/// The attachments of one address space that start at one address.
+type ShmAttachmentRow = (ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>);
 
 /// Sorted attachment index with fallible preparation for insertion.
 ///
 /// BTreeMap has no stable fallible entry API: inserting a post-mremap
 /// destination could therefore invoke the kernel allocation-error handler
-/// after page tables had already changed. This compact index retains O(log n)
-/// exact lookup through binary search while allowing callers to reserve both
-/// the outer key slot and inner attachment slot before mutation. Insertion and
-/// removal shift O(n) records, which is acceptable for low-frequency SysV
-/// topology changes and does not affect normal `shmdt` lookup complexity.
+/// after page tables had already changed. The rows of an address space are an
+/// ordered list in short pieces, which retains O(log n) exact lookup through binary search
+/// while allowing callers to reserve both the outer key slot and inner
+/// attachment slot before mutation. Insertion and removal shift O(n) records,
+/// which is acceptable for low-frequency SysV topology changes and does not
+/// affect normal `shmdt` lookup complexity.
+///
+/// Each address space has a list of its own. It grows under a spinlock, where
+/// there is no long piece of memory to be had, and a process may have 65530
+/// attachments.
 #[derive(Default)]
 struct ShmAttachmentRegistry {
-    entries: alloc::vec::Vec<(ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>)>,
+    /// None is empty, but for a moment in [`Self::try_reserve_key`].
+    spaces: alloc::collections::BTreeMap<u64, narf_lib::tcb_map::TcbChunks<ShmAttachmentRow>>,
 }
 
 impl ShmAttachmentRegistry {
@@ -25941,73 +26192,70 @@ impl ShmAttachmentRegistry {
         Self::default()
     }
 
-    fn search(&self, key: ShmAttachmentKey) -> Result<usize, usize> {
-        self.entries
-            .binary_search_by_key(&key, |(entry_key, _)| *entry_key)
+    /// The place of the row for `key`, or else where it belongs.
+    fn search(
+        rows: &narf_lib::tcb_map::TcbChunks<ShmAttachmentRow>,
+        key: ShmAttachmentKey,
+    ) -> Result<usize, usize> {
+        let at = rows.partition_point(|(row_key, _)| *row_key < key);
+        match rows.get(at) {
+            Some((row_key, _)) if *row_key == key => Ok(at),
+            _ => Err(at),
+        }
     }
 
     fn get(&self, key: &ShmAttachmentKey) -> Option<&alloc::vec::Vec<ShmAttachment>> {
-        self.search(*key).ok().map(|index| &self.entries[index].1)
+        let rows = self.spaces.get(&key.0)?;
+        let index = Self::search(rows, *key).ok()?;
+        Some(&rows[index].1)
     }
 
     fn get_mut(&mut self, key: &ShmAttachmentKey) -> Option<&mut alloc::vec::Vec<ShmAttachment>> {
-        self.search(*key)
-            .ok()
-            .map(|index| &mut self.entries[index].1)
+        let rows = self.spaces.get_mut(&key.0)?;
+        let index = Self::search(rows, *key).ok()?;
+        Some(&mut rows[index].1)
     }
 
     fn contains_key(&self, key: &ShmAttachmentKey) -> bool {
-        self.search(*key).is_ok()
+        self.get(key).is_some()
     }
 
-    fn as_bounds(&self, as_key: u64) -> core::ops::Range<usize> {
-        let start = self
-            .entries
-            .partition_point(|((entry_as, _), _)| *entry_as < as_key);
-        let end = self
-            .entries
-            .partition_point(|((entry_as, _), _)| *entry_as <= as_key);
-        start..end
+    /// The rows of an address space, by the address of the attachment.
+    fn rows(&self, as_key: u64) -> impl Iterator<Item = &ShmAttachmentRow> {
+        self.spaces.get(&as_key).into_iter().flatten()
     }
 
-    fn as_slice(&self, as_key: u64) -> &[(ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>)] {
-        let bounds = self.as_bounds(as_key);
-        &self.entries[bounds]
-    }
-
-    fn as_slice_mut(
-        &mut self,
-        as_key: u64,
-    ) -> &mut [(ShmAttachmentKey, alloc::vec::Vec<ShmAttachment>)] {
-        let bounds = self.as_bounds(as_key);
-        &mut self.entries[bounds]
+    fn rows_mut(&mut self, as_key: u64) -> impl Iterator<Item = &mut ShmAttachmentRow> {
+        self.spaces.get_mut(&as_key).into_iter().flatten()
     }
 
     /// Ensure a key exists and its value Vec can accept `additional` records.
     /// Both allocations complete before the empty key is published.
     fn try_reserve_key(&mut self, key: ShmAttachmentKey, additional: usize) -> Result<(), ()> {
-        match self.search(key) {
-            Ok(index) => self.entries[index]
-                .1
-                .try_reserve_exact(additional)
-                .map_err(|_| ()),
-            Err(index) => {
-                let mut values = alloc::vec::Vec::new();
-                values.try_reserve_exact(additional).map_err(|_| ())?;
-                self.entries.try_reserve_exact(1).map_err(|_| ())?;
-                self.entries.insert(index, (key, values));
-                Ok(())
-            }
+        if let Some(entries) = self.get_mut(&key) {
+            return entries.try_reserve_exact(additional).map_err(|_| ());
         }
+        let mut values = alloc::vec::Vec::new();
+        values.try_reserve_exact(additional).map_err(|_| ())?;
+        let rows = self.spaces.entry(key.0).or_default();
+        if rows.try_reserve(1).is_err() {
+            if rows.is_empty() {
+                self.spaces.remove(&key.0);
+            }
+            return Err(());
+        }
+        let index = Self::search(rows, key).unwrap_or_else(|index| index);
+        rows.insert(index, (key, values));
+        Ok(())
     }
 
     /// Push after [`Self::try_reserve_key`], without allocation.
     fn push_reserved(&mut self, key: ShmAttachmentKey, attachment: ShmAttachment) {
-        let index = self
-            .search(key)
+        let entries = self
+            .get_mut(&key)
             .expect("reserved SysV attachment key disappeared");
-        debug_assert!(self.entries[index].1.len() < self.entries[index].1.capacity());
-        self.entries[index].1.push(attachment);
+        debug_assert!(entries.len() < entries.capacity());
+        entries.push(attachment);
     }
 
     fn try_push(
@@ -26023,16 +26271,28 @@ impl ShmAttachmentRegistry {
     }
 
     fn remove(&mut self, key: &ShmAttachmentKey) -> Option<alloc::vec::Vec<ShmAttachment>> {
-        self.search(*key)
-            .ok()
-            .map(|index| self.entries.remove(index).1)
+        let rows = self.spaces.get_mut(&key.0)?;
+        let index = Self::search(rows, *key).ok()?;
+        let (_, entries) = rows.remove(index);
+        if rows.is_empty() {
+            self.spaces.remove(&key.0);
+        }
+        Some(entries)
+    }
+
+    /// Take out all attachments of an address space.
+    fn remove_space(&mut self, as_key: u64) -> narf_lib::tcb_map::TcbChunks<ShmAttachmentRow> {
+        self.spaces.remove(&as_key).unwrap_or_default()
     }
 
     fn retain(
         &mut self,
         mut keep: impl FnMut(&ShmAttachmentKey, &mut alloc::vec::Vec<ShmAttachment>) -> bool,
     ) {
-        self.entries.retain_mut(|(key, entries)| keep(key, entries));
+        self.spaces.retain(|_, rows| {
+            rows.retain_mut(|(key, entries)| keep(key, entries));
+            !rows.is_empty()
+        });
     }
 }
 type ShmAddressSpaceOwners = alloc::collections::BTreeMap<u64, alloc::collections::BTreeSet<u64>>;
@@ -26041,6 +26301,11 @@ type ShmObjectKey = (u64, u64); // (IPC namespace id, namespace-local shmid)
 static SHM_SEGMENTS: narf_lib::sync::IrqSafeSpinLock<
     Option<alloc::collections::BTreeMap<ShmObjectKey, ShmSegment>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
+/// The segments that each task made (`sysvshm.shm_clist`). Taken after
+/// [`SHM_SEGMENTS`].
+static SHM_CREATED: narf_lib::sync::IrqSafeSpinLock<
+    alloc::collections::BTreeMap<u64, alloc::collections::BTreeSet<ShmObjectKey>>,
+> = narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
 static SHM_ATTACHMENTS: narf_lib::sync::IrqSafeSpinLock<Option<ShmAttachmentRegistry>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
 static SHM_AS_OWNERS: narf_lib::sync::IrqSafeSpinLock<Option<ShmAddressSpaceOwners>> =
@@ -26096,11 +26361,8 @@ fn current_shm_ipc_ns_id() -> u64 {
 /// `"%10d %10d  %4o %10lu %5u %5u  %5lu %5u %5u %5u %5u %10llu %10llu %10llu %10lu %10lu"`
 /// — one row per segment in the reader's IPC namespace.
 ///
-/// LINUX-GAP: the `rss` and `swap` columns are the segment's resident and
-/// swapped page counts, which Linux takes from the shmem inode's
-/// `shmem_inode_info`. NARF's shmem backing does not account either, so both
-/// read as 0 — `ipcs -m` shows the size and attach count from this row and
-/// reports no residency, rather than a number nothing measured.
+/// `rss` and `swap` are what the segment has in memory and in swap, in bytes
+/// (`shm_add_rss_swap`).
 pub fn proc_sysvipc_shm() -> alloc::string::String {
     use core::fmt::Write as _;
     #[cfg(feature = "container")]
@@ -26109,19 +26371,23 @@ pub fn proc_sysvipc_shm() -> alloc::string::String {
     let ns = current_shm_ipc_ns_id();
     let reader = current_task_id();
     let mut out = alloc::string::String::new();
-    let rows: alloc::vec::Vec<(u64, ShmSegment)> = {
-        let segments = SHM_SEGMENTS.lock();
-        segments
-            .as_ref()
-            .map(|map| {
-                map.iter()
+    let rows: alloc::vec::Vec<(u64, ShmSegment)> = narf_lib::sync::snapshot_pre_reserved(
+        || SHM_SEGMENTS.lock(),
+        |segments| segments.as_ref().map_or(0, |map| map.len()),
+        |segments, rows| {
+            rows.extend(
+                segments
+                    .iter()
+                    .flatten()
                     .filter(|((seg_ns, _), seg)| *seg_ns == ns && !seg.removed)
-                    .map(|((_, id), seg)| (*id, seg.clone()))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+                    .map(|((_, id), seg)| (*id, seg.clone())),
+            );
+        },
+    );
     for (id, seg) in rows {
+        // `shm_add_rss_swap`.
+        let (resident, swapped) =
+            shmem_vtable().map_or((0, 0), |vtable| (vtable.usage)(seg.handle, 0, u64::MAX));
         let _ = writeln!(
             out,
             "{:10} {:10}  {:4o} {:10} {:5} {:5}  {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10} {:10} {:10}",
@@ -26139,8 +26405,8 @@ pub fn proc_sysvipc_shm() -> alloc::string::String {
             seg.atime,
             seg.dtime,
             seg.ctime,
-            0,
-            0
+            resident * 4096,
+            swapped * 4096
         );
     }
     out
@@ -26172,26 +26438,43 @@ fn shm_forced_rmid(ipc_ns: u64) -> bool {
     crate::sysvipc::limits_of(ipc_ns).shm_rmid_forced
 }
 
-/// `ipc/shm.c::shm_destroy_orphaned`, which
-/// `proc_ipc_dointvec_minmax_orphans` runs the moment `shm_rmid_forced` is
-/// written: every segment in the namespace that is ALREADY unattached goes
-/// away immediately rather than waiting for a detach that will never come.
-pub fn shm_destroy_orphaned(ipc_ns: u64) {
-    let destroy: alloc::vec::Vec<u64> = {
-        let mut segments = SHM_SEGMENTS.lock();
-        let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
-        let orphans: alloc::vec::Vec<ShmObjectKey> = map
-            .iter()
-            .filter(|((ns, _), seg)| *ns == ipc_ns && seg.nattch == 0)
-            .map(|(object, _)| *object)
-            .collect();
-        orphans
-            .into_iter()
-            .filter_map(|object| map.remove(&object).map(|seg| seg.handle))
-            .collect()
-    };
+/// The segments of an IPC namespace: as many as its programs make.
+fn shm_objects_of(ipc_ns: u64) -> alloc::vec::Vec<ShmObjectKey> {
+    let own = |object: &&ShmObjectKey| object.0 == ipc_ns;
+    narf_lib::sync::snapshot_pre_reserved(
+        || SHM_SEGMENTS.lock(),
+        |segments| {
+            let objects = segments.iter().flat_map(|map| map.keys());
+            objects.filter(own).count()
+        },
+        |segments, out| {
+            let objects = segments.iter().flat_map(|map| map.keys());
+            out.extend(objects.filter(own).copied());
+        },
+    )
+}
+
+/// `shm_rmid`: the segment leaves the namespace, and its creator's list.
+fn shm_rmid(
+    segments: &mut alloc::collections::BTreeMap<ShmObjectKey, ShmSegment>,
+    object: &ShmObjectKey,
+) -> Option<ShmSegment> {
+    let segment = segments.remove(object)?;
+    if let Some(creator) = segment.creator {
+        let mut created = SHM_CREATED.lock();
+        if let Some(own) = created.get_mut(&creator) {
+            own.remove(object);
+            if own.is_empty() {
+                created.remove(&creator);
+            }
+        }
+    }
+    Some(segment)
+}
+
+fn shm_free_backings(handles: alloc::vec::Vec<u64>) {
     if let Some(vtable) = shmem_vtable() {
-        for handle in destroy {
+        for handle in handles {
             if handle != 0 {
                 (vtable.destroy)(handle);
             }
@@ -26199,78 +26482,166 @@ pub fn shm_destroy_orphaned(ipc_ns: u64) {
     }
 }
 
-/// Mirror Linux `shm_open` across fork. A separate address space gets one
-/// additional logical attachment for every inherited mapping; `CLONE_VM`
-/// merely adds another process owner of the same mm and does not change
-/// `shm_nattch`. What `MADV_DONTFORK` kept out of the child is not attached
-/// there (`dup_mmap` skips the mapping, and `shm_open` with it).
-fn shm_fork_process(
-    parent_as: &Arc<AddressSpace>,
-    child_as: &Arc<AddressSpace>,
-    child_pid: u64,
-    share_vm: bool,
-) {
-    let parent_key = shm_as_key(parent_as);
-    let child_key = shm_as_key(child_as);
-    let parent_tracked = SHM_AS_OWNERS
-        .lock()
-        .as_ref()
-        .is_some_and(|owners| owners.contains_key(&parent_key));
-    if !parent_tracked {
-        return;
-    }
-    let mapping_transaction = shm_mapping_transaction(parent_key);
-    let _mapping_guard = mapping_transaction.lock();
-    shm_register_as_owner(child_key, child_pid);
-    if share_vm {
-        return;
-    }
-
-    // A mapping the child did not get is not attached there.
-    let withheld: alloc::vec::Vec<_> = crate::mapped_file::mappings_with(
-        parent_as,
-        RegionPerms::DONT_FORK | RegionPerms::SYSV_SHM,
-    )
-    .collect();
-    let inherited = {
-        let mut attachments = SHM_ATTACHMENTS.lock();
-        let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        let inherited: alloc::vec::Vec<_> = map
-            .as_slice(parent_key)
-            .iter()
-            .flat_map(|((_, base), entries)| {
-                entries
-                    .iter()
-                    .cloned()
-                    .map(|entry| (*base, entry))
-                    .collect::<alloc::vec::Vec<_>>()
-            })
-            .filter_map(|(base, mut entry)| {
-                for &(lo, hi) in &withheld {
-                    shm_punch_fragments(&mut entry.fragments, lo, hi);
-                }
-                (!entry.fragments.is_empty()).then_some((base, entry))
-            })
-            .collect();
-        for (base, entry) in &inherited {
-            if map.try_push((child_key, *base), entry.clone()).is_err() {
-                panic!("could not reserve inherited SysV attachment registry entry");
+/// `ipc/shm.c::shm_destroy_orphaned`, which
+/// `proc_ipc_dointvec_minmax_orphans` runs the moment `shm_rmid_forced` is
+/// written: every segment in the namespace that is unattached and whose
+/// creator has exited goes away immediately rather than waiting for a detach
+/// that will never come.
+pub fn shm_destroy_orphaned(ipc_ns: u64) {
+    let objects = shm_objects_of(ipc_ns);
+    let mut destroy = alloc::vec::Vec::with_capacity(objects.len());
+    {
+        let mut segments = SHM_SEGMENTS.lock();
+        let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
+        for object in objects {
+            // `shm_try_destroy_orphaned`: one that is still on its creator's
+            // list goes with the creator ([`exit_shm`]).
+            let orphan = |seg: &ShmSegment| seg.nattch == 0 && seg.creator.is_none();
+            if map.get(&object).is_some_and(orphan) {
+                destroy.extend(shm_rmid(map, &object).map(|seg| seg.handle));
             }
         }
-        inherited
-    };
+    }
+    shm_free_backings(destroy);
+}
+
+/// `exit_shm`: the segments that the task `tid` made have no creator any more,
+/// and those that nobody has attached go with it under `shm_rmid_forced`.
+pub(crate) fn exit_shm(_pid: u64, tid: u64) {
+    let created = SHM_CREATED.lock().remove(&tid).unwrap_or_default();
+    let mut destroy = alloc::vec::Vec::new();
+    for object in created {
+        let gone = {
+            let mut segments = SHM_SEGMENTS.lock();
+            let Some(map) = segments.as_mut() else {
+                break;
+            };
+            let Some(seg) = map.get_mut(&object).filter(|seg| seg.creator == Some(tid)) else {
+                continue;
+            };
+            seg.creator = None;
+            if seg.nattch == 0 && shm_forced_rmid(object.0) {
+                shm_rmid(map, &object)
+            } else {
+                None
+            }
+        };
+        destroy.extend(gone.map(|seg| seg.handle));
+    }
+    shm_free_backings(destroy);
+}
+
+/// What of `fragments` lies in `mapped`, which is in the order of the addresses. The error
+/// is no memory for the list.
+fn shm_fragments_in(
+    fragments: &ShmFragments,
+    mapped: &ShmFragments,
+) -> Result<ShmFragments, ()> {
+    let mut kept = ShmFragments::new();
+    for &(base, len) in fragments {
+        let end = base.saturating_add(len);
+        let mut next = mapped.partition_point(|&(at, size)| at.saturating_add(size) <= base);
+        while let Some(&(at, size)) = mapped.get(next).filter(|range| range.0 < end) {
+            next += 1;
+            let (start, stop) = (at.max(base), at.saturating_add(size).min(end));
+            if let Some(last) = kept.last_mut().filter(|last| last.0 + last.1 == start) {
+                // `mprotect` cut the mapping, not the attachment.
+                last.1 += stop - start;
+            } else {
+                kept.try_reserve(1)?;
+                kept.push((start, stop - start));
+            }
+        }
+    }
+    Ok(kept)
+}
+
+/// Linux `dup_mmap` -> `shm_open`: `child` gets one logical attachment for each that it
+/// has a mapping of, and `shm_nattch` counts it. What `MADV_DONTFORK` kept out of the
+/// child is not attached there.
+///
+/// Part of memory's fork hook, which runs in the parent's VMA transaction. So the
+/// attachments fit the mappings that the child has, and a thread of the parent that
+/// detaches a segment from then on does not take it from the child, whose faults find the
+/// pages through its attachments ([`shm_fault`]).
+pub(crate) fn fork_address_space_shm(
+    parent: &AddressSpace,
+    child: &AddressSpace,
+) -> Result<(), narf_memory::AddressSpaceError> {
+    let no_memory = narf_memory::AddressSpaceError::AllocationFailed;
+    let (parent_key, child_key) = (shm_as_key_ref(parent), shm_as_key_ref(child));
+    let attached = SHM_ATTACHMENTS
+        .lock()
+        .as_ref()
+        .is_some_and(|map| map.spaces.contains_key(&parent_key));
+    if !attached {
+        return Ok(());
+    }
+    let mut mapped = ShmFragments::new();
+    for (start, end) in crate::mapped_file::mappings_with(child, RegionPerms::SYSV_SHM) {
+        mapped.try_reserve(1).map_err(|()| no_memory)?;
+        mapped.push((start, end - start));
+    }
     // `__shm_open`: the parent is the last to operate on the segment.
     let caller = current_task_id();
     let lpid = task_to_pid_raw(caller).unwrap_or(caller);
     let now = shm_now_seconds();
+    let mut attachments = SHM_ATTACHMENTS.lock();
+    let Some(map) = attachments.as_mut() else {
+        return Ok(());
+    };
+    // Counted before the parent can let go of its own.
     let mut segments = SHM_SEGMENTS.lock();
-    let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
-    for (_, attachment) in inherited {
-        if let Some(seg) = map.get_mut(&(attachment.ipc_ns, attachment.shmid)) {
-            seg.nattch = seg.nattch.saturating_add(1);
-            seg.lpid = lpid;
-            seg.atime = now;
-        }
+    // Nothing here waits for memory, as these are spinlocks: without it the fork fails, and
+    // the child's end detaches what it has by then.
+    let (mut row, mut at) = (0, 0);
+    while let Some(((_, base), entries)) =
+        (map.spaces.get(&parent_key)).and_then(|rows| rows.get(row))
+    {
+        let Some(entry) = entries.get(at) else {
+            (row, at) = (row + 1, 0);
+            continue;
+        };
+        at += 1;
+        let fragments = shm_fragments_in(&entry.fragments, &mapped).map_err(|()| no_memory)?;
+        let object = (entry.ipc_ns, entry.shmid);
+        let segment = segments.as_mut().and_then(|map| map.get_mut(&object));
+        let there = !fragments.is_empty() && entry.pending_mremap.is_none();
+        let Some(seg) = segment.filter(|_| there) else {
+            continue;
+        };
+        let inherited = ShmAttachment {
+            ipc_ns: entry.ipc_ns,
+            shmid: entry.shmid,
+            base: entry.base,
+            offset: entry.offset,
+            fragments,
+            pending_mremap: None,
+        };
+        let key = (child_key, *base);
+        map.try_push(key, inherited).map_err(|_| no_memory)?;
+        seg.nattch = seg.nattch.saturating_add(1);
+        seg.lpid = lpid;
+        seg.atime = now;
+    }
+    Ok(())
+}
+
+/// The new process `child_pid` runs in `child_as`: what is attached there stays until its
+/// last process ends. With `CLONE_VM` that is the memory of the parent, whose attachments
+/// do not count twice.
+fn shm_fork_process(
+    parent_as: &Arc<AddressSpace>,
+    child_as: &Arc<AddressSpace>,
+    child_pid: u64,
+) {
+    let parent_key = shm_as_key(parent_as);
+    let parent_tracked = SHM_AS_OWNERS
+        .lock()
+        .as_ref()
+        .is_some_and(|owners| owners.contains_key(&parent_key));
+    if parent_tracked {
+        shm_register_as_owner(shm_as_key(child_as), child_pid);
     }
 }
 
@@ -26281,17 +26652,13 @@ pub(crate) fn shm_process_exit(pid: u64, _tid: u64) {
         let mut owners = SHM_AS_OWNERS.lock();
         let map = owners.get_or_insert_with(alloc::collections::BTreeMap::new);
         let mut closing = alloc::vec::Vec::new();
-        let keys: alloc::vec::Vec<_> = map.keys().copied().collect();
-        for key in keys {
-            let remove = map.get_mut(&key).is_some_and(|pids| {
-                pids.remove(&pid);
-                pids.is_empty()
-            });
-            if remove {
-                map.remove(&key);
+        map.retain(|&key, pids| {
+            pids.remove(&pid);
+            if pids.is_empty() {
                 closing.push(key);
             }
-        }
+            !pids.is_empty()
+        });
         closing
     };
     shm_close_address_spaces(&closing_keys, pid);
@@ -26306,11 +26673,10 @@ pub fn drop_address_space_shm(address_space_id: u64) {
         .lock()
         .as_mut()
         .is_some_and(|owners| owners.remove(&address_space_id).is_some());
-    let attached = SHM_ATTACHMENTS.lock().as_ref().is_some_and(|map| {
-        map.entries
-            .iter()
-            .any(|((key, _), _)| *key == address_space_id)
-    });
+    let attached = SHM_ATTACHMENTS
+        .lock()
+        .as_ref()
+        .is_some_and(|map| map.spaces.contains_key(&address_space_id));
     if tracked || attached {
         shm_close_address_spaces(&[address_space_id], 0);
     } else if let Some(map) = SHM_MAPPING_TRANSACTIONS.lock().as_mut() {
@@ -26338,19 +26704,15 @@ fn shm_close_address_spaces(closing_keys: &[u64], pid: u64) {
     let detached = {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        let keys: alloc::vec::Vec<_> = map
-            .entries
+        closing_keys
             .iter()
-            .map(|(key, _)| *key)
-            .filter(|(as_key, _)| closing_keys.contains(as_key))
-            .collect();
-        keys.into_iter()
-            .flat_map(|key| map.remove(&key).unwrap_or_default())
+            .flat_map(|&key| map.remove_space(key))
+            .flat_map(|(_, entries)| entries)
             .map(|attachment| (attachment.ipc_ns, attachment.shmid))
-            .collect::<alloc::vec::Vec<_>>()
+            .collect::<narf_lib::tcb_map::TcbChunks<_>>()
     };
     let now = shm_now_seconds();
-    let mut destroy = alloc::vec::Vec::new();
+    let mut destroy = narf_lib::tcb_map::TcbChunks::new();
     {
         let mut segments = SHM_SEGMENTS.lock();
         let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
@@ -26364,7 +26726,7 @@ fn shm_close_address_spaces(closing_keys: &[u64], pid: u64) {
             }
             seg.dtime = now;
             if seg.nattch == 0 && (seg.removed || shm_forced_rmid(object.0)) {
-                if let Some(seg) = map.remove(&object) {
+                if let Some(seg) = shm_rmid(map, &object) {
                     destroy.push(seg.handle);
                 }
             }
@@ -26436,7 +26798,7 @@ fn shm_cancel_attach(object: ShmObjectKey) {
         };
         seg.nattch = seg.nattch.saturating_sub(1);
         if seg.nattch == 0 && (seg.removed || shm_forced_rmid(object.0)) {
-            map.remove(&object).map(|seg| seg.handle)
+            shm_rmid(map, &object).map(|seg| seg.handle)
         } else {
             None
         }
@@ -26463,7 +26825,8 @@ pub(crate) enum ShmMremapPrepareError {
 /// Registry transaction prepared before a shared `MREMAP_DONTUNMAP` page-table
 /// operation. A SysV source installs one hidden destination attachment up
 /// front, so commit performs no attachment allocation after memory has changed.
-/// Non-SysV shared sources still carry fixed-target punch accounting.
+/// Non-SysV shared sources still carry fixed-target punch accounting. `shmat`
+/// prepares its attachment in the same way.
 ///
 /// The caller must keep `shm_mapping_transaction(as_key)` locked from prepare
 /// through commit/abort. Dropping this value rolls back only the hidden SysV
@@ -26508,8 +26871,7 @@ fn shm_object_at(as_key: u64, uaddr: u64) -> Option<(u64, u64)> {
         let attachments = SHM_ATTACHMENTS.lock();
         let attachment = attachments
             .as_ref()?
-            .as_slice(as_key)
-            .iter()
+            .rows(as_key)
             .flat_map(|(_, entries)| entries)
             .filter(|attachment| shm_attachment_covers(attachment, uaddr, uaddr + 1))
             .min_by_key(|attachment| attachment.pending_mremap.is_some())?;
@@ -26521,6 +26883,119 @@ fn shm_object_at(as_key: u64, uaddr: u64) -> Option<(u64, u64)> {
     let segments = SHM_SEGMENTS.lock();
     let segment = segments.as_ref()?.get(&object)?;
     Some((segment.handle, offset))
+}
+
+/// `shm_fault`: the page of the segment that the address space `as_key` has attached at `va`,
+/// with a reference for the mapping. `None` if it has none there.
+pub(crate) fn shm_fault(
+    as_key: u64,
+    va: u64,
+) -> Option<Result<u64, narf_memory::shmem::ShmemError>> {
+    let (handle, offset) = shm_object_at(as_key, va)?;
+    Some((shmem_vtable()?.fault)(handle, offset))
+}
+
+/// Test-only: the handle of the segment `shmid` in the caller's namespace.
+#[doc(hidden)]
+pub(crate) fn __test_shm_handle(shmid: u64) -> Option<u64> {
+    #[cfg(feature = "container")]
+    let ns = current_shm_ipc_ns().id();
+    #[cfg(not(feature = "container"))]
+    let ns = current_shm_ipc_ns_id();
+    let object = (ns, shmid);
+    let segments = SHM_SEGMENTS.lock();
+    segments.as_ref()?.get(&object).map(|segment| segment.handle)
+}
+
+/// How many of the `pages` pages from `va` on, of the segment that the address space `as_key`
+/// has attached there, are in memory, and how many in swap.
+pub(crate) fn shm_usage(as_key: u64, va: u64, pages: u64) -> (u64, u64) {
+    let Some((handle, offset)) = shm_object_at(as_key, va) else {
+        return (0, 0);
+    };
+    let first = offset >> 12;
+    shmem_vtable().map_or((0, 0), |vtable| {
+        (vtable.usage)(handle, first, first.saturating_add(pages))
+    })
+}
+
+/// [`FileOps::with_shared_policy`](narf_filesystem::FileOps::with_shared_policy) for the segment
+/// `handle`.
+pub(crate) fn with_shm_policy(
+    handle: u64,
+    f: &mut dyn FnMut(&narf_memory::SharedPolicy),
+) -> bool {
+    shmem_vtable().is_some_and(|vtable| (vtable.policy)(handle, f))
+}
+
+/// A part of a segment that is attached somewhere: the segment's handle, the address, and the
+/// pages `[first, last)` of the segment there.
+pub(crate) type ShmPolicyRange = (u64, u64, u64, u64);
+
+/// The parts of segments that the address space `as_key` has attached in `[start, end)`: the
+/// segment, and the rest as in [`ShmPolicyRange`].
+fn shm_attached_parts(
+    attachments: &Option<ShmAttachmentRegistry>,
+    as_key: u64,
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = (ShmObjectKey, u64, u64, u64)> + '_ {
+    let rows = (attachments.iter()).flat_map(move |attachments| attachments.rows(as_key));
+    rows.flat_map(|(_, entries)| entries)
+        .flat_map(move |attachment| {
+            attachment.fragments.iter().filter_map(move |&(at, len)| {
+                let base = at.max(start);
+                let to = at.saturating_add(len).min(end);
+                let first = (attachment.offset + base.checked_sub(attachment.base)?) >> 12;
+                let object = (attachment.ipc_ns, attachment.shmid);
+                (base < to).then(|| (object, base, first, first + ((to - base) >> 12)))
+            })
+        })
+}
+
+/// The segments that the address space `as_key` has attached in `[start, end)`. The error is no
+/// memory for the list.
+pub(crate) fn shm_policy_ranges(
+    as_key: u64,
+    start: u64,
+    end: u64,
+) -> Result<alloc::vec::Vec<ShmPolicyRange>, narf_memory::SharedPolicyFull> {
+    let mut found = alloc::vec::Vec::new();
+    // They are as many as a program makes, so the room is made with the table's lock free.
+    loop {
+        let attachments = SHM_ATTACHMENTS.lock();
+        let most = shm_attached_parts(&attachments, as_key, start, end).count();
+        if most <= found.capacity() {
+            found.extend(shm_attached_parts(&attachments, as_key, start, end));
+            break;
+        }
+        drop(attachments);
+        found
+            .try_reserve_exact(most)
+            .map_err(|_| narf_memory::SharedPolicyFull)?;
+    }
+    let mut ranges = alloc::vec::Vec::new();
+    ranges
+        .try_reserve(found.len())
+        .map_err(|_| narf_memory::SharedPolicyFull)?;
+    let segments = SHM_SEGMENTS.lock();
+    ranges.extend(found.iter().filter_map(|&(object, base, first, last)| {
+        let segment = segments.as_ref()?.get(&object)?;
+        Some((segment.handle, base, first, last))
+    }));
+    Ok(ranges)
+}
+
+/// [`vma_policy_in`] for a program that asks: an attached segment has its policies itself, too
+/// (`shm_get_policy`).
+fn told_vma_policy(scope: u64, va: u64) -> Option<StoredPolicy> {
+    if let Some((handle, offset)) = shm_object_at(scope, va) {
+        let mut policy = None;
+        if with_shm_policy(handle, &mut |shared| policy = shared.at(offset >> 12)) {
+            return policy.map(StoredPolicy::from_range);
+        }
+    }
+    vma_policy_in(scope, va)
 }
 
 fn shm_attachment_intersects(attachment: &ShmAttachment, lo: u64, hi: u64) -> bool {
@@ -26540,7 +27015,7 @@ fn shm_prepare_punch_capacity(
     let mut attachments = SHM_ATTACHMENTS.lock();
     let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
     let mut detach_bound = 0usize;
-    for ((key, _), entries) in map.as_slice_mut(as_key) {
+    for ((key, _), entries) in map.rows_mut(as_key) {
         if *key != as_key {
             continue;
         }
@@ -26570,7 +27045,7 @@ fn shm_prepare_punch_capacity(
                 .fold(0usize, usize::saturating_add);
             attachment
                 .fragments
-                .try_reserve_exact(splits)
+                .try_reserve(splits)
                 .map_err(|_| ShmMremapPrepareError::AllocationFailed)?;
         }
     }
@@ -26725,7 +27200,7 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
         let mut source = None;
         let mut saw_partial = false;
         if let Some(map) = attachments.as_ref() {
-            for ((key, _), entries) in map.as_slice(as_key) {
+            for ((key, _), entries) in map.rows(as_key) {
                 if *key != as_key {
                     continue;
                 }
@@ -26771,14 +27246,38 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
         return Err(ShmMremapPrepareError::SegmentMissing);
     }
 
+    shm_prepare_attachment(
+        as_key,
+        object,
+        offset,
+        (new_base, new_len),
+        lpid,
+        destroy_after_punch,
+    )
+}
+
+/// Install the hidden attachment of the segment `object`, from its byte `offset` on, for the
+/// mapping `(base, length)` that `mremap` or `shmat` is about to make. So that call has
+/// nothing left to fail once the mapping is there, and a fault in it finds its segment.
+/// `destroy_after_punch` has room for the segments that go with what is replaced.
+///
+/// The caller holds `shm_mapping_transaction(as_key)` until the plan is consumed or dropped.
+fn shm_prepare_attachment(
+    as_key: u64,
+    object: ShmObjectKey,
+    offset: u64,
+    (new_base, new_len): (u64, u64),
+    lpid: u64,
+    destroy_after_punch: alloc::vec::Vec<u64>,
+) -> Result<PreparedShmMremapAlias, ShmMremapPrepareError> {
     let token = SHM_NEXT_MREMAP_PREPARATION
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(1)
         })
         .map_err(|_| ShmMremapPrepareError::TokenExhausted)?;
-    let mut fragments = alloc::vec::Vec::new();
+    let mut fragments = ShmFragments::new();
     fragments
-        .try_reserve_exact(1)
+        .try_reserve(1)
         .map_err(|_| ShmMremapPrepareError::AllocationFailed)?;
     fragments.push((new_base, new_len));
 
@@ -26873,7 +27372,7 @@ impl PreparedShmMremapAlias {
                 segment.lpid = self.lpid;
                 segment.dtime = now;
                 if segment.nattch == 0 && (segment.removed || shm_forced_rmid(object.0)) {
-                    if let Some(segment) = segment_map.remove(&object) {
+                    if let Some(segment) = shm_rmid(segment_map, &object) {
                         // Capacity was reserved for every possibly detached
                         // attachment, an upper bound on destroyed segments.
                         self.destroy_after_punch.push(segment.handle);
@@ -26901,10 +27400,20 @@ impl PreparedShmMremapAlias {
         if target_punched {
             self.apply_prepared_punch(self.new_base, self.new_base + self.len);
         }
-        self.commit_pending();
+        self.commit_pending(1);
     }
 
-    fn commit_pending(&mut self) {
+    /// [`Self::commit`] for `shmat`, which has counted its attachment in `shm_nattch` since
+    /// it looked the segment up.
+    pub(crate) fn commit_counted(mut self, target_punched: bool) {
+        if target_punched {
+            self.apply_prepared_punch(self.new_base, self.new_base + self.len);
+        }
+        self.commit_pending(0);
+    }
+
+    /// Publish the hidden attachment, which adds `count` to `shm_nattch`.
+    fn commit_pending(&mut self, count: u64) {
         let Some((token, object)) = self.pending else {
             return;
         };
@@ -26925,7 +27434,7 @@ impl PreparedShmMremapAlias {
                 .as_mut()
                 .and_then(|segments| segments.get_mut(&object))
                 .expect("live SysV mremap source lost its backing segment");
-            segment.nattch = segment.nattch.saturating_add(1);
+            segment.nattch = segment.nattch.saturating_add(count);
             segment.lpid = self.lpid;
             segment.atime = now;
             attachment.pending_mremap = None;
@@ -26939,7 +27448,7 @@ impl PreparedShmMremapAlias {
         if target_punched {
             self.apply_prepared_punch(self.new_base, self.new_base + self.len);
         }
-        self.commit_pending();
+        self.commit_pending(1);
         self.apply_prepared_punch(old_base, old_base + old_len);
     }
 
@@ -26984,8 +27493,8 @@ impl Drop for PreparedShmMremapAlias {
 }
 
 /// Take `[lo, hi)` out of an attachment's `(base, length)` fragments.
-fn shm_punch_fragments(fragments: &mut alloc::vec::Vec<(u64, u64)>, lo: u64, hi: u64) {
-    let mut kept = alloc::vec::Vec::new();
+fn shm_punch_fragments(fragments: &mut ShmFragments, lo: u64, hi: u64) {
+    let mut kept = ShmFragments::new();
     for &(base, len) in fragments.iter() {
         let end = base.saturating_add(len);
         if end <= lo || base >= hi {
@@ -27006,11 +27515,11 @@ fn shm_punch_fragments(fragments: &mut alloc::vec::Vec<(u64, u64)>, lo: u64, hi:
 /// attachments detach; partially covered ones retain the surviving fragments
 /// so a later `shmdt(original_base)` still finds and removes them.
 fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
-    let mut detached_ids = alloc::vec::Vec::new();
+    let mut detached_ids = narf_lib::tcb_map::TcbChunks::new();
     {
         let mut attachments = SHM_ATTACHMENTS.lock();
         let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        for (_, entries) in map.as_slice_mut(as_key) {
+        for (_, entries) in map.rows_mut(as_key) {
             let mut surviving = alloc::vec::Vec::new();
             for mut attachment in core::mem::take(entries) {
                 // A prepared mremap alias occupies its destination slot before
@@ -27035,7 +27544,7 @@ fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
         return;
     }
     let now = shm_now_seconds();
-    let mut destroy = alloc::vec::Vec::new();
+    let mut destroy = narf_lib::tcb_map::TcbChunks::new();
     {
         let mut segments = SHM_SEGMENTS.lock();
         let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
@@ -27047,7 +27556,7 @@ fn shm_record_fixed_punch(as_key: u64, lo: u64, hi: u64, lpid: u64) {
             seg.lpid = lpid;
             seg.dtime = now;
             if seg.nattch == 0 && (seg.removed || shm_forced_rmid(object.0)) {
-                if let Some(seg) = map.remove(&object) {
+                if let Some(seg) = shm_rmid(map, &object) {
                     destroy.push(seg.handle);
                 }
             }
@@ -27088,6 +27597,7 @@ mod shm_mremap_registry_tests {
                     cgid: 0,
                     mode: 0o600,
                     cpid: 1,
+                    creator: None,
                     lpid: 0,
                     atime: 0,
                     dtime: 0,
@@ -27095,6 +27605,8 @@ mod shm_mremap_registry_tests {
                     nattch,
                     locked: false,
                     removed: false,
+                    _commit: narf_memory::commit::Committed::new(),
+                    _memory: Default::default(),
                 },
             );
     }
@@ -27105,7 +27617,7 @@ mod shm_mremap_registry_tests {
             shmid: object.1,
             base,
             offset: 0,
-            fragments,
+            fragments: fragments.into_iter().collect(),
             pending_mremap: None,
         };
         if SHM_ATTACHMENTS
@@ -27169,7 +27681,7 @@ mod shm_mremap_registry_tests {
                 .is_some_and(|entries| {
                     entries.len() == 1
                         && entries[0].base == TARGET
-                        && entries[0].fragments == alloc::vec![(TARGET, 0x2000)]
+                        && entries[0].fragments.iter().eq(&[(TARGET, 0x2000)])
                         && entries[0].pending_mremap.is_none()
                 });
             let accounted = SHM_SEGMENTS
@@ -27283,7 +27795,7 @@ mod shm_mremap_registry_tests {
             let map = attachments.as_ref().ok_or("attachment table disappeared")?;
             if map.contains_key(&(AS_KEY, TARGET))
                 || map.get(&(AS_KEY, SOURCE)).is_none_or(|entries| {
-                    entries.len() != 1 || entries[0].fragments != alloc::vec![(SOURCE, 0x1000)]
+                    entries.len() != 1 || !entries[0].fragments.iter().eq(&[(SOURCE, 0x1000)])
                 })
             {
                 return Err("failed fixed move did not mirror target+source shrink");
@@ -27533,15 +28045,11 @@ mod child_reap_signalfd_tests {
 /// attachment records retain the backing until final detach/process exit.
 #[cfg(feature = "container")]
 pub(crate) fn shm_ipc_namespace_drop(ipc_ns: u64) {
-    let mut destroy = alloc::vec::Vec::new();
+    let objects = shm_objects_of(ipc_ns);
+    let mut destroy = alloc::vec::Vec::with_capacity(objects.len());
     {
         let mut segments = SHM_SEGMENTS.lock();
         let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
-        let objects: alloc::vec::Vec<_> = map
-            .keys()
-            .filter(|(namespace, _)| *namespace == ipc_ns)
-            .copied()
-            .collect();
         for object in objects {
             let Some(seg) = map.get_mut(&object) else {
                 continue;
@@ -27549,7 +28057,7 @@ pub(crate) fn shm_ipc_namespace_drop(ipc_ns: u64) {
             seg.removed = true;
             seg.key = 0;
             if seg.nattch == 0 {
-                if let Some(seg) = map.remove(&object) {
+                if let Some(seg) = shm_rmid(map, &object) {
                     destroy.push(seg.handle);
                 }
             }

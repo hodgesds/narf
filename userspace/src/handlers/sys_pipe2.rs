@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 pub(crate) fn sys_pipe2(ctx: &mut dyn TrapContext) {
@@ -54,19 +55,23 @@ pub(crate) fn sys_pipe2(ctx: &mut dyn TrapContext) {
     // O_DIRECT never appears in the read fd's status flags and F_GETFL on the
     // read end must not report it.
     let packetized = flags & direct_bit != 0;
+    let task = current_task_id();
+    if let Err(errno) = crate::pipe::room_for_pipe(task) {
+        ctx.set_return(errno_ret(errno));
+        return;
+    }
     let (rd, wr) = crate::pipe::pipe_pair_flags(packetized);
     let direct = if packetized { crate::fd::O_DIRECT } else { 0 };
-    let task = current_task_id();
     let fds = fd::install_pair(
         task,
         crate::fd::FdEntry {
-            ops: rd as alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+            ops: rd as TcbArc<dyn narf_filesystem::FileOps>,
             offset: 0,
             flags: install_flags,
             status_flags: crate::fd::O_RDONLY | nb,
         },
         crate::fd::FdEntry {
-            ops: wr as alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+            ops: wr as TcbArc<dyn narf_filesystem::FileOps>,
             offset: 0,
             flags: install_flags,
             status_flags: crate::fd::O_WRONLY | nb | direct,

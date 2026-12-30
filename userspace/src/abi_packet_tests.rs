@@ -1893,8 +1893,12 @@ fn smoke_abi_packet_membership() -> TestResult {
                 Syscall::Ioctl,
                 a2(fd, SIOCGIFFLAGS, ifr.as_mut_ptr() as u64),
             ) == Some(0)
-                && u16::from_ne_bytes([ifr[16], ifr[17]]) & 0x100 != 0,
-            "PACKET_MR_PROMISC is visible through SIOCGIFFLAGS",
+                && u16::from_ne_bytes([ifr[16], ifr[17]]) & 0x100 == 0,
+            "PACKET_MR_PROMISC is not the IFF_PROMISC that programs set",
+        )?;
+        expect(
+            narf_net::iface::lookup(NIC).is_some_and(|dev| dev.flags() & 0x100 != 0),
+            "PACKET_MR_PROMISC is not in dev->flags",
         )?;
         expect(
             setsockopt(
@@ -2138,7 +2142,7 @@ fn smoke_abi_packet_bond_ioctls() -> TestResult {
             "SIOCBONDENSLAVE",
         )?;
         narf_net::iface::register(FIXED, [0x02, 0, 0, 0, 0xb1, 0x02], capture_send);
-        narf_net::iface::set_device_control(FIXED, alloc::sync::Arc::new(FixedAddress));
+        narf_net::iface::set_device_control(FIXED, narf_lib::tcb_arena::TcbArc::new(FixedAddress));
         expect(
             request(SIOCBONDENSLAVE, BOND, FIXED.as_bytes()) == Some(EADDRNOTAVAIL),
             "a slave that refuses the bond's address: its driver's errno",
@@ -2781,7 +2785,7 @@ fn smoke_abi_netlink_tc_taprio_cbs_etf_and_ethtool_mm() -> TestResult {
     }
     with_setup(|| {
         let ifindex = nic(true)?;
-        let ctrl = alloc::sync::Arc::new(TsnNic::new());
+        let ctrl = narf_lib::tcb_arena::TcbArc::new(TsnNic::new());
         narf_net::iface::set_device_control(NIC, ctrl.clone());
 
         // 1. NETLINK_ROUTE (0): configure taprio, cbs (queue 0), and etf (queue 1).
@@ -3088,11 +3092,11 @@ fn smoke_abi_af_xdp_user_umem_and_mmap_rings() -> TestResult {
             Ok(a) => alloc::sync::Arc::new(a),
             Err(_) => return Err("failed to create user AddressSpace"),
         };
-        *XDP_TEST_AS.lock() = Some(aspace.clone());
+        drop(XDP_TEST_AS.replace(Some(aspace.clone())));
         crate::handlers::install_address_space_lookup(lookup_xdp_as);
         let res = (|| {
             let ifindex = nic(true)?;
-            let xsk_nic = alloc::sync::Arc::new(XskTestNic::new());
+            let xsk_nic = narf_lib::tcb_arena::TcbArc::new(XskTestNic::new());
             narf_net::iface::set_device_control(NIC, xsk_nic.clone());
 
             // Open standard Linux AF_XDP (44), SOCK_RAW (3), protocol 0.
@@ -3235,7 +3239,7 @@ fn smoke_abi_af_xdp_user_umem_and_mmap_rings() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *XDP_TEST_AS.lock() = None;
+        drop(XDP_TEST_AS.replace(None));
         res
     })
 }
@@ -3276,7 +3280,7 @@ fn smoke_abi_af_xdp_umem_is_memory_the_caller_may_write() -> TestResult {
             Ok(a) => alloc::sync::Arc::new(a),
             Err(_) => return Err("failed to create user AddressSpace"),
         };
-        *UMEM_TEST_AS.lock() = Some(aspace.clone());
+        drop(UMEM_TEST_AS.replace(Some(aspace.clone())));
         crate::handlers::install_address_space_lookup(lookup_umem_as);
         let access = |addr: u64, buf: narf_memory::RemoteBuf<'_>| {
             let access = narf_memory::RemoteAccess {
@@ -3341,7 +3345,7 @@ fn smoke_abi_af_xdp_umem_is_memory_the_caller_may_write() -> TestResult {
             Ok(())
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *UMEM_TEST_AS.lock() = None;
+        drop(UMEM_TEST_AS.replace(None));
         res
     })
 }

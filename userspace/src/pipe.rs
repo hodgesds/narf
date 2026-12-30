@@ -27,6 +27,7 @@ use crate::errno::*;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FsFuture, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -308,7 +309,13 @@ pub(crate) fn resize(ops: &dyn FileOps, arg: u32) -> Option<Result<usize, u64>> 
         if requested > narf_filesystem::procfs::sys_fs::pipe_max_size() as usize {
             return Err(EPERM as u64);
         }
-        lock_queue(endpoint.queue()).resize(requested / PIPE_BUF)?;
+        let slots = requested / PIPE_BUF;
+        let memory = narf_memory::KernelCharge::waiting(
+            narf_memory::kmem::KernelItem::SlabUnreclaimable,
+            PipeBufs::array_bytes(slots),
+        )
+        .ok_or(ENOMEM as u64)?;
+        lock_queue(endpoint.queue()).resize(slots, memory)?;
         endpoint.publish(queue::Transfer::RESIZED);
         Ok(requested)
     })())
@@ -522,6 +529,22 @@ struct PipeShared {
     /// Linux `pipe_inode_info::poll_usage`: once a persistent poll/epoll
     /// registration exists, same-level I/O events must continue firing.
     poll_usage: AtomicBool,
+    /// `alloc_pipe_info`: the memory cgroup of the task that made it.
+    _memory: narf_memory::KernelCharge,
+}
+
+/// Whether the memory cgroup of the task has room for a new pipe and its two files, asked
+/// before anything of it is made. The error is that of `create_pipe_files`: without a pipe it
+/// is `ENFILE`, and without a file `ENOMEM`.
+pub(crate) fn room_for_pipe(task: u64) -> Result<(), i64> {
+    const BYTES: u64 = size_of::<PipeShared>() as u64 + PipeBufs::NEW_ARRAY_BYTES;
+    if !narf_memory::kmem::charge_first(BYTES) {
+        return Err(ENFILE);
+    }
+    if !crate::fd::room_to_open(task, 2) {
+        return Err(ENOMEM);
+    }
+    Ok(())
 }
 
 /// A blocked reader or writer queues its own wait entry on the pipe's cell.
@@ -673,13 +696,13 @@ impl core::fmt::Debug for PipeWrite {
 /// Allocate a new pipe pair. Both halves share a single
 /// `Arc<PipeShared>`; dropping either flips the corresponding
 /// `*_closed` flag for the peer to observe.
-pub fn pipe_pair() -> (Arc<PipeRead>, Arc<PipeWrite>) {
+pub fn pipe_pair() -> (TcbArc<PipeRead>, TcbArc<PipeWrite>) {
     pipe_pair_flags(false)
 }
 
 /// Allocate a pipe pair whose write end is in packet mode when `packetized`
 /// (`pipe2(O_DIRECT)`).
-pub fn pipe_pair_flags(packetized: bool) -> (Arc<PipeRead>, Arc<PipeWrite>) {
+pub fn pipe_pair_flags(packetized: bool) -> (TcbArc<PipeRead>, TcbArc<PipeWrite>) {
     let shared = Arc::new(PipeShared {
         id: narf_filesystem::inode_id::PseudoFs::Pipe.new_inode(),
         queue: queue::Queue::new(PipeBufs::new()),
@@ -690,12 +713,13 @@ pub fn pipe_pair_flags(packetized: bool) -> (Arc<PipeRead>, Arc<PipeWrite>) {
         readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
         readiness_active: AtomicBool::new(false),
         poll_usage: AtomicBool::new(false),
+        _memory: narf_memory::KernelCharge::current_anyway(size_of::<PipeShared>() as u64),
     });
     (
-        Arc::new(PipeRead {
+        TcbArc::new(PipeRead {
             shared: shared.clone(),
         }),
-        Arc::new(PipeWrite {
+        TcbArc::new(PipeWrite {
             shared,
             packetized: AtomicBool::new(packetized),
         }),
@@ -940,8 +964,8 @@ impl PipeRead {
 
 impl Drop for PipeRead {
     fn drop(&mut self) {
-        // The fd-table holds an `Arc<dyn FileOps>` per slot, so this
-        // Drop only fires when the *last* `Arc<PipeRead>` (across
+        // The fd-table holds an `TcbArc<dyn FileOps>` per slot, so this
+        // Drop only fires when the *last* `TcbArc<PipeRead>` (across
         // every dup'd fd in every task) goes away — at that point
         // there are no readers left and the writer should observe
         // EOF on its side.

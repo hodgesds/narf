@@ -4,6 +4,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -120,7 +121,7 @@ impl narf_filesystem::ReservedFd for ReservedDeviceFd {
 
     fn install(
         self: Box<Self>,
-        file: Arc<dyn narf_filesystem::FileOps>,
+        file: TcbArc<dyn narf_filesystem::FileOps>,
         status_flags: u32,
     ) -> Result<i32, narf_filesystem::FsError> {
         narf_filesystem::validate_install_status_flags(status_flags)?;
@@ -168,8 +169,21 @@ impl narf_filesystem::NetNs for CallerNetNs {
     }
 }
 
+/// The live network namespace that the network stack calls `id`, which is 0 for
+/// the initial one.
+#[cfg(feature = "container")]
+fn net_ns_of_stack(id: u64) -> Option<Arc<crate::namespaces::NetNamespace>> {
+    if id == 0 {
+        return Some(crate::namespaces::initial_net_ns().clone());
+    }
+    let live = crate::namespaces::ns_tree_lookup_object(id)?;
+    live.object.into_any_arc().downcast().ok()
+}
+
 pub(super) struct DeviceIoctlContext {
     nonblocking: bool,
+    /// The call came through an entry point of the i386 ABI.
+    compat: bool,
     /// The descriptor's access mode allows writing (`FMODE_WRITE`).
     writable: bool,
     /// The mount that the descriptor was opened on takes no changes.
@@ -201,6 +215,7 @@ impl DeviceIoctlContext {
     pub(super) fn new(status_flags: u32) -> Self {
         Self {
             nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
+            compat: false,
             writable: crate::fd::opened_for_writing(status_flags),
             mount_read_only: false,
             restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
@@ -319,6 +334,10 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         current_address_space().map(|space| space.identity())
     }
 
+    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        current_address_space()?.next_mapped(start, end)
+    }
+
     fn remote_mm(&self) -> Option<Arc<dyn narf_filesystem::RemoteMm>> {
         current_address_space()
             .map(|space| Arc::new(GrabbedMm(space)) as Arc<dyn narf_filesystem::RemoteMm>)
@@ -326,6 +345,9 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
 
     fn nonblocking(&self) -> bool {
         self.nonblocking
+    }
+    fn in_compat_syscall(&self) -> bool {
+        self.compat
     }
     fn writable(&self) -> bool {
         self.writable
@@ -358,13 +380,31 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             ns: crate::namespaces::current_net_ns(current_task_id()),
         }))
     }
+    #[cfg(feature = "container")]
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn narf_filesystem::NetNs>> {
+        let ns = match id {
+            0 => None,
+            id => Some(net_ns_of_stack(id)?),
+        };
+        Some(Arc::new(CallerNetNs { ns }))
+    }
+    #[cfg(not(feature = "container"))]
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn narf_filesystem::NetNs>> {
+        (id == 0).then(|| Arc::new(CallerNetNs {}) as Arc<dyn narf_filesystem::NetNs>)
+    }
+    #[cfg(feature = "container")]
+    fn install_net_ns(&self, id: u64) -> Result<i32, narf_filesystem::FsError> {
+        let ns = net_ns_of_stack(id).ok_or(narf_filesystem::FsError::NoDevice)?;
+        let held = crate::namespaces::HeldNs::Net(ns);
+        self.install_file(crate::namespaces::NsFd::new(held), true)
+    }
     fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
         inode_owner_or_capable(current_task_id(), uid, gid)
     }
     fn file(
         &self,
         number: i32,
-    ) -> Result<Arc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
+    ) -> Result<TcbArc<dyn narf_filesystem::FileOps>, narf_filesystem::FsError> {
         self.file_opened(number).map(|opened| opened.file)
     }
     fn file_opened(
@@ -378,7 +418,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
     }
     fn install_file(
         &self,
-        file: Arc<dyn narf_filesystem::FileOps>,
+        file: TcbArc<dyn narf_filesystem::FileOps>,
         cloexec: bool,
     ) -> Result<i32, narf_filesystem::FsError> {
         self.install_file_flags(file, cloexec, narf_filesystem::INSTALL_O_RDONLY)
@@ -401,7 +441,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
 
     fn install_file_flags(
         &self,
-        file: Arc<dyn narf_filesystem::FileOps>,
+        file: TcbArc<dyn narf_filesystem::FileOps>,
         cloexec: bool,
         status_flags: u32,
     ) -> Result<i32, narf_filesystem::FsError> {
@@ -423,13 +463,13 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         .ok_or(narf_filesystem::FsError::TooManyOpenFiles)
     }
 
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
         sync_file_leaves(current_task_id(), fd)
     }
 
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+        fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), narf_filesystem::FsError>,
     ) -> Result<i32, narf_filesystem::InstallFdError> {
         // get_unused_fd_flags(O_CLOEXEC) first, then dma_resv_get_singleton
@@ -488,7 +528,7 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
 /// `sync_file_fdget(fd)` + `dma_fence_unwrap`: the leaf fences of the
 /// sync_file at `fd` in `task`'s table, or `None` for a bad descriptor or a
 /// file of another type.
-fn sync_file_leaves(task: u64, fd: i32) -> Option<Vec<Arc<dyn narf_filesystem::DrmFence>>> {
+fn sync_file_leaves(task: u64, fd: i32) -> Option<Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
     let ops = fd::with_table(task, |table| {
         table
             .get(u32::try_from(fd).ok()?)
@@ -551,11 +591,11 @@ impl narf_filesystem::DrmFence for StubFence {
 static STUB_TIMESTAMP_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// `dma_fence_get_stub()`.
-fn global_stub_fence() -> Arc<dyn narf_filesystem::DrmFence> {
+fn global_stub_fence() -> TcbArc<dyn narf_filesystem::DrmFence> {
     use core::sync::atomic::Ordering;
     let now = narf_time::wall::monotonic_ns().max(1);
     let _ = STUB_TIMESTAMP_NS.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
-    Arc::new(StubFence {
+    TcbArc::new(StubFence {
         timestamp_ns: STUB_TIMESTAMP_NS.load(Ordering::Acquire),
     })
 }
@@ -625,7 +665,7 @@ const DEVICE_RECHECK_NS: u64 = 1_000_000;
 
 /// One leaf of a sync_file's fence (Linux `dma_fence_unwrap` yields these).
 struct SyncPoint {
-    fence: Arc<dyn narf_filesystem::DrmFence>,
+    fence: TcbArc<dyn narf_filesystem::DrmFence>,
     kind: PointKind,
     /// First `CLOCK_MONOTONIC` instant this file saw the fence signalled; the
     /// reported timestamp for fences whose driver records none.
@@ -633,7 +673,7 @@ struct SyncPoint {
 }
 
 impl SyncPoint {
-    fn new(fence: Arc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
+    fn new(fence: TcbArc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
         Self {
             fence,
             kind,
@@ -721,6 +761,10 @@ fn strscpy(dst: &mut [u8], src: &[u8]) {
 /// file type so `VIRTGPU_EXECBUF_FENCE_FD_IN`, `SYNC_IOC_MERGE` and
 /// `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` reject arbitrary descriptors exactly
 /// like `sync_file_fdget()` does on Linux.
+///
+/// A file is made by a system call or by a merge in the graphics domain, its
+/// watch is a task of no driver, and whoever holds the descriptor closes it,
+/// so all of it is shared memory.
 struct DrmSyncFile {
     /// `sync_file->wq`: only a file observed through poll/epoll needs a
     /// completion watch.
@@ -753,7 +797,8 @@ fn sync_neg(errno: i64) -> Result<u64, narf_filesystem::FsError> {
 }
 
 impl DrmSyncFile {
-    fn single(fence: Arc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
+    fn single(fence: TcbArc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self {
             ready: Default::default(),
             points: alloc::vec![SyncPoint::new(fence, kind)],
@@ -764,13 +809,15 @@ impl DrmSyncFile {
 
     /// `sync_file_create(dma_fence_get_stub())`: signalled from birth.
     fn signalled_stub() -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self::single(global_stub_fence(), PointKind::Stub)
     }
 
     /// An atomic `OUT_FENCE_PTR` fence signalling at `deadline_ns`.
     fn vblank(deadline_ns: u64) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self::single(
-            Arc::new(VblankFence {
+            TcbArc::new(VblankFence {
                 deadline_ns,
                 context: fence_context_alloc(),
             }),
@@ -779,7 +826,7 @@ impl DrmSyncFile {
     }
 
     /// `sync_file_create(fence)` for a driver device fence.
-    fn device(fence: Arc<dyn narf_filesystem::DrmFence>) -> Self {
+    fn device(fence: TcbArc<dyn narf_filesystem::DrmFence>) -> Self {
         Self::single(fence, PointKind::Device)
     }
 
@@ -787,7 +834,8 @@ impl DrmSyncFile {
     /// `dma_buf_export_sync_file` composes them: no fence is the stub, one
     /// fence is itself, several become one `dma_fence_array` (context from
     /// `dma_fence_context_alloc(1)`, seqno 1, no de-duplication).
-    fn from_singleton(fences: Vec<Arc<dyn narf_filesystem::DrmFence>>) -> Self {
+    fn from_singleton(fences: Vec<TcbArc<dyn narf_filesystem::DrmFence>>) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         match fences.len() {
             0 => Self::signalled_stub(),
             1 => Self::device(fences.into_iter().next().unwrap()),
@@ -811,6 +859,7 @@ impl DrmSyncFile {
     /// needs no watch: its level never changes again.
     fn completion_readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
         if self.ready.get().is_none() {
+            let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
             let pending = self.points.iter().any(|p| !p.signalled());
             let cell = pending.then(|| Arc::new(narf_lib::readiness::Readiness::new(0)));
             if self.ready.set(cell.clone()).is_ok() {
@@ -850,7 +899,7 @@ impl DrmSyncFile {
                     PointKind::Vblank(at) => at,
                     PointKind::Device | PointKind::Stub => now.saturating_add(DEVICE_RECHECK_NS),
                 };
-                let mut hint = point.fence.clone().completion_hint(deadline);
+                let mut hint = point.fence.completion_hint(&point.fence, deadline);
                 let mut timer = core::pin::pin!(narf_time::SleepUntil::new(
                     narf_time::Deadline::after_ns(deadline.saturating_sub(now)).as_instant()
                 ));
@@ -876,7 +925,7 @@ impl DrmSyncFile {
         }
     }
 
-    fn leaves(&self) -> Vec<Arc<dyn narf_filesystem::DrmFence>> {
+    fn leaves(&self) -> Vec<TcbArc<dyn narf_filesystem::DrmFence>> {
         self.points
             .iter()
             .map(|point| point.fence.clone())
@@ -909,6 +958,7 @@ impl DrmSyncFile {
     /// unless only one survives. The new file takes `name`
     /// (`strscpy(user_name, name)`).
     fn merge(a: &Self, b: &Self, name: &[u8]) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let mut pending: Vec<&SyncPoint> = Vec::new();
         let mut timestamp = 0u64;
         for point in a.points.iter().chain(b.points.iter()) {
@@ -922,7 +972,7 @@ impl DrmSyncFile {
         strscpy(&mut user_name, name);
         if pending.is_empty() {
             let mut file = Self::single(
-                Arc::new(StubFence {
+                TcbArc::new(StubFence {
                     timestamp_ns: timestamp,
                 }),
                 PointKind::Stub,
@@ -941,7 +991,7 @@ impl DrmSyncFile {
         let mut points: Vec<SyncPoint> = Vec::with_capacity(pending.len());
         for point in pending {
             let duplicate = points.last().is_some_and(|kept: &SyncPoint| {
-                Arc::ptr_eq(&kept.fence, &point.fence)
+                TcbArc::ptr_eq(&kept.fence, &point.fence)
                     || (kept.fence.context().is_some()
                         && kept.fence.context() == point.fence.context())
             });
@@ -1260,7 +1310,7 @@ mod tests {
         // Near enough that the watches this starts end soon after the test.
         let far = narf_time::wall::monotonic_ns().saturating_add(50_000_000);
         let pending = [
-            DrmSyncFile::device(Arc::new(PendingFence)),
+            DrmSyncFile::device(TcbArc::new(PendingFence)),
             DrmSyncFile::vblank(far),
             DrmSyncFile::merge(&DrmSyncFile::vblank(far), &DrmSyncFile::vblank(1), &[0; 32]),
         ];
@@ -1305,8 +1355,8 @@ mod tests {
                 self.1
             }
         }
-        let early = DrmSyncFile::device(Arc::new(Seq(7, 1)));
-        let late = DrmSyncFile::device(Arc::new(Seq(7, 9)));
+        let early = DrmSyncFile::device(TcbArc::new(Seq(7, 1)));
+        let late = DrmSyncFile::device(TcbArc::new(Seq(7, 9)));
         let same = DrmSyncFile::merge(&early, &late, &[0; 32]);
         if same.points.len() != 1
             || same.array_context.is_some()
@@ -1314,7 +1364,7 @@ mod tests {
         {
             return TestResult::Fail("same-context merge must keep only the later fence");
         }
-        let other = DrmSyncFile::device(Arc::new(Seq(3, 1)));
+        let other = DrmSyncFile::device(TcbArc::new(Seq(3, 1)));
         let both = DrmSyncFile::merge(&late, &other, &[0; 32]);
         if both.points.len() != 2
             || both.array_context.is_none()
@@ -1415,7 +1465,7 @@ const BTRFS_SUBVOL_SPEC_BY_ID: u64 = 1 << 4;
 /// Who answers a btrfs ioctl on a file, by the superblock it was opened on.
 enum BtrfsIoctlTarget {
     /// A btrfs, or a file that no superblock is known of.
-    Btrfs(Option<Arc<narf_filesystem::SuperActive>>),
+    Btrfs(Option<TcbArc<narf_filesystem::SuperActive>>),
     /// A FUSE server, which answers the ioctls on its files itself.
     Server,
     /// A filesystem without such ioctls, whoever the caller is.
@@ -2244,8 +2294,8 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
-        let ops_dyn: Arc<dyn narf_filesystem::FileOps> = slave;
-        let peer = Arc::clone(&ops_dyn);
+        let ops_dyn: TcbArc<dyn narf_filesystem::FileOps> = slave;
+        let peer = TcbArc::clone(&ops_dyn);
         // `FD_ADD(flags, dentry_open(slave, flags))`: O_CLOEXEC becomes the
         // new descriptor's FD_CLOEXEC, and the open file description keeps
         // the access mode and the F_SETFL bits (O_NONBLOCK, O_APPEND, ...)
@@ -2482,7 +2532,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
                 return;
             }
             if let Some(nsfd) = flavour.and_then(|f| namespace_fd_for_task(target_task, f)) {
-                let ops_dyn: Arc<dyn narf_filesystem::FileOps> = nsfd;
+                let ops_dyn: TcbArc<dyn narf_filesystem::FileOps> = nsfd;
                 // Linux mints these O_CLOEXEC (pidfs open_namespace).
                 let new_fd = fd::install(
                     task,
@@ -2648,6 +2698,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     }
 
     let mut ioctl_context = DeviceIoctlContext::new(status_flags);
+    ioctl_context.compat = ctx.in_ia32_syscall();
     ioctl_context.mount_read_only = file_want_write(file.as_deref()).is_err();
     let ioctl_result = poll_blocking(ops.ioctl_user_scoped(cmd, arg as u64, &ioctl_context))
         .unwrap_or(Err(narf_filesystem::FsError::WouldBlock));
@@ -3290,7 +3341,7 @@ mod pin_tests {
             let space = Arc::new(
                 unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
             );
-            *PIN_AS.lock() = Some(space.clone());
+            drop(PIN_AS.replace(Some(space.clone())));
             install_address_space_lookup(lookup_pin_as);
             let result = (|| {
                 let rw = map(3, 3 * 4096)?;
@@ -3306,6 +3357,7 @@ mod pin_tests {
                 }
                 let context = DeviceIoctlContext {
                     nonblocking: false,
+                    compat: false,
                     writable: true,
                     mount_read_only: false,
                     restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
@@ -3357,7 +3409,7 @@ mod pin_tests {
                 Ok(())
             })();
             restore_address_space_lookup(None);
-            *PIN_AS.lock() = None;
+            drop(PIN_AS.replace(None));
             result
         })
     }

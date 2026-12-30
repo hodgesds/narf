@@ -24,11 +24,15 @@
 //! then rejoins the retained association.
 use super::*;
 use core::{future::Future, pin::Pin};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Publishes a fresh, rebooted transport generation as a new shell under
 /// the retired name (production: `attach_runtime`).
 pub type Publish<R> = Box<
-    dyn Fn(&'static str, R) -> Pin<Box<dyn Future<Output = Result<Arc<Device<R>>, Error>> + Send>>
+    dyn Fn(
+            &'static str,
+            R,
+        ) -> Pin<Box<dyn Future<Output = Result<TcbArc<Device<R>>, Error>> + Send>>
         + Send
         + Sync,
 >;
@@ -61,7 +65,7 @@ impl Removal {
 /// serialize on `current`, so a removal observes either the old shell or
 /// the replacement, never a half-published one.
 pub struct Generation<R: Fullmac> {
-    current: Mutex<Option<Arc<Device<R>>>>,
+    current: Mutex<Option<TcbArc<Device<R>>>>,
     /// `bus_if->removing`: no later generation may be published.
     removed: AtomicBool,
     /// A generation retired without a proof: its mappings stay pinned.
@@ -79,7 +83,7 @@ impl<R: Fullmac> core::fmt::Debug for Generation<R> {
     }
 }
 impl<R: Fullmac + 'static> Generation<R> {
-    pub fn new(device: Arc<Device<R>>) -> Self {
+    pub fn new(device: TcbArc<Device<R>>) -> Self {
         Self {
             current: Mutex::new(Some(device)),
             removed: AtomicBool::new(false),
@@ -90,7 +94,7 @@ impl<R: Fullmac + 'static> Generation<R> {
         }
     }
     /// A generation owner that can reset and republish the transport.
-    pub fn with_publisher(device: Arc<Device<R>>, publish: Publish<R>) -> Self {
+    pub fn with_publisher(device: TcbArc<Device<R>>, publish: Publish<R>) -> Self {
         Self {
             publish: Some(publish),
             ..Self::new(device)
@@ -249,7 +253,7 @@ impl<R: Fullmac + 'static> Generation<R> {
         self.removed.load(Ordering::Acquire)
     }
     /// The current shell, if any (it may be withdrawn).
-    pub fn current(&self) -> Option<Arc<Device<R>>> {
+    pub fn current(&self) -> Option<TcbArc<Device<R>>> {
         self.current.try_lock().and_then(|current| current.clone())
     }
     /// Linux `brcmf_pcie_remove` for the retained owner: no later

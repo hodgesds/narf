@@ -35,6 +35,7 @@ use crate::netdev::AqNetIf;
 use crate::nic::{AqNic, AqNicInner};
 use crate::ptp::PtpSkb;
 use crate::vec::AqVec;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A register file that remembers writes (unwritten registers read 0,
 /// the hardware semaphores at `0x3A0..0x3C0` read free).
@@ -78,10 +79,10 @@ const fn tx_tail_reg(ring: u64) -> u64 {
 /// `aq_nic_init` does, `real_num_tx_queues` 1 as `aq_nic_start` sets it,
 /// and the TX queues started (`netif_tx_start_all_queues`, which binds
 /// the ring to its `netdev_queue`).
-fn b0_nic(regs: &Arc<Regs>, txds: u32) -> Option<Arc<AqNic>> {
+fn b0_nic(regs: &Arc<Regs>, txds: u32) -> Option<TcbArc<AqNic>> {
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x07B1, 0)?;
     let r: Arc<dyn RegIo + Send + Sync> = regs.clone();
-    let nic = Arc::new(AqNic::new(board, AqHw::new(r, board.caps), None, 1));
+    let nic = TcbArc::new(AqNic::new(board, AqHw::new(r, board.caps), None, 1));
     nic.disable_timer_tasks();
     {
         let mut g = nic.lock();
@@ -164,7 +165,10 @@ fn smoke_aqc_w2_tx_queue_stop_wake_linux_thresholds() -> TestResult {
     // The ring is bound to netdev queue AQ_NIC_RING2QMAP(0) = 0, sized to
     // the ring; only the real queues are offered.
     kt_assert_eq!(
-        ring0(&nic, |r| r.txq.as_ref().is_some_and(|t| Arc::ptr_eq(t, &q))),
+        ring0(&nic, |r| r
+            .txq
+            .as_ref()
+            .is_some_and(|t| TcbArc::ptr_eq(t, &q))),
         Some(true)
     );
     kt_assert_eq!(q.geometry().ring_len, 512);
@@ -415,7 +419,7 @@ fn smoke_aqc_w2_tx_ring_resize_replaces_queue() -> TestResult {
     let Some(new) = ndev.tx_queue(0) else {
         return TestResult::Fail("no TxQueue for queue 0");
     };
-    kt_assert!(!Arc::ptr_eq(&old, &new), "queue not replaced");
+    kt_assert!(!TcbArc::ptr_eq(&old, &new), "queue not replaced");
     kt_assert_eq!(new.geometry().ring_len, 1024);
     kt_assert!(
         !old.is_stopped(),
@@ -426,14 +430,14 @@ fn smoke_aqc_w2_tx_ring_resize_replaces_queue() -> TestResult {
         ring0(&nic, |r| r
             .txq
             .as_ref()
-            .is_some_and(|t| Arc::ptr_eq(t, &new))),
+            .is_some_and(|t| TcbArc::ptr_eq(t, &new))),
         Some(true)
     );
     // Same size again: the queue is kept.
     crate::netdev::netif_tx_start_all_queues(&nic);
     kt_assert!(ndev
         .tx_queue(0)
-        .is_some_and(|q: Arc<TxQueue>| Arc::ptr_eq(&q, &new)));
+        .is_some_and(|q: TcbArc<TxQueue>| TcbArc::ptr_eq(&q, &new)));
     TestResult::Pass
 }
 kernel_test_in!(
@@ -469,14 +473,16 @@ fn smoke_aqc_w2_tx_owned_frame_hw_timestamp_cookie() -> TestResult {
     let r: Arc<dyn RegIo + Send + Sync> = regs.clone();
     let mut hw = AqHw::new(r, board.caps);
     hw.chip_features = 0x0800_0000; // ATL_HW_CHIP_ANTIGUA
-    let nic = Arc::new(AqNic::new(board, hw, None, 2));
+    let nic = TcbArc::new(AqNic::new(board, hw, None, 2));
     nic.disable_timer_tasks();
     {
         let mut g = nic.lock();
         g.aq_nic_cfg_start(AQ_HW_IRQ_MSIX, 1, (0xFFFF, 0, 0), false);
         g.hw.cfg.rxds = 16;
         g.hw.cfg.txds = 16;
-        if crate::ptp::aq_ptp_init(&mut g, 1, Arc::downgrade(&nic)).is_err() || g.aq_ptp.is_none() {
+        if crate::ptp::aq_ptp_init(&mut g, 1, TcbArc::downgrade(&nic)).is_err()
+            || g.aq_ptp.is_none()
+        {
             return TestResult::Fail("aq_ptp_init");
         }
         if crate::ptp::aq_ptp_ring_alloc(&mut g).is_err()

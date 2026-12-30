@@ -48,6 +48,7 @@ use alloc::{format, string::String, sync::Arc, vec::Vec};
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::WirelessNetIface;
 
 /// This module's refresh-hook owner name.
@@ -79,7 +80,7 @@ fn root() -> Option<DebugDir> {
     DebugDir::root().dir("ieee80211")
 }
 
-fn wiphy(id: u64) -> Result<Arc<dyn WirelessNetIface>, FsError> {
+fn wiphy(id: u64) -> Result<TcbArc<dyn WirelessNetIface>, FsError> {
     narf_wireless::registry::wiphys()
         .into_iter()
         .find(|w| w.wiphy_id() == id)
@@ -87,14 +88,14 @@ fn wiphy(id: u64) -> Result<Arc<dyn WirelessNetIface>, FsError> {
 }
 
 /// The netdevs of wiphy `id` (control-only wdevs have none).
-fn netdevs(id: u64) -> Vec<Arc<dyn WirelessNetIface>> {
+fn netdevs(id: u64) -> Vec<TcbArc<dyn WirelessNetIface>> {
     narf_wireless::registry::list()
         .into_iter()
         .filter(|i| i.wiphy_id() == id && narf_wireless::registry::control_for(&**i).is_none())
         .collect()
 }
 
-fn netdev(id: u64, name: &str) -> Result<Arc<dyn WirelessNetIface>, FsError> {
+fn netdev(id: u64, name: &str) -> Result<TcbArc<dyn WirelessNetIface>, FsError> {
     netdevs(id)
         .into_iter()
         .find(|i| i.name() == name)

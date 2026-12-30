@@ -25,7 +25,6 @@
 //! holds are forwarded.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_clk::{ClockError, ClockProvider};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -127,17 +126,19 @@ impl ClockProvider for ModuleClkProvider {
         self.call(clk_op::ROUND_RATE, specifier, &mut value)?;
         Ok(value)
     }
+    // Module code never runs in an interrupt handler, from which a consumer
+    // may call `enable`. So the module's gate moves here, as that of a clock
+    // whose firmware is slow does in Linux (`scmi_clk_ops_select`).
     fn prepare(&self, specifier: &[u32]) -> Result<(), ClockError> {
-        self.call(clk_op::PREPARE, specifier, &mut 0)
+        self.call(clk_op::PREPARE, specifier, &mut 0)?;
+        self.call(clk_op::ENABLE, specifier, &mut 0)
+            .inspect_err(|_| {
+                let _ = self.call(clk_op::UNPREPARE, specifier, &mut 0);
+            })
     }
     fn unprepare(&self, specifier: &[u32]) {
-        let _ = self.call(clk_op::UNPREPARE, specifier, &mut 0);
-    }
-    fn enable(&self, specifier: &[u32]) -> Result<(), ClockError> {
-        self.call(clk_op::ENABLE, specifier, &mut 0)
-    }
-    fn disable(&self, specifier: &[u32]) {
         let _ = self.call(clk_op::DISABLE, specifier, &mut 0);
+        let _ = self.call(clk_op::UNPREPARE, specifier, &mut 0);
     }
 }
 
@@ -173,7 +174,7 @@ pub fn register_clk_provider(owner: u64, dev: u64, callback: usize, cookie: u64)
     let callback: ClkCallback = unsafe { core::mem::transmute(callback) };
     narf_clk::register_provider(
         info.phandle,
-        Arc::new(ModuleClkProvider {
+        narf_lib::sync::shared_arc(ModuleClkProvider {
             owner,
             callback,
             cookie,
@@ -359,7 +360,7 @@ pub fn register_pwm_controller(
     let callback: PwmCallback = unsafe { core::mem::transmute(callback) };
     narf_pwm::register_controller(
         info.phandle,
-        Arc::new(ModulePwm {
+        narf_lib::sync::shared_arc(ModulePwm {
             owner,
             callback,
             cookie,
@@ -430,7 +431,14 @@ pub fn register_serial_port(
         name,
         baud,
         kind,
-        virt: Some(info.reg_virt),
+        regs: Some(narf_bus::MmioRegion {
+            phys: narf_memory::PhysAddr::new(info.reg_phys),
+            virt: info.reg_virt,
+            len: info.reg_len,
+            kind: narf_bus::BarKind::Mmio64 {
+                prefetchable: false,
+            },
+        }),
     });
     0
 }

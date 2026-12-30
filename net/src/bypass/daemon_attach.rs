@@ -91,7 +91,7 @@ pub fn attach(
 
     let iface_name = alloc::string::String::from(iface_obj.name());
 
-    let mut g = RECORDS.lock();
+    let mut g = narf_lib::sync::lock_with_spare(|| RECORDS.lock(), 1);
     if g.iter().any(|r| r.iface_name == iface_name) {
         return Err(AttachError::InterfaceBusy);
     }

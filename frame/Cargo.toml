@@ -414,6 +414,7 @@ ctap-e2e = ["narf-power/ctap-e2e"]
 # Used by `cargo narf test test` — exits 0 if all tests pass, non-zero otherwise.
 kernel-test  = [
     "dep:narf-verification",
+    "narf-lib/lockdep",
     "narf-memory/kernel-test",
     "narf-audio/kernel-test",
     "narf-bluetooth/kernel-test",

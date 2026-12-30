@@ -30,6 +30,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{AddressSpace, VirtAddr};
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -150,7 +151,7 @@ fn lookup_ra_as() -> Option<Arc<AddressSpace>> {
 struct Fixture {
     aspace: Arc<AddressSpace>,
     device: Arc<CountingBlockDevice>,
-    volume: Arc<FatVolume>,
+    volume: TcbArc<FatVolume>,
     fd: u64,
     /// Sector span `[lo, hi)` holding the file's data clusters.
     data_span: (u64, u64),
@@ -187,7 +188,7 @@ fn with_fat_file(
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *RA_AS.lock() = Some(Arc::clone(&aspace));
+        drop(RA_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_ra_as);
         let result = (|| {
             let device = Arc::new(CountingBlockDevice {
@@ -216,16 +217,16 @@ fn with_fat_file(
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *RA_AS.lock() = None;
+        drop(RA_AS.replace(None));
         result
     })
 }
 
-fn install_rdwr(ops: &Arc<dyn FileOps>) -> Result<u64, &'static str> {
+fn install_rdwr(ops: &TcbArc<dyn FileOps>) -> Result<u64, &'static str> {
     crate::fd::install(
         FAKE_TASK,
         crate::fd::FdEntry {
-            ops: Arc::clone(ops),
+            ops: TcbArc::clone(ops),
             offset: 0,
             flags: 0,
             status_flags: O_RDWR,

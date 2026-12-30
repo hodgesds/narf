@@ -348,7 +348,7 @@ pub(crate) fn sys_splice(ctx: &mut dyn TrapContext) {
 fn ktls_splice_to_pipe(
     ctx: &mut dyn TrapContext,
     task: u64,
-    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    sock: &narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>,
     pipe: &dyn narf_filesystem::FileOps,
     requested: usize,
     nonblock: bool,

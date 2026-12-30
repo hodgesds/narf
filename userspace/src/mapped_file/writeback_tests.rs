@@ -18,6 +18,7 @@ use alloc::vec;
 use core::sync::atomic::AtomicU8;
 use narf_filesystem::{FsFuture, InodeAttrs, Mode, Stat};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const WRITES: u8 = 0;
 /// The write never completes: anything that waits for it waits for ever.
@@ -147,7 +148,7 @@ impl FileOps for MemFile {
 /// file whose writes can no longer complete.
 struct Fixture {
     store: Arc<Store>,
-    ops: Option<Arc<dyn FileOps>>,
+    ops: Option<TcbArc<dyn FileOps>>,
     identity: SharedFileIdentity,
     /// Pages this fixture still holds a mapping of.
     held: Vec<PhysAddr>,
@@ -168,7 +169,7 @@ impl Fixture {
             on_write: AtomicUsize::new(0),
             dropped: AtomicUsize::new(0),
         });
-        let ops: Arc<dyn FileOps> = Arc::new(MemFile {
+        let ops: TcbArc<dyn FileOps> = TcbArc::new(MemFile {
             store: Arc::clone(&store),
             generation: AtomicU64::new(1),
             device: NEXT_DEVICE.fetch_add(1, Ordering::Relaxed),
@@ -183,14 +184,14 @@ impl Fixture {
         }
     }
 
-    fn ops(&self) -> &Arc<dyn FileOps> {
+    fn ops(&self) -> &TcbArc<dyn FileOps> {
         self.ops.as_ref().expect("the test still holds its file")
     }
 
     /// Fault `count` pages in from `first`, as a `MAP_SHARED` mapping does:
     /// read each into a fresh frame, publish, take the mapping reference.
     fn map(&mut self, first: usize, count: usize) -> Option<Vec<PhysAddr>> {
-        let ops = Arc::clone(self.ops());
+        let ops = TcbArc::clone(self.ops());
         let mut candidates = Vec::new();
         for index in first..first + count {
             let frame = narf_memory::alloc_frame().ok()?.start_address();
@@ -235,7 +236,7 @@ impl Fixture {
         }
     }
 
-    fn entry(&self) -> Option<(Arc<CachedFile>, Arc<dyn FileOps>)> {
+    fn entry(&self) -> Option<(Arc<CachedFile>, TcbArc<dyn FileOps>)> {
         lookup(self.identity)
     }
 
@@ -1149,7 +1150,7 @@ fn smoke_fsync_yields_between_batches() -> TestResult {
     static FSYNC_OK: AtomicBool = AtomicBool::new(false);
     static YIELD_POINTS: AtomicU64 = AtomicU64::new(0);
     FSYNC_OK.store(false, Ordering::Release);
-    let ops = Arc::clone(fixture.ops());
+    let ops = TcbArc::clone(fixture.ops());
     narf_scheduler::__reset_queues_for_test();
     narf_scheduler::spawn(sibling());
     narf_scheduler::spawn_stackful(async move {
@@ -1350,16 +1351,14 @@ fn fault_and_unmap_evictions(resident: usize) -> Option<u64> {
 }
 
 /// A fault's publication and an unmap cost the same however full the cache
-/// is: neither walks the cache, and eviction takes at most one page off a
-/// list per page released. (The soak's numbers to beat: 65,536 first
-/// touches of a clean 256 MiB mapping took 70 s when every publication
-/// walked the cache comparing pages.)
+/// is: neither walks the cache, nor has other pages make way. (The soak's
+/// numbers to beat: 65,536 first touches of a clean 256 MiB mapping took
+/// 70 s when every publication walked the cache comparing pages.)
 fn smoke_fault_and_unmap_cost_does_not_grow_with_the_cache() -> TestResult {
     const PROBE: u64 = 32;
-    let cap = super::super::MAX_RETAINED_SHARED_FILE_PAGES;
     let (Some(small), Some(large)) = (
-        fault_and_unmap_evictions(cap + 64),
-        fault_and_unmap_evictions(3 * cap),
+        fault_and_unmap_evictions(1088),
+        fault_and_unmap_evictions(3072),
     ) else {
         return TestResult::Skip("frame allocator drained");
     };
@@ -1371,6 +1370,54 @@ fn smoke_fault_and_unmap_cost_does_not_grow_with_the_cache() -> TestResult {
 kernel_test_in!(
     "userspace/writeback",
     smoke_fault_and_unmap_cost_does_not_grow_with_the_cache
+);
+
+/// A page that reclaim took and that is read again soon counts as one of the pages in use,
+/// but not if its file was cut or its filesystem unmounted meanwhile.
+fn smoke_page_of_a_mapped_file_back_soon_is_known() -> TestResult {
+    use narf_memory::vmstat::{events, VmEvent};
+    const PAGES: usize = 2;
+    let mut fixture = Fixture::new(PAGES);
+    let came_back = || events(VmEvent::WorkingsetRefaultFile);
+    // How many of the pages are known when they are read after they were taken, and after
+    // what `between` does to the file.
+    let mut round = |between: &dyn Fn(SharedFileIdentity)| {
+        let pages = fixture.map(0, PAGES)?;
+        fixture.unmap(&pages);
+        for phys in &pages {
+            // No page came back if memory for the table is lacking, or somebody has the lock.
+            if !free_for_reclaim(PAGE_KEY, *phys, true) {
+                return None;
+            }
+        }
+        between(fixture.identity);
+        let before = came_back();
+        let pages = fixture.map(0, PAGES)?;
+        let known = came_back() - before;
+        fixture.unmap(&pages);
+        Some(known)
+    };
+    let (Some(kept), Some(cut), Some(unmounted)) = (
+        round(&|_| {}),
+        round(&|file| invalidate_past(file, 4096)),
+        round(&|file| forget_device(file.device)),
+    ) else {
+        return TestResult::Skip("the pages could not be read or taken");
+    };
+    if kept != PAGES as u64 {
+        return TestResult::Fail("a page that reclaim took a moment ago is not known");
+    }
+    if cut != 0 {
+        return TestResult::Fail("a page is known whose file was cut meanwhile");
+    }
+    if unmounted != 0 {
+        return TestResult::Fail("a page of an unmounted filesystem is known");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/writeback",
+    smoke_page_of_a_mapped_file_back_soon_is_known
 );
 
 /// Dirtiness is the store's own record: a page that was only read — even
@@ -1775,7 +1822,7 @@ fn smoke_write2_waits_for_a_batch_in_flight() -> TestResult {
     };
     let mut cx = Context::from_waker(Waker::noop());
     let mut write = core::pin::pin!(write_and_note_with_options(
-        Arc::clone(fixture.ops()),
+        TcbArc::clone(fixture.ops()),
         64,
         b"locked write".to_vec(),
         narf_filesystem::WriteOptions::default()
@@ -1967,7 +2014,7 @@ fn smoke_read_of_an_unmapped_file_costs_the_cache_nothing() -> TestResult {
     if mapped.map(0, 1).is_none() {
         return TestResult::Fail("could not map the other test file");
     }
-    let file: Arc<dyn FileOps> = Arc::new(PatternFile);
+    let file: TcbArc<dyn FileOps> = TcbArc::new(PatternFile);
     if anchor_bucket(file.mmap_backing_identity()).load(Ordering::Acquire) != 0 {
         // The lock-free filter is shared by hash; this file landed in a
         // bucket another entry uses, which a later run will not repeat.
@@ -2111,6 +2158,23 @@ fn held_for(identity: SharedFileIdentity) -> (usize, bool, usize) {
     (cached, pages.files.contains_key(&identity), dirty)
 }
 
+/// Wait until the cache has let the files of `fixtures` go. The teardown of an address
+/// space wakes the flusher. Its pass runs beside the test's own on another CPU, and has
+/// each file it listed in hand until it gets there.
+fn flusher_lets_go(fixtures: &[Fixture]) {
+    let is_kept = |fixture: &Fixture| {
+        let (_, entry, dirty) = held_for(fixture.identity);
+        entry || dirty != 0 || fixture.store.dropped.load(Ordering::Acquire) == 0
+    };
+    let end = narf_time::monotonic_ns() + 5_000_000_000;
+    while fixtures.iter().any(is_kept) && narf_time::monotonic_ns() < end {
+        // The flusher may be a task of this CPU, or wait for its answer to a TLB flush.
+        let _ = narf_scheduler::poll_one_round();
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
+    }
+}
+
 /// Many files mapped, stored to, unmapped and their processes gone: once
 /// the flusher has run, the cache holds nothing for them but clean pages
 /// kept for reuse — no entry, no file kept open, no frame or record left
@@ -2140,6 +2204,7 @@ fn smoke_cache_returns_to_baseline_and_shrinks_on_reclaim() -> TestResult {
         return TestResult::Fail("the background pass did not complete");
     }
     super::super::release_deferred_slots();
+    flusher_lets_go(&fixtures);
     for fixture in &fixtures {
         let (_, entry, dirty) = held_for(fixture.identity);
         if entry || dirty != 0 {
@@ -2540,7 +2605,7 @@ kernel_test_in!(
 fn smoke_fill_racing_a_truncate_is_read_again() -> TestResult {
     let fixture = Fixture::new(2);
     fixture.store.bytes.lock().fill(0x77);
-    let ops = Arc::clone(fixture.ops());
+    let ops = TcbArc::clone(fixture.ops());
     // The fault's read, before the truncate.
     let changes = content_changes(ops.mmap_backing_identity());
     let generation = ops.mmap_cache_generation();
@@ -2600,13 +2665,14 @@ kernel_test_in!(
 fn smoke_fill_racing_an_invalidation_is_read_again() -> TestResult {
     let fixture = Fixture::new(1);
     fixture.store.bytes.lock().fill(0x77);
-    let ops = Arc::clone(fixture.ops());
+    let ops = TcbArc::clone(fixture.ops());
     for (what, change) in [
         (
             "an invalidation",
-            (|ops: &Arc<dyn FileOps>| invalidate_beyond_eof(ops.as_ref())) as fn(&Arc<dyn FileOps>),
+            (|ops: &TcbArc<dyn FileOps>| invalidate_beyond_eof(ops.as_ref()))
+                as fn(&TcbArc<dyn FileOps>),
         ),
-        ("a write(2) fold", |ops: &Arc<dyn FileOps>| {
+        ("a write(2) fold", |ops: &TcbArc<dyn FileOps>| {
             super::super::note_file_written(ops, 0, &[0x77], write_stamp())
         }),
     ] {
@@ -2649,7 +2715,7 @@ kernel_test_in!(
 /// keeps both.
 fn smoke_write_to_object_without_file_pages_skips_cache_bookkeeping() -> TestResult {
     let in_flight = || IN_FLIGHT.lock().values().sum::<usize>();
-    let eventfd = crate::io_mux::EventFd::new(0, 0) as Arc<dyn FileOps>;
+    let eventfd = crate::io_mux::EventFd::new(0, 0) as TcbArc<dyn FileOps>;
     if crate::mapped_file::holds_file_pages(eventfd.as_ref()) {
         return TestResult::Fail("an eventfd was classed as holding file pages");
     }
@@ -2664,7 +2730,7 @@ fn smoke_write_to_object_without_file_pages_skips_cache_bookkeeping() -> TestRes
     }
     let mut cx = Context::from_waker(Waker::noop());
     let mut write = core::pin::pin!(write_and_note_with_options(
-        Arc::clone(&eventfd),
+        TcbArc::clone(&eventfd),
         0,
         1u64.to_ne_bytes().to_vec(),
         narf_filesystem::WriteOptions::default()

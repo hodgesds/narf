@@ -8,7 +8,7 @@ use crate::handlers::{poll_blocking, resolve_from_pin, resolve_parent_dir_async}
 #[cfg(target_arch = "x86_64")]
 use crate::user_task::with_user_task_ctx;
 use crate::user_task::UserState;
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{
     future::Future,
     pin::Pin,
@@ -16,6 +16,7 @@ use core::{
     task::{Context, Poll},
 };
 use narf_filesystem::{FileOps, FsError};
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::AddressSpace;
 
 #[repr(C)]
@@ -299,8 +300,8 @@ fn write_metadata(
 /// sequential stream. Linux `cprm->file` is the same `struct file *` either
 /// way; the pipe write end is just a file that ignores the offset.
 pub(crate) enum DumpSink {
-    File(Arc<dyn FileOps>),
-    Pipe(Arc<crate::pipe::PipeWrite>),
+    File(TcbArc<dyn FileOps>),
+    Pipe(TcbArc<crate::pipe::PipeWrite>),
 }
 
 /// What `emit_dump` reports: the write error, and whether it happened while
@@ -448,7 +449,7 @@ impl Drop for PipeDumpWrite<'_> {
 /// with the pipe's 0-means-full answered by parking instead of erroring.
 fn write_pipe(
     task: u64,
-    pipe: &Arc<crate::pipe::PipeWrite>,
+    pipe: &TcbArc<crate::pipe::PipeWrite>,
     buf: &[u8],
 ) -> Result<(), DumpWriteError> {
     let mut written = 0;
@@ -879,7 +880,7 @@ fn dump_len(space: &AddressSpace, r: &narf_memory::address_space::Region, filter
             || file && wanted(filter::MAPPED_PRIVATE)
     };
     if whole {
-        // Dump up to the highest backed page, bounded by r.len.
+        // Dump up to the highest page in memory or in swap, bounded by r.len.
         // Trimming unmaterialized tails avoids writing tens of megabytes of zeroes
         // for sparse thread arenas (e.g. 64 MB thread arenas with only a few pages resident)
         // and keeps the crash dump from exhausting RLIMIT_CORE before thread stacks are written.
@@ -889,7 +890,9 @@ fn dump_len(space: &AddressSpace, r: &narf_memory::address_space::Region, filter
             .rfind(|(_, phys)| phys.raw() != 0)
             .map_or(0, |(idx, _)| {
                 ((idx as u64) + 1).saturating_mul(4096).min(r.len)
-            });
+            })
+            .max(crate::mapped_file::dumped_shmem_len(space, r))
+            .max(space.swapped_extent(r.base, r.len));
     }
     // "If this is the beginning of an executable file mapping, dump the first
     // page to aid in determining what was mapped here": it holds the build id.
@@ -1119,7 +1122,7 @@ pub(crate) fn core_target(pattern: &str, uses_pid: bool, args: &CoreNameArgs<'_>
 /// whatever state that moment had. Its outcome is not reported: "If it
 /// doesn't exist, that's fine. If there's some other problem, we'll catch it
 /// at the filp_open()."
-fn dump_unlink(parent: &Arc<dyn narf_filesystem::DirOps>, leaf: &str) {
+fn dump_unlink(parent: &TcbArc<dyn narf_filesystem::DirOps>, leaf: &str) {
     let parent = parent.clone();
     let leaf = String::from(leaf);
     let _ = crate::killable_wait::wait(Box::pin(async move { parent.unlink(&leaf).await }));
@@ -1129,11 +1132,11 @@ fn dump_unlink(parent: &Arc<dyn narf_filesystem::DirOps>, leaf: &str) {
 /// O_EXCL, 0600)` under the crashing task's fsuid/fsgid. Ended by SIGKILL
 /// and owned like [`dump_unlink`].
 fn dump_create(
-    parent: &Arc<dyn narf_filesystem::DirOps>,
+    parent: &TcbArc<dyn narf_filesystem::DirOps>,
     leaf: &str,
     uid: u32,
     gid: u32,
-) -> Option<Arc<dyn FileOps>> {
+) -> Option<TcbArc<dyn FileOps>> {
     let parent = parent.clone();
     let leaf = String::from(leaf);
     // Retry once (#2402): on real hardware the first
@@ -1503,11 +1506,15 @@ fn dump_to_pipe(
     let pidfd = needs_pidfd.then(|| {
         let leader = crate::handlers::pid_to_task_raw(pid).unwrap_or(0);
         let state = crate::pidfd::mint_for(pid, leader, true);
-        Arc::new(crate::pidfd::PidFdFile::new(state)) as Arc<dyn FileOps>
+        TcbArc::new(crate::pidfd::PidFdFile::new(state)) as TcbArc<dyn FileOps>
     });
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-    match crate::umh::spawn_helper_with_stdio(&argv_refs, &[], Some(rd as Arc<dyn FileOps>), pidfd)
-    {
+    match crate::umh::spawn_helper_with_stdio(
+        &argv_refs,
+        &[],
+        Some(rd as TcbArc<dyn FileOps>),
+        pidfd,
+    ) {
         Ok(()) => {}
         Err(errno) => {
             let _ = writeln!(
@@ -1785,7 +1792,11 @@ fn write_segments(
                 return Ok(());
             }
             let chunk = &mut page[..(ph.p_filesz - done).min(4096) as usize];
-            if !space.read_dump_page(r.base.as_u64() + done, chunk) {
+            let va = r.base.as_u64() + done;
+            let read = space.read_dump_page(va, chunk)
+                || (crate::mapped_file::fault_dumped_shmem(space, va)
+                    && space.read_dump_page(va, chunk));
+            if !read {
                 chunk.fill(0);
             }
             write_at(task, sink, limit, offset, chunk)?;

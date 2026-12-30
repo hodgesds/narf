@@ -10,6 +10,7 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_input::evdev::{
     dispatch_key_with_scan_to_node, key, msc, rel, DeviceCaps, DeviceId, DeviceNode, EvdevEvent,
@@ -61,6 +62,7 @@ impl Memory {
 
 impl IoctlContext for Memory {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let memory = self.0.lock();
         let start = address as usize;
         let source = start
@@ -72,6 +74,7 @@ impl IoctlContext for Memory {
     }
 
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mut memory = self.0.lock();
         let start = address as usize;
         let destination = start
@@ -794,7 +797,7 @@ fn smoke_evdev_open_and_read_semantics() -> TestResult {
         // Looking at the node is not opening the device.
         check(device.node.reader_count() == 0, "a lookup is no reader")?;
         check(node.poll_readiness() == 0, "the node itself never polls")?;
-        let open = |node: &Arc<dyn FileOps>| match node.open_instance_checked(false) {
+        let open = |node: &TcbArc<dyn FileOps>| match node.open_instance_checked(false) {
             Ok(Some(file)) => Ok(file),
             _ => Err("open must give a client"),
         };

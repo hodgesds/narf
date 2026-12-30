@@ -9,8 +9,7 @@
 use super::*;
 pub(crate) const DISPLAY12_LUT_SIZE: usize = 262145;
 pub(crate) const DISPLAY12_WORDS: usize = 18 + 1024 + 3;
-pub(crate) const MAX_COLOR_BLOB: usize = DISPLAY12_LUT_SIZE * 8;
-pub(crate) const MAX_COLOR_BLOB_TOTAL: usize = 16 * 1024 * 1024;
+const DISPLAY12_BLOB: usize = DISPLAY12_LUT_SIZE * 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
     Mtl,
@@ -44,7 +43,7 @@ fn rgb(bytes: &[u8], i: usize) -> [u16; 3] {
     core::array::from_fn(|c| u16::from_le_bytes([b[c * 2], b[c * 2 + 1]]))
 }
 pub(super) fn decode_display12(bytes: &[u8]) -> Result<Arc<Lut>, FsError> {
-    if bytes.len() != MAX_COLOR_BLOB {
+    if bytes.len() != DISPLAY12_BLOB {
         return Err(FsError::InvalidData);
     }
     // Every ABI entry is checked, including entries not sampled by hardware.

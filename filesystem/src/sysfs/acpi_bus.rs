@@ -33,7 +33,7 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -45,6 +45,7 @@ use super::{
 };
 use crate::uevent::uevent_value;
 use crate::FsError;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// One `struct acpi_device` as its sysfs directory shows it, recorded at
 /// enumeration. An optional object is `None` when it does not exist (no
@@ -134,15 +135,15 @@ const POWER_GROUPS: [&str; 4] = [
 #[derive(Debug)]
 struct PhysicalNode {
     node_id: u32,
-    dev: Weak<Kobject>,
+    dev: TcbWeak<Kobject>,
 }
 
 /// The published devices and their physical nodes.
 #[derive(Debug)]
 pub(super) struct Registry {
-    root: Arc<Kobject>,
+    root: TcbArc<Kobject>,
     devices: Arc<Vec<AcpiSysfsDevice>>,
-    nodes: Vec<Arc<Kobject>>,
+    nodes: Vec<TcbArc<Kobject>>,
     /// `physical_node_list` of each device, sorted by `node_id`.
     physical: Vec<Vec<PhysicalNode>>,
 }
@@ -166,7 +167,7 @@ pub fn publish_acpi_devices(devices: Vec<AcpiSysfsDevice>) {
 /// `physical_node[N]` in the ACPI device. `Ok` when `dev` is already bound
 /// to it; `AlreadyExists` (`-EEXIST`) when bound to another; `NoDevice`
 /// when `handle` has no ACPI device.
-pub fn acpi_bind_one(dev: &Arc<Kobject>, handle: &str) -> Result<(), FsError> {
+pub fn acpi_bind_one(dev: &TcbArc<Kobject>, handle: &str) -> Result<(), FsError> {
     bind_in(&GLOBAL, dev, handle)
 }
 
@@ -177,7 +178,7 @@ pub fn acpi_unbind_one(dev: &Kobject) {
 
 /// `acpi_bus_get_primary_device`: the first physical node of the ACPI
 /// device of `handle`.
-pub fn acpi_primary_physical_node(handle: &str) -> Option<Arc<Kobject>> {
+pub fn acpi_primary_physical_node(handle: &str) -> Option<TcbArc<Kobject>> {
     primary_in(&GLOBAL, handle)
 }
 
@@ -188,7 +189,7 @@ pub fn acpi_companion(dev: &Kobject) -> Option<String> {
 }
 
 /// The directory of the ACPI device of `handle`.
-pub fn acpi_device_kobj(handle: &str) -> Option<Arc<Kobject>> {
+pub fn acpi_device_kobj(handle: &str) -> Option<TcbArc<Kobject>> {
     let guard = GLOBAL.lock();
     let reg = guard.as_ref()?;
     index_of(reg, handle).and_then(|i| reg.nodes.get(i).cloned())
@@ -220,17 +221,21 @@ pub(super) fn modalias_in(slot: &Slot, handle: &str) -> Option<String> {
 /// LINUX-GAP: no `driver` link, `power/` group or resources; a parent
 /// that Linux would give its own platform device sits under
 /// `/sys/devices/platform` unless NARF created that device first.
-pub fn acpi_platform_device(handle: &str, driver: &str) -> Option<Arc<Kobject>> {
+pub fn acpi_platform_device(handle: &str, driver: &str) -> Option<TcbArc<Kobject>> {
     platform_device_in(&GLOBAL, handle, driver)
 }
 
-pub(super) fn platform_device_in(slot: &Slot, handle: &str, driver: &str) -> Option<Arc<Kobject>> {
+pub(super) fn platform_device_in(
+    slot: &Slot,
+    handle: &str,
+    driver: &str,
+) -> Option<TcbArc<Kobject>> {
     let (root, name, modalias, parent, existing) = {
         let guard = slot.lock();
         let reg = guard.as_ref()?;
         let i = index_of(reg, handle)?;
         let dev = &reg.devices[i];
-        let existing: Vec<Arc<Kobject>> = reg
+        let existing: Vec<TcbArc<Kobject>> = reg
             .physical
             .get(i)
             .map(|list| list.iter().filter_map(|pn| pn.dev.upgrade()).collect())
@@ -276,12 +281,12 @@ pub(super) fn platform_device_in(slot: &Slot, handle: &str, driver: &str) -> Opt
     Some(node)
 }
 
-pub(super) fn publish_in(slot: &Slot, root: Arc<Kobject>, devices: Vec<AcpiSysfsDevice>) {
+pub(super) fn publish_in(slot: &Slot, root: TcbArc<Kobject>, devices: Vec<AcpiSysfsDevice>) {
     {
         let mut guard = slot.lock();
         // Publishing the same devices again keeps their bindings.
         let same = guard.as_ref().is_some_and(|reg| {
-            Arc::ptr_eq(&reg.root, &root)
+            TcbArc::ptr_eq(&reg.root, &root)
                 && reg.devices.len() == devices.len()
                 && reg
                     .devices
@@ -324,7 +329,7 @@ pub(super) fn populate_in(slot: &Slot) {
     let bus_devices = get_or_create_child(&bus, "devices");
     get_or_create_child(&bus, "drivers");
     let subsystem = bus.path();
-    let mut nodes: Vec<Arc<Kobject>> = Vec::with_capacity(devices.len());
+    let mut nodes: Vec<TcbArc<Kobject>> = Vec::with_capacity(devices.len());
     for (i, dev) in devices.iter().enumerate() {
         let parent = match dev.parent {
             Some(p) if p < i => &nodes[p],
@@ -358,11 +363,11 @@ pub(super) fn populate_in(slot: &Slot) {
 
 /// `acpi_power_expose_list`: a `group` directory linking each resource.
 fn expose_list(
-    node: &Arc<Kobject>,
+    node: &TcbArc<Kobject>,
     group: &str,
     list: &[usize],
     devices: &[AcpiSysfsDevice],
-    nodes: &[Arc<Kobject>],
+    nodes: &[TcbArc<Kobject>],
 ) {
     if list.is_empty() {
         return;
@@ -389,7 +394,7 @@ fn integer_attr(node: &Kobject, name: &'static str, value: Option<Option<u64>>) 
 }
 
 /// The `acpi_attrs` that `acpi_show_attr` makes visible, and `uevent`.
-fn device_attrs(node: &Arc<Kobject>, dev: &AcpiSysfsDevice) {
+fn device_attrs(node: &TcbArc<Kobject>, dev: &AcpiSysfsDevice) {
     if let Some(path) = &dev.path {
         let text = format!("{path}\n");
         kobject_add_attr(node, "path", move || text.clone());
@@ -447,7 +452,7 @@ fn device_attrs(node: &Arc<Kobject>, dev: &AcpiSysfsDevice) {
         node.modes.lock().insert("eject", 0o200);
         node.store_attrs.lock().insert(
             "eject",
-            Arc::new(|buf: &[u8]| {
+            crate::published::store(|buf: &[u8]| {
                 if buf.first() != Some(&b'1') {
                     return Err(FsError::InvalidData);
                 }
@@ -481,12 +486,12 @@ fn device_attrs(node: &Arc<Kobject>, dev: &AcpiSysfsDevice) {
     kobject_add_uevent_attr(node, uevent);
 }
 
-fn same(weak: &Weak<Kobject>, dev: &Kobject) -> bool {
+fn same(weak: &TcbWeak<Kobject>, dev: &Kobject) -> bool {
     core::ptr::eq(weak.as_ptr(), dev)
 }
 
-pub(super) fn bind_in(slot: &Slot, dev: &Arc<Kobject>, handle: &str) -> Result<(), FsError> {
-    let mut stale: Vec<(Arc<Kobject>, String)> = Vec::new();
+pub(super) fn bind_in(slot: &Slot, dev: &TcbArc<Kobject>, handle: &str) -> Result<(), FsError> {
+    let mut stale: Vec<(TcbArc<Kobject>, String)> = Vec::new();
     let (acpi_node, link) = {
         let mut guard = slot.lock();
         let reg = guard.as_mut().ok_or(FsError::NoDevice)?;
@@ -523,7 +528,7 @@ pub(super) fn bind_in(slot: &Slot, dev: &Arc<Kobject>, handle: &str) -> Result<(
             at,
             PhysicalNode {
                 node_id,
-                dev: Arc::downgrade(dev),
+                dev: TcbArc::downgrade(dev),
             },
         );
         (acpi_node, physnode_link_name(node_id))
@@ -563,7 +568,7 @@ pub(super) fn companion_in(slot: &Slot, dev: &Kobject) -> Option<String> {
     reg.devices.get(idx)?.handle.clone()
 }
 
-pub(super) fn primary_in(slot: &Slot, handle: &str) -> Option<Arc<Kobject>> {
+pub(super) fn primary_in(slot: &Slot, handle: &str) -> Option<TcbArc<Kobject>> {
     let guard = slot.lock();
     let reg = guard.as_ref()?;
     let idx = index_of(reg, handle)?;

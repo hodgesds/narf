@@ -206,10 +206,11 @@ pub(crate) fn resolve_module_gated(name: &str, confinement: bool) -> Result<Doma
 /// pages by domain yet.
 #[derive(Debug)]
 pub struct DomainScope {
-    /// The domain this CPU was in before `enter`. Restored by `exit` rather
-    /// than reset to FRAME, because scopes nest: a BPF program invoked from
-    /// inside a module's `init()` opens a second one.
-    prev_domain: u8,
+    /// The domain this CPU was in before `enter`, and its open
+    /// shared-allocation windows. Restored by `exit` rather than reset to
+    /// FRAME, because scopes nest: a BPF program invoked from inside a
+    /// module's `init()` opens a second one.
+    prev_domain: narf_arch::AllocRouting,
     #[cfg(target_arch = "x86_64")]
     saved: narf_arch::x86_64::pks::SavedPkrs,
     /// `None` when MTE is absent, so `exit` does not write `SCTLR_EL1` back on
@@ -434,17 +435,24 @@ fn scrub_dead_stack() {
         return;
     }
 
-    let Some((bottom, top)) = narf_scheduler::stackful::current_stack_range() else {
-        // Not on a stackful task — the executor's own stack, or early boot.
-        // Bounds unknown, so erasing would be guessing where to stop.
+    // The task's stack, or the CPU's for received frames, which a module's
+    // handler of a packet runs on. The range must actually contain the live SP.
+    // Clamping to a bottom belonging to some other stack is not a clamp: it
+    // would authorise writing 8 KiB below an address the bound says nothing
+    // about.
+    let own = [
+        narf_scheduler::stackful::current_stack_range(),
+        narf_memory::softirq_stack::bounds(),
+    ];
+    let Some((bottom, _)) = own
+        .into_iter()
+        .flatten()
+        .find(|&(bottom, top)| here > bottom && here <= top)
+    else {
+        // The executor's own stack, an interrupt's, or early boot. Bounds
+        // unknown, so erasing would be guessing where to stop.
         return;
     };
-    // The reported range must actually contain the live SP. Clamping to a
-    // bottom belonging to some other stack is not a clamp: it would authorise
-    // writing 8 KiB below an address the bound says nothing about.
-    if here <= bottom || here > top {
-        return;
-    }
     // Rounded to a multiple of 8 for the aarch64 store loop.
     let len = core::cmp::min(SCRUB_BYTES, here - bottom) & !7;
     if len == 0 {
@@ -460,7 +468,7 @@ fn scrub_dead_stack() {
         // SAFETY: re-enabled below on every path out.
         unsafe { narf_arch::disable_interrupts() };
     }
-    // SAFETY: `[start, here)` is inside the current task's stack and strictly
+    // SAFETY: `[start, here)` is inside the stack that this runs on and strictly
     // below the live SP, and `erase_no_call` pushes nothing.
     unsafe { erase_no_call(start, len) };
     if irqs {

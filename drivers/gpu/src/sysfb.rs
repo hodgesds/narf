@@ -272,7 +272,7 @@ fn present_cards() -> usize {
 /// Publish `fb` as a simpledrm card and return its index.
 fn publish(fb: GenericFb) -> u32 {
     let name = alloc::format!("card{}", crate::drm_registry::count());
-    let card = alloc::sync::Arc::new(SimpleDrmCard::new(name));
+    let card = narf_lib::sync::shared_arc(SimpleDrmCard::new(name));
     crate::drm_registry::register_drm_card_with_state(card, fixed_mode_card(fb))
 }
 

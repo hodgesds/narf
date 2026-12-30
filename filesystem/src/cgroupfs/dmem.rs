@@ -31,13 +31,14 @@ extern crate alloc;
 
 use crate::tcb_map::TcbMap;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 const FILES: &[&str] = &[
@@ -91,8 +92,12 @@ impl Controller for DmemController {
         "dmem"
     }
 
-    fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
-        Arc::new(DmemState {
+    fn new_state(
+        &self,
+        _parent: Option<TcbArc<dyn ControllerState>>,
+    ) -> TcbArc<dyn ControllerState> {
+        TcbArc::new(DmemState {
+            css: CssRef::new(),
             limits: IrqSafeSpinLock::new(TcbMap::new()),
         })
     }
@@ -100,6 +105,7 @@ impl Controller for DmemController {
 
 #[derive(Debug)]
 pub struct DmemState {
+    css: CssRef,
     limits: IrqSafeSpinLock<TcbMap<&'static str, DmemLimits>>,
 }
 
@@ -174,6 +180,10 @@ impl ControllerState for DmemState {
         matches!(file, "dmem.min" | "dmem.low" | "dmem.max")
     }
 
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -204,6 +214,7 @@ mod tests {
         }
         // Unregistered region: write refused, no inert row.
         let state = DmemState {
+            css: CssRef::new(),
             limits: IrqSafeSpinLock::new(TcbMap::new()),
         };
         if state.write("dmem.max", b"no_such_gpu0 1\n").is_ok() {

@@ -20,56 +20,43 @@
 //!    running user program routes into the kernel.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::handlers::CheckedPath;
 use crate::new_frames::NewFrames;
-use narf_memory::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
+use narf_memory::{AddressSpace, AddressSpaceError, PhysAddr, RegionPerms, VirtAddr};
 
 use crate::{
     alloc_pid, interp, loader::load_elf_into_at, loader::load_elf_into_at_file,
     loader::LoadBytesError, AuxEntry, EntryPoint, ProcessId,
 };
 
-/// Eagerly-committed top-of-stack window: 128 KiB of real frames at the
-/// high end of the reserved stack region. argv/envp/auxv/AT_RANDOM are
-/// laid out here at load time, and ordinary startup call chains run
-/// inside it. Everything below is reserved-but-lazy (see
-/// `DEFAULT_USER_STACK_RESERVED`) and demand-zeroes on first access.
+/// What the stack of a new program has below its arguments (`setup_arg_pages`:
+/// "randomly 32*4k (or 2*64k) pages"), if RLIMIT_STACK allows it. None of it has a page
+/// before it is touched. The stack grows from there, up to RLIMIT_STACK
+/// (`AddressSpace::try_grow_stack_with_limits`).
 pub const DEFAULT_USER_STACK_BYTES: u64 = 128 * 1024;
 
-/// Reserved virtual extent of the main-thread stack region: a full
-/// RLIMIT_STACK (8 MiB, matching `sys_getrlimit`). This must be the
-/// *reserved* span, not just the committed window, because musl's
-/// main-thread `pthread_getattr_np` reports the stack size by probing
-/// downward with `mremap` until it reaches the stack region's base
-/// (the one address where `grow_region` returns Ok) — so the reported
-/// size equals the region's VA length. Qt/QML's V4 engine derives its
-/// C++ recursion limit from that value; if the region were only 128 KiB
-/// V4 computes a ~128 KiB budget and throws "Maximum call stack size
-/// exceeded" on modest recursion (e.g. plasmashell's desktop-layout.js).
-/// Only the top `DEFAULT_USER_STACK_BYTES` are physically backed up
-/// front; the rest costs one lazy `phys 0` slot each (no RAM until
-/// touched).
+/// RLIMIT_STACK of a program that nobody gave another one (`_STK_LIM`).
 pub const DEFAULT_USER_STACK_RESERVED: u64 = 8 * 1024 * 1024;
 
-/// Exclusive top of the user stack region (highest byte + 1). RSP starts
-/// just below here; argv/auxv are laid downward from it. Sits just below
+/// Exclusive top of the user stack region (highest byte + 1) without
+/// randomization, which moves it down by up to
+/// [`USER_STACK_RANDOM_BITS`](narf_memory::kaslr::USER_STACK_RANDOM_BITS). RSP starts
+/// just below it; argv/auxv are laid downward from it. Sits just below
 /// the 128-TiB low-half canonical boundary, inside PML4[255].
 pub const DEFAULT_USER_STACK_TOP: u64 = 0x0000_7FFF_FFFE_0000;
 
-/// Low (base) virtual address of the user stack region — `TOP - RESERVED`.
-/// Stage-4 refinement will let the loader pick per-process.
-pub const DEFAULT_USER_STACK_BASE: u64 = DEFAULT_USER_STACK_TOP - DEFAULT_USER_STACK_RESERVED;
+/// The lowest address of any stack with the default RLIMIT_STACK.
+pub const DEFAULT_USER_STACK_BASE: u64 = DEFAULT_USER_STACK_TOP
+    - (1 << narf_memory::kaslr::USER_STACK_RANDOM_BITS)
+    - DEFAULT_USER_STACK_RESERVED;
 
 /// Exclusive top of an IA-32 task's stack region: `STACK_TOP` is
 /// `TASK_SIZE_LOW` = `IA32_PAGE_OFFSET` for a `TIF_ADDR32` task
 /// (`arch/x86/include/asm/page_64_types.h`), the end of its 32-bit
 /// address space.
 pub const COMPAT32_USER_STACK_TOP: u64 = narf_memory::AddressSpace::COMPAT32_TASK_SIZE;
-
-/// Base of an IA-32 task's stack region: the same RLIMIT_STACK reservation
-/// as the 64-bit one, under [`COMPAT32_USER_STACK_TOP`].
-pub const COMPAT32_USER_STACK_BASE: u64 = COMPAT32_USER_STACK_TOP - DEFAULT_USER_STACK_RESERVED;
 
 #[derive(Clone, Debug)]
 pub struct LoadedMapping {
@@ -174,6 +161,11 @@ pub enum ProcessLoadError {
     /// the caller may not search, and that of a walk which could not be carried
     /// out.
     InterpRefused(i64),
+    /// The argument strings are more than `vm.overcommit_memory` allows
+    /// (`get_arg_page`): `E2BIG`.
+    ArgumentsRefused,
+    /// The program has more mapped than `RLIMIT_AS` or `RLIMIT_DATA` allows.
+    PastLimits,
     StackAllocFailed,
     StackMapFailed,
     StackMaterializeFailed,
@@ -192,7 +184,7 @@ impl ProcessLoadError {
         use crate::loader::LoadError;
         use crate::tls::TlsError;
         match self {
-            Self::StackAllocFailed | Self::Tls(TlsError::Frames(_)) => true,
+            Self::StackAllocFailed | Self::PastLimits | Self::Tls(TlsError::Frames(_)) => true,
             Self::Load(e) => matches!(
                 e,
                 LoadBytesError::NoFrame
@@ -222,7 +214,7 @@ impl From<LoadBytesError> for ProcessLoadError {
 }
 
 /// Parse + load `bytes` into a fresh `UserProcess` with a mapped
-/// stack at `DEFAULT_USER_STACK_BASE ..+ DEFAULT_USER_STACK_BYTES`.
+/// stack below `DEFAULT_USER_STACK_TOP`.
 /// `stack_top` points at the highest mapped byte; nothing is laid
 /// out on the stack — `_start` reads zeroes if it tries to fetch
 /// argc.
@@ -307,22 +299,129 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     aux: &[AuxEntry],
     root: Option<&str>,
     pid: crate::ProcessId,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
     execfn: Option<&str>,
 ) -> Result<UserProcess, ProcessLoadError> {
-    // SAFETY: caller upholds this fn's `# Safety` contract (live low-4-GiB
-    // identity map + initialised frame allocator), which is precisely what
-    // `load_elf_bytes` needs to map the program's PT_LOAD segments.
-    // SAFETY: Valid memory or trusted environment
+    // SAFETY: forwarding this function's contract.
+    unsafe { load_user_process_past(src, argv, envp, aux, root, pid, file, execfn, &|| {}) }
+}
+
+/// [`load_user_process_with_root_file`] for execve, which tells the caller when it
+/// comes to `begin_new_exec`, the point of no return: `no_return` runs once the headers
+/// of the image and of its interpreter are read and the argument strings have room,
+/// and before anything of the image is mapped. An error before it is execve's. After
+/// one behind it `bprm_execve` ends the process.
+///
+/// # Safety
+/// Same contract as [`load_user_process_with_root`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn load_user_process_past<S: crate::elf::ExecBytes + ?Sized>(
+    src: &S,
+    argv: &[&str],
+    envp: &[&str],
+    aux: &[AuxEntry],
+    root: Option<&str>,
+    pid: crate::ProcessId,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
+    execfn: Option<&str>,
+    no_return: &dyn Fn(),
+) -> Result<UserProcess, ProcessLoadError> {
+    let strings = commit_arg_strings(argv, envp, execfn)?;
+    let (image, address_space) = match crate::loader::prepare_elf(src) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            // "p_filesz > p_memsz" is found where the segments are mapped.
+            if matches!(
+                error,
+                LoadBytesError::Elf(crate::ElfError::SegmentFileSizeExceedsMemSize)
+            ) {
+                no_return();
+            }
+            return Err(error.into());
+        }
+    };
+    // FS-backed PT_INTERP fallback: when the in-memory `interp::`
+    // registry misses, read the path through the VFS. The mount the
+    // path lives under is whatever `registry().resolve_absolute`
+    // finds — initramfs at "/" handles `/lib/ld-musl-...` once the
+    // CPIO stages the interpreter there. The FS API is async; we
+    // wrap with `poll_blocking` (same pattern Wave-59 used for
+    // `sys_listdir`). Bytes are owned for the duration of this
+    // function; `load_elf_into_at` copies them into freshly-mapped
+    // user pages so a borrowed slice is sufficient.
+    // PT_INTERP resolves under the execing task's chroot: a container
+    // execs a dynamic binary whose interpreter (/lib/ld-musl-...) must
+    // come from its *own* bundle rootfs, not the host's /lib. The
+    // execve already ran in this (the child) task's context, which set
+    // its chroot before exec, so `apply_chroot` keyed on the current
+    // task rewrites the interpreter path into the rootfs. Outside any
+    // chroot, `apply_chroot` returns the path unchanged.
+    //
+    // `load_elf_binary` opens it with `open_exec`, the LOOKUP_FOLLOW walk
+    // every open takes from `current->fs->root`, so the symlinks on the way
+    // are expanded through the task's mounts: an absolute link restarts at
+    // the task root and may land in another mount. bubblewrap's
+    // `--symlink /usr/lib /lib64` over a separately bound /usr is exactly
+    // that, and the filesystem-local walk `resolve_exec_file`
+    // does would restart the link at the root of the filesystem holding it.
+    // The image itself and `#!` interpreters already resolve this way
+    // (`do_execve_resolved`'s `read_exec`).
+    let mut interp_open = match image.interp.as_deref() {
+        Some(name) if interp::lookup_interpreter(name).is_none() => find_interpreter(name, root)
+            .and_then(|found| match found {
+                Some(path) => open_interpreter(&path, root.is_none()),
+                None => Ok(None),
+            })
+            .map_err(ProcessLoadError::InterpRefused)?,
+        _ => None,
+    };
+    let interp_image = match image.interp.as_deref() {
+        None => None,
+        Some(name) => {
+            let registered: Option<&[u8]> = interp::lookup_interpreter(name).map(|s| s as &[u8]);
+            // Parse the interpreter ONCE. Filesystem-backed: from the file
+            // source, with bounded range reads — the file is never slurped
+            // whole. Registered (in-memory): from its bytes, as before.
+            let parsed = match (&registered, interp_open.as_ref()) {
+                (Some(bytes), _) => crate::parse_elf(bytes),
+                (None, Some(found)) => {
+                    let source = found.source();
+                    crate::elf::parse_from(&source)
+                }
+                (None, None) => {
+                    // HARD FAILURE — never fall through to the program's own
+                    // entry. A PT_INTERP binary started without its interpreter
+                    // has an unrelocated GOT: _start's very first indirect call
+                    // lands on a zeroed slot (#PF faultva=0 rip=0). This exact
+                    // fallback intermittently killed freshly fork+exec'd
+                    // processes whenever the interp read transiently failed
+                    // under contended block I/O. Linux fails the execve with
+                    // ENOENT instead.
+                    narf_console::klog!("execve: PT_INTERP {} unresolvable; failing load", name);
+                    return Err(ProcessLoadError::InterpUnavailable);
+                }
+            };
+            let parsed = parsed.map_err(interp_error)?;
+            // `elf_check_arch(interp_elf_ex)`, which is that of the program's own ABI.
+            if parsed.is_compat32() != image.is_compat32() {
+                return Err(ProcessLoadError::InterpRefused(narf_lib::errno::ELIBBAD));
+            }
+            Some(parsed)
+        }
+    };
+    no_return();
     // The image comes back parsed: with a file-backed source, re-parsing it
     // here would re-read the header and program headers from the device for
     // bytes the loader already had.
+    // SAFETY: caller upholds this fn's `# Safety` contract (live low-4-GiB
+    // identity map + initialised frame allocator), which is precisely what
+    // the loader needs to map the program's PT_LOAD segments.
     let crate::loader::LoadedElf {
         address_space,
         program_entry,
         program_bias,
         mut image,
-    } = unsafe { crate::loader::load_elf_bytes_file(src, file) }?;
+    } = unsafe { crate::loader::map_prepared_elf(image, address_space, src, file) }?;
 
     // An i386 ELF32 image runs under the IA-32 compat ABI in a `TASK_SIZE_32`
     // address space (`load_elf_binary` built for Elf32). Its layout choices
@@ -428,166 +527,8 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // use rcrt1.o from musl to self-relocate using AT_PHDR. The kernel
     // must NOT apply relocations itself, otherwise R_X86_64_RELATIVE
     // biases will be applied twice and crash the process!
-    // FS-backed PT_INTERP fallback: when the in-memory `interp::`
-    // registry misses, read the path through the VFS. The mount the
-    // path lives under is whatever `registry().resolve_absolute`
-    // finds — initramfs at "/" handles `/lib/ld-musl-...` once the
-    // CPIO stages the interpreter there. The FS API is async; we
-    // wrap with `poll_blocking` (same pattern Wave-59 used for
-    // `sys_listdir`). Bytes are owned for the duration of this
-    // function; `load_elf_into_at` copies them into freshly-mapped
-    // user pages so a borrowed slice is sufficient.
-    // PT_INTERP resolves under the execing task's chroot: a container
-    // execs a dynamic binary whose interpreter (/lib/ld-musl-...) must
-    // come from its *own* bundle rootfs, not the host's /lib. The
-    // execve already ran in this (the child) task's context, which set
-    // its chroot before exec, so `apply_chroot` keyed on the current
-    // task rewrites the interpreter path into the rootfs. Outside any
-    // chroot, `apply_chroot` returns the path unchanged.
-    //
-    // `load_elf_binary` opens it with `open_exec`, the LOOKUP_FOLLOW walk
-    // every open takes from `current->fs->root`, so the symlinks on the way
-    // are expanded through the task's mounts: an absolute link restarts at
-    // the task root and may land in another mount. bubblewrap's
-    // `--symlink /usr/lib /lib64` over a separately bound /usr is exactly
-    // that, and the filesystem-local walk `resolve_exec_file`
-    // does would restart the link at the root of the filesystem holding it.
-    // The image itself and `#!` interpreters already resolve this way
-    // (`do_execve_resolved`'s `read_exec`).
-    // Why `open_exec` failed, where that is not for want of the file.
-    let mut interp_refused = None;
-    // Filesystem-backed interpreter, resolved but NOT read here: the
-    // file is handed to the loader as `ExecSource::File` and
-    // demand-paged like the program, so execve reads only its headers
-    // — never a whole-file slurp into a kernel `Vec` (the old
-    // `read_path_and_file_from_vfs` path, with its 64 MiB cap and
-    // fallible bulk allocation).
-    // With the file goes the reference on the mount it was opened through,
-    // which its segments hold as `vma->vm_file` does.
-    let mut interp_mount = None;
-    // `load_elf_binary` has it open until it is loaded, and then its segments do.
-    let mut interp_open: Option<crate::proc_identity::ExecutableFile> = None;
-    // Nobody writes to it until it is loaded.
-    let mut _interp_run = None;
-    let interp_fs_owned: Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> = image
-        .interp
-        .as_deref()
-        .filter(|name| interp::lookup_interpreter(name).is_none())
-        .and_then(|name| {
-            let resolved = match root {
-                Some(prefix) if prefix != "/" => {
-                    CheckedPath::unwalked(alloc::format!("{}{}", prefix, name))
-                }
-                // The initial root, for a program that the kernel starts.
-                Some(_) => {
-                    CheckedPath::unwalked(crate::handlers::resolve_vfs_symlink_path(name, true)?)
-                }
-                None => {
-                    let task = crate::handlers::current_task_id();
-                    let start = crate::handlers::WalkStart::default();
-                    let walked =
-                        crate::handlers::walk_path(task, name, start).and_then(CheckedPath::follow);
-                    match walked {
-                        Ok(walked) => walked,
-                        Err(errno) => {
-                            interp_refused = Some(-errno);
-                            return None;
-                        }
-                    }
-                }
-            };
-            // `do_open_execat`: `if (path_noexec(&file->f_path)) goto exit;`
-            // with -EACCES, on the mount the interpreter was opened from.
-            let noexec = narf_filesystem::mnt_flags::NOEXEC;
-            if narf_filesystem::any_restricted_mounts()
-                && crate::handlers::current_mount_flags_at(&resolved) & noexec != 0
-            {
-                interp_refused = Some(crate::handlers::EACCES);
-                return None;
-            }
-            let mut opened = resolve_exec_file(&resolved)?;
-            let open = crate::landlock::OpenFor {
-                read: true,
-                write: false,
-                exec: true,
-            };
-            let file = crate::landlock::Found::File(&*opened.0);
-            let task = crate::handlers::current_task_id();
-            // With a root given it is a helper, which the kernel starts.
-            let is_own = root.is_none();
-            if is_own {
-                let allowed = crate::handlers::may_exec_inode(task, &*opened.0)
-                    .and_then(|()| crate::landlock::file_open(task, &resolved, file, open))
-                    .and_then(|_| {
-                        crate::fsnotify::hooks::may_open(task, &opened.0, &resolved, true)
-                    });
-                if let Err(errno) = allowed {
-                    interp_refused = Some(errno);
-                    return None;
-                }
-            }
-            interp_mount = crate::handlers::mount_active_at(task, &resolved);
-            let flags = crate::handlers::FMODE_EXEC;
-            match crate::handlers::open_served_file(opened.0, flags, false) {
-                Ok(served) => opened.0 = served,
-                Err(errno) => {
-                    interp_refused = Some(errno);
-                    return None;
-                }
-            }
-            _interp_run = match crate::fd::deny_write_access(&opened.0, interp_mount.as_deref()) {
-                Ok(run) => run,
-                Err(errno) => {
-                    interp_refused = Some(errno);
-                    return None;
-                }
-            };
-            let ops = alloc::sync::Arc::clone(&opened.0);
-            let interpreter = crate::handlers::executable_running(ops, &resolved, None);
-            interpreter.opened_to_run();
-            // A helper waits for nobody's answer: who starts it may be no task that can,
-            // or one that is about to end.
-            if is_own {
-                if let Err(errno) = interpreter.may_read(crate::handlers::EXEC_PREFIX_BYTES) {
-                    interp_refused = Some(errno);
-                    return None;
-                }
-            }
-            interpreter.accessed();
-            interp_open = Some(interpreter);
-            Some(opened)
-        });
-    if let Some(errno) = interp_refused {
-        return Err(ProcessLoadError::InterpRefused(errno));
-    }
-
-    if let Some(name) = image.interp.as_deref() {
+    if let (Some(name), Some(interp_image)) = (image.interp.as_deref(), interp_image) {
         let registered: Option<&[u8]> = interp::lookup_interpreter(name).map(|s| s as &[u8]);
-        // Parse the interpreter ONCE. Filesystem-backed: from the file
-        // source, with bounded range reads — the file is never slurped
-        // whole. Registered (in-memory): from its bytes, as before.
-        let interp_image = match (&registered, interp_fs_owned.as_ref()) {
-            (Some(bytes), _) => crate::parse_elf(bytes).map_err(LoadBytesError::Elf)?,
-            (None, Some((file, size))) => {
-                let source = crate::handlers::ExecSource::File {
-                    ops: alloc::sync::Arc::clone(file),
-                    size: *size,
-                };
-                crate::elf::parse_from(&source).map_err(LoadBytesError::Elf)?
-            }
-            (None, None) => {
-                // HARD FAILURE — never fall through to the program's own
-                // entry. A PT_INTERP binary started without its interpreter
-                // has an unrelocated GOT: _start's very first indirect call
-                // lands on a zeroed slot (#PF faultva=0 rip=0). This exact
-                // fallback intermittently killed freshly fork+exec'd
-                // processes whenever the interp read transiently failed
-                // under contended block I/O. Linux fails the execve with
-                // ENOENT instead.
-                narf_console::klog!("execve: PT_INTERP {} unresolvable; failing load", name);
-                return Err(ProcessLoadError::InterpUnavailable);
-            }
-        };
         {
             if compat32 {
                 interp_bias = compat32_interp_bias(&interp_image, &address_space)?;
@@ -609,21 +550,18 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             // compat mmap cursor), so appending the interp's segments here
             // cannot collide with pages already mapped.
             // SAFETY: Valid memory or trusted environment
-            let interp_entry = match interp_fs_owned.as_ref() {
-                Some((file, size)) => {
-                    let source = crate::handlers::ExecSource::File {
-                        ops: alloc::sync::Arc::clone(file),
-                        size: *size,
-                    };
+            let interp_entry = match interp_open.as_mut() {
+                Some(found) => {
+                    let source = found.source();
                     // What `/proc/<pid>/maps` printed from the exec image
                     // table for these segments, now on their owner rows.
-                    let opened = interp_open.as_ref().and_then(|file| file.opened.as_ref());
+                    let opened = found.executable.opened.as_ref();
                     let provenance = alloc::sync::Arc::new(crate::mapped_file::MappingProvenance {
-                        device: file.inode_attrs().dev,
-                        inode: file.ino(),
+                        device: found.file.inode_attrs().dev,
+                        inode: found.file.ino(),
                         pathname: Some(alloc::string::String::from(name)),
                         writable: false,
-                        _mount: interp_mount.take(),
+                        _mount: found.mount.take(),
                         file: opened.map(alloc::sync::Arc::downgrade),
                     });
                     // SAFETY: Live AS, well-separated `interp_bias`
@@ -635,7 +573,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                             &source,
                             &address_space,
                             interp_bias,
-                            Some(file),
+                            Some(&found.file),
                             true,
                             Some(&provenance),
                         )
@@ -658,9 +596,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
             unsafe { address_space.materialize() }
                 .map_err(|e| LoadBytesError::Load(crate::loader::LoadError::AddressSpace(e)))?;
 
-            let interp_file_identity = interp_fs_owned
+            let interp_file_identity = interp_open
                 .as_ref()
-                .map(|(file, _)| (file.inode_attrs().dev, file.ino()));
+                .map(|found| (found.file.inode_attrs().dev, found.file.ino()));
             loaded_mappings.extend(interp_image.segments.iter().map(|seg| {
                 segment_mapping(
                     seg,
@@ -687,66 +625,38 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         }
     }
 
-    // Allocate + map a user stack. The region reserves a full
-    // RLIMIT_STACK of VA (`DEFAULT_USER_STACK_RESERVED`) but only
-    // eagerly backs the top `DEFAULT_USER_STACK_BYTES` — where argv/
-    // envp/auxv live and startup runs. The lower pages are lazy
-    // (`phys 0`): demand-zeroed on first access exactly like anonymous
-    // mmap, so a deep recursion grows the committed footprint on demand
-    // without pinning 8 MiB of RAM per process. Reserving the full VA
-    // extent is what lets musl's main-thread `pthread_getattr_np` report
-    // a real 8 MiB stack (see `DEFAULT_USER_STACK_RESERVED`). Frames come
-    // from the global freelist (not contiguous), so they are named page by
-    // page, low→high; index 0 == region base.
-    // Stack-top jitter, mirroring Linux's `randomize_stack_top()`: the high
-    // end moves *down* by a random page-aligned amount inside the reserved
-    // window, so `DEFAULT_USER_STACK_BASE ..= DEFAULT_USER_STACK_TOP` still
-    // bounds the stack and only the entry RSP varies.
+    // Map the user stack as `setup_arg_pages` leaves it. Its end moves down by a
+    // random number of pages (`randomize_stack_top`). An IA-32 task's stack ends
+    // below `TASK_SIZE_32` (`STACK_TOP` = `IA32_PAGE_OFFSET` under `TIF_ADDR32`).
     //
-    // This has to be picked BEFORE the backing is laid out. The loader
-    // writes argv/envp/auxv (and the AT_RANDOM block) straight through the
-    // direct map rather than by faulting, so those pages must already have
-    // frames — which means the eagerly-committed window has to end at the
-    // jittered top, not at the region end. Jittering after the fact put the
-    // top in the lazy `phys 0` range and the writes silently found nothing.
-    //
-    // An IA-32 task's region is the same reservation ending at
-    // `TASK_SIZE_32` (`STACK_TOP` = `IA32_PAGE_OFFSET` under `TIF_ADDR32`).
-    let (stack_region_top, stack_region_base) = if compat32 {
-        (COMPAT32_USER_STACK_TOP, COMPAT32_USER_STACK_BASE)
+    // What the loader writes there itself, the arguments, the AT_RANDOM block and
+    // the auxv, goes through the direct map rather than by faulting. So those pages
+    // are allocated here, and no others.
+    let nominal_top = if compat32 {
+        COMPAT32_USER_STACK_TOP
     } else {
-        (DEFAULT_USER_STACK_TOP, DEFAULT_USER_STACK_BASE)
+        DEFAULT_USER_STACK_TOP
     };
     let stack_top_v = if crate::handlers::randomize_user_layout() {
-        narf_memory::kaslr::user_stack_top(stack_region_top)
+        narf_memory::kaslr::user_stack_top(nominal_top, compat32)
     } else {
-        stack_region_top
+        nominal_top
     };
     // Publish it for `/proc/<pid>/stat`'s startstack, which used to report
     // the fixed nominal top.
     address_space.set_stack_top(stack_top_v);
+    let stack_size = InitialStack::of(
+        argv,
+        envp,
+        execfn,
+        crate::handlers::current_stack_growth_limits().stack_bytes,
+    )
+    .ok_or(ProcessLoadError::StackOverflow)?;
+    let stack_region_base = stack_top_v - stack_size.pages * PAGE_BYTES;
 
-    let total_pages = (DEFAULT_USER_STACK_RESERVED >> 12) as usize;
-    // The argument block is written through the direct map, so all of it
-    // must be committed: the usual window plus the strings and pointer
-    // arrays (execve bounds them at 6 MiB, `bprm_stack_limits`). Never past
-    // the jittered top's share of the region; a block that cannot fit fails
-    // as `StackOverflow` in `init_sysv_stack`.
-    let jitter_pages = ((stack_region_top - stack_top_v) >> 12) as usize;
-    let commit_pages = core::cmp::min(
-        ((DEFAULT_USER_STACK_BYTES + arg_block_bytes(argv, envp, execfn) + 0xFFF) >> 12) as usize,
-        total_pages.saturating_sub(jitter_pages),
-    );
-    // Pages above the jittered top: reserved VA that the initial stack never
-    // uses. Clamped so a future widening of the jitter window can't eat into
-    // the committed window.
-    let lazy_high = core::cmp::min(
-        ((stack_region_top - stack_top_v) >> 12) as usize,
-        total_pages.saturating_sub(commit_pages),
-    );
-    let lazy_low = total_pages - commit_pages - lazy_high;
-
-    let mut stack_perms = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::STACK_SEGMENT;
+    // `VM_STACK_FLAGS`, which has VM_ACCOUNT.
+    let mut stack_perms =
+        RegionPerms::READ | RegionPerms::WRITE | RegionPerms::STACK_SEGMENT | RegionPerms::ACCOUNT;
     if let Some(flags) = image.stack_flags {
         if flags.contains(crate::SegmentFlags::EXEC) {
             stack_perms = stack_perms | RegionPerms::EXEC;
@@ -756,16 +666,13 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         stack_perms = stack_perms | RegionPerms::EXEC;
     }
 
-    map_stack(
-        &address_space,
-        stack_region_base,
-        lazy_low..lazy_low + commit_pages,
-        stack_perms,
-    )?;
+    // They are a part of the stack from here on.
+    drop(strings);
+    map_stack(&address_space, stack_region_base, &stack_size, stack_perms)?;
     loaded_mappings.push(LoadedMapping {
         addr: stack_region_base,
         file_len: 0,
-        len: DEFAULT_USER_STACK_RESERVED,
+        len: stack_size.pages * PAGE_BYTES,
         pgoff: 0,
         prot: if stack_perms.contains(RegionPerms::EXEC) {
             7
@@ -776,27 +683,6 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         inode: 0,
         filename: Some(alloc::string::String::from("[stack]")),
     });
-
-    // Stack guard: a single STACK_GUARD region one page BELOW
-    // the stack base. Carries no POSIX prot bits so materialize()
-    // skips installing a PTE — a stack-overflow access faults
-    // with P=0 and the user-mode #PF handler routes it into
-    // `AddressSpace::try_grow_stack`, which expands lazy stack
-    // metadata through the fault and moves the one-page guard below it
-    // (POSIX.1-2017 §2.2.2 leaves stack auto-extension
-    // implementation-defined). When the new guard would collide
-    // with an existing region the grow fails and the user gets
-    // a real SEGV — the explicit interval keeps the stack arena
-    // distinct from heap / mmap.
-    let guard_base = stack_region_base - 0x1000;
-    address_space
-        .map_region(Region {
-            base: VirtAddr::new(guard_base),
-            len: 0x1000,
-            perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![PhysAddr::new(0)].into(),
-        })
-        .map_err(stack_map_error)?;
 
     // Map the vDSO (+ its vvar page) read-only / RX into the process, so
     // libc can read the clock without a syscall. `vdso_base` (the ELF
@@ -814,6 +700,10 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     } else {
         crate::vdso::map_into(&address_space)
     };
+    // `may_expand_vm`, which Linux asks at each of these mappings.
+    if !address_space.is_within(crate::handlers::current_mapping_limits()) {
+        return Err(ProcessLoadError::PastLimits);
+    }
 
     // SAFETY: AS is from `load_elf_bytes` (hence `new_for_user`)
     // and stack region was just pushed.
@@ -823,10 +713,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         _ => ProcessLoadError::StackMaterializeFailed,
     })?;
 
-    // Extent of the stack below the (jittered) top — what
-    // `init_sysv_stack` treats as the writable window
-    // `[stack_top_v - stack_bytes, stack_top_v)`.
-    let stack_bytes = stack_top_v - stack_region_base;
+    // The part of the stack that has pages — what `init_sysv_stack` treats as
+    // the writable window `[stack_top_v - stack_bytes, stack_top_v)`.
+    let stack_bytes = stack_size.written * PAGE_BYTES;
 
     // AT_RANDOM: 16 bytes of CSPRNG-grade entropy living at the top
     // of the user stack. musl's __init_libc reads these for ASLR
@@ -1071,6 +960,13 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         .map_err(|_| ProcessLoadError::StackOverflow)?
     };
 
+    // An image can ask for a stack that can be run. Its pages are mapped already.
+    let written_end = at_random_vaddr.map_or(stack_top_v, |va| va + 16);
+    // SAFETY: nobody else changes the new address space yet.
+    unsafe {
+        narf_memory::icache::flush_written_user(address_space.root, rsp, written_end - rsp);
+    }
+
     // PT_TLS staging: if the binary names a TLS template, allocate
     // a per-task block + initial image and program the thread
     // pointer. Even when PT_TLS is *absent*, we stage a minimal
@@ -1220,30 +1116,88 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
 // process-title helpers use the span from argv[0] through the final
 // environment string as one contiguous, positively sized buffer.
 
-/// Map the main stack's region at `base`, with zeroed pages behind `committed`
-/// of its pages: the argv/auxv block and the first calls. The others are
-/// reserved, and get a page at the first access or, above the jittered top,
-/// never.
+const PAGE_BYTES: u64 = narf_memory::PAGE_SIZE;
+
+/// Room for what the loader writes besides the arguments: argc, the auxv, the
+/// AT_RANDOM block and AT_PLATFORM's string, and what aligns them.
+const STACK_TABLES_BYTES: u64 = 4096;
+
+/// How large the stack of a new program is, in pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InitialStack {
+    pages: u64,
+    /// The last ones, which the loader writes.
+    written: u64,
+}
+
+impl InitialStack {
+    /// `setup_arg_pages` with an RLIMIT_STACK of `limit` bytes: the pages of the
+    /// argument strings and 128 KiB more, or up to the limit. `None` if the limit has no
+    /// room for what is to be written (`create_elf_tables`, which gets EFAULT).
+    fn of(argv: &[&str], envp: &[&str], execfn: Option<&str>, limit: u64) -> Option<Self> {
+        let strings = arg_string_bytes(argv, envp, execfn);
+        let pointers = (argv.len() as u64 + envp.len() as u64 + 2) * 8;
+        let written = (strings + pointers + STACK_TABLES_BYTES).div_ceil(PAGE_BYTES);
+        // `bprm->p` starts below a last word that stays zero.
+        let strings = (strings + 8).div_ceil(PAGE_BYTES);
+        let limit = limit / PAGE_BYTES;
+        let expanded = (strings + DEFAULT_USER_STACK_BYTES / PAGE_BYTES).min(limit);
+        let pages = expanded.max(strings).max(written);
+        (written <= limit.max(strings)).then_some(Self { pages, written })
+    }
+}
+
+/// Map the main stack at `base`, with zeroed pages where the loader writes. The others
+/// get theirs at the first access.
 #[inline(never)]
 fn map_stack(
     space: &AddressSpace,
     base: u64,
-    committed: core::ops::Range<usize>,
+    size: &InitialStack,
     perms: RegionPerms,
 ) -> Result<(), ProcessLoadError> {
     let mut frames = NewFrames::default();
-    for index in committed {
+    for index in size.pages - size.written..size.pages {
         frames
-            .add(index)
+            .add(index as usize)
             .map_err(|_| ProcessLoadError::StackAllocFailed)?;
     }
-    let pages = (DEFAULT_USER_STACK_RESERVED >> 12) as usize;
     frames
-        .map(space, base, pages, perms)
+        .map(space, base, size.pages as usize, perms)
         .map_err(stack_map_error)
 }
 
-/// Why the stack's region or its guard could not be mapped.
+/// Count the argument strings in `vm_committed_as`, next to the memory of the program
+/// that makes the call: `create_init_stack_vma` asks for the first page, `ENOMEM` if it
+/// is refused, and `get_arg_page` for the others, `E2BIG`.
+#[inline(never)]
+fn commit_arg_strings(
+    argv: &[&str],
+    envp: &[&str],
+    execfn: Option<&str>,
+) -> Result<narf_memory::commit::Committed, ProcessLoadError> {
+    let mut held = narf_memory::commit::Committed::new();
+    held.charge(1, Some(0))
+        .map_err(|_| ProcessLoadError::StackAllocFailed)?;
+    // `bprm->p` starts below a last word that stays zero.
+    let pages = (arg_string_bytes(argv, envp, execfn) + 8).div_ceil(PAGE_BYTES);
+    held.charge(pages - 1, Some(1))
+        .map_err(|_| ProcessLoadError::ArgumentsRefused)?;
+    Ok(held)
+}
+
+/// What `load_elf_binary` makes of the headers of an interpreter: `ELIBBAD` for one that
+/// is no program of this machine, and `EIO` for a header that cannot be read.
+fn interp_error(error: crate::ElfError) -> ProcessLoadError {
+    use crate::ElfError;
+    ProcessLoadError::InterpRefused(match error {
+        ElfError::TooShort | ElfError::ImageReadFailed => narf_lib::errno::EIO,
+        ElfError::NoMemory => narf_lib::errno::ENOMEM,
+        _ => narf_lib::errno::ELIBBAD,
+    })
+}
+
+/// Why the stack could not be mapped.
 fn stack_map_error(error: AddressSpaceError) -> ProcessLoadError {
     match error {
         AddressSpaceError::AllocationFailed => ProcessLoadError::StackAllocFailed,
@@ -1251,18 +1205,12 @@ fn stack_map_error(error: AddressSpaceError) -> ProcessLoadError {
     }
 }
 
-/// Bytes of the initial argument block below the stack top: every argv and
-/// envp string with its NUL, `AT_EXECFN`'s copy, and the two NULL-terminated
-/// pointer arrays at native width. The auxv and the AT_RANDOM block are a few
-/// hundred bytes and come out of the committed window's headroom.
-fn arg_block_bytes(argv: &[&str], envp: &[&str], execfn: Option<&str>) -> u64 {
-    let strings: u64 = argv
-        .iter()
-        .chain(envp)
-        .chain(execfn.as_ref())
+/// Bytes of the argument strings: every argv and envp string with its NUL, and
+/// `AT_EXECFN`'s copy.
+fn arg_string_bytes(argv: &[&str], envp: &[&str], execfn: Option<&str>) -> u64 {
+    (argv.iter().chain(envp).chain(execfn.as_ref()))
         .map(|s| s.len() as u64 + 1)
-        .sum();
-    strings + (argv.len() as u64 + envp.len() as u64 + 2) * 8
+        .sum()
 }
 
 /// Errors `init_sysv_stack` can surface.
@@ -1554,6 +1502,7 @@ fn compat32_interp_bias(
 /// # Safety
 /// Same contract as [`init_sysv_stack`].
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 unsafe fn init_compat32_stack(
     address_space: &AddressSpace,
     stack_top_vaddr: u64,
@@ -1728,6 +1677,101 @@ fn aux_pair(e: &AuxEntry) -> (u32, u64) {
 // `None` then silently loaded the program with NO interpreter,
 // which crashed it at rip=0 (see `ProcessLoadError::InterpUnavailable`).
 
+/// The interpreter of a program, found in the file system and open until it is
+/// loaded, as `load_elf_binary` has it. Its segments keep it open then. It is not
+/// read here: the loader reads its headers through [`OpenInterpreter::source`] and
+/// pages the rest in on demand, as for the program.
+struct OpenInterpreter {
+    file: TcbArc<dyn narf_filesystem::FileOps>,
+    size: u64,
+    /// The mount it was opened through, which its segments hold as `vma->vm_file`
+    /// does.
+    mount: Option<TcbArc<narf_filesystem::SuperActive>>,
+    executable: crate::proc_identity::ExecutableFile,
+    /// Nobody writes to it until it is loaded.
+    _run: Option<TcbArc<narf_filesystem::write_count::WriteCount>>,
+}
+
+impl OpenInterpreter {
+    fn source(&self) -> crate::handlers::ExecSource {
+        crate::handlers::ExecSource::File {
+            ops: TcbArc::clone(&self.file),
+            size: self.size,
+        }
+    }
+}
+
+/// Where the interpreter `name` of a program that starts under `root` is. The walk
+/// has the longest call path of a load, so it has a small frame of its own under it.
+/// An error is a positive errno; `None` is a path that leads nowhere.
+#[inline(never)]
+fn find_interpreter(name: &str, root: Option<&str>) -> Result<Option<CheckedPath>, i64> {
+    Ok(Some(match root {
+        Some(prefix) if prefix != "/" => {
+            CheckedPath::unwalked(alloc::format!("{}{}", prefix, name))
+        }
+        // The initial root, for a program that the kernel starts.
+        Some(_) => match crate::handlers::resolve_vfs_symlink_path(name, true) {
+            Some(path) => CheckedPath::unwalked(path),
+            None => return Ok(None),
+        },
+        None => {
+            let task = crate::handlers::current_task_id();
+            let start = crate::handlers::WalkStart::default();
+            crate::handlers::walk_path(task, name, start)
+                .and_then(CheckedPath::follow)
+                .map_err(|errno| -errno)?
+        }
+    }))
+}
+
+/// `open_exec` of the interpreter at `path`. `is_own` unless a helper starts, which
+/// the kernel does. An error is a positive errno that stands for a refusal; `None` is
+/// a file that is not there or cannot be read.
+#[inline(never)]
+fn open_interpreter(path: &CheckedPath, is_own: bool) -> Result<Option<OpenInterpreter>, i64> {
+    // `do_open_execat`: `if (path_noexec(&file->f_path)) goto exit;`
+    // with -EACCES, on the mount the interpreter was opened from.
+    let noexec = narf_filesystem::mnt_flags::NOEXEC;
+    if narf_filesystem::any_restricted_mounts()
+        && crate::handlers::current_mount_flags_at(path) & noexec != 0
+    {
+        return Err(crate::handlers::EACCES);
+    }
+    let Some((file, size)) = resolve_exec_file(path) else {
+        return Ok(None);
+    };
+    let task = crate::handlers::current_task_id();
+    if is_own {
+        let open = crate::landlock::OpenFor {
+            read: true,
+            write: false,
+            exec: true,
+        };
+        crate::handlers::may_exec_inode(task, &*file)?;
+        crate::landlock::file_open(task, path, crate::landlock::Found::File(&*file), open)?;
+        crate::fsnotify::hooks::may_open(task, &file, path, true)?;
+    }
+    let mount = crate::handlers::mount_active_at(task, path);
+    let file = crate::handlers::open_served_file(file, crate::handlers::FMODE_EXEC, false)?;
+    let run = crate::fd::deny_write_access(&file, mount.as_deref())?;
+    let executable = crate::handlers::executable_running(TcbArc::clone(&file), path, None);
+    executable.opened_to_run();
+    // A helper waits for nobody's answer: who starts it may be no task that can,
+    // or one that is about to end.
+    if is_own {
+        executable.may_read(crate::handlers::EXEC_PREFIX_BYTES)?;
+    }
+    executable.accessed();
+    Ok(Some(OpenInterpreter {
+        file,
+        size,
+        mount,
+        executable,
+        _run: run,
+    }))
+}
+
 /// Read `abs_path` (a POSIX-style absolute path like
 /// `/lib/ld-musl-x86_64.so.1`) through the VFS into an owned byte
 /// vector. Returns `None` when the path doesn't resolve, the file
@@ -1742,9 +1786,7 @@ fn aux_pair(e: &AuxEntry) -> (u32, u64) {
 /// resolving globally instead returns `None` for a binary reachable only through
 /// a task's private mount table, which is how a pivot_rooted service sandbox
 /// presents its own rootfs.
-pub fn resolve_exec_file(
-    abs_path: &str,
-) -> Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> {
+pub fn resolve_exec_file(abs_path: &str) -> Option<(TcbArc<dyn narf_filesystem::FileOps>, u64)> {
     use crate::handlers::poll_io_to_completion;
 
     let walked = crate::handlers::is_walked(abs_path);
@@ -1803,7 +1845,7 @@ pub unsafe fn load_user_process_from_path(
         LoadBytesError::Elf(crate::ElfError::TooShort),
     ))?;
     let source = crate::handlers::ExecSource::File {
-        ops: alloc::sync::Arc::clone(&file),
+        ops: TcbArc::clone(&file),
         size,
     };
     crate::handlers::accessed_at(&*file, abs_path);
@@ -1824,10 +1866,7 @@ pub unsafe fn load_user_process_from_path(
 
 fn read_path_and_file_from_vfs(
     abs_path: &str,
-) -> Option<(
-    alloc::vec::Vec<u8>,
-    alloc::sync::Arc<dyn narf_filesystem::FileOps>,
-)> {
+) -> Option<(alloc::vec::Vec<u8>, TcbArc<dyn narf_filesystem::FileOps>)> {
     use crate::handlers::poll_io_to_completion;
 
     // 1. Walk the VFS to a FileOps for `abs_path`, through the CALLER'S mount
@@ -2024,4 +2063,32 @@ mod closes_fork_exec_wiring_tests {
         assert!(!c.followons.drop_post_interp_materialize);
         assert_eq!(c.gap, GapVerdict::ClockOnly);
     }
+}
+
+#[cfg(feature = "kernel-test")]
+mod stack_size_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// How large `setup_arg_pages` makes a stack under a limit.
+    fn smoke_exec_stack_size_follows_the_limit() -> TestResult {
+        const PAGES: u64 = DEFAULT_USER_STACK_BYTES / PAGE_BYTES;
+        let long = "x".repeat(2 * PAGE_BYTES as usize);
+        let size = |argv: &[&str], limit_pages: u64| {
+            InitialStack::of(argv, &["a=b"], Some("/bin/x"), limit_pages * PAGE_BYTES)
+        };
+        let of = |pages, written| Some(InitialStack { pages, written });
+        if size(&["x"], 2048) != of(1 + PAGES, 2) || size(&[&long], 2048) != of(3 + PAGES, 4) {
+            return TestResult::Fail("a stack is not its arguments and 128 KiB");
+        }
+        if size(&["x"], 20) != of(20, 2) || size(&["x"], u64::MAX / PAGE_BYTES) != of(1 + PAGES, 2)
+        {
+            return TestResult::Fail("RLIMIT_STACK does not cap the first stack");
+        }
+        if size(&["x"], 1).is_some() || size(&[&long], 4) != of(4, 4) {
+            return TestResult::Fail("a stack that does not fit was made");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/exec", smoke_exec_stack_size_follows_the_limit);
 }

@@ -70,10 +70,11 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::class::{parent_device, publishing, relative_link, sys_child};
 use crate::{MtdError, MtdInfo, OtpInfo};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `enum nvmem_type`, as far as MTD uses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +132,7 @@ pub struct NvmemDevice {
     /// `config.priv`: the MTD device read.
     mtd: Weak<MtdInfo>,
     /// The parent directory and the device's own, while published.
-    dir: IrqSafeSpinLock<Option<(Arc<Kobject>, Arc<Kobject>)>>,
+    dir: IrqSafeSpinLock<Option<(TcbArc<Kobject>, TcbArc<Kobject>)>>,
 }
 
 impl core::fmt::Debug for NvmemDevice {
@@ -261,7 +262,7 @@ impl NvmemDevice {
 }
 
 /// Every registered provider, in registration order.
-static DEVICES: IrqSafeSpinLock<Vec<Arc<NvmemDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<NvmemDevice>>> = SharedRegistryLock::new(Vec::new());
 
 /// `dev_set_name()`'s three cases for the two `config.id`s MTD uses.
 #[derive(Clone, Copy)]
@@ -300,7 +301,7 @@ fn register(
             DevId::None => String::from(name),
             DevId::Auto => format!("{name}{id}"),
         };
-        let dev = Arc::new(NvmemDevice {
+        let dev = narf_lib::sync::shared_arc(NvmemDevice {
             id,
             name,
             size,
@@ -332,7 +333,7 @@ fn unregister(dev: &Arc<NvmemDevice>) {
 
 /// `device_add()` of the provider: its directory, attributes and the
 /// bus link.
-fn publish(dev: &Arc<NvmemDevice>, base: Arc<Kobject>) {
+fn publish(dev: &Arc<NvmemDevice>, base: TcbArc<Kobject>) {
     if !publishing() {
         return;
     }
@@ -353,7 +354,7 @@ fn publish(dev: &Arc<NvmemDevice>, base: Arc<Kobject>) {
 /// `dev` through a weak reference: `nvmem` and `type`, and an empty
 /// `uevent` (the bus adds no variables). `force_ro` is hidden, as for
 /// any provider without `reg_write`.
-pub fn populate(dir: &Arc<Kobject>, dev: &Arc<NvmemDevice>) {
+pub fn populate(dir: &TcbArc<Kobject>, dev: &Arc<NvmemDevice>) {
     let weak = Arc::downgrade(dev);
     let w = weak.clone();
     // The fallible read below answers; this one serves the table every

@@ -18,6 +18,7 @@
 //! Each hold is bounded, so a serialised (correct) driver, in which the
 //! awaited peer never arrives, passes after the timeout instead of hanging.
 
+use narf_lib::tcb_arena::TcbArc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
@@ -154,15 +155,15 @@ fn mount_count(image: &std::path::Path) -> u32 {
 }
 
 fn mount(
-    dev: &Arc<RacingDev>,
-) -> Result<Arc<narf_drivers_fs_ext2::volume::Ext2Volume<narf_block::SyncBlock>>, String> {
-    let dev: Arc<dyn BlockDeviceSync> = dev.clone();
+    dev: &TcbArc<RacingDev>,
+) -> Result<TcbArc<narf_drivers_fs_ext2::volume::Ext2Volume<narf_block::SyncBlock>>, String> {
+    let dev: TcbArc<dyn BlockDeviceSync> = dev.clone();
     crate::host::block_on(narf_drivers_fs_ext2::registry::mount_async(dev, false))
         .map_err(|e| format!("mount: {e:?}"))
 }
 
 /// Two first mounts of one device at once.
-fn racing_first_mounts(image: &std::path::Path, dev: &Arc<RacingDev>) -> Result<(), String> {
+fn racing_first_mounts(image: &std::path::Path, dev: &TcbArc<RacingDev>) -> Result<(), String> {
     let before = mount_count(image);
     let start = Arc::new(std::sync::Barrier::new(2));
     let mut threads = Vec::new();
@@ -178,7 +179,7 @@ fn racing_first_mounts(image: &std::path::Path, dev: &Arc<RacingDev>) -> Result<
     for thread in threads {
         volumes.push(thread.join().expect("mount thread")?);
     }
-    if !Arc::ptr_eq(&volumes[0], &volumes[1]) {
+    if !TcbArc::ptr_eq(&volumes[0], &volumes[1]) {
         return Err("concurrent mounts returned different volumes".into());
     }
     let mounted = sb_field(image, "Filesystem features");
@@ -197,7 +198,7 @@ fn racing_first_mounts(image: &std::path::Path, dev: &Arc<RacingDev>) -> Result<
 }
 
 /// A mount while the device's last unmount is still writing.
-fn mount_during_teardown(image: &std::path::Path, dev: &Arc<RacingDev>) -> Result<(), String> {
+fn mount_during_teardown(image: &std::path::Path, dev: &TcbArc<RacingDev>) -> Result<(), String> {
     let before = mount_count(image);
     let old = mount(dev)?;
     let unmount = {
@@ -241,7 +242,7 @@ pub(crate) fn run(o: &Opts, seed: u64) -> Result<String, String> {
     let fx = fixture::build(&o.workdir, &name, &spec, seed);
     narf_drivers_fs_ext2::registry::__reset_for_test();
     narf_block::disk_policy::__set_policy_for_test(Some(narf_block::disk_policy::DiskPolicy::All));
-    let dev = Arc::new(RacingDev {
+    let dev = TcbArc::new(RacingDev {
         image: ImageDev::open(&fx.image, 512),
         reads: AtomicUsize::new(0),
         arrival: Mutex::new(0),

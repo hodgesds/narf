@@ -16,6 +16,7 @@ use super::*;
 use crate::mt7921::firmware_transport::{NicCapabilities, PhyCapabilities, Report};
 use alloc::collections::VecDeque;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{build_replies_with_context, ReplyOptions, RequestContext};
 
 const NLM_F_REQUEST: u16 = 1;
@@ -355,7 +356,7 @@ fn publish() -> Result<(Published, u32), &'static str> {
     let radio = mt7922();
     let name = narf_net::iface::register("mt76-nm%d", radio.capabilities.mac, reject);
     let published = Published(name.clone());
-    let iface = Arc::new(Mt76Iface::new(name.clone(), radio).map_err(|_| "radio identity")?);
+    let iface = TcbArc::new(Mt76Iface::new(name.clone(), radio).map_err(|_| "radio identity")?);
     narf_wireless::registry::register(iface);
     let ifindex =
         narf_net::netlink_route::ifindex_for_name(&name).ok_or("netdev has no ifindex")?;

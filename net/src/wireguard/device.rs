@@ -40,10 +40,11 @@
 //! ## NARF specifics
 //!
 //! * NARF's stack is Ethernet-framed throughout, so the device presents
-//!   itself as an Ethernet device whose neighbours never need resolution
-//!   (Linux's `IFF_NOARP`: [`noarp_ha`] answers the ARP / ND lookups) and
-//!   strips / adds the link header at the device boundary. The device type
-//!   reported to userspace is therefore Ethernet, not `ARPHRD_NONE`.
+//!   itself to the stack as an Ethernet device whose neighbours never need
+//!   resolution (Linux's `IFF_NOARP`: [`noarp_ha`] answers the ARP / ND
+//!   lookups) and strips / adds the link header at the device boundary.
+//!   Programs see a device of the type `ARPHRD_NONE`, and packet sockets no
+//!   link header (`crate::iface::flags::setup_headerless`).
 //! * The outer UDP socket is an encapsulation hook in front of the UDP
 //!   demultiplexers ([`encap_rcv_v4`] / [`encap_rcv_v6`], Linux's
 //!   `encap_rcv`); the IPv4 port is also reserved in the in-kernel socket
@@ -65,7 +66,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, lock_with_spare_in, snapshot_pre_reserved, IrqSafeSpinLock};
 use zeroize::Zeroizing;
 
 use super::addr::{Endpoint, IpAddr};
@@ -74,7 +75,9 @@ use super::cookie::{self, CookieChecker, CookieMaker, MacState};
 use super::noise::{self, Handshake, HandshakeState, Keypair, Keypairs, StaticIdentity};
 use super::ratelimiter::{source_key, Ratelimiter};
 use super::timers::{self, Action, PeerTimers};
+use crate::iface::flags::IFF_POINTOPOINT;
 use crate::iface::DevUid;
+use crate::netlink_route::IFF_NOARP;
 
 pub const EPERM: i32 = 1;
 pub const E2BIG: i32 = 7;
@@ -143,12 +146,12 @@ fn jitter() -> u64 {
 /// What a receiver index names (`index_hashtable_entry`).
 #[derive(Clone, Debug)]
 enum IndexEntry {
-    Handshake(Arc<Peer>),
-    Keypair(Arc<Peer>, TcbArc<Keypair>),
+    Handshake(TcbArc<Peer>),
+    Keypair(TcbArc<Peer>, TcbArc<Keypair>),
 }
 
 impl IndexEntry {
-    fn peer(&self) -> &Arc<Peer> {
+    fn peer(&self) -> &TcbArc<Peer> {
         match self {
             Self::Handshake(p) | Self::Keypair(p, _) => p,
         }
@@ -162,9 +165,9 @@ struct DevConfig {
     incoming_port: u16,
     fwmark: u32,
     /// Peers in creation order (`peer_list`).
-    peers: TcbVec<Arc<Peer>>,
-    by_key: TcbMap<[u8; 32], Arc<Peer>>,
-    by_id: TcbMap<PeerId, Arc<Peer>>,
+    peers: TcbVec<TcbArc<Peer>>,
+    by_key: TcbMap<[u8; 32], TcbArc<Peer>>,
+    by_id: TcbMap<PeerId, TcbArc<Peer>>,
     allowedips: AllowedIps,
     index: TcbMap<u32, IndexEntry>,
     /// The IPv4 port reservation while the device is up.
@@ -246,10 +249,13 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// `wg_vm_notification`: this machine may be a copy of one that sends on the same
 /// sessions with the same counters. Every peer gets a new session first.
 pub fn expire_all_sessions() {
-    let devices = DEVICES.lock().clone();
+    let devices = snapshot_pre_reserved(
+        || DEVICES.lock(),
+        |devices| devices.len(),
+        |devices, listed| listed.extend(devices.iter().cloned()),
+    );
     for device in &devices {
-        let peers = device.cfg.lock().peers.clone();
-        for peer in &peers {
+        for peer in &device.peers() {
             device.expire_peer(peer);
         }
     }
@@ -323,7 +329,7 @@ impl WgDevice {
         crate::iface::lookup_uid(self.uid).map_or(DEFAULT_MTU as usize, |d| d.mtu as usize)
     }
 
-    fn peer_by_id(&self, id: PeerId) -> Option<Arc<Peer>> {
+    fn peer_by_id(&self, id: PeerId) -> Option<TcbArc<Peer>> {
         self.cfg.lock().by_id.get(&id).cloned()
     }
 
@@ -357,9 +363,10 @@ impl WgDevice {
 
     /// Drop the handshake index entry `idx` if it still names `peer`'s
     /// handshake.
-    fn index_remove_handshake(&self, peer: &Arc<Peer>, idx: u32) {
+    fn index_remove_handshake(&self, peer: &TcbArc<Peer>, idx: u32) {
         let mut cfg = self.cfg.lock();
-        if matches!(cfg.index.get(&idx), Some(IndexEntry::Handshake(p)) if Arc::ptr_eq(p, peer)) {
+        if matches!(cfg.index.get(&idx), Some(IndexEntry::Handshake(p)) if TcbArc::ptr_eq(p, peer))
+        {
             cfg.index.remove(&idx);
         }
     }
@@ -486,9 +493,11 @@ fn create(
         dead: AtomicBool::new(false),
         update_gen: AtomicU32::new(1),
     });
-    DEVICES.lock().push(dev);
+    lock_with_spare(|| DEVICES.lock(), 1).push(dev);
     DEVICE_COUNT.fetch_add(1, Ordering::AcqRel);
     crate::iface::set_ndo_open_stop(&name, wg_open_stop);
+    // `wg_setup`.
+    crate::iface::flags::setup_headerless(&name, IFF_POINTOPOINT | IFF_NOARP);
     // A software tunnel has carrier whenever it is up.
     crate::iface::set_link_metadata(&name, true, None, None);
     Ok(name)
@@ -508,7 +517,7 @@ fn wg_dellink(name: &str) -> Result<(), i32> {
 fn destruct(dev: &TcbArc<WgDevice>) {
     dev.dead.store(true, Ordering::Release);
     stop(dev);
-    let peers: TcbVec<Arc<Peer>> = {
+    let peers: TcbVec<TcbArc<Peer>> = {
         let mut cfg = dev.cfg.lock();
         cfg.by_key.clear();
         cfg.by_id.clear();
@@ -525,7 +534,11 @@ fn destruct(dev: &TcbArc<WgDevice>) {
 /// `wg_netns_pre_exit`: namespace `net_ns_id` is going away. Its devices
 /// go with it; devices elsewhere whose socket lived there lose it.
 pub fn netns_pre_exit(net_ns_id: u64) {
-    let devs: Vec<TcbArc<WgDevice>> = DEVICES.lock().iter().cloned().collect();
+    let devs: Vec<TcbArc<WgDevice>> = narf_lib::sync::snapshot_pre_reserved(
+        || DEVICES.lock(),
+        |devs| devs.len(),
+        |devs, all| all.extend(devs.iter().cloned()),
+    );
     for dev in devs {
         if dev.creating_net() != Some(net_ns_id) {
             continue;
@@ -603,7 +616,7 @@ fn open(dev: &TcbArc<WgDevice>) -> Result<(), i32> {
     let port = dev.cfg.lock().incoming_port;
     socket_init(dev, port)?;
     dev.running.store(true, Ordering::Release);
-    let peers: Vec<Arc<Peer>> = dev.cfg.lock().peers.iter().cloned().collect();
+    let peers = dev.peers();
     for p in &peers {
         let keepalive = {
             let mut st = p.state.lock();
@@ -622,7 +635,7 @@ fn open(dev: &TcbArc<WgDevice>) -> Result<(), i32> {
 /// initiation is not held back.
 fn stop(dev: &TcbArc<WgDevice>) {
     dev.running.store(false, Ordering::Release);
-    let peers: Vec<Arc<Peer>> = dev.cfg.lock().peers.iter().cloned().collect();
+    let peers = dev.peers();
     for p in &peers {
         let (gone, hs_idx) = {
             let mut st = p.state.lock();
@@ -648,7 +661,7 @@ fn peer_timer_fn(r: narf_scheduler::narf_time::timer::TimerRef) {
     // SAFETY: only `Peer`s use this callback, and `timer` is the first field
     // of the repr(C) `Arc` payload. The pending timer held one strong
     // reference (`peer_timer_arm`); take it.
-    let peer = unsafe { Arc::from_raw(r.as_ptr() as *const Peer) };
+    let peer = unsafe { TcbArc::from_raw(r.as_ptr() as *const Peer) };
     if let Some(dev) = peer.dev.upgrade() {
         peer_tick(&dev, &peer, now_ns());
     }
@@ -656,11 +669,11 @@ fn peer_timer_fn(r: narf_scheduler::narf_time::timer::TimerRef) {
 }
 
 /// Arm the peer's kernel timer for its next deadline.
-fn peer_timer_arm(peer: &Arc<Peer>, at_ns: u64) {
+fn peer_timer_arm(peer: &TcbArc<Peer>, at_ns: u64) {
     use narf_scheduler::narf_time::timer;
     let real = at_ns.saturating_sub(CLOCK_SKEW_NS.load(Ordering::Relaxed));
     let j = timer::ns_to_jiffies(real).max(timer::jiffies() + 1);
-    let pending = Arc::into_raw(peer.clone());
+    let pending = TcbArc::into_raw(peer.clone());
     // SAFETY: `peer` and the prospective pending reference keep the timer
     // alive.
     if unsafe { timer::mod_timer_checked(&peer.timer, j, false) } != 0 {
@@ -670,15 +683,15 @@ fn peer_timer_arm(peer: &Arc<Peer>, at_ns: u64) {
     }
 }
 
-fn peer_timer_disarm(peer: &Arc<Peer>) {
+fn peer_timer_disarm(peer: &TcbArc<Peer>) {
     if narf_scheduler::narf_time::timer::del_timer(&peer.timer) {
         // SAFETY: the dequeued timer's reference; `peer` is another.
-        unsafe { Arc::decrement_strong_count(Arc::as_ptr(peer)) };
+        unsafe { TcbArc::decrement_strong_count(TcbArc::as_ptr(peer)) };
     }
 }
 
 /// Re-arm the kernel timer after the timer state changed.
-fn peer_timer_sync(peer: &Arc<Peer>) {
+fn peer_timer_sync(peer: &TcbArc<Peer>) {
     let next = peer.state.lock().timers.next_deadline();
     match next {
         Some(at) => peer_timer_arm(peer, at),
@@ -687,7 +700,7 @@ fn peer_timer_sync(peer: &Arc<Peer>) {
 }
 
 /// `wg_peer_remove` / `peer_make_dead` + `peer_remove_after_dead`.
-fn peer_kill(peer: &Arc<Peer>) {
+fn peer_kill(peer: &TcbArc<Peer>) {
     peer.dead.store(true, Ordering::Release);
     {
         let mut st = peer.state.lock();
@@ -700,13 +713,13 @@ fn peer_kill(peer: &Arc<Peer>) {
     }
     if narf_scheduler::narf_time::timer::timer_shutdown(&peer.timer) {
         // SAFETY: the dequeued timer's reference; `peer` is another.
-        unsafe { Arc::decrement_strong_count(Arc::as_ptr(peer)) };
+        unsafe { TcbArc::decrement_strong_count(TcbArc::as_ptr(peer)) };
     }
 }
 
 /// Run the peer's due timers at `now` and do the work they ask for
 /// (`wg_expired_*`). Tests call this with the test clock.
-pub fn peer_tick(dev: &TcbArc<WgDevice>, peer: &Arc<Peer>, now: u64) {
+pub fn peer_tick(dev: &TcbArc<WgDevice>, peer: &TcbArc<Peer>, now: u64) {
     if peer.dead.load(Ordering::Acquire) {
         return;
     }
@@ -752,7 +765,7 @@ pub fn peer_tick(dev: &TcbArc<WgDevice>, peer: &Arc<Peer>, now: u64) {
 
 /// Run every peer's due timers on `dev` at `now` (tests).
 pub fn tick_all(dev: &TcbArc<WgDevice>, now: u64) {
-    let peers: Vec<Arc<Peer>> = dev.cfg.lock().peers.iter().cloned().collect();
+    let peers = dev.peers();
     for p in &peers {
         peer_tick(dev, p, now);
     }
@@ -810,9 +823,10 @@ pub fn xmit_packet(dev: &TcbArc<WgDevice>, packet: &[u8]) {
         crate::iface::note_tx_errors(&name, 1);
         return;
     }
+    let packet = packet.to_vec();
     let dropped = {
         let mut st = peer.state.lock();
-        st.staged.push_back(packet.to_vec());
+        st.staged.push_back(packet);
         let mut n = 0;
         while st.staged.len() > MAX_STAGED_PACKETS {
             st.staged.pop_front();
@@ -828,7 +842,7 @@ pub fn xmit_packet(dev: &TcbArc<WgDevice>, packet: &[u8]) {
 
 /// Queue a keepalive (an empty packet) unless packets are already staged,
 /// then send what is staged (`wg_packet_send_keepalive`).
-pub fn send_keepalive(dev: &TcbArc<WgDevice>, peer: &Arc<Peer>) {
+pub fn send_keepalive(dev: &TcbArc<WgDevice>, peer: &TcbArc<Peer>) {
     {
         let mut st = peer.state.lock();
         if st.staged.is_empty() {
@@ -841,7 +855,7 @@ pub fn send_keepalive(dev: &TcbArc<WgDevice>, peer: &Arc<Peer>) {
 /// Encrypt and send the staged packets with the current session; without
 /// a usable one, keep them and start a handshake
 /// (`wg_packet_send_staged_packets`).
-fn send_staged(dev: &TcbArc<WgDevice>, peer: &Arc<Peer>) {
+fn send_staged(dev: &TcbArc<WgDevice>, peer: &TcbArc<Peer>) {
     if !dev.is_running() || peer.dead.load(Ordering::Acquire) {
         return;
     }
@@ -1007,6 +1021,7 @@ fn send_to_endpoint(dev: &TcbArc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result
                     route_src,
                     mark,
                     device_hop_limit: true,
+                    auto_label: crate::ipv6::flowlabel::Auto::Never,
                     ..Default::default()
                 },
             )
@@ -1020,7 +1035,7 @@ fn send_to_endpoint(dev: &TcbArc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result
 
 /// Send a handshake initiation unless one went out within Rekey-Timeout
 /// (`wg_packet_send_queued_handshake_initiation`).
-pub fn send_handshake_initiation(dev: &TcbArc<WgDevice>, peer: &Arc<Peer>, retry: bool) {
+pub fn send_handshake_initiation(dev: &TcbArc<WgDevice>, peer: &TcbArc<Peer>, retry: bool) {
     if !dev.is_running() || peer.dead.load(Ordering::Acquire) {
         return;
     }
@@ -1697,7 +1712,7 @@ impl WgDevice {
         dev.cookie_checker
             .lock()
             .precompute_device_keys(new.has_identity().then(|| new.public()));
-        let peers = dev.cfg.lock().peers.clone();
+        let peers = dev.peers();
         for p in &peers {
             p.state.lock().handshake.precompute_static_static(&new);
             dev.expire_peer(p);
@@ -1711,7 +1726,7 @@ impl WgDevice {
     /// `wg_noise_expire_current_peer_keypairs`: nothing more is sent on the
     /// peer's sessions, a handshake under way is given up, and the next one may
     /// start at once.
-    fn expire_peer(&self, peer: &Arc<Peer>) {
+    fn expire_peer(&self, peer: &TcbArc<Peer>) {
         let index = {
             let mut st = peer.state.lock();
             let index =
@@ -1727,21 +1742,21 @@ impl WgDevice {
     }
 
     /// `wg_peer_remove`.
-    pub fn remove_peer(&self, peer: &Arc<Peer>) {
+    pub fn remove_peer(&self, peer: &TcbArc<Peer>) {
         {
             let mut cfg = self.cfg.lock();
-            cfg.peers.retain(|p| !Arc::ptr_eq(p, peer));
+            cfg.peers.retain(|p| !TcbArc::ptr_eq(p, peer));
             cfg.by_key.remove(&peer.public_key);
             cfg.by_id.remove(&peer.id);
             cfg.allowedips.remove_by_peer(peer.id);
-            cfg.index.retain(|_, e| !Arc::ptr_eq(e.peer(), peer));
+            cfg.index.retain(|_, e| !TcbArc::ptr_eq(e.peer(), peer));
         }
         peer_kill(peer);
         self.bump_gen();
     }
 
     /// The peer with public key `key`.
-    pub fn peer_by_key(&self, key: &[u8; 32]) -> Option<Arc<Peer>> {
+    pub fn peer_by_key(&self, key: &[u8; 32]) -> Option<TcbArc<Peer>> {
         self.cfg.lock().by_key.get(key).cloned()
     }
 
@@ -1750,9 +1765,9 @@ impl WgDevice {
         dev: &TcbArc<Self>,
         public_key: &[u8; 32],
         preshared_key: Option<&[u8; 32]>,
-    ) -> Result<Arc<Peer>, i32> {
+    ) -> Result<TcbArc<Peer>, i32> {
         let identity = dev.identity();
-        let mut cfg = dev.cfg.lock();
+        let mut cfg = lock_with_spare_in(|| dev.cfg.lock(), |cfg| &mut cfg.peers, 1);
         if cfg.peers.len() >= MAX_PEERS_PER_DEVICE {
             return Err(E2BIG);
         }
@@ -1762,7 +1777,7 @@ impl WgDevice {
         if dev.is_running() {
             timers.start();
         }
-        let peer = Arc::new(Peer {
+        let peer = TcbArc::new(Peer {
             timer: narf_scheduler::narf_time::timer::TimerList::new(peer_timer_fn, 0),
             id,
             public_key: *public_key,
@@ -1817,14 +1832,18 @@ impl WgDevice {
     }
 
     /// The peer whose allowed IPs contain the IP packet's destination.
-    pub fn peer_for_dst(&self, packet: &[u8]) -> Option<Arc<Peer>> {
+    pub fn peer_for_dst(&self, packet: &[u8]) -> Option<TcbArc<Peer>> {
         let id = self.cfg.lock().allowedips.lookup_dst(packet)?;
         self.peer_by_id(id)
     }
 
     /// Every peer, in creation order.
-    pub fn peers(&self) -> Vec<Arc<Peer>> {
-        self.cfg.lock().peers.iter().cloned().collect()
+    pub fn peers(&self) -> Vec<TcbArc<Peer>> {
+        snapshot_pre_reserved(
+            || self.cfg.lock(),
+            |cfg| cfg.peers.len(),
+            |cfg, peers| peers.extend(cfg.peers.iter().cloned()),
+        )
     }
 
     /// Treat the device as under load for the next `ns` of device time
@@ -1909,7 +1928,7 @@ impl Peer {
 /// After a `WG_CMD_SET_DEVICE` touched `peer` on a running device: send
 /// what is staged (`wg_packet_send_staged_packets`), and a keepalive if
 /// persistent keepalive was just turned on.
-pub fn after_peer_update(dev: &TcbArc<WgDevice>, peer: &Arc<Peer>, keepalive: bool) {
+pub fn after_peer_update(dev: &TcbArc<WgDevice>, peer: &TcbArc<Peer>, keepalive: bool) {
     if !dev.is_running() {
         return;
     }

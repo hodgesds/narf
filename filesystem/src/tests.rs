@@ -11,6 +11,7 @@ extern crate alloc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 // Tiny CPIO newc archive with a single file "hello" containing "world".
 // Hand-built so the test has zero dependency on a host cpio tool;
@@ -300,7 +301,6 @@ fn smoke_filesystem_resolve_absolute_picks_longest_prefix() -> TestResult {
         MountPoint, Stat,
     };
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use narf_capabilities::{Cap, Grant};
 
     struct OuterFs;
@@ -324,24 +324,24 @@ fn smoke_filesystem_resolve_absolute_picks_longest_prefix() -> TestResult {
         }
     }
     impl DirOps for DummyDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
-            Some(Arc::new(DummyFile))
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
+            Some(TcbArc::new(DummyFile))
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
         }
     }
     impl FsInstance for OuterFs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(DummyDir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(DummyDir)
         }
         fn name(&self) -> &str {
             "outer"
         }
     }
     impl FsInstance for InnerFs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(DummyDir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(DummyDir)
         }
         fn name(&self) -> &str {
             "inner"
@@ -1107,7 +1107,6 @@ kernel_test_in!(
 /// Regression: mkdir a nested chain and assert all inodes differ.
 fn smoke_filesystem_memfs_dir_inodes_distinct() -> TestResult {
     use crate::{bootstrap_mount_authority, registry, DirOps, MemFs, MountPoint};
-    use alloc::sync::Arc;
     use narf_capabilities::{Cap, Grant};
 
     fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
@@ -1136,7 +1135,7 @@ fn smoke_filesystem_memfs_dir_inodes_distinct() -> TestResult {
     };
 
     // Grab the mount root, then mkdir a nested chain /a -> /a/b.
-    let root: Option<Arc<dyn DirOps>> = registry()
+    let root: Option<TcbArc<dyn DirOps>> = registry()
         .resolve_absolute("/test_dirino", |fs, _rel| Some(fs.root()))
         .flatten();
     let result = (|| {
@@ -1675,17 +1674,16 @@ fn smoke_fs_resolve_rejects_empty_path() -> TestResult {
     // resolve() rejects empty paths with InvalidPath.
     use crate::{resolve, DirEntry, DirOps, FileOps, FsError};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     struct EmptyDir;
     impl DirOps for EmptyDir {
-        fn lookup(&self, _: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
         }
     }
-    match resolve(Arc::new(EmptyDir), "") {
+    match resolve(TcbArc::new(EmptyDir), "") {
         Err(FsError::InvalidPath) => TestResult::Pass,
         _ => TestResult::Fail("empty path didn't surface InvalidPath"),
     }
@@ -1696,17 +1694,16 @@ fn smoke_fs_resolve_rejects_absolute_path() -> TestResult {
     // resolve() is for RELATIVE paths — leading `/` must be rejected.
     use crate::{resolve, DirEntry, DirOps, FileOps, FsError};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     struct EmptyDir;
     impl DirOps for EmptyDir {
-        fn lookup(&self, _: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
         }
     }
-    match resolve(Arc::new(EmptyDir), "/foo") {
+    match resolve(TcbArc::new(EmptyDir), "/foo") {
         Err(FsError::InvalidPath) => TestResult::Pass,
         _ => TestResult::Fail("absolute path didn't surface InvalidPath"),
     }
@@ -1718,17 +1715,16 @@ fn smoke_fs_resolve_rejects_dot_dot() -> TestResult {
     // rather than walking off the mount.
     use crate::{resolve, DirEntry, DirOps, FileOps, FsError};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     struct EmptyDir;
     impl DirOps for EmptyDir {
-        fn lookup(&self, _: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
             Box::new(core::iter::empty())
         }
     }
-    match resolve(Arc::new(EmptyDir), "foo/../bar") {
+    match resolve(TcbArc::new(EmptyDir), "foo/../bar") {
         Err(FsError::InvalidPath) => TestResult::Pass,
         _ => TestResult::Fail(".. didn't surface InvalidPath"),
     }
@@ -1740,7 +1736,6 @@ fn smoke_fs_resolve_tolerates_redundant_separators_and_dot() -> TestResult {
     // `foo` and `.//foo` resolve to the same node by stub instrumentation.
     use crate::{resolve, DirEntry, DirOps, FileOps, FsFuture, Mode, Stat};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, Ordering};
 
     static LOOKUPS: AtomicU32 = AtomicU32::new(0);
@@ -1765,10 +1760,10 @@ fn smoke_fs_resolve_tolerates_redundant_separators_and_dot() -> TestResult {
     }
     struct StubDir;
     impl DirOps for StubDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "foo" {
                 LOOKUPS.fetch_add(1, Ordering::Relaxed);
-                Some(Arc::new(StubFile))
+                Some(TcbArc::new(StubFile))
             } else {
                 None
             }
@@ -1777,13 +1772,13 @@ fn smoke_fs_resolve_tolerates_redundant_separators_and_dot() -> TestResult {
             Box::new(core::iter::empty())
         }
     }
-    if resolve(Arc::new(StubDir), "foo").is_err() {
+    if resolve(TcbArc::new(StubDir), "foo").is_err() {
         return TestResult::Fail("plain foo didn't resolve");
     }
-    if resolve(Arc::new(StubDir), "./foo").is_err() {
+    if resolve(TcbArc::new(StubDir), "./foo").is_err() {
         return TestResult::Fail("./foo didn't resolve");
     }
-    if resolve(Arc::new(StubDir), ".//foo").is_err() {
+    if resolve(TcbArc::new(StubDir), ".//foo").is_err() {
         return TestResult::Fail(".//foo didn't resolve");
     }
     if LOOKUPS.load(Ordering::Relaxed) != 3 {
@@ -2041,14 +2036,13 @@ impl narf_block::BlockDeviceSync for RootProbeDisk {
 
 fn smoke_root_luks_header_precedes_filesystem_magic() -> TestResult {
     use crate::root_mount::{root_volume_kind, RootVolumeKind};
-    use alloc::sync::Arc;
     use narf_block::fs_detect::{detect_filesystem, FsType};
     let mut bytes = alloc::vec![0; 4096];
     bytes[..6].copy_from_slice(b"LUKS\xba\xbe");
     bytes[6..8].copy_from_slice(&1u16.to_be_bytes());
     bytes[168..204].copy_from_slice(b"01234567-89ab-cdef-0123-456789abcdef");
     bytes[1080..1082].copy_from_slice(&0xef53u16.to_le_bytes());
-    let disk: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(RootProbeDisk(bytes));
+    let disk: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(RootProbeDisk(bytes));
     if !matches!(detect_filesystem(&disk), Ok(Some(FsType::Ext))) {
         return TestResult::Fail("fixture does not reproduce the raw filesystem false match");
     }
@@ -2064,10 +2058,9 @@ kernel_test_in!(
 
 fn smoke_root_plain_filesystem_classification() -> TestResult {
     use crate::root_mount::{root_volume_kind, RootVolumeKind};
-    use alloc::sync::Arc;
     let mut bytes = alloc::vec![0; 4096];
     bytes[1080..1082].copy_from_slice(&0xef53u16.to_le_bytes());
-    let disk: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(RootProbeDisk(bytes));
+    let disk: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(RootProbeDisk(bytes));
     match root_volume_kind(&disk) {
         Ok(Some(RootVolumeKind::Filesystem(narf_block::fs_detect::FsType::Ext))) => {
             TestResult::Pass
@@ -2082,9 +2075,8 @@ kernel_test_in!(
 
 fn smoke_root_header_io_error_is_preserved() -> TestResult {
     use crate::root_mount::{root_volume_kind, RootMountError};
-    use alloc::sync::Arc;
-    let disk: Arc<dyn narf_block::BlockDeviceSync> =
-        Arc::new(RootProbeDisk(alloc::vec::Vec::new()));
+    let disk: TcbArc<dyn narf_block::BlockDeviceSync> =
+        TcbArc::new(RootProbeDisk(alloc::vec::Vec::new()));
     match root_volume_kind(&disk) {
         Err(RootMountError::LuksUnlock(narf_block::encrypted::LuksOpenError::Io(
             narf_block::BlockIoError::OutOfRange,
@@ -2105,8 +2097,8 @@ fn smoke_fs_root_mount_factory_register_lookup() -> TestResult {
         return TestResult::Fail("fresh registry must be empty");
     }
     fn dummy_ext_factory(
-        _dev: alloc::sync::Arc<dyn narf_block::BlockDeviceSync>,
-    ) -> Result<alloc::sync::Arc<dyn crate::FsInstance>, crate::FsError> {
+        _dev: narf_lib::tcb_arena::TcbArc<dyn narf_block::BlockDeviceSync>,
+    ) -> Result<narf_lib::tcb_arena::TcbArc<dyn crate::FsInstance>, crate::FsError> {
         Err(crate::FsError::PermissionDenied)
     }
     register_fs_factory(FsType::Ext, dummy_ext_factory);
@@ -2166,9 +2158,8 @@ kernel_test_in!(
 fn smoke_fs_root_tmpfs_overlay_keeps_lower_visible_and_session_writable() -> TestResult {
     use crate::root_mount::tmpfs_overlay_root;
     use crate::{FsInstance, MemFs};
-    use alloc::sync::Arc;
 
-    let lower: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds(
+    let lower: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds(
         "root-overlay-lower",
         &[("etc-release", b"CachyOS")],
     ));
@@ -2176,7 +2167,7 @@ fn smoke_fs_root_tmpfs_overlay_keeps_lower_visible_and_session_writable() -> Tes
     lower_root.set_dir_mode(0o750);
     lower_root.set_dir_owners(1000, 100);
 
-    let overlay = match tmpfs_overlay_root(Arc::clone(&lower)) {
+    let overlay = match tmpfs_overlay_root(TcbArc::clone(&lower)) {
         Ok(overlay) => overlay,
         Err(_) => return TestResult::Fail("tmpfs root overlay construction failed"),
     };
@@ -3455,7 +3446,6 @@ fn smoke_filesystem_o_tmpfile_link_node() -> TestResult {
         bootstrap_mount_authority, new_anon_memfile, registry, DirEntry, DirOps, FileOps, FsError,
         FsInstance, MemFs, MountPoint,
     };
-    use alloc::sync::Arc;
     use narf_capabilities::{Cap, Grant};
 
     // The anonymous inode the open handler mints for O_TMPFILE.
@@ -3491,7 +3481,7 @@ fn smoke_filesystem_o_tmpfile_link_node() -> TestResult {
         Err(_) => return TestResult::Fail("memfs mount failed"),
     };
     let r = registry().resolve_absolute("/tmpfile_mat", |fs, _rel| {
-        poll_once(fs.root().link_node("published", Arc::clone(&node)))
+        poll_once(fs.root().link_node("published", TcbArc::clone(&node)))
     });
     if !matches!(r, Some(Some(Ok(())))) {
         let _ = registry().unmount(&mount_handle, "/tmpfile_mat");
@@ -3544,7 +3534,7 @@ fn smoke_filesystem_o_tmpfile_link_node() -> TestResult {
     // externally-minted node reports it unsupported and rejects link_node.
     struct RoDir;
     impl DirOps for RoDir {
-        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
             None
         }
         fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -3624,7 +3614,7 @@ fn build_symlink_fs() -> alloc::sync::Arc<crate::MemFs> {
     fs
 }
 
-fn ftype_of(f: &alloc::sync::Arc<dyn crate::FileOps>) -> crate::FileType {
+fn ftype_of(f: &TcbArc<dyn crate::FileOps>) -> crate::FileType {
     poll_once_resolve(f.stat_async())
         .and_then(|r| r.ok())
         .map(|s| s.mode.file_type)
@@ -3711,13 +3701,12 @@ fn smoke_fs_registry_custom_fstype_mounts() -> TestResult {
         bootstrap_mount_authority, lookup_fstype, register_fstype, registry, resolve, FsError,
         FsInstance, MemFs,
     };
-    use alloc::sync::Arc;
 
     // A builder for a custom "smokefs" type. Seeds one file so a
     // resolve() through the mount can confirm a working FsInstance.
-    fn build_smokefs(_source: &str, _data: &str) -> Result<Arc<dyn FsInstance>, FsError> {
+    fn build_smokefs(_source: &str, _data: &str) -> Result<TcbArc<dyn FsInstance>, FsError> {
         let fs = MemFs::with_seeds("smokefs", &[("greeting", b"hi")]);
-        Ok(Arc::new(fs) as Arc<dyn FsInstance>)
+        Ok(TcbArc::new(fs) as TcbArc<dyn FsInstance>)
     }
 
     register_fstype("smokefs", build_smokefs);
@@ -3883,7 +3872,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_struct_sizes);
 fn smoke_fs_fuse_syncfs_enosys_is_cached() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
     use crate::fuse_conn::FuseConnection;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -3892,8 +3880,8 @@ fn smoke_fs_fuse_syncfs_enosys_is_cached() -> TestResult {
     REQUESTS.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
 
-    let conn = Arc::new(FuseConnection::new());
-    let daemon_conn = Arc::clone(&conn);
+    let conn = TcbArc::new(FuseConnection::new());
+    let daemon_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         for _ in 0..1024 {
             if let Some(request) = daemon_conn.dequeue_request() {
@@ -3917,7 +3905,7 @@ fn smoke_fs_fuse_syncfs_enosys_is_cached() -> TestResult {
         OUTCOME.store(5, Ordering::Relaxed);
     });
 
-    let client_conn = Arc::clone(&conn);
+    let client_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         let result = client_conn.request_syncfs().await;
         let cached = client_conn.request_syncfs().await;
@@ -3955,13 +3943,12 @@ kernel_test_in!("filesystem", smoke_fs_fuse_syncfs_enosys_is_cached);
 fn smoke_fs_fuse_shutdown_does_not_wait_on_the_daemon() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
 
     let auth = crate::bootstrap_mount_authority();
-    let conn = Arc::new(FuseConnection::new());
-    let fs: Arc<dyn FsInstance> = Arc::new(FuseFs::new("fuse", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(FuseFs::new("fuse", TcbArc::clone(&conn)));
     let path = "/__narf_fuse_shutdown";
-    let Ok(handle) = crate::registry().mount_arc(&auth, path, Arc::clone(&fs)) else {
+    let Ok(handle) = crate::registry().mount_arc(&auth, path, TcbArc::clone(&fs)) else {
         return TestResult::Fail("mounting the FUSE superblock failed");
     };
     // An open file holds the superblock past the unmount; dropping it
@@ -3991,7 +3978,6 @@ fn smoke_fs_fuse_reply_errno_e2big_round_trips() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader};
     use crate::fuse_conn::FuseConnection;
     use crate::FsError;
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
 
@@ -3999,7 +3985,7 @@ fn smoke_fs_fuse_reply_errno_e2big_round_trips() -> TestResult {
         (-7, FsError::ArgumentListTooLong),
         (-22, FsError::InvalidData),
     ] {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let mut future = alloc::boxed::Box::pin(conn.request_syncfs());
         let mut cx = Context::from_waker(Waker::noop());
         if !matches!(future.as_mut().poll(&mut cx), Poll::Pending) {
@@ -4037,13 +4023,12 @@ fn smoke_fs_fuse_makes_socket_nodes() -> TestResult {
     };
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileType, FsInstance};
-    use alloc::sync::Arc;
     use core::mem::size_of;
     use core::task::{Context, Poll, Waker};
 
     const FUSE_MKNOD: u32 = 8;
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-socket", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-socket", TcbArc::clone(&conn));
     let root = fs.root();
     let mut made = root.create_socket_with_attrs("s", 0o750, 1000, 1000);
     let mut cx = Context::from_waker(Waker::noop());
@@ -4101,12 +4086,11 @@ fn smoke_fs_fuse_checks_the_node_it_is_given() -> TestResult {
     };
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FsError, FsInstance};
-    use alloc::sync::Arc;
     use core::task::{Context, Poll, Waker};
 
     for (nodeid, node_type) in [(0, S_IFSOCK), (FUSE_ROOT_ID, S_IFSOCK), (2, S_IFREG)] {
-        let conn = Arc::new(FuseConnection::new());
-        let fs = FuseFs::new("fuse-node", Arc::clone(&conn));
+        let conn = TcbArc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-node", TcbArc::clone(&conn));
         let root = fs.root();
         let mut made = root.create_socket("s", 0o755);
         let mut cx = Context::from_waker(Waker::noop());
@@ -4164,8 +4148,8 @@ fn smoke_fs_fuse_reply_wakes_exact_waiter() -> TestResult {
 
     static WAKES: AtomicUsize = AtomicUsize::new(0);
     WAKES.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-waker", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-waker", TcbArc::clone(&conn));
     let mut future = alloc::boxed::Box::pin(fs.init());
     let waker = Waker::from(Arc::new(CountWake(&WAKES)));
     let mut cx = Context::from_waker(&waker);
@@ -4204,10 +4188,9 @@ kernel_test_in!("filesystem", smoke_fs_fuse_reply_wakes_exact_waiter);
 fn smoke_fs_fuse_init_is_the_first_request() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
     use crate::fuse_conn::{FuseConnection, FuseFs};
-    use alloc::sync::Arc;
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-init-first", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-init-first", TcbArc::clone(&conn));
     let Ok(unique) = fs.send_init() else {
         return TestResult::Fail("a live connection refused FUSE_INIT");
     };
@@ -4234,15 +4217,14 @@ kernel_test_in!("filesystem", smoke_fs_fuse_init_is_the_first_request);
 
 fn smoke_fs_fuse_request_timeout_aborts_connection() -> TestResult {
     use crate::fuse_conn::FuseConnection;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
+    let conn = TcbArc::new(FuseConnection::new());
     conn.__test_set_request_timeout_secs(1);
     narf_scheduler::__reset_queues_for_test();
-    let client = Arc::clone(&conn);
+    let client = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         OUTCOME.store(
             if client.request_syncfs().await.is_err() && !client.is_connected() {
@@ -4270,10 +4252,9 @@ kernel_test_in!(
 fn smoke_fs_fuse_background_delivery_is_bounded() -> TestResult {
     use crate::fuse::{pod_as_bytes, pod_from_bytes, FuseInHeader, FuseOpcode, FuseReleaseIn};
     use crate::fuse_conn::{FuseConnection, FuseFs};
-    use alloc::sync::Arc;
 
-    let conn = Arc::new(FuseConnection::new());
-    let _fs = FuseFs::new("fuse-background", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let _fs = FuseFs::new("fuse-background", TcbArc::clone(&conn));
     conn.__test_set_background_limits(1, 2);
 
     let body = pod_as_bytes(&FuseReleaseIn::default());
@@ -4319,7 +4300,7 @@ fn smoke_fs_fuse_rejects_stray_answers() -> TestResult {
     const EIO: i32 = 5;
     const INTERRUPT: u64 = 1;
 
-    let conn = alloc::sync::Arc::new(FuseConnection::new());
+    let conn = TcbArc::new(FuseConnection::new());
     let mut cx = Context::from_waker(Waker::noop());
     // A request that the daemon has, and its id.
     let read = |conn: &FuseConnection| {
@@ -4543,7 +4524,7 @@ fn smoke_fs_fuse_cache_notifications() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsError;
 
-    let conn = alloc::sync::Arc::new(FuseConnection::new());
+    let conn = TcbArc::new(FuseConnection::new());
     let send = |message: &[u8]| conn.complete_reply(message).map(|_| ());
     let entry = |parent: u64, name: &[u8], namelen: u32| {
         let mut body = pod_as_bytes(&FuseNotifyInvalEntryOut {
@@ -4577,7 +4558,7 @@ fn smoke_fs_fuse_cache_notifications() -> TestResult {
     if send(&fuse_store(FUSE_ROOT_ID, 0, b"data")) != Err(FsError::NotFound) {
         return TestResult::Fail("a store for a node of no filesystem was not ENOENT");
     }
-    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&conn));
+    let fs = FuseFs::new("fuse-notify", TcbArc::clone(&conn));
     for (message, expected, why) in [
         (
             fuse_store(3, 0, b"data"),
@@ -4667,7 +4648,6 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
     use crate::fuse::*;
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FsError, FsInstance};
-    use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::cell::{Cell, RefCell};
     use core::task::{Context, Waker};
@@ -4680,8 +4660,8 @@ fn smoke_fs_fuse_store_fills_the_page_cache() -> TestResult {
     const SERVED: u8 = 0xa5;
 
     fn run() -> Result<(), &'static str> {
-        let conn = Arc::new(FuseConnection::new());
-        let fs = FuseFs::new("fuse-store", Arc::clone(&conn));
+        let conn = TcbArc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-store", TcbArc::clone(&conn));
         // The server's file, which holds `SERVED` bytes, and the READ requests
         // it got: offset and size.
         let size = Cell::new(SIZE);
@@ -4912,7 +4892,7 @@ fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
 
     /// Invalidates the node when its server is woken for a request.
     struct Server {
-        conn: Arc<FuseConnection>,
+        conn: TcbArc<FuseConnection>,
         said: IrqSafeSpinLock<Option<Result<usize, FsError>>>,
     }
     impl Wake for Server {
@@ -4926,7 +4906,7 @@ fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
     fn run(flag: u32, after_time: usize, after_size: usize) -> Result<(), &'static str> {
         let dev = DevFuse::open_new();
         let conn = DevFuse::connection_of(&dev).ok_or("no connection")?;
-        let fs = FuseFs::new("fuse-attr", Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-attr", TcbArc::clone(&conn));
         let node = Cell::new(NODE);
         let generation = Cell::new(1);
         let size = Cell::new(2 * PAGE);
@@ -5028,7 +5008,7 @@ fn smoke_fs_fuse_attributes_and_the_page_cache() -> TestResult {
         drop(file);
         while conn.dequeue_request().is_some() {}
         let server = Arc::new(Server {
-            conn: Arc::clone(&conn),
+            conn: TcbArc::clone(&conn),
             said: IrqSafeSpinLock::new(None),
         });
         let waker = Waker::from(Arc::clone(&server));
@@ -5064,8 +5044,8 @@ fn smoke_fs_fuse_notifications_are_bounded() -> TestResult {
     let page = alloc::vec![0x5au8; 4096];
     let store = fuse_store(FUSE_ROOT_ID, 0, &page);
     let retrieve = fuse_retrieve(FUSE_ROOT_ID, 0, 4096);
-    let conn = alloc::sync::Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-notify", TcbArc::clone(&conn));
     if conn.complete_reply(&store).is_err()
         || fuse_retrieved(&conn, FUSE_ROOT_ID, 0, 4096).as_deref() != Ok(&page[..])
     {
@@ -5109,7 +5089,7 @@ fn smoke_fs_fuse_notifications_are_bounded() -> TestResult {
     let Some(mounted) = DevFuse::connection_of(&dev) else {
         return TestResult::Fail("/dev/fuse has no connection");
     };
-    let fs = FuseFs::new("fuse-notify", alloc::sync::Arc::clone(&mounted));
+    let fs = FuseFs::new("fuse-notify", TcbArc::clone(&mounted));
     if write() != Ok(store.len())
         || read() != Err(FsError::WouldBlock)
         || dev.poll_readiness() != POLL_OUT
@@ -5713,7 +5693,7 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 /// client sets `done != 0` or a generous iteration cap is hit (bounding
 /// `run_until_empty`).
 fn spawn_fuse_daemon(
-    conn: alloc::sync::Arc<crate::fuse_conn::FuseConnection>,
+    conn: TcbArc<crate::fuse_conn::FuseConnection>,
     done: &'static core::sync::atomic::AtomicU8,
 ) {
     spawn_fuse_daemon_with(conn, done, fuse_daemon_answer);
@@ -5721,7 +5701,7 @@ fn spawn_fuse_daemon(
 
 /// [`spawn_fuse_daemon`] answering with `answer`.
 fn spawn_fuse_daemon_with(
-    conn: alloc::sync::Arc<crate::fuse_conn::FuseConnection>,
+    conn: TcbArc<crate::fuse_conn::FuseConnection>,
     done: &'static core::sync::atomic::AtomicU8,
     answer: fn(&[u8]) -> Option<alloc::vec::Vec<u8>>,
 ) {
@@ -5747,7 +5727,6 @@ fn spawn_fuse_daemon_with(
 fn smoke_fs_fuse_end_to_end() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{bootstrap_mount_authority, registry, FsInstance};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -5755,22 +5734,22 @@ fn smoke_fs_fuse_end_to_end() -> TestResult {
     OUTCOME.store(0, Ordering::Relaxed);
     GOT.store(0, Ordering::Relaxed);
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-test", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-test", TcbArc::clone(&conn)));
 
     // Mount the FuseFs so resolution goes through the real registry path.
     let auth = bootstrap_mount_authority();
-    let fs_dyn: Arc<dyn FsInstance> = Arc::clone(&fs) as Arc<dyn FsInstance>;
+    let fs_dyn: TcbArc<dyn FsInstance> = TcbArc::clone(&fs) as TcbArc<dyn FsInstance>;
     let _handle = match registry().mount_arc(&auth, "/fuse_e2e", fs_dyn) {
         Ok(h) => h,
         Err(_) => return TestResult::Fail("FuseFs mount failed"),
     };
 
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
 
     // Client task: INIT handshake, then resolve+read "hello".
-    let cfs = Arc::clone(&fs);
+    let cfs = TcbArc::clone(&fs);
     narf_scheduler::spawn(async move {
         if cfs.init().await.is_err() {
             OUTCOME.store(2, Ordering::Relaxed);
@@ -5827,7 +5806,6 @@ fn smoke_fs_fuse_caches_no_open_support() -> TestResult {
     use crate::fuse::{FuseInitFlag, FUSE_SUPPORTED_INIT_FLAGS};
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -5843,12 +5821,12 @@ fn smoke_fs_fuse_caches_no_open_support() -> TestResult {
         return TestResult::Fail("FUSE_INIT did not advertise no-open support");
     }
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-no-open", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-no-open", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
 
-    let client = Arc::clone(&fs);
+    let client = TcbArc::clone(&fs);
     narf_scheduler::spawn(async move {
         if client.init().await.is_err() {
             OUTCOME.store(2, Ordering::Relaxed);
@@ -5934,16 +5912,15 @@ fn fuse_daemon_open_noflush(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 fn fuse_flush_requests(answer: fn(&[u8]) -> Option<alloc::vec::Vec<u8>>) -> Option<usize> {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
     FUSE_FLUSH_COUNT.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-flush", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-flush", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    spawn_fuse_daemon_with(TcbArc::clone(&conn), &OUTCOME, answer);
     narf_scheduler::spawn(async move {
         let mut ok = fs.init().await.is_ok();
         for _ in 0..2 {
@@ -5984,19 +5961,18 @@ kernel_test_in!("filesystem", smoke_fs_fuse_flush_is_optional);
 fn smoke_fs_fuse_readdir_getattr() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileType, FsInstance};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-rd", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-rd", TcbArc::clone(&conn)));
 
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
 
-    let cfs = Arc::clone(&fs);
+    let cfs = TcbArc::clone(&fs);
     narf_scheduler::spawn(async move {
         if cfs.init().await.is_err() {
             OUTCOME.store(2, Ordering::Relaxed);
@@ -6138,7 +6114,6 @@ fn fuse_offset_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 fn smoke_fs_fuse_readdir_passes_server_offsets() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -6152,13 +6127,13 @@ fn smoke_fs_fuse_readdir_passes_server_offsets() -> TestResult {
         counter.store(0, Ordering::Relaxed);
     }
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-offsets", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-offsets", TcbArc::clone(&conn)));
 
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, fuse_offset_daemon_answer);
+    spawn_fuse_daemon_with(TcbArc::clone(&conn), &OUTCOME, fuse_offset_daemon_answer);
 
-    let cfs = Arc::clone(&fs);
+    let cfs = TcbArc::clone(&fs);
     narf_scheduler::spawn(async move {
         if cfs.init().await.is_err() {
             OUTCOME.store(2, Ordering::Relaxed);
@@ -6240,16 +6215,15 @@ kernel_test_in!(
 fn smoke_fs_fuse_metadata_queries() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-meta", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-meta", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
 
     narf_scheduler::spawn(async move {
         if fs.init().await.is_err() {
@@ -6310,12 +6284,11 @@ static FUSE_CHATTR_FLAGS: core::sync::atomic::AtomicU32 = core::sync::atomic::At
 fn smoke_fs_fuse_chattr_asks_the_server() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileAttr, FsInstance, FS_IMMUTABLE_FL, FS_NODUMP_FL};
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-chattr", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-chattr", TcbArc::clone(&conn)));
     let mut asks = core::pin::pin!(async {
         if fs.init().await.is_err() {
             return Err("FUSE_INIT failed");
@@ -6375,7 +6348,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_chattr_asks_the_server);
 fn smoke_fs_fuse_mutations() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileType, FsInstance};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -6384,10 +6356,10 @@ fn smoke_fs_fuse_mutations() -> TestResult {
     FUSE_FSYNCDIR_FLAGS.store(0, Ordering::Relaxed);
     FUSE_SYNCFS_COUNT.store(0, Ordering::Relaxed);
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-rw", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-rw", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
 
     narf_scheduler::spawn(async move {
         if fs.init().await.is_err() {
@@ -6572,7 +6544,6 @@ fn smoke_fs_fuse_create_sends_the_mode() -> TestResult {
     };
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -6615,8 +6586,8 @@ fn smoke_fs_fuse_create_sends_the_mode() -> TestResult {
         Some(fuse_reply(header.unique, 0, &out))
     }
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-create", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-create", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
     spawn_fuse_daemon_with(conn, &OUTCOME, answer);
     narf_scheduler::spawn(async move {
@@ -6654,7 +6625,6 @@ fn smoke_fs_fuse_server_without_create_gets_mknod() -> TestResult {
     };
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::FsInstance;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -6687,8 +6657,8 @@ fn smoke_fs_fuse_server_without_create_gets_mknod() -> TestResult {
         Some(fuse_reply(header.unique, 0, &out))
     }
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-mknod", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-mknod", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
     spawn_fuse_daemon_with(conn, &OUTCOME, answer);
     narf_scheduler::spawn(async move {
@@ -6720,19 +6690,18 @@ kernel_test_in!("filesystem", smoke_fs_fuse_server_without_create_gets_mknod);
 fn smoke_fs_fuse_short_read_preserves_request() -> TestResult {
     use crate::fuse_conn::{DevFuse, FuseFs};
     use crate::{FileOps, FsError};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
 
-    let dev: Arc<dyn FileOps> = DevFuse::open_new();
+    let dev: TcbArc<dyn FileOps> = DevFuse::open_new();
     let conn = DevFuse::connection_of(&dev).unwrap();
-    let fs = Arc::new(FuseFs::new("fuse-short", Arc::clone(&conn)));
+    let fs = TcbArc::new(FuseFs::new("fuse-short", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
 
-    let daemon_dev = Arc::clone(&dev);
-    let daemon_conn = Arc::clone(&conn);
+    let daemon_dev = TcbArc::clone(&dev);
+    let daemon_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         while !daemon_conn.has_request() {
             narf_scheduler::yield_now().await;
@@ -6787,7 +6756,6 @@ fn smoke_fs_fuse_undeliverable_requests_end() -> TestResult {
     use crate::fuse_conn::{DevFuse, FuseFs};
     use crate::{FsError, FsInstance};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
 
@@ -6798,7 +6766,7 @@ fn smoke_fs_fuse_undeliverable_requests_end() -> TestResult {
     let Some(device) = dev.message_ops() else {
         return TestResult::Fail("/dev/fuse does not pass whole messages");
     };
-    let fs = FuseFs::new("fuse-undeliverable", Arc::clone(&conn));
+    let fs = FuseFs::new("fuse-undeliverable", TcbArc::clone(&conn));
     let root = fs.root();
     let mut cx = Context::from_waker(Waker::noop());
 
@@ -6809,7 +6777,7 @@ fn smoke_fs_fuse_undeliverable_requests_end() -> TestResult {
         return TestResult::Fail("a request was done before its answer");
     }
     let mut opcode = 0;
-    let read = device.read_message(FUSE_MIN_READ_BUFFER, &mut |message| {
+    let read = device.read_message(FUSE_MIN_READ_BUFFER, &mut |_, message| {
         opcode = pod_from_bytes::<FuseInHeader>(message).map_or(0, |header| header.opcode);
         Err(FsError::BadAddress)
     });
@@ -6823,7 +6791,7 @@ fn smoke_fs_fuse_undeliverable_requests_end() -> TestResult {
     {
         return TestResult::Fail("a request that could not be copied was not EIO");
     }
-    let empty = device.read_message(FUSE_MIN_READ_BUFFER, &mut |_| Ok(()));
+    let empty = device.read_message(FUSE_MIN_READ_BUFFER, &mut |_, _| Ok(()));
     if empty != Err(FsError::WouldBlock) {
         return TestResult::Fail("a request that ended is still queued");
     }
@@ -6840,7 +6808,6 @@ fn smoke_fs_fuse_answers_are_as_long_as_asked() -> TestResult {
     };
     use crate::fuse_conn::{DevFuse, FuseFs};
     use crate::{FsError, FsInstance};
-    use alloc::sync::Arc;
     use core::task::{Context, Poll, Waker};
     const EIO: Result<alloc::vec::Vec<u8>, FsError> =
         Err(FsError::Io(narf_block::BlockError::IOError));
@@ -6852,7 +6819,7 @@ fn smoke_fs_fuse_answers_are_as_long_as_asked() -> TestResult {
     let Some(device) = dev.message_ops() else {
         return TestResult::Fail("/dev/fuse does not pass whole messages");
     };
-    let fs = FuseFs::new("fuse-answers", Arc::clone(&conn));
+    let fs = FuseFs::new("fuse-answers", TcbArc::clone(&conn));
     let root = fs.root();
     let mut cx = Context::from_waker(Waker::noop());
     let next = || {
@@ -6976,7 +6943,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_one_read_takes_a_bounded_batch);
 fn smoke_fs_fuse_delivered_cancel_interrupts() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseInterruptIn, FuseOpcode};
     use crate::fuse_conn::{FuseConnection, FuseFs};
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::pin::Pin;
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
@@ -6987,8 +6953,8 @@ fn smoke_fs_fuse_delivered_cancel_interrupts() -> TestResult {
     fn noop(_: *const ()) {}
     static VT: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-cancel", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-cancel", TcbArc::clone(&conn));
     let mut future = alloc::boxed::Box::pin(fs.init());
     // SAFETY: the static vtable never dereferences its null data pointer.
     let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VT)) };
@@ -7036,7 +7002,6 @@ fn smoke_fs_fuse_signals_interrupt_requests() -> TestResult {
     use crate::fuse_conn::FuseConnection;
     use crate::killable::{replace_kill_hooks, KillHooks};
     use crate::FsError;
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering::SeqCst};
     use core::task::{Context, Poll, Waker};
@@ -7094,7 +7059,7 @@ fn smoke_fs_fuse_signals_interrupt_requests() -> TestResult {
     let previous = replace_kill_hooks(Some(&HOOKS));
     let result = (|| -> Result<(), &'static str> {
         let check = |ok: bool, msg: &'static str| ok.then_some(()).ok_or(msg);
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         // The daemon has the request when the signal comes.
         let mut wait = alloc::boxed::Box::pin(conn.request_syncfs());
         check(
@@ -7205,12 +7170,11 @@ kernel_test_in!("filesystem", smoke_fs_fuse_signals_interrupt_requests);
 fn smoke_fs_fuse_dev_node() -> TestResult {
     use crate::fuse_conn::DevFuse;
     use crate::{FileOps, FsInstance};
-    use alloc::sync::Arc;
 
     // The devfs root must expose "fuse".
     let devfs = crate::devfs::DevFs::new();
     let root = devfs.root();
-    let node: Arc<dyn FileOps> = match root.lookup("fuse") {
+    let node: TcbArc<dyn FileOps> = match root.lookup("fuse") {
         Some(n) => n,
         None => return TestResult::Fail("/dev/fuse not found in devfs"),
     };
@@ -7232,7 +7196,7 @@ fn smoke_fs_fuse_dev_node() -> TestResult {
     // Each open() mints a *distinct* connection (Linux clones per-open).
     let node2 = node.open_instance().unwrap();
     let conn2 = DevFuse::connection_of(&node2).unwrap();
-    if Arc::ptr_eq(&conn, &conn2) {
+    if TcbArc::ptr_eq(&conn, &conn2) {
         return TestResult::Fail("two opens shared one connection");
     }
     TestResult::Pass
@@ -7242,10 +7206,9 @@ kernel_test_in!("filesystem", smoke_fs_fuse_dev_node);
 fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
     use crate::fuse_conn::DevFuse;
     use crate::FileOps;
-    use alloc::sync::Arc;
 
-    let source: Arc<dyn FileOps> = DevFuse::open_new();
-    let target: Arc<dyn FileOps> = DevFuse::open_new();
+    let source: TcbArc<dyn FileOps> = DevFuse::open_new();
+    let target: TcbArc<dyn FileOps> = DevFuse::open_new();
     let source_conn = DevFuse::connection_of(&source).unwrap();
     let target_conn = DevFuse::connection_of(&target).unwrap();
     let cloned = match DevFuse::clone_endpoint(&target, &source) {
@@ -7253,10 +7216,10 @@ fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
         Err(_) => return TestResult::Fail("fresh FUSE endpoint clone failed"),
     };
     let cloned_conn = DevFuse::connection_of(&cloned).unwrap();
-    if !Arc::ptr_eq(&source_conn, &cloned_conn) {
+    if !TcbArc::ptr_eq(&source_conn, &cloned_conn) {
         return TestResult::Fail("cloned endpoint did not share source connection");
     }
-    if Arc::ptr_eq(&target_conn, &cloned_conn) {
+    if TcbArc::ptr_eq(&target_conn, &cloned_conn) {
         return TestResult::Fail("clone retained the target's fresh connection");
     }
     drop(target);
@@ -7279,10 +7242,7 @@ fn smoke_fs_fuse_dev_clone_endpoint() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_dev_clone_endpoint);
 
 /// `file` as the server's descriptor for it, open for writing or not.
-pub(crate) fn opened(
-    file: alloc::sync::Arc<dyn crate::FileOps>,
-    writable: bool,
-) -> crate::OpenedFile {
+pub(crate) fn opened(file: TcbArc<dyn crate::FileOps>, writable: bool) -> crate::OpenedFile {
     crate::OpenedFile {
         file,
         writable,
@@ -7295,7 +7255,6 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     #[derive(Debug)]
@@ -7324,19 +7283,19 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
 
     static DONE: AtomicU8 = AtomicU8::new(0);
     DONE.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-passthrough", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-passthrough", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &DONE);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &DONE);
 
-    let client_conn = Arc::clone(&conn);
+    let client_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         if fs.init().await.is_err() {
             DONE.store(2, Ordering::Relaxed);
             return;
         }
-        let backing: Arc<dyn FileOps> = Arc::new(Backing);
-        let id = match client_conn.register_backing(opened(Arc::clone(&backing), true), true) {
+        let backing: TcbArc<dyn FileOps> = TcbArc::new(Backing);
+        let id = match client_conn.register_backing(opened(TcbArc::clone(&backing), true), true) {
             Ok(id) => id,
             Err(_) => {
                 DONE.store(3, Ordering::Relaxed);
@@ -7349,7 +7308,7 @@ fn smoke_fs_fuse_passthrough_backing_registry() -> TestResult {
             padding: id as u32,
         };
         match client_conn.backing_for_open(&open) {
-            Ok(Some(found)) if Arc::ptr_eq(&found.file, &backing) => {}
+            Ok(Some(found)) if TcbArc::ptr_eq(&found.file, &backing) => {}
             _ => {
                 DONE.store(4, Ordering::Relaxed);
                 return;
@@ -7386,23 +7345,22 @@ fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::overlayfs::OverlayFs;
     use crate::{FileOps, FsError, FsInstance, MemFs};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static DONE: AtomicU8 = AtomicU8::new(0);
 
     async fn check(conn: &FuseConnection, fs: &FuseFs) -> Result<(), u8> {
         let store = MemFs::with_seeds("fuse-backing", &[("f", b"back")]);
-        let backing: Arc<dyn FileOps> = store.root().lookup("f").ok_or(2)?;
+        let backing: TcbArc<dyn FileOps> = store.root().lookup("f").ok_or(2)?;
         // No connection may be a backing's before its depth is known.
-        let early = FuseFs::new("fuse-early", Arc::new(FuseConnection::new()));
+        let early = FuseFs::new("fuse-early", TcbArc::new(FuseConnection::new()));
         if early.root().fs_stack_depth() != 2 {
             return Err(3);
         }
         fs.init().await.map_err(|_| 4)?;
         // The server of these tests opens `backed-<id>` onto backing `id`.
         for (id, writable) in [(1, false), (2, true)] {
-            if conn.register_backing(opened(Arc::clone(&backing), writable), true) != Ok(id) {
+            if conn.register_backing(opened(TcbArc::clone(&backing), writable), true) != Ok(id) {
                 return Err(5);
             }
         }
@@ -7442,10 +7400,10 @@ fn smoke_fs_fuse_passthrough_access_and_depth() -> TestResult {
     }
 
     DONE.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-passthrough", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-passthrough", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon(Arc::clone(&conn), &DONE);
+    spawn_fuse_daemon(TcbArc::clone(&conn), &DONE);
     narf_scheduler::spawn(async move {
         let outcome = check(&conn, &fs).await.err().unwrap_or(1);
         DONE.store(outcome, Ordering::Relaxed);
@@ -7473,16 +7431,15 @@ kernel_test_in!("filesystem", smoke_fs_fuse_passthrough_access_and_depth);
 fn smoke_fs_fuse_destroy_after_init() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
     use crate::fuse_conn::{FuseConnection, FuseFs};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-destroy", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-destroy", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
 
-    let daemon_conn = Arc::clone(&conn);
+    let daemon_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         for _ in 0..100_000usize {
             if let Some(request) = daemon_conn.dequeue_request() {
@@ -7543,7 +7500,6 @@ kernel_test_in!("filesystem", smoke_fs_fuse_destroy_after_init);
 fn smoke_fs_fuse_init_offers_atomic_o_trunc() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseInitIn, FuseOpcode};
     use crate::fuse_conn::{FuseConnection, FuseFs};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
     const FUSE_ATOMIC_O_TRUNC: u32 = 1 << 3;
@@ -7551,11 +7507,11 @@ fn smoke_fs_fuse_init_offers_atomic_o_trunc() -> TestResult {
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     FLAGS.store(0, Ordering::Relaxed);
     OUTCOME.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-init-flags", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-init-flags", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
 
-    let daemon_conn = Arc::clone(&conn);
+    let daemon_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         for _ in 0..100_000usize {
             if let Some(request) = daemon_conn.dequeue_request() {
@@ -7599,17 +7555,16 @@ fn smoke_fs_fuse_statfs_errors_are_the_daemons_or_enotconn() -> TestResult {
     use crate::fuse::{pod_from_bytes, FuseInHeader, FuseOpcode};
     use crate::fuse_conn::{FuseConnection, FuseFs};
     use crate::{FsError, FsInstance};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     // A daemon that fails STATFS with ENOTCONN, then with ENOMEM.
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
     OUTCOME.store(0, Ordering::Relaxed);
-    let conn = Arc::new(FuseConnection::new());
-    let fs = Arc::new(FuseFs::new("fuse-statfs-errors", Arc::clone(&conn)));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = TcbArc::new(FuseFs::new("fuse-statfs-errors", TcbArc::clone(&conn)));
     narf_scheduler::__reset_queues_for_test();
 
-    let daemon_conn = Arc::clone(&conn);
+    let daemon_conn = TcbArc::clone(&conn);
     narf_scheduler::spawn(async move {
         let mut errors = [-107i32, -12].into_iter();
         for _ in 0..100_000usize {
@@ -7627,7 +7582,7 @@ fn smoke_fs_fuse_statfs_errors_are_the_daemons_or_enotconn() -> TestResult {
             narf_scheduler::yield_now().await;
         }
     });
-    let client = Arc::clone(&fs);
+    let client = TcbArc::clone(&fs);
     narf_scheduler::spawn(async move {
         let first = client.statfs().await;
         let second = client.statfs().await;
@@ -7711,7 +7666,6 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
         __test_swap_caller_provider,
     };
     use crate::{FsError, FsInstance, FsStat, NsOwner};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
     static UID: AtomicU32 = AtomicU32::new(0);
@@ -7744,8 +7698,8 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
         GID.store(gid, Ordering::Relaxed);
     }
     let mounted = |allow_other| {
-        let conn = Arc::new(FuseConnection::new());
-        let fs = FuseFs::new("fuse-access", Arc::clone(&conn)).with_access(FuseAccess {
+        let conn = TcbArc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-access", TcbArc::clone(&conn)).with_access(FuseAccess {
             user_id: 1000,
             group_id: 100,
             options: FuseMountOptions {
@@ -7758,7 +7712,7 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
             },
             user_ns: None,
         });
-        (conn, Arc::new(fs))
+        (conn, TcbArc::new(fs))
     };
     let run = || -> Result<(), &'static str> {
         IN_USER_NS.store(1, Ordering::Relaxed);
@@ -7801,8 +7755,8 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
         // The mounter gets through.
         become_ids(1000, 1000, 100);
         narf_scheduler::__reset_queues_for_test();
-        spawn_fuse_daemon(Arc::clone(&conn), &OUTCOME);
-        let client = Arc::clone(&fs);
+        spawn_fuse_daemon(TcbArc::clone(&conn), &OUTCOME);
+        let client = TcbArc::clone(&fs);
         narf_scheduler::spawn(async move {
             let found = client.init().await.is_ok()
                 && matches!(
@@ -7817,7 +7771,7 @@ fn smoke_fs_fuse_admits_the_mounter_or_allow_other() -> TestResult {
         }
 
         // An ID-mapped mount shows the same filesystem.
-        let fs_dyn: Arc<dyn FsInstance> = fs;
+        let fs_dyn: TcbArc<dyn FsInstance> = fs;
         let map = crate::idmap::IdMap::new(alloc::vec::Vec::new(), alloc::vec::Vec::new());
         let mapped = crate::idmap::IdmappedFs::mapped(&fs_dyn, map);
         if !mapped.root().admits_caller() {
@@ -7862,7 +7816,6 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     };
     use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
     use crate::{FsError, FsInstance, ModeCheck};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -7902,8 +7855,8 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
         Some(fuse_reply(header.unique, 0, &pod_as_bytes(&out)))
     }
     let mounted = |options: FuseMountOptions| {
-        let conn = Arc::new(FuseConnection::new());
-        let fs = FuseFs::new("fuse-modes", Arc::clone(&conn)).with_access(FuseAccess {
+        let conn = TcbArc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-modes", TcbArc::clone(&conn)).with_access(FuseAccess {
             user_id: 1000,
             group_id: 100,
             options,
@@ -7920,7 +7873,7 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
         allow_other: false,
         max_read: None,
     };
-    let bare = FuseFs::new("fuse-modes", Arc::new(FuseConnection::new()));
+    let bare = FuseFs::new("fuse-modes", TcbArc::new(FuseConnection::new()));
     if bare.root().mode_check() != ModeCheck::Vfs || !bare.show_options().is_empty() {
         return TestResult::Fail("a filesystem that nobody mounted has the options of one");
     }
@@ -7934,7 +7887,7 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
         return TestResult::Fail("the VFS checks modes without default_permissions");
     }
     // Shown through an ID mapping, it is the same server that decides.
-    let fs: Arc<dyn FsInstance> = Arc::new(fs);
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(fs);
     let map = crate::idmap::IdMap::new(alloc::vec::Vec::new(), alloc::vec::Vec::new());
     let mapped = crate::idmap::IdmappedFs::mapped(&fs, map);
     if mapped.root().mode_check() != ModeCheck::Server {
@@ -7943,8 +7896,8 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     // A server without FUSE_ACCESS allows everything, and is asked once.
     OUTCOME.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
-    let dir = Arc::clone(&root);
+    spawn_fuse_daemon_with(TcbArc::clone(&conn), &OUTCOME, answer);
+    let dir = TcbArc::clone(&root);
     narf_scheduler::spawn(async move {
         let allowed = dir.dir_access(2, true).await == Ok(());
         OUTCOME.store(if allowed { 1 } else { 2 }, Ordering::Relaxed);
@@ -7983,8 +7936,8 @@ fn smoke_fs_fuse_default_permissions() -> TestResult {
     }
     OUTCOME.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
-    let dir = Arc::clone(&root);
+    spawn_fuse_daemon_with(TcbArc::clone(&conn), &OUTCOME, answer);
+    let dir = TcbArc::clone(&root);
     narf_scheduler::spawn(async move {
         let fetched = dir.refresh_mode().await == Ok(())
             && dir.mode_check() == ModeCheck::Cached
@@ -8035,7 +7988,6 @@ fn smoke_fs_fuse_walks_through_directories() -> TestResult {
     };
     use crate::fuse_conn::{FuseAccess, FuseConnection, FuseFs, FuseMountOptions};
     use crate::{FsError, FsInstance};
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU8, Ordering};
 
     static OUTCOME: AtomicU8 = AtomicU8::new(0);
@@ -8068,8 +8020,8 @@ fn smoke_fs_fuse_walks_through_directories() -> TestResult {
         Some(fuse_reply(header.unique, 0, &pod_as_bytes(&entry)))
     }
 
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-nested", Arc::clone(&conn)).with_access(FuseAccess {
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-nested", TcbArc::clone(&conn)).with_access(FuseAccess {
         user_id: 1000,
         group_id: 100,
         options: FuseMountOptions {
@@ -8087,7 +8039,7 @@ fn smoke_fs_fuse_walks_through_directories() -> TestResult {
     }
     OUTCOME.store(0, Ordering::Relaxed);
     narf_scheduler::__reset_queues_for_test();
-    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, answer);
+    spawn_fuse_daemon_with(TcbArc::clone(&conn), &OUTCOME, answer);
     let root = fs.root();
     narf_scheduler::spawn(async move {
         let as_file = matches!(root.lookup_async("sub").await, Err(FsError::NotFound));
@@ -8095,7 +8047,7 @@ fn smoke_fs_fuse_walks_through_directories() -> TestResult {
             .lookup_dir_async("sub")
             .await
             .map(|dir| dir.dir_owners());
-        let start = crate::Dentry::root(Arc::clone(&root));
+        let start = crate::Dentry::root(TcbArc::clone(&root));
         let below = crate::resolve_async_dentry_ext(start, "sub/f", true).await;
         let outcome = match (as_file, owners, below.map(|file| file.ino())) {
             (true, Ok((1000, 100)), Ok(3)) => 1,
@@ -8217,19 +8169,18 @@ fn poll_once_overlay<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
 /// and assert union + shadowing semantics on lookup and enumerate.
 fn smoke_overlay_union_shadow() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::with_seeds(
+    let lower = TcbArc::new(MemFs::with_seeds(
         "ov-lower",
         &[("a", b"lower-a"), ("shared", b"LOWER-shared")],
     ));
-    let upper = Arc::new(MemFs::with_seeds(
+    let upper = TcbArc::new(MemFs::with_seeds(
         "ov-upper",
         &[("b", b"upper-b"), ("shared", b"UPPER-shared")],
     ));
 
-    let ov = OverlayFs::new("ov", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new("ov", upper.root(), vec![lower.root() as TcbArc<dyn DirOps>]);
     let root = ov.root();
 
     // lookup `a` → present only in lower.
@@ -8290,21 +8241,20 @@ kernel_test_in!("filesystem", smoke_overlay_union_shadow);
 /// real character device (non-zero rdev) stays visible.
 fn smoke_overlay_linux_whiteout_hides_lower() -> TestResult {
     use crate::{DirOps, FileType, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let bottom = Arc::new(MemFs::with_seeds(
+    let bottom = TcbArc::new(MemFs::with_seeds(
         "ovw-bottom",
         &[("gone", b"x"), ("masked", b"y"), ("kept", b"z")],
     ));
-    let middle = Arc::new(MemFs::new("ovw-middle"));
+    let middle = TcbArc::new(MemFs::new("ovw-middle"));
     if !matches!(
         poll_once_overlay(middle.root().mknod("masked", FileType::Special, 0)),
         Some(Ok(_))
     ) {
         return TestResult::Fail("could not plant middle-layer whiteout");
     }
-    let upper = Arc::new(MemFs::new("ovw-upper"));
+    let upper = TcbArc::new(MemFs::new("ovw-upper"));
     if !matches!(
         poll_once_overlay(upper.root().mknod("gone", FileType::Special, 0)),
         Some(Ok(_))
@@ -8318,8 +8268,8 @@ fn smoke_overlay_linux_whiteout_hides_lower() -> TestResult {
         "ovw",
         upper.root(),
         vec![
-            middle.root() as Arc<dyn DirOps>,
-            bottom.root() as Arc<dyn DirOps>,
+            middle.root() as TcbArc<dyn DirOps>,
+            bottom.root() as TcbArc<dyn DirOps>,
         ],
     );
     let root = ov.root();
@@ -8355,11 +8305,10 @@ kernel_test_in!("filesystem", smoke_overlay_linux_whiteout_hides_lower);
 /// through lookup nor through the merged listing.
 fn smoke_overlay_linux_opaque_xattr_hides_lower() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::new("ovo-lower"));
-    let upper = Arc::new(MemFs::new("ovo-upper"));
+    let lower = TcbArc::new(MemFs::new("ovo-lower"));
+    let upper = TcbArc::new(MemFs::new("ovo-upper"));
     for (root, xattr) in [
         (lower.root(), None),
         (upper.root(), Some("trusted.overlay.opaque")),
@@ -8398,7 +8347,11 @@ fn smoke_overlay_linux_opaque_xattr_hides_lower() -> TestResult {
         return TestResult::Fail("could not plant lower secret2");
     }
 
-    let ov = OverlayFs::new("ovo", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new(
+        "ovo",
+        upper.root(),
+        vec![lower.root() as TcbArc<dyn DirOps>],
+    );
     let root = ov.root();
     for (dir_name, kept, secret) in [("dir", Some("kept"), "secret"), ("dir2", None, "secret2")] {
         let Some(Some(dir)) = poll_once_overlay(root.lookup_dir_async(dir_name)).map(|r| r.ok())
@@ -8429,15 +8382,18 @@ kernel_test_in!("filesystem", smoke_overlay_linux_opaque_xattr_hides_lower);
 /// invisible in the lower layer.
 fn smoke_overlay_create_lands_in_upper() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::with_seeds("ov2-lower", &[("base", b"x")]));
-    let upper = Arc::new(MemFs::new("ov2-upper"));
+    let lower = TcbArc::new(MemFs::with_seeds("ov2-lower", &[("base", b"x")]));
+    let upper = TcbArc::new(MemFs::new("ov2-upper"));
     let lower_root = lower.root();
     let upper_root = upper.root();
 
-    let ov = OverlayFs::new("ov2", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new(
+        "ov2",
+        upper.root(),
+        vec![lower.root() as TcbArc<dyn DirOps>],
+    );
     let root = ov.root();
 
     // Create `fresh` via the overlay.
@@ -8476,15 +8432,15 @@ kernel_test_in!("filesystem", smoke_overlay_create_lands_in_upper);
 /// `enumerate_async`; the previous impl wrapped the sync probes, so an ext4
 /// lower's files were invisible through the overlay (an ext4 home's ~/.config
 /// vanished, black-screening the Plasma user session).
-struct AsyncOnlyDir(alloc::sync::Arc<dyn crate::DirOps>);
+struct AsyncOnlyDir(TcbArc<dyn crate::DirOps>);
 impl crate::DirOps for AsyncOnlyDir {
     fn ino(&self) -> u64 {
         self.0.ino()
     }
-    fn lookup(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         None
     }
-    fn lookup_dir(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn crate::DirOps>> {
         None
     }
     fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
@@ -8500,16 +8456,16 @@ impl crate::DirOps for AsyncOnlyDir {
     fn lookup_async<'a>(
         &'a self,
         name: &'a str,
-    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::FileOps>> {
+    ) -> crate::FsFuture<'a, TcbArc<dyn crate::FileOps>> {
         self.0.lookup_async(name)
     }
     fn lookup_dir_async<'a>(
         &'a self,
         name: &'a str,
-    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::DirOps>> {
+    ) -> crate::FsFuture<'a, TcbArc<dyn crate::DirOps>> {
         alloc::boxed::Box::pin(async move {
             let d = self.0.lookup_dir_async(name).await?;
-            Ok(alloc::sync::Arc::new(AsyncOnlyDir(d)) as alloc::sync::Arc<dyn crate::DirOps>)
+            Ok(TcbArc::new(AsyncOnlyDir(d)) as TcbArc<dyn crate::DirOps>)
         })
     }
     fn enumerate_async<'a>(
@@ -8533,15 +8489,14 @@ impl crate::DirOps for AsyncOnlyDir {
 /// lowers via the async probes.
 fn smoke_overlay_async_only_lower_visible() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let backing = Arc::new(MemFs::with_seeds(
+    let backing = TcbArc::new(MemFs::with_seeds(
         "ao-lower",
         &[("kdeglobals", b"REAL-CFG")],
     ));
-    let lower = Arc::new(AsyncOnlyDir(backing.root())) as Arc<dyn DirOps>;
-    let upper = Arc::new(MemFs::new("ao-upper"));
+    let lower = TcbArc::new(AsyncOnlyDir(backing.root())) as TcbArc<dyn DirOps>;
+    let upper = TcbArc::new(MemFs::new("ao-upper"));
     let ov = OverlayFs::new("ao-ov", upper.root(), vec![lower]);
     let root = ov.root();
 
@@ -8576,18 +8531,21 @@ kernel_test_in!("filesystem", smoke_overlay_async_only_lower_visible);
 fn smoke_overlay_whiteout_unlink() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs, WHITEOUT_PREFIX};
     use alloc::string::String;
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::with_seeds(
+    let lower = TcbArc::new(MemFs::with_seeds(
         "ov3-lower",
         &[("keep", b"k"), ("gone", b"g")],
     ));
-    let upper = Arc::new(MemFs::new("ov3-upper"));
+    let upper = TcbArc::new(MemFs::new("ov3-upper"));
     let lower_root = lower.root();
     let upper_root = upper.root();
 
-    let ov = OverlayFs::new("ov3", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new(
+        "ov3",
+        upper.root(),
+        vec![lower.root() as TcbArc<dyn DirOps>],
+    );
     let root = ov.root();
 
     // Precondition: both visible in the union.
@@ -8639,15 +8597,14 @@ kernel_test_in!("filesystem", smoke_overlay_whiteout_unlink);
 /// one takes its name.
 fn smoke_overlay_refused_link_keeps_whiteout() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::with_seeds("ov-link-lower", &[("gone", b"g")]));
-    let upper = Arc::new(MemFs::new("ov-link-upper"));
+    let lower = TcbArc::new(MemFs::with_seeds("ov-link-lower", &[("gone", b"g")]));
+    let upper = TcbArc::new(MemFs::new("ov-link-upper"));
     let ov = OverlayFs::new(
         "ov-link",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let root = ov.root();
     if !matches!(poll_once_overlay(root.unlink("gone")), Some(Ok(()))) {
@@ -8684,15 +8641,18 @@ kernel_test_in!("filesystem", smoke_overlay_refused_link_keeps_whiteout);
 /// and directs the write there; the lower stays unmodified.
 fn smoke_overlay_copy_up_on_write() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::with_seeds("ov4-lower", &[("doc", b"original")]));
-    let upper = Arc::new(MemFs::new("ov4-upper"));
+    let lower = TcbArc::new(MemFs::with_seeds("ov4-lower", &[("doc", b"original")]));
+    let upper = TcbArc::new(MemFs::new("ov4-upper"));
     let lower_root = lower.root();
     let upper_root = upper.root();
 
-    let ov = OverlayFs::new("ov4", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new(
+        "ov4",
+        upper.root(),
+        vec![lower.root() as TcbArc<dyn DirOps>],
+    );
     let root = ov.root();
 
     // Open the lower-only file through the overlay and overwrite byte 0.
@@ -8749,11 +8709,11 @@ kernel_test_in!("filesystem", smoke_overlay_copy_up_on_write);
 /// parent chain and preserves the lower directory's merged contents.
 fn smoke_overlay_lower_only_parent_copy_up() -> TestResult {
     use crate::{FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
+
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::new("ov-parent-lower"));
-    let upper = Arc::new(MemFs::new("ov-parent-upper"));
+    let lower = TcbArc::new(MemFs::new("ov-parent-lower"));
+    let upper = TcbArc::new(MemFs::new("ov-parent-upper"));
     let lower_root = lower.root();
     let etc = match poll_once_overlay(lower_root.mkdir("etc")) {
         Some(Ok(dir)) => dir,
@@ -8833,19 +8793,18 @@ kernel_test_in!("filesystem", smoke_overlay_lower_only_parent_copy_up);
 /// upper whiteouts do.
 fn smoke_overlay_lower_layer_whiteout() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let top = Arc::new(MemFs::with_seeds("ov-wh-top", &[(".wh.hidden", b"")]));
-    let bottom = Arc::new(MemFs::with_seeds(
+    let top = TcbArc::new(MemFs::with_seeds("ov-wh-top", &[(".wh.hidden", b"")]));
+    let bottom = TcbArc::new(MemFs::with_seeds(
         "ov-wh-bottom",
         &[("hidden", b"old"), ("visible", b"yes")],
     ));
-    let upper = Arc::new(MemFs::new("ov-wh-upper"));
+    let upper = TcbArc::new(MemFs::new("ov-wh-upper"));
     let ov = OverlayFs::new(
         "ov-wh-lower",
         upper.root(),
-        vec![top.root() as Arc<dyn DirOps>, bottom.root()],
+        vec![top.root() as TcbArc<dyn DirOps>, bottom.root()],
     );
     let root = ov.root();
     if root.lookup("hidden").is_some() {
@@ -8865,10 +8824,9 @@ kernel_test_in!("filesystem", smoke_overlay_lower_layer_whiteout);
 /// still exposing its own entries; its marker remains internal.
 fn smoke_overlay_opaque_directory() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs, OPAQUE_MARKER};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::new("ov-opq-lower"));
+    let lower = TcbArc::new(MemFs::new("ov-opq-lower"));
     let lower_dir = match poll_once_overlay(lower.root().mkdir("merged")) {
         Some(Ok(dir)) => dir,
         _ => return TestResult::Fail("could not seed opaque lower directory"),
@@ -8876,7 +8834,7 @@ fn smoke_overlay_opaque_directory() -> TestResult {
     if !matches!(poll_once_overlay(lower_dir.create("lower")), Some(Ok(_))) {
         return TestResult::Fail("could not seed opaque lower file");
     }
-    let upper = Arc::new(MemFs::new("ov-opq-upper"));
+    let upper = TcbArc::new(MemFs::new("ov-opq-upper"));
     let upper_dir = match poll_once_overlay(upper.root().mkdir("merged")) {
         Some(Ok(dir)) => dir,
         _ => return TestResult::Fail("could not seed opaque upper directory"),
@@ -8893,7 +8851,7 @@ fn smoke_overlay_opaque_directory() -> TestResult {
     let ov = OverlayFs::new(
         "ov-opq",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let merged = match ov.root().lookup_dir("merged") {
         Some(dir) => dir,
@@ -8910,17 +8868,17 @@ fn smoke_overlay_opaque_directory() -> TestResult {
         return TestResult::Fail("opaque marker escaped into merged readdir");
     }
 
-    let opaque_root = Arc::new(MemFs::with_seeds(
+    let opaque_root = TcbArc::new(MemFs::with_seeds(
         "ov-opq-root-high",
         &[(OPAQUE_MARKER, b"")],
     ));
-    let deep_root = Arc::new(MemFs::with_seeds(
+    let deep_root = TcbArc::new(MemFs::with_seeds(
         "ov-opq-root-low",
         &[("hidden", b"lower")],
     ));
     let root_opaque = OverlayFs::new_read_only(
         "ov-opq-root",
-        vec![opaque_root.root() as Arc<dyn DirOps>, deep_root.root()],
+        vec![opaque_root.root() as TcbArc<dyn DirOps>, deep_root.root()],
     );
     if root_opaque.root().lookup("hidden").is_some()
         || root_opaque
@@ -8939,32 +8897,31 @@ kernel_test_in!("filesystem", smoke_overlay_opaque_directory);
 /// layer instead of allowing lookup and lookup_dir to disagree.
 fn smoke_overlay_cross_layer_type_masking() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let high = Arc::new(MemFs::new("ov-type-high"));
+    let high = TcbArc::new(MemFs::new("ov-type-high"));
     if !matches!(poll_once_overlay(high.root().mkdir("node")), Some(Ok(_))) {
         return TestResult::Fail("could not seed high directory");
     }
-    let low = Arc::new(MemFs::with_seeds("ov-type-low", &[("node", b"file")]));
+    let low = TcbArc::new(MemFs::with_seeds("ov-type-low", &[("node", b"file")]));
     let ov = OverlayFs::new(
         "ov-type",
-        Arc::new(MemFs::new("ov-type-upper")).root(),
-        vec![high.root() as Arc<dyn DirOps>, low.root()],
+        TcbArc::new(MemFs::new("ov-type-upper")).root(),
+        vec![high.root() as TcbArc<dyn DirOps>, low.root()],
     );
     if ov.root().lookup_dir("node").is_none() || ov.root().lookup("node").is_some() {
         return TestResult::Fail("high directory did not mask low file");
     }
 
-    let high_file = Arc::new(MemFs::with_seeds("ov-type-high-file", &[("node", b"file")]));
-    let low_dir = Arc::new(MemFs::new("ov-type-low-dir"));
+    let high_file = TcbArc::new(MemFs::with_seeds("ov-type-high-file", &[("node", b"file")]));
+    let low_dir = TcbArc::new(MemFs::new("ov-type-low-dir"));
     if !matches!(poll_once_overlay(low_dir.root().mkdir("node")), Some(Ok(_))) {
         return TestResult::Fail("could not seed low directory");
     }
     let ov = OverlayFs::new(
         "ov-type-2",
-        Arc::new(MemFs::new("ov-type-upper-2")).root(),
-        vec![high_file.root() as Arc<dyn DirOps>, low_dir.root()],
+        TcbArc::new(MemFs::new("ov-type-upper-2")).root(),
+        vec![high_file.root() as TcbArc<dyn DirOps>, low_dir.root()],
     );
     if ov.root().lookup("node").is_none() || ov.root().lookup_dir("node").is_some() {
         return TestResult::Fail("high file did not mask low directory");
@@ -8977,12 +8934,15 @@ kernel_test_in!("filesystem", smoke_overlay_cross_layer_type_masking);
 /// otherwise the lower object incorrectly reappears.
 fn smoke_overlay_unlink_upper_with_lower_origin() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::with_seeds("ov-rm-lower", &[("same", b"low")]));
-    let upper = Arc::new(MemFs::with_seeds("ov-rm-upper", &[("same", b"up")]));
-    let ov = OverlayFs::new("ov-rm", upper.root(), vec![lower.root() as Arc<dyn DirOps>]);
+    let lower = TcbArc::new(MemFs::with_seeds("ov-rm-lower", &[("same", b"low")]));
+    let upper = TcbArc::new(MemFs::with_seeds("ov-rm-upper", &[("same", b"up")]));
+    let ov = OverlayFs::new(
+        "ov-rm",
+        upper.root(),
+        vec![lower.root() as TcbArc<dyn DirOps>],
+    );
     let root = ov.root();
     if !matches!(poll_once_overlay(root.unlink("same")), Some(Ok(()))) {
         return TestResult::Fail("unlink of upper-over-lower failed");
@@ -8997,10 +8957,9 @@ kernel_test_in!("filesystem", smoke_overlay_unlink_upper_with_lower_origin);
 /// A merged directory is non-empty when any visible layer has children.
 fn smoke_overlay_rmdir_checks_merged_contents() -> TestResult {
     use crate::{DirOps, FsError, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::new("ov-rmdir-lower"));
+    let lower = TcbArc::new(MemFs::new("ov-rmdir-lower"));
     let child = match poll_once_overlay(lower.root().mkdir("dir")) {
         Some(Ok(dir)) => dir,
         _ => return TestResult::Fail("could not seed rmdir lower directory"),
@@ -9008,14 +8967,14 @@ fn smoke_overlay_rmdir_checks_merged_contents() -> TestResult {
     if !matches!(poll_once_overlay(child.create("child")), Some(Ok(_))) {
         return TestResult::Fail("could not seed rmdir lower child");
     }
-    let upper = Arc::new(MemFs::new("ov-rmdir-upper"));
+    let upper = TcbArc::new(MemFs::new("ov-rmdir-upper"));
     if !matches!(poll_once_overlay(upper.root().mkdir("dir")), Some(Ok(_))) {
         return TestResult::Fail("could not seed rmdir upper directory");
     }
     let ov = OverlayFs::new(
         "ov-rmdir",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     if !matches!(
         poll_once_overlay(ov.root().rmdir("dir")),
@@ -9031,14 +8990,13 @@ kernel_test_in!("filesystem", smoke_overlay_rmdir_checks_merged_contents);
 /// mutation with EROFS at the filesystem boundary.
 fn smoke_overlay_read_only_layers() -> TestResult {
     use crate::{DirOps, FsError, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::with_seeds("ov-ro-lower", &[("base", b"read")])) as Arc<MemFs>;
+    let lower = TcbArc::new(MemFs::with_seeds("ov-ro-lower", &[("base", b"read")]));
     if !matches!(poll_once_overlay(lower.root().mkdir("dir")), Some(Ok(_))) {
         return TestResult::Fail("could not seed read-only lower directory");
     }
-    let ov = OverlayFs::new_read_only("ov-ro", vec![lower.root() as Arc<dyn DirOps>]);
+    let ov = OverlayFs::new_read_only("ov-ro", vec![lower.root() as TcbArc<dyn DirOps>]);
     let root = ov.root();
     if root.lookup("base").is_none() {
         return TestResult::Fail("read-only overlay hid lower content");
@@ -9073,15 +9031,14 @@ kernel_test_in!("filesystem", smoke_overlay_read_only_layers);
 /// whiteouts the old lower name.
 fn smoke_overlay_rename_lower_file() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::with_seeds("ov-ren-lower", &[("old", b"payload")]));
-    let upper = Arc::new(MemFs::new("ov-ren-upper"));
+    let lower = TcbArc::new(MemFs::with_seeds("ov-ren-lower", &[("old", b"payload")]));
+    let upper = TcbArc::new(MemFs::new("ov-ren-upper"));
     let ov = OverlayFs::new(
         "ov-ren",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let root = ov.root();
     if !matches!(poll_once_overlay(root.rename("old", "new")), Some(Ok(()))) {
@@ -9108,10 +9065,9 @@ kernel_test_in!("filesystem", smoke_overlay_rename_lower_file);
 /// missing upper parents, and honors RENAME_NOREPLACE against lower targets.
 fn smoke_overlay_cross_parent_rename() -> TestResult {
     use crate::{DirOps, FsError, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::new("ov-cross-ren-lower"));
+    let lower = TcbArc::new(MemFs::new("ov-cross-ren-lower"));
     let from_raw = match poll_once_overlay(lower.root().mkdir("from")) {
         Some(Ok(dir)) => dir,
         _ => return TestResult::Fail("could not seed cross-rename source directory"),
@@ -9126,11 +9082,11 @@ fn smoke_overlay_cross_parent_rename() -> TestResult {
     {
         return TestResult::Fail("could not seed cross-rename files");
     }
-    let upper = Arc::new(MemFs::new("ov-cross-ren-upper"));
+    let upper = TcbArc::new(MemFs::new("ov-cross-ren-upper"));
     let ov = OverlayFs::new(
         "ov-cross-ren",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let root = ov.root();
     let from = root.lookup_dir("from").expect("overlay source dir missing");
@@ -9160,7 +9116,7 @@ fn smoke_overlay_cross_parent_rename() -> TestResult {
     }
     let other = OverlayFs::new(
         "ov-cross-ren-other",
-        Arc::new(MemFs::new("ov-cross-ren-other-upper")).root(),
+        TcbArc::new(MemFs::new("ov-cross-ren-other-upper")).root(),
         vec![],
     );
     if !matches!(
@@ -9177,15 +9133,14 @@ kernel_test_in!("filesystem", smoke_overlay_cross_parent_rename);
 /// the same inode and the lower remains unchanged.
 fn smoke_overlay_link_lower_file() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::with_seeds("ov-link-lower", &[("old", b"abc")]));
-    let upper = Arc::new(MemFs::new("ov-link-upper"));
+    let lower = TcbArc::new(MemFs::with_seeds("ov-link-lower", &[("old", b"abc")]));
+    let upper = TcbArc::new(MemFs::new("ov-link-upper"));
     let ov = OverlayFs::new(
         "ov-link",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let root = ov.root();
     if !matches!(poll_once_overlay(root.link("old", "alias")), Some(Ok(()))) {
@@ -9223,10 +9178,9 @@ kernel_test_in!("filesystem", smoke_overlay_link_lower_file);
 /// Copy-up carries mode, owners, times, and ordinary xattrs with file data.
 fn smoke_overlay_copy_up_metadata() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
-    let lower = Arc::new(MemFs::with_seeds("ov-meta-lower", &[("file", b"data")]));
+    let lower = TcbArc::new(MemFs::with_seeds("ov-meta-lower", &[("file", b"data")]));
     let lower_file = lower
         .root()
         .lookup("file")
@@ -9243,11 +9197,11 @@ fn smoke_overlay_copy_up_metadata() -> TestResult {
     {
         return TestResult::Fail("could not seed lower metadata");
     }
-    let upper = Arc::new(MemFs::new("ov-meta-upper"));
+    let upper = TcbArc::new(MemFs::new("ov-meta-upper"));
     let ov = OverlayFs::new(
         "ov-meta",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     if !matches!(
         poll_once_overlay(ov.root().link("file", "linked")),
@@ -9278,14 +9232,13 @@ kernel_test_in!("filesystem", smoke_overlay_copy_up_metadata);
 /// nor the ones it copies (`ovl_copy_up_one`).
 fn smoke_overlay_set_times() -> TestResult {
     use crate::{DirOps, FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
     use alloc::vec;
 
     fn done(future: crate::FsFuture<'_, ()>) -> bool {
         matches!(poll_once_overlay(future), Some(Ok(())))
     }
 
-    let lower = Arc::new(MemFs::with_seeds("ov-times-lower", &[]));
+    let lower = TcbArc::new(MemFs::with_seeds("ov-times-lower", &[]));
     let lower_root = lower.root();
     let Some(Ok(lower_dir)) = poll_once_overlay(lower_root.mkdir("dir")) else {
         return TestResult::Fail("could not seed the lower directory");
@@ -9295,11 +9248,11 @@ fn smoke_overlay_set_times() -> TestResult {
     {
         return TestResult::Fail("could not seed the lower times");
     }
-    let upper = Arc::new(MemFs::new("ov-times-upper"));
+    let upper = TcbArc::new(MemFs::new("ov-times-upper"));
     let ov = OverlayFs::new(
         "ov-times",
         upper.root(),
-        vec![lower.root() as Arc<dyn DirOps>],
+        vec![lower.root() as TcbArc<dyn DirOps>],
     );
     let (Some(Ok(dir)), true) = (
         poll_once_overlay(ov.root().lookup_dir_async("dir")),
@@ -9346,11 +9299,11 @@ kernel_test_in!("filesystem", smoke_overlay_set_times);
 // supervisor memory, so the SMAP bracket permits access here).
 
 /// Resolve a fresh `/dev/tty1` FileOps (a `DevConsole`) for ioctl tests.
-fn open_dev_tty1_for_test() -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+fn open_dev_tty1_for_test() -> Option<TcbArc<dyn crate::FileOps>> {
     open_dev_node_for_test("tty1")
 }
 
-fn open_dev_node_for_test(name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+fn open_dev_node_for_test(name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
     use crate::{bootstrap_mount_authority, registry, DevFs};
     let auth = bootstrap_mount_authority();
     // Idempotent: a prior smoke may already own this mountpoint.
@@ -9605,9 +9558,11 @@ fn smoke_devfs_console_vt_activate_forwards() -> TestResult {
     struct ContextStub;
     impl crate::IoctlContext for ContextStub {
         fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn nonblocking(&self) -> bool {
@@ -9747,11 +9702,11 @@ kernel_test_in!("filesystem", smoke_filesystem_fs_inode_can_poll);
 /// lower layer was attached.
 fn smoke_overlay_lower_nested_path_resolves() -> TestResult {
     use crate::{FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
+
     use alloc::vec;
 
     // lower: /lib/modules/mod.ko ; upper: empty.
-    let lower = Arc::new(MemFs::new("ovn-lower"));
+    let lower = TcbArc::new(MemFs::new("ovn-lower"));
     let lower_root = FsInstance::root(&*lower);
     let lib = match poll_once_overlay(lower_root.mkdir("lib")) {
         Some(Ok(d)) => d,
@@ -9775,7 +9730,7 @@ fn smoke_overlay_lower_nested_path_resolves() -> TestResult {
         return TestResult::Fail("precondition: lower cannot resolve its own nested path");
     }
 
-    let upper = Arc::new(MemFs::new("ovn-upper"));
+    let upper = TcbArc::new(MemFs::new("ovn-upper"));
     let ov = OverlayFs::new("ovn", FsInstance::root(&*upper), vec![lower_root]);
     let ov_root = FsInstance::root(&ov);
 
@@ -9813,7 +9768,7 @@ kernel_test_in!("filesystem", smoke_overlay_lower_nested_path_resolves);
 /// disappearing and the module smokes silently starting to skip.
 fn smoke_overlay_initramfs_lower_file_is_not_a_dir() -> TestResult {
     use crate::{FsInstance, MemFs, OverlayFs};
-    use alloc::sync::Arc;
+
     use alloc::vec;
 
     let Some(rootfs) = crate::registry().fs_arc_at("/") else {
@@ -9852,7 +9807,7 @@ fn smoke_overlay_initramfs_lower_file_is_not_a_dir() -> TestResult {
 
     // And the consequence it caused: that file stays reachable under an
     // overlay whose upper does not contain it.
-    let upper = Arc::new(MemFs::new("ovi-upper"));
+    let upper = TcbArc::new(MemFs::new("ovi-upper"));
     let ov = OverlayFs::new("ovi", FsInstance::root(&*upper), vec![lower]);
     let ov_root = FsInstance::root(&ov);
     let Some(ov_a) = poll_once_overlay(ov_root.lookup_dir_async(dirname)).and_then(|r| r.ok())
@@ -9877,8 +9832,7 @@ kernel_test_in!(
 
 fn smoke_devfs_provider_live_lookup_and_both_listings() -> TestResult {
     use crate::{devfs, DevFs, FsInstance};
-    use alloc::sync::Arc;
-    fn lookup(name: &str) -> Option<Arc<dyn crate::FileOps>> {
+    fn lookup(name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         if name == "provider-device" {
             DevFs::new().root().lookup("null")
         } else {
@@ -9949,7 +9903,6 @@ fn smoke_root_mount_boot_only_skips_unidentified_disks() -> TestResult {
     };
     use crate::root_selector::RootSelector;
     use crate::MountPoint;
-    use alloc::sync::Arc;
     use narf_block::disk_policy::{self, DiskPolicy};
     use narf_capabilities::{Cap, Grant};
 
@@ -9975,11 +9928,11 @@ fn smoke_root_mount_boot_only_skips_unidentified_disks() -> TestResult {
         ),
         ..Default::default()
     };
-    narf_block::register_block_device("dp-fs-disk0", Arc::new(Zeros));
+    narf_block::register_block_device("dp-fs-disk0", TcbArc::new(Zeros));
     narf_block::register_partition_device(
         "dp-fs-disk0p1",
         "dp-fs-disk0",
-        Arc::new(Zeros),
+        TcbArc::new(Zeros),
         Some(esp_meta),
     );
     let auth: Cap<MountPoint, Grant> =
@@ -10039,7 +9992,6 @@ fn smoke_root_mount_built_in_disk_before_removable_copy() -> TestResult {
     use crate::root_mount::{passed_over, walk_order};
     use crate::root_selector::RootSelector;
     use alloc::string::String;
-    use alloc::sync::Arc;
     use narf_block::disk_policy::{self, DiskPolicy};
     use narf_block::registry::PartitionMetadata;
 
@@ -10078,12 +10030,12 @@ fn smoke_root_mount_built_in_disk_before_removable_copy() -> TestResult {
     const BUILT_IN: [(&str, &str); 2] = [("emmc93", "emmc93p1"), ("rootcopy0", "rootcopy0p1")];
     const CARD: &str = "sdhci93p2";
     for (disk, partition) in REMOVABLE.into_iter().chain(BUILT_IN) {
-        narf_block::register_block_device(disk, Arc::new(Zeros));
+        narf_block::register_block_device(disk, TcbArc::new(Zeros));
         let meta = meta(SHARED, SHARED);
-        narf_block::register_partition_device(partition, disk, Arc::new(Zeros), meta);
+        narf_block::register_partition_device(partition, disk, TcbArc::new(Zeros), meta);
     }
     let card_only = meta(CARD_ONLY, CARD_ONLY);
-    narf_block::register_partition_device(CARD, "sdhci93", Arc::new(Zeros), card_only);
+    narf_block::register_partition_device(CARD, "sdhci93", TcbArc::new(Zeros), card_only);
 
     let result = (|| {
         disk_policy::__set_policy_for_test(Some(DiskPolicy::All));
@@ -10171,9 +10123,9 @@ kernel_test_in!(
 type StackedMounts = (
     alloc::sync::Arc<crate::MountNamespace>,
     u64,
-    alloc::sync::Arc<crate::Dentry>,
+    narf_lib::tcb_arena::TcbArc<crate::Dentry>,
     u64,
-    alloc::sync::Arc<crate::Dentry>,
+    narf_lib::tcb_arena::TcbArc<crate::Dentry>,
 );
 
 /// Build a fresh, empty mount namespace with a MemFs at `/l1b-a` and a
@@ -10183,14 +10135,14 @@ type StackedMounts = (
 /// fixture.
 fn l1b_stacked_mounts() -> Option<StackedMounts> {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
-    use alloc::sync::Arc;
+
     let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
-    let parent_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-parent", &[]));
+    let parent_fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("l1b-parent", &[]));
     ns.mount_arc(&auth, "/l1b-a", parent_fs).ok()?;
     let parent_id = ns.mount_id_at("/l1b-a")?;
     let parent_root = ns.resolve_absolute_with_root("/l1b-a", |_, root, _| root)?;
-    let child_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-child", &[]));
+    let child_fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("l1b-child", &[]));
     ns.mount_arc(&auth, "/l1b-a", child_fs).ok()?;
     let child_id = ns.mount_id_at("/l1b-a")?;
     let child_root = ns.resolve_absolute_with_root("/l1b-a", |_, root, _| root)?;
@@ -10198,7 +10150,6 @@ fn l1b_stacked_mounts() -> Option<StackedMounts> {
 }
 
 fn smoke_mount_records_mountpoint_and_parent() -> TestResult {
-    use alloc::sync::Arc;
     let Some((ns, parent_id, parent_root, child_id, _child_root)) = l1b_stacked_mounts() else {
         return TestResult::Fail("stacked-mount fixture failed to build");
     };
@@ -10223,7 +10174,7 @@ fn smoke_mount_records_mountpoint_and_parent() -> TestResult {
     if !child_link
         .mountpoint
         .as_ref()
-        .is_some_and(|mp| Arc::ptr_eq(mp, &parent_root))
+        .is_some_and(|mp| TcbArc::ptr_eq(mp, &parent_root))
     {
         return TestResult::Fail("child mount did not record the parent root as mountpoint");
     }
@@ -10233,10 +10184,10 @@ kernel_test_in!("filesystem", smoke_mount_records_mountpoint_and_parent);
 
 fn smoke_mount_initial_root_has_no_mountpoint_or_parent() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
-    use alloc::sync::Arc;
+
     let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
-    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-root", &[]));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("l1b-root", &[]));
     if ns.mount_arc(&auth, "/", fs).is_err() {
         return TestResult::Fail("root mount failed");
     }
@@ -10264,7 +10215,6 @@ kernel_test_in!(
 );
 
 fn smoke_mount_snapshot_preserves_mountpoint_and_remaps_parent() -> TestResult {
-    use alloc::sync::Arc;
     let Some((ns, parent_id, parent_root, child_id, _child_root)) = l1b_stacked_mounts() else {
         return TestResult::Fail("stacked-mount fixture failed to build");
     };
@@ -10294,7 +10244,7 @@ fn smoke_mount_snapshot_preserves_mountpoint_and_remaps_parent() -> TestResult {
     if !copy
         .mountpoint
         .as_ref()
-        .is_some_and(|mp| Arc::ptr_eq(mp, &parent_root))
+        .is_some_and(|mp| TcbArc::ptr_eq(mp, &parent_root))
     {
         return TestResult::Fail("snapshot copy did not preserve the mountpoint dentry");
     }
@@ -10321,10 +10271,10 @@ fn pinned_walk_ns(
     name: &'static str,
 ) -> Option<(alloc::sync::Arc<crate::MountNamespace>, crate::MountLink)> {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
-    use alloc::sync::Arc;
+
     let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
-    let root_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds(name, &[("marker", b"")]));
+    let root_fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds(name, &[("marker", b"")]));
     poll_once_resolve(root_fs.root().mkdir("dir"))?.ok()?;
     ns.mount_arc(&auth, "/", root_fs).ok()?;
     let root = ns.mount_by_id(ns.mount_id_at("/")?)?;
@@ -10335,7 +10285,7 @@ fn pinned_walk_ns(
 fn pinned_walk(
     ns: &crate::MountNamespace,
     start: &crate::MountLink,
-    start_dentry: alloc::sync::Arc<crate::Dentry>,
+    start_dentry: narf_lib::tcb_arena::TcbArc<crate::Dentry>,
     root: &crate::MountLink,
     path: &str,
 ) -> Option<crate::PinnedWalk> {
@@ -10353,7 +10303,7 @@ fn pinned_walk(
 fn pinned_walk_scoped(
     ns: &crate::MountNamespace,
     start: &crate::MountLink,
-    start_dentry: alloc::sync::Arc<crate::Dentry>,
+    start_dentry: narf_lib::tcb_arena::TcbArc<crate::Dentry>,
     root: &crate::MountLink,
     path: &str,
     scope: crate::PinnedScope,
@@ -10380,14 +10330,14 @@ fn pinned_walk_scoped(
 
 fn smoke_pinned_walk_follows_down_to_the_topmost_overmount() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("overmount-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let lower: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("overmount-lower", &[]));
-    let upper: Arc<dyn FsInstance> =
-        Arc::new(MemFs::with_seeds("overmount-upper", &[("upper", b"")]));
+    let lower: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("overmount-lower", &[]));
+    let upper: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("overmount-upper", &[("upper", b"")]));
     if ns.mount_arc(&auth, "/dir", lower).is_err() || ns.mount_arc(&auth, "/dir", upper).is_err() {
         return TestResult::Fail("mounting the lower and upper filesystems failed");
     }
@@ -10417,13 +10367,13 @@ kernel_test_in!(
 /// pivots into it. The old tmpfs remains under put_old with its own files.
 fn smoke_pinned_walk_pivot_preserves_the_covered_mount() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, _)) = pinned_walk_ns("pivot-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let lower = Arc::new(MemFs::with_seeds("pivot-lower", &[("original", b"")]));
-    let upper = Arc::new(MemFs::with_seeds("pivot-upper", &[]));
+    let lower = TcbArc::new(MemFs::with_seeds("pivot-lower", &[("original", b"")]));
+    let upper = TcbArc::new(MemFs::with_seeds("pivot-upper", &[]));
     if !matches!(
         poll_once_resolve(upper.root().mkdir("oldroot")),
         Some(Ok(_))
@@ -10454,12 +10404,12 @@ kernel_test_in!(
 
 fn smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint() -> TestResult {
     use crate::{bootstrap_mount_authority, Dentry, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("dotdot-up-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("dotdot-up-sub", &[]));
+    let sub: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("dotdot-up-sub", &[]));
     if ns.mount_arc(&auth, "/dir", sub).is_err() {
         return TestResult::Fail("mounting at /dir failed");
     }
@@ -10496,14 +10446,16 @@ kernel_test_in!(
 /// still refused.
 fn smoke_pinned_walk_no_xdev_measures_from_a_nested_dirfd_mount() -> TestResult {
     use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedScope, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("noxdev-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let outer: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("noxdev-outer", &[]));
-    let inner: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("noxdev-inner", &[("f", b"")]));
-    let below: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("noxdev-below", &[("g", b"")]));
+    let outer: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("noxdev-outer", &[]));
+    let inner: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("noxdev-inner", &[("f", b"")]));
+    let below: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("noxdev-below", &[("g", b"")]));
     if poll_once_resolve(outer.root().mkdir("inner")).is_none()
         || poll_once_resolve(inner.root().mkdir("sub")).is_none()
     {
@@ -10554,7 +10506,7 @@ kernel_test_in!(
 
 fn smoke_mount_at_dentry_lookup() -> TestResult {
     use crate::{Dentry, FsInstance, MemFs};
-    use alloc::sync::Arc;
+
     let Some((ns, _parent_id, parent_root, child_id, child_root)) = l1b_stacked_mounts() else {
         return TestResult::Fail("stacked-mount fixture failed to build");
     };
@@ -10566,7 +10518,7 @@ fn smoke_mount_at_dentry_lookup() -> TestResult {
     if found.id != child_id {
         return TestResult::Fail("mount_at_dentry found the wrong mount");
     }
-    if !Arc::ptr_eq(&found.root, &child_root) {
+    if !TcbArc::ptr_eq(&found.root, &child_root) {
         return TestResult::Fail("mount_at_dentry returned the wrong root dentry");
     }
     // Negative: the child's own root is no mount's mountpoint.
@@ -10574,7 +10526,7 @@ fn smoke_mount_at_dentry_lookup() -> TestResult {
         return TestResult::Fail("mount_at_dentry matched the child's own root");
     }
     // Negative: a dentry from a filesystem that is not mounted anywhere.
-    let other: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-other", &[]));
+    let other: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("l1b-other", &[]));
     let other_root = Dentry::root(other.root());
     if ns.mount_at_dentry(&other_root).is_some() {
         return TestResult::Fail("mount_at_dentry matched an unmounted dentry");
@@ -10598,12 +10550,12 @@ kernel_test_in!("filesystem", smoke_mount_at_dentry_lookup);
 
 fn smoke_pinned_walk_crosses_fresh_mountpoint() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("fresh-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-sub", &[("file", b"")]));
+    let sub: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("fresh-sub", &[("file", b"")]));
     // `fresh` does not exist in the root filesystem.
     if ns.mount_arc(&auth, "/fresh", sub).is_err() {
         return TestResult::Fail("mounting at a fresh mountpoint failed");
@@ -10649,7 +10601,7 @@ kernel_test_in!(
 
 fn smoke_pinned_walk_negative_dentry_does_not_shadow_fresh_mount() -> TestResult {
     use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("fresh-negative-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
@@ -10664,8 +10616,8 @@ fn smoke_pinned_walk_negative_dentry_does_not_shadow_fresh_mount() -> TestResult
         }
     }
     let auth = bootstrap_mount_authority();
-    let sub: Arc<dyn FsInstance> =
-        Arc::new(MemFs::with_seeds("fresh-negative-sub", &[("file", b"")]));
+    let sub: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("fresh-negative-sub", &[("file", b"")]));
     if ns.mount_arc(&auth, "/fresh", sub).is_err() {
         return TestResult::Fail("mounting at a fresh mountpoint failed");
     }
@@ -10701,7 +10653,7 @@ kernel_test_in!(
 
 fn smoke_pinned_walk_fresh_mountpoint_namespace_isolation() -> TestResult {
     use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("fresh-iso-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
@@ -10712,7 +10664,8 @@ fn smoke_pinned_walk_fresh_mountpoint_namespace_isolation() -> TestResult {
         return TestResult::Fail("snapshot has no root mount");
     };
     let auth = bootstrap_mount_authority();
-    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-iso-sub", &[("file", b"")]));
+    let sub: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("fresh-iso-sub", &[("file", b"")]));
     if ns.mount_arc(&auth, "/fresh", sub).is_err() {
         return TestResult::Fail("mounting at a fresh mountpoint failed");
     }
@@ -10773,12 +10726,13 @@ kernel_test_in!(
 
 fn smoke_pinned_walk_deep_fresh_mountpoint() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("fresh-deep-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-deep-sub", &[("file", b"")]));
+    let sub: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("fresh-deep-sub", &[("file", b"")]));
     // Neither `a` nor `a/b` exists in the root filesystem.
     if ns.mount_arc(&auth, "/a/b/c", sub).is_err() {
         return TestResult::Fail("mounting at a deep fresh mountpoint failed");
@@ -10811,15 +10765,15 @@ kernel_test_in!(
 
 fn smoke_pinned_walk_stacked_fresh_mounts_and_unmount() -> TestResult {
     use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("fresh-stack-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let lower: Arc<dyn FsInstance> =
-        Arc::new(MemFs::with_seeds("fresh-stack-lower", &[("lower", b"")]));
-    let upper: Arc<dyn FsInstance> =
-        Arc::new(MemFs::with_seeds("fresh-stack-upper", &[("upper", b"")]));
+    let lower: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("fresh-stack-lower", &[("lower", b"")]));
+    let upper: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("fresh-stack-upper", &[("upper", b"")]));
     if ns.mount_arc(&auth, "/fresh", lower).is_err()
         || ns.mount_arc(&auth, "/fresh", upper).is_err()
     {
@@ -10875,12 +10829,12 @@ fn smoke_pinned_walk_dotdot_and_no_xdev_at_fresh_mountpoint() -> TestResult {
     use crate::{
         bootstrap_mount_authority, Dentry, FsError, FsInstance, MemFs, PinnedScope, PinnedTarget,
     };
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("fresh-dotdot-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-dotdot-sub", &[]));
+    let sub: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("fresh-dotdot-sub", &[]));
     if ns.mount_arc(&auth, "/fresh", sub).is_err() {
         return TestResult::Fail("mounting at a fresh mountpoint failed");
     }
@@ -10919,12 +10873,13 @@ kernel_test_in!(
 
 fn smoke_pinned_walk_moved_fresh_mount() -> TestResult {
     use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("fresh-move-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-move-sub", &[("file", b"")]));
+    let sub: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("fresh-move-sub", &[("file", b"")]));
     if ns.mount_arc(&auth, "/fresh", sub).is_err() {
         return TestResult::Fail("mounting at a fresh mountpoint failed");
     }
@@ -10958,12 +10913,13 @@ kernel_test_in!(
 
 fn smoke_pinned_walk_snapshot_of_fresh_mount() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("fresh-snap-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-snap-sub", &[("file", b"")]));
+    let sub: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("fresh-snap-sub", &[("file", b"")]));
     if ns.mount_arc(&auth, "/fresh", sub).is_err() {
         return TestResult::Fail("mounting at a fresh mountpoint failed");
     }
@@ -11051,14 +11007,14 @@ kernel_test_in!(
 
 fn smoke_pinned_walk_covered_fresh_mount_stays_covered() -> TestResult {
     use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedTarget};
-    use alloc::sync::Arc;
+
     let Some((ns, root)) = pinned_walk_ns("fresh-covered-root") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let deep: Arc<dyn FsInstance> =
-        Arc::new(MemFs::with_seeds("fresh-covered-deep", &[("file", b"")]));
-    let upper: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("fresh-covered-upper", &[]));
+    let deep: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("fresh-covered-deep", &[("file", b"")]));
+    let upper: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("fresh-covered-upper", &[]));
     if ns.mount_arc(&auth, "/a/b", deep).is_err() {
         return TestResult::Fail("mounting the deep fresh mount failed");
     }
@@ -11091,18 +11047,18 @@ kernel_test_in!(
 
 fn smoke_pinned_walk_mount_attached_before_covering_root() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedTarget};
-    use alloc::sync::Arc;
+
     // Boot assembly order: /dev before /, so the /dev mount records
     // no mountpoint, and a parent only once the root is there.
     let ns = MountNamespace::from_mounts(&[], None, None);
     let auth = bootstrap_mount_authority();
-    let dev: Arc<dyn FsInstance> =
-        Arc::new(MemFs::with_seeds("fresh-orphan-dev", &[("file", b"")]));
+    let dev: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("fresh-orphan-dev", &[("file", b"")]));
     if ns.mount_arc(&auth, "/dev", dev).is_err() {
         return TestResult::Fail("mounting /dev first failed");
     }
-    let root_fs: Arc<dyn FsInstance> =
-        Arc::new(MemFs::with_seeds("fresh-orphan-root", &[("marker", b"")]));
+    let root_fs: TcbArc<dyn FsInstance> =
+        TcbArc::new(MemFs::with_seeds("fresh-orphan-root", &[("marker", b"")]));
     if ns.mount_arc(&auth, "/", root_fs).is_err() {
         return TestResult::Fail("mounting the root second failed");
     }
@@ -11138,7 +11094,7 @@ kernel_test_in!(
 /// A directory of a disk or network filesystem: it answers no synchronous
 /// lookup, and says so.
 struct DiskDir {
-    inner: alloc::sync::Arc<dyn crate::DirOps>,
+    inner: TcbArc<dyn crate::DirOps>,
     /// Whether the dcache holds its entries, as those of a disk filesystem; a
     /// network filesystem makes a new handle for each lookup.
     cached: bool,
@@ -11157,22 +11113,16 @@ impl crate::DirOps for DiskDir {
             (core::ptr::from_ref(self).addr(), 0, 0)
         }
     }
-    fn lookup(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn crate::FileOps>> {
         None
     }
-    fn lookup_dir(&self, _name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn crate::DirOps>> {
         None
     }
-    fn try_lookup(
-        &self,
-        _name: &str,
-    ) -> Result<alloc::sync::Arc<dyn crate::FileOps>, crate::FsError> {
+    fn try_lookup(&self, _name: &str) -> Result<TcbArc<dyn crate::FileOps>, crate::FsError> {
         Err(crate::FsError::Unsupported)
     }
-    fn try_lookup_dir(
-        &self,
-        _name: &str,
-    ) -> Result<alloc::sync::Arc<dyn crate::DirOps>, crate::FsError> {
+    fn try_lookup_dir(&self, _name: &str) -> Result<TcbArc<dyn crate::DirOps>, crate::FsError> {
         Err(crate::FsError::Unsupported)
     }
     fn iter<'a>(&'a self) -> alloc::boxed::Box<dyn Iterator<Item = crate::DirEntry> + 'a> {
@@ -11181,13 +11131,13 @@ impl crate::DirOps for DiskDir {
     fn lookup_async<'a>(
         &'a self,
         name: &'a str,
-    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::FileOps>> {
+    ) -> crate::FsFuture<'a, TcbArc<dyn crate::FileOps>> {
         self.inner.lookup_async(name)
     }
     fn lookup_dir_async<'a>(
         &'a self,
         name: &'a str,
-    ) -> crate::FsFuture<'a, alloc::sync::Arc<dyn crate::DirOps>> {
+    ) -> crate::FsFuture<'a, TcbArc<dyn crate::DirOps>> {
         alloc::boxed::Box::pin(async move {
             let inner = match self.inner.lookup_dir_async(name).await {
                 // What several filesystems say of a name that is no directory.
@@ -11197,8 +11147,7 @@ impl crate::DirOps for DiskDir {
                 found => found?,
             };
             let cached = self.cached;
-            Ok(alloc::sync::Arc::new(DiskDir { inner, cached })
-                as alloc::sync::Arc<dyn crate::DirOps>)
+            Ok(TcbArc::new(DiskDir { inner, cached }) as TcbArc<dyn crate::DirOps>)
         })
     }
 }
@@ -11208,8 +11157,8 @@ struct DiskFs {
     cached: bool,
 }
 impl crate::FsInstance for DiskFs {
-    fn root(&self) -> alloc::sync::Arc<dyn crate::DirOps> {
-        alloc::sync::Arc::new(DiskDir {
+    fn root(&self) -> TcbArc<dyn crate::DirOps> {
+        TcbArc::new(DiskDir {
             inner: crate::FsInstance::root(&self.inner),
             cached: self.cached,
         })
@@ -11224,7 +11173,7 @@ impl crate::FsInstance for DiskFs {
 /// was, and from mounts on a file and below a directory of that root.
 fn smoke_mounts_on_a_disk_root_can_be_left() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedTarget};
-    use alloc::sync::Arc;
+
     for cached in [true, false] {
         let ns = MountNamespace::from_mounts(&[], None, None);
         let auth = bootstrap_mount_authority();
@@ -11232,13 +11181,13 @@ fn smoke_mounts_on_a_disk_root_can_be_left() -> TestResult {
         let Some(Ok(sub)) = poll_once_resolve(disk.root().mkdir("sub")) else {
             return TestResult::Fail("mkdir failed");
         };
-        let disk = Arc::new(DiskFs {
+        let disk = TcbArc::new(DiskFs {
             inner: disk,
             cached,
         });
         // The kernel's own mounts, which go beneath those made before.
         let table = ns.store();
-        let memfs = |name| Arc::new(MemFs::with_seeds(name, &[])) as Arc<dyn FsInstance>;
+        let memfs = |name| TcbArc::new(MemFs::with_seeds(name, &[])) as TcbArc<dyn FsInstance>;
         if table.mount_arc(&auth, "/dev", memfs("disk-dev")).is_err()
             || table.mount_arc(&auth, "/", disk).is_err()
             || table.mount_arc(&auth, "/file", memfs("disk-file")).is_err()
@@ -11264,7 +11213,10 @@ fn smoke_mounts_on_a_disk_root_can_be_left() -> TestResult {
             let [first, middle @ .., last] = above.as_slice() else {
                 return TestResult::Fail("the way up ended on the mount itself");
             };
-            if first.1.id != mount.id || last.1.id != root.id || !Arc::ptr_eq(&last.0, &root.root) {
+            if first.1.id != mount.id
+                || last.1.id != root.id
+                || !TcbArc::ptr_eq(&last.0, &root.root)
+            {
                 return TestResult::Fail("the way up does not end at the root");
             }
             // Without the mountpoint itself, which the mount hides.
@@ -11306,7 +11258,7 @@ kernel_test_in!(
 /// a directory below it, and from the root of a mount below it.
 fn smoke_dotdot_stops_at_a_root_with_another_dentry() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace, PinnedStart};
-    use alloc::sync::Arc;
+
     for cached in [true, false] {
         let ns = MountNamespace::from_mounts(&[], None, None);
         let auth = bootstrap_mount_authority();
@@ -11317,11 +11269,11 @@ fn smoke_dotdot_stops_at_a_root_with_another_dentry() -> TestResult {
         let Some(Ok(_)) = poll_once_resolve(jail.mkdir("dir")) else {
             return TestResult::Fail("mkdir failed");
         };
-        let disk = Arc::new(DiskFs {
+        let disk = TcbArc::new(DiskFs {
             inner: disk,
             cached,
         });
-        let deep: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("jail-deep", &[]));
+        let deep: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::with_seeds("jail-deep", &[]));
         let table = ns.store();
         if table.mount_arc(&auth, "/", disk).is_err()
             || table.mount_arc(&auth, "/jail/dir/deep", deep).is_err()
@@ -11391,14 +11343,14 @@ kernel_test_in!(
 /// further down.
 fn smoke_dotdot_ends_at_the_root_of_the_namespace() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedStart};
-    use alloc::sync::Arc;
+
     let Some((ns, _)) = pinned_walk_ns("ns-root-old") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     if ns.store().namespace_root() != "/" {
         return TestResult::Fail("the root of a new namespace is not at /");
     }
-    let new = Arc::new(MemFs::with_seeds("ns-root-new", &[]));
+    let new = TcbArc::new(MemFs::with_seeds("ns-root-new", &[]));
     let auth = bootstrap_mount_authority();
     if ["old", "sub"]
         .iter()
@@ -11441,7 +11393,7 @@ fn smoke_dotdot_ends_at_the_root_of_the_namespace() -> TestResult {
             let Some(Ok(walk)) = poll_once_resolve(walk) else {
                 return TestResult::Fail("the walk up did not complete");
             };
-            if walk.mount.id != root.id || !Arc::ptr_eq(&walk.dir, &root.root) {
+            if walk.mount.id != root.id || !TcbArc::ptr_eq(&walk.dir, &root.root) {
                 return TestResult::Fail(".. led out of the root of the namespace");
             }
         }
@@ -11462,11 +11414,11 @@ kernel_test_in!(
 /// root for everybody.
 fn smoke_dotdot_goes_on_to_what_is_mounted_there() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedStart};
-    use alloc::sync::Arc;
+
     let Some((ns, lower)) = pinned_walk_ns("dotdot-lower") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
-    let upper = Arc::new(MemFs::with_seeds("dotdot-upper", &[]));
+    let upper = TcbArc::new(MemFs::with_seeds("dotdot-upper", &[]));
     let auth = bootstrap_mount_authority();
     if !matches!(poll_once_resolve(upper.root().mkdir("sub")), Some(Ok(_)))
         || ns.mount_arc(&auth, "/dir", upper).is_err()
@@ -11511,7 +11463,7 @@ fn smoke_dotdot_goes_on_to_what_is_mounted_there() -> TestResult {
         let Some(Ok(walk)) = poll_once_resolve(walk) else {
             return TestResult::Fail("the walk up did not complete");
         };
-        if walk.mount.id != upper.id || !Arc::ptr_eq(&walk.dir, &upper.root) {
+        if walk.mount.id != upper.id || !TcbArc::ptr_eq(&walk.dir, &upper.root) {
             return TestResult::Fail(".. ended below what is mounted on the directory");
         }
     }
@@ -11526,13 +11478,13 @@ kernel_test_in!(
 /// through it, also the one of the first process.
 fn smoke_dotdot_ends_at_a_root_that_was_left() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs};
-    use alloc::sync::Arc;
+
     let Some((ns, bottom)) = pinned_walk_ns("left-bottom") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let first = Arc::new(MemFs::with_seeds("left-first", &[]));
-    let second = Arc::new(MemFs::with_seeds("left-second", &[]));
+    let first = TcbArc::new(MemFs::with_seeds("left-first", &[]));
+    let second = TcbArc::new(MemFs::with_seeds("left-second", &[]));
     if !matches!(poll_once_resolve(first.root().mkdir("next")), Some(Ok(_)))
         || !matches!(poll_once_resolve(second.root().mkdir("old")), Some(Ok(_)))
         || ns.mount_arc(&auth, "/dir", first).is_err()
@@ -11558,7 +11510,7 @@ fn smoke_dotdot_ends_at_a_root_that_was_left() -> TestResult {
         let Some(walk) = pinned_walk(&ns, start, start.root.clone(), &root, path) else {
             return TestResult::Fail("the walk up did not complete");
         };
-        if walk.mount.id != first.id || !Arc::ptr_eq(&walk.dir, &first.root) {
+        if walk.mount.id != first.id || !TcbArc::ptr_eq(&walk.dir, &first.root) {
             return TestResult::Fail(".. led out of a root that a pivot left");
         }
     }
@@ -11573,14 +11525,14 @@ kernel_test_in!(
 /// What it was moved over is not on it.
 fn smoke_pivot_leaves_what_the_old_root_covers() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs};
-    use alloc::sync::Arc;
+
     let Some((ns, _)) = pinned_walk_ns("covers-bottom") else {
         return TestResult::Fail("fixture namespace failed to build");
     };
     let auth = bootstrap_mount_authority();
-    let covered = Arc::new(MemFs::with_seeds("covers-covered", &[]));
-    let over = Arc::new(MemFs::with_seeds("covers-over", &[]));
-    let next = Arc::new(MemFs::with_seeds("covers-next", &[]));
+    let covered = TcbArc::new(MemFs::with_seeds("covers-covered", &[]));
+    let over = TcbArc::new(MemFs::with_seeds("covers-over", &[]));
+    let next = TcbArc::new(MemFs::with_seeds("covers-next", &[]));
     if ["dir", "next"]
         .iter()
         .any(|dir| !matches!(poll_once_resolve(over.root().mkdir(dir)), Some(Ok(_))))
@@ -11614,7 +11566,7 @@ kernel_test_in!(
 /// directory there.
 fn smoke_pinned_walk_mount_stacked_on_one_made_before_the_root() -> TestResult {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
-    use alloc::sync::Arc;
+
     for with_dirs in [false, true] {
         let ns = MountNamespace::from_mounts(&[], None, None);
         let auth = bootstrap_mount_authority();
@@ -11625,14 +11577,14 @@ fn smoke_pinned_walk_mount_stacked_on_one_made_before_the_root() -> TestResult {
             };
         }
         let table = ns.store();
-        let memfs = |name| Arc::new(MemFs::with_seeds(name, &[])) as Arc<dyn FsInstance>;
+        let memfs = |name| TcbArc::new(MemFs::with_seeds(name, &[])) as TcbArc<dyn FsInstance>;
         if table
             .mount_arc(&auth, "/tmp", memfs("stack-first"))
             .is_err()
             || table
                 .mount_arc(&auth, "/mnt/boot", memfs("stack-boot"))
                 .is_err()
-            || table.mount_arc(&auth, "/", Arc::new(disk)).is_err()
+            || table.mount_arc(&auth, "/", TcbArc::new(disk)).is_err()
             || table.mount_arc(&auth, "/mnt", memfs("stack-mnt")).is_err()
             || table
                 .mount_arc(&auth, "/tmp", memfs("stack-second"))
@@ -11760,7 +11712,7 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
         }
         fn install(
             mut self: Box<Self>,
-            _file: Arc<dyn FileOps>,
+            _file: TcbArc<dyn FileOps>,
             status_flags: u32,
         ) -> Result<i32, FsError> {
             crate::validate_install_status_flags(status_flags)?;
@@ -11786,9 +11738,11 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
     }
     impl IoctlContext for Model {
         fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn nonblocking(&self) -> bool {
@@ -11830,7 +11784,7 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
     let create_vm = |ctx: &Model| -> Result<i32, FsError> {
         let reservation = ctx.reserve_fd(true)?;
         ctx.table.lock().created += 1;
-        reservation.install(Arc::new(VmFile), INSTALL_O_RDWR)
+        reservation.install(TcbArc::new(VmFile), INSTALL_O_RDWR)
     };
     if create_vm(&ctx) != Ok(3) {
         return TestResult::Fail("CREATE_VM shape did not install at lowest free fd 3");
@@ -11852,13 +11806,13 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
     // One-step form agrees, and invalid status flags are EINVAL
     // before any number is consumed: O_PATH and access mode 3.
     table.lock().limit = 6;
-    if ctx.install_file_flags(Arc::new(VmFile), true, 0o10000000) != Err(FsError::InvalidData)
-        || ctx.install_file_flags(Arc::new(VmFile), true, INSTALL_O_ACCMODE)
+    if ctx.install_file_flags(TcbArc::new(VmFile), true, 0o10000000) != Err(FsError::InvalidData)
+        || ctx.install_file_flags(TcbArc::new(VmFile), true, INSTALL_O_ACCMODE)
             != Err(FsError::InvalidData)
     {
         return TestResult::Fail("invalid install status flags were not EINVAL");
     }
-    if ctx.install_file_flags(Arc::new(VmFile), false, INSTALL_O_RDWR) != Ok(4) {
+    if ctx.install_file_flags(TcbArc::new(VmFile), false, INSTALL_O_RDWR) != Ok(4) {
         return TestResult::Fail("install_file_flags did not reuse lowest free fd 4");
     }
     // Rollback: a dropped reservation (put_unused_fd) releases its

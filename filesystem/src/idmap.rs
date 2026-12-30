@@ -32,6 +32,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::posix_acl::{
     PosixAcl, ACL_GROUP, ACL_USER, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
@@ -235,15 +236,15 @@ impl IdMap {
         }
     }
 
-    fn dir(self: &Arc<Self>, inner: Arc<dyn DirOps>) -> Arc<dyn DirOps> {
-        Arc::new(IdmappedDir {
+    fn dir(self: &Arc<Self>, inner: TcbArc<dyn DirOps>) -> TcbArc<dyn DirOps> {
+        TcbArc::new(IdmappedDir {
             inner,
             map: Arc::clone(self),
         })
     }
 
-    fn file(self: &Arc<Self>, inner: Arc<dyn FileOps>) -> Arc<dyn FileOps> {
-        Arc::new(IdmappedFile {
+    fn file(self: &Arc<Self>, inner: TcbArc<dyn FileOps>) -> TcbArc<dyn FileOps> {
+        TcbArc::new(IdmappedFile {
             inner,
             map: Arc::clone(self),
         })
@@ -280,43 +281,43 @@ pub fn caps_without_root(value: &[u8]) -> Vec<u8> {
 
 /// A filesystem as an ID-mapped mount shows it.
 pub struct IdmappedFs {
-    inner: Arc<dyn FsInstance>,
+    inner: TcbArc<dyn FsInstance>,
     map: Arc<IdMap>,
 }
 
 impl IdmappedFs {
     /// Mount `fs` with `map`, in place of any it has.
-    pub fn mapped(fs: &Arc<dyn FsInstance>, map: Arc<IdMap>) -> Arc<dyn FsInstance> {
-        Arc::new(Self {
+    pub fn mapped(fs: &TcbArc<dyn FsInstance>, map: Arc<IdMap>) -> TcbArc<dyn FsInstance> {
+        TcbArc::new(Self {
             inner: Self::unmapped(fs),
             map,
         })
     }
 
     /// `fs` without an ID mapping.
-    pub fn unmapped(fs: &Arc<dyn FsInstance>) -> Arc<dyn FsInstance> {
+    pub fn unmapped(fs: &TcbArc<dyn FsInstance>) -> TcbArc<dyn FsInstance> {
         fs.idmapped()
-            .map_or_else(|| Arc::clone(fs), |(inner, _)| inner)
+            .map_or_else(|| TcbArc::clone(fs), |(inner, _)| inner)
     }
 }
 
 struct IdmappedDir {
-    inner: Arc<dyn DirOps>,
+    inner: TcbArc<dyn DirOps>,
     map: Arc<IdMap>,
 }
 
 impl IdmappedDir {
-    fn dir(&self, inner: Arc<dyn DirOps>) -> Arc<dyn DirOps> {
+    fn dir(&self, inner: TcbArc<dyn DirOps>) -> TcbArc<dyn DirOps> {
         self.map.dir(inner)
     }
 
-    fn file(&self, inner: Arc<dyn FileOps>) -> Arc<dyn FileOps> {
+    fn file(&self, inner: TcbArc<dyn FileOps>) -> TcbArc<dyn FileOps> {
         self.map.file(inner)
     }
 }
 
 struct IdmappedFile {
-    inner: Arc<dyn FileOps>,
+    inner: TcbArc<dyn FileOps>,
     map: Arc<IdMap>,
 }
 
@@ -375,19 +376,19 @@ impl DirOps for IdmappedDir {
         self.inner.dcache_case_insensitive()
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         self.inner.lookup(name).map(|file| self.file(file))
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.inner.lookup_dir(name).map(|dir| self.dir(dir))
     }
 
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         Ok(self.file(self.inner.try_lookup(name)?))
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         Ok(self.dir(self.inner.try_lookup_dir(name)?))
     }
 
@@ -407,11 +408,11 @@ impl DirOps for IdmappedDir {
         self.inner.enumerate(cursor, max)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Ok(self.file(self.inner.lookup_async(name).await?)) })
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { Ok(self.dir(self.inner.lookup_dir_async(name).await?)) })
     }
 
@@ -427,12 +428,12 @@ impl DirOps for IdmappedDir {
         self.inner.readdir_async(pos, max)
     }
 
-    fn open_dir<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+    fn open_dir<'a>(&'a self, flags: u32) -> Option<FsFuture<'a, TcbArc<dyn DirOps>>> {
         let opened = self.inner.open_dir(flags)?;
         Some(Box::pin(async move { Ok(self.dir(opened.await?)) }))
     }
 
-    fn unopened(&self) -> Option<Arc<dyn DirOps>> {
+    fn unopened(&self) -> Option<TcbArc<dyn DirOps>> {
         Some(self.dir(self.inner.unopened()?))
     }
 
@@ -554,7 +555,7 @@ impl DirOps for IdmappedDir {
 
     fn snapshot_async<'a>(
         &'a self,
-        source: Arc<dyn DirOps>,
+        source: TcbArc<dyn DirOps>,
         name: &'a str,
         readonly: bool,
     ) -> FsFuture<'a, ()> {
@@ -563,7 +564,7 @@ impl DirOps for IdmappedDir {
 
     fn snapshot_with_quota_async<'a>(
         &'a self,
-        source: Arc<dyn DirOps>,
+        source: TcbArc<dyn DirOps>,
         name: &'a str,
         readonly: bool,
         quota: FsQuotaInherit,
@@ -576,7 +577,7 @@ impl DirOps for IdmappedDir {
         self.inner.unlink(name)
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Ok(self.file(self.inner.create(name).await?)) })
     }
 
@@ -586,7 +587,7 @@ impl DirOps for IdmappedDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let (uid, gid) = self.map.owners_from(uid, gid)?;
             Ok(self.file(self.inner.create_with_attrs(name, perms, uid, gid).await?))
@@ -597,12 +598,12 @@ impl DirOps for IdmappedDir {
         &'a self,
         what: ServedCreate<'a>,
         mode: u16,
-    ) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+    ) -> Option<FsFuture<'a, TcbArc<dyn FileOps>>> {
         let made = self.inner.create_served(what, mode)?;
         Some(Box::pin(async move { Ok(self.file(made.await?)) }))
     }
 
-    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Ok(self.file(self.inner.create_socket(name, perms).await?)) })
     }
 
@@ -612,7 +613,7 @@ impl DirOps for IdmappedDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let (uid, gid) = self.map.owners_from(uid, gid)?;
             Ok(self.file(
@@ -628,7 +629,7 @@ impl DirOps for IdmappedDir {
         name: &'a str,
         file_type: FileType,
         rdev: u64,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Ok(self.file(self.inner.mknod(name, file_type, rdev).await?)) })
     }
 
@@ -640,7 +641,7 @@ impl DirOps for IdmappedDir {
         perms: u16,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let (uid, gid) = self.map.owners_from(uid, gid)?;
             let made = (self.inner).mknod_with_attrs(name, file_type, rdev, perms, uid, gid);
@@ -648,7 +649,7 @@ impl DirOps for IdmappedDir {
         })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { Ok(self.dir(self.inner.mkdir(name).await?)) })
     }
 
@@ -656,7 +657,7 @@ impl DirOps for IdmappedDir {
         &'a self,
         name: &'a str,
         attrs: NewDirAttrs,
-    ) -> FsFuture<'a, Arc<dyn DirOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let (uid, gid) = self.map.owners_from(attrs.uid, attrs.gid)?;
             let attrs = NewDirAttrs { uid, gid, ..attrs };
@@ -669,7 +670,7 @@ impl DirOps for IdmappedDir {
         name: &'a str,
         mode: u16,
         umask: u16,
-    ) -> Option<FsFuture<'a, Arc<dyn DirOps>>> {
+    ) -> Option<FsFuture<'a, TcbArc<dyn DirOps>>> {
         let made = self.inner.mkdir_with_mode(name, mode, umask)?;
         Some(Box::pin(async move { Ok(self.dir(made.await?)) }))
     }
@@ -678,7 +679,7 @@ impl DirOps for IdmappedDir {
         self.inner.rmdir(name)
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Ok(self.file(self.inner.symlink(name, target).await?)) })
     }
 
@@ -688,7 +689,7 @@ impl DirOps for IdmappedDir {
         target: &'a str,
         uid: u32,
         gid: u32,
-    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let (uid, gid) = self.map.owners_from(uid, gid)?;
             let made = self.inner.symlink_with_owner(name, target, uid, gid);
@@ -708,6 +709,22 @@ impl DirOps for IdmappedDir {
         flags: u32,
     ) -> FsFuture<'a, ()> {
         self.inner.rename_to(old_name, new_dir, new_name, flags)
+    }
+
+    fn rename_whiteout<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+        noreplace: bool,
+        (uid, gid): (u32, u32),
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let owner = self.map.owners_from(uid, gid)?;
+            self.inner
+                .rename_whiteout(old_name, new_dir, new_name, noreplace, owner)
+                .await
+        })
     }
 
     fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
@@ -731,11 +748,11 @@ impl DirOps for IdmappedDir {
         self.inner.check_open_child(child)
     }
 
-    fn link_node<'a>(&'a self, name: &'a str, node: Arc<dyn FileOps>) -> FsFuture<'a, ()> {
+    fn link_node<'a>(&'a self, name: &'a str, node: TcbArc<dyn FileOps>) -> FsFuture<'a, ()> {
         self.inner.link_node(name, node)
     }
 
-    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn tmpfile<'a>(&'a self, mode: u32, uid: u32, gid: u32) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let (uid, gid) = self.map.owners_from(uid, gid)?;
             Ok(self.file(self.inner.tmpfile(mode, uid, gid).await?))
@@ -825,8 +842,8 @@ impl FileOps for IdmappedFile {
         self.inner.fs_stack_depth()
     }
 
-    fn unmapped(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::clone(&self.inner))
+    fn unmapped(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::clone(&self.inner))
     }
 
     fn admits_caller(&self) -> bool {
@@ -1162,7 +1179,7 @@ impl FileOps for IdmappedFile {
         self.inner.bmap(block, block_size)
     }
 
-    fn swap_device(&self) -> Option<Arc<dyn narf_block::BlockDeviceSync>> {
+    fn swap_device(&self) -> Option<TcbArc<dyn narf_block::BlockDeviceSync>> {
         self.inner.swap_device()
     }
 
@@ -1199,6 +1216,10 @@ impl FileOps for IdmappedFile {
 
     fn poll_readiness_at(&self, offset: u64) -> u32 {
         self.inner.poll_readiness_at(offset)
+    }
+
+    fn poll_readiness_for(&self, offset: u64, interest: u32) -> u32 {
+        self.inner.poll_readiness_for(offset, interest)
     }
 
     fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
@@ -1244,6 +1265,10 @@ impl FileOps for IdmappedFile {
 
     fn disarm_readiness(&self, task_id: u64) -> bool {
         self.inner.disarm_readiness(task_id)
+    }
+
+    fn fasync_sets_owner(&self) -> bool {
+        self.inner.fasync_sets_owner()
     }
 
     fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
@@ -1341,12 +1366,24 @@ impl FileOps for IdmappedFile {
         self.inner.mmap_vm_flags(offset)
     }
 
+    fn chooses_mmap_address(&self) -> bool {
+        self.inner.chooses_mmap_address()
+    }
+
+    fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<crate::MmapObject, FsError>> {
+        self.inner.mmap_object(offset, len)
+    }
+
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         self.inner.mmap_published(lifetime)
     }
 
     fn mmap_is_ram(&self) -> bool {
         self.inner.mmap_is_ram()
+    }
+
+    fn mmap_is_bpf_ram(&self) -> bool {
+        self.inner.mmap_is_bpf_ram()
     }
 
     fn is_shmem(&self) -> bool {
@@ -1361,12 +1398,9 @@ impl FileOps for IdmappedFile {
         self.inner.supports_mmap_fault()
     }
 
-    fn mmap_pinned_file(
-        &self,
-        _own: alloc::sync::Arc<dyn FileOps>,
-    ) -> alloc::sync::Arc<dyn FileOps> {
+    fn mmap_pinned_file(&self, _own: TcbArc<dyn FileOps>) -> TcbArc<dyn FileOps> {
         // The mapping needs no owners.
-        self.inner.mmap_pinned_file(Arc::clone(&self.inner))
+        self.inner.mmap_pinned_file(TcbArc::clone(&self.inner))
     }
 
     fn prepare_shared_writable_mmap<'a>(&'a self) -> Option<FsFuture<'a, ()>> {
@@ -1397,6 +1431,10 @@ impl FileOps for IdmappedFile {
         self.inner.mmap_lifetime(offset, len)
     }
 
+    fn mmap_fault_policy(&self) -> crate::MmapFaultPolicy {
+        self.inner.mmap_fault_policy()
+    }
+
     fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {
         self.inner.mmap_fault_async(offset)
     }
@@ -1425,7 +1463,7 @@ impl FileOps for IdmappedFile {
         self.inner.drm_take_out_fences()
     }
 
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn DrmFence>> {
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn DrmFence>> {
         self.inner.drm_execbuf_fence()
     }
 
@@ -1437,17 +1475,11 @@ impl FileOps for IdmappedFile {
         self.inner.as_prime_gem_handle()
     }
 
-    fn drm_prime_export_file(
-        &self,
-        gem_handle: u32,
-    ) -> Result<alloc::sync::Arc<dyn FileOps>, FsError> {
+    fn drm_prime_export_file(&self, gem_handle: u32) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.inner.drm_prime_export_file(gem_handle)
     }
 
-    fn drm_prime_import_file(
-        &self,
-        dmabuf: &alloc::sync::Arc<dyn FileOps>,
-    ) -> Result<u32, FsError> {
+    fn drm_prime_import_file(&self, dmabuf: &TcbArc<dyn FileOps>) -> Result<u32, FsError> {
         self.inner.drm_prime_import_file(dmabuf)
     }
 
@@ -1475,7 +1507,7 @@ impl FileOps for IdmappedFile {
         self.inner.tty_write_lock()
     }
 
-    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+    fn tty_redirect(&self) -> Option<TcbArc<dyn FileOps>> {
         self.inner.tty_redirect()
     }
 
@@ -1487,7 +1519,7 @@ impl FileOps for IdmappedFile {
         self.inner.tty_tostop()
     }
 
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         self.inner.as_dir().map(|dir| self.map.dir(dir))
     }
 
@@ -1523,11 +1555,11 @@ impl FileOps for IdmappedFile {
         self.inner.is_ptmx_clone()
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         self.inner.open_instance().map(|file| self.map.file(file))
     }
 
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let file = self.inner.open_instance_checked(write)?;
         Ok(file.map(|file| self.map.file(file)))
     }
@@ -1536,7 +1568,7 @@ impl FileOps for IdmappedFile {
         &self,
         flags: u32,
         context: &dyn IoctlContext,
-    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let context = IdmappedContext {
             inner: context,
             map: &self.map,
@@ -1545,7 +1577,11 @@ impl FileOps for IdmappedFile {
         Ok(file.map(|file| self.map.file(file)))
     }
 
-    fn open_file<'a>(&'a self, flags: u32, made: bool) -> Option<FsFuture<'a, Arc<dyn FileOps>>> {
+    fn open_file<'a>(
+        &'a self,
+        flags: u32,
+        made: bool,
+    ) -> Option<FsFuture<'a, TcbArc<dyn FileOps>>> {
         let opened = self.inner.open_file(flags, made)?;
         Some(Box::pin(async move { Ok(self.map.file(opened.await?)) }))
     }
@@ -1554,7 +1590,7 @@ impl FileOps for IdmappedFile {
         self.inner.truncated_by_open()
     }
 
-    fn unopened(&self) -> Option<Arc<dyn FileOps>> {
+    fn unopened(&self) -> Option<TcbArc<dyn FileOps>> {
         Some(self.map.file(self.inner.unopened()?))
     }
 
@@ -1672,6 +1708,10 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.nonblocking()
     }
 
+    fn in_compat_syscall(&self) -> bool {
+        self.inner.in_compat_syscall()
+    }
+
     fn writable(&self) -> bool {
         self.inner.writable()
     }
@@ -1708,6 +1748,14 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.net_ns()
     }
 
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn crate::NetNs>> {
+        self.inner.net_ns_by_id(id)
+    }
+
+    fn install_net_ns(&self, id: u64) -> Result<i32, FsError> {
+        self.inner.install_net_ns(id)
+    }
+
     fn pin_user_pages(
         &self,
         address: u64,
@@ -1730,11 +1778,15 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.address_space_identity()
     }
 
+    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        self.inner.next_mapped(start, end)
+    }
+
     fn remote_mm(&self) -> Option<Arc<dyn RemoteMm>> {
         self.inner.remote_mm()
     }
 
-    fn file(&self, fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn file(&self, fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
         self.inner.file(fd)
     }
 
@@ -1746,13 +1798,13 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.process_id()
     }
 
-    fn sync_file_fences(&self, fd: i32) -> Option<Vec<Arc<dyn DrmFence>>> {
+    fn sync_file_fences(&self, fd: i32) -> Option<Vec<TcbArc<dyn DrmFence>>> {
         self.inner.sync_file_fences(fd)
     }
 
     fn install_sync_file(
         &self,
-        fences: Vec<Arc<dyn DrmFence>>,
+        fences: Vec<TcbArc<dyn DrmFence>>,
         report: &mut dyn FnMut(i32) -> Result<(), FsError>,
     ) -> Result<i32, InstallFdError> {
         self.inner.install_sync_file(fences, report)
@@ -1770,7 +1822,7 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.restart_on(repoll_ns, make_hint)
     }
 
-    fn install_file(&self, file: Arc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
+    fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {
         self.inner.install_file(file, cloexec)
     }
 
@@ -1780,7 +1832,7 @@ impl IoctlContext for IdmappedContext<'_> {
 
     fn install_file_flags(
         &self,
-        file: Arc<dyn FileOps>,
+        file: TcbArc<dyn FileOps>,
         cloexec: bool,
         status_flags: u32,
     ) -> Result<i32, FsError> {
@@ -1789,11 +1841,11 @@ impl IoctlContext for IdmappedContext<'_> {
 }
 
 impl FsInstance for IdmappedFs {
-    fn idmapped(&self) -> Option<(Arc<dyn FsInstance>, Arc<IdMap>)> {
-        Some((Arc::clone(&self.inner), Arc::clone(&self.map)))
+    fn idmapped(&self) -> Option<(TcbArc<dyn FsInstance>, Arc<IdMap>)> {
+        Some((TcbArc::clone(&self.inner), Arc::clone(&self.map)))
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         self.map.dir(self.inner.root())
     }
 
@@ -1813,11 +1865,15 @@ impl FsInstance for IdmappedFs {
         self.inner.inode_identity()
     }
 
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.inner.superblock_identity()
+    }
+
     fn always_read_only(&self) -> bool {
         self.inner.always_read_only()
     }
 
-    fn root_file(&self) -> Option<Arc<dyn FileOps>> {
+    fn root_file(&self) -> Option<TcbArc<dyn FileOps>> {
         self.inner.root_file().map(|file| self.map.file(file))
     }
 
@@ -1825,7 +1881,7 @@ impl FsInstance for IdmappedFs {
         self.inner.show_options()
     }
 
-    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+    fn bdi(&self) -> Option<TcbArc<writeback::BackingDevInfo>> {
         self.inner.bdi()
     }
 
@@ -1833,7 +1889,7 @@ impl FsInstance for IdmappedFs {
         self.inner.kill_sb()
     }
 
-    fn put_super(&self) -> Vec<Arc<crate::SuperActive>> {
+    fn put_super(&self) -> Vec<TcbArc<crate::SuperActive>> {
         self.inner.put_super()
     }
 
@@ -1849,6 +1905,14 @@ impl FsInstance for IdmappedFs {
         self.inner.fs_type()
     }
 
+    fn finds_by_handle(&self) -> bool {
+        self.inner.finds_by_handle()
+    }
+
+    fn looks_up_handles(&self) -> bool {
+        self.inner.looks_up_handles()
+    }
+
     fn magic(&self) -> u64 {
         self.inner.magic()
     }
@@ -1860,7 +1924,7 @@ impl FsInstance for IdmappedFs {
     fn root_parent_ino<'a>(&'a self) -> FsFuture<'a, u64> {
         self.inner.root_parent_ino()
     }
-    fn root_parent<'a>(&'a self) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn root_parent<'a>(&'a self) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         self.inner.root_parent()
     }
 

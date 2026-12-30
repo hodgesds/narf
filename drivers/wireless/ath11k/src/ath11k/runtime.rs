@@ -3304,6 +3304,16 @@ type RestartFut<'a, Q> = core::pin::Pin<
 >;
 
 impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
+    /// [`Self::new`] from a boxed runtime, so callers on the
+    /// frame gate's worst path carry a pointer, not an `Rt`.
+    #[inline(never)]
+    pub fn new_boxed(
+        rt: alloc::boxed::Box<Rt<Io, Irq, Q>>,
+        rng: fn(&mut [u8]) -> Result<(), i32>,
+    ) -> Arc<Self> {
+        Self::new(*rt, rng)
+    }
+
     #[inline(never)]
     pub fn new(rt: Rt<Io, Irq, Q>, rng: fn(&mut [u8]) -> Result<(), i32>) -> Arc<Self> {
         let irq = rt.core.hif.irq.clone();
@@ -5516,12 +5526,23 @@ static STRANDED_RT: IrqSafeSpinLock<Option<Arc<PciShared>>> = IrqSafeSpinLock::n
 /// latched by the layer that failed; nothing here panics or blocks the
 /// caller (it runs in the probe-spawned MHI task).
 pub async fn start_pci(core: super::core::PciCore, dp: Dp) {
-    attach_pci(Rt::new(core, dp));
+    attach_pci(pci_rt(core, dp));
+}
+
+/// The PCI runtime in its heap allocation: by value it is
+/// several KiB in the `start_pci` future's poll frame, which
+/// heads the frame gate's worst path.
+#[inline(never)]
+fn pci_rt(
+    core: super::core::PciCore,
+    dp: Dp,
+) -> alloc::boxed::Box<Rt<super::core::Bar0, MsiCeIrq, super::pci::Wlfw>> {
+    alloc::boxed::Box::new(Rt::new(core, dp))
 }
 
 // Drop the core/DP construction temporaries before publishing the runtime.
 #[inline(never)]
-fn attach_pci(rt: Rt<super::core::Bar0, MsiCeIrq, super::pci::Wlfw>) {
+fn attach_pci(rt: alloc::boxed::Box<Rt<super::core::Bar0, MsiCeIrq, super::pci::Wlfw>>) {
     // One MAC + netdev per allocated pdev (`ath11k_mac_register` per
     // `ar`), in allocation order, each on its own global vdev slot.
     // The single-pdev path is exactly the old one: pdev 0, vdev slot 0,
@@ -5538,7 +5559,7 @@ fn attach_pci(rt: Rt<super::core::Bar0, MsiCeIrq, super::pci::Wlfw>) {
         Ok(r) => r,
         Err(e) => {
             e.report("ath11k mac register");
-            *STRANDED_RT.lock() = Some(Shared::new(rt, secure_random));
+            *STRANDED_RT.lock() = Some(Shared::new_boxed(rt, secure_random));
             return;
         }
     };
@@ -5546,11 +5567,11 @@ fn attach_pci(rt: Rt<super::core::Bar0, MsiCeIrq, super::pci::Wlfw>) {
         // No radio registered (unreachable after a successful
         // `pdev_create`, which allocates at least pdev 0): park the
         // runtime as the single-pdev failure does.
-        *STRANDED_RT.lock() = Some(Shared::new(rt, secure_random));
+        *STRANDED_RT.lock() = Some(Shared::new_boxed(rt, secure_random));
         return;
     }
     let initial_reg = rt.core.reg_info.clone();
-    let shared = Shared::new(rt, secure_random);
+    let shared = Shared::new_boxed(rt, secure_random);
     register_pci_radios(shared, hw_cfg, single, radios, initial_reg);
 }
 
@@ -5566,7 +5587,7 @@ fn register_pci_radios(
     for (slot, (mac_id, caps)) in radios.iter().enumerate() {
         let slot = slot as u32;
         let cfg = hw_cfg.with_vdev(if single { 0 } else { slot });
-        let mac = super::mac::Mac::new(
+        let mac = super::mac::Mac::new_boxed(
             Port(shared.clone(), slot, *mac_id),
             Port(shared.clone(), slot, *mac_id),
             caps.clone(),
@@ -5575,7 +5596,10 @@ fn register_pci_radios(
         );
         let m = caps.mac_addr;
         #[cfg(feature = "builtin")]
-        let name = super::iface::register_pci(shared.clone(), mac, m, slot);
+        let name = {
+            let (dev, tx_cons) = super::iface::new_pci(shared.clone(), mac, m, slot);
+            super::iface::register_pci(dev, tx_cons)
+        };
         #[cfg(feature = "module")]
         let name = super::iface_module::register_pci_module(shared.clone(), mac, m, slot);
         log(format_args!(
@@ -5638,7 +5662,7 @@ pub fn start_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
         Ok(r) => r,
         Err(e) => {
             e.report("ath11k mac register");
-            return (Shared::new(*rt, secure_random), Err(e));
+            return (Shared::new_boxed(rt, secure_random), Err(e));
         }
     };
     if radios.is_empty() {
@@ -5646,12 +5670,12 @@ pub fn start_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
         // (unreachable after a successful `pdev_create` that reported
         // the READY extra addresses): keep the runtime unregistered.
         return (
-            Shared::new(*rt, secure_random),
+            Shared::new_boxed(rt, secure_random),
             Err(TransportError::new(step::MAC_CAPS, 8, ENODEV)),
         );
     }
     let initial_reg = rt.core.reg_info.clone();
-    let shared = Shared::new(*rt, secure_random);
+    let shared = Shared::new_boxed(rt, secure_random);
     register_ahb_radios(shared, hw_cfg, single, radios, initial_reg)
 }
 
@@ -5670,7 +5694,7 @@ fn register_ahb_radios<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     for (slot, (mac_id, caps)) in radios.iter().enumerate() {
         let slot = slot as u32;
         let cfg = hw_cfg.with_vdev(if single { 0 } else { slot });
-        let mac = super::mac::Mac::new(
+        let mac = super::mac::Mac::new_boxed(
             Port(shared.clone(), slot, *mac_id),
             Port(shared.clone(), slot, *mac_id),
             caps.clone(),

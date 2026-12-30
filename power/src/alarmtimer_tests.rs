@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::rtc_class::RtcHardware;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_time::hrtimer::{
     clock_now, hrtimer_cancel, hrtimer_start_range_ns, ClockId, HrTimer, HrtimerMode,
     HrtimerRestart,
@@ -92,8 +93,8 @@ impl Drop for Queued {
 /// The fake RTC in place of the machine's, and a wakeup source with no event
 /// in progress for the device. Both are as before on drop.
 struct Fixture {
-    fake: Arc<FakeRtc>,
-    old: Option<Arc<dyn RtcHardware>>,
+    fake: TcbArc<FakeRtc>,
+    old: Option<TcbArc<dyn RtcHardware>>,
     /// The machine has the device already.
     live: bool,
     class: Option<wakeup::ClassHook>,
@@ -112,7 +113,7 @@ impl Fixture {
         if !live {
             let _ = wakeup::platform_device_init_wakeup(DEVICE);
         }
-        let fake = Arc::new(FakeRtc {
+        let fake = TcbArc::new(FakeRtc {
             can_wake,
             broken: AtomicBool::new(false),
             alarms: IrqSafeSpinLock::new(Vec::new()),

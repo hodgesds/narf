@@ -8,7 +8,7 @@
 #![cfg(any(test, feature = "kernel-test"))]
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -62,11 +62,11 @@ impl FileOps for PlainFile {
 /// A directory with room for the one file `f`.
 struct PlainDir {
     answer: Option<FsError>,
-    file: IrqSafeSpinLock<Option<Arc<PlainFile>>>,
+    file: IrqSafeSpinLock<Option<TcbArc<PlainFile>>>,
 }
 
 impl DirOps for PlainDir {
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         let file = self.file.lock().clone()?;
         Some(file)
     }
@@ -75,12 +75,12 @@ impl DirOps for PlainDir {
         Box::new(core::iter::empty())
     }
 
-    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        let file = Arc::new(PlainFile {
+    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+        let file = TcbArc::new(PlainFile {
             answer: self.answer,
         });
-        *self.file.lock() = Some(Arc::clone(&file));
-        Box::pin(async move { Ok(file as Arc<dyn FileOps>) })
+        *self.file.lock() = Some(TcbArc::clone(&file));
+        Box::pin(async move { Ok(file as TcbArc<dyn FileOps>) })
     }
 
     fn unlink<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()> {

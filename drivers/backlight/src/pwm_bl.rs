@@ -408,7 +408,7 @@ where
 /// its channel. Returns the device's standing after registration.
 pub fn install(pwm: Arc<dyn PwmDevice>, config: PwmBlConfig) -> Ownership {
     let default = config.default_brightness;
-    let dev = Arc::new(PwmBacklightDevice::new("pwm_bl0", pwm, config));
+    let dev = narf_lib::sync::shared_arc(PwmBacklightDevice::new("pwm_bl0", pwm, config));
     let standing = register_backlight(dev.clone() as Arc<dyn BacklightDevice>);
     if standing == Ownership::Owner {
         dev.set_brightness(default);

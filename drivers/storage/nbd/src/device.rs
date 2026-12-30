@@ -15,17 +15,17 @@
 //! that is whoever has the device open, the receivers, and the set-up itself
 //! when netlink made it.
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::killable::interruptible;
 use narf_filesystem::stream_socket::KeptSocket;
 use narf_filesystem::{devfs_block, stream_socket, FileOps, FsError};
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::disk::Disk;
 use crate::proto::{Reply, FLAG_CAN_MULTI_CONN, REPLY_LEN, REQUEST_LEN};
@@ -78,7 +78,7 @@ pub struct Device {
     pub name: &'static str,
     state: IrqSafeSpinLock<DeviceState>,
     /// Held while a set-up is changed or given up. Whoever takes it may wait.
-    config_lock: Mutex<Option<Arc<Disk>>>,
+    config_lock: Mutex<Option<TcbArc<Disk>>>,
 }
 
 impl core::fmt::Debug for Device {
@@ -90,16 +90,16 @@ impl core::fmt::Debug for Device {
 }
 
 /// `nbd_index_idr`, by number.
-static DEVICES: IrqSafeSpinLock<Vec<Arc<Device>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<Device>>> = SharedRegistryLock::new(Vec::new());
 /// Names, which outlive their devices.
-static NAMES: IrqSafeSpinLock<Vec<(u32, &'static str)>> = IrqSafeSpinLock::new(Vec::new());
+static NAMES: SharedRegistryLock<Vec<(u32, &'static str)>> = SharedRegistryLock::new(Vec::new());
 
 fn name_of(index: u32) -> &'static str {
     let mut names = NAMES.lock();
     if let Some((_, name)) = names.iter().find(|(i, _)| *i == index) {
         return name;
     }
-    let name = Box::leak(format!("nbd{index}").into_boxed_str());
+    let name = narf_lib::shared_alloc::shared_static_str(&format!("nbd{index}"));
     names.push((index, name));
     name
 }
@@ -178,7 +178,7 @@ fn add(index: Option<u32>) -> Result<Arc<Device>, FsError> {
             .find(|&index| !taken(index))
             .ok_or(FsError::NoSpace)?,
     };
-    let device = Arc::new(Device {
+    let device = narf_lib::sync::shared_arc(Device {
         index,
         name: name_of(index),
         state: IrqSafeSpinLock::new(DeviceState {
@@ -209,7 +209,7 @@ pub struct Setup {
     pub server_flags: Option<u32>,
     /// Go when disconnected; disconnect when closed.
     pub client_flags: Option<(bool, bool)>,
-    pub sockets: Vec<Arc<dyn FileOps>>,
+    pub sockets: Vec<TcbArc<dyn FileOps>>,
     pub backend: Option<alloc::string::String>,
     pub pid: u32,
 }
@@ -226,7 +226,7 @@ impl core::fmt::Debug for Setup {
 
 /// `nbd_get_socket`: only a stream socket will do. It is ours from here on,
 /// even if the program that gave it ends.
-fn get_socket(config: &Config, file: &Arc<dyn FileOps>) -> Result<Arc<KeptSocket>, FsError> {
+fn get_socket(config: &Config, file: &TcbArc<dyn FileOps>) -> Result<Arc<KeptSocket>, FsError> {
     let socket = KeptSocket::new(file.clone());
     if socket.is_none() {
         config.say("Unsupported socket: should be TCP or UNIX.");
@@ -474,7 +474,7 @@ impl Device {
     fn connect_locked(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         setup: Setup,
     ) -> Result<(), FsError> {
         config.with(|st, _| st.bound = true);
@@ -496,7 +496,7 @@ impl Device {
     fn reconfigure_locked(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         setup: Setup,
     ) -> Result<(), FsError> {
         let (running, backend) = config.read(|st| (st.bound && st.pid != 0, st.backend.clone()));
@@ -531,7 +531,7 @@ impl Device {
     fn apply(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         setup: &Setup,
     ) -> Result<(), FsError> {
         // `nbd_genl_size_set`.
@@ -568,7 +568,7 @@ impl Device {
     fn set_size(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         bytes: u64,
         block_size: u64,
     ) -> Result<(), FsError> {
@@ -594,7 +594,7 @@ impl Device {
     }
 
     /// Publish the disk, or its new size.
-    fn show(self: &Arc<Self>, config: &Arc<Config>, disk: &mut Option<Arc<Disk>>) {
+    fn show(self: &Arc<Self>, config: &Arc<Config>, disk: &mut Option<TcbArc<Disk>>) {
         let (bytes, block_size) = config.read(|st| (st.bytes, st.block_size));
         match disk {
             Some(disk) if disk.block_size() == block_size => {
@@ -629,7 +629,7 @@ impl Device {
     fn start(
         self: &Arc<Self>,
         config: &Arc<Config>,
-        disk: &mut Option<Arc<Disk>>,
+        disk: &mut Option<TcbArc<Disk>>,
         pid: u32,
     ) -> Result<(), FsError> {
         let sessions = config.with(|st, after| {
@@ -660,8 +660,17 @@ impl Device {
     fn serve(self: &Arc<Self>, config: &Arc<Config>, session: Session) {
         self.state.lock().refs += 1;
         let session = Arc::new(session);
-        narf_scheduler::spawn(send(config.clone(), session.clone()));
-        narf_scheduler::spawn(receive(self.clone(), config.clone(), session));
+        // Memory may be free only once a request has gone out and its answer is in
+        // (`memalloc_noreclaim_save` in `__sock_xmit`).
+        let spared = narf_memory::context::AllocFlags::MEMALLOC;
+        narf_scheduler::spawn(narf_memory::context::scoped(
+            spared,
+            send(config.clone(), session.clone()),
+        ));
+        narf_scheduler::spawn(narf_memory::context::scoped(
+            spared,
+            receive(self.clone(), config.clone(), session),
+        ));
     }
 
     /// `nbd_disconnect`: tell the server.
@@ -700,7 +709,7 @@ impl Device {
 
     /// `nbd_bdev_reset`: the disk has no size any more, unless someone else is
     /// at it.
-    fn reset(&self, disk: &mut Option<Arc<Disk>>) {
+    fn reset(&self, disk: &mut Option<TcbArc<Disk>>) {
         if self.state.lock().opens > 1 {
             return;
         }

@@ -18,7 +18,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_aml::Value;
@@ -28,7 +27,8 @@ use narf_filesystem::uevent::UeventAction;
 use narf_init::InitResult;
 use narf_interrupts::dispatch::IrqStatus;
 use narf_interrupts::shared_intx::{SharedLine, Trigger};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::ioremap::{ioremap, MmioAttrs};
 use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 
@@ -44,10 +44,10 @@ struct Generation {
     /// Where the ID is mapped, for good.
     at: u64,
     id: [u8; SIZE],
-    node: Option<Arc<Kobject>>,
+    node: Option<TcbArc<Kobject>>,
 }
 
-static GENERATIONS: IrqSafeSpinLock<Vec<Generation>> = IrqSafeSpinLock::new(Vec::new());
+static GENERATIONS: SharedRegistryLock<Vec<Generation>> = SharedRegistryLock::new(Vec::new());
 
 impl Generation {
     /// # Safety
@@ -103,7 +103,7 @@ fn notify(path: &str, _value: u64) {
 const COMPATIBLE: &str = "microsoft,vmgenid";
 
 /// The interrupts of the device tree's nodes, held for good.
-static LINES: IrqSafeSpinLock<Vec<SharedLine>> = IrqSafeSpinLock::new(Vec::new());
+static LINES: SharedRegistryLock<Vec<SharedLine>> = SharedRegistryLock::new(Vec::new());
 
 /// Looks at every ID. A new one makes it allocate, so not in the interrupt.
 // Built-in domain scoping (#4011 S4): the changed-ID work declares
@@ -146,7 +146,7 @@ fn of_irq(blob: &[u8], path: &str) -> Option<(u32, bool)> {
 }
 
 /// The platform device of the node at `path` (`of_platform_device_create`).
-fn of_device(path: &str, base: u64) -> Arc<Kobject> {
+fn of_device(path: &str, base: u64) -> TcbArc<Kobject> {
     use narf_filesystem::sysfs::{
         get_or_create_child, get_root, kobject_add_uevent_attr, kobject_emit_uevent,
     };
@@ -190,19 +190,25 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let line = unsafe { SharedLine::get_spi(intid, trigger) }.map_err(|_| BadDevice)?;
     // SAFETY: the node says that these bytes are the device's; they are only
     // read. `devm_platform_get_and_ioremap_resource`.
-    let mapping =
-        unsafe { ioremap(base, SIZE as u64, MmioAttrs::Device) }.map_err(|_| BadDevice)?;
+    let claim = unsafe { narf_bus::claim_mmio(base, SIZE as u64, path) }.map_err(|_| BadDevice)?;
     // SAFETY: just mapped, and never unmapped.
-    let mut generation = unsafe { Generation::new(String::from(path), mapping.va()) };
+    let mut generation = unsafe { Generation::new(String::from(path), claim.region().virt) };
     csprng::add_uncredited(&generation.id);
     generation.node = Some(of_device(path, base));
     GENERATIONS.lock().push(generation);
-    if line.request_irq("vmgenid", 0, of_interrupt).is_err() {
+    let action = narf_interrupts::IrqAction {
+        name: "vmgenid",
+        cookie: 0,
+        handler: of_interrupt,
+        domain: narf_lib::id::DomainId::ACPI,
+    };
+    if line.request_irq(action).is_err() {
         GENERATIONS
             .lock()
             .retain(|generation| generation.path != path);
         return Err(BadDevice);
     }
+    claim.keep();
     LINES.lock().push(line);
     Ok(())
 }

@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+use narf_memory::migrate::{migrate_shared_private_page, shared_private_page, MigrateError};
+
 #[allow(unused_imports)]
 use super::*;
 
@@ -49,8 +51,8 @@ pub(crate) fn migrate_registry_shared_page(
 
 /// Give the registry's page `old` the fresh frame `new`, in every one of
 /// `spaces`, and free `old`. `Pinned` (`-EBUSY`) when someone else has the page
-/// too: a mapping in an address space outside `spaces`, which a fork's child
-/// is until its task exists, or a pin. `new` is freed on failure.
+/// too: a mapping in an address space outside `spaces`, a fault that is about
+/// to map it, or a pin. `new` is freed on failure.
 ///
 /// The caller holds [`narf_memory::with_shared_mapping_transaction`], under
 /// which every mapping reference changes.
@@ -62,6 +64,10 @@ pub(crate) fn move_registry_frame(
 ) -> Result<(), narf_memory::AddressSpaceError> {
     let old_phys = narf_memory::PhysAddr::new(old);
     let new_phys = new.start_address();
+    if !(vtable.begin_move)(old) {
+        narf_memory::free_frame(new);
+        return Err(narf_memory::AddressSpaceError::Pinned);
+    }
     // SAFETY: the caller's transaction covers the reference count and the
     // hand-over below, the registry owns `old`, `new` is this call's own fresh
     // frame, and the snapshot's references keep the roots live.
@@ -74,6 +80,7 @@ pub(crate) fn move_registry_frame(
         )
     };
     if let Err(error) = moved {
+        (vtable.end_move)(old);
         narf_memory::free_frame(new);
         return Err(error);
     }
@@ -198,6 +205,16 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
     let allowed = online_mems_allowed(current_task_id());
     // `vma_lookup`.
     let mapped = |va: u64| as_ref.range_any_mapped(VirtAddr::new(va & !0xFFF), 4096);
+    // Where the page is, also one of a private mapping that has no leaf: `fork` copies none
+    // here for a child, where Linux does (`copy_present_ptes`).
+    let frame_of = |va: u64| {
+        let leaf = mapped_phys(&as_ref, va).map(narf_memory::PhysAddr::new);
+        leaf.or_else(|| {
+            let (perms, phys) = as_ref.page_backing(VirtAddr::new(va & !0xFFF))?;
+            let private = !perms.contains(narf_memory::RegionPerms::SHARED);
+            (private && phys.raw() != 0).then_some(phys)
+        })
+    };
     let mut result = SyscallReturn::ok(0);
     // How many statuses there are to write.
     let mut done = count;
@@ -220,14 +237,53 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
                 (result, done) = (errno_ret(EACCES), i);
                 break;
             }
-            if vm_flags.refuses_gup() {
+            // A private page that others have too, after a fork or because KSM merged it.
+            let shared = shared_private_page(&as_ref, VirtAddr::new(va));
+            // The zero page belongs to nobody (`__add_folio_for_migration`).
+            let zero = shared.is_some_and(narf_memory::ksm::is_zero_page);
+            // Where it is not there already.
+            let shared = shared.filter(|phys| numa_node_for_phys(phys.raw()) != target as u32);
+            // For all of them. `None`: `migrate_pages` failed.
+            let move_shared = |phys| {
+                let at = VirtAddr::new(va);
+                match migrate_shared_private_page(&as_ref, at, phys, target as usize) {
+                    Ok(_) => Some(target),
+                    Err(MigrateError::Pinned) => Some(-EBUSY as i32),
+                    Err(_) => None,
+                }
+            };
+            if vm_flags.refuses_gup() || zero {
                 -EFAULT as i32
+            } else if shared.is_some() && !all {
+                -EACCES as i32
+            } else if let Some(phys) = shared {
+                let Some(status) = move_shared(phys) else {
+                    // This page and the rest.
+                    (result, done) = (SyscallReturn::ok((count - i) as u64), i);
+                    break;
+                };
+                status
             } else {
                 // SAFETY: the live current AS owns its root and backing list.
                 match unsafe { as_ref.migrate_page_to_node(VirtAddr::new(va), target as usize) } {
                     Ok(_) => target,
                     Err(narf_memory::AddressSpaceError::Unmapped) if mapped(va) => -ENOENT as i32,
                     Err(narf_memory::AddressSpaceError::Unmapped) => -EFAULT as i32,
+                    Err(narf_memory::AddressSpaceError::SharedMapping)
+                        if shared_private_page(&as_ref, VirtAddr::new(va)).is_some() =>
+                    {
+                        // A fork in another thread shares it since the look above.
+                        let phys = shared_private_page(&as_ref, VirtAddr::new(va)).filter(|_| all);
+                        match phys.map(move_shared) {
+                            None => -EACCES as i32,
+                            Some(Some(status)) => status,
+                            Some(None) => {
+                                // This page and the rest.
+                                (result, done) = (SyscallReturn::ok((count - i) as u64), i);
+                                break;
+                            }
+                        }
+                    }
                     Err(narf_memory::AddressSpaceError::SharedMapping) => {
                         // `__add_folio_for_migration`: where the page is comes
                         // first, then whether others map it (`-EACCES`).
@@ -266,9 +322,12 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         } else if !mapped(va) {
             -EFAULT as i32
         } else {
-            mapped_phys(&as_ref, va)
-                .map(|phys| numa_node_for_phys(phys) as i32)
-                .unwrap_or(-ENOENT as i32)
+            match frame_of(va) {
+                // `do_pages_stat_array` has the same answer as `__add_folio_for_migration`.
+                Some(phys) if narf_memory::ksm::is_zero_page(phys) => -EFAULT as i32,
+                Some(phys) => numa_node_for_phys(phys.raw()) as i32,
+                None => -ENOENT as i32,
+            }
         };
         statuses[i * 4..i * 4 + 4].copy_from_slice(&status.to_ne_bytes());
     }

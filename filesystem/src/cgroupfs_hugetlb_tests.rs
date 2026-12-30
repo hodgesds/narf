@@ -10,24 +10,27 @@
 //! Charging tests grow the 2 MiB pool by two pages and restore it; with no
 //! free 2 MiB buddy block they skip, as the memory crate's hugetlb smokes do.
 
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::hugepage::{alloc_hugepage_2m, charge_hugetlb_cgroup, free_hugepage, HugeSize};
 use narf_memory::hugetlb::{hstate_stats, memory_nodes, set_max_huge_pages};
 
-use super::{attach_pid, poll_once, read_attr, root_dir, write_attr};
+use super::{attach_pid, poll_once, read_attr, root_dir, task_exited, write_attr};
 use crate::cgroupfs::hugetlb::HugetlbController;
-use crate::cgroupfs::{register_controller, task_exited};
+use crate::cgroupfs::register_controller;
 use crate::DirOps;
 
 const PAGE: u64 = 2 * 1024 * 1024;
 
 /// Enable `hugetlb` on the root, run `f` on a fresh root child, then remove
 /// the child and disable the controller again.
-fn with_hugetlb_child(child: &str, f: impl FnOnce(&Arc<dyn DirOps>) -> TestResult) -> TestResult {
-    register_controller(Arc::new(HugetlbController));
+fn with_hugetlb_child(
+    child: &str,
+    f: impl FnOnce(&TcbArc<dyn DirOps>) -> TestResult,
+) -> TestResult {
+    register_controller(TcbArc::new(HugetlbController));
     let root = root_dir();
     if write_attr(&root, "cgroup.subtree_control", b"+hugetlb").is_err() {
         return TestResult::Fail("could not enable hugetlb on the root");
@@ -157,7 +160,17 @@ fn smoke_cgroup_hugetlb_charge_limit_and_uncharge() -> TestResult {
             let current = read_attr(cg, "hugetlb.2MB.current");
             let rsvd = read_attr(cg, "hugetlb.2MB.rsvd.current");
             let numa = read_attr(cg, "hugetlb.2MB.numa_stat").unwrap_or_default();
+            let watched =
+                ["hugetlb.2MB.events", "hugetlb.2MB.events.local"].map(|file| cg.lookup(file));
+            let told = || {
+                watched.each_ref().map(|file| {
+                    let file = file.as_ref();
+                    file.is_some_and(|file| file.poll_readiness() & crate::POLL_PRI != 0)
+                })
+            };
+            let before = told();
             let refused = !charge_hugetlb_cgroup(&[second]);
+            let told = [before, told()];
             let events = read_attr(cg, "hugetlb.2MB.events");
             let local = read_attr(cg, "hugetlb.2MB.events.local");
             let busy = write_attr(cg, "hugetlb.2MB.max", b"0").is_err();
@@ -179,6 +192,9 @@ fn smoke_cgroup_hugetlb_charge_limit_and_uncharge() -> TestResult {
             }
             if events.as_deref() != Some("max 1\n") || local.as_deref() != Some("max 1\n") {
                 return TestResult::Fail("the refused charge was not one max event");
+            }
+            if told != [[false; 2], [true; 2]] {
+                return TestResult::Fail("the watchers of the event files were not told");
             }
             if !busy {
                 return TestResult::Fail("a max below current usage was accepted");
@@ -210,7 +226,7 @@ fn smoke_cgroup_hugetlb_rsvd_and_parent_limit() -> TestResult {
             Some(Ok(c)) => c,
             _ => return TestResult::Fail("mkdir leaf failed"),
         };
-        let cleanup = |parent: &Arc<dyn DirOps>| {
+        let cleanup = |parent: &TcbArc<dyn DirOps>| {
             task_exited(pid);
             let _ = poll_once(parent.rmdir("leaf"));
             let _ = write_attr(parent, "cgroup.subtree_control", b"-hugetlb");

@@ -20,7 +20,8 @@
 //! registry, a monotonic id allocator, and an exit-observer
 //! reaper hooked into `narf-userspace`.
 //!
-//! Today's per-handle limit is 256 frames (1 MiB). Audio playback
+//! Today's limit of such a handle is 256 frames (1 MiB). A System V segment, whose
+//! pages come when they are touched, is as long as a file can be. Audio playback
 //! buffers (~64-128 KiB), small blit sources (icons, glyph
 //! atlases), and ring-shaped command queues all fit comfortably.
 //! Larger consumers (full-screen blit, gpu command buffers) lift
@@ -35,12 +36,15 @@ extern crate alloc;
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     vec::Vec,
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_capabilities::{Cap, CapKind, CapType, Read, Write};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::commit::SharedCommit;
+use narf_memory::shmem_object::ShmemObject;
 use narf_memory::PhysAddr;
 
 /// Cap-typed authority over a shmem region. `Read` = mappable
@@ -63,15 +67,23 @@ pub enum ShmemError {
 
 const PAGE: u64 = 4096;
 const MAX_PAGES_PER_HANDLE: usize = 256; // 1 MiB
+/// `MAX_LFS_FILESIZE`: the longest System V segment.
+const MAX_SEGMENT_LEN: u64 = i64::MAX as u64;
 
 /// One live shared-memory region.
 pub struct Entry {
     pub handle: u64,
     pub pid: u64,
-    pub frames: Vec<u64>, // phys addrs, page-sized
+    /// Phys addrs, page-sized. None with `object`.
+    pub frames: Vec<u64>,
     /// Number of live user mappings for each backing frame.
     pub refs: Vec<u32>,
     pub len: u64,
+    /// What has the pages of a System V segment, which come at their first touch and go to
+    /// swap.
+    pub object: Option<Arc<ShmemObject>>,
+    /// Where each page of `object` was when it was last mapped.
+    pub touched: BTreeMap<usize, u64>,
     /// User whose RLIMIT_MEMLOCK accounting owns this SHM_LOCK charge.
     pub locked_user: Option<(u64, u32)>,
     /// IPC_RMID/process exit has removed the public handle. Existing
@@ -103,6 +115,83 @@ struct Registry {
     owners: BTreeMap<u64, BTreeSet<u64>>,
     locked_bytes: BTreeMap<(u64, u32), u64>,
     live: usize,
+}
+
+impl Registry {
+    /// The region that has the page at `phys`, and the page's number in it.
+    fn page_at(&self, phys: u64) -> Option<(&Entry, usize)> {
+        let &(handle, page) = self.frames.get(&phys)?;
+        let entry = self.entries.get(&handle)?;
+        let there = (entry.object.as_ref())
+            .is_none_or(|object| object.has(page as u64, PhysAddr::new(phys)));
+        there.then_some((&**entry, page))
+    }
+
+    /// The region and the number of the page at `phys`, if `Entry::refs` counts its mappings.
+    fn counted_page(&self, phys: u64) -> Option<(u64, usize)> {
+        let (entry, page) = self.page_at(phys)?;
+        entry.object.is_none().then_some((entry.handle, page))
+    }
+
+    /// Page `page` of the region `handle` lies in `phys` from now on. A row there of an
+    /// object's page that has gone to swap since is out of date.
+    fn index(&mut self, phys: u64, handle: u64, page: usize) {
+        let before = self.frames.insert(phys, (handle, page));
+        let stale = before.is_none_or(|(other, _)| {
+            (self.entries.get(&other)).is_none_or(|entry| entry.object.is_some())
+        });
+        assert!(stale, "shmem frame already indexed");
+    }
+
+    /// Forget where page `page` of the region `handle` was.
+    fn unindex(&mut self, phys: u64, handle: u64, page: usize) {
+        if self.frames.get(&phys) == Some(&(handle, page)) {
+            self.frames.remove(&phys);
+        }
+    }
+}
+
+/// What is left of a region that has ended, to be freed after the registry lock.
+#[derive(Default)]
+struct Reclaim {
+    frames: Vec<u64>,
+    segments: Vec<Segment>,
+}
+
+/// A System V segment that is no longer in the registry.
+struct Segment {
+    handle: u64,
+    object: Arc<ShmemObject>,
+    touched: BTreeMap<usize, u64>,
+}
+
+impl Segment {
+    /// Forget where its pages were, a part at a time, as there is no telling how many they
+    /// are, and then let go of them. A row that is still there meanwhile names no region.
+    fn free(self) {
+        const ROWS: usize = 256;
+        let mut rows = self.touched.into_iter();
+        while rows.len() != 0 {
+            with_registry(|registry| {
+                for (page, phys) in rows.by_ref().take(ROWS) {
+                    registry.unindex(phys, self.handle, page);
+                }
+            });
+        }
+        drop(self.object);
+    }
+}
+
+impl Reclaim {
+    fn free(self) {
+        free_phys_frames(self.frames);
+        self.segments.into_iter().for_each(Segment::free);
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.frames.extend(other.frames);
+        self.segments.extend(other.segments);
+    }
 }
 
 static REGISTRY: IrqSafeSpinLock<Option<Registry>> = IrqSafeSpinLock::new(None);
@@ -162,9 +251,6 @@ fn allocate_zeroed_frames(len: u64, inode: u64) -> Result<(u64, Vec<u64>), Shmem
         .try_reserve_exact(pages)
         .map_err(|_| ShmemError::OutOfMemory)?;
     for index in 0..pages as u64 {
-        // LINUX-GAP: Linux makes a page at its first touch, where an `mbind`
-        // after `shmat` still places it. All are made here, so only the
-        // creator's own policy and cpuset do.
         let position = inode.wrapping_add(index);
         // Charged like the shmem page it is; its final free returns that. With
         // memory short, or the creator's nodes or memory cgroup full, wait for room
@@ -200,15 +286,53 @@ pub fn create(pid: u64, len: u64) -> Result<u64, ShmemError> {
         frames,
         refs: alloc::vec![0; pages],
         len: len_pg,
+        object: None,
+        touched: BTreeMap::new(),
         locked_user: None,
         removed: false,
     });
+    publish(entry);
+    Ok(handle)
+}
+
+/// The backing of a System V segment of `len` bytes (`newseg`), whose pages come at their
+/// first touch. Its owner has it in `vm_committed_as`, or with `by_page` (`VM_NORESERVE`)
+/// each page counts there from when the segment gets it. 0 if it cannot be that long.
+fn vt_create_segment(len: u64, by_page: bool) -> u64 {
+    if len == 0 || len > MAX_SEGMENT_LEN {
+        return 0;
+    }
+    let pages = len.div_ceil(PAGE);
+    let commit = if by_page {
+        SharedCommit::by_page()
+    } else {
+        match SharedCommit::of_size(0, None) {
+            Ok(commit) => commit,
+            Err(_) => return 0,
+        }
+    };
+    let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    let object = ShmemObject::new(pages, commit).at_position(handle);
+    publish(Box::new(Entry {
+        handle,
+        pid: 0,
+        frames: Vec::new(),
+        refs: Vec::new(),
+        len: pages * PAGE,
+        object: Some(Arc::new(object)),
+        touched: BTreeMap::new(),
+        locked_user: None,
+        removed: false,
+    }));
+    handle
+}
+
+/// Put a new region into the registry.
+fn publish(entry: Box<Entry>) {
+    let (handle, pid) = (entry.handle, entry.pid);
     with_registry(|registry| {
         for (page, phys) in entry.frames.iter().copied().enumerate() {
-            assert!(
-                registry.frames.insert(phys, (handle, page)).is_none(),
-                "shmem frame already indexed"
-            );
+            registry.index(phys, handle, page);
         }
         registry.owners.entry(pid).or_default().insert(handle);
         registry.live = registry.live.checked_add(1).expect("shmem live overflow");
@@ -217,7 +341,67 @@ pub fn create(pid: u64, len: u64) -> Result<u64, ShmemError> {
             "duplicate shmem handle"
         );
     });
-    Ok(handle)
+}
+
+fn object_of(handle: u64) -> Option<Arc<ShmemObject>> {
+    let registry = REGISTRY.lock();
+    registry.as_ref()?.entries.get(&handle)?.object.clone()
+}
+
+/// The page at `offset` of the segment `handle`, with a reference for the mapping that
+/// faults there (`shm_fault`).
+fn vt_fault(handle: u64, offset: u64) -> Result<u64, narf_memory::shmem::ShmemError> {
+    let object = object_of(handle).ok_or(narf_memory::shmem::ShmemError::PastEnd)?;
+    let page = offset / PAGE;
+    let phys = object.map(page)?.raw();
+    with_registry(|registry| {
+        let page = page as usize;
+        let Some(entry) = registry.entries.get_mut(&handle) else {
+            return;
+        };
+        let before = entry.touched.insert(page, phys);
+        if let Some(before) = before.filter(|before| *before != phys) {
+            registry.unindex(before, handle, page);
+        }
+        registry.index(phys, handle, page);
+    });
+    Ok(phys)
+}
+
+/// How many of the pages `[first, end)` of the segment `handle` are in memory, and how many
+/// in swap (`shm_add_rss_swap`).
+fn vt_usage(handle: u64, first: u64, end: u64) -> (u64, u64) {
+    object_of(handle).map_or((0, 0), |object| object.usage(first, end))
+}
+
+/// `shm_set_policy` and `shm_get_policy`: the policies are the segment's, for all who attach it.
+fn vt_policy(handle: u64, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
+    let object = object_of(handle);
+    if let Some(object) = &object {
+        f(object.policy());
+    }
+    object.is_some()
+}
+
+/// The page at `phys` is to move to another frame ([`vt_replace_frame`]). From now on nobody
+/// new maps it, until then or [`vt_end_move`]. `false` if it is on its way to swap.
+fn vt_begin_move(phys: u64) -> bool {
+    let page = with_registry(|registry| {
+        let (entry, page) = registry.page_at(phys)?;
+        Some((entry.object.clone()?, page as u64))
+    });
+    page.is_none_or(|(object, page)| object.begin_move(page, PhysAddr::new(phys)))
+}
+
+/// It stays where it is.
+fn vt_end_move(phys: u64) {
+    let page = with_registry(|registry| {
+        let (entry, page) = registry.page_at(phys)?;
+        Some((entry.object.clone()?, page as u64))
+    });
+    if let Some((object, page)) = page {
+        object.end_move(page, PhysAddr::new(phys), None);
+    }
 }
 
 /// Allocate an unnamed anonymous shared object and return its page snapshot.
@@ -276,7 +460,7 @@ impl Drop for Pinned {
             }
             Some(reap_removed_entry(registry, self.handle))
         });
-        free_phys_frames(reclaim.unwrap_or_default());
+        reclaim.unwrap_or_default().free();
     }
 }
 
@@ -287,7 +471,7 @@ pub fn pin(handle: u64, pid: u64) -> Option<Pinned> {
         let entry = registry
             .entries
             .get_mut(&handle)
-            .filter(|e| !e.removed && e.pid == pid)?;
+            .filter(|e| !e.removed && e.pid == pid && e.object.is_none())?;
         for refs in &mut entry.refs {
             *refs = refs
                 .checked_add(1)
@@ -328,13 +512,19 @@ impl Drop for SharedPage {
     }
 }
 
+/// The region `handle`, if its pages stay where they are.
+fn fixed_region(registry: &Registry, handle: u64) -> Option<&Entry> {
+    let entry = registry.entries.get(&handle)?;
+    (!entry.removed && entry.object.is_none()).then_some(&**entry)
+}
+
 /// Phys addr at `byte_offset` into the region. Used by kernel-
 /// side consumers (audio submit, fb blit) to translate a
 /// (handle, offset) pair into a phys for DMA. Returns `None` on
 /// bad handle or out-of-range offset.
 pub fn phys_at(handle: u64, byte_offset: u64) -> Option<u64> {
     let g = REGISTRY.lock();
-    let e = g.as_ref()?.entries.get(&handle).filter(|e| !e.removed)?;
+    let e = fixed_region(g.as_ref()?, handle)?;
     if byte_offset >= e.len {
         return None;
     }
@@ -366,7 +556,7 @@ pub struct SgEntry {
 /// - `(frame1, 7000 - 3996 = 3004)`
 pub fn sg_iter(handle: u64, byte_offset: u64, byte_len: u64) -> Option<SgIter> {
     let g = REGISTRY.lock();
-    let e = g.as_ref()?.entries.get(&handle).filter(|e| !e.removed)?;
+    let e = fixed_region(g.as_ref()?, handle)?;
     let end = byte_offset.checked_add(byte_len)?;
     if end > e.len {
         return None;
@@ -410,9 +600,20 @@ impl Iterator for SgIter {
 /// Snapshot of the per-page phys list, for the syscall handler
 /// that installs the user-VA mapping.
 pub fn frames_of(handle: u64) -> Option<Vec<PhysAddr>> {
-    let g = REGISTRY.lock();
-    let e = g.as_ref()?.entries.get(&handle).filter(|e| !e.removed)?;
-    Some(e.frames.iter().copied().map(PhysAddr::new).collect())
+    let mut pages = Vec::new();
+    // Room for as many pages as the region has, made with the lock free.
+    let g = narf_lib::sync::lock_with_room(
+        || REGISTRY.lock(),
+        &mut pages,
+        |registry| {
+            let entry = registry.as_ref().and_then(|r| fixed_region(r, handle));
+            entry.map_or(0, |e| e.frames.len())
+        },
+    );
+    let e = fixed_region(g.as_ref()?, handle)?;
+    pages.extend(e.frames.iter().copied().map(PhysAddr::new));
+    drop(g);
+    Some(pages)
 }
 
 /// Total length (page-rounded) of the region.
@@ -443,10 +644,10 @@ fn free_phys_frames(frames: Vec<u64>) {
     }
 }
 
-/// Reclaim unreferenced pages of a removed entry. Returns frames that must be
+/// Reclaim unreferenced pages of a removed entry. Returns what must be
 /// freed after the registry lock is released.
-fn reap_removed_entry(registry: &mut Registry, handle: u64) -> Vec<u64> {
-    let mut reclaim = Vec::new();
+fn reap_removed_entry(registry: &mut Registry, handle: u64) -> Reclaim {
+    let mut reclaim = Reclaim::default();
     let fully_reaped = {
         let Some(entry) = registry.entries.get_mut(&handle) else {
             return reclaim;
@@ -454,14 +655,26 @@ fn reap_removed_entry(registry: &mut Registry, handle: u64) -> Vec<u64> {
         if !entry.removed {
             return reclaim;
         }
-        for page in 0..entry.frames.len() {
-            if entry.frames[page] != 0 && entry.refs[page] == 0 {
-                reclaim.push(core::mem::take(&mut entry.frames[page]));
+        if let Some(object) = entry.object.take() {
+            // It has the pages itself, and each mapping has a reference to its own.
+            reclaim.segments.push(Segment {
+                handle,
+                object,
+                touched: core::mem::take(&mut entry.touched),
+            });
+            true
+        } else {
+            for page in 0..entry.frames.len() {
+                if entry.frames[page] != 0 && entry.refs[page] == 0 {
+                    reclaim
+                        .frames
+                        .push(core::mem::take(&mut entry.frames[page]));
+                }
             }
+            entry.frames.iter().all(|phys| *phys == 0)
         }
-        entry.frames.iter().all(|phys| *phys == 0)
     };
-    for phys in &reclaim {
+    for phys in &reclaim.frames {
         let removed = registry.frames.remove(phys);
         debug_assert!(removed.is_some(), "reclaimed shmem frame was not indexed");
     }
@@ -505,7 +718,7 @@ pub fn destroy(handle: u64) -> bool {
     let Some(reclaim) = reclaim else {
         return false;
     };
-    free_phys_frames(reclaim);
+    reclaim.free();
     true
 }
 
@@ -515,7 +728,7 @@ pub fn destroy_all_for_pid(pid: u64) -> u32 {
     let (removed, reclaim) = with_registry(|registry| {
         let handles = registry.owners.remove(&pid).unwrap_or_default();
         let removed = u32::try_from(handles.len()).unwrap_or(u32::MAX);
-        let mut reclaim = Vec::new();
+        let mut reclaim = Reclaim::default();
         for handle in handles {
             let entry = registry
                 .entries
@@ -528,7 +741,7 @@ pub fn destroy_all_for_pid(pid: u64) -> u32 {
         }
         (removed, reclaim)
     });
-    free_phys_frames(reclaim);
+    reclaim.free();
     removed
 }
 
@@ -539,18 +752,19 @@ pub fn count() -> usize {
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let mut frames: Vec<u64> = {
-        let mut registry = REGISTRY.lock();
-        core::mem::take(&mut *registry)
-            .unwrap_or_default()
-            .entries
-            .into_iter()
-            .flat_map(|(_, entry)| entry.frames)
-            .filter(|phys| *phys != 0)
-            .collect()
-    };
+    // What is in it is dropped after the lock.
+    let registry = core::mem::take(&mut *REGISTRY.lock());
+    let mut frames: Vec<u64> = registry
+        .unwrap_or_default()
+        .entries
+        .into_values()
+        .filter(|entry| entry.object.is_none())
+        .flat_map(|entry| entry.frames)
+        .filter(|phys| *phys != 0)
+        .collect();
     for shard in &ANONYMOUS_PAGES {
-        if let Some(refs) = core::mem::take(&mut *shard.refs.lock()) {
+        let refs = core::mem::take(&mut *shard.refs.lock());
+        if let Some(refs) = refs {
             frames.extend(refs.into_keys());
         }
     }
@@ -568,6 +782,12 @@ pub fn syscall_vtable() -> &'static narf_userspace::handlers::ShmemSyscallVtable
     static V: ShmemSyscallVtable = ShmemSyscallVtable {
         create: vt_create,
         create_anonymous: vt_create_anonymous,
+        create_segment: vt_create_segment,
+        fault: vt_fault,
+        usage: vt_usage,
+        policy: vt_policy,
+        begin_move: vt_begin_move,
+        end_move: vt_end_move,
         max_len: vt_max_len,
         len_of: vt_len_of,
         frames: vt_frames,
@@ -587,7 +807,7 @@ pub fn syscall_vtable() -> &'static narf_userspace::handlers::ShmemSyscallVtable
 }
 
 fn vt_max_len() -> u64 {
-    MAX_PAGES_PER_HANDLE as u64 * PAGE
+    MAX_SEGMENT_LEN
 }
 
 fn vt_retain_frame(phys: u64) -> bool {
@@ -601,7 +821,7 @@ fn vt_retain_frame(phys: u64) -> bool {
         }
     }
     with_registry(|registry| {
-        let Some(&(handle, page)) = registry.frames.get(&phys) else {
+        let Some((handle, page)) = registry.counted_page(phys) else {
             return false;
         };
         let entry = registry
@@ -638,8 +858,8 @@ fn vt_release_frame(phys: u64) -> bool {
     }
 
     let (owned, reclaim) = with_registry(|registry| {
-        let Some(&(handle, page)) = registry.frames.get(&phys) else {
-            return (false, Vec::new());
+        let Some((handle, page)) = registry.counted_page(phys) else {
+            return (false, Reclaim::default());
         };
         let entry = registry
             .entries
@@ -649,15 +869,15 @@ fn vt_release_frame(phys: u64) -> bool {
         entry.refs[page] -= 1;
         (true, reap_removed_entry(registry, handle))
     });
-    free_phys_frames(reclaim);
+    reclaim.free();
     owned
 }
 
 fn vt_frame_position(phys: u64) -> Option<u64> {
     let registry = REGISTRY.lock();
-    let &(handle, page) = registry.as_ref()?.frames.get(&phys)?;
+    let (entry, page) = registry.as_ref()?.page_at(phys)?;
     // As in `allocate_zeroed_frames`.
-    Some(handle.wrapping_add(page as u64))
+    Some(entry.handle.wrapping_add(page as u64))
 }
 
 fn vt_owns_frame(phys: u64) -> bool {
@@ -672,7 +892,7 @@ fn vt_owns_frame(phys: u64) -> bool {
     REGISTRY
         .lock()
         .as_ref()
-        .is_some_and(|registry| registry.frames.contains_key(&phys))
+        .is_some_and(|registry| registry.page_at(phys).is_some())
 }
 
 fn vt_frame_refs(phys: u64) -> usize {
@@ -688,8 +908,13 @@ fn vt_frame_refs(phys: u64) -> usize {
         .lock()
         .as_ref()
         .and_then(|registry| {
-            let &(handle, page) = registry.frames.get(&phys)?;
-            registry.entries.get(&handle)?.refs.get(page).copied()
+            let (entry, page) = registry.page_at(phys)?;
+            if entry.object.is_some() {
+                // Without the segment's own.
+                let all = narf_memory::frame::cow::count(PhysAddr::new(phys));
+                return Some(all.saturating_sub(1));
+            }
+            entry.refs.get(page).copied()
         })
         .map_or(0, |refs| refs as usize)
 }
@@ -706,11 +931,8 @@ fn vt_frame_locked(phys: u64) -> bool {
     REGISTRY
         .lock()
         .as_ref()
-        .and_then(|registry| {
-            let (handle, _) = registry.frames.get(&phys)?;
-            registry.entries.get(handle)
-        })
-        .is_some_and(|entry| entry.locked_user.is_some())
+        .and_then(|registry| registry.page_at(phys))
+        .is_some_and(|(entry, _)| entry.locked_user.is_some())
 }
 
 fn vt_lock(
@@ -743,11 +965,17 @@ fn vt_lock(
             .locked_bytes
             .insert(user, charged.saturating_add(len));
         Ok(())
-    })
+    })?;
+    // `mapping_set_unevictable`.
+    if let Some(object) = object_of(handle) {
+        object.keep_in_memory(true);
+    }
+    Ok(())
 }
 
 fn vt_unlock(handle: u64) -> bool {
-    with_registry(|registry| {
+    let mut look_at = None;
+    let unlocked = with_registry(|registry| {
         let Some(entry) = registry.entries.get_mut(&handle).filter(|e| !e.removed) else {
             return false;
         };
@@ -755,6 +983,12 @@ fn vt_unlock(handle: u64) -> bool {
         let Some(user) = entry.locked_user.take() else {
             return true;
         };
+        // `shmem_unlock_mapping` looks at every page that is in memory.
+        look_at = entry.object.clone();
+        narf_memory::vmstat::count_event(
+            narf_memory::vmstat::VmEvent::UnevictablePgscanned,
+            entry.frames.len() as u64,
+        );
         let charge = registry
             .locked_bytes
             .get_mut(&user)
@@ -766,7 +1000,15 @@ fn vt_unlock(handle: u64) -> bool {
             registry.locked_bytes.remove(&user);
         }
         true
-    })
+    });
+    if let Some(object) = look_at {
+        object.keep_in_memory(false);
+        narf_memory::vmstat::count_event(
+            narf_memory::vmstat::VmEvent::UnevictablePgscanned,
+            object.usage(0, u64::MAX).0,
+        );
+    }
+    unlocked
 }
 
 fn vt_replace_frame(old_phys: u64, new_phys: u64) -> bool {
@@ -789,7 +1031,7 @@ fn vt_replace_frame(old_phys: u64, new_phys: u64) -> bool {
             .as_ref()
             .is_some_and(|refs| refs.contains_key(&old_phys))
         {
-            let mut new_guard = ANONYMOUS_PAGES[new_shard].refs.lock();
+            let mut new_guard = ANONYMOUS_PAGES[new_shard].refs.lock_nested(1);
             let count = old_guard
                 .as_mut()
                 .and_then(|refs| refs.remove(&old_phys))
@@ -805,7 +1047,7 @@ fn vt_replace_frame(old_phys: u64, new_phys: u64) -> bool {
         }
     } else {
         let mut new_guard = ANONYMOUS_PAGES[new_shard].refs.lock();
-        let mut old_guard = ANONYMOUS_PAGES[old_shard].refs.lock();
+        let mut old_guard = ANONYMOUS_PAGES[old_shard].refs.lock_nested(1);
         if let Some(count) = old_guard.as_mut().and_then(|refs| refs.remove(&old_phys)) {
             assert!(
                 new_guard
@@ -822,19 +1064,26 @@ fn vt_replace_frame(old_phys: u64, new_phys: u64) -> bool {
         let Some((handle, page)) = registry.frames.remove(&old_phys) else {
             return false;
         };
-        let slot = registry
+        let entry = registry
             .entries
             .get_mut(&handle)
-            .expect("shmem frame index named a missing entry")
-            .frames
-            .get_mut(page)
-            .expect("shmem frame index named a missing page");
-        debug_assert_eq!(*slot, old_phys);
-        *slot = new_phys;
-        assert!(
-            registry.frames.insert(new_phys, (handle, page)).is_none(),
-            "replacement shmem frame already indexed"
-        );
+            .expect("shmem frame index named a missing entry");
+        let object = entry.object.clone();
+        if object.is_some() {
+            entry.touched.insert(page, new_phys);
+        } else {
+            let slot = entry
+                .frames
+                .get_mut(page)
+                .expect("shmem frame index named a missing page");
+            debug_assert_eq!(*slot, old_phys);
+            *slot = new_phys;
+        }
+        registry.index(new_phys, handle, page);
+        if let Some(object) = object {
+            let (old, new) = (PhysAddr::new(old_phys), PhysAddr::new(new_phys));
+            object.end_move(page as u64, old, Some(new));
+        }
         true
     })
 }

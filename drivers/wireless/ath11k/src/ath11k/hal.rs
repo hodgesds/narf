@@ -47,11 +47,9 @@
 
 extern crate alloc;
 
-use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use crate::ath11k::platform::dma::DmaBuffer;
 use crate::ath11k::platform::dma::DomainId;
+use alloc::vec::Vec;
 
 use super::ce::CeAttr;
 use super::dp;
@@ -1180,29 +1178,7 @@ impl DmaMem {
     }
 }
 
-/// `dma_rmb()`.
-pub fn dma_rmb() {
-    dma_mb();
-}
-
-/// `dma_wmb()`.
-pub fn dma_wmb() {
-    dma_mb();
-}
-
-/// `mb()` / `dma_mb()`.
-pub fn dma_mb() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: the PCI device is an outer-shareable observer. No memory is
-    // accessed by this instruction; compiler fences bracket the intrinsic.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
-}
+pub use narf_driver_macros::barrier::{dma_mb, dma_rmb, dma_wmb};
 
 // ── SRNG state ────────────────────────────────────────────────────
 

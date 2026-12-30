@@ -182,11 +182,11 @@ fn inside(keys: &Keys, segment: &[u8], innermost: bool) -> Option<Keys> {
     found
 }
 
-/// The hash, 31 bits, of a flow which has the keys `own`. Of a packet that came
-/// in, or that an ICMP error from here is about, more counts than what it is
-/// routed by, so `packet` is that.
-pub(crate) fn hash(own: &Keys, packet: Option<&[u8]>) -> u32 {
-    hash_by(sysctl::hash_policy(own.v6), own, packet)
+/// The hash, 31 bits, of a flow of namespace `net_ns_id` which has the keys `own`. Of
+/// a packet that came in, or that an ICMP error from here is about, more counts than
+/// what it is routed by, so `packet` is that.
+pub(crate) fn hash(net_ns_id: u64, own: &Keys, packet: Option<&[u8]>) -> u32 {
+    hash_by(sysctl::hash_policy(net_ns_id, own.v6), own, packet)
 }
 
 /// [`hash`] with this `fib_multipath_hash_policy` and
@@ -225,8 +225,8 @@ fn layer3(keys: Keys, segment: &[u8]) -> u32 {
 
 /// Whether the ports of a flow may count, so that a route has to be looked up
 /// again once they are known.
-pub(crate) fn ports_count(v6: bool) -> bool {
-    sysctl::hash_policy(v6).0 != 0
+pub(crate) fn ports_count(net_ns_id: u64, v6: bool) -> bool {
+    sysctl::hash_policy(net_ns_id, v6).0 != 0
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

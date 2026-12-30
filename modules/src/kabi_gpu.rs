@@ -217,7 +217,8 @@ pub(crate) fn register(
         retire_token(owner, token);
         return Err(ENODEV);
     }
-    if let Some(host) = *HOST.lock() {
+    let host = *HOST.lock();
+    if let Some(host) = host {
         let status = (host.bind)(owner, token, io);
         if status != 0 {
             retire_token(owner, token);
@@ -373,7 +374,8 @@ pub(crate) fn retire_token(owner: u64, token: u64) {
             .map(|index| bindings.swap_remove(index))
     };
     if let Some(binding) = retired {
-        if let Some(host) = *HOST.lock() {
+        let host = *HOST.lock();
+        if let Some(host) = host {
             if binding.scanout.is_some() {
                 let _ = (host.scanout_unpublish)(owner, token, binding.generation);
             }

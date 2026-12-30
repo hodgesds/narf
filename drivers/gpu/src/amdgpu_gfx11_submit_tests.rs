@@ -10,9 +10,11 @@
 
 use super::*;
 use crate::amdgpu_gart::tests as gart;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// A test layout with distinctive bases, so a wrong window shows up as a
 /// wrong dword rather than a right-looking one. The HDP values are test
@@ -825,7 +827,7 @@ kernel_test_in!(
 );
 
 fn gfx11_preamble_install_emits_csb_and_secondary() -> TestResult {
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let submitter = Navi31Submitter::new(0x9d31_0801, config(Gfx11Die::Navi31), backend.clone());
     if submitter.preamble_installed() {
         return TestResult::Fail("the preamble must start uninstalled");
@@ -851,7 +853,7 @@ fn gfx11_preamble_install_emits_csb_and_secondary() -> TestResult {
         return TestResult::Fail("the second gfx ring must get only CLEAR_STATE");
     }
     // One gfx ring: no secondary emission.
-    let backend1 = Arc::new(FixtureBackend::new());
+    let backend1 = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let one = Navi31Submitter::new(0x9d31_0802, config(Gfx11Die::Navi31), backend1.clone());
     if one.install_preamble(1).is_err() || backend1.emitted_count(Ring::GfxSecondary) != 0 {
         return TestResult::Fail("one gfx ring must not emit a secondary CLEAR_STATE");
@@ -859,7 +861,7 @@ fn gfx11_preamble_install_emits_csb_and_secondary() -> TestResult {
     // A GC window-1 base outside the context aperture fails closed.
     let mut bad = config(Gfx11Die::Navi31);
     bad.layout.gc_base_1 = 0;
-    let backend2 = Arc::new(FixtureBackend::new());
+    let backend2 = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let bad_submitter = Navi31Submitter::new(0x9d31_0803, bad, backend2.clone());
     if bad_submitter.install_preamble(1).is_ok() || bad_submitter.preamble_installed() {
         return TestResult::Fail("a bad GC window-1 base must fail closed");
@@ -872,7 +874,7 @@ kernel_test_in!(
 );
 
 fn gfx11_submitter_registers_and_answers_ring_for() -> TestResult {
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let card = 0x9d31_0804;
     let submitter = Navi31Submitter::register(card, config(Gfx11Die::Navi31), backend.clone());
     if crate::amdgpu_cs::submitter(card).is_none() {
@@ -915,12 +917,12 @@ kernel_test_in!(
 fn gfx11_submit_end_to_end_on_fixture_backend() -> TestResult {
     const CARD: u32 = 0x9d31_0805;
     const VA: u64 = 0xffff_8001_0007_0000;
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let mut cfg = config(Gfx11Die::Navi31);
     cfg.gc = Some(navi31_gc());
     let submitter = Navi31Submitter::register(CARD, cfg, backend.clone());
     let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
-    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let health = TcbArc::new(Health::default());
     use crate::amdgpu_cs::Submitter as _;
     // No preamble yet: refused before any ring access.
     let sub = gfx_submission(7, VA);
@@ -1050,10 +1052,10 @@ kernel_test_in!(
 fn gfx11_submit_refuses_dma_and_unmapped_vm() -> TestResult {
     const CARD: u32 = 0x9d31_0806;
     const VA: u64 = 0xffff_8001_0007_0000;
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let submitter = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
     let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
-    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let health = TcbArc::new(Health::default());
     use crate::amdgpu_cs::Submitter as _;
     if submitter.install_preamble(1).is_err() {
         return TestResult::Fail("setup: preamble install was refused");
@@ -1088,10 +1090,10 @@ kernel_test_in!(
 fn gfx11_dark_device_fails_waits_without_wedging() -> TestResult {
     const CARD: u32 = 0x9d31_0807;
     const VA: u64 = 0xffff_8001_0007_0000;
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let submitter = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
     let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
-    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let health = TcbArc::new(Health::default());
     use crate::amdgpu_cs::Submitter as _;
     if submitter.install_preamble(1).is_err() {
         return TestResult::Fail("setup: preamble install was refused");
@@ -1142,14 +1144,14 @@ fn phoenix_client_epochs_separate_recovery_and_require_real_fences() -> TestResu
     const VA: u64 = 0xffff_8001_0009_0000;
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let mut engine = Navi31Submitter::new_epoch(0, cfg, backend.clone(), 7);
     assert_eq!(Navi31Submitter::publish(&engine), Err(Error::Invalid));
     engine.install_preamble(1).unwrap();
     Navi31Submitter::bind_card(&mut engine, CARD).unwrap();
     Navi31Submitter::publish(&engine).unwrap();
     let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
-    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let health = TcbArc::new(Health::default());
     let ticket = run(engine.submit(&vm, &gfx_submission(17, VA), &health, &[])).unwrap();
     assert!(!engine.signalled(ticket));
     assert!(!engine.retired(ticket));
@@ -1157,7 +1159,7 @@ fn phoenix_client_epochs_separate_recovery_and_require_real_fences() -> TestResu
     // Withdrawal returns an error to userspace without a hardware receipt.
     Navi31Submitter::unregister(CARD);
     assert!(!engine.retired(ticket));
-    let next_backend = Arc::new(FixtureBackend::new());
+    let next_backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let next = Navi31Submitter::new_epoch(CARD, cfg, next_backend.clone(), 8);
     next.install_preamble(1).unwrap();
     Navi31Submitter::publish(&next).unwrap();
@@ -1165,7 +1167,7 @@ fn phoenix_client_epochs_separate_recovery_and_require_real_fences() -> TestResu
         run(next.submit(&vm, &gfx_submission(18, VA), &health, &[])),
         Err(FsError::Canceled)
     );
-    let fresh_health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let fresh_health = TcbArc::new(Health::default());
     let next_ticket = run(next.submit(&vm, &gfx_submission(18, VA), &fresh_health, &[])).unwrap();
     assert_ne!(ticket, next_ticket);
     run(Navi31Submitter::drain(next.clone(), 0));
@@ -1195,7 +1197,12 @@ fn phoenix_automatic_recovery_is_budgeted_per_boot() -> TestResult {
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
     let hang = |epoch| {
-        let engine = Navi31Submitter::new_epoch(CARD, cfg, Arc::new(FixtureBackend::new()), epoch);
+        let engine = Navi31Submitter::new_epoch(
+            CARD,
+            cfg,
+            narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new()),
+            epoch,
+        );
         engine.install_preamble(1).unwrap();
         Navi31Submitter::publish(&engine).unwrap();
         engine.jobs.lock().finish(FsError::Canceled);
@@ -1221,9 +1228,9 @@ kernel_test_in!(
     phoenix_automatic_recovery_is_budgeted_per_boot
 );
 
-/// A mode 2 reset stops the jobs it cancels, so the address spaces that
-/// outlive it can be edited again and give their memory back. Without the
-/// reset such a job still holds both.
+/// A mode 2 reset stops the jobs it cancels, so what was unmapped in an address
+/// space that outlives it leaves the page tables then and gives its memory back.
+/// Without the reset such a job still holds both.
 fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     use crate::amdgpu_cs::Submitter;
     const CARD: u32 = 0x9d31_0833;
@@ -1231,7 +1238,12 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
     let start = |epoch| {
-        let engine = Navi31Submitter::new_epoch(CARD, cfg, Arc::new(FixtureBackend::new()), epoch);
+        let engine = Navi31Submitter::new_epoch(
+            CARD,
+            cfg,
+            narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new()),
+            epoch,
+        );
         engine.install_preamble(1).unwrap();
         Navi31Submitter::publish(&engine).unwrap();
         engine
@@ -1267,28 +1279,30 @@ fn phoenix_reset_retires_the_jobs_of_the_queues_it_replaced() -> TestResult {
     };
     let engine = start(12);
     let (hung, survivor) = (
-        narf_lib::tcb_arena::TcbArc::new(Health::default()),
-        narf_lib::tcb_arena::TcbArc::new(Health::default()),
+        TcbArc::new(Health::default()),
+        TcbArc::new(Health::default()),
     );
     let lost = submit(&engine, &vm, &hung);
     // A context that closed behind its last job.
-    let closed = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let closed = TcbArc::new(Health::default());
     let submitter: Arc<dyn Submitter> = crate::amdgpu_cs::submitter(CARD).unwrap();
     vm.entity_receipt(closed.timeline(0, false), &closed, &submitter)
         .unwrap()
         .record(lost);
     drop((closed, submitter));
     assert_eq!(vm.last_jobs(), [lost, lost]);
-    assert_eq!(edit(uapi::AMDGPU_VA_OP_UNMAP), Err(FsError::Busy));
+    assert_eq!(edit(uapi::AMDGPU_VA_OP_UNMAP), Ok(0));
+    let left = || crate::amdgpu_vm::make_edits(&run(crate::amdgpu_gem::lock_placement(CARD)));
+    assert!(left());
     engine.jobs.lock().hang(0);
     Navi31Submitter::withdraw_for_reset(CARD);
-    assert!(!engine.retired(lost));
+    assert!(!engine.retired(lost) && left());
     let next = start(13);
     assert!(next.retired(lost) && next.signalled(lost));
     assert_eq!(next.error(lost), None);
     // A ticket of a later lifetime is not one of the stopped jobs.
     assert!(!next.retired(u64::from(ring_index(14, 0)) << 32 | 1));
-    assert_eq!(edit(uapi::AMDGPU_VA_OP_UNMAP), Ok(0));
+    assert!(!left());
     assert!(next.poll_clients());
     assert_eq!(crate::amdgpu_cs::deferred(CARD), 0);
     // The closed context is forgotten, though its own engine knows nothing.
@@ -1312,9 +1326,9 @@ kernel_test_in!(
 );
 
 /// A mode 2 reset keeps VRAM (`amdgpu_ctx_query2`, `amdgpu_vm_generation`):
-/// a context without an unfinished job goes on with the new queues, and its
-/// submission and its address space's edits wait for them, the submission for
-/// the edit as well. Only the context that lost a job is refused.
+/// a context without an unfinished job goes on with the new queues, for which its
+/// submission waits, and which make its address space's edit. Only the context
+/// that lost a job is refused.
 fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     use crate::amdgpu_cs::CsOpen;
     use core::task::{Context, Waker};
@@ -1326,7 +1340,7 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
     let start = |epoch| {
-        let backend = Arc::new(FixtureBackend::new());
+        let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
         let engine = Navi31Submitter::new_epoch(CARD, cfg, backend.clone(), epoch);
         engine.install_preamble(1).unwrap();
         Navi31Submitter::publish(&engine).unwrap();
@@ -1342,7 +1356,8 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     let (gem, vm, handle) = client_space(CARD, VA, 0x2000);
     let ctx = crate::amdgpu_ctx::CtxState::new();
     let (idle, busy) = (ctx.alloc(0).unwrap(), ctx.alloc(0).unwrap());
-    let syncobjs = narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new());
+    let syncobjs =
+        narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new());
     let lists = crate::amdgpu_bo_list::BoListTable::new();
     let open = CsOpen {
         vm: &vm,
@@ -1401,14 +1416,18 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     assert_eq!(run(cs(&mut request(busy))), Ok(0));
     run(Navi31Submitter::drain(first.clone(), 0));
     let mut cx = Context::from_waker(Waker::noop());
-    let mut edit = Box::pin(crate::out_of_line::boxed!(
+    let edit = run(crate::out_of_line::boxed!(
         crate::amdgpu_vm::dispatch_async(gem_va, unmap.as_ptr() as usize, &vm, &gem, None,)
     ));
-    assert!(edit.as_mut().poll(&mut cx).is_pending());
-    // The watcher ends the ledger. Both calls wait for the next queues.
+    assert_eq!(edit, Some(Ok(0)));
+    let translated = || {
+        let va = crate::amdgpu_vm::strip_hole(EDITED);
+        vm.leaf_entry(va)
+            .is_some_and(|pte| pte & crate::amdgpu_vm::PTE_VALID != 0)
+    };
+    // The watcher ends the ledger. The submission waits for the next queues.
     first.jobs.lock().hang(0);
     crate::amdgpu_fence_navi22::notify_all();
-    assert!(edit.as_mut().poll(&mut cx).is_pending());
     let mut late = request(idle);
     let mut submission = Box::pin(cs(&mut late));
     assert!(submission.as_mut().poll(&mut cx).is_pending());
@@ -1418,11 +1437,10 @@ fn phoenix_reset_keeps_contexts_without_unfinished_jobs() -> TestResult {
     assert!(submission.as_mut().poll(&mut cx).is_pending());
     crate::amdgpu_platform::count_phoenix_recovery(false);
     let (second, backend) = start(41);
+    assert!(translated());
     drop(gate);
-    // The edit was first, and keeps new jobs of its address space out.
-    assert!(submission.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(run(edit), Some(Ok(0)));
     assert_eq!(run(submission), Ok(0));
+    assert!(!translated() && vm.last_update().is_none());
     assert_eq!((late[0] >> 32) as u32, ring_index(41, 0));
     finish(&second, &backend, 1);
     assert_eq!(run(cs(&mut request(busy))), Err(FsError::TimedOut));
@@ -1503,14 +1521,14 @@ fn phoenix_vm_fault_leaves_every_client_running() -> TestResult {
     const VA: u64 = 0xffff_8001_0009_0000;
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let engine = Navi31Submitter::new_epoch(CARD, cfg, backend.clone(), 9);
     engine.install_preamble(1).unwrap();
     Navi31Submitter::publish(&engine).unwrap();
     let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
     let (faulting, other) = (
-        narf_lib::tcb_arena::TcbArc::new(Health::default()),
-        narf_lib::tcb_arena::TcbArc::new(Health::default()),
+        TcbArc::new(Health::default()),
+        TcbArc::new(Health::default()),
     );
     let first = run(engine.submit(&vm, &gfx_submission(21, VA), &faulting, &[])).unwrap();
     run(Navi31Submitter::drain(engine.clone(), 0));
@@ -1548,7 +1566,12 @@ fn phoenix_cp_fault_blames_the_faulting_rings_oldest_job() -> TestResult {
     const COMPUTE: u8 = 1 << 2;
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
-    let engine = Navi31Submitter::new_epoch(CARD, cfg, Arc::new(FixtureBackend::new()), 10);
+    let engine = Navi31Submitter::new_epoch(
+        CARD,
+        cfg,
+        narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new()),
+        10,
+    );
     engine.install_preamble(1).unwrap();
     Navi31Submitter::publish(&engine).unwrap();
     let mut watched = [None; RING_IDS];
@@ -1560,8 +1583,8 @@ fn phoenix_cp_fault_blames_the_faulting_rings_oldest_job() -> TestResult {
     assert_eq!(engine.check_hang(&mut watched, 0), Verdict::Healthy);
     let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
     let (guilty, behind) = (
-        narf_lib::tcb_arena::TcbArc::new(Health::default()),
-        narf_lib::tcb_arena::TcbArc::new(Health::default()),
+        TcbArc::new(Health::default()),
+        TcbArc::new(Health::default()),
     );
     let ticket = run(engine.submit(&vm, &gfx_submission(23, VA), &guilty, &[])).unwrap();
     let later = run(engine.submit(&vm, &gfx_submission(24, VA), &behind, &[])).unwrap();
@@ -1607,7 +1630,7 @@ fn phoenix_faults_on_two_rings_are_both_handled() -> TestResult {
     const VA: u64 = 0xffff_8001_0009_0000;
     let (engine, backend) = phoenix_engine(CARD, 58);
     let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
-    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let health = TcbArc::new(Health::default());
     run(engine.submit(&vm, &gfx_submission(26, VA), &health, &[])).unwrap();
     let mut compute = gfx_submission(26, VA);
     compute.ibs[0].ip_type = uapi::AMDGPU_HW_IP_COMPUTE;
@@ -1645,8 +1668,8 @@ fn phoenix_failed_queue_reset_blames_the_hung_job_only() -> TestResult {
         let (engine, backend) = phoenix_engine(CARD, 59 + u64::from(finished));
         let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
         let (hung, behind) = (
-            narf_lib::tcb_arena::TcbArc::new(Health::default()),
-            narf_lib::tcb_arena::TcbArc::new(Health::default()),
+            TcbArc::new(Health::default()),
+            TcbArc::new(Health::default()),
         );
         let ticket = run(engine.submit(&vm, &gfx_submission(27, VA), &hung, &[])).unwrap();
         run(engine.submit(&vm, &gfx_submission(28, VA), &behind, &[])).unwrap();
@@ -1678,12 +1701,12 @@ fn phoenix_hang_watcher_times_out_jobs_and_takes_reset_requests() -> TestResult 
     const VA: u64 = 0xffff_8001_0009_0000;
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let engine = Navi31Submitter::new_epoch(CARD, cfg, backend.clone(), 11);
     engine.install_preamble(1).unwrap();
     Navi31Submitter::publish(&engine).unwrap();
     let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
-    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let health = TcbArc::new(Health::default());
     run(engine.submit(&vm, &gfx_submission(25, VA), &health, &[])).unwrap();
     run(Navi31Submitter::drain(engine.clone(), 0));
     let mut watched = [None; RING_IDS];
@@ -1719,11 +1742,11 @@ fn phoenix_engine(
     epoch: u64,
 ) -> (
     narf_lib::tcb_arena::TcbArc<Navi31Submitter>,
-    Arc<FixtureBackend>,
+    narf_lib::tcb_arena::TcbArc<FixtureBackend>,
 ) {
     let gpu = crate::amdgpu_phoenix_client::tests::gpu();
     let cfg = crate::amdgpu_phoenix_client::config(&gpu).unwrap();
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let engine = Navi31Submitter::new_epoch(card, cfg, backend.clone(), epoch);
     engine.install_preamble(1).unwrap();
     Navi31Submitter::publish(&engine).unwrap();
@@ -1753,8 +1776,8 @@ fn phoenix_queue_reset_reruns_the_jobs_of_other_contexts() -> TestResult {
     let (engine, backend) = phoenix_engine(CARD, 50);
     let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
     let (hung, other) = (
-        narf_lib::tcb_arena::TcbArc::new(Health::default()),
-        narf_lib::tcb_arena::TcbArc::new(Health::default()),
+        TcbArc::new(Health::default()),
+        TcbArc::new(Health::default()),
     );
     assert!(!engine.watched());
     let submit =
@@ -1836,7 +1859,7 @@ fn phoenix_queue_reset_cancels_its_context_and_gives_up_on_repeats() -> TestResu
         run(Navi31Submitter::drain(engine.clone(), 0));
         ticket
     };
-    let hung = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let hung = TcbArc::new(Health::default());
     let (guilty, behind) = (submit(32, &hung), submit(32, &hung));
     let first = backend.last_emitted(Ring::Gfx);
     assert!(run(engine.reset_ring(0, guilty, core::future::ready(true))));
@@ -1854,7 +1877,7 @@ fn phoenix_queue_reset_cancels_its_context_and_gives_up_on_repeats() -> TestResu
     assert!(engine.retired(guilty) && engine.retired(behind));
     assert_eq!([engine.error(guilty), engine.error(behind)], errors);
 
-    let next = submit(33, &narf_lib::tcb_arena::TcbArc::new(Health::default()));
+    let next = submit(33, &TcbArc::new(Health::default()));
     assert_eq!(backend.emitted_count(Ring::Gfx), 6);
     assert!(!run(engine.reset_ring(0, next, core::future::ready(false))));
     assert_eq!(backend.emitted_count(Ring::Gfx), 6);
@@ -1876,7 +1899,7 @@ struct Client {
     handle: u32,
     ctx: crate::amdgpu_ctx::CtxState,
     id: u32,
-    syncobjs: narf_lib::sync::IrqSafeSpinLock<crate::drm::syncobj::SyncObjTable>,
+    syncobjs: narf_lib::sync::SharedRegistryLock<crate::drm::syncobj::SyncObjTable>,
     lists: crate::amdgpu_bo_list::BoListTable,
 }
 impl Client {
@@ -1889,7 +1912,9 @@ impl Client {
             handle,
             id: ctx.alloc(0).unwrap(),
             ctx,
-            syncobjs: narf_lib::sync::IrqSafeSpinLock::new(crate::drm::syncobj::SyncObjTable::new()),
+            syncobjs: narf_lib::sync::SharedRegistryLock::new(
+                crate::drm::syncobj::SyncObjTable::new(),
+            ),
             lists: crate::amdgpu_bo_list::BoListTable::new(),
         }
     }
@@ -2039,7 +2064,7 @@ fn phoenix_wait_idle_sees_foreign_fences_during_a_reset() -> TestResult {
     };
     let object = client.gem.object(client.handle).unwrap();
     assert_eq!(busy(), Ok(0));
-    let fence = Arc::new(Foreign(AtomicBool::new(false)));
+    let fence = TcbArc::new(Foreign(AtomicBool::new(false)));
     object
         .dma_buf()
         .resv
@@ -2172,7 +2197,7 @@ fn phoenix_reset_ends_waits_under_the_placement_gate() -> TestResult {
     }
     const CARD: u32 = 0x9d31_0839;
     let (engine, _backend) = phoenix_engine(CARD, 53);
-    let never = || alloc::vec![Arc::new(Never) as Arc<dyn narf_filesystem::DrmFence>];
+    let never = || alloc::vec![TcbArc::new(Never) as TcbArc<dyn narf_filesystem::DrmFence>];
     let now = narf_time::monotonic_ns();
     let wait = |holds_gate| crate::amdgpu_cs::wait_kernel(CARD, never(), now, holds_gate);
     let (mut held, mut free) = (Box::pin(wait(true)), Box::pin(wait(false)));
@@ -2199,10 +2224,10 @@ fn gfx11_submit_returns_at_once_while_throttle_blocked() -> TestResult {
     use core::task::{Context, Waker};
     const CARD: u32 = 0x9d31_0810;
     const VA: u64 = 0xffff_8001_0007_0000;
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let submitter = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
     let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
-    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let health = TcbArc::new(Health::default());
     submitter.install_preamble(1).unwrap();
     backend.busy.store(true, Ordering::Release);
     let sub = gfx_submission(7, VA);
@@ -2277,13 +2302,13 @@ fn gfx11_submit_queues_behind_signalled_later_fence() -> TestResult {
     use core::task::{Context, Waker};
     const CARD: u32 = 0x9d31_0811;
     const VA: u64 = 0xffff_8001_0007_0000;
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let submitter = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
     let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
-    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let health = TcbArc::new(Health::default());
     submitter.install_preamble(1).unwrap();
-    let gate = Arc::new(Gate::new());
-    let dep = gate.clone() as Arc<dyn narf_filesystem::DrmFence>;
+    let gate = TcbArc::new(Gate::new());
+    let dep = gate.clone() as TcbArc<dyn narf_filesystem::DrmFence>;
     let sub = gfx_submission(7, VA);
     // Both submits return at once, though the first job's dependency is
     // still unsignalled and nothing has emitted yet.
@@ -2367,13 +2392,13 @@ fn gfx11_queued_job_hold_survives_ring_progress() -> TestResult {
             self.0.store(true, Ordering::Release);
         }
     }
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let submitter = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
     let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
-    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let health = TcbArc::new(Health::default());
     submitter.install_preamble(1).unwrap();
-    let gate = Arc::new(Gate::new());
-    let dep = gate.clone() as Arc<dyn narf_filesystem::DrmFence>;
+    let gate = TcbArc::new(Gate::new());
+    let dep = gate.clone() as TcbArc<dyn narf_filesystem::DrmFence>;
     let sub = gfx_submission(7, VA);
     let queued = match run(submitter.submit(&vm, &sub, &health, &[dep])) {
         Ok(t) => t,
@@ -2543,14 +2568,14 @@ kernel_test_in!(
 /// no submission is ever failed by the hint.
 fn gfx11_workload_hint_is_navi31_only_and_rolls_back_without_smu() -> TestResult {
     for die in [Gfx11Die::Navi32, Gfx11Die::Navi33, Gfx11Die::Phoenix] {
-        let backend = Arc::new(FixtureBackend::new());
+        let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
         let submitter = Navi31Submitter::new(0x9d31_0901, config(die), backend);
         run(submitter.begin_gfx_workload());
         if submitter.workload.lock().is_active() || submitter.workload.lock().generation() != 0 {
             return TestResult::Fail("a non-Navi31 die touched the workload profile");
         }
     }
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let submitter = Navi31Submitter::new(0x9d31_0902, config(Gfx11Die::Navi31), backend);
     run(submitter.begin_gfx_workload());
     if submitter.workload.lock().is_active() || submitter.workload.lock().watch_running() {
@@ -2571,12 +2596,12 @@ kernel_test_in!(
 /// compute job never holds the GFX profile, and once the GFX job
 /// leaves the ledger the watch may clear.
 fn gfx11_workload_idle_watch_rearms_while_gfx_job_pending() -> TestResult {
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let submitter = Navi31Submitter::new(0x9d31_0903, config(Gfx11Die::Navi31), backend);
     if submitter.gfx_job_pending() {
         return TestResult::Fail("an idle submitter reported a pending GFX job");
     }
-    let health = narf_lib::tcb_arena::TcbArc::new(Health::default());
+    let health = TcbArc::new(Health::default());
     submitter.jobs.lock().reserve(1, &health).unwrap();
     if submitter.gfx_job_pending() {
         return TestResult::Fail("a compute job held the GFX workload profile");
@@ -2597,9 +2622,9 @@ kernel_test_in!(
 );
 
 fn gfx11_late_publication_merges_irq_and_stale_samples() -> TestResult {
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let engine = Navi31Submitter::new(0x9d31_0915, config(Gfx11Die::Navi31), backend.clone());
-    let health = narf_lib::tcb_arena::TcbArc::new(crate::amdgpu_ctx::Health::default());
+    let health = TcbArc::new(crate::amdgpu_ctx::Health::default());
     let t = engine.jobs.lock().reserve(0, &health).unwrap();
     let other = engine.jobs.lock().reserve(1, &health).unwrap();
     backend.complete(Ring::Gfx, 7);
@@ -2638,13 +2663,13 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     const CARD: u32 = 0x9d31_a401;
     const VA: u64 = 0xffff_8001_0007_0000;
     let window = gart::Fixture::new(CARD);
-    let backend = Arc::new(FixtureBackend::new());
+    let backend = narf_lib::tcb_arena::TcbArc::new(FixtureBackend::new());
     let driver = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
     let (gem, vm, _handle) = client_space(CARD, VA, 0x2000);
     driver.install_preamble(2).unwrap();
-    let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
-    let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
-    let gate = Arc::new(Gate(AtomicBool::new(false)));
+    let a = TcbArc::new(Health::default());
+    let b = TcbArc::new(Health::default());
+    let gate = TcbArc::new(Gate(AtomicBool::new(false)));
     let first = gfx_submission(7, VA);
     let mut second = gfx_submission(8, VA);
     let (handle, page) = gart::page(&gem);
@@ -2659,7 +2684,7 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     let receipt_b = vm
         .entity_receipt(b.timeline(0, false), &b, &engine)
         .unwrap();
-    let dependency: Arc<dyn narf_filesystem::DrmFence> = gate.clone();
+    let dependency: TcbArc<dyn narf_filesystem::DrmFence> = gate.clone();
     let blocked = run(driver.submit(&vm, &first, &a, core::slice::from_ref(&dependency))).unwrap();
     receipt_a.record(blocked);
     let independent = run(driver.submit(&vm, &second, &b, &[])).unwrap();
@@ -2674,7 +2699,7 @@ fn gfx11_ready_context_emits_and_retires_its_own_ticket() -> TestResult {
     let dependent = run(driver.submit(
         &vm,
         &gfx_submission(9, VA),
-        &narf_lib::tcb_arena::TcbArc::new(Health::default()),
+        &TcbArc::new(Health::default()),
         &[predecessor],
     ))
     .unwrap();

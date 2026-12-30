@@ -348,7 +348,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     let chip = Arc::new(chip);
     let line = Line::request(&cap, &device, DRIVER, &chip, isr);
 
-    let card = Arc::new(Card::new(chip, name));
+    let card = narf_lib::sync::shared_arc(Card::new(chip, name));
     let codec = card.chip.bus.short_name();
     let long_name = format!("{name} with {codec} at irq {}", line.number());
     card.long_name.lock().clone_from(&long_name);

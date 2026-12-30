@@ -68,261 +68,113 @@ static GLOBAL_ALLOC: BumpAllocator = BumpAllocator;
 )))]
 const KSWAPD_PAGES_PER_CPU: usize = 64;
 
-/// Parallel kswapd workers per node (slice D, #3822): worker 0 is
-/// the leader (`kswapd<node>.0`, consumes requests, publishes pass
-/// goals, owns OOM/ticket completion); helpers
-/// (`kswapd<node>.<worker>`) claim goal chunks and reclaim disjoint
-/// hash-bucket partitions. Count is configurable: build-time TOML
-/// `[mm] kswapd_threads_per_node`, boot cmdline `kswapd_threads=N`,
-/// runtime `vm.kswapd_threads_per_node` (live resize: spawn on
-/// grow, park on shrink). Default min(node CPUs, 8), cap 16.
-const KSWAPD_MAX_WORKERS: usize = narf_memory::reclaim::KSWAPD_THREADS_MAX;
+/// Whether the kswapd of a node has work. There is one for each node, as on Linux: a task
+/// that needs memory takes pages back itself (`narf_memory::direct_reclaim`,
+/// `narf_memory::slowpath`), so reclaim goes on on as many CPUs as there are such tasks.
+static KSWAPD_WORK: [core::sync::atomic::AtomicBool; narf_memory::frame::MAX_NUMA_NODES] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; narf_memory::frame::MAX_NUMA_NODES];
 
-static KSWAPD_WORK: [[core::sync::atomic::AtomicBool; KSWAPD_MAX_WORKERS];
+static KSWAPD_WAKER: [narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>>;
     narf_memory::frame::MAX_NUMA_NODES] =
-    [const { [const { core::sync::atomic::AtomicBool::new(false) }; KSWAPD_MAX_WORKERS] };
-        narf_memory::frame::MAX_NUMA_NODES];
+    [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; narf_memory::frame::MAX_NUMA_NODES];
 
-static KSWAPD_WAKER: [[narf_lib::sync::IrqSafeSpinLock<Option<core::task::Waker>>;
-    KSWAPD_MAX_WORKERS]; narf_memory::frame::MAX_NUMA_NODES] =
-    [const { [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; KSWAPD_MAX_WORKERS] };
-        narf_memory::frame::MAX_NUMA_NODES];
-
-/// Workers spawned so far per node (resize grows this; never shrinks).
-// Used only by the spawn/resize path, which is gated out of the
-// kernel-test/boot-smoke/idt-selftest configs; gate to match.
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-static KSWAPD_SPAWNED: [core::sync::atomic::AtomicUsize; narf_memory::frame::MAX_NUMA_NODES] =
-    [const { core::sync::atomic::AtomicUsize::new(0) }; narf_memory::frame::MAX_NUMA_NODES];
-
-fn kswapd_wake_worker(node: usize, worker: usize) {
+/// Wake NUMA `node`'s kswapd. Installed into `narf_memory::reclaim` as the wake hook.
+/// Cheap, any context.
+fn kswapd_wake(node: usize) {
     use core::sync::atomic::Ordering;
-    let Some(work) = KSWAPD_WORK.get(node).and_then(|w| w.get(worker)) else {
+    let Some(work) = KSWAPD_WORK.get(node) else {
         return;
     };
     work.store(true, Ordering::Release);
-    let waker = KSWAPD_WAKER[node][worker].lock().clone();
+    let waker = KSWAPD_WAKER[node].lock().clone();
     if let Some(w) = waker {
         w.wake();
     }
 }
 
-/// Wake NUMA `node`'s kswapd leader. Installed into
-/// `narf_memory::reclaim` as the wake hook; helpers are woken by
-/// the leader when it publishes a pass goal. Cheap, any context.
-fn kswapd_wake(node: usize) {
-    kswapd_wake_worker(node, 0);
-}
-
-/// Online CPUs belonging to `node` (unknown topology: all on node 0).
+/// `kswapd_run`: start the kswapd of `node`, unless it has one. It runs on the CPUs of the
+/// node, or on any if that has none, with normal class and priority (SCHED_NORMAL, nice 0).
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
     feature = "idt-selftest"
 )))]
-fn kswapd_node_cpus(node: usize) -> alloc::vec::Vec<u32> {
-    let online = narf_scheduler::online_cpu_set();
-    let mut cpus: alloc::vec::Vec<u32> = online
-        .iter()
-        .map(|c| c.0)
-        .filter(|cpu| narf_acpi::cpu_node(*cpu).unwrap_or(0) as usize == node)
-        .collect();
-    if cpus.is_empty() && node == 0 {
-        cpus = online.iter().map(|c| c.0).collect();
-    }
-    cpus
-}
+fn kswapd_run(node: usize) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    /// The nodes that have one, as a mask.
+    static RUNNING: AtomicU64 = AtomicU64::new(0);
 
-/// Effective worker count for `node` right now.
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-fn kswapd_effective_workers(node: usize) -> usize {
-    narf_memory::reclaim::kswapd_threads_effective(kswapd_node_cpus(node).len())
-}
-
-/// Spawn workers for `node` up to `want` (idempotent, grow-only).
-/// Node-local affinity: allowed = node CPUs, preferred rotates
-/// across them so workers spread instead of stacking on one CPU.
-/// Normal class/priority like Linux kswapd (SCHED_NORMAL, nice 0);
-/// goal claiming, not priority, bounds their total work.
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-fn kswapd_spawn_workers(node: usize, want: usize) {
-    use core::sync::atomic::Ordering;
-    let want = want.min(KSWAPD_MAX_WORKERS);
-    let cpus = kswapd_node_cpus(node);
-    loop {
-        let spawned = KSWAPD_SPAWNED[node].load(Ordering::Acquire);
-        if spawned >= want {
-            return;
-        }
-        if KSWAPD_SPAWNED[node]
-            .compare_exchange(spawned, spawned + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            continue;
-        }
-        let worker = spawned;
-        let mut spec = narf_scheduler::TaskSpec::kernel_any();
-        if !cpus.is_empty() {
-            let mut allowed = narf_scheduler::affinity::CpuSet::EMPTY;
-            for cpu in &cpus {
-                allowed.insert(narf_scheduler::affinity::CpuId(*cpu));
-            }
-            spec.affinity.allowed = allowed;
-            spec.affinity.preferred =
-                Some(narf_scheduler::affinity::CpuId(cpus[worker % cpus.len()]));
-        }
-        let tid = if worker == 0 {
-            narf_scheduler::spawn_stackful_with_spec(
-                kswapd_kthread(node),
-                spec,
-                narf_scheduler::StackfulOptions::default(),
-            )
-        } else {
-            narf_scheduler::spawn_stackful_with_spec(
-                kswapd_helper_kthread(node, worker),
-                spec,
-                narf_scheduler::StackfulOptions::default(),
-            )
-        };
-        narf_userspace::handlers::set_proc_comm(
-            tid.raw(),
-            &alloc::format!("kswapd{node}.{worker}"),
-        );
-    }
-}
-
-/// Runtime-resize hook (`vm.kswapd_threads_per_node`): spawn any
-/// newly-needed workers on every node and wake pools so the new
-/// count applies from the next pass. Shrinking spawns nothing;
-/// excess helpers park after their current claim.
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-fn kswapd_resize_hook() {
-    for node in narf_memory::frame::online_nodes() {
-        kswapd_spawn_workers(node, kswapd_effective_workers(node));
-        for worker in 0..KSWAPD_SPAWNED[node].load(core::sync::atomic::Ordering::Acquire) {
-            kswapd_wake_worker(node, worker);
-        }
-    }
-}
-
-/// One claimed chunk of a pass goal, reclaimed by `worker` over its
-/// hash-bucket partition (anon ranges + frame LRU + shrinker slots).
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-fn kswapd_reclaim_chunk(node: usize, worker: usize, workers: usize, chunk: usize) -> usize {
-    // Memalloc scope for the synchronous chunk only (never across the
-    // park/yield awaits): kswapd's own allocations may draw the reserve
-    // and must not request reclaim/OOM, wake kswapd, or compact.
-    let _scope = narf_memory::context::MemallocScope::reclaim();
-    // Split the chunk between anonymous (swap) and file-cache reclaim
-    // per `vm.swappiness`; both arms carry this node's ReclaimCtx
-    // (slice B) and run over this worker's hash partition (slice D).
-    let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, chunk);
-    let (anon_share, file_share) =
-        narf_memory::reclaim::split_reclaim_target(chunk, narf_memory::reclaim::swappiness());
-    let anon_freed = narf_memory::reclaim::reclaim_anon_pages_worker(
-        &ctx.with_target(anon_share),
-        worker,
-        workers,
-    );
-    let file_freed =
-        narf_memory::reclaim::try_to_free_worker(&ctx.with_target(file_share), worker, workers);
-    // Spill undershoot to the other source, same partition: whichever
-    // source undershot its share, redirect the shortfall to the other
-    // (swappiness=0 still swaps once the file cache is exhausted).
-    let mut spill = 0;
-    let file_short = file_share - file_freed.min(file_share);
-    if file_short > 0 {
-        spill += narf_memory::reclaim::reclaim_anon_pages_worker(
-            &ctx.with_target(file_short),
-            worker,
-            workers,
-        );
-    }
-    let anon_short = anon_share - anon_freed.min(anon_share);
-    if anon_short > 0 {
-        spill +=
-            narf_memory::reclaim::try_to_free_worker(&ctx.with_target(anon_short), worker, workers);
-    }
-    anon_freed.saturating_add(file_freed).saturating_add(spill)
-}
-
-/// Claim-and-reclaim loop shared by leader and helpers for one
-/// published goal generation. Chunk size balances claim overhead
-/// against load balance; dynamic claiming means a parked/slow
-/// worker never strands a static share.
-#[cfg(not(any(
-    feature = "kernel-test",
-    feature = "boot-smoke",
-    feature = "idt-selftest"
-)))]
-async fn kswapd_work_goal(node: usize, worker: usize, workers: usize, goal: usize) {
-    if worker >= workers {
+    if node >= narf_memory::frame::MAX_NUMA_NODES
+        || RUNNING.fetch_or(1 << node, Ordering::AcqRel) & (1 << node) != 0
+    {
         return;
     }
-    let chunk = (goal / workers.max(1)).clamp(64, 4096);
-    loop {
-        let granted = narf_memory::reclaim::kswapd_claim_goal(node, chunk);
-        if granted == 0 {
-            return;
+    let mut spec = narf_scheduler::TaskSpec::kernel_any();
+    let mut allowed = narf_scheduler::affinity::CpuSet::EMPTY;
+    let mut first = None;
+    for cpu in narf_scheduler::online_cpu_set().iter() {
+        if narf_acpi::cpu_node(cpu.0).unwrap_or(0) as usize == node {
+            allowed.insert(cpu);
+            first = first.or(Some(cpu));
         }
-        let freed = kswapd_reclaim_chunk(node, worker, workers, granted);
-        narf_memory::reclaim::kswapd_finish_claim(node, freed);
-        narf_scheduler::yield_now().await;
     }
+    if first.is_some() {
+        spec.affinity.allowed = allowed;
+        spec.affinity.preferred = first;
+    }
+    let tid = narf_scheduler::spawn_stackful_with_spec(
+        as_kswapd(kswapd_kthread(node)),
+        spec,
+        narf_scheduler::StackfulOptions::default(),
+    );
+    narf_userspace::handlers::set_proc_comm(tid.raw(), &alloc::format!("kswapd{node}"));
 }
 
-/// Helper worker: parks until the leader publishes a goal (or a
-/// resize wakes it), then claims chunks under the generation's
-/// worker-count snapshot. Workers at/above the effective count
-/// park without claiming (live shrink).
+/// Take about `pages` pages back on `node`, those of `zone` and below. Returns how many went.
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
     feature = "idt-selftest"
 )))]
-async fn kswapd_helper_kthread(node: usize, worker: usize) {
-    use core::sync::atomic::Ordering;
-    loop {
-        core::future::poll_fn(|cx| {
-            if KSWAPD_WORK[node][worker].swap(false, Ordering::AcqRel) {
-                return core::task::Poll::Ready(());
-            }
-            *KSWAPD_WAKER[node][worker].lock() = Some(cx.waker().clone());
-            if KSWAPD_WORK[node][worker].swap(false, Ordering::AcqRel) {
-                core::task::Poll::Ready(())
-            } else {
-                core::task::Poll::Pending
-            }
-        })
-        .await;
-        let workers = narf_memory::reclaim::kswapd_goal_workers(node)
-            .min(kswapd_effective_workers(node).max(1));
-        if worker >= workers {
-            continue;
+fn kswapd_reclaim(node: usize, zone: narf_memory::Zone, pages: usize) -> usize {
+    // kswapd's own allocations may draw the reserve
+    // and must not request reclaim/OOM, wake kswapd, or compact. What it waits for is
+    // what every allocation may wait for (`balance_pgdat`).
+    narf_memory::slowpath::as_reclaim(true, || {
+        let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, pages).up_to_zone(zone);
+        narf_memory::reclaim::try_to_free_ctx(&ctx)
+    })
+}
+
+/// Everything a thread allocates that frees memory comes out of the reserve, and waits for
+/// nobody (`PF_MEMALLOC` of `kswapd` and `oom_reaper`).
+#[cfg(not(any(
+    feature = "kernel-test",
+    feature = "boot-smoke",
+    feature = "idt-selftest"
+)))]
+fn as_kswapd<F: core::future::Future>(thread: F) -> narf_memory::context::Scoped<F> {
+    narf_memory::context::scoped(narf_memory::context::AllocFlags::MEMALLOC, thread)
+}
+
+/// [`kswapd_reclaim`] of `target` pages, some at a time: others have the CPU in between.
+#[cfg(not(any(
+    feature = "kernel-test",
+    feature = "boot-smoke",
+    feature = "idt-selftest"
+)))]
+async fn kswapd_balance(node: usize, zone: narf_memory::Zone, target: usize) -> usize {
+    const AT_ONCE: usize = 1024;
+    let mut freed = 0;
+    while freed < target {
+        let went = kswapd_reclaim(node, zone, (target - freed).min(AT_ONCE));
+        if went == 0 {
+            break;
         }
-        // Join the current generation if it still has unclaimed goal.
-        kswapd_work_goal(node, worker, workers, usize::MAX / 4).await;
+        freed += went;
+        narf_scheduler::yield_now().await;
     }
+    freed
 }
 
 /// Work signal for the persistent RCU reclaim kthread. The worker and its
@@ -511,7 +363,8 @@ async fn kswapd_wait_for_writes(constraint: narf_memory::reclaim::Constraint, wr
 
 /// A round of reclaim was in vain, and tasks that can use the nodes of
 /// `constraint` alone still wait for memory: give pages time to be written, and
-/// after enough such rounds have a process killed (`__alloc_pages_may_oom`).
+/// after enough such rounds have a process killed (`__alloc_pages_may_oom`). With nobody
+/// left to kill for them the kernel panics; `waiter` is one of them, if there is any.
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
@@ -519,8 +372,11 @@ async fn kswapd_wait_for_writes(constraint: narf_memory::reclaim::Constraint, wr
 )))]
 async fn kswapd_out_of_memory(
     constraint: narf_memory::reclaim::Constraint,
+    waiter: Option<u64>,
     retries: &mut narf_memory::oom::ReclaimRetries,
 ) {
+    use narf_memory::slowpath::{Request, Trouble};
+
     let short = narf_memory::reclaim::user_memory_is_short;
     let (unwritten, written) = narf_userspace::oom::unwritten_file_pages();
     let worth_it = narf_memory::reclaim::could_reclaim_enough(constraint, unwritten);
@@ -533,11 +389,14 @@ async fn kswapd_out_of_memory(
     // The OOM helper serializes policy across all node workers, then re-checks the
     // same predicate that refused the allocation. It reaps the selected victim
     // before another node may select one.
-    if let Some(pid) = narf_memory::oom::request_oom_relief_and_reap_if(constraint, short) {
-        let _ = writeln!(
-            console::Writer,
-            "  oom: Killed process pid={pid} to relieve memory pressure"
-        );
+    let request = Request {
+        task: waiter.unwrap_or(0),
+        ..Request::default()
+    };
+    let relief = narf_memory::oom::out_of_memory(constraint, request, || short(constraint));
+    reclaim_wait::say_if_killed(relief);
+    if relief == narf_memory::oom::Relief::NoVictim && waiter.is_some() {
+        narf_userspace::alloc_report::report(Trouble::Deadlock, request);
     }
     // Give the victim time to exit before the waiters try again (Linux
     // `schedule_timeout_killable(1)`).
@@ -574,7 +433,9 @@ async fn kswapd_out_of_memory(
 async fn kswapd_kthread(node: usize) {
     use core::sync::atomic::Ordering;
     use narf_memory::memcg::MemcgStep;
-    use narf_memory::reclaim::Constraint;
+    use narf_memory::reclaim::{
+        highest_short_zone, reclaim_goal_up_to, under_low_watermark_up_to, Constraint,
+    };
     // Bound the passes per wake so a persistently-unbalanced node can't spin
     // the kthread; a still-pressured node re-wakes it on the next allocation.
     const MAX_PASSES: usize = 64;
@@ -583,28 +444,39 @@ async fn kswapd_kthread(node: usize) {
     // nodes that were short last.
     let mut bound_retries = narf_memory::oom::ReclaimRetries::new();
     let mut bound_to = Constraint::None;
+    let mut freed_nothing = false;
+    // `kswapd_highest_zoneidx`.
+    let mut zone = narf_memory::Zone::Normal;
+    reclaim_wait::kswapd_runs();
     loop {
+        let settled = freed_nothing || reclaim_goal_up_to(node, zone) == 0;
+        let asleep_since = narf_time::monotonic_ns();
         // Park until the allocator signals work for THIS node. Register-then-
         // recheck closes the wake/park race (a wake between the swap and the
         // store still runs).
         core::future::poll_fn(|cx| {
-            if KSWAPD_WORK[node][0].swap(false, Ordering::AcqRel) {
+            if KSWAPD_WORK[node].swap(false, Ordering::AcqRel) {
                 return core::task::Poll::Ready(());
             }
-            *KSWAPD_WAKER[node][0].lock() = Some(cx.waker().clone());
-            if KSWAPD_WORK[node][0].swap(false, Ordering::AcqRel) {
+            *KSWAPD_WAKER[node].lock() = Some(cx.waker().clone());
+            if KSWAPD_WORK[node].swap(false, Ordering::AcqRel) {
                 core::task::Poll::Ready(())
             } else {
                 core::task::Poll::Pending
             }
         })
         .await;
+        let slept = narf_time::monotonic_ns().saturating_sub(asleep_since);
+        narf_memory::reclaim::count_kswapd_sleep(settled, slept);
 
         // Consume explicit allocation-failure work once per wake. A request is
         // serviced even if the node is above its low watermark; allocation
         // failure can come from fragmentation or reclaimable slab/cache state
         // that the aggregate free-page watermark does not expose.
         let request = narf_memory::reclaim::take_reclaim_request(node);
+        zone = narf_memory::reclaim::take_wanted_zone(node, zone);
+        // For CPUs that came online since the last time.
+        narf_memory::lru::make_batches();
         let requested = request.target_pages;
         let oom_requested = request.oom_authorized;
         let oom_requires_waiter = request.oom_requires_waiter;
@@ -623,9 +495,10 @@ async fn kswapd_kthread(node: usize) {
                 requests.step()
             };
             // The node's own shortage does not wait for them.
-            if step != MemcgStep::Done && narf_memory::reclaim::under_low_watermark_node(node) {
-                let goal = narf_memory::reclaim::reclaim_goal_node(node).clamp(64, 1024);
-                total_freed = total_freed.saturating_add(kswapd_reclaim_chunk(node, 0, 1, goal));
+            if step != MemcgStep::Done && under_low_watermark_up_to(node, zone) {
+                let goal = reclaim_goal_up_to(node, zone).clamp(64, 1024);
+                let short = highest_short_zone(node, zone);
+                total_freed = total_freed.saturating_add(kswapd_reclaim(node, short, goal));
                 narf_scheduler::yield_now().await;
             }
             match step {
@@ -649,43 +522,29 @@ async fn kswapd_kthread(node: usize) {
         // Once a node crosses low, keep balancing against its actual free-page
         // deficit until high. Gross eviction is not the stop condition because
         // compressed swap payload and metadata consume part of every batch.
-        let mut balance_to_high = narf_memory::reclaim::under_low_watermark_node(node);
+        let mut balance_to_high = under_low_watermark_up_to(node, zone);
+        if explicit_remaining > 0 || balance_to_high {
+            narf_memory::vmstat::count_event(narf_memory::vmstat::VmEvent::Pageoutrun, 1);
+        }
         while pass < MAX_PASSES
-            && (explicit_remaining > 0
-                || (balance_to_high && narf_memory::reclaim::reclaim_goal_node(node) > 0))
+            && (explicit_remaining > 0 || (balance_to_high && reclaim_goal_up_to(node, zone) > 0))
         {
-            let under_low = narf_memory::reclaim::under_low_watermark_node(node);
+            let under_low = under_low_watermark_up_to(node, zone);
             balance_to_high |= under_low;
             let target = if balance_to_high {
-                narf_memory::reclaim::reclaim_goal_node(node)
+                reclaim_goal_up_to(node, zone)
                     .max(cpu_floor)
                     .max(explicit_remaining)
             } else {
                 explicit_remaining
             };
 
-            // Publish the pass goal and work it in parallel: leader
-            // + helpers claim chunks and reclaim disjoint hash
-            // partitions. Snapshot the worker count for this
-            // generation; a resize applies from the next pass.
-            let workers = kswapd_effective_workers(node);
-            kswapd_spawn_workers(node, workers);
-            narf_memory::reclaim::kswapd_publish_goal(node, target, workers);
-            for helper in 1..workers {
-                kswapd_wake_worker(node, helper);
-            }
-            kswapd_work_goal(node, 0, workers, target).await;
-            // Leader barrier: OOM/ticket completion and the next
-            // generation wait until every claim finishes.
-            while !narf_memory::reclaim::kswapd_goal_drained(node) {
-                narf_scheduler::yield_now().await;
-            }
-            let freed = narf_memory::reclaim::kswapd_goal_freed(node);
+            let freed = kswapd_balance(node, highest_short_zone(node, zone), target).await;
 
             if freed == 0 {
-                // A CLOCK pass may only clear accessed bits. Give it one
-                // allocation-free second-chance pass before treating the
-                // cycle as genuinely unable to reclaim anything.
+                // A pass may only find pages in use, which start anew with it.
+                // Look once more before treating the cycle as genuinely unable
+                // to reclaim anything.
                 pass += 1;
                 if zero_progress_passes != 0 {
                     break;
@@ -697,7 +556,7 @@ async fn kswapd_kthread(node: usize) {
             zero_progress_passes = 0;
             total_freed = total_freed.saturating_add(freed);
             explicit_remaining = explicit_remaining.saturating_sub(freed);
-            balance_to_high |= narf_memory::reclaim::under_low_watermark_node(node);
+            balance_to_high |= under_low_watermark_up_to(node, zone);
             // Keep reserve-pressure fault waiters parked until this bounded
             // balancing cycle finishes. `freed` is gross reclaim progress:
             // swap metadata and compressed payload allocations can consume
@@ -707,6 +566,9 @@ async fn kswapd_kthread(node: usize) {
             // pressure into SIGSEGV.
             pass += 1;
             narf_scheduler::yield_now().await;
+        }
+        if balance_to_high && total_freed == 0 {
+            narf_memory::reclaim::count_kswapd_failure(node, zone);
         }
 
         // OOM-kill ONLY after a genuine exhaustion signal was paired with an
@@ -725,6 +587,9 @@ async fn kswapd_kthread(node: usize) {
         } else {
             request_ticket.and_then(|ticket| reclaim_wait::shortage_of_waiters(ticket, short))
         };
+        let waiter = |constraint| {
+            request_ticket.and_then(|ticket| reclaim_wait::waiter_for(ticket, constraint))
+        };
         match shortage {
             Some(Constraint::None) => {
                 if total_freed == 0 {
@@ -735,7 +600,8 @@ async fn kswapd_kthread(node: usize) {
                     total_freed = narf_memory::reclaim::reclaim_last_try(Constraint::None, 64);
                 }
                 if total_freed == 0 && short(Constraint::None) {
-                    kswapd_out_of_memory(Constraint::None, &mut retries).await;
+                    let waiter = waiter(Constraint::None);
+                    kswapd_out_of_memory(Constraint::None, waiter, &mut retries).await;
                 } else {
                     retries.restart();
                 }
@@ -744,7 +610,7 @@ async fn kswapd_kthread(node: usize) {
                 bound_to = constraint;
                 let freed = narf_memory::reclaim::reclaim_last_try(constraint, 64);
                 if freed == 0 && short(constraint) {
-                    kswapd_out_of_memory(constraint, &mut bound_retries).await;
+                    kswapd_out_of_memory(constraint, waiter(constraint), &mut bound_retries).await;
                 } else {
                     bound_retries.restart();
                 }
@@ -760,13 +626,15 @@ async fn kswapd_kthread(node: usize) {
                 if !short(bound_to) {
                     bound_retries.restart();
                 }
-                if oom_requested && total_freed == 0 {
-                    // Refused without a shortage that shows: the waiters try again,
-                    // but not without a pause.
+                if (oom_requested || short(Constraint::None)) && total_freed == 0 {
+                    // Refused without a shortage that shows, or by one for whom nobody is
+                    // killed: the waiters try again, but not without a pause.
                     narf_time::sleep_ms(1).await;
                 }
             }
         }
+        freed_nothing = total_freed == 0;
+
         // Complete only the allocation-pressure requests this cycle consumed.
         // A proactive/background cycle has no ticket and cannot wake a fault
         // that raced it; that request remains queued for the next cycle.
@@ -2086,6 +1954,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         }
     }
 
+    // A debug kernel says when locks are taken in an order that can deadlock.
+    // In the kernel-test image the harness asks after each test.
+    #[cfg(not(feature = "kernel-test"))]
+    narf_lib::lockdep::set_report_hook(|report| {
+        let _ = writeln!(console::Writer, "WARNING: {report}");
+    });
+
     // aarch64 feature probe — mirrors the x86_64 block above. Gates
     // the MTE/GICv3/PAC enable on actual silicon support so the same
     // kernel image boots across CPU variants.
@@ -2168,13 +2043,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         unsafe {
             aarch64::init_traps();
         }
-        // Dynamic TCB arena (cap-table slots, registries): no
-        // spare MTE tag exists for the TCB, so arena pages stay
-        // untagged Normal memory — reachable like FRAME, never
-        // tagged to a registering domain. Provider allocation
-        // fails over to the flagged global fallback until the
-        // frame allocator is up.
-        narf_memory::tcb_arena::install(false);
+        // Dynamic TCB arena installs after the MMU handoff and
+        // kernel-slot reservation below: before that, Tcb*
+        // allocations are early-pool storage (never heap),
+        // adopted and tagged at install.
         let _ = writeln!(
             console::Writer,
             "  vbar_el1: loaded — 16 EL1 vectors routed"
@@ -2684,14 +2556,6 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 (s.free as u64) * narf_memory::PAGE_SIZE / (1024 * 1024)
             );
 
-            // Size the file page-cache reclaim from RAM (Linux-shaped): let
-            // the cache grow to ~half of RAM as a hard backstop, but reclaim
-            // clean pages once free memory falls below ~3% of total so the
-            // *watermark*, not a fixed cap, is the primary limiter. Sized here
-            // because total RAM is only known after the frame allocator inits.
-            narf_filesystem::page_cache::set_default_capacity_pages(s.total / 2);
-            narf_filesystem::page_cache::set_low_watermark_pages(s.total / 32);
-
             // Install the central reclaim watermarks (min/low/high) — the
             // single free-memory pressure signal the reclaim subsystem
             // (direct reclaim, future kswapd) keys off. See
@@ -2721,6 +2585,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // queues exist — `spawn` here, before `scheduler::init`, would panic.
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
             narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
+            let _ = narf_memory::direct_reclaim::set_in_place_hook(reclaim_wait::reclaim_in_place);
+            narf_filesystem::show_mem::note_present();
+            let _ = narf_memory::slowpath::install_waiter(Some(&reclaim_wait::KERNEL_MEMORY));
+            narf_memory::slowpath::install_reclaim_class(
+                &narf_scheduler::lock_order::RECLAIM_CLASS,
+            );
+            let _ = narf_memory::reclaim::set_make_room_hook(reclaim_wait::make_room_on_own_node);
             // Frees that cross a node back above its high watermark
             // wake its allocation waiters through deferred work.
             narf_lib::deferred_wake::set_work(
@@ -2981,6 +2852,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // The kernel-stack slot exists now: move the BSP's hardirq
                 // stack off its unguarded .bss static.
                 crate::x86_64::percpu::guard_irq_stack();
+                crate::x86_64::percpu::install_softirq_stack();
                 crate::x86_64::gdt::guard_ist_stacks();
                 crate::x86_64::gdt::guard_rsp0_stack();
                 // Tag the IDT/GDT/TSS pages FRAME_TCB (#4011 S5)
@@ -3147,7 +3019,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                             // the phase so the bare-metal status
                             // panel transitions out of StartRust.
                             narf_memory::diag::set_phase(narf_memory::diag::BootPhase::HeapUp);
-                            let _ = writeln!(console::Writer, "  heap: slab is live");
+                            let _ = writeln!(
+                                console::Writer,
+                                "  heap: {} is live",
+                                narf_memory::current_heap_backend_name().unwrap_or("no backend")
+                            );
                             // `setup_log_buf`: honour `log_buf_len=` now that
                             // the rings it asks for can be allocated.
                             if let Some(v) = narf_boot::args().value("log_buf_len") {
@@ -3222,6 +3098,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // from FADT), and a refused publication
                         // leaves the DT description authoritative.
                         #[cfg(target_arch = "aarch64")]
+                        // SAFETY: same RSDP, validated above.
                         match unsafe { narf_acpi::parse_madt_gic_tables(p) } {
                             Ok(d) => {
                                 let gicd =
@@ -4084,6 +3961,34 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  bpf: slot reservation failed: {e:?}");
                     }
                 }
+                // Dynamic TCB arena (cap-table slots, registries):
+                // frame confinement reclaims tag 14 (SCRATCH's)
+                // for the TCB, so arena pages map Tagged Normal
+                // in the TCB window with tag-14 pointers and
+                // their direct-map blocks are retyped Tagged
+                // Normal too (alias closure); with
+                // `frame_confinement=off` or no MTE they stay
+                // untagged dedicated pages — reachable like
+                // FRAME, never tagged to a registering domain
+                // either way. Installed here, after the MMU
+                // handoff and slot reservation, so the provider
+                // can map and tag immediately; pre-install
+                // allocations are early-pool storage adopted
+                // and tagged by this install, never heap.
+                narf_memory::tcb_arena::install({
+                    let mut on = true;
+                    for token in narf_boot::cmdline().split_whitespace() {
+                        if token == "frame_confinement" {
+                            on = true;
+                        } else if let Some(v) = token
+                            .strip_prefix("frame_confinement")
+                            .and_then(|r| r.strip_prefix('='))
+                        {
+                            on = !matches!(v, "off" | "0" | "no" | "false");
+                        }
+                    }
+                    on
+                });
                 // The kernel-stack slot is reserved now; give the boot CPU its
                 // overflow and IRQ stacks before the first task stack exists.
                 crate::aarch64::trap::init_percpu_stacks();
@@ -4387,6 +4292,16 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 let started = unsafe {
                     aarch64::smp::start_aps(psci.present, info.dtb_phys.map(|p| p.raw()))
                 };
+                narf_arch::aarch64::cache::settle_system_ctr();
+                // SAFETY: the DTB was validated by boot/aarch64.
+                let kdump =
+                    unsafe { aarch64::smp::is_kdump_kernel(info.dtb_phys.map(|p| p.raw())) };
+                if narf_memory::aarch64::cnp::settle(kdump) {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  mmu: detected: Common not Private translations"
+                    );
+                }
                 let _ = writeln!(
                     console::Writer,
                     "  smp: started {} AP(s); {} CPU(s) online",
@@ -4456,7 +4371,11 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     );
                     narf_memory::heap::promote_to_slab();
                     narf_memory::diag::set_phase(narf_memory::diag::BootPhase::HeapUp);
-                    let _ = writeln!(console::Writer, "  heap: slab is live");
+                    let _ = writeln!(
+                        console::Writer,
+                        "  heap: {} is live",
+                        narf_memory::current_heap_backend_name().unwrap_or("no backend")
+                    );
                     // `setup_log_buf`: honour `log_buf_len=` now that the
                     // rings it asks for can be allocated.
                     if let Some(v) = narf_boot::args().value("log_buf_len") {
@@ -5343,7 +5262,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             //
             // 2. fs-factory registry walk — every FS driver
             //    (ext2/3/4, FAT, future) registers an
-            //    `Arc<dyn BlockDeviceSync> -> Arc<dyn FsInstance>`
+            //    `TcbArc<dyn BlockDeviceSync> -> TcbArc<dyn FsInstance>`
             //    factory at `Stage::Subsys`. `try_mount_root` walks
             //    `narf_block::block_devices()`, runs
             //    `detect_filesystem` on each, looks up the matching
@@ -6313,6 +6232,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 )
             ))]
             {
+                // Before the first driver asks for a port.
+                narf_memory::ioport::note_standard();
+                narf_memory::ioport::note_fixed(0xCF8, 8, "PCI conf1");
                 init_hpet_and_calibrate_tsc();
 
                 // Anchor CLOCK_REALTIME to CMOS RTC now that the TSC timebase is
@@ -6634,12 +6556,21 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     narf_filesystem::install_caller_capable_hook(narf_userspace::handlers::caller_capable);
     narf_filesystem::install_in_group_hook(narf_userspace::handlers::caller_in_group_or_capable);
     narf_filesystem::install_caller_file_hook(narf_userspace::handlers::caller_file);
+    narf_userspace::commit_log::install();
+    if let Some(pages) = narf_boot::args().parse_value::<u64>("stack_guard_gap") {
+        narf_memory::set_stack_guard_gap(pages);
+    }
 
     // Run the kernel-test harness instead of the async demo when the
     // `kernel-test` feature is on. `run_all_and_exit` never returns.
     #[cfg(feature = "kernel-test")]
     {
         narf_scheduler::release_boot_tasks();
+        narf_lib::sysctl::tcp::configure_for_tests();
+        // IPv4 and IPv6 hear of devices from here on. `install_all_hooks`, which
+        // does this on other boots, is behind this block.
+        cross_crate_init::start_net_events();
+        cross_crate_init::install_net_settings();
         // The application processors started their ticks before the TSC was
         // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
         // took over 6000 timer interrupts a second for the whole suite.
@@ -6752,7 +6683,10 @@ fn init_hpet_and_calibrate_tsc() {
             narf_memory::ioremap::MmioAttrs::Device,
         )
     } {
-        Ok(m) => narf_time::hpet::set_base_phys(m.virt),
+        Ok(m) => {
+            narf_memory::iomem::note_fixed(m.phys, m.len, "HPET 0");
+            narf_time::hpet::set_base_phys(m.virt);
+        }
         Err(e) => {
             let _ = writeln!(console::Writer, "  hpet: ioremap failed: {e:?}");
         }
@@ -7083,7 +7017,11 @@ fn run_async_demo() -> ! {
         let mut spec = narf_scheduler::TaskSpec::kernel_any();
         spec.affinity.preferred = Some(narf_scheduler::affinity::CpuId(cpu));
         let tid = narf_scheduler::spawn_stackful_with_spec(
-            rcu_reclaim_kthread(worker),
+            // What it frees may be what the others wait for.
+            narf_memory::context::scoped(
+                narf_memory::context::AllocFlags::NO_WAIT,
+                rcu_reclaim_kthread(worker),
+            ),
             spec,
             narf_scheduler::StackfulOptions::default(),
         );
@@ -7096,30 +7034,20 @@ fn run_async_demo() -> ! {
     // never allocate a fresh kernel stack while the reserve is exhausted.
     //
     // It runs on any CPU, as in Linux, so that a boot CPU that is stuck cannot
-    // keep a victim's memory. The kswapd workers make the same `reap_all` pass
-    // on their CPUs, and `reap_all` lets one pass run at a time.
+    // keep a victim's memory. Who asks for the OOM killer makes the same `reap_all` pass
+    // on its CPU, and `reap_all` lets one pass run at a time.
     let oom_reaper_tid = narf_scheduler::spawn_stackful_with_spec(
-        oom_reaper_kthread(),
+        as_kswapd(oom_reaper_kthread()),
         narf_scheduler::TaskSpec::kernel_any(),
         narf_scheduler::StackfulOptions::default(),
     );
     narf_userspace::handlers::set_proc_comm(oom_reaper_tid.raw(), "oom_reaper");
     narf_memory::oom::set_reaper_wake_hook(oom_reaper_kick);
 
-    // Spawn parallel kswapd workers per online NUMA node
-    // (`kswapd<node>.<worker>`): leader + helpers reclaiming
-    // disjoint hash partitions. Count: build-time TOML default,
-    // overridden by boot cmdline `kswapd_threads=N` (0 = auto:
-    // min(node CPUs, 8)), live-resizable via
-    // `vm.kswapd_threads_per_node`.
-    {
-        if let Some(n) = narf_boot::args().parse_value::<usize>("kswapd_threads") {
-            narf_memory::reclaim::set_kswapd_threads_per_node(n);
-        }
-        narf_memory::reclaim::set_kswapd_resize_hook(kswapd_resize_hook);
-        for node in narf_memory::frame::online_nodes() {
-            kswapd_spawn_workers(node, kswapd_effective_workers(node));
-        }
+    // A kswapd for each node with memory, and for one that gets its first later.
+    narf_memory::reclaim::set_kswapd_run_hook(kswapd_run);
+    for node in narf_memory::frame::online_nodes() {
+        kswapd_run(node);
     }
 
     #[cfg(feature = "boot-init")]
@@ -7272,10 +7200,9 @@ fn boot_userspace_init() {
     if narf_boot::args().has_flag("zram") {
         narf_memory::install_default_swap_if_unset();
     }
-    // Install the anon-reclaim policy so kswapd can swap out cold private
-    // anonymous pages once clean caches + shrinkers no longer cover the
-    // watermark deficit (before resorting to the OOM killer).
-    narf_userspace::anon_reclaim::install();
+    // An address space whose last user turns out to be a pass of reclaim ends on
+    // a worker.
+    narf_userspace::last_users::install();
     // Install the root→AddressSpace resolver so physical-frame migration
     // (compaction) can map a frame's rmap owners back to their address spaces.
     narf_userspace::migrate::install();
@@ -7631,13 +7558,13 @@ fn boot_userspace_init() {
     // 16 MiB to bound the kernel-heap allocation in case the disk
     // returns a huge stat.
     async fn try_load_from_root(name: &'static str) -> Option<alloc::vec::Vec<u8>> {
-        use alloc::sync::Arc;
         use narf_filesystem::{registry, resolve_async, DirOps};
+        use narf_lib::tcb_arena::TcbArc;
 
         let abs = alloc::format!("/{}", name);
         // Pull `(root_dir, rel_path)` out under the registry lock so
         // we don't hold it across awaits.
-        let pair: Option<(Arc<dyn DirOps>, alloc::string::String)> = registry()
+        let pair: Option<(TcbArc<dyn DirOps>, alloc::string::String)> = registry()
             .resolve_absolute(&abs, |fs, rel| {
                 (fs.root(), alloc::string::String::from(rel))
             });

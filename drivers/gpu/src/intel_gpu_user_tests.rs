@@ -5,6 +5,7 @@
 // Native userspace ioctl -> actual GT/CT/PPGTT ownership tests. The mailbox
 // only transports calls to the !Send device model; all fences come from GuCGt.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use crate::{
     intel_gpu_engine::Engine,
     intel_gpu_exec::PpgttProbeResult,
@@ -299,7 +300,8 @@ impl Mailbox {
             .submit_user_batch(now, pending.context.clone(), pending.batch)
             .unwrap();
         *pending.reply.result.lock() = Some(Ok(fence.clone()));
-        if let Some(waker) = pending.reply.waker.lock().take() {
+        let waker = pending.reply.waker.lock().take();
+        if let Some(waker) = waker {
             waker.wake();
         }
         (pending.context, fence)
@@ -373,7 +375,7 @@ fn smoke_userspace_execbuffer_ioctl_order_close_and_completion() -> TestResult {
     let platform = GtPlatform::Integrated(crate::intel_gpu::Generation::MeteorLake);
     let (w, arena, mut gt) = hardware_model(platform, 0xdfc);
     prime(&mut gt, &w, 0xdfc);
-    let backend = Arc::new(Mailbox {
+    let backend = TcbArc::new(Mailbox {
         status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
@@ -566,7 +568,7 @@ fn smoke_userspace_i915_copy_engine_legacy_ring_and_engine_map() -> TestResult {
     let platform = GtPlatform::Alchemist;
     let (w, arena, mut gt) = hardware_model(platform, 0x130044);
     prime(&mut gt, &w, 0x130044);
-    let backend = Arc::new(Mailbox {
+    let backend = TcbArc::new(Mailbox {
         status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
@@ -863,7 +865,7 @@ fn smoke_userspace_primary_render_nodes_and_context_namespaces() -> TestResult {
     let platform = GtPlatform::Battlemage;
     let (w, arena, mut gt) = hardware_model(platform, 0xdfc);
     prime(&mut gt, &w, 0xdfc);
-    let backend = Arc::new(Mailbox {
+    let backend = TcbArc::new(Mailbox {
         status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
@@ -1677,7 +1679,7 @@ fn smoke_userspace_i915_copy1_query_map_and_execution() -> TestResult {
     let platform = GtPlatform::Battlemage;
     let (w, arena, mut gt) = hardware_model(platform, 0xdfc);
     prime(&mut gt, &w, 0xdfc);
-    let backend = Arc::new(Mailbox {
+    let backend = TcbArc::new(Mailbox {
         status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,

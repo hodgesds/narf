@@ -9,8 +9,8 @@
 //! waits for the writes in progress end with a fatal signal.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::request::BackgroundEnd;
 use super::writeback::LastWrite;
@@ -54,7 +54,7 @@ pub(super) struct IoUse {
     /// no more direct writes go on beside each other.
     pub(super) cached: bool,
     /// The backing that every file open on the inode has to have.
-    pub(super) backing: Option<Arc<FuseBacking>>,
+    pub(super) backing: Option<TcbArc<FuseBacking>>,
 }
 
 /// `ff->iomode`.
@@ -68,7 +68,7 @@ enum IoMode {
 /// `struct fuse_file`: what FUSE_OPEN or FUSE_CREATE gave. Going, it is
 /// released.
 pub(super) struct FuseHandle {
-    pub(super) inode: Arc<FuseInode>,
+    pub(super) inode: TcbArc<FuseInode>,
     pub(super) fh: u64,
     /// `FOPEN_*`.
     pub(super) open_flags: u32,
@@ -78,7 +78,7 @@ pub(super) struct FuseHandle {
     unknown: bool,
     /// It was truncated with the open.
     pub(super) truncated: bool,
-    pub(super) backing: Option<Arc<FuseBacking>>,
+    pub(super) backing: Option<TcbArc<FuseBacking>>,
     io: narf_lib::sync::IrqSafeSpinLock<IoMode>,
     /// The last use left something to be written.
     pub(super) last: narf_lib::sync::IrqSafeSpinLock<Option<LastWrite>>,
@@ -148,7 +148,10 @@ impl FuseConnection {
 
 impl FuseInode {
     /// `fuse_open`: open the node with these flags of open(2).
-    pub(super) async fn open(self: &Arc<Self>, flags: u32) -> Result<Arc<FuseHandle>, FsError> {
+    pub(super) async fn open(
+        self: &TcbArc<Self>,
+        flags: u32,
+    ) -> Result<TcbArc<FuseHandle>, FsError> {
         const ENOSYS: i32 = 38;
         self.check_good()?;
         let conn = &self.conn;
@@ -189,17 +192,17 @@ impl FuseInode {
     /// `fuse_finish_open`, and what `fuse_open` and `fuse_create_open` do after
     /// it: the server opened the node, or it has no open files (`None`).
     pub(super) async fn opened(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         flags: u32,
         answer: Option<FuseOpenOut>,
-    ) -> Result<Arc<FuseHandle>, FsError> {
+    ) -> Result<TcbArc<FuseHandle>, FsError> {
         let truncated = flags & O_TRUNC != 0 && self.conn.has(FuseInitFlag::AtomicOTrunc);
         let open = answer.unwrap_or(FuseOpenOut {
             open_flags: FOPEN_KEEP_CACHE,
             ..Default::default()
         });
         let mut handle = FuseHandle {
-            inode: Arc::clone(self),
+            inode: TcbArc::clone(self),
             fh: open.fh,
             open_flags: open.open_flags,
             // `do_dentry_open` takes these off again.
@@ -232,12 +235,12 @@ impl FuseInode {
         } else if !handle.has(FOPEN_KEEP_CACHE) {
             self.invalidate(0, u64::MAX);
         }
-        let handle = Arc::new(handle);
+        let handle = TcbArc::new(handle);
         if handle.writable() {
             // `fuse_link_write_file`.
-            let mut writers = self.writers.lock();
+            let mut writers = narf_lib::sync::lock_with_spare(|| self.writers.lock(), 1);
             writers.retain(|writer| writer.strong_count() != 0);
-            writers.push(Arc::downgrade(&handle));
+            writers.push(TcbArc::downgrade(&handle));
         }
         Ok(handle)
     }
@@ -308,9 +311,13 @@ impl FuseInode {
 
     /// `fuse_inode_uncached_io_start`: something bypasses the page cache, which
     /// no file open uses then: a direct write, or a file on `backing`.
-    pub(super) fn start_uncached(&self, backing: Option<&Arc<FuseBacking>>) -> Result<(), FsError> {
+    pub(super) fn start_uncached(
+        &self,
+        backing: Option<&TcbArc<FuseBacking>>,
+    ) -> Result<(), FsError> {
         let mut io = self.io.lock();
-        let other = |old: &Arc<FuseBacking>| backing.is_some_and(|new| !Arc::ptr_eq(old, new));
+        let other =
+            |old: &TcbArc<FuseBacking>| backing.is_some_and(|new| !TcbArc::ptr_eq(old, new));
         if io.users > 0 || io.backing.as_ref().is_some_and(other) {
             return Err(FsError::Busy);
         }

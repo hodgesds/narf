@@ -28,7 +28,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::tcb_arena::TcbVec;
@@ -42,11 +41,12 @@ use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use super::pci_dev::{add_store_attr, device_kobj, errno};
 use super::{
-    bin_ops, get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
+    get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
     kobject_emit_uevent, kobject_emit_uevent_env, pci_host_name, pci_slot_name, Kobject,
 };
 use crate::uevent::UeventAction;
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The registry authority for the PCI writes userspace makes through
 /// sysfs. Every such file is root-only (0200 / 0220 / 0644); sysfs brokers
@@ -224,7 +224,6 @@ fn removed(d: &BusDevice) {
     let slot = pci_slot_name(addr);
     if let Some(kobj) = device_kobj(addr) {
         kobject_emit_uevent(&kobj, UeventAction::Remove);
-        clear_bin_ops(&kobj);
         // device_del → acpi_device_notify_remove → acpi_unbind_one.
         super::acpi_bus::acpi_unbind_one(&kobj);
     }
@@ -249,17 +248,8 @@ fn removed(d: &BusDevice) {
     }
 }
 
-fn clear_bin_ops(kobj: &Arc<Kobject>) {
-    bin_ops::clear_all(kobj);
-    for name in kobj.child_names() {
-        if let Some(child) = kobj.get_child(&name) {
-            clear_bin_ops(&child);
-        }
-    }
-}
-
 /// `/sys/bus/pci/drivers/<driver>/`, created with the driver's link.
-fn driver_dir(driver: &str) -> Arc<Kobject> {
+fn driver_dir(driver: &str) -> TcbArc<Kobject> {
     let root = get_root();
     let bus = get_or_create_child(&root, "bus");
     let pci = get_or_create_child(&bus, "pci");

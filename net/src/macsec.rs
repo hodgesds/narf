@@ -32,7 +32,7 @@
 //! Keys are [`SaKey`]s: zeroed on drop, never printed by `Debug`.
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use zeroize::Zeroize;
 
@@ -793,10 +793,12 @@ static OFFLOADS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(TcbVec::new())
 /// `false` when `iface` is not registered. Unregistering the interface
 /// drops it.
 pub fn set_macsec_offload(iface: &str, ops: Arc<dyn MacsecOffload>) -> bool {
+    let _stack = crate::crossing::into_stack();
+    narf_memory::debug_assert_shared(&*ops);
     if crate::iface::lookup(iface).is_none() {
         return false;
     }
-    let mut reg = OFFLOADS.lock();
+    let mut reg = lock_with_spare(|| OFFLOADS.lock(), 1);
     reg.retain(|(n, _)| n != iface);
     reg.push((String::from(iface), ops));
     true
@@ -896,6 +898,7 @@ pub(crate) fn __macsec_pn_wrapped(secy: &SecY, tx_sa: &TxSa) {
 /// being active and, while `secy` protects frames, the SecY stops being
 /// operational. `secy` is any view of the live SecY.
 pub fn macsec_pn_wrapped(secy: &SecY, tx_sa: &TxSa) {
+    let _stack = crate::crossing::into_stack();
     let _lock = tx_sa.pn_lock();
     __macsec_pn_wrapped(secy, tx_sa);
 }

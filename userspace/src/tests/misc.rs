@@ -6,6 +6,7 @@
 
 #![allow(unused_imports)]
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn smoke_userspace_syscall_table_roundtrip() -> TestResult {
     use crate::{Syscall, SyscallTable};
@@ -154,7 +155,7 @@ fn smoke_userspace_shared_ring_kick_round_trip() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user"),
     };
-    *USER_AS_SR.lock() = Some(addr_space);
+    drop(USER_AS_SR.replace(Some(addr_space)));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -310,7 +311,7 @@ fn smoke_userspace_shared_ring_kick_round_trip() -> TestResult {
         return TestResult::Fail("wrong-domain completion was not Forbidden");
     }
 
-    *USER_AS_SR.lock() = None;
+    drop(USER_AS_SR.replace(None));
     crate::fd::__test_reset();
     crate::handlers::__test_bootstrap_reset();
     __test_clear_global();
@@ -358,7 +359,7 @@ fn smoke_userspace_bootstrap_rings_round_trip() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    *USER_AS_RT.lock() = Some(addr_space);
+    drop(USER_AS_RT.replace(Some(addr_space)));
 
     install_address_space_lookup(rt_as_lookup);
     install_task_id_lookup(rt_task_lookup);
@@ -398,7 +399,7 @@ fn smoke_userspace_bootstrap_rings_round_trip() -> TestResult {
     };
     kernel_syscall_entry(Syscall::Bootstrap.raw(), &mut ctx);
     if !matches!(ctx.ret, Some(r) if r.status == SyscallReturn::OK) {
-        *USER_AS_RT.lock() = None;
+        drop(USER_AS_RT.replace(None));
         __test_clear_global();
         crate::handlers::__test_bootstrap_reset();
         return TestResult::Fail("Bootstrap returned non-Ok");
@@ -409,7 +410,7 @@ fn smoke_userspace_bootstrap_rings_round_trip() -> TestResult {
     let kernel_ends = match crate::take_kernel_ends(FAKE_TASK) {
         Some(e) => e,
         None => {
-            *USER_AS_RT.lock() = None;
+            drop(USER_AS_RT.replace(None));
             __test_clear_global();
             crate::handlers::__test_bootstrap_reset();
             return TestResult::Fail("kernel ring ends missing post-Bootstrap");
@@ -418,7 +419,7 @@ fn smoke_userspace_bootstrap_rings_round_trip() -> TestResult {
     let user_ends = match crate::take_user_ends(FAKE_TASK) {
         Some(e) => e,
         None => {
-            *USER_AS_RT.lock() = None;
+            drop(USER_AS_RT.replace(None));
             __test_clear_global();
             crate::handlers::__test_bootstrap_reset();
             return TestResult::Fail("user ring ends missing post-Bootstrap");
@@ -453,7 +454,7 @@ fn smoke_userspace_bootstrap_rings_round_trip() -> TestResult {
 
     narf_scheduler::run_until_empty();
 
-    *USER_AS_RT.lock() = None;
+    drop(USER_AS_RT.replace(None));
     __test_clear_global();
     crate::handlers::__test_bootstrap_reset();
 
@@ -3684,9 +3685,9 @@ fn smoke_abi_dispatcher_serves_file_ops() -> TestResult {
     }
     struct StubDir;
     impl DirOps for StubDir {
-        fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
             if name == "f" {
-                Some(Arc::new(StubFile))
+                Some(TcbArc::new(StubFile))
             } else {
                 None
             }
@@ -3697,8 +3698,8 @@ fn smoke_abi_dispatcher_serves_file_ops() -> TestResult {
     }
     struct StubFs;
     impl FsInstance for StubFs {
-        fn root(&self) -> Arc<dyn DirOps> {
-            Arc::new(StubDir)
+        fn root(&self) -> TcbArc<dyn DirOps> {
+            TcbArc::new(StubDir)
         }
         fn name(&self) -> &str {
             "stub_abi"
@@ -3726,7 +3727,7 @@ fn smoke_abi_dispatcher_serves_file_ops() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    *USER_AS_ABI.lock() = Some(addr_space);
+    drop(USER_AS_ABI.replace(Some(addr_space)));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -3850,7 +3851,7 @@ fn smoke_abi_dispatcher_serves_file_ops() -> TestResult {
 
     narf_scheduler::run_until_empty();
 
-    *USER_AS_ABI.lock() = None;
+    drop(USER_AS_ABI.replace(None));
     crate::fd::__test_reset();
     crate::handlers::__test_bootstrap_reset();
     __test_clear_global();
@@ -3901,7 +3902,7 @@ fn smoke_abi_dispatcher_serves_mmap() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    *USER_AS_MMAP.lock() = Some(addr_space);
+    drop(USER_AS_MMAP.replace(Some(addr_space)));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -4012,7 +4013,7 @@ fn smoke_abi_dispatcher_serves_mmap() -> TestResult {
 
     narf_scheduler::run_until_empty();
 
-    *USER_AS_MMAP.lock() = None;
+    drop(USER_AS_MMAP.replace(None));
     crate::fd::__test_reset();
     crate::handlers::__test_bootstrap_reset();
     __test_clear_global();
@@ -4828,8 +4829,12 @@ fn smoke_userspace_hung_task_reports_blocked_kernel_task() -> TestResult {
     let due_text = narf_console::klog::text_since(seq);
     let disabled = crate::task::check_hung_kernel_tasks(now + 9 * TIMEOUT, 0, &warnings);
     drop(holder);
-    let deadline = narf_scheduler::narf_time::monotonic_ns() + SEC;
+    // Another CPU may have the task, and a host with fewer CPUs than this machine can leave
+    // that one off for more than a second.
+    let deadline = narf_scheduler::narf_time::monotonic_ns() + 30 * SEC;
     while !TOOK.load(Ordering::Acquire) && narf_scheduler::narf_time::monotonic_ns() < deadline {
+        // The task may be on a CPU that waits for this one's answer.
+        narf_lib::sync::service_masked_spin();
         let _ = narf_scheduler::poll_one_round();
     }
     let seq = narf_console::klog::next_seq();
@@ -4855,7 +4860,10 @@ fn smoke_userspace_hung_task_reports_blocked_kernel_task() -> TestResult {
     if disabled != 0 {
         return TestResult::Fail("hung_task_timeout_secs=0 must disable the kernel check");
     }
-    if !TOOK.load(Ordering::Acquire) || has(&after, mine.as_bytes()) {
+    if !TOOK.load(Ordering::Acquire) {
+        return TestResult::Fail("the task did not get the mutex that was let go");
+    }
+    if has(&after, mine.as_bytes()) {
         return TestResult::Fail("a wait that ended was still reported");
     }
     TestResult::Pass

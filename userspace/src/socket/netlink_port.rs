@@ -8,10 +8,10 @@
 //! namespace, and the process id for the first socket that does not ask for
 //! one.
 
-use super::{SocketFile, NETLINK_SOCKETS};
-use alloc::sync::{Arc, Weak};
+use super::{live_sockets, SocketFile, NETLINK_SOCKETS};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, Ordering};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// The largest id of `netlink_autobind`'s search, below every process id.
 const ROVER_TOP: i32 = -4097;
@@ -37,16 +37,14 @@ fn next_rover() -> u32 {
 /// Every open netlink socket. The caller lets go of them without the lock: a
 /// reference may turn out to be the last one, and what closes with that socket
 /// may tell the others.
-pub(super) fn netlink_sockets() -> Vec<Arc<SocketFile>> {
-    let mut sockets = NETLINK_SOCKETS.lock();
-    sockets.retain(|weak| weak.strong_count() != 0);
-    sockets.iter().filter_map(Weak::upgrade).collect()
+pub(super) fn netlink_sockets() -> Vec<TcbArc<SocketFile>> {
+    live_sockets(&NETLINK_SOCKETS)
 }
 
 impl SocketFile {
     /// `netlink_getsockbyportid`: the socket of this one's protocol and network
     /// namespace that has `portid`, unless it is connected to another one.
-    pub(super) fn netlink_peer(&self, portid: u32) -> Option<Arc<Self>> {
+    pub(super) fn netlink_peer(&self, portid: u32) -> Option<TcbArc<Self>> {
         let target = netlink_sockets().into_iter().find(|socket| {
             socket.protocol == self.protocol
                 && socket.net_ns_id() == self.net_ns_id()
@@ -85,12 +83,20 @@ impl SocketFile {
             return None;
         }
         // Declared before the lock, so dropped after it ([`netlink_sockets`]).
-        let mut held: Vec<Arc<Self>> = Vec::new();
-        let mut sockets = NETLINK_SOCKETS.lock();
-        sockets.retain(|weak| weak.strong_count() != 0);
-        held.extend(sockets.iter().filter_map(Weak::upgrade));
+        let mut held: Vec<TcbArc<Self>> = Vec::new();
+        let sockets = loop {
+            let mut sockets = NETLINK_SOCKETS.lock();
+            sockets.retain(|weak| weak.strong_count() != 0);
+            let most = sockets.len();
+            if most <= held.capacity() {
+                break sockets;
+            }
+            drop(sockets);
+            held.reserve(most);
+        };
+        held.extend(sockets.iter().filter_map(TcbWeak::upgrade));
         let in_use = held.iter().any(|socket| {
-            !core::ptr::eq(Arc::as_ptr(socket), self)
+            !core::ptr::eq(TcbArc::as_ptr(socket), self)
                 && socket.protocol == self.protocol
                 && socket.net_ns_id() == self.net_ns_id()
                 && socket.netlink_portid.load(Ordering::Acquire) == portid

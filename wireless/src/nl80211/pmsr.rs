@@ -19,6 +19,8 @@ use crate::pmsr::{
     PREAMBLE_HE, STATUS_FAILURE, TYPE_FTM, WIDTH_10, WIDTH_160, WIDTH_20, WIDTH_20_NOHT, WIDTH_320,
     WIDTH_40, WIDTH_5, WIDTH_80, WIDTH_80P80,
 };
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_map::TcbChunks;
 
 pub(super) const PEER_MEASUREMENT_START: u8 = 131;
 const PEER_MEASUREMENT_RESULT: u8 = 132;
@@ -126,7 +128,7 @@ struct Entry {
     portid: u32,
 }
 
-static REQUESTS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static REQUESTS: SharedRegistryLock<TcbChunks<Entry>> = SharedRegistryLock::new(TcbChunks::new());
 
 /// `nl80211_send_pmsr_capa` (`nl80211_send_pmsr_ftm_capa`): the
 /// NL80211_ATTR_PEER_MEASUREMENTS nest body of GET_WIPHY.
@@ -485,7 +487,10 @@ pub(super) fn parse(
 }
 
 /// The wdev the request names: NL80211_ATTR_IFINDEX, else NL80211_ATTR_WDEV.
-fn target(attrs: &[(u16, &[u8])], namespace: u64) -> Result<Arc<dyn crate::WirelessNetIface>, i32> {
+fn target(
+    attrs: &[(u16, &[u8])],
+    namespace: u64,
+) -> Result<TcbArc<dyn crate::WirelessNetIface>, i32> {
     if attr(attrs, 3).is_some() {
         return netdev_from_attrs(attrs, namespace).map(|(_, iface)| iface);
     }
@@ -716,7 +721,7 @@ pub fn complete(name: &str, cookie: u64) {
 /// `cfg80211_pmsr_process_abort` for the entries `matches` selects:
 /// `rdev_abort_pmsr`, then free without a completion.
 fn abort_where(matches: impl Fn(&Entry) -> bool) {
-    let aborted: Vec<Entry> = {
+    let aborted: TcbChunks<Entry> = {
         let mut requests = REQUESTS.lock();
         let (aborted, kept) = core::mem::take(&mut *requests)
             .into_iter()

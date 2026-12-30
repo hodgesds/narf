@@ -13,8 +13,9 @@
 //! the interface the request names ([`authority`]).
 
 use super::*;
-use alloc::{string::String, sync::Arc, vec::Vec};
-use narf_lib::sync::IrqSafeSpinLock;
+use alloc::{string::String, vec::Vec};
+use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{publish_event, RequestContext};
 use zeroize::Zeroizing;
 
@@ -255,7 +256,7 @@ impl Cache {
         u32::try_from(now.saturating_sub(at) / 1_000_000).unwrap_or(u32::MAX)
     }
 }
-static CACHE: IrqSafeSpinLock<Vec<Cache>> = IrqSafeSpinLock::new(Vec::new());
+static CACHE: SharedRegistryLock<Vec<Cache>> = SharedRegistryLock::new(Vec::new());
 
 /// Called only by the typed, exact-source radio event facade after native
 /// BSS admission. A background scan never replaces another identity's cache
@@ -2886,7 +2887,7 @@ fn interface_name<'a>(attrs: &[(u16, &'a [u8])]) -> Result<&'a str, i32> {
 fn netdev_from_attrs(
     attrs: &[(u16, &[u8])],
     namespace: u64,
-) -> Result<(u32, Arc<dyn crate::WirelessNetIface>), i32> {
+) -> Result<(u32, TcbArc<dyn crate::WirelessNetIface>), i32> {
     let index = u32_attr(attrs, 3)?.ok_or(EINVAL)?;
     let iface = crate::registry::list()
         .into_iter()
@@ -3562,11 +3563,11 @@ async fn current_mlme<F: core::future::Future>(
 }
 
 /// [`run_mlme`] as a task, in its place among the requests of the radio.
-fn spawn_mlme(iface: Arc<dyn crate::WirelessNetIface>, ns: u64, index: u32, exec: MlmeExec) {
+fn spawn_mlme(iface: TcbArc<dyn crate::WirelessNetIface>, ns: u64, index: u32, exec: MlmeExec) {
     crate::wiphy_work::spawn(iface.wiphy_id(), run_mlme(iface, ns, index, exec));
 }
 
-async fn run_mlme(iface: Arc<dyn crate::WirelessNetIface>, ns: u64, index: u32, exec: MlmeExec) {
+async fn run_mlme(iface: TcbArc<dyn crate::WirelessNetIface>, ns: u64, index: u32, exec: MlmeExec) {
     if !current_link(iface.as_ref(), ns, index) {
         return;
     }
@@ -3874,7 +3875,7 @@ fn cached_bss(
 /// then runs asynchronously and reports as cfg80211 does.
 fn sme_command(
     command: u8,
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     index: u32,
     attrs: &[(u16, &[u8])],
     context: &RequestContext<'_>,
@@ -4913,7 +4914,7 @@ fn ap_station_flags(attrs: &[(u16, &[u8])]) -> Result<ApStationFlags, i32> {
 }
 
 async fn execute(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     admin: narf_net::AdminHandle,
     ns: u64,
     index: u32,
@@ -5182,7 +5183,7 @@ async fn execute(
 /// port state/events; this result reports only parsing and dispatch admission.
 #[cfg(any(test, feature = "kernel-test"))]
 pub async fn connect_for_test(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     raw_attrs: &[u8],
 ) -> Result<(), i32> {
     let attrs = attributes(raw_attrs)?;

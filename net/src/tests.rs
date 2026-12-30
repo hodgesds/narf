@@ -189,6 +189,37 @@ kernel_test_in!(
     smoke_network_namespace_transport_tables_are_isolated
 );
 
+/// A network namespace ends whatever number of packet sockets others have open.
+fn smoke_net_namespace_leaves_many_packet_sockets() -> TestResult {
+    use crate::raw_sock::{remove_namespace, snapshot_in, PacketSock, SOCK_RAW};
+
+    const STAYS: u64 = 603;
+    const ENDS: u64 = 604;
+    const SOCKETS: usize = 5000;
+    let open = |net_ns: u64| -> alloc::vec::Vec<_> {
+        (0..SOCKETS)
+            .map(|_| PacketSock::create(net_ns, SOCK_RAW, 0, 212_992))
+            .collect()
+    };
+    let stay = open(STAYS);
+    let end = open(ENDS);
+    remove_namespace(ENDS);
+    let left = (snapshot_in(STAYS).len(), snapshot_in(ENDS).len());
+    remove_namespace(STAYS);
+    let none = snapshot_in(STAYS).is_empty();
+    for sock in stay.iter().chain(&end) {
+        sock.release();
+    }
+    if left != (SOCKETS, 0) || !none {
+        return TestResult::Fail("a namespace took the wrong sockets with it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/namespace",
+    smoke_net_namespace_leaves_many_packet_sockets
+);
+
 fn smoke_net_loopback_register() -> TestResult {
     use crate::{bootstrap_authority, register_loopback_named, registry, Loopback};
 
@@ -5333,33 +5364,6 @@ fn smoke_ipv6_solicited_node_multicast() -> TestResult {
 }
 kernel_test_in!("net/ipv6", smoke_ipv6_solicited_node_multicast);
 
-/// MLDv2 join report contains the requested group address.
-fn smoke_ipv6_mld_join_report() -> TestResult {
-    use crate::ipv6::mld::{build_join_report, ICMPV6_MLD2_REPORT};
-
-    // Group: ff02::fb (mDNS).
-    let mut group = [0u8; 16];
-    group[0] = 0xFF;
-    group[1] = 0x02;
-    group[15] = 0xFB;
-    let body = build_join_report(group);
-    if body[0] != ICMPV6_MLD2_REPORT {
-        return TestResult::Fail("MLD2 Report type wrong");
-    }
-    // Body bytes 6..8 = number of records (1 for join).
-    let nr = u16::from_be_bytes([body[6], body[7]]);
-    if nr != 1 {
-        return TestResult::Fail("expected exactly one record");
-    }
-    // Record header: type(1) + auxlen(1) + #sources(2) + group(16).
-    // Starts at byte 8.
-    if body[12..28] != group {
-        return TestResult::Fail("group not embedded correctly");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("net/ipv6", smoke_ipv6_mld_join_report);
-
 // ── netfilter smokes ────────────────────────────────────────────────
 
 /// Build a minimal IPv4 + TCP packet for the netfilter smokes.
@@ -6575,7 +6579,7 @@ fn smoke_route_lpm_specific_wins() -> TestResult {
             addr: Ipv4Addr([0, 0, 0, 0]),
             prefix_len: 0,
         },
-        gateway: Some(Ipv4Addr([10, 0, 2, 2])),
+        gateway: Some(Ipv4Addr([10, 0, 2, 2]).into()),
         iface: String::from("eth0"),
         src_hint: None,
         metric: 100,
@@ -6647,7 +6651,7 @@ fn smoke_route_default_fallback() -> TestResult {
     route_add(Route {
         net_ns_id: 0,
         dst: default_net,
-        gateway: Some(Ipv4Addr([10, 0, 2, 2])),
+        gateway: Some(Ipv4Addr([10, 0, 2, 2]).into()),
         iface: String::from("eth0"),
         src_hint: None,
         metric: 100,
@@ -6673,7 +6677,7 @@ fn smoke_route_default_fallback() -> TestResult {
     if r.dst.prefix_len != 0 {
         return TestResult::Fail("expected default route (prefix 0)");
     }
-    if r.gateway != Some(Ipv4Addr([10, 0, 2, 2])) {
+    if r.gateway != Some(Ipv4Addr([10, 0, 2, 2]).into()) {
         return TestResult::Fail("gateway mismatch on default route");
     }
     let r2 = match r2 {
@@ -6757,7 +6761,7 @@ fn smoke_src_selection_via_gateway() -> TestResult {
             addr: Ipv4Addr([0, 0, 0, 0]),
             prefix_len: 0,
         },
-        gateway: Some(Ipv4Addr([192, 168, 1, 1])),
+        gateway: Some(Ipv4Addr([192, 168, 1, 1]).into()),
         iface: String::from("eth0"),
         src_hint: None,
         metric: 100,
@@ -6776,7 +6780,7 @@ fn smoke_src_selection_via_gateway() -> TestResult {
     if src.0 != [192, 168, 1, 10] {
         return TestResult::Fail("src should be 192.168.1.10");
     }
-    if gw != Some(Ipv4Addr([192, 168, 1, 1])) {
+    if gw != Some(Ipv4Addr([192, 168, 1, 1]).into()) {
         return TestResult::Fail("gateway mismatch");
     }
     TestResult::Pass
@@ -6823,8 +6827,9 @@ fn smoke_arp_cache_reachable_to_stale() -> TestResult {
 }
 kernel_test_in!("net/arp_cache", smoke_arp_cache_reachable_to_stale);
 
-fn smoke_arp_cache_eviction_lru() -> TestResult {
-    use crate::arp_cache::{__reset_for_test, entry_count, get_entry, insert, MAX_ENTRIES};
+/// `neigh_alloc`: a full table of neighbours in use refuses a new one, until one goes.
+fn smoke_arp_cache_refuses_past_gc_thresh3() -> TestResult {
+    use crate::arp_cache::{__reset_for_test, entry_count, get_entry, insert, remove, MAX_ENTRIES};
 
     __reset_for_test();
     for i in 0u32..MAX_ENTRIES as u32 {
@@ -6837,15 +6842,20 @@ fn smoke_arp_cache_eviction_lru() -> TestResult {
     }
     let overflow_ip = [10u8, 99, 99, 99];
     insert("eth0", overflow_ip, [0xFFu8; 6]);
-    if entry_count("eth0") > MAX_ENTRIES {
-        return TestResult::Fail("cache exceeded MAX_ENTRIES after eviction");
+    let refused = get_entry("eth0", overflow_ip).is_none() && entry_count("eth0") == MAX_ENTRIES;
+    remove("eth0", 0x0A000100u32.to_be_bytes());
+    insert("eth0", overflow_ip, [0xFFu8; 6]);
+    let entered = get_entry("eth0", overflow_ip).is_some();
+    __reset_for_test();
+    if !refused {
+        return TestResult::Fail("a full table took a new neighbour for one in use");
     }
-    if get_entry("eth0", overflow_ip).is_none() {
-        return TestResult::Fail("overflow entry should be in cache");
+    if !entered {
+        return TestResult::Fail("a table with room refused a neighbour");
     }
     TestResult::Pass
 }
-kernel_test_in!("net/arp_cache", smoke_arp_cache_eviction_lru);
+kernel_test_in!("net/arp_cache", smoke_arp_cache_refuses_past_gc_thresh3);
 
 fn smoke_arp_cache_multi_iface_separation() -> TestResult {
     use crate::arp_cache::{__reset_for_test, get_entry, insert};
@@ -6910,7 +6920,13 @@ fn smoke_iface_addr_connected_route_auto_installed() -> TestResult {
         return TestResult::Fail("removing a secondary deleted the primary's route");
     }
     iface_add_addr("eth0", secondary, 16);
-    crate::ifaddr::iface_del_addr("eth0", primary, 16);
+    {
+        use narf_lib::sysctl::ipv4_conf::{device, set_device, Key};
+        let old = device("eth0", Key::PromoteSecondaries);
+        set_device("eth0", Key::PromoteSecondaries, 1);
+        crate::ifaddr::iface_del_addr("eth0", primary, 16);
+        set_device("eth0", Key::PromoteSecondaries, old);
+    }
     if source() != Some(secondary) {
         return TestResult::Fail("retained address did not become the prefix source");
     }
@@ -6984,7 +7000,7 @@ fn smoke_route_oif_lookup_takes_the_longest_prefix_on_the_device() -> TestResult
                 addr: Ipv4Addr([0; 4]),
                 prefix_len: 0,
             },
-            gateway: Some(Ipv4Addr(gateway)),
+            gateway: Some(Ipv4Addr(gateway).into()),
             iface: String::from(iface),
             src_hint: None,
             metric,
@@ -7007,13 +7023,13 @@ fn smoke_route_oif_lookup_takes_the_longest_prefix_on_the_device() -> TestResult
     let off_link = route_lookup_oif_in(0, Ipv4Addr([1, 1, 1, 1]), B);
     __reset_for_test();
     ifaddr_reset();
-    if lan.gateway.is_some() || lan.nexthop != Ipv4Addr([10, 48, 2, 9]) || lan.iface != B {
+    if lan.gateway.is_some() || lan.nexthop.v4() != Some([10, 48, 2, 9]) || lan.iface != B {
         return TestResult::Fail("a LAN destination bound to B went via B's default gateway");
     }
     if lan.src != Ipv4Addr(B_IP) {
         return TestResult::Fail("the on-link route through B did not source from B's address");
     }
-    if off_link.gateway != Some(Ipv4Addr([10, 48, 1, 253])) || off_link.iface != B {
+    if off_link.gateway != Some(Ipv4Addr([10, 48, 1, 253]).into()) || off_link.iface != B {
         return TestResult::Fail("B's lowest-metric default route was not chosen through B");
     }
     TestResult::Pass
@@ -7440,12 +7456,12 @@ kernel_test_in!("net/tcp", smoke_tcp_options_parse_finds_all);
 fn smoke_tcp_options_negotiate_picks_lower_mss() -> TestResult {
     use crate::tcp::options::{OptionsState, ParsedOptions};
     let mut state = OptionsState::new();
-    state.our_mss = 1460;
+    state.user_mss = 1460;
     let peer = ParsedOptions {
         mss: Some(536),
         ..Default::default()
     };
-    state.negotiate(&peer, 7);
+    state.negotiate(&peer, 7, &narf_lib::sysctl::tcp::INITIAL);
     if state.peer_mss != 536 {
         return TestResult::Fail("negotiated MSS should be the lower of the two");
     }
@@ -7577,7 +7593,7 @@ fn smoke_tcp_options_wscale_disabled_if_peer_silent() -> TestResult {
     use crate::tcp::options::{OptionsState, ParsedOptions};
     let mut state = OptionsState::new();
     let peer = ParsedOptions::default();
-    state.negotiate(&peer, 7);
+    state.negotiate(&peer, 7, &narf_lib::sysctl::tcp::INITIAL);
     if state.wscale_active {
         return TestResult::Fail("wscale must be disabled when peer didn't offer");
     }
@@ -7801,17 +7817,19 @@ kernel_test_in!("net/tcp", smoke_tcp_setsockopt_keepalive_round_trip);
 fn smoke_tcp_setsockopt_maxseg_floor() -> TestResult {
     use crate::tcp::core::{__install_test_tcb, getsockopt_int, setsockopt_int, TCP_MAXSEG};
     use crate::tcp::state_machine::TcpState;
-    let id = __install_test_tcb(
-        [10, 0, 2, 15],
-        2468,
-        [10, 0, 2, 2],
-        80,
-        TcpState::Established,
-    );
+    let id = __install_test_tcb([10, 0, 2, 15], 2468, [10, 0, 2, 2], 80, TcpState::Listen);
     setsockopt_int(id, TCP_MAXSEG, 100).expect("clamp");
     let v = getsockopt_int(id, TCP_MAXSEG).unwrap_or(0);
-    if v < 536 {
-        return TestResult::Fail("MAXSEG should clamp at MIN_MSS = 536");
+    if v != 100 {
+        return TestResult::Fail("a TCP_MAXSEG of 100 did not hold");
+    }
+    setsockopt_int(id, TCP_MAXSEG, 1).expect("clamp");
+    if getsockopt_int(id, TCP_MAXSEG) != Ok(88) {
+        return TestResult::Fail("TCP_MAXSEG goes below TCP_MIN_MSS");
+    }
+    setsockopt_int(id, TCP_MAXSEG, 0).expect("default");
+    if getsockopt_int(id, TCP_MAXSEG) != Ok(536) {
+        return TestResult::Fail("a socket without TCP_MAXSEG has none of 536 bytes");
     }
     TestResult::Pass
 }
@@ -7861,13 +7879,14 @@ fn smoke_tcp_transport_options_reach_live_tcb() -> TestResult {
 }
 kernel_test_in!("net/tcp", smoke_tcp_transport_options_reach_live_tcb);
 
-/// A closed advertised window must reopen after any successful read, even if
-/// the peer could only deliver a one-byte persist probe. Waiting for an MSS
-/// here leaves the sender backed off for up to `TCP_RTO_MAX`.
+/// A closed window reopens with the read that makes room for a window worth
+/// offering, however small the buffer is, and the peer is told at once: waiting
+/// for its probe would leave it backed off for up to `TCP_RTO_MAX`.
 fn smoke_tcp_zero_window_reopens_after_single_byte_read() -> TestResult {
-    use crate::tcp::core::{__install_test_tcb, __with_tcb_mut, receive_window_update_due};
+    use crate::tcp::core::{__install_test_tcb, __with_tcb_mut};
     use crate::tcp::socket_buf::RecvBuf;
     use crate::tcp::state_machine::TcpState;
+    use crate::tcp::window::read_calls_for_ack;
 
     let id = __install_test_tcb(
         [10, 0, 2, 15],
@@ -7879,9 +7898,10 @@ fn smoke_tcp_zero_window_reopens_after_single_byte_read() -> TestResult {
     let reopens = __with_tcb_mut(id, |t| {
         t.recv_buf = RecvBuf::new(1);
         t.rcv_wnd = 0;
+        t.rcv_adv = t.rcv_nxt;
         let _ = t.recv_buf.accept(t.rcv_nxt, b"x", t.rcv_nxt);
         let mut byte = [0u8; 1];
-        t.recv_buf.read(&mut byte) == 1 && receive_window_update_due(t)
+        t.recv_buf.read(&mut byte) == 1 && read_calls_for_ack(t)
     })
     .unwrap_or(false);
     if !reopens {
@@ -7921,10 +7941,9 @@ fn smoke_tcp_sendbuf_full_slices() -> TestResult {
     use crate::tcp::socket_buf::SendBuf;
     let mut s = SendBuf::new(1024, 0);
     s.write(b"abcdef");
-    let (a, b) = s.full_slices();
-    let total = a.len() + b.len();
+    let total: usize = s.bytes_at(0, usize::MAX).map(<[u8]>::len).sum();
     if total != 6 {
-        return TestResult::Fail("full_slices must cover every buffered byte");
+        return TestResult::Fail("bytes_at must cover every buffered byte");
     }
     TestResult::Pass
 }
@@ -7935,12 +7954,8 @@ fn smoke_tcp_unsent_slices_track_offset() -> TestResult {
     let mut s = SendBuf::new(1024, 0);
     s.write(b"abcdef");
     s.mark_sent(3);
-    let (a, b) = s.unsent_slices(10);
-    let mut got = alloc::vec::Vec::new();
-    got.extend_from_slice(a);
-    got.extend_from_slice(b);
-    if got != b"def" {
-        return TestResult::Fail("unsent_slices must skip the sent prefix");
+    if !s.unsent(10).flatten().eq(b"def") {
+        return TestResult::Fail("unsent must skip the sent prefix");
     }
     TestResult::Pass
 }
@@ -8743,7 +8758,7 @@ fn smoke_net_loopback_dst_survives_fib_reset() -> TestResult {
     route_add(Route {
         net_ns_id: 0,
         dst: default_net,
-        gateway: Some(Ipv4Addr([10, 0, 2, 2])),
+        gateway: Some(Ipv4Addr([10, 0, 2, 2]).into()),
         iface: alloc::string::String::from("eth0"),
         src_hint: None,
         metric: 100,
@@ -8770,40 +8785,28 @@ fn smoke_net_loopback_dst_survives_fib_reset() -> TestResult {
 }
 kernel_test_in!("net", smoke_net_loopback_dst_survives_fib_reset);
 
-/// The loopback reentrancy guard must be RELEASED after each transmit, and
-/// must be per-CPU rather than global.
-///
-/// A guard that is claimed and never released leaves that CPU silently
-/// dropping every later loopback frame — the failure mode the "read the CPU
-/// index once" rule in `lo_send_fn` exists to prevent, since a task that
-/// migrates mid-delivery would otherwise clear a different CPU's flag and
-/// strand the one it set. Consecutive sends on the same CPU are what catch
-/// it: the second only runs if the first released. A nested one does not run,
-/// and its sender is not told (`loopback_xmit`).
-fn smoke_net_loopback_guard_is_released_between_sends() -> TestResult {
-    let mut outer = 0;
-    let mut nested = 0;
-    for _ in 0..4 {
-        crate::iface::loopback_guarded(|| {
-            outer += 1;
-            crate::iface::loopback_guarded(|| nested += 1);
-        });
-    }
-    if outer != 4 {
-        return TestResult::Fail("the reentrancy guard was not released");
-    }
-    if nested != 0 {
-        return TestResult::Fail("a delivery ran inside another one on the same CPU");
-    }
+/// `loopback_xmit`: what is sent on `lo` while this CPU receives a frame waits
+/// until that is done, and none of it is lost. The sender is not told either way.
+fn smoke_net_loopback_send_waits_for_the_round() -> TestResult {
     ensure_test_loopback();
-    // A minimal well-formed-enough Ethernet frame. rx_handler is free to
-    // ignore it.
-    if crate::iface::send_on("lo", &[0u8; 64]).is_err() {
+    // Too short for any protocol: it is counted and goes nowhere.
+    let send = || crate::iface::send_on("lo", &[0u8; 64]).is_ok();
+    let received = || crate::iface::lookup("lo").map_or(0, |lo| lo.stats.rx_packets);
+    let before = received();
+    let mut sent = send();
+    crate::softnet::poll_devices(|| {
+        sent &= send() && send();
+        true
+    });
+    if !sent {
         return TestResult::Fail("a loopback send reported an error");
+    }
+    if received() - before < 3 {
+        return TestResult::Fail("a frame that was sent on lo within a round was lost");
     }
     TestResult::Pass
 }
-kernel_test_in!("net", smoke_net_loopback_guard_is_released_between_sends);
+kernel_test_in!("net", smoke_net_loopback_send_waits_for_the_round);
 
 // ══════════════════════════════════════════════════════════════════════════
 // Configuring a gateway must install a default ROUTE, not just set a field.
@@ -8857,7 +8860,7 @@ fn smoke_net_gateway_config_installs_default_route() -> TestResult {
             return TestResult::Fail("no route for an off-link address — no default route in FIB");
         }
     };
-    if r.nexthop != Ipv4Addr(GW) {
+    if r.nexthop.v4() != Some(GW) {
         return TestResult::Fail("default route did not carry the configured gateway as nexthop");
     }
     TestResult::Pass
@@ -9289,7 +9292,10 @@ kernel_test_in!("net/raw", smoke_raw_packet_frames_carry_the_ingress_ifindex);
 
 // ── AF_PACKET kernel half (`raw_sock`) and classic BPF (`cbpf`) ──────────
 
-fn packet_open(sock_type: u32, proto: u16) -> alloc::sync::Arc<crate::raw_sock::PacketSock> {
+fn packet_open(
+    sock_type: u32,
+    proto: u16,
+) -> narf_lib::tcb_arena::TcbArc<crate::raw_sock::PacketSock> {
     crate::raw_sock::PacketSock::create(0, sock_type, proto.to_be(), 212_992)
 }
 
@@ -9849,7 +9855,7 @@ fn smoke_route_metric_aliases_and_protocol() -> TestResult {
     let route = |metric: u32| Route {
         net_ns_id: NS,
         dst: default,
-        gateway: Some(Ipv4Addr([10, 0, 2, 2])),
+        gateway: Some(Ipv4Addr([10, 0, 2, 2]).into()),
         iface: alloc::string::String::from("fib-alias-t0"),
         src_hint: None,
         metric,

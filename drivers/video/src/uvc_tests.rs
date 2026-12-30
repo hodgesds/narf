@@ -882,6 +882,7 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
         StreamFormat {
             format_index: 1,
             pixel_fmt: PixelFmt::StreamBased,
+            frame_len: Default::default(),
             guid_format: Some(*b"STREAM-BASED-FIX"),
             default_frame_index: 0,
             color: None,
@@ -890,6 +891,7 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
         StreamFormat {
             format_index: 2,
             pixel_fmt: PixelFmt::StreamBased,
+            frame_len: Default::default(),
             guid_format: Some([0xAA; 16]),
             default_frame_index: 0,
             color: None,
@@ -904,6 +906,7 @@ fn smoke_uvc_stream_based_v4l2_unmapped() -> TestResult {
     let yuyv = alloc::vec![StreamFormat {
         format_index: 1,
         pixel_fmt: PixelFmt::Yuyv,
+        frame_len: Default::default(),
         guid_format: None,
         default_frame_index: 1,
         color: None,
@@ -1017,6 +1020,7 @@ fn smoke_uvc_format_negotiation_720p_30fps() -> TestResult {
     let formats = [StreamFormat {
         format_index: 1,
         pixel_fmt: PixelFmt::Mjpeg,
+        frame_len: Default::default(),
         guid_format: None,
         default_frame_index: 1,
         color: None,
@@ -1377,11 +1381,24 @@ fn smoke_uvc_supported_controls_from_bitmaps() -> TestResult {
     if ids != expect {
         return TestResult::Fail("high bitmap bits must map to the spec controls");
     }
-    // Bits with no V4L2 integer mapping are skipped, never advertised:
-    // PU D7 (white-balance component, a 4-byte two-field control), D13
-    // (white-balance component auto), D14 (digital multiplier); CT D0
-    // (scanning mode), D11 (pan/tilt absolute, 8 bytes).
-    let ids = supported_controls(1 << 7 | 1 << 13 | 1 << 14, 1 | 1 << 11);
+    // One UVC control may be several of V4L2.
+    let ids = supported_controls(1 << 7, 1 << 8 | 1 << 10 | 1 << 11 | 1 << 12);
+    let expect = [
+        ControlId::BlueBalance,
+        ControlId::RedBalance,
+        ControlId::IrisRelative,
+        ControlId::ZoomContinuous,
+        ControlId::PanAbsolute,
+        ControlId::TiltAbsolute,
+        ControlId::PanSpeed,
+        ControlId::TiltSpeed,
+    ];
+    if ids != expect {
+        return TestResult::Fail("each field of a control must be advertised");
+    }
+    // Bits with no V4L2 control are skipped, never advertised: PU D14 and
+    // D15 (the digital multiplier and its limit), CT D0 (scanning mode).
+    let ids = supported_controls(1 << 14 | 1 << 15, 1);
     if !ids.is_empty() {
         return TestResult::Fail("unmapped bitmap bits must advertise no controls");
     }
@@ -1401,15 +1418,26 @@ fn smoke_uvc_control_id_mappings_roundtrip() -> TestResult {
     use crate::uvc::control::{supported_controls, ControlId};
 
     // Every control the bitmaps can advertise round-trips through its
-    // V4L2 id and its (selector, is_ct) pair — the two mappings the
-    // bind path and the ioctl path respectively rely on.
+    // V4L2 id and its (selector, is_ct) pair, but that the second field of
+    // a UVC control has the selector of the first, and the automatic white
+    // balance is one V4L2 control for two of UVC.
     for id in supported_controls(0x7FFFF, 0x7FFFF) {
         let v4l2 = id.v4l2_id();
-        if ControlId::from_v4l2_id(v4l2) != Some(id) {
+        let first = match id {
+            ControlId::WhiteBalanceComponentAuto => ControlId::WhiteBalanceAuto,
+            other => other,
+        };
+        if ControlId::from_v4l2_id(v4l2) != Some(first) {
             return TestResult::Fail("V4L2 id must round-trip to the ControlId");
         }
         let (selector, is_ct) = id.selector_and_is_ct();
-        if ControlId::from_selector(selector, is_ct) != Some(id) {
+        let first = match id {
+            ControlId::RedBalance => ControlId::BlueBalance,
+            ControlId::TiltAbsolute => ControlId::PanAbsolute,
+            ControlId::TiltSpeed => ControlId::PanSpeed,
+            other => other,
+        };
+        if ControlId::from_selector(selector, is_ct) != Some(first) {
             return TestResult::Fail("selector pair must round-trip to the ControlId");
         }
         if id.name().is_empty() {
@@ -1429,44 +1457,71 @@ fn smoke_uvc_control_id_mappings_roundtrip() -> TestResult {
 }
 kernel_test_in!("drivers/video/uvc", smoke_uvc_control_id_mappings_roundtrip);
 
+/// The value of each control is where and as `uvc_ctrl_mappings` says it, and
+/// a set leaves the other fields of the same UVC control.
 fn smoke_uvc_control_value_codec() -> TestResult {
-    use crate::uvc::control::{decode_control_value, encode_control_value};
+    use crate::uvc::{ControlId, GET_CUR, GET_MAX};
 
-    // 1-byte boolean/enum.
-    if decode_control_value(&[1]) != Some(1) || decode_control_value(&[0]) != Some(0) {
-        return TestResult::Fail("1-byte values must decode as the byte");
+    let get = |id: ControlId, data: &[u8]| id.field().get(GET_CUR, data);
+    // Only what can be below zero is signed.
+    let high = [0xC0u8, 0xFF];
+    if get(ControlId::Brightness, &high) != Some(-64) || get(ControlId::Hue, &high) != Some(-64) {
+        return TestResult::Fail("brightness and hue are signed");
     }
-    // 2-byte signed LE (brightness -64).
-    if decode_control_value(&[0xC0, 0xFF]) != Some(-64) {
-        return TestResult::Fail("2-byte values must decode as LE i16");
+    for id in [
+        ControlId::Contrast,
+        ControlId::Gain,
+        ControlId::Backlight,
+        ControlId::WhiteBalanceTemperature,
+        ControlId::Focus,
+        ControlId::Zoom,
+    ] {
+        if get(id, &high) != Some(0xffc0) {
+            return TestResult::Fail("the other 16 bit controls are unsigned");
+        }
     }
-    // 4-byte unsigned LE (exposure 10000), clamped into i32.
-    if decode_control_value(&[0x10, 0x27, 0x00, 0x00]) != Some(10_000) {
-        return TestResult::Fail("4-byte values must decode as LE u32");
-    }
-    if decode_control_value(&[0xFF, 0xFF, 0xFF, 0xFF]) != Some(i32::MAX) {
-        return TestResult::Fail("4-byte values above i32::MAX must clamp");
-    }
-    // Lengths with no single-integer mapping are rejected.
-    if decode_control_value(&[1, 2, 3]).is_some()
-        || decode_control_value(&[1, 2, 3, 4, 5, 6, 7, 8]).is_some()
-        || decode_control_value(&[]).is_some()
+    if get(ControlId::ExposureTimeAbsolute, &[0x10, 0x27, 0, 0]) != Some(10_000)
+        || get(ControlId::ExposureTimeAbsolute, &[0xff; 4]) != Some(-1)
     {
-        return TestResult::Fail("3/8/0-byte values must not decode");
+        return TestResult::Fail("the exposure time is all of its 32 bits");
     }
-    // Encode round-trips the decode for every supported length.
-    let mut buf = [0u8; 4];
-    if !encode_control_value(1, 1, &mut buf) || buf[0] != 1 {
-        return TestResult::Fail("1-byte encode must write the byte");
+    // Two values in one control.
+    let mut place = [0x10u8, 0, 0, 0, 0xf0, 0xff, 0xff, 0xff];
+    if get(ControlId::PanAbsolute, &place) != Some(16)
+        || get(ControlId::TiltAbsolute, &place) != Some(-16)
+    {
+        return TestResult::Fail("pan and tilt are the two halves of one control");
     }
-    if !encode_control_value(-64, 2, &mut buf) || buf[..2] != [0xC0, 0xFF] {
-        return TestResult::Fail("2-byte encode must write LE i16");
+    if !ControlId::TiltAbsolute.field().set(-2, &mut place)
+        || place != [0x10, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff]
+    {
+        return TestResult::Fail("a new tilt must leave the pan");
     }
-    if !encode_control_value(10_000, 4, &mut buf) || buf != [0x10, 0x27, 0x00, 0x00] {
-        return TestResult::Fail("4-byte encode must write LE u32");
+    // A direction and a speed.
+    let mut speed = [0xffu8, 7, 1, 3];
+    let tilt = ControlId::TiltSpeed.field();
+    if get(ControlId::PanSpeed, &speed) != Some(-7)
+        || get(ControlId::TiltSpeed, &speed) != Some(3)
+        || ControlId::PanSpeed.field().get(GET_MAX, &speed) != Some(7)
+        || !tilt.set(-5, &mut speed)
+        || speed != [0xff, 7, 0xff, 5]
+    {
+        return TestResult::Fail("a speed has its direction in the byte before it");
     }
-    if encode_control_value(1, 3, &mut buf) || encode_control_value(1, 8, &mut buf) {
-        return TestResult::Fail("unsupported lengths must refuse to encode");
+    // Data that is too short is refused, not read past.
+    for id in [
+        ControlId::RedBalance,
+        ControlId::TiltAbsolute,
+        ControlId::TiltSpeed,
+    ] {
+        let size = usize::from(id.spec_len());
+        let mut data = [0u8; 8];
+        if get(id, &data[..size]).is_none() || get(id, &data[..size - 1]).is_some() {
+            return TestResult::Fail("a field must be all there");
+        }
+        if id.field().set(1, &mut data[..size - 1]) {
+            return TestResult::Fail("a field must have room");
+        }
     }
     TestResult::Pass
 }

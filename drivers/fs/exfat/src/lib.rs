@@ -66,6 +66,8 @@ pub mod volume;
 mod module_probe;
 
 #[cfg(feature = "builtin")]
+mod scope_tests;
+#[cfg(feature = "builtin")]
 mod tests;
 #[cfg(feature = "builtin")]
 mod time_tests;
@@ -115,7 +117,8 @@ pub fn register_fstypes() {
 #[cfg(all(feature = "builtin", not(feature = "module-only")))]
 fn build_named(
     request: &narf_filesystem::MountRequest<'_>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError>
+{
     let opts = mount_opts::parse(request.options, request.uid, request.gid, request.umask)?;
     let name = request
         .source

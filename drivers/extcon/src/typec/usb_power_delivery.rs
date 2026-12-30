@@ -59,11 +59,13 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_lib::errno::{EEXIST, ENODEV};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::devices::TypecRole;
 use super::TypecConnector;
 use crate::fwnode::relative_link;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `PDO_MAX_OBJECTS`.
 pub const PDO_MAX_OBJECTS: usize = 7;
@@ -80,8 +82,8 @@ pub struct UsbPowerDeliveryDesc {
 pub struct UsbPowerDelivery {
     id: u32,
     desc: UsbPowerDeliveryDesc,
-    container: Arc<Kobject>,
-    node: Arc<Kobject>,
+    container: TcbArc<Kobject>,
+    node: TcbArc<Kobject>,
     registered: AtomicBool,
 }
 
@@ -103,7 +105,7 @@ impl UsbPowerDelivery {
         self.desc
     }
     /// The object's sysfs node.
-    pub fn kobject(&self) -> &Arc<Kobject> {
+    pub fn kobject(&self) -> &TcbArc<Kobject> {
         &self.node
     }
     /// Registered and not yet unregistered.
@@ -116,7 +118,7 @@ impl UsbPowerDelivery {
 pub struct UsbPowerDeliveryCapabilities {
     pd: Arc<UsbPowerDelivery>,
     role: TypecRole,
-    node: Arc<Kobject>,
+    node: TcbArc<Kobject>,
 }
 
 impl fmt::Debug for UsbPowerDeliveryCapabilities {
@@ -133,22 +135,22 @@ impl UsbPowerDeliveryCapabilities {
         self.role
     }
     /// The capabilities' sysfs node.
-    pub fn kobject(&self) -> &Arc<Kobject> {
+    pub fn kobject(&self) -> &TcbArc<Kobject> {
         &self.node
     }
 }
 
 /// `pd_ida`: the numbers in use.
-static PD_IDA: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static PD_IDA: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
 /// The registered objects, for a test reset.
-static PDS: IrqSafeSpinLock<Vec<Weak<UsbPowerDelivery>>> = IrqSafeSpinLock::new(Vec::new());
+static PDS: SharedRegistryLock<Vec<Weak<UsbPowerDelivery>>> = SharedRegistryLock::new(Vec::new());
 
 /// `/sys/class/usb_power_delivery`.
-fn class_dir() -> Arc<Kobject> {
+fn class_dir() -> TcbArc<Kobject> {
     class_register("usb_power_delivery")
 }
 
-fn virtual_container() -> Arc<Kobject> {
+fn virtual_container() -> TcbArc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     let virt = get_or_create_child(&devices, "virtual");
     get_or_create_child(&virt, "usb_power_delivery")
@@ -168,9 +170,10 @@ pub fn pd_revision_show(rev: u16) -> String {
 /// `usb_power_delivery_register`: `pd<N>` under `parent`, a class
 /// device's node (the partner), or under the virtual devices tree.
 pub fn usb_power_delivery_register(
-    parent: Option<&Arc<Kobject>>,
+    parent: Option<&TcbArc<Kobject>>,
     desc: UsbPowerDeliveryDesc,
 ) -> Arc<UsbPowerDelivery> {
+    let _shared = SharedAllocScope::enter();
     let id = {
         let mut ida = PD_IDA.lock();
         let id = (0..).find(|i| !ida.contains(i)).unwrap_or(0);
@@ -232,7 +235,7 @@ fn cap_name(role: TypecRole) -> &'static str {
 
 /// A device with no class or bus: an empty `uevent` that sends nothing
 /// when written (`dev_uevent_filter`).
-fn plain_device(parent: &Arc<Kobject>, name: &str) -> Arc<Kobject> {
+fn plain_device(parent: &TcbArc<Kobject>, name: &str) -> TcbArc<Kobject> {
     let node = Kobject::new_child(parent.clone(), name);
     kobject_add_writable_attr(&node, "uevent", String::new, |_| Ok(()));
     node
@@ -247,6 +250,7 @@ pub fn usb_power_delivery_register_capabilities(
     role: TypecRole,
     pdos: &[u32],
 ) -> Result<Arc<UsbPowerDeliveryCapabilities>, i64> {
+    let _shared = SharedAllocScope::enter();
     if !pd.registered.load(Ordering::Acquire) {
         return Err(ENODEV);
     }
@@ -498,7 +502,7 @@ pub fn pdo_kind(role: TypecRole, pdo: u32) -> Option<(&'static str, &'static [Pd
 }
 
 /// `add_pdo`: `<position + 1>:<name>` with the type's visible attributes.
-fn add_pdo(cap: &Arc<Kobject>, role: TypecRole, pdo: u32, position: usize) {
+fn add_pdo(cap: &TcbArc<Kobject>, role: TypecRole, pdo: u32, position: usize) {
     let Some((name, attrs)) = pdo_kind(role, pdo) else {
         // "Unknown APDO type" (dev_warn): skipped.
         return;

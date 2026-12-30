@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicU8;
 use narf_bus::pci::{PciError, PciPowerState};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::runtime_pm::{ManualEnv, RpmOk, RpmStatus};
 use narf_power::runtime_pm_pci::{register_with_io, PciPmIo};
 
@@ -122,9 +123,9 @@ impl PciPmIo for Function {
 }
 
 struct Fixture {
-    env: Arc<ManualEnv>,
-    device: Arc<RuntimePmDevice>,
-    ops: Arc<Navi22Pm>,
+    env: narf_lib::tcb_arena::TcbArc<ManualEnv>,
+    device: TcbArc<RuntimePmDevice>,
+    ops: TcbArc<Navi22Pm>,
     card: Arc<Card>,
     function: Arc<Function>,
     log: Log,
@@ -150,7 +151,7 @@ fn fixture(runpm: i32, mode: Mode, console_on_gpu: bool) -> Fixture {
         vanish: AtomicBool::new(false),
     });
     let ops = Navi22Pm::new(runpm, mode, Box::new(Model(card.clone())));
-    let env_dyn: Arc<dyn RpmEnv> = env.clone();
+    let env_dyn: narf_lib::tcb_arena::TcbArc<dyn RpmEnv> = env.clone();
     let node =
         register_with_io("navi22", function.clone(), ops.clone(), None, None, env_dyn).unwrap();
     ops.attach(&node.device);

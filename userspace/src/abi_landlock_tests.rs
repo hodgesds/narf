@@ -493,6 +493,36 @@ fn smoke_abi_landlock_make_and_remove() -> TestResult {
 }
 kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_make_and_remove);
 
+/// "Whiteout objects are guarded with MAKE_REG": one that `mknod` makes, and one
+/// that a rename leaves in the old directory.
+fn smoke_abi_landlock_whiteout() -> TestResult {
+    const RENAME_WHITEOUT: u64 = 4;
+    const S_IFCHR: u64 = 0o020000;
+    with_tree(|| {
+        let handled = fs::MAKE_REG | fs::MAKE_CHAR | fs::MAKE_DIR | fs::REMOVE_DIR;
+        for path in ["/ll/a/d", "/ll/b/d"] {
+            expect(mkdir(path), 0, "mkdir")?;
+        }
+        let rules = ruleset(handled, 0, 0)?;
+        allow(rules, "/ll/a", handled & !fs::MAKE_CHAR)?;
+        // Everything but the one right.
+        allow(rules, "/ll/b", handled & !fs::MAKE_REG)?;
+        restrict(rules)?;
+
+        for (path, want) in [("/ll/a/w", 0), ("/ll/b/w", EACCES)] {
+            let name = c(path);
+            let args = a3(AT_FDCWD, name.as_ptr() as u64, S_IFCHR, 0);
+            expect(sys(Syscall::Mknodat, args), want, path)?;
+        }
+        // A directory, so that the move itself takes no `MAKE_REG`.
+        let whiteout = |old, new| rename_with(old, new, RENAME_WHITEOUT);
+        expect(whiteout("/ll/a/d", "/ll/a/e"), 0, "whiteout in a")?;
+        expect(whiteout("/ll/b/d", "/ll/b/e"), EACCES, "whiteout in b")?;
+        expect(rename("/ll/b/d", "/ll/b/e"), 0, "rename in b")
+    })
+}
+kernel_test_in!("syscall_abi/landlock", smoke_abi_landlock_whiteout);
+
 /// Without `REFER` nothing moves to another directory, and the answer is the
 /// `EXDEV` on which programs copy.
 fn smoke_abi_landlock_no_refer() -> TestResult {
@@ -589,6 +619,11 @@ fn smoke_abi_landlock_reopen_without_path() -> TestResult {
     with_tree(|| {
         const OPEN_TREE_CLONE: u64 = 1;
         const AT_EMPTY_PATH: u64 = 0x1000;
+        // A handle is looked up on the mount of a descriptor.
+        let on = open_with("/ll", O_RDONLY);
+        if on < 0 {
+            return Err("the fixture's mount");
+        }
         let by_handle = |path: &str| {
             let name = c(path);
             let mut handle = [0u8; 64];
@@ -600,7 +635,7 @@ fn smoke_abi_landlock_reopen_without_path() -> TestResult {
                 Syscall::NameToHandleAt,
                 a4(AT_FDCWD, name, handle, mount, 0),
             ) {
-                0 => sys(Syscall::OpenByHandleAt, a2(AT_FDCWD, handle, 0)),
+                0 => sys(Syscall::OpenByHandleAt, a2(on as u64, handle, 0)),
                 errno => errno,
             }
         };
