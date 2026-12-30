@@ -7327,11 +7327,8 @@ impl AddressSpace {
                 let old_va = VirtAddr::new(old_lo + (index as u64) * 4096);
                 if index < kept_pages {
                     let new_va = VirtAddr::new(new_lo + (index as u64) * 4096);
-                    if !crate::rmap::move_owner(phys, self.root, old_va, new_va)
-                        && source_perms.prot_only().0 != 0
-                    {
-                        crate::rmap::add(phys, self.root, new_va);
-                        self.mark_if_locked(source_perms, phys, new_va.as_u64());
+                    if !crate::rmap::move_owner(phys, self.root, old_va, new_va) {
+                        self.found_at(source_perms, phys, new_va);
                     }
                 } else {
                     crate::rmap::remove(phys, self.root, old_va);
@@ -8059,11 +8056,8 @@ impl AddressSpace {
                 let new_va = VirtAddr::new(new_lo + index as u64 * 4096);
                 // A page that had no leaf, as after fork, had no owner to
                 // move: the leaf installed above is its first.
-                if !crate::rmap::move_owner(phys, self.root, old_va, new_va)
-                    && source_perms.prot_only().0 != 0
-                {
-                    crate::rmap::add(phys, self.root, new_va);
-                    self.mark_if_locked(source_perms, phys, new_va.as_u64());
+                if !crate::rmap::move_owner(phys, self.root, old_va, new_va) {
+                    self.found_at(source_perms, phys, new_va);
                 }
             }
         }

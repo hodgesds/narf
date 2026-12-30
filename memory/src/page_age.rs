@@ -396,9 +396,11 @@ impl AddressSpace {
                 let is_anon = crate::vmstat::kind_of(phys) == Some(PageKind::Anon);
                 // `folio_maybe_mapped_shared`. A private page that a fork child has not touched
                 // is not in the reverse map for it, so whether others have one goes by its
-                // references.
-                let mine = crate::rmap::sole_owner(phys)
-                    .is_some_and(|owner| owner.root == self.root && owner.va.as_u64() == va);
+                // references. The child may be the last who has it, and nobody is there then.
+                let mine = match crate::rmap::sole_owner(phys) {
+                    Some(owner) => owner.root == self.root && owner.va.as_u64() == va,
+                    None => is_anon && crate::rmap::owner_count(phys) == 0,
+                };
                 if !mine || (is_anon && cow::count_beside_cache(phys) > 1) {
                     continue;
                 }

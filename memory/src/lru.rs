@@ -1148,6 +1148,7 @@ pub fn set_file_key(phys: PhysAddr, key: FileKey) {
 /// where reclaim finds the page (`folio->mapping` and `folio->index`), for
 /// [`crate::address_space::fork_family`]. `alone`: the parent alone had it. If not, others
 /// may have it at the address of the first fork, which stays known beside that of the last.
+/// A page that `mremap` moves without a leaf and an owner counts as left at its new address.
 ///
 /// The caller has the page. Takes no lock and allocates nothing. Who frees the frame clears
 /// the note, also if the page has just moved to another one.

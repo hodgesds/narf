@@ -507,6 +507,51 @@ fn smoke_swap_page_at_several_addresses() -> TestResult {
 }
 kernel_test_in!("memory/swap", smoke_swap_page_at_several_addresses);
 
+/// A child moves a page that it has not touched to where nobody may use it, so that it has
+/// neither a leaf nor an owner there. It moves to another frame for both, and goes to swap for
+/// both once the child may use it.
+fn smoke_migrate_page_that_moved_behind_prot_none() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3510_0000;
+    const TO: u64 = 0x0000_0080_3520_0000;
+    run_family(|| {
+        let parent = Process::new(mapped(BASE, &[0x6e])?);
+        let child = parent.fork()?;
+        let (from, to) = (page(BASE, 0), page(TO, 0));
+        let phys = frame(&parent, from);
+        child
+            .mprotect_range(from, PAGE, RegionPerms(0))
+            .map_err(|_| TestResult::Fail("mprotect"))?;
+        // SAFETY: the fixture's live, inactive root.
+        unsafe { child.relocate_region(from, PAGE, to, PAGE) }
+            .map_err(|_| TestResult::Fail("mremap"))?;
+        check(
+            has(&child, to, phys) && leaf(&child, to).is_none(),
+            "the child has the page mapped, or not at all",
+        )?;
+        check(crate::rmap::owner_count(phys) == 1, "the child is an owner")?;
+        // SAFETY: a live frame.
+        let node = unsafe { crate::frame::narf_phys_node(phys.raw()) };
+        let moved = migrate_shared_private_page(&parent.0, from, phys, node)
+            .map_err(|_| TestResult::Fail("the page did not move"))?;
+        check(
+            has(&parent, from, moved) && has(&child, to, moved),
+            "it moved for one of them",
+        )?;
+        check(pass(&parent) == 0, "went from where nobody may use it")?;
+        child
+            .mprotect_range(to, PAGE, RegionPerms::READ | RegionPerms::WRITE)
+            .map_err(|_| TestResult::Fail("mprotect back"))?;
+        check(pass(&parent) == 1, "the page stayed")?;
+        check(reads(&child, to, 0x6e), "the child's contents")?;
+        check(reads(&parent, from, 0x6e), "the parent's contents")?;
+        Ok(parent.fork_family())
+    })
+}
+kernel_test_in!(
+    "memory/migrate",
+    smoke_migrate_page_that_moved_behind_prot_none
+);
+
 /// A pass that has asked all that it may looks for nobody, and takes a page still whose
 /// mappings are all on record. One that has not finds the child, and has asked for that.
 fn smoke_swap_pass_asks_so_often_and_no_more() -> TestResult {

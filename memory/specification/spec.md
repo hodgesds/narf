@@ -978,7 +978,8 @@ pub fn vmscan::end_writeback(phys: PhysAddr);
 /// `zone_reclaimable_pages` for the scope of a pass.
 pub fn vmscan::reclaimable_pages(ctx: &ReclaimCtx) -> usize;
 /// `MADV_COLD`, and with `page_out` `MADV_PAGEOUT`, for pages that nobody else has mapped. A
-/// private one that a fork child shares and has not touched counts as mapped by it. The
+/// private one that a fork child shares and has not touched counts as mapped by it, and is
+/// the child's alone once the others have ended. The
 /// pages that a mapping has of its file go only if `page_out` allows it for an address there;
 /// it is called with no lock held. Errors are those of the walk of `madvise_dontneed`.
 impl AddressSpace {
@@ -4389,14 +4390,15 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   and `rmap_walk_anon`). Fork makes no leaf and records no owner for a page of the
   child, so a page
   there has neither before its first access. It lies at the address
-  where the parent had it, since a move records an owner, except behind
-  `PROT_NONE`, where the page stays until the program may use it. Address spaces
+  where the parent had it, since a move records an owner, or behind
+  `PROT_NONE`, where there is no leaf, the new address in the page itself
+  (`AddressSpace::found_at`). Address spaces
   that forked from one another are in one family from the first fork on until
   their last user ends; `execve` makes one in none. Rows are weak references under a
   leaf lock. Whoever needs all holders compares what the reverse map names with
   the references of the frame, and only if there are more asks each member of the
   family for its region's backing at the addresses known: those of the owners, and two
-  that the page itself tells, where the first and the last fork left it
+  that the page itself tells, where the first and the last fork, or such a move, left it
   (`lru::note_fork`, Linux `folio->mapping` and `index`). So a page that nobody maps is
   found too, which stays on its list until it is freed. These questions,
   taking the members from the list, and going through the addresses that ksmd knows

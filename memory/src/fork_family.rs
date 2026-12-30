@@ -8,8 +8,8 @@
 //!
 //! A fork gives the child the pages of its parent without a leaf and without an
 //! owner in the reverse map. Such a page lies in the child at the address that it had in
-//! the parent: a move records an owner, but for `PROT_NONE`, where the page is found again
-//! once the program may use it.
+//! the parent. A move records an owner, or behind `PROT_NONE`, where there is no leaf, says
+//! in the page itself where that is ([`AddressSpace::found_at`]).
 //! So whoever needs everybody who has a page asks the reverse map, and where that names
 //! fewer than the page has references, the families of those ([`find_holders`]), at the
 //! addresses that are known. Linux finds them through the `anon_vma` of the page and its
@@ -264,6 +264,18 @@ impl AddressSpace {
         let mut members = shard(family).lock();
         for space in [parent, child] {
             members.get_or_insert_with((family, space.identity()), || Arc::downgrade(space));
+        }
+    }
+
+    /// The private page at `phys`, which had no owner here, has moved to `va` of a mapping with
+    /// `perms`. It has a leaf there, and so an owner, unless nobody may use it. The caller holds
+    /// the region lock.
+    pub(super) fn found_at(&self, perms: RegionPerms, phys: PhysAddr, va: VirtAddr) {
+        if perms.prot_only().0 != 0 {
+            crate::rmap::add(phys, self.root, va);
+            self.mark_if_locked(perms, phys, va.as_u64());
+        } else {
+            crate::lru::note_fork(phys, self.family_of_forks(), va.as_u64(), false);
         }
     }
 

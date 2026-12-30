@@ -639,6 +639,115 @@ kernel_test_in!(
     smoke_vmscan_advice_spares_pages_of_a_fork_child
 );
 
+/// A fork of `parent` that touches nothing, with a user as that of a program has one.
+fn fork_untouched(parent: &Arc<AddressSpace>) -> Result<Arc<AddressSpace>, TestResult> {
+    // SAFETY: a live, inactive address space.
+    let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+    let child = Arc::new(child);
+    AddressSpace::join_fork_family(parent, &child);
+    child.scheduler_attach_user_task();
+    Ok(child)
+}
+
+/// The use of a page by the parent keeps it for a child that has not touched it, and the child
+/// adds none. Once the parent has ended, nobody maps the page: it is on its list all the same,
+/// and goes from there when its turn comes.
+fn smoke_vmscan_takes_a_page_that_nobody_maps() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3ac0_0000;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let parent = space_with(BASE, 1, id)?;
+        let at = page(BASE, 0);
+        let phys = parent
+            .page_backing(at)
+            .map_or(PhysAddr::new(0), |(_, phys)| phys);
+        let node = node_for_phys(phys.raw());
+        let child = match fork_untouched(&parent) {
+            Ok(child) => child,
+            Err(result) => {
+                leave(parent);
+                return Err(result);
+            }
+        };
+        // SAFETY: the fixture's live root.
+        let used = unsafe { __set_accessed_for_test(parent.root, at) };
+        let ctx = ReclaimCtx::for_memcg(id, 1);
+        let look = || {
+            let _scope = crate::context::MemallocScope::reclaim();
+            Pass::new(&ctx, 200).shrink_inactive(id, node, Lru::InactiveAnon, 1)
+        };
+        let kept = look() == 0 && is_here(&parent, at) && is_here(&child, at);
+        leave(parent);
+        let outcome = (|| {
+            check(used, "the page cannot be marked used")?;
+            check(kept, "a page went that the parent has used")?;
+            check(
+                crate::rmap::owner_count(phys) == 0 && cow::count(phys) <= 1,
+                "setup: somebody maps the page, or has it beside the child",
+            )?;
+            check(
+                on_list(id, node, Lru::InactiveAnon) == [phys],
+                "a page that nobody maps is not on its list, or counts as used twice",
+            )?;
+            check(
+                look() == 1 && child.is_page_swapping(at),
+                "a page that nobody maps stayed",
+            )
+        })();
+        leave(child);
+        outcome
+    })
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_takes_a_page_that_nobody_maps);
+
+/// `MADV_COLD` and `MADV_PAGEOUT` are for a page that the program has alone, also if that is a
+/// child which has not touched it and whose parent has ended.
+fn smoke_vmscan_advice_is_for_the_last_who_has_a_page() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3ad0_0000;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let parent = space_with(BASE, 1, id)?;
+        let at = page(BASE, 0);
+        let phys = parent
+            .page_backing(at)
+            .map_or(PhysAddr::new(0), |(_, phys)| phys);
+        let node = node_for_phys(phys.raw());
+        let child = fork_untouched(&parent);
+        leave(parent);
+        let child = child?;
+        let outcome = (|| {
+            for _ in 0..2 {
+                crate::active::mark_accessed(phys, 1);
+            }
+            check(
+                on_list(id, node, Lru::ActiveAnon) == [phys],
+                "a used page is not active",
+            )?;
+            check(
+                child.madvise_cold(at, PAGE_SIZE, None).is_ok(),
+                "MADV_COLD is refused",
+            )?;
+            check(
+                on_list(id, node, Lru::InactiveAnon) == [phys],
+                "a cold page is still active",
+            )?;
+            check(
+                child.madvise_cold(at, PAGE_SIZE, Some(&|_| true)).is_ok(),
+                "MADV_PAGEOUT is refused",
+            )?;
+            check(child.is_page_swapping(at), "MADV_PAGEOUT left the page")
+        })();
+        leave(child);
+        outcome
+    })
+}
+kernel_test_in!(
+    "memory/vmscan",
+    smoke_vmscan_advice_is_for_the_last_who_has_a_page
+);
+
 /// What a program gave up with `MADV_FREE` goes with the pages of files, without swap, and a
 /// page that it wrote to since is one of its pages again.
 fn smoke_vmscan_given_up_pages_need_no_swap() -> TestResult {
