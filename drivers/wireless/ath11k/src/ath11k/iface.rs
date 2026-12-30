@@ -5049,18 +5049,16 @@ pub fn register_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     name
 }
 
-/// `ieee80211_register_hw` + `ieee80211_if_add("wlan%d")`: name the
-/// initial netdev, bind it to WMI vdev zero, and make it the physical radio's
-/// system-PM owner. Later `NL80211_CMD_NEW_INTERFACE` calls share its
-/// lifecycle hooks while selecting vdevs one and two.
-pub fn register_pci(
+/// The initial netdev of a radio, for [`register_pci`]. `mac` and the device
+/// around it take 6 KB each on the stack until they are on the heap, so the
+/// registration, which leads deep into the network stack, is not done from here.
+#[inline(never)]
+pub fn new_pci(
     shared: Arc<Shared<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>>,
-    mac: RtMac<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>,
+    mac: impl FnOnce() -> RtMac<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>,
     mac_addr: [u8; 6],
     vdev_id: u32,
-) -> &'static str {
-    use core::fmt::Write as _;
-    let name = narf_net::iface::reserve_name("wlan%d");
+) -> (Arc<PciNetdev>, Consumer<Frame, TX_RING_N>) {
     let lifecycle = VirtualLifecycle {
         create: pci_virtual_create,
         delete: pci_virtual_delete,
@@ -5068,16 +5066,25 @@ pub fn register_pci(
         recover: pci_radio_recover,
     };
     let (dev, tx_cons) = Ath11kNetdev::new_on_vdev_with_lifecycle(
-        name,
+        narf_net::iface::reserve_name("wlan%d"),
         shared,
-        mac,
+        mac(),
         mac_addr,
         netdev_sinks(),
         vdev_id,
         2,
         Some(lifecycle),
     );
-    let dev = Arc::new(dev);
+    (Arc::new(dev), tx_cons)
+}
+
+/// `ieee80211_register_hw` + `ieee80211_if_add("wlan%d")`: name the
+/// initial netdev, bind it to WMI vdev zero, and make it the physical radio's
+/// system-PM owner. Later `NL80211_CMD_NEW_INTERFACE` calls share its
+/// lifecycle hooks while selecting vdevs one and two.
+pub fn register_pci(dev: Arc<PciNetdev>, tx_cons: Consumer<Frame, TX_RING_N>) -> &'static str {
+    use core::fmt::Write as _;
+    let name = dev.name;
     let _ = register_pci_netdev(dev.clone(), tx_cons, true);
     // Bring-up aid: `ath11k.scan=1` / `ath11k.ssid=…` (autoconnect.rs).
     match super::autoconnect::parse(narf_boot::cmdline()) {

@@ -5566,18 +5566,23 @@ fn register_pci_radios(
     for (slot, (mac_id, caps)) in radios.iter().enumerate() {
         let slot = slot as u32;
         let cfg = hw_cfg.with_vdev(if single { 0 } else { slot });
-        let mac = super::mac::Mac::new(
-            Port(shared.clone(), slot, *mac_id),
-            Port(shared.clone(), slot, *mac_id),
-            caps.clone(),
-            cfg,
-            initial_reg.as_deref(),
-        );
+        let mac = || {
+            super::mac::Mac::new(
+                Port(shared.clone(), slot, *mac_id),
+                Port(shared.clone(), slot, *mac_id),
+                caps.clone(),
+                cfg,
+                initial_reg.as_deref(),
+            )
+        };
         let m = caps.mac_addr;
         #[cfg(feature = "builtin")]
-        let name = super::iface::register_pci(shared.clone(), mac, m, slot);
+        let name = {
+            let (dev, tx_cons) = super::iface::new_pci(shared.clone(), mac, m, slot);
+            super::iface::register_pci(dev, tx_cons)
+        };
         #[cfg(feature = "module")]
-        let name = super::iface_module::register_pci_module(shared.clone(), mac, m, slot);
+        let name = super::iface_module::register_pci_module(shared.clone(), mac(), m, slot);
         log(format_args!(
             "{}: registered, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} (data path up; starts on IFF_UP)",
             name, m[0], m[1], m[2], m[3], m[4], m[5]
