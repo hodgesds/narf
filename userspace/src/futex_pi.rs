@@ -60,9 +60,9 @@ use core::task::Waker;
 use narf_lib::errno::{EAGAIN, EDEADLK, EFAULT, EINVAL, EPERM, ESRCH};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::deadline::{last_deadline, DeadlineLoan};
 use narf_scheduler::TaskId;
-use narf_lib::tcb_map::TcbChunks;
 
 mod requeue_tests;
 

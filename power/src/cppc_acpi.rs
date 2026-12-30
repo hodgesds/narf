@@ -30,6 +30,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::Value;
 use narf_filesystem::sysfs::{get_or_create_child, kobject_add_fallible_attr, Kobject};
@@ -767,7 +768,7 @@ impl CpuCpc {
     }
 
     /// `cppc_attrs`: `cpu<N>/acpi_cppc/`.
-    pub fn add_files(self: &Arc<Self>, cpu_dir: &Arc<Kobject>) {
+    pub fn add_files(self: &Arc<Self>, cpu_dir: &TcbArc<Kobject>) {
         let dir = get_or_create_child(cpu_dir, "acpi_cppc");
         for (name, value) in CAPABILITY_FILES {
             let of = self.clone();

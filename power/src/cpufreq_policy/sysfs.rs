@@ -20,6 +20,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt::Write as _;
 use core::sync::atomic::Ordering;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sysfs::{
     get_or_create_child, kobject_add_attr, kobject_add_attr_mode, kobject_add_fallible_attr,
@@ -120,14 +121,14 @@ impl SharedTunables {
 }
 
 /// `get_governor_parent_kobj`: where the directory with the tunables is.
-fn governor_parent(policy: &CpuPolicy) -> Option<Arc<Kobject>> {
+fn governor_parent(policy: &CpuPolicy) -> Option<TcbArc<Kobject>> {
     match policy.core.flags.governor_per_policy {
         true => policy.dir.get()?.upgrade(),
         false => Some(cpufreq_dir(&policy.core)),
     }
 }
 
-fn cpufreq_dir(core: &Core) -> Arc<Kobject> {
+fn cpufreq_dir(core: &Core) -> TcbArc<Kobject> {
     get_or_create_child(&core.cpu_dir, "cpufreq")
 }
 
@@ -321,7 +322,7 @@ impl CpuPolicy {
 pub(super) fn add_files(policy: &Arc<CpuPolicy>) {
     let cpus = policy.related.iter().map(|cpu| cpu as u32);
     let dir = crate::sysfs_bridge::cpufreq_policy_dir(&policy.core.cpu_dir, policy.number, cpus);
-    let _ = policy.dir.set(Arc::downgrade(&dir));
+    let _ = policy.dir.set(TcbArc::downgrade(&dir));
 
     let number = |name: &'static str, value: fn(&CpuPolicy) -> u32| {
         let of = policy.clone();

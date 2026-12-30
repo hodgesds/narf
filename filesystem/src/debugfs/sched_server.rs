@@ -15,7 +15,7 @@
 //! 4.194304 s, and `EBUSY` if the CPUs have promised too much already.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_scheduler::deadline::{fair_server_params, set_fair_server_params, ParamError};
 
@@ -42,17 +42,17 @@ impl DirOps for ServerDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::debugfs_attrs()
     }
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let digits = name.strip_prefix("cpu")?;
         let cpu = digits.parse::<usize>().ok()?;
         // No other spelling of the number.
         if alloc::format!("{cpu}") != digits || !cpus().contains(cpu) {
             return None;
         }
-        Some(Arc::new(CpuDir { cpu }))
+        Some(TcbArc::new(CpuDir { cpu }))
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(cpus().iter().map(|cpu| DirEntry {
@@ -74,9 +74,9 @@ impl DirOps for CpuDir {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::debugfs_attrs()
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let index = FILES.iter().position(|file| *file == name)?;
-        Some(Arc::new(ServerFile {
+        Some(TcbArc::new(ServerFile {
             cpu: self.cpu,
             index,
         }))

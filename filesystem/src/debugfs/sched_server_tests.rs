@@ -5,8 +5,8 @@
 //! `sched/fair_server/` through the debugfs tree.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_scheduler::deadline::set_fair_server_params;
@@ -15,7 +15,7 @@ use crate::debugfs::sched_linux::tests::poll_once;
 use crate::debugfs::DebugFs;
 use crate::{FileOps, FileType, FsError, FsInstance};
 
-fn read(file: &Arc<dyn FileOps>) -> String {
+fn read(file: &TcbArc<dyn FileOps>) -> String {
     let mut buf = vec![0u8; 32];
     match poll_once(file.read(0, &mut buf)) {
         Some(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
@@ -23,7 +23,7 @@ fn read(file: &Arc<dyn FileOps>) -> String {
     }
 }
 
-fn write(file: &Arc<dyn FileOps>, text: &str) -> Result<(), FsError> {
+fn write(file: &TcbArc<dyn FileOps>, text: &str) -> Result<(), FsError> {
     match poll_once(file.write(0, text.as_bytes())) {
         Some(result) => result.map(|_| ()),
         None => Err(FsError::Unsupported),
@@ -61,7 +61,7 @@ fn smoke_debugfs_sched_fair_server_files() -> TestResult {
 }
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_sched_fair_server_files);
 
-fn checks(runtime: &Arc<dyn FileOps>, period: &Arc<dyn FileOps>) -> Result<(), &'static str> {
+fn checks(runtime: &TcbArc<dyn FileOps>, period: &TcbArc<dyn FileOps>) -> Result<(), &'static str> {
     if read(runtime) != "50000000\n" || read(period) != "1000000000\n" {
         return Err("a server has not 50 ms in 1000 ms");
     }

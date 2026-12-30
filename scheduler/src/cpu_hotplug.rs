@@ -146,7 +146,7 @@ fn change_affinities(change: impl Fn(&mut TaskAffinityEntry) -> bool) {
         loop {
             let changed = {
                 let mut entries = tasks.lock();
-                let entry = entries.iter_mut().find_map(|entry| {
+                let entry = entries.iter_mut().find_map(|(_, entry)| {
                     let changed = change(entry);
                     changed.then_some((entry.id, entry.affinity))
                 });
@@ -225,7 +225,7 @@ pub(crate) fn return_tasks() {
 pub(crate) fn bind_when_online(id: crate::TaskId, cpu: CpuId) {
     {
         let mut entries = TASK_AFFINITY[crate::task_affinity_shard(id)].lock();
-        let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+        let Some(entry) = entries.get_mut(&id) else {
             return;
         };
         entry.user_mask = CpuSet::single(cpu);
@@ -242,7 +242,7 @@ fn holds_realtime(cpu: CpuId) -> bool {
     };
     TASK_AFFINITY
         .iter()
-        .any(|tasks| tasks.lock().iter().any(bound))
+        .any(|tasks| tasks.lock().iter().any(|(_, entry)| bound(entry)))
 }
 
 /// Move everything that `cpu`, which is quiet, has queued or asleep. `false` if

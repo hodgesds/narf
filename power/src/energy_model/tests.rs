@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::Value;
 use narf_bus::of_cpu::FdtBuilder;
@@ -345,8 +346,8 @@ fn smoke_energy_model_changes_at_run_time() -> TestResult {
 }
 kernel_test_in!("power/energy_model", smoke_energy_model_changes_at_run_time);
 
-fn read(dir: &Arc<dyn DirOps>, name: &str) -> Option<String> {
-    let file: Arc<dyn FileOps> = dir.lookup(name)?;
+fn read(dir: &TcbArc<dyn DirOps>, name: &str) -> Option<String> {
+    let file: TcbArc<dyn FileOps> = dir.lookup(name)?;
     let mut buf = [0u8; 64];
     let mut reading = file.read(0, &mut buf);
     let polled = reading
