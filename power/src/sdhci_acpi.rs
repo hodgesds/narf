@@ -21,6 +21,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 
 use narf_aml::Value;
@@ -220,14 +221,14 @@ impl Host {
         &self,
         domain: PowerDomain,
         driver: D,
-    ) -> Arc<PlatformPm<HostDriver<D>>> {
+    ) -> TcbArc<PlatformPm<HostDriver<D>>> {
         let mailbox = is_bay_trail().then(iosf_mbi::find).flatten();
-        let driver = Arc::new(HostDriver {
+        let driver = TcbArc::new(HostDriver {
             driver,
             bridge: mailbox.map(|mailbox| Box::new(mailbox) as Box<dyn Bridge>),
         });
-        let env = Arc::new(SchedulerEnv);
-        let pm = Arc::new(PlatformPm::new(&self.device.path, driver, domain, env));
+        let env = TcbArc::new(SchedulerEnv);
+        let pm = TcbArc::new(PlatformPm::new(&self.device.path, driver, domain, env));
         pm.get();
         pm.register();
         pm
@@ -317,7 +318,7 @@ mod tests {
         let memory = Memory::new();
         let log = Log(Arc::new(IrqSafeSpinLock::new(Vec::new())));
         let (model, domain) = domain("80860F14", &memory);
-        let driver = Arc::new(HostDriver {
+        let driver = TcbArc::new(HostDriver {
             driver: log.clone(),
             bridge: Some(Box::new(ModelBridge(memory.clone(), log.clone()))),
         });

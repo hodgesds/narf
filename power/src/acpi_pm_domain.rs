@@ -18,6 +18,7 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::acpi_device_pm::{
     acpi_target_system_state, AcpiDevice, AcpiPm, WakeNotify, ACPI_STATE_D0, ACPI_STATE_D3_COLD,
@@ -61,7 +62,7 @@ impl AcpiCompanion {
         &self.path
     }
 
-    pub fn device(&self) -> Option<Arc<AcpiDevice>> {
+    pub fn device(&self) -> Option<TcbArc<AcpiDevice>> {
         self.pm.device(&self.path)
     }
 

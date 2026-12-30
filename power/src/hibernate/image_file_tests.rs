@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -163,10 +164,10 @@ fn image_is_erased_on_a_disk_that_came_back() -> TestResult {
     let Some(page) = locator.encode() else {
         return TestResult::Fail("the locator did not encode");
     };
-    let disk = Arc::new(RamBlockDevice::new(512, 8 * BLOCK as usize));
+    let disk = TcbArc::new(RamBlockDevice::new(512, 8 * BLOCK as usize));
     let whole = BlockStore::new(disk.clone());
     // Too small to hold any of the file: every request fails.
-    let gone = BlockStore::new(Arc::new(RamBlockDevice::new(512, 512)));
+    let gone = BlockStore::new(TcbArc::new(RamBlockDevice::new(512, 512)));
     let file = ImageFile {
         device: String::from("hibernate-gone"),
         locator: locator.clone(),

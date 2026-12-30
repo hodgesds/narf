@@ -24,6 +24,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -319,8 +320,8 @@ pub trait PlatformDriver: Send + Sync {
 }
 
 struct RuntimeOps<D> {
-    driver: Arc<D>,
-    domain: Arc<PowerDomain>,
+    driver: TcbArc<D>,
+    domain: TcbArc<PowerDomain>,
 }
 
 impl<D: PlatformDriver + 'static> RuntimePmOps for RuntimeOps<D> {
@@ -347,9 +348,9 @@ impl<D: PlatformDriver + 'static> RuntimePmOps for RuntimeOps<D> {
 
 /// A platform device with its driver in a power domain.
 pub struct PlatformPm<D> {
-    driver: Arc<D>,
-    domain: Arc<PowerDomain>,
-    runtime: Arc<RuntimePmDevice>,
+    driver: TcbArc<D>,
+    domain: TcbArc<PowerDomain>,
+    runtime: TcbArc<RuntimePmDevice>,
 }
 
 impl<D> core::fmt::Debug for PlatformPm<D> {
@@ -363,13 +364,13 @@ impl<D> core::fmt::Debug for PlatformPm<D> {
 
 impl<D: PlatformDriver + 'static> PlatformPm<D> {
     /// For a device that runs. Nothing uses it yet.
-    pub fn new(name: &str, driver: Arc<D>, domain: PowerDomain, env: Arc<dyn RpmEnv>) -> Self {
-        let domain = Arc::new(domain);
+    pub fn new(name: &str, driver: TcbArc<D>, domain: PowerDomain, env: TcbArc<dyn RpmEnv>) -> Self {
+        let domain = TcbArc::new(domain);
         let ops = RuntimeOps {
             driver: driver.clone(),
             domain: domain.clone(),
         };
-        let runtime = RuntimePmDevice::new(name, Some(Arc::new(ops)), None, env);
+        let runtime = RuntimePmDevice::new(name, Some(TcbArc::new(ops)), None, env);
         let _ = runtime.set_active();
         runtime.enable();
         Self {
@@ -380,7 +381,7 @@ impl<D: PlatformDriver + 'static> PlatformPm<D> {
     }
 
     /// The device takes part in every sleep of the system from now on.
-    pub fn register(self: &Arc<Self>) {
+    pub fn register(self: &TcbArc<Self>) {
         let name = self.runtime.name();
         register_device_pm_ops(name, self.clone());
         register_async_system_pm(&format!("platform {name}"), self.clone());

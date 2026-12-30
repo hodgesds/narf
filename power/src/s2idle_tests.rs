@@ -9,7 +9,7 @@
 use super::*;
 use crate::device_pm::{self, DevicePmError, DevicePmOps};
 use crate::pm_debug::{self, PmTestLevel};
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering::SeqCst;
 use narf_bus::wakeup_count::{pm_system_wakeup, pm_wakeup_clear};
@@ -92,7 +92,7 @@ fn run(level: PmTestLevel) -> (Result<(), SuspendError>, ParkExit, Vec<&'static 
     pm_debug::set_test_level(level);
     __test_set_ops(Some(PLATFORM));
     __test_set_park_step_hook(Some(interrupt));
-    device_pm::register_device_pm_ops("s2idle-order", Arc::new(Device));
+    device_pm::register_device_pm_ops("s2idle-order", TcbArc::new(Device));
     LOG.lock().clear();
     STEPS.store(0, SeqCst);
     pm_wakeup_clear();
@@ -215,7 +215,7 @@ fn interrupted(
     __test_reset();
     __test_arm_s2idle();
     pm_debug::__reset_for_test();
-    device_pm::register_device_pm_ops("s2idle-irq", Arc::new(InterruptedDevice));
+    device_pm::register_device_pm_ops("s2idle-irq", TcbArc::new(InterruptedDevice));
     narf_interrupts::install_handler_named(VECTOR, "s2idle-test", 0, |_| {
         SERVED.fetch_add(1, SeqCst);
         narf_interrupts::IrqStatus::Handled

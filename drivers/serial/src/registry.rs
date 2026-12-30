@@ -24,7 +24,7 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use narf_bus::MmioRegion;
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
@@ -89,15 +89,15 @@ pub trait PortPower: Send + Sync {
     fn put(&self);
 }
 
-type Powered = (UartBase, Arc<dyn PortPower>);
+type Powered = (UartBase, TcbArc<dyn PortPower>);
 static POWER: SharedRegistryLock<Vec<Powered>> = SharedRegistryLock::new(Vec::new());
 
 /// The port whose handles have the address `base` needs `power` to be used.
-pub fn set_power(base: UartBase, power: Arc<dyn PortPower>) {
+pub fn set_power(base: UartBase, power: TcbArc<dyn PortPower>) {
     POWER.lock().push((base, power));
 }
 
-fn power(uart: &Uart8250) -> Option<Arc<dyn PortPower>> {
+fn power(uart: &Uart8250) -> Option<TcbArc<dyn PortPower>> {
     let ports = POWER.lock();
     let port = ports.iter().find(|(base, _)| *base == uart.base);
     port.map(|(_, power)| power.clone())

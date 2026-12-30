@@ -16,6 +16,7 @@
 
 use alloc::format;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{BusDevice, MmioRegion};
 use narf_drivers_serial::intel_lpss::{Generation, IntelLpssUart, LPSS_UART_HIDS};
@@ -72,7 +73,7 @@ impl PortSleep {
 
 fn register(uart: Uart8250, device: BusDevice) {
     let name = format!("pci-serial-{:?}", device.addr);
-    register_device_pm_ops(&name, Arc::new(PortSleep::new(uart)));
+    register_device_pm_ops(&name, TcbArc::new(PortSleep::new(uart)));
     device_pm_add_device(&name, device.addr);
 }
 
@@ -139,16 +140,16 @@ fn add_port(
     regs: MmioRegion,
     generation: Generation,
     domain: PowerDomain,
-    env: Arc<dyn RpmEnv>,
-) -> Option<(Arc<LpssPort>, Arc<PlatformPm<LpssPort>>)> {
+    env: TcbArc<dyn RpmEnv>,
+) -> Option<(TcbArc<LpssPort>, TcbArc<PlatformPm<LpssPort>>)> {
     let mut lpss = IntelLpssUart::new(regs, generation);
     if !lpss.init() {
         let _ = domain.suspend(false);
         return None;
     }
     let port = PortSleep::new(lpss.uart().clone());
-    let port = Arc::new(LpssPort { lpss, port });
-    let pm = Arc::new(PlatformPm::new(name, port.clone(), domain, env));
+    let port = TcbArc::new(LpssPort { lpss, port });
+    let pm = TcbArc::new(PlatformPm::new(name, port.clone(), domain, env));
     Some((port, pm))
 }
 
@@ -175,7 +176,7 @@ fn probe_lpss_port(device: &Described) -> Option<()> {
         regs,
         generation,
         domain,
-        Arc::new(SchedulerEnv),
+        TcbArc::new(SchedulerEnv),
     )?;
     claim.keep();
     pm.register();

@@ -29,12 +29,11 @@
 //! named in the log. `acpi.sleep_no_lps0=1` leaves the LPS0 device alone.
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_aml::Value;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::{TcbString, TcbVec};
+use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
 
 use crate::acpi_device_pm::{AcpiDevice, AcpiPm};
 
@@ -346,7 +345,7 @@ enum Constraints {
     /// Nobody has asked for them.
     Unread,
     /// The devices that Linux still checks, with their minimum state.
-    Read(TcbVec<(Arc<AcpiDevice>, u8)>),
+    Read(TcbVec<(TcbArc<AcpiDevice>, u8)>),
 }
 
 static CONSTRAINTS: IrqSafeSpinLock<Constraints> = IrqSafeSpinLock::new(Constraints::Unread);
@@ -354,7 +353,7 @@ static CONSTRAINTS: IrqSafeSpinLock<Constraints> = IrqSafeSpinLock::new(Constrai
 /// `lpi_check_constraints`: name the devices that keep the machine from its
 /// deepest state.
 fn check_constraints() {
-    let devices: Vec<(Arc<AcpiDevice>, u8)> = match &*CONSTRAINTS.lock() {
+    let devices: Vec<(TcbArc<AcpiDevice>, u8)> = match &*CONSTRAINTS.lock() {
         Constraints::Unread => return,
         Constraints::Read(devices) => devices.iter().cloned().collect(),
     };

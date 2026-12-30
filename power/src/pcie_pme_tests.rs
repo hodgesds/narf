@@ -4,6 +4,7 @@
 
 //! Who sent a PME message, among models of functions.
 
+use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use narf_bus::pci::PciError;
@@ -46,7 +47,7 @@ impl PciSleepIo for Model {
 /// A function and the count of its resume requests.
 struct Node {
     function: Function,
-    model: Arc<Model>,
+    model: TcbArc<Model>,
     resumed: Arc<AtomicUsize>,
 }
 
@@ -67,11 +68,11 @@ fn node(bus: u8, device: u8, source: PmeSource, below: Option<(u8, u8)>) -> Opti
         },
     };
     let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator()).ok()?;
-    let model = Arc::new(Model(AtomicU16::new(0)));
+    let model = TcbArc::new(Model(AtomicU16::new(0)));
     let pm = PciDevPm::with_io(cap, device, model.clone(), None, below.is_none());
     let resumed = Arc::new(AtomicUsize::new(0));
     let count = resumed.clone();
-    pm.set_resume_request(Some(Arc::new(move || {
+    pm.set_resume_request(Some(TcbArc::new(move || {
         count.fetch_add(1, Ordering::AcqRel);
     })));
     Some(Node {

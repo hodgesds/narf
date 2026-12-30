@@ -4,6 +4,7 @@
 
 use super::*;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::task::Wake;
 use alloc::vec;
 use core::future::Future;
@@ -231,7 +232,7 @@ fn suspend_freezes_kernel_work_before_the_devices() -> TestResult {
     let timeout = freeze_timeout_msecs();
     // SAFETY: kernel tests run one at a time, and no suspend is under way.
     let registry = unsafe { crate::system_pm::__test_registry_scope() };
-    crate::system_pm::register_async_system_pm("freezer-test", Arc::new(Bus));
+    crate::system_pm::register_async_system_pm("freezer-test", TcbArc::new(Bus));
     PREPARED.store(0, Ordering::Release);
     set_freeze_timeout_msecs(5);
     let busy = narf_aml::sync::__test_while_evaluating(|| {

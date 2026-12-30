@@ -5,6 +5,7 @@
 //! The power domain of an LPSS device against a model of its registers and of its
 //! ACPI methods.
 
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use crate::acpi_device_pm::tests::{exec, Model, Obj};
 use crate::acpi_device_pm::AcpiPm;
@@ -141,7 +142,7 @@ fn smoke_acpi_lpss_calls_the_driver_with_power() -> TestResult {
     let memory = Memory::new();
     // LPSS_GENERAL: what the recorder takes for power.
     memory.write32(0x808, 1);
-    let driver = Arc::new(Recorder {
+    let driver = TcbArc::new(Recorder {
         memory: memory.clone(),
         calls: IrqSafeSpinLock::new(Vec::new()),
     });

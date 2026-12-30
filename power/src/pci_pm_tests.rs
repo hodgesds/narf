@@ -989,7 +989,7 @@ impl DevicePmOps for LateDriver {
 fn smoke_power_pci_pm_late_callbacks_of_the_driver() -> TestResult {
     type Phases = fn(&PciSystemPm) -> Result<(), DevicePmError>;
     let f = fixture(56, Some(pmc(0b01001)), 0x0000, false);
-    let layer = PciSystemPm::new(f.pci.clone(), Arc::new(LateDriver(f.log.clone())));
+    let layer = PciSystemPm::new(f.pci.clone(), TcbArc::new(LateDriver(f.log.clone())));
     let transitions: [(Phases, Phases); 3] =
         [(suspend3, resume3), (freeze3, thaw3), (poweroff3, restore3)];
     let driver_ops = |ran: Result<(), DevicePmError>| {

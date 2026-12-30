@@ -10,6 +10,7 @@ use crate::suspend::SuspendError;
 use crate::system_pm::{AsyncSystemPm, SystemPmFuture};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -63,7 +64,7 @@ fn run(
         steps: steps.clone(),
         refuses,
     };
-    system_pm::register_async_system_pm("hybrid", Arc::new(driver));
+    system_pm::register_async_system_pm("hybrid", TcbArc::new(driver));
     let (result, prepared) = narf_scheduler::block_on_spin(async {
         let mut hooks = Some(system_pm::prepare_async_system_pm_for(SystemSleepState::S4).await);
         let enter = || {

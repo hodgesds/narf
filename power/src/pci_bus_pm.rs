@@ -49,7 +49,7 @@ use narf_bus::pci_fixup::Pass;
 use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, PcieAddr};
 use narf_capabilities::{Cap, Write};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use crate::device_pm::{self, DevicePmError, DevicePmOps};
 use crate::pci_pm::{PciDevPm, PciState};
@@ -408,9 +408,9 @@ pub(crate) fn attach() {
         .into_iter()
         .filter(|(_, _, kind, ..)| *kind != Kind::Layered)
         .map(|(addr, device, kind, driver, pci)| {
-            let ops: Arc<dyn DevicePmOps> = match pci {
-                Some(pci) => Arc::new(FunctionPm::new(pci, kind, driver)),
-                None => Arc::new(LeftAlone { cap, device }),
+            let ops: TcbArc<dyn DevicePmOps> = match pci {
+                Some(pci) => TcbArc::new(FunctionPm::new(pci, kind, driver)),
+                None => TcbArc::new(LeftAlone { cap, device }),
             };
             (narf_bus::pci_name(addr), device.addr, ops)
         })

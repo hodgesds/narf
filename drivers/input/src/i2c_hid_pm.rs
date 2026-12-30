@@ -397,10 +397,7 @@ pub fn register_pm() {
     if HOOK_REGISTERED.swap(true, Ordering::AcqRel) {
         return;
     }
-    narf_power::system_pm::register_async_system_pm(
-        "i2c-hid",
-        TcbArc::new(I2cHidSystemPm),
-    );
+    narf_power::system_pm::register_async_system_pm("i2c-hid", TcbArc::new(I2cHidSystemPm));
     narf_power::system::register_shutdown_hook("i2c-hid", shutdown);
 }
 

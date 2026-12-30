@@ -701,7 +701,7 @@ pub fn register_device_pm_ops(name: &str, ops: TcbArc<dyn DevicePmOps>) {
 /// address and its callbacks, ports before what is below them. They go in front
 /// of all others, so that a driver, whose registration is a child of its
 /// function's, suspends before it and resumes after it.
-pub(crate) fn set_bus_entries(entries: Vec<(String, narf_bus::BusAddr, Arc<dyn DevicePmOps>)>) {
+pub(crate) fn set_bus_entries(entries: Vec<(String, narf_bus::BusAddr, TcbArc<dyn DevicePmOps>)>) {
     fn unreachable() -> Result<(), DeviceSuspendError> {
         Err(DeviceSuspendError::DriverError)
     }

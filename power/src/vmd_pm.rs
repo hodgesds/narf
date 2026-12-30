@@ -10,7 +10,7 @@
 //! and its MSI-X table ([`crate::pci_bus_pm`]).
 
 use alloc::format;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::vmd_domain::domain_for_bridge;
 use narf_bus::vmd_irq;
@@ -58,6 +58,6 @@ pub fn register(cap: Cap<BusDeviceCap, Write>, device: BusDevice, segment: u16) 
         device,
         segment,
     };
-    register_device_pm_ops(&name, Arc::new(bridge));
+    register_device_pm_ops(&name, TcbArc::new(bridge));
     device_pm_add_device(&name, device.addr);
 }

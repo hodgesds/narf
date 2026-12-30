@@ -790,8 +790,8 @@ impl Mlx4Eth {
         use core::fmt::Write as _;
         let hca = dev.start_hca()?;
         {
-            let d =
-                TcbArc::get_mut(&mut dev).ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?;
+            let d = TcbArc::get_mut(&mut dev)
+                .ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?;
             #[cfg(feature = "builtin")]
             {
                 let dma = narf_bus::dma::configure_masked(&d.device, u64::MAX)

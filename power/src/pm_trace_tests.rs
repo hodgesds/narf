@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::device_pm::{self, DevicePmError, DevicePmOps};
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -79,7 +79,7 @@ fn smoke_pm_trace_marks_device_callbacks() -> TestResult {
         return TestResult::Skip("a trace is being taken");
     }
     let _registry = device_pm::__test_isolate_registry();
-    device_pm::register_device_pm_ops(NAME, Arc::new(Device));
+    device_pm::register_device_pm_ops(NAME, TcbArc::new(Device));
     WRITTEN.lock().clear();
     let writer = WRITER.lock().replace(|at| WRITTEN.lock().push(*at));
     let _ = device_pm::suspend_all_devices();

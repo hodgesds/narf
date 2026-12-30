@@ -5,6 +5,7 @@
 //! What each kind of PCI function does in a sleep, against a model of its
 //! Command and PMCSR registers, and the order of the bus and the driver.
 
+use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::AtomicU32;
 
 use narf_bus::pci::PciError;
@@ -79,9 +80,9 @@ impl PciSleepIo for Model {
 }
 
 struct Fixture {
-    model: Arc<Model>,
+    model: TcbArc<Model>,
     log: Log,
-    node: Arc<FunctionPm>,
+    node: TcbArc<FunctionPm>,
 }
 
 fn address(slot: u8) -> PcieAddr {
@@ -109,15 +110,15 @@ fn fixture_of(slot: u8, kind: Kind, driver: Option<&str>, command: u16) -> Fixtu
         },
     };
     let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
-    let model = Arc::new(Model {
+    let model = TcbArc::new(Model {
         // No_Soft_Reset.
         pmcsr: IrqSafeSpinLock::new(0x0008),
         command: AtomicU32::new(u32::from(command)),
         log: log.clone(),
     });
-    let io: Arc<dyn PciSleepIo> = model.clone();
+    let io: TcbArc<dyn PciSleepIo> = model.clone();
     let pci = PciDevPm::with_io(authority(), device, io, None, kind != Kind::Port);
-    let node = Arc::new(FunctionPm::new(pci, kind, driver));
+    let node = TcbArc::new(FunctionPm::new(pci, kind, driver));
     let _ = taken(&log);
     Fixture { model, log, node }
 }
@@ -292,12 +293,12 @@ fn smoke_pci_bus_pm_driver_runs_inside_the_bus() -> TestResult {
     let _isolated = device_pm::__test_isolate_registry();
     let f = fixture(7, Kind::Driver, true, 0x0006);
     let addr = BusAddr::Pcie(address(7));
-    device_pm::register_device_pm_ops("driver", Arc::new(Driver(f.log.clone())));
+    device_pm::register_device_pm_ops("driver", TcbArc::new(Driver(f.log.clone())));
     device_pm::device_pm_add_device("driver", addr);
     kt_assert_eq!(device_pm::owners(addr), [false]);
     // Twice, as for two sleeps in a row.
     for _ in 0..2 {
-        let node: Arc<dyn DevicePmOps> = f.node.clone();
+        let node: TcbArc<dyn DevicePmOps> = f.node.clone();
         device_pm::set_bus_entries(alloc::vec![(narf_bus::pci_name(address(7)), addr, node)]);
         kt_assert_eq!(device_pm::owners(addr), [false]);
         kt_assert!(device_pm::suspend_all_devices().ok());
