@@ -30,11 +30,11 @@ fn with_space(body: impl FnOnce(&Arc<AddressSpace>) -> Result<(), &'static str>)
         let space = unsafe { AddressSpace::new_for_user() }
             .map(Arc::new)
             .map_err(|_| "failed to create the test address space")?;
-        crate::tests::set_parent_as(&SHARED_AS, Some(Arc::clone(&space)));
+        drop(SHARED_AS.replace(Some(Arc::clone(&space))));
         crate::handlers::install_address_space_lookup(lookup_test_as);
         let result = body(&space);
         crate::handlers::restore_address_space_lookup(None);
-        crate::tests::set_parent_as(&SHARED_AS, None);
+        drop(SHARED_AS.replace(None));
         result
     })
 }

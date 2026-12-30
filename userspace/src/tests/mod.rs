@@ -69,8 +69,7 @@ pub(crate) fn set_parent_as(
     slot: &IrqSafeSpinLock<Option<Arc<AddressSpace>>>,
     space: Option<Arc<AddressSpace>>,
 ) {
-    let old = core::mem::replace(&mut *slot.lock(), space);
-    drop(old);
+    drop(slot.replace(space));
 }
 
 fn lookup_parent_as() -> Option<Arc<AddressSpace>> {

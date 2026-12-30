@@ -82,7 +82,7 @@ fn with_9p(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static str>)
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        crate::tests::set_parent_as(&COH9P_AS, Some(Arc::clone(&aspace)));
+        drop(COH9P_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_coh9p_as);
         let result = (|| {
             let transport =
@@ -110,7 +110,7 @@ fn with_9p(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static str>)
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        crate::tests::set_parent_as(&COH9P_AS, None);
+        drop(COH9P_AS.replace(None));
         result
     })
 }

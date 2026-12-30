@@ -3368,7 +3368,7 @@ mod pin_tests {
             let space = Arc::new(
                 unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
             );
-            *PIN_AS.lock() = Some(space.clone());
+            drop(PIN_AS.replace(Some(space.clone())));
             install_address_space_lookup(lookup_pin_as);
             let result = (|| {
                 let rw = map(3, 3 * 4096)?;
@@ -3436,7 +3436,7 @@ mod pin_tests {
                 Ok(())
             })();
             restore_address_space_lookup(None);
-            *PIN_AS.lock() = None;
+            drop(PIN_AS.replace(None));
             result
         })
     }

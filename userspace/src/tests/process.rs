@@ -395,7 +395,7 @@ fn smoke_userspace_spawn_dispatcher_for_helper() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    crate::tests::set_parent_as(&USER_AS_SDF, Some(addr_space));
+    drop(USER_AS_SDF.replace(Some(addr_space)));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -471,7 +471,7 @@ fn smoke_userspace_spawn_dispatcher_for_helper() -> TestResult {
 
     narf_scheduler::run_until_empty();
 
-    crate::tests::set_parent_as(&USER_AS_SDF, None);
+    drop(USER_AS_SDF.replace(None));
     crate::fd::__test_reset();
     crate::handlers::__test_bootstrap_reset();
     __test_clear_global();
@@ -806,7 +806,7 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    crate::tests::set_parent_as(&USER_AS_BRK, Some(addr_space.clone()));
+    drop(USER_AS_BRK.replace(Some(addr_space.clone())));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -848,13 +848,13 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     let initial = match ctx.ret {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
-            crate::tests::set_parent_as(&USER_AS_BRK, None);
+            drop(USER_AS_BRK.replace(None));
             __test_clear_global();
             return TestResult::Fail("Brk(0) did not return Ok");
         }
     };
     if initial == 0 {
-        crate::tests::set_parent_as(&USER_AS_BRK, None);
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk(0) returned zero base");
     }
@@ -873,13 +873,13 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     let grown = match ctx.ret {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
-            crate::tests::set_parent_as(&USER_AS_BRK, None);
+            drop(USER_AS_BRK.replace(None));
             __test_clear_global();
             return TestResult::Fail("Brk(grow) did not return Ok");
         }
     };
     if grown != target {
-        crate::tests::set_parent_as(&USER_AS_BRK, None);
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk(grow) returned wrong value");
     }
@@ -903,7 +903,7 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     let region = match addr_space.lookup(VirtAddr::new(initial)) {
         Some(region) => region,
         None => {
-            crate::tests::set_parent_as(&USER_AS_BRK, None);
+            drop(USER_AS_BRK.replace(None));
             __test_clear_global();
             return TestResult::Fail("Brk(grow) did not reserve a heap region");
         }
@@ -912,7 +912,7 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
         || region.len != 0x1000
         || region.phys.iter().any(|slot| *slot != PhysAddr::new(0))
     {
-        crate::tests::set_parent_as(&USER_AS_BRK, None);
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk(grow) did not reserve exactly one unbacked page");
     }
@@ -920,7 +920,7 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     if after_stats.resident_pages != before_stats.resident_pages
         || after_stats.mapped_bytes != before_stats.mapped_bytes + 0x1000
     {
-        crate::tests::set_parent_as(&USER_AS_BRK, None);
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk(grow) allocated or misaccounted heap residency");
     }
@@ -932,7 +932,7 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     // `translate` only walks it for the page-aligned heap address.
     // SAFETY: Valid memory or trusted environment
     if unsafe { paging::translate(addr_space.root, VirtAddr::new(initial)) }.is_some() {
-        crate::tests::set_parent_as(&USER_AS_BRK, None);
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk(grow) eagerly installed a page-table leaf");
     }
@@ -946,18 +946,18 @@ fn smoke_userspace_brk_grows_heap() -> TestResult {
     let after = match ctx.ret {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
-            crate::tests::set_parent_as(&USER_AS_BRK, None);
+            drop(USER_AS_BRK.replace(None));
             __test_clear_global();
             return TestResult::Fail("Brk(0) post-grow not Ok");
         }
     };
     if after != target {
-        crate::tests::set_parent_as(&USER_AS_BRK, None);
+        drop(USER_AS_BRK.replace(None));
         __test_clear_global();
         return TestResult::Fail("Brk did not persist new break");
     }
 
-    crate::tests::set_parent_as(&USER_AS_BRK, None);
+    drop(USER_AS_BRK.replace(None));
     __test_clear_global();
     TestResult::Pass
 }

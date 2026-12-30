@@ -117,6 +117,11 @@ impl GpuBacking for Arc<Memory> {
     fn write32(&self, offset: u64, value: u32) {
         self.hw.word(offset as u32, value);
     }
+    fn zero_range(&self, offset: u64, bytes: u64) {
+        let range = offset..offset + bytes;
+        let mut memory = self.hw.memory.lock();
+        memory.retain(|&at, _| !range.contains(&u64::from(at)));
+    }
 }
 #[derive(Clone)]
 struct Allocator(Arc<Hw>);

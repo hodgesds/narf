@@ -70,7 +70,7 @@ fn with_exfat(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        crate::tests::set_parent_as(&COHEX_AS, Some(Arc::clone(&aspace)));
+        drop(COHEX_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_cohex_as);
         let result = (|| {
             let image = exfat_image("NARF.TXT", seed);
@@ -101,7 +101,7 @@ fn with_exfat(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        crate::tests::set_parent_as(&COHEX_AS, None);
+        drop(COHEX_AS.replace(None));
         result
     })
 }

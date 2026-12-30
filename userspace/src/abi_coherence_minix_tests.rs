@@ -70,7 +70,7 @@ fn with_minix(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        crate::tests::set_parent_as(&COH_AS, Some(Arc::clone(&aspace)));
+        drop(COH_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_coh_as);
         let result = (|| {
             let image = crate::abi_fault_write_tests::minix3_image(seed);
@@ -95,7 +95,7 @@ fn with_minix(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             body(&Fixture { aspace, fd1, fd2 })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        crate::tests::set_parent_as(&COH_AS, None);
+        drop(COH_AS.replace(None));
         result
     })
 }

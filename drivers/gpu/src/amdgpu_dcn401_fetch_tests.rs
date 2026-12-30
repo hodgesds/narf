@@ -158,7 +158,7 @@ fn dcn401_planes_reject_active_auxiliary_loads_locks_and_power_transitions() -> 
             assert_eq!(e.status.state, State::Ready);
         }
     }
-    for (at, mask) in engine().layout.idle {
+    for (at, mask) in engine().layout.idle() {
         if (0..4)
             .any(|p| at == BASE + (0x1b43 + p * 0x80) * 4 || at == BASE + (0x1b84 + p * 0x80) * 4)
         {

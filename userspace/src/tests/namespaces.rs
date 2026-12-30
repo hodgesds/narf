@@ -79,7 +79,7 @@ fn smoke_userspace_bootstrap_returns_config_page() -> TestResult {
         Ok(a) => Arc::new(a),
         Err(_) => return TestResult::Fail("new_for_user failed"),
     };
-    crate::tests::set_parent_as(&USER_AS_BS, Some(addr_space.clone()));
+    drop(USER_AS_BS.replace(Some(addr_space.clone())));
 
     install_address_space_lookup(as_lookup);
     install_task_id_lookup(task_lookup);
@@ -121,13 +121,13 @@ fn smoke_userspace_bootstrap_returns_config_page() -> TestResult {
     let user_vaddr = match ctx.ret {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => {
-            crate::tests::set_parent_as(&USER_AS_BS, None);
+            drop(USER_AS_BS.replace(None));
             __test_clear_global();
             return TestResult::Fail("Bootstrap did not return Ok");
         }
     };
     if user_vaddr == 0 {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("Bootstrap returned null user_vaddr");
     }
@@ -140,7 +140,7 @@ fn smoke_userspace_bootstrap_returns_config_page() -> TestResult {
     let phys = match unsafe { paging::translate(addr_space.root, VirtAddr::new(user_vaddr)) } {
         Some(p) => p,
         None => {
-            crate::tests::set_parent_as(&USER_AS_BS, None);
+            drop(USER_AS_BS.replace(None));
             __test_clear_global();
             return TestResult::Fail("Bootstrap config page not mapped in AS");
         }
@@ -170,27 +170,27 @@ fn smoke_userspace_bootstrap_returns_config_page() -> TestResult {
     let hdr = unsafe { core::ptr::read_volatile(phys.kernel_ptr::<Hdr>()) };
 
     if hdr.magic != 0x4E_41_52_46 {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("config page magic mismatch");
     }
     if hdr.version != 3 {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("config page version mismatch");
     }
     if hdr.task_id != 0xCAFE {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("config page task_id mismatch");
     }
     if hdr.sq_cap == 0 || hdr.cq_cap == 0 || hdr.sq_cap == hdr.cq_cap {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("ring cap-slot ids unset or collide");
     }
     if hdr.sq_depth != 64 || hdr.cq_depth != 64 {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("ring depths not 64");
     }
@@ -198,12 +198,12 @@ fn smoke_userspace_bootstrap_returns_config_page() -> TestResult {
         || hdr.shared_cq_vaddr == 0
         || hdr.shared_sq_vaddr == hdr.shared_cq_vaddr
     {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("shared SQ/CQ vaddrs unset or collide");
     }
     if hdr.shared_depth != crate::BOOTSTRAP_SHARED_RING_DEPTH as u32 {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("shared ring depth mismatch");
     }
@@ -214,7 +214,7 @@ fn smoke_userspace_bootstrap_returns_config_page() -> TestResult {
     // vaddr reported by the header.
     // SAFETY: Valid memory or trusted environment
     if unsafe { paging::translate(addr_space.root, VirtAddr::new(hdr.shared_sq_vaddr)) }.is_none() {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("shared SQ vaddr not mapped");
     }
@@ -222,17 +222,17 @@ fn smoke_userspace_bootstrap_returns_config_page() -> TestResult {
     // vaddr reported by the header.
     // SAFETY: Valid memory or trusted environment
     if unsafe { paging::translate(addr_space.root, VirtAddr::new(hdr.shared_cq_vaddr)) }.is_none() {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("shared CQ vaddr not mapped");
     }
     if crate::bootstrap_live_count() < 1 {
-        crate::tests::set_parent_as(&USER_AS_BS, None);
+        drop(USER_AS_BS.replace(None));
         __test_clear_global();
         return TestResult::Fail("bootstrap registry didn't record this task");
     }
 
-    crate::tests::set_parent_as(&USER_AS_BS, None);
+    drop(USER_AS_BS.replace(None));
     __test_clear_global();
     crate::handlers::__test_bootstrap_reset();
     TestResult::Pass
