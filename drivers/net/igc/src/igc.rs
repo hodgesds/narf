@@ -2185,8 +2185,6 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     enable_receive_coalescing(&name);
     narf_net::iface::set_tx_backpressure(&name, controller.clone());
     controller.ifname.set(name);
-    let clock =
-        narf_time::phc::register(Arc::new(control::PhcDevice(TcbArc::downgrade(&controller))));
     let clock = narf_time::phc::register(narf_lib::sync::shared_arc(control::PhcDevice(
         TcbArc::downgrade(&controller),
     )));

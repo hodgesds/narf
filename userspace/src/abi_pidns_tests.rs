@@ -61,7 +61,6 @@ fn build_manager_worker(
 /// that the namespace does not have finds no `self` there (ENOENT).
 fn smoke_abi_pidns_proc_shows_the_namespace_of_the_mount() -> TestResult {
     use alloc::string::{String, ToString};
-    use alloc::sync::Arc;
     use narf_filesystem::procfs::view::ProcFsOf;
     use narf_filesystem::{DirOps, FsError, FsInstance};
 

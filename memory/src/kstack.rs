@@ -260,8 +260,10 @@ pub enum CpuStack {
     Irq = 1,
     /// Entries from user mode while no task has set its own stack.
     Entry = 2,
+    /// What received frames are handled on ([`crate::softirq_stack`]).
+    Softirq = 3,
     /// The first of the exception stacks (x86_64 IST, aarch64 overflow).
-    Exception = 3,
+    Exception = 4,
 }
 
 /// Exception stacks a CPU can have.

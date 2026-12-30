@@ -1143,11 +1143,7 @@ fn smoke_abi_mem2_private_zero_device_is_anonymous() -> TestResult {
         if advise(0, MADV_FREE) != Some(0) {
             return Err("MADV_FREE is not for a private mapping of /dev/zero");
         }
-        // On aarch64 the page goes at once.
-        #[cfg(target_arch = "x86_64")]
-        {
-            space.discard_lazyfree_pages(8);
-        }
+        space.discard_lazyfree_pages(8);
         if pages_there(space, base) != [false, true, true, true] {
             return Err("MADV_FREE did not give up the page, or gave up another");
         }

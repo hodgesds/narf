@@ -99,7 +99,6 @@ fn smoke_memory_page_walks_pass_over_empty_ranges() -> TestResult {
 kernel_test_in!("memory", smoke_memory_page_walks_pass_over_empty_ranges);
 
 /// The trap path's answer to a store to a present page that is not writable.
-#[cfg(target_arch = "x86_64")]
 fn store_fault(space: &AddressSpace, at: VirtAddr) -> bool {
     // SAFETY: a live user root with the frame tables up; nobody runs in it.
     unsafe { space.cow_split_on_write(at).is_ok() && space.remap_page(at).is_ok() }
@@ -180,7 +179,6 @@ kernel_test_in!("memory", smoke_memory_soft_dirty_finds_the_written_page);
 
 /// clear_refs 1 to 3 clear the accessed bits of all, the anonymous or the
 /// file pages (`clear_refs_test_walk`).
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_clear_refs_by_kind() -> TestResult {
     const BASE: u64 = 0x0000_0080_0140_0000;
     with_space(|space| {
@@ -206,12 +204,10 @@ fn smoke_memory_clear_refs_by_kind() -> TestResult {
         Ok(())
     })
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_clear_refs_by_kind);
 
 /// `smaps_page_accumulate`: a page that two processes map counts half for each,
 /// and is shared until one of them writes.
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_size_stats_split_shared_pages() -> TestResult {
     use crate::MemSizeStats;
     const BASE: u64 = 0x0000_0080_0180_0000;
@@ -269,7 +265,6 @@ fn smoke_memory_size_stats_split_shared_pages() -> TestResult {
         result
     })
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_size_stats_split_shared_pages);
 
 /// Each page that is there and locked is told once, in as many steps as the room

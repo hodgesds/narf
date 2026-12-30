@@ -161,6 +161,7 @@ mod tests {
     use super::*;
     use crate::namespaces::NetNamespace;
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::tcb_arena::TcbArc;
     use narf_net::netlink_route::link_ops::{LinkNets, NetNsRef};
 
     /// `RTNLGRP_LINK` as a mask.

@@ -304,6 +304,89 @@ kernel_test_in!(
     smoke_abi_filemap_reclaim_keeps_mapped_folios
 );
 
+/// `MADV_PAGEOUT` takes a page out of a mapping that may write to its file, and what was
+/// stored there is in the file and comes back with the next access. `MADV_COLD` leaves the
+/// page where it is, and a hole behind the mapping is -ENOMEM for either.
+fn smoke_abi_filemap_pageout_unmaps_the_page() -> TestResult {
+    const MADV_COLD: u64 = 20;
+    const MADV_PAGEOUT: u64 = 21;
+    with_fixture(&content(6000), |fx| {
+        let a = map_shared(fx.fd_data, 2 * PAGE)?;
+        let pa = fault(&fx.aspace, a)?;
+        store(pa, b"stored");
+        let advise = |len, advice| call(Syscall::Madvise.raw(), a2(a, len, advice));
+        if advise(PAGE, MADV_COLD) != Some(0) || mapped_frame(&fx.aspace, a).is_none() {
+            return Err("MADV_COLD took the page away");
+        }
+        if advise(PAGE, MADV_PAGEOUT) != Some(0) {
+            return Err("MADV_PAGEOUT of a mapped page failed");
+        }
+        if mapped_frame(&fx.aspace, a).is_some() {
+            return Err("MADV_PAGEOUT left the page mapped");
+        }
+        let mut buf = [0u8; 6];
+        if pread(fx.fd_data, &mut buf, 0) != Some(6) || &buf != b"stored" {
+            return Err("what was stored in the page is not in the file");
+        }
+        if mapped_bytes(fault(&fx.aspace, a)?, 6) != b"stored" {
+            return Err("the page came back with other bytes");
+        }
+        for advice in [MADV_COLD, MADV_PAGEOUT] {
+            if advise(1 << 30, advice) != Some(ENOMEM) {
+                return Err("a hole is not told of");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/filemap/reclaim",
+    smoke_abi_filemap_pageout_unmaps_the_page
+);
+
+/// `can_do_file_pageout`: `MADV_PAGEOUT` takes the pages of a file that is mapped to be read if
+/// the caller owns it, and leaves them if the caller could not write to it either. It succeeds
+/// in both cases.
+fn smoke_abi_filemap_pageout_is_for_who_may_write() -> TestResult {
+    const MADV_PAGEOUT: u64 = 21;
+    const NOBODY: u64 = 65534;
+    with_fixture(&content(6000), |fx| {
+        let args = SyscallArgs {
+            arg0: 0,
+            arg1: PAGE,
+            arg2: PROT_READ,
+            arg3: MAP_SHARED,
+            arg4: fx.fd_data,
+            arg5: 0,
+        };
+        let at = match call(Syscall::Mmap.raw(), args) {
+            Some(at) if at > 0 => at as u64,
+            _ => return Err("mmap to read failed"),
+        };
+        let stays_for = |uid: u64| -> Result<bool, &'static str> {
+            fault(&fx.aspace, at)?;
+            call(Syscall::Setfsuid.raw(), a1(uid, 0));
+            let done = call(Syscall::Madvise.raw(), a2(at, PAGE, MADV_PAGEOUT));
+            call(Syscall::Setfsuid.raw(), a1(0, 0));
+            if done != Some(0) {
+                return Err("MADV_PAGEOUT failed");
+            }
+            Ok(mapped_frame(&fx.aspace, at).is_some())
+        };
+        if stays_for(0)? {
+            return Err("MADV_PAGEOUT left a page to the owner of the file");
+        }
+        if !stays_for(NOBODY)? {
+            return Err("MADV_PAGEOUT took a page of a file that the caller may only read");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/filemap/reclaim",
+    smoke_abi_filemap_pageout_is_for_who_may_write
+);
+
 /// `mm/truncate.c::truncate_pagecache`: shrinking a mapped file unmaps
 /// every page wholly past the new EOF from every mapping, and a later touch
 /// of one is `SIGBUS` (`filemap_fault` refuses an index past `i_size`). The

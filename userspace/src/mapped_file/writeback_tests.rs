@@ -1351,16 +1351,14 @@ fn fault_and_unmap_evictions(resident: usize) -> Option<u64> {
 }
 
 /// A fault's publication and an unmap cost the same however full the cache
-/// is: neither walks the cache, and eviction takes at most one page off a
-/// list per page released. (The soak's numbers to beat: 65,536 first
-/// touches of a clean 256 MiB mapping took 70 s when every publication
-/// walked the cache comparing pages.)
+/// is: neither walks the cache, nor has other pages make way. (The soak's
+/// numbers to beat: 65,536 first touches of a clean 256 MiB mapping took
+/// 70 s when every publication walked the cache comparing pages.)
 fn smoke_fault_and_unmap_cost_does_not_grow_with_the_cache() -> TestResult {
     const PROBE: u64 = 32;
-    let cap = super::super::MAX_RETAINED_SHARED_FILE_PAGES;
     let (Some(small), Some(large)) = (
-        fault_and_unmap_evictions(cap + 64),
-        fault_and_unmap_evictions(3 * cap),
+        fault_and_unmap_evictions(1088),
+        fault_and_unmap_evictions(3072),
     ) else {
         return TestResult::Skip("frame allocator drained");
     };
@@ -1372,6 +1370,54 @@ fn smoke_fault_and_unmap_cost_does_not_grow_with_the_cache() -> TestResult {
 kernel_test_in!(
     "userspace/writeback",
     smoke_fault_and_unmap_cost_does_not_grow_with_the_cache
+);
+
+/// A page that reclaim took and that is read again soon counts as one of the pages in use,
+/// but not if its file was cut or its filesystem unmounted meanwhile.
+fn smoke_page_of_a_mapped_file_back_soon_is_known() -> TestResult {
+    use narf_memory::vmstat::{events, VmEvent};
+    const PAGES: usize = 2;
+    let mut fixture = Fixture::new(PAGES);
+    let came_back = || events(VmEvent::WorkingsetRefaultFile);
+    // How many of the pages are known when they are read after they were taken, and after
+    // what `between` does to the file.
+    let mut round = |between: &dyn Fn(SharedFileIdentity)| {
+        let pages = fixture.map(0, PAGES)?;
+        fixture.unmap(&pages);
+        for phys in &pages {
+            // No page came back if memory for the table is lacking, or somebody has the lock.
+            if !free_for_reclaim(PAGE_KEY, *phys, true) {
+                return None;
+            }
+        }
+        between(fixture.identity);
+        let before = came_back();
+        let pages = fixture.map(0, PAGES)?;
+        let known = came_back() - before;
+        fixture.unmap(&pages);
+        Some(known)
+    };
+    let (Some(kept), Some(cut), Some(unmounted)) = (
+        round(&|_| {}),
+        round(&|file| invalidate_past(file, 4096)),
+        round(&|file| forget_device(file.device)),
+    ) else {
+        return TestResult::Skip("the pages could not be read or taken");
+    };
+    if kept != PAGES as u64 {
+        return TestResult::Fail("a page that reclaim took a moment ago is not known");
+    }
+    if cut != 0 {
+        return TestResult::Fail("a page is known whose file was cut meanwhile");
+    }
+    if unmounted != 0 {
+        return TestResult::Fail("a page of an unmounted filesystem is known");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/writeback",
+    smoke_page_of_a_mapped_file_back_soon_is_known
 );
 
 /// Dirtiness is the store's own record: a page that was only read — even

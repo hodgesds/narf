@@ -1994,7 +1994,8 @@ PFN mapping is always `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` and
 takes `VM_DONTCOPY` from `PrivatePfnMap::dont_copy`. `procfs::ProcVma`
 carries a VMA's `MmapVmFlags` as `vm_flags` and the `madvise` flags the
 syscall layer keeps for it as `advice` (`VM_SEQ_READ`, `VM_RAND_READ`,
-`VM_HUGEPAGE`, `VM_NOHUGEPAGE`, bits 0 to 3), which smaps prints among the
+`VM_HUGEPAGE`, `VM_NOHUGEPAGE`, bits 0 to 3), which smaps prints, with
+`RegionPerms::{SEQ_READ, RAND_READ}` of the other mappings, among the
 other `VmFlags` in the order of their Linux bits.
 `mmap_object` is for a `MAP_SHARED` mapping whose driver sets a
 `vm_ops->fault`: the pages of the object come with the faults and can be taken
@@ -2486,10 +2487,11 @@ nothing. Every mount shows them (`,nsdelegate,…`). With `nsdelegate`, a file
 opened inside a cgroup namespace gets `EPERM` for a write to any of its namespace
 root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
-source or destination cgroup is outside its namespace. `favordynmods` and
-`memory_recursiveprot` are recorded and shown only (`cgroup_threadgroup_rwsem` is
+source or destination cgroup is outside its namespace. With `memory_recursiveprot`, what
+children do not claim of the `memory.min` and `memory.low` of the cgroup above them goes
+to all of them. `favordynmods` is recorded and shown only (`cgroup_threadgroup_rwsem` is
 one lock, as in Linux v6.17, and no move waits for a grace
-period; `memory.min`/`memory.low` are not enforced). `cgroup_favordynmods=` on the
+period). `cgroup_favordynmods=` on the
 kernel command line sets `favordynmods` for every mount. `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
 
@@ -2608,10 +2610,16 @@ who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task tha
 needed memory or lowered a limit, and `proactive` for `memory.reclaim`. Shared memory
 that never goes to swap is `unevictable` there, and so are locked pages.
 
-Reclaim swaps out anonymous pages and those of shared memory, and drops clean, unmapped
-page cache, by the cgroup recorded on each page. Mapped or dirty file pages stay; dirty
-ones are written back meanwhile. LINUX-GAP:
-there is no LRU list per cgroup, no throttling beyond that one cycle, and none for
+Reclaim takes the oldest pages from the lists of the cgroup and of those below it
+(`narf_memory::vmscan`): anonymous ones and those of shared memory go to swap, clean ones
+of files are dropped, after they were unmapped where a program has them. Dirty ones stay
+and are written back meanwhile. A cgroup gets its lists when it is made
+(`lru::memcg_online`), and its pages go to those of its parent when it is removed.
+`memory.min` keeps as much of a cgroup, and `memory.low` as long as others have pages to
+give (`MemcgOps::protection`). A cgroup has as much of its setting as those above it have
+for it: if siblings use more protection than the one above them has, each gets a part by
+what it uses (`effective_protection` of `mm/page_counter.c`). LINUX-GAP:
+there is no throttling beyond that one cycle, and none for
 file I/O by system calls. A refused BPF charge has global reclaim run instead.
 
 A swapped page counts in `memory.swap.current` of the cgroup its frame was
@@ -2701,17 +2709,20 @@ for the cgroup that the process is in, and those above it (`MemcgOps::count_task
 `/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
 Reclaimable slab is what the caches in the kernel heap could give back.
 `MemAvailable` is `si_mem_available`: free pages, and page cache and reclaimable
-slab but for a part of them, above what the kernel keeps. The page cache has one CLOCK ring for each node, and reclaim
-for a node takes the pages that lie on it alone. A write of a size, and `swappiness=`
+slab but for a part of them, above what the kernel keeps. `nr_inactive_*`, `nr_active_*`, `nr_unevictable` and `nr_isolated_*` count the lists of
+`narf_memory::lru`, on a node, in a zone or for a cgroup, and `pgactivate`, `pgdeactivate`,
+`pgrefill`, `pgrotated`, `pgrotate_anon`, `pgrotate_file`, `pgscan_*` and `pgsteal_*` what
+happens there. A write of a size, and `swappiness=`
 as in `memory.reclaim`, to `nodeN/reclaim` reclaims that much there
 (`filesystem/src/proactive_reclaim.rs`); every failure is `EAGAIN`.
 `/proc/vmstat` has the events of reclaim (`narf_memory::vmstat::VmEvent`) by Linux's
-names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
+names: `allocstall_*`, `pgskip_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
 `pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`, and what pages went through:
 `pgpgin`, `pgpgout`, `pswpin`, `pswpout`, `nrswpin`, `nrswpout`, `swap_ra`, `pgmigrate_*`,
 `compact_stall`, `compact_fail`, `compact_success` and `balloon_*`. `vm.drop_caches` tells the
 pages of files (1) from the kernel's caches (2). Further: `nr_vmscan_immediate_reclaim`,
-dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap that
+dirty pages of files that reclaim met; `nr_throttled_written`, those written while it waited
+for that; `swap_ra_hit`, pages read ahead from swap that
 a fault then finds in the swap cache; `nr_swapcached`, all that are in it, which
 `nr_file_pages` counts too and `Cached` does not; `ksm_swpin_copy`, `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
@@ -3994,28 +4005,25 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
   A folio someone holds is in use *as the cache's copy* (a writer updating
   it, a reader copying out, a user mapping) — evicting it would let the next
   lookup refill a second, divergent copy (Linux reclaim likewise fails to
-  freeze such a folio's refcount). `mapped_clean_pages(from, &mut pages)` names
-  clean pages that user mappings hold, as `MappedPage { anchor, offset, phys }`,
-  for the layer that owns the mappings to unmap when memory is short
-  (`try_to_unmap`); `is_mapped_page(phys)` tells whether that went well, and
-  `mapped_pages()` counts all mapped ones.
+  freeze such a folio's refcount). One that user mappings hold is unmapped first,
+  if it is as old as others that go.
 - Lock order / reclaim: the cache lock is an `IrqSafeSpinLock` never held
   across `.await` or while waking; allocation under it relies on
   `narf_memory::reclaim::GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK == false`, which the
   page cache `const`-asserts and memory's
   `smoke_heap_reclaims_nothing_under_a_spinlock` pins. The
-  shrinker entry points (`shrink`, `reclaimable`) only `try_lock` the cache,
+  entry points of reclaim (`FILE_OWNER`) and of `drop_caches` (`shrink`,
+  `reclaimable`) only `try_lock` the cache,
   so reclaim can never deadlock against it. Eviction unlinks a folio under
   the cache lock but drops it outside — an evicted folio is solely
   cache-owned, so its drop returns frames to the buddy — one eviction per
-  lock hold on the ceiling, watermark, `shrink`, and `shrink_memcg` paths.
-  The shrinker snapshots one registered cache at a time and releases
-  `PAGE_CACHE_REGISTRY` before shrinking or counting it, so neither the
+  lock hold. Whoever looks for a cache takes one `Arc` at a time and releases
+  `PAGE_CACHE_REGISTRY` before calling into it, so neither the
   eviction drops nor the snapshot's own last-`Arc` drop nest under the
   registry. The mapped-folio physical registry does not nest with either
   and drops its last strong hold after unlocking.
-- Capacity, watermark reclaim, and shrinker counts are expressed in base
-  pages, not folio heads. CLOCK recency and dirty/writeback state are per
+- What reclaim frees and shrinker counts are expressed in base
+  pages, not folio heads. Age and dirty/writeback state are per
   folio; reclaim never splits a folio and never evicts a dirty folio, a
   folio under writeback or a fill ticket; `invalidate_range` keeps both
   kinds too. `PageCache::take_dirty(fs, inode, first, end)` hands dirty
@@ -4028,9 +4036,13 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
 - Opt-out: `MountOpts { direct: true }` bypasses the cache for that
   mount — useful for virtiofs-backed host passthrough where the host
   already caches.
-- Cache eviction: LRU-ish with a "recently used" second chance, and one more
-  for a folio that is active (`narf_memory::active`);
-  explicit pressure hook from `memory/`.
+- Cache eviction: a cache has no limit and no order of its own. Its folios are on
+  the lists of `narf_memory::lru` with all other pages, and a hit is a use there
+  (`narf_memory::active`). Each folio has a name on the lists: the place of its
+  cache in the registry, which `register_for_reclaim` gives it, the filesystem,
+  the inode and the page. Reclaim asks the cache by that name how the folio is, has
+  it unmapped (`install_unmap_hook`), and has it dropped, which leaves behind when it
+  went.
 
 ### 3.7a Writeback (buffered writes)
 

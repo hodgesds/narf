@@ -85,9 +85,9 @@ mod tests {
     /// Every pass over it was for node 0, asked for by a program, and could not swap.
     static AS_ASKED: AtomicBool = AtomicBool::new(true);
 
-    /// More than all other caches have.
+    /// The first round of a pass asks for 32 pages of that.
     fn count(_ctx: &ReclaimCtx) -> usize {
-        1 << 40
+        1 << 16
     }
 
     fn scan(ctx: &ReclaimCtx, pages: usize) -> usize {
@@ -135,8 +135,9 @@ mod tests {
         if done != Some(Some(Ok(()))) {
             return TestResult::Fail("a write to nodeN/reclaim failed");
         }
-        // The other caches had a small part in it.
-        if !(192..=320).contains(&GIVEN.load(Ordering::Relaxed)) {
+        // The other caches and the lists had a part in it.
+        // A round may ask for more than is still wanted.
+        if !(192..=512).contains(&GIVEN.load(Ordering::Relaxed)) {
             return TestResult::Fail("nodeN/reclaim did not reclaim what it was told");
         }
         if !AS_ASKED.load(Ordering::Relaxed) {

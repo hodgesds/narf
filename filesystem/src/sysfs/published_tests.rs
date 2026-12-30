@@ -525,9 +525,8 @@ fn smoke_files_of_a_node_are_the_kernels() -> TestResult {
     use narf_memory::reclaim::{self, Holds, ReclaimCtx, Shrinker};
 
     const CACHE: &str = "published-node-smoke";
-    /// More than all other caches have.
     fn count(_ctx: &ReclaimCtx) -> usize {
-        1 << 40
+        1 << 16
     }
     fn scan(_ctx: &ReclaimCtx, pages: usize) -> usize {
         RECLAIMED_IN.store(here(), Ordering::Relaxed);

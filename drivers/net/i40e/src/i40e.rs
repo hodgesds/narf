@@ -2675,7 +2675,6 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // PTP hardware clock (#4076): start the PRTTSYN counter and
     // register the PHC so /dev/ptpN + ethtool ts_info report it.
     nic.ptp_init();
-    let phc = narf_time::phc::register(Arc::new(I40ePhcDevice(TcbArc::downgrade(&nic))));
     let phc = narf_time::phc::register(narf_lib::sync::shared_arc(I40ePhcDevice(
         TcbArc::downgrade(&nic),
     )));

@@ -36,7 +36,6 @@ struct layouts, return values and side effects need separate checks.
 | --- | --- |
 | Both architectures | `acct`, `remap_file_pages`, `userfaultfd`, `map_shadow_stack`, `rseq_slice_yield`. Record the Linux configuration and architecture support before choosing expected errors. |
 | x86_64 only | `ustat`, `sysfs`, `modify_ldt`, `iopl`, `ioperm`, `uretprobe`, `uprobe`. Separate legacy calls from architecture and tracing support. |
-| AArch64 only | `swapon` and `swapoff` intentionally return `ENOSYS` until page tables support swap entries. See userspace §3.11. |
 
 A number alone can conceal a gap. For example, `rseq` already has a
 handler that intentionally returns `ENOSYS`. Test registration, scheduling

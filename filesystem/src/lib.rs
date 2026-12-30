@@ -11115,7 +11115,7 @@ pub fn __test_ensure_writable_root() {
                 crate::overlayfs::OverlayFs::new("test-rootfs", FsInstance::root(&*upper), lowers);
             *slot = Some(TcbArc::new(overlay) as TcbArc<dyn FsInstance>);
         }
-        slot.as_ref().map(TcbArc::clone)
+        slot.as_ref().cloned()
     };
     let Some(fs) = fs else { return };
     let writable_root = registry()

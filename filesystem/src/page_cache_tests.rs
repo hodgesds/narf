@@ -2,22 +2,17 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Smoke tests for the reclaiming [`crate::page_cache::PageCache`].
-//!
-//! The cache must stay bounded (a distro boot streams hundreds of MiB
-//! of shared libraries through it) via a CLOCK approximate-LRU and a
-//! free-memory watermark, while never dropping a page that still owes
-//! a writeback.
+//! Smoke tests for [`crate::page_cache::PageCache`]: the index, the fills, and
+//! what reclaim and `drop_caches` may take of it. The order in which reclaim
+//! takes pages is the memory crate's ([`narf_memory::lru`]), and its tests are
+//! there.
 
 extern crate alloc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::tcb_arena::TcbArc;
 
-use crate::page_cache::{
-    default_capacity_pages, set_default_capacity_pages, set_free_pages_hook,
-    set_low_watermark_pages, CacheFolio, FileMapping, PageCache, PageKey,
-};
+use crate::page_cache::{register_for_reclaim, CacheFolio, FileMapping, PageCache, PageKey};
 
 fn key(page_off: u64) -> PageKey {
     PageKey {
@@ -40,11 +35,11 @@ fn clean_order_folio(order: u8, fill: u8) -> CacheFolio {
     folio
 }
 
-/// Restore the process-global watermark + free-page hook so a test
-/// never leaks memory-pressure state into its neighbours or the boot.
-fn reset_globals() {
-    set_low_watermark_pages(0);
-    set_free_pages_hook(None);
+/// A cache whose pages reclaim finds.
+fn registered_cache() -> TcbArc<PageCache> {
+    let cache = TcbArc::new(PageCache::new());
+    register_for_reclaim(&cache);
+    cache
 }
 
 /// Reclaim for a node takes the pages of that node and no others, and the counters
@@ -56,10 +51,9 @@ fn smoke_page_cache_reclaim_keeps_to_its_node() -> TestResult {
 
     // No test machine has as many nodes.
     const FAR: usize = narf_memory::FRAME_MAX_NUMA_NODES - 1;
-    reset_globals();
     let count = || node_page_state_on(Some(FAR), NodeStat::FilePages);
     let before = count();
-    let cache = PageCache::with_capacity(0);
+    let cache = PageCache::new();
     let shrink_far = |nr| cache.shrink_for(&ReclaimCtx::for_node(FAR, nr), nr);
     for i in 0..8 {
         let node = if i % 2 == 0 { 0 } else { FAR as u8 };
@@ -94,62 +88,6 @@ kernel_test_in!(
     "filesystem/page_cache",
     smoke_page_cache_reclaim_keeps_to_its_node
 );
-
-/// `/proc/vmstat` counts the pages of files that reclaim looked at and took, by who
-/// reclaims. What a cache drops for another reason is no reclaim.
-#[cfg(feature = "kernel-test")]
-fn smoke_page_cache_reclaim_is_counted() -> TestResult {
-    use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
-    use narf_memory::vmstat::{events, VmEvent};
-
-    const COUNTED: [VmEvent; 6] = [
-        VmEvent::PgstealDirect,
-        VmEvent::PgstealKswapd,
-        VmEvent::PgstealFile,
-        VmEvent::PgscanDirect,
-        VmEvent::PgscanKswapd,
-        VmEvent::PgscanFile,
-    ];
-    reset_globals();
-    let cache = PageCache::with_capacity(0);
-    for i in 0..6 {
-        cache.__insert_folio_for_test(key(i), clean_folio(i as u8));
-    }
-    let pass = |flags: ReclaimFlags| {
-        let before = COUNTED.map(events);
-        let ctx = ReclaimCtx {
-            flags,
-            ..ReclaimCtx::global(2)
-        };
-        let freed = cache.shrink_for(&ctx, 2);
-        let after = COUNTED.map(events);
-        let counted: [u64; 6] = core::array::from_fn(|event| after[event] - before[event]);
-        (freed, counted)
-    };
-    let (freed, [direct, kswapd, file, looked_direct, looked_kswapd, looked]) =
-        pass(ReclaimFlags::DIRECT);
-    if freed != 2 || direct != 2 || file != 2 || kswapd != 0 {
-        return TestResult::Fail("the pages a task took itself are not counted as such");
-    }
-    if looked_direct < 2 || looked != looked_direct || looked_kswapd != 0 {
-        return TestResult::Fail("the pages a task looked at itself are not counted as such");
-    }
-    let (freed, [direct, kswapd, file, looked_direct, looked_kswapd, looked]) =
-        pass(ReclaimFlags::KSWAPD);
-    if freed != 2 || kswapd != 2 || file != 2 || direct != 0 {
-        return TestResult::Fail("the pages kswapd took are not counted as such");
-    }
-    if looked_kswapd < 2 || looked != looked_kswapd || looked_direct != 0 {
-        return TestResult::Fail("the pages kswapd looked at are not counted as such");
-    }
-    let dropped = pass(ReclaimFlags::GLOBAL.union(ReclaimFlags::DROP_CACHES));
-    if dropped != (2, [0; 6]) {
-        return TestResult::Fail("dropped caches count as reclaim");
-    }
-    TestResult::Pass
-}
-#[cfg(feature = "kernel-test")]
-kernel_test_in!("filesystem/page_cache", smoke_page_cache_reclaim_is_counted);
 
 /// With the value 4 of `vm.zone_reclaim_mode` the task makes room for each page of a file
 /// before it allocates it, and for a block as a whole; without it, for none.
@@ -197,69 +135,17 @@ kernel_test_in!(
     smoke_page_cache_makes_room_for_each_page
 );
 
-/// Inserting past the hard ceiling evicts a cold clean page, keeping
-/// the resident set bounded.
-fn smoke_page_cache_hard_cap_evicts_clean() -> TestResult {
-    reset_globals();
-    let cache = PageCache::with_capacity(4);
-    for i in 0..4 {
-        cache.__insert_folio_for_test(key(i), clean_folio(i as u8));
-    }
-    if cache.len() != 4 {
-        return TestResult::Fail("fill to capacity should hold 4 pages");
-    }
-    cache.__insert_folio_for_test(key(4), clean_folio(4));
-    if cache.len() != 4 {
-        return TestResult::Fail("cache exceeded its capacity ceiling");
-    }
-    if cache.lookup_folio(key(4)).is_none() {
-        return TestResult::Fail("newest page must be resident");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "filesystem/page_cache",
-    smoke_page_cache_hard_cap_evicts_clean
-);
-
-/// CLOCK second chance: a page referenced (looked up) since the last
-/// sweep survives an eviction that instead claims a colder page.
-fn smoke_page_cache_clock_second_chance() -> TestResult {
-    reset_globals();
-    let cache = PageCache::with_capacity(3);
-    cache.__insert_folio_for_test(key(0), clean_folio(0));
-    cache.__insert_folio_for_test(key(1), clean_folio(1));
-    cache.__insert_folio_for_test(key(2), clean_folio(2));
-    // Reference the oldest page — it must NOT be the one evicted next.
-    if cache.lookup_folio(key(0)).is_none() {
-        return TestResult::Fail("key 0 should be resident before the sweep");
-    }
-    cache.__insert_folio_for_test(key(3), clean_folio(3)); // overflow → one eviction
-    if cache.len() != 3 {
-        return TestResult::Fail("capacity ceiling not held");
-    }
-    if cache.lookup_folio(key(0)).is_none() {
-        return TestResult::Fail("referenced page must survive (CLOCK second chance)");
-    }
-    if cache.lookup_folio(key(1)).is_some() {
-        return TestResult::Fail("the cold page (key 1) should have been evicted");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "filesystem/page_cache",
-    smoke_page_cache_clock_second_chance
-);
-
 /// A page of a file that is used again after others is active, and counts as that until
 /// it is dropped. Hits in a row are one use.
 fn smoke_page_cache_page_used_twice_is_active() -> TestResult {
     use narf_memory::vmstat::{node_pages, NodeItem};
 
-    reset_globals();
-    let active = || node_pages(None, NodeItem::ActiveFile);
+    let active = || {
+        narf_memory::lru::drain_all();
+        node_pages(None, NodeItem::ActiveFile)
+    };
     let before = active();
-    let cache = PageCache::with_capacity(8);
+    let cache = PageCache::new();
     for page in 0..3 {
         cache.__insert_folio_for_test(key(page), clean_folio(page as u8));
     }
@@ -281,67 +167,71 @@ kernel_test_in!(
     smoke_page_cache_page_used_twice_is_active
 );
 
-/// Dirty pages still owe a writeback and must never be evicted, even
-/// under sustained clean-page pressure.
+/// Reclaim takes the clean pages of a file and leaves the dirty one, which still owes
+/// a writeback; that one goes once it is written.
 fn smoke_page_cache_never_evicts_dirty() -> TestResult {
-    reset_globals();
-    let cache = PageCache::with_capacity(2);
-    cache.__insert_folio_for_test(key(0), clean_folio(0));
-    cache.__insert_folio_for_test(key(1), clean_folio(1));
-    if !cache.mark_dirty(key(0)) {
-        return TestResult::Fail("mark_dirty on a resident page must succeed");
-    }
-    for i in 2..20 {
-        cache.__insert_folio_for_test(key(i), clean_folio(i as u8));
-    }
-    if cache.lookup_folio(key(0)).is_none() {
-        return TestResult::Fail("a dirty page must never be evicted");
-    }
-    let drained = cache.take_dirty(0, 0, 0, u64::MAX);
-    if drained.len() != 1 || drained[0].0 != key(0) {
-        return TestResult::Fail("dirty page's writeback obligation was lost");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("filesystem/page_cache", smoke_page_cache_never_evicts_dirty);
-
-/// A dirty page that reclaim meets counts, on its node, and not where nobody reclaims.
-fn smoke_page_cache_counts_dirty_pages_met() -> TestResult {
-    use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
     use narf_memory::vmstat::{events, VmEvent};
 
-    reset_globals();
-    let cache = PageCache::with_capacity(0);
-    cache.__insert_folio_for_test(key(0), clean_folio(0));
+    let cache = registered_cache();
+    for i in 0..20 {
+        cache.__insert_folio_for_test(key(i), clean_folio(i as u8));
+    }
     if !cache.mark_dirty(key(0)) {
         return TestResult::Fail("mark_dirty on a resident page must succeed");
     }
     let met = || events(VmEvent::VmscanImmediate);
     let before = met();
-    cache.shrink(1);
-    if met() != before {
-        return TestResult::Fail("a pass that is no reclaim counts");
+    if cache.__reclaim_for_test(key(0), key(20)) != 19 || cache.len() != 1 {
+        return TestResult::Fail("reclaim did not take just the clean pages");
     }
-    let ctx = ReclaimCtx {
-        flags: ReclaimFlags::KSWAPD,
-        ..ReclaimCtx::global(1)
-    };
-    if cache.shrink_for(&ctx, 1) != 0 || met() == before {
+    if cache.lookup_folio(key(0)).is_none() {
+        return TestResult::Fail("a dirty page must never be evicted");
+    }
+    if met() == before {
         return TestResult::Fail("a dirty page that reclaim met does not count");
+    }
+    let drained = cache.take_dirty(0, 0, 0, u64::MAX);
+    if drained.len() != 1 || drained[0].0 != key(0) {
+        return TestResult::Fail("dirty page's writeback obligation was lost");
+    }
+    drop(drained);
+    if cache.__reclaim_for_test(key(0), key(20)) != 1 || !cache.is_empty() {
+        return TestResult::Fail("a page that is clean again does not go");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/page_cache", smoke_page_cache_never_evicts_dirty);
+
+/// Reclaim finds the pages that were in a cache before it was registered, and does not
+/// take one that somebody holds.
+fn smoke_page_cache_is_known_to_reclaim_once_registered() -> TestResult {
+    let cache = TcbArc::new(PageCache::new());
+    cache.__insert_folio_for_test(key(0), clean_folio(0));
+    if cache.__reclaim_for_test(key(0), key(8)) != 0 {
+        return TestResult::Fail("reclaim took a page that it has no name for");
+    }
+    register_for_reclaim(&cache);
+    cache.__insert_folio_for_test(key(1), clean_folio(1));
+    let held = cache.lookup_folio(key(1));
+    if cache.__reclaim_for_test(key(0), key(8)) != 1 || cache.len() != 1 {
+        return TestResult::Fail("reclaim did not take just the page that nobody holds");
+    }
+    drop(held);
+    if cache.__reclaim_for_test(key(0), key(8)) != 1 {
+        return TestResult::Fail("reclaim left a page that nobody holds any more");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "filesystem/page_cache",
-    smoke_page_cache_counts_dirty_pages_met
+    smoke_page_cache_is_known_to_reclaim_once_registered
 );
 
 /// The walks over a range of a file with more folios than a list made under the
 /// cache's lock can hold: each finds all of them, and only them.
 fn smoke_page_cache_walks_a_long_file() -> TestResult {
     const PAGES: u64 = 3000;
-    reset_globals();
-    let cache = PageCache::with_capacity(0);
+    let cache = PageCache::new();
     for page in 0..PAGES {
         cache.__insert_folio_for_test(key(page), clean_folio(page as u8));
         if page % 2 == 0 && !cache.mark_dirty(key(page)) {
@@ -373,40 +263,31 @@ fn smoke_page_cache_walks_a_long_file() -> TestResult {
 }
 kernel_test_in!("filesystem/page_cache", smoke_page_cache_walks_a_long_file);
 
-/// Reclaim finds a clean page behind many dirty ones, and the last try before
-/// the OOM killer runs looks at the whole cache.
-fn smoke_page_cache_reclaim_looks_past_dirty_pages() -> TestResult {
-    reset_globals();
-    // More dirty pages than one window has, and than one call looks at.
-    for (dirty, last_try) in [(300, false), (2100, true)] {
-        let cache = PageCache::with_capacity(0);
-        for i in 0..=dirty {
-            cache.__insert_folio_for_test(key(i), clean_folio(1));
-            if i < dirty && !cache.mark_dirty(key(i)) {
-                return TestResult::Fail("mark_dirty on a resident page must succeed");
-            }
+/// `drop_caches` finds a clean page behind many dirty ones.
+fn smoke_page_cache_shrink_looks_past_dirty_pages() -> TestResult {
+    // More than one hold of the cache's lock looks at.
+    const DIRTY: u64 = 600;
+    let cache = PageCache::new();
+    for i in 0..=DIRTY {
+        cache.__insert_folio_for_test(key(i), clean_folio(1));
+        if i < DIRTY && !cache.mark_dirty(key(i)) {
+            return TestResult::Fail("mark_dirty on a resident page must succeed");
         }
-        let freed = if last_try {
-            cache.shrink_memcg(0, 1, 0).freed
-        } else {
-            cache.shrink(1)
-        };
-        if freed != 1 || cache.lookup_folio(key(dirty)).is_some() {
-            return TestResult::Fail("the clean page behind dirty ones was not freed");
-        }
+    }
+    if cache.shrink(1) != 1 || cache.lookup_folio(key(DIRTY)).is_some() {
+        return TestResult::Fail("the clean page behind dirty ones was not freed");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "filesystem/page_cache",
-    smoke_page_cache_reclaim_looks_past_dirty_pages
+    smoke_page_cache_shrink_looks_past_dirty_pages
 );
 
 /// A page installed in a borrowed user PTE carries an external folio hold.
 /// Reclaim may evict it only after the last PTE releases that hold.
 fn smoke_page_cache_mapped_folio_is_pinned_until_unmap() -> TestResult {
-    reset_globals();
-    let cache = TcbArc::new(PageCache::with_capacity(0));
+    let cache = TcbArc::new(PageCache::new());
     let mapping = FileMapping::new(cache.clone(), 7, 42);
     cache.__insert_folio_for_test(
         PageKey {
@@ -442,8 +323,7 @@ kernel_test_in!(
 fn smoke_page_cache_store_forgets_icache_sync() -> TestResult {
     use narf_memory::icache::{__is_synced_for_test, __sync_for_test};
 
-    reset_globals();
-    let cache = TcbArc::new(PageCache::with_capacity(0));
+    let cache = TcbArc::new(PageCache::new());
     let mapping = FileMapping::new(cache.clone(), 7, 43);
     cache.__insert_folio_for_test(
         PageKey {
@@ -498,8 +378,7 @@ kernel_test_in!(
 /// the cache. A dirty page, a user-mapped page and a page someone holds all
 /// stay; the mapped one becomes droppable once unmapped.
 fn smoke_page_cache_drop_clean_range_spares_dirty_mapped_and_held() -> TestResult {
-    reset_globals();
-    let cache = TcbArc::new(PageCache::with_capacity(0));
+    let cache = TcbArc::new(PageCache::new());
     let mapping = FileMapping::new(cache.clone(), 7, 42);
     for page in 0..5 {
         cache.__insert_folio_for_test(
@@ -542,76 +421,9 @@ kernel_test_in!(
     smoke_page_cache_drop_clean_range_spares_dirty_mapped_and_held
 );
 
-/// Free-memory watermark: with no hard cap, a cache under the free
-/// watermark sheds clean pages toward the reclaim floor; the same
-/// workload with plenty of free memory keeps every page.
-fn smoke_page_cache_watermark_reclaim() -> TestResult {
-    // No hard ceiling — isolate watermark behaviour.
-    // Plenty of free memory (hook well above the watermark): no reclaim.
-    reset_globals();
-    set_low_watermark_pages(1000);
-    fn plenty() -> usize {
-        1_000_000
-    }
-    set_free_pages_hook(Some(plenty));
-    let relaxed = PageCache::with_capacity(0);
-    for i in 0..600 {
-        relaxed.__insert_folio_for_test(key(i), clean_folio(0));
-    }
-    if relaxed.len() != 600 {
-        reset_globals();
-        return TestResult::Fail("no reclaim expected when free memory is plentiful");
-    }
-
-    // Now simulate pressure: free below the watermark on every insert.
-    fn starved() -> usize {
-        1
-    }
-    set_free_pages_hook(Some(starved));
-    let pressed = PageCache::with_capacity(0);
-    for i in 0..600 {
-        pressed.__insert_folio_for_test(key(i), clean_folio(0));
-    }
-    let n = pressed.len();
-    reset_globals();
-    if n >= 600 {
-        return TestResult::Fail("watermark reclaim did not shed clean pages under pressure");
-    }
-    if n == 0 {
-        return TestResult::Fail("watermark reclaim emptied the cache below its floor");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("filesystem/page_cache", smoke_page_cache_watermark_reclaim);
-
-/// `PageCache::new()` follows the process-global default ceiling so
-/// the cache scales with the RAM-sized value boot installs, rather
-/// than a compile-time constant.
-fn smoke_page_cache_new_follows_global_default() -> TestResult {
-    reset_globals();
-    let saved = default_capacity_pages();
-    set_default_capacity_pages(4);
-    let cache = PageCache::new();
-    for i in 0..10 {
-        cache.__insert_folio_for_test(key(i), clean_folio(0));
-    }
-    let n = cache.len();
-    set_default_capacity_pages(saved); // restore boot's RAM-sized value
-    if n != 4 {
-        return TestResult::Fail("new() did not honour the global default ceiling");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "filesystem/page_cache",
-    smoke_page_cache_new_follows_global_default
-);
-
-/// The shrinker path (`reclaimable` / `shrink`) sheds clean pages under
-/// memory pressure but never a dirty page (which still owes a writeback).
+/// `drop_caches` (`reclaimable` / `shrink`) drops clean pages but never a dirty page (which still owes a writeback).
 fn smoke_page_cache_shrink_evicts_clean_keeps_dirty() -> TestResult {
-    reset_globals();
-    let cache = PageCache::with_capacity(0); // unbounded: isolate shrink()
+    let cache = PageCache::new();
     for i in 0..10 {
         cache.__insert_folio_for_test(key(i), clean_folio(0));
     }
@@ -641,26 +453,18 @@ kernel_test_in!(
 );
 
 /// Eviction drops each folio outside the cache lock (one eviction per
-/// lock hold on every path), so a bulk shrink and a bulk ceiling
-/// enforcement must still account exactly across the relocks.
+/// lock hold on every path), so a bulk shrink must still account exactly
+/// across the relocks.
 fn smoke_page_cache_bulk_eviction_accounts_exactly() -> TestResult {
-    reset_globals();
-    let cache = PageCache::with_capacity(0);
+    let cache = PageCache::new();
     for i in 0..300 {
         cache.__insert_folio_for_test(key(i), clean_folio(0));
     }
     if cache.shrink(150) != 150 || cache.len() != 150 {
         return TestResult::Fail("shrink(150) did not evict exactly half the cache");
     }
-    if cache.shrink_memcg(0, 200, 0).freed != 150 || !cache.is_empty() {
-        return TestResult::Fail("shrink_memcg did not evict exactly the rest");
-    }
-    let capped = PageCache::with_capacity(16);
-    for i in 0..300 {
-        capped.__insert_folio_for_test(key(i), clean_folio(0));
-    }
-    if capped.len() != 16 {
-        return TestResult::Fail("ceiling enforcement did not hold across bulk inserts");
+    if cache.shrink(200) != 150 || !cache.is_empty() {
+        return TestResult::Fail("shrink(200) did not evict exactly the rest");
     }
     TestResult::Pass
 }
@@ -669,30 +473,11 @@ kernel_test_in!(
     smoke_page_cache_bulk_eviction_accounts_exactly
 );
 
-/// A hard capacity of 0 with no watermark set is unbounded — the
-/// escape hatch for callers that manage lifetime themselves.
-fn smoke_page_cache_zero_capacity_unbounded() -> TestResult {
-    reset_globals();
-    let cache = PageCache::with_capacity(0);
-    for i in 0..1000 {
-        cache.__insert_folio_for_test(key(i), clean_folio(0));
-    }
-    if cache.len() != 1000 {
-        return TestResult::Fail("capacity 0 + no watermark should disable eviction");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "filesystem/page_cache",
-    smoke_page_cache_zero_capacity_unbounded
-);
-
 /// Folios are cache-native rather than a page wrapper: a tail-page lookup
 /// resolves to its aligned head, dirtying the tail dirties the whole folio,
 /// accounting uses constituent pages, and reclaim never splits it.
 fn smoke_page_cache_ordered_folio_lookup_accounting_and_reclaim() -> TestResult {
-    reset_globals();
-    let cache = PageCache::with_capacity(0);
+    let cache = PageCache::new();
     let mut allocation =
         CacheFolio::alloc_order_zeroed(1).expect("order-1 cache folio frame for test");
     allocation[..4096].fill(0x11);
@@ -743,8 +528,7 @@ kernel_test_in!(
 
 /// The folio-head index has one owner for every covered base page.
 fn smoke_page_cache_rejects_misaligned_and_overlapping_folios() -> TestResult {
-    reset_globals();
-    let cache = PageCache::with_capacity(0);
+    let cache = PageCache::new();
     if cache.__insert_folio_for_test(key(3), clean_order_folio(1, 0x33)) {
         return TestResult::Fail("misaligned order-1 folio was published");
     }
@@ -764,45 +548,11 @@ kernel_test_in!(
     smoke_page_cache_rejects_misaligned_and_overlapping_folios
 );
 
-/// The CLOCK ring does not grow with pages that come and go, and a page that is
-/// there keeps its place in it.
-fn smoke_page_cache_ring_forgets_removed_pages() -> TestResult {
-    let cache = PageCache::with_capacity(0);
-    for page_off in 0..100 {
-        cache.__insert_folio_for_test(key(page_off), clean_folio(1));
-    }
-    for round in 0..2000 {
-        cache.__insert_folio_for_test(key(200), clean_folio(2));
-        let dropped = match round % 3 {
-            0 => cache.remove_range(0, 0, 200, 201),
-            1 => cache.invalidate_range(0, 0, 200, 201),
-            _ => cache.drop_clean_range(0, 0, 200, 201),
-        };
-        if dropped != 1 {
-            return TestResult::Fail("the page was not removed");
-        }
-    }
-    let entries = cache.__clock_len_for_test();
-    if entries > 500 {
-        return TestResult::Fail("the CLOCK ring grew with removed pages");
-    }
-    // One call looks at a part of the ring.
-    let shed: usize = (0..10).map(|_| cache.shrink(100)).sum();
-    if shed != 100 || !cache.is_empty() {
-        return TestResult::Fail("a page is no longer in the CLOCK ring");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "filesystem/page_cache",
-    smoke_page_cache_ring_forgets_removed_pages
-);
-
 /// `invalidate_range` drops exactly the folios of one `(fs_id, inode)` that
 /// overlap the page range — a multi-page folio straddling an end goes whole —
 /// and leaves neighbours and other inodes cached.
 fn smoke_page_cache_invalidate_range_is_exact() -> TestResult {
-    let cache = PageCache::with_capacity(0);
+    let cache = PageCache::new();
     let other = |page_off| PageKey {
         fs_id: 0,
         inode: 7,
@@ -918,7 +668,7 @@ mod fill_protocol {
     /// on the ticket and then takes the published folio (Linux: the second
     /// reader sleeps on the locked folio instead of reading it again).
     fn smoke_page_cache_get_or_fill_coalesces_concurrent_misses() -> TestResult {
-        let cache = PageCache::with_capacity(0);
+        let cache = PageCache::new();
         let gate = AtomicBool::new(false);
         let runs = AtomicUsize::new(0);
         let mut first = gated_fill(&cache, 3, &gate, &runs, 0xa1, false);
@@ -957,24 +707,13 @@ mod fill_protocol {
     /// A page that reclaim took and that is read again counts; one that was invalidated
     /// or truncated since, or that `vm.drop_caches` took, does not.
     fn smoke_page_cache_page_read_again_counts() -> TestResult {
-        use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
         use narf_memory::vmstat::{events, VmEvent};
 
-        reset_globals();
-        narf_memory::workingset::init();
         let gate = AtomicBool::new(true);
         let runs = AtomicUsize::new(0);
         let read = |cache: &PageCache| {
             let filled = poll(&mut gated_fill(cache, 4, &gate, &runs, 1, false));
             matches!(filled, Poll::Ready(Ok(_)))
-        };
-        let take = |cache: &PageCache, flags| {
-            let ctx = ReclaimCtx {
-                flags,
-                ..ReclaimCtx::global(1)
-            };
-            // The first pass may find the page used.
-            cache.shrink_for(&ctx, 1) + cache.shrink_for(&ctx, 1) == 1
         };
         let again = || events(VmEvent::WorkingsetRefaultFile);
         let cuts: [fn(&PageCache); 4] = [
@@ -988,16 +727,14 @@ mod fill_protocol {
             |_| {},
         ];
         for (index, cut) in cuts.into_iter().enumerate() {
-            // A cache of its own for each, since a page that came back may be active, and
-            // reclaim passes over it then.
-            let cache = PageCache::with_capacity(0);
-            let flags = if index == 3 {
-                ReclaimFlags::DROP_CACHES
-            } else {
-                ReclaimFlags::KSWAPD
-            };
+            let cache = registered_cache();
             let before = again();
-            let taken = read(&cache) && take(&cache, flags);
+            let taken = read(&cache)
+                && if index == 3 {
+                    cache.shrink(1) == 1
+                } else {
+                    cache.__reclaim_for_test(key(4), key(5)) == 1
+                };
             cut(&cache);
             if !taken || !read(&cache) {
                 return TestResult::Fail("a page is not read, taken and read again");
@@ -1020,7 +757,6 @@ mod fill_protocol {
     /// A page that a write makes, whole or read first, does not count as one that came back,
     /// though reclaim took it before: what it held is overwritten.
     fn smoke_page_cache_page_made_for_a_write_is_no_refault() -> TestResult {
-        use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
         use narf_memory::vmstat::{events, VmEvent};
 
         fn at_once<T>(future: impl Future<Output = T>) -> Option<T> {
@@ -1032,25 +768,22 @@ mod fill_protocol {
             }
         }
 
-        reset_globals();
-        narf_memory::workingset::init();
-        let ctx = ReclaimCtx {
-            flags: ReclaimFlags::KSWAPD,
-            ..ReclaimCtx::global(1)
-        };
         let again = || events(VmEvent::WorkingsetRefaultFile);
         let fill = |folio: CacheFolio| core::future::ready(Ok(folio));
         for (way, counts) in [(0, 1), (1, 0), (2, 0)] {
-            // Of its own for each: reclaim passes over a page that came back.
-            let cache = TcbArc::new(PageCache::with_capacity(0));
+            let cache = registered_cache();
             let pages = FileMapping::new(cache.clone(), 7, 43);
             let read = at_once(pages.get_or_fill(4, fill));
             if !matches!(read, Some(Ok(_))) {
                 return TestResult::Fail("a page is not read");
             }
             drop(read);
-            // The first pass may find the page used.
-            if cache.shrink_for(&ctx, 1) + cache.shrink_for(&ctx, 1) != 1 {
+            let page = |page_off| PageKey {
+                fs_id: 7,
+                inode: 43,
+                page_off,
+            };
+            if cache.__reclaim_for_test(page(4), page(5)) != 1 {
                 return TestResult::Fail("a page that was read is not taken");
             }
             let before = again();
@@ -1083,7 +816,7 @@ mod fill_protocol {
     /// cached, and a parked waiter refills); a write to another page voids
     /// nothing.
     fn smoke_page_cache_invalidation_voids_only_overlapping_fills() -> TestResult {
-        let cache = PageCache::with_capacity(0);
+        let cache = PageCache::new();
         let gate = AtomicBool::new(false);
         let runs = AtomicUsize::new(0);
         let mut hit_fill = gated_fill(&cache, 5, &gate, &runs, 0x11, false);
@@ -1140,7 +873,7 @@ mod fill_protocol {
     /// ticket: nothing is cached and a parked waiter proceeds to fill itself
     /// instead of sleeping forever.
     fn smoke_page_cache_failed_or_dropped_fill_releases_its_waiters() -> TestResult {
-        let cache = PageCache::with_capacity(0);
+        let cache = PageCache::new();
         let gate = AtomicBool::new(false);
         let runs = AtomicUsize::new(0);
 
@@ -1183,7 +916,7 @@ mod fill_protocol {
     /// Reclaim never touches a fill ticket (it owns no frame yet) and the
     /// later publication accounts the folio exactly once.
     fn smoke_page_cache_reclaim_skips_fill_tickets() -> TestResult {
-        let cache = TcbArc::new(PageCache::with_capacity(0));
+        let cache = TcbArc::new(PageCache::new());
         let gate = AtomicBool::new(false);
         let runs = AtomicUsize::new(0);
         let mut fill = gated_fill(&cache, 7, &gate, &runs, 0x77, false);

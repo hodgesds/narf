@@ -26,13 +26,18 @@ static TASK_ADDRESS_SPACE_RESOLVER: TaskAddressSpaceResolver = TaskAddressSpaceR
 
 impl AddressSpaceResolver for TaskAddressSpaceResolver {
     fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
+        self.resolve_with_process(root).map(|(space, _)| space)
+    }
+
+    fn resolve_with_process(&self, root: PhysAddr) -> Option<(Arc<AddressSpace>, u64)> {
         // Pages are moved for an allocation that was refused, so this makes none.
         let mut found = None;
         crate::task::for_each_identity(|tid, pid| {
             // Kernel identities (pid 0) have no user address space.
             if pid != 0 {
                 found = narf_scheduler::address_space_of_live(TaskId(tid))
-                    .filter(|aspace| aspace.root == root);
+                    .filter(|aspace| aspace.root == root)
+                    .map(|aspace| (aspace, pid));
             }
             found.is_none()
         });

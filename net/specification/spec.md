@@ -5173,10 +5173,14 @@ the call; one that arrives while that runs waits in the CPU's backlog (at most
 `NETDEV_MAX_BACKLOG` frames, then dropped and counted on the device) and is
 received after it, `dev_weight` = 64 per round, the rest by a task on that
 CPU. A round is not preempted. The kernel stack in use therefore does not
-grow with the number of devices or headers a frame goes through. Transmits
+grow with the number of devices or headers a frame goes through, nor with the
+depth of the caller: a round runs on the CPU's own stack for it
+(`memory::softirq_stack`, Linux `do_softirq_own_stack`). A frame that comes
+while a task has taken that stack for another CPU's backlog waits for a task.
+Transmits
 that lead into another device's transmit nest at most 1 +
 `XMIT_RECURSION_LIMIT` (8) deep per task (`dev_xmit_recursion`); past that, or
-with less than 16 KiB of a task's stack left, the transmit fails and is
+with less than 16 KiB of the stack left, a task's or that one, the transmit fails and is
 counted as dropped.
 
 Bridge and VXLAN forwarding tables age: an address not seen for

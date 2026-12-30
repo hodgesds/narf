@@ -7436,7 +7436,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
     let output_event = group_file
         .as_ref()
         .filter(|_| flags & PERF_FLAG_FD_OUTPUT != 0)
-        .map(TcbArc::clone);
+        .cloned();
     let group_file = group_file.filter(|_| flags & PERF_FLAG_FD_NO_GROUP == 0);
     // "if (task && group_leader && group_leader->attr.inherit != attr.inherit)"
     if has_task
