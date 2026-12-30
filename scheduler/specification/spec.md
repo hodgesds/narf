@@ -2778,6 +2778,8 @@ contract.
   aarch64 system calls and early boot run that way.
   Only a kernel test's model of a device (`sleep_pumps::register_device_model`)
   goes on there too, as the hardware would. It takes no lock of a driver.
+  `responsive_spin_until` runs it at least once a millisecond, however long a
+  look at the condition takes.
 - The synchronous-wake and `sched_yield` direct-transfer paths restore the
   callee's saved
   architecture domain state, reported domain byte, shared-allocation
