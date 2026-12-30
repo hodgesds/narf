@@ -65,7 +65,9 @@
 //!   verdict against the 16 KiB IRQ and 64 KiB task stacks. Indirect
 //!   calls and async poll chains are invisible to it, so the path is
 //!   a floor, not a bound — but a floor that already exceeds a stack
-//!   size is a bug found before hardware finds it. Both layers
+//!   size is a bug found before hardware finds it. What begins on a
+//!   stack of its own ([`OWN_STACKS`]) is reached through a pointer,
+//!   and its longest path is held against that stack. Both layers
 //!   ratchet (#4035 census, taken from kernel-test images on both
 //!   arches): `build/frame-recursion.txt` lists every demangled
 //!   function group with a truly self-recursive instantiation and
@@ -114,6 +116,14 @@ const NEW_CALLEES: usize = 24;
 /// How far under its ceiling the worst path may be before the ceiling has to
 /// be lowered.
 const CEILING_SLACK: u64 = 256;
+
+/// The functions that begin on a stack of their own, and its size. No direct
+/// call leads to them, so that the longest path counts one stack at a time, and
+/// what they call is held against that size here.
+const OWN_STACKS: &[(&str, u64)] = &[
+    // `SOFTIRQ_STACK_BYTES`
+    ("narf_memory::softirq_stack::softirq_entry", 128 * 1024),
+];
 
 /// Environment variable with the file that takes the verdict of an enforced
 /// check, which then does not fail the build. Every build adds its own.
@@ -720,14 +730,17 @@ fn parse_worst_path_ceilings(text: &str) -> Result<BTreeMap<(String, Option<Stri
     Ok(ceilings)
 }
 
-/// Longest acyclic direct-call path by summed frame bytes. Iterative
-/// DFS with memoisation; back edges (recursion cycles) contribute
-/// nothing, so the estimate is a floor. Returns `(bytes, path)`.
-fn worst_path(
+/// The bytes of the longest path from a function, and the next one on it.
+type Longest<'a> = HashMap<&'a str, (u64, Option<&'a str>)>;
+
+/// Longest acyclic direct-call path from every function by summed frame bytes.
+/// Iterative DFS with memoisation; back edges (recursion cycles) contribute
+/// nothing, so the estimate is a floor.
+fn longest_paths<'a>(
     frames: &BTreeMap<String, u64>,
-    calls: &BTreeMap<String, BTreeSet<String>>,
-) -> (u64, Vec<String>) {
-    let mut best: HashMap<&str, (u64, Option<&str>)> = HashMap::new();
+    calls: &'a BTreeMap<String, BTreeSet<String>>,
+) -> Longest<'a> {
+    let mut best: Longest<'a> = HashMap::new();
     let mut visiting: BTreeSet<&str> = BTreeSet::new();
     for root in calls.keys() {
         if best.contains_key(root.as_str()) {
@@ -767,7 +780,17 @@ fn worst_path(
             }
         }
     }
-    let Some((start, (bytes, _))) = best.iter().max_by_key(|(_, (bytes, _))| *bytes) else {
+    best
+}
+
+/// The longest of the paths from the functions that `from` picks, as
+/// `(bytes, path)`; `(0, [])` if there is none.
+fn worst_path(best: &Longest<'_>, from: impl Fn(&str) -> bool) -> (u64, Vec<String>) {
+    let Some((start, (bytes, _))) = best
+        .iter()
+        .filter(|(name, _)| from(name))
+        .max_by_key(|(_, (bytes, _))| *bytes)
+    else {
         return (0, Vec::new());
     };
     let mut path = vec![(*start).to_string()];
@@ -945,7 +968,8 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
         }
     }
     let recursive_instantiations: usize = recursive_groups.values().sum();
-    let (path_bytes, path) = worst_path(&image.raw_frames, &image.calls);
+    let longest = longest_paths(&image.raw_frames, &image.calls);
+    let (path_bytes, path) = worst_path(&longest, |_| true);
     println!(
         "cargo narf: frame budget ({arch}): {} function(s) over {BUDGET} bytes, {} listed; \
          {} self-recursive group(s) ({} instantiation(s)); \
@@ -1019,6 +1043,26 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
             },
         }
     }
+    let mut own_stack_paths = Vec::new();
+    for (entry, size) in OWN_STACKS {
+        let (bytes, path) = worst_path(&longest, |name| demangle(name) == *entry);
+        if path.is_empty() {
+            continue;
+        }
+        println!(
+            "cargo narf: frame budget: longest path on the stack of {entry}: \
+             {bytes} of {size} bytes"
+        );
+        if bytes > *size {
+            problems.push(format!(
+                "  the longest path on the stack of {entry} takes {bytes} bytes of its {size}: \
+                 shrink the path"
+            ));
+        }
+        if report || bytes > *size {
+            own_stack_paths.push(path);
+        }
+    }
     if report {
         for (name, count) in &recursive_groups {
             println!("  self-recursive: {name} ({count} instantiation(s))");
@@ -1028,7 +1072,10 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
     // frame grew, or the exact new ceiling after a shrink), so print
     // it without needing a report-mode rebuild.
     if report || ceiling_mismatch {
-        for name in &path {
+        own_stack_paths.push(path);
+    }
+    for path in &own_stack_paths {
+        for name in path {
             println!(
                 "  path {:>7}  {}",
                 image.raw_frames.get(name).copied().unwrap_or(0),
@@ -1075,7 +1122,7 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
 #[cfg(test)]
 mod tests {
     use super::{
-        applicable, judge_worst_path, parse_allowlist, parse_stack_sizes,
+        applicable, judge_worst_path, longest_paths, parse_allowlist, parse_stack_sizes,
         parse_worst_path_ceilings, record_verdict, recursion_findings, shim_callees, worst_path,
         ArchScope, VariantScope, CEILING_SLACK,
     };
@@ -1278,8 +1325,13 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let (bytes, path) = worst_path(&frames, &calls);
+        let longest = longest_paths(&frames, &calls);
+        let (bytes, path) = worst_path(&longest, |_| true);
         assert_eq!(bytes, 700);
         assert_eq!(path, vec!["a", "b", "c"]);
+        // From one function only, as for a stack that begins with it.
+        let (bytes, path) = worst_path(&longest, |name| name == "d");
+        assert_eq!((bytes, path), (50, vec!["d".to_string()]));
+        assert_eq!(worst_path(&longest, |name| name == "e"), (0, vec![]));
     }
 }

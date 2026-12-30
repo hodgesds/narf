@@ -260,15 +260,9 @@ kernel_test_in!(
 // installed for this task") before exercising any counting code.
 // Refs #2643.
 fn smoke_page_cache_remove_range_counts_cancelled_write_bytes() -> TestResult {
-    use narf_filesystem::page_cache::{
-        set_free_pages_hook, set_low_watermark_pages, CacheFolio, PageCache, PageKey, PAGE_SIZE,
-    };
+    use narf_filesystem::page_cache::{CacheFolio, PageCache, PageKey, PAGE_SIZE};
 
     with_setup(|| {
-        // Same no-leak promise as the filesystem tests' `reset_globals`:
-        // a test never leaks memory-pressure state into its neighbours.
-        set_low_watermark_pages(0);
-        set_free_pages_hook(None);
         let owner = match narf_block::stats::current_submitter() {
             Some(owner) => owner,
             None => return Err("no submitter installed for this task"),
@@ -283,7 +277,7 @@ fn smoke_page_cache_remove_range_counts_cancelled_write_bytes() -> TestResult {
             folio[..].fill(fill);
             folio
         };
-        let cache = PageCache::with_capacity(4);
+        let cache = PageCache::new();
         cache.__insert_folio_for_test(key(0), clean_folio(0));
         cache.__insert_folio_for_test(key(1), clean_folio(1));
         if !cache.mark_dirty(key(0)) {

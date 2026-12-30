@@ -1057,7 +1057,9 @@ relocation transfers kept backing and resident leaves, leaves a grown tail
 lazy, and releases a truncated tail only after source invalidation. DONTUNMAP
 and legacy duplication instead
 keep the backing owned by both VMAs; resident leaves move for DONTUNMAP and
-clone for duplication. File-demand slices and SysV attachment/nattch state are
+clone for duplication. Pages of shared memory (tmpfs, memfd, SysV, shared
+anonymous) go to the destination of a DONTUNMAP, and the source gets them from
+the file again. File-demand slices and SysV attachment/nattch state are
 fallibly prepared and published atomically with every memory outcome,
 including fixed target retirement and a later source-tail shrink on failure.
 Huge, swapped, and cross-Region shared moves still fail explicitly.
@@ -1223,11 +1225,29 @@ signal, `ESRCH` without such a process.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
-before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
-same length rounding and full-coverage rule to base-page mappings before
-discarding resident private backing. Both treat a page-aligned zero-length
-request as a successful no-op; failed hole validation leaves every mapped
-fragment unchanged. A private mapping that is locked and
+before changing any permission. `madvise` rounds the length in the same way, and
+a page-aligned zero-length request is a successful no-op. `MADV_DONTNEED`,
+`MADV_DONTNEED_LOCKED` and `MADV_FREE` go through the mappings of the range in
+order (`madvise_walk_vmas`) and end with an error at the first one that the advice
+is not for, those before it done: `EINVAL` for a locked one
+(`MADV_DONTNEED_LOCKED` takes it too), a `VM_PFNMAP` one, for `MADV_FREE` one that
+is not anonymous memory, and for a range that begins inside a huge page; `EPERM`
+for a sealed anonymous one that the thread may not write to, by its protection or
+its protection key, which holds for `MADV_GUARD_INSTALL`, `MADV_DONTFORK` and
+`MADV_WIPEONFORK` as well. A mapping of `/dev/zero` is anonymous memory, or shared
+anonymous memory, in every respect (`mmap_zero_prepare`), but a private one has a
+file for `MADV_WIPEONFORK` and `/proc/<pid>/maps`. A hole is passed over, and
+`ENOMEM` once the rest is done. A shared mapping of a file lets go
+of its pages like a private one, and the next access finds them in the file with
+all that was stored; what was stored there is written back whether or not the page is
+mapped. The huge pages of a private `MAP_HUGETLB` mapping that lie in the range as a
+whole read as zero afterwards. One that a device has pinned keeps its contents there,
+and the mapping gets another, or keeps it too, with `ENOMEM`, if the pool has none.
+`MADV_COLD` and `MADV_PAGEOUT` go through the mappings in the same way, with `EINVAL` for
+a locked, a `VM_PFNMAP` and a hugetlb one (`can_madv_lru_vma`). `process_madvise(2)`
+is the same call for each of its ranges (`do_madvise`), whatever the advice: it
+returns the bytes of the ranges before the first one that fails, or its error if that
+is the first (`vector_madvise`). A private mapping that is locked and
 becomes writable gets pages of its own at once (`mprotect_fixup`), not with
 `MLOCK_ONFAULT`. `mprotect` is `EACCES`, and changes nothing, for a range with
 a mapping that may not have the access (`RegionPerms::may`, Linux's
@@ -1277,6 +1297,10 @@ file's EOF, a guard page) `EFAULT`; a killed task leaves with `EINTR`. A page in
 swap is read back, and a shortage of memory is waited out as in a page fault.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
+`MADV_COLD` makes the pages of the range inactive that no other mapping has, and
+`MADV_PAGEOUT` has them go to swap or back to their file at once, the pages of a file
+only if the caller owns it or could open it for writing (`can_do_file_pageout`,
+`AddressSpace::madvise_cold`).
 `madvise(2)` accepts unimplemented performance-only hints
 as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
 `MADV_WIPEONFORK` and `MADV_DONTDUMP` (and `MADV_DOFORK`, `MADV_KEEPONFORK`,
@@ -1285,8 +1309,10 @@ as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
 they go with a mapping through `mprotect`, `mremap` and `fork` and end with it.
 `EINVAL` is for a mapping that cannot have the advice (`MADV_WIPEONFORK` on a
 shared or file mapping, `MADV_DOFORK` on a device's, `MADV_DODUMP` on a special
-one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole. A
-fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
+one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole.
+`MADV_SEQUENTIAL`, `MADV_RANDOM` and `MADV_NORMAL` set or clear `SEQ_READ` and
+`RAND_READ` in the same way; what a program uses through such a mapping does not stay
+in memory for that. A fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
 or memory policy, and has a `WIPE_ON_FORK` one empty. A driver's own
 `VM_DONTCOPY` and `VM_DONTDUMP` stay in the mapping's owner row.
 
@@ -2197,7 +2223,10 @@ so a first concurrent attach cannot race an unaccounted unmap. `munmap(2)`,
 `MREMAP_FIXED` destination replacement update `shm_nattch`; a
 later `shmdt(2)` removes every surviving VMA fragment belonging to the selected
 logical attachment. Fork duplicates each inherited attachment and its count,
-whereas `CLONE_VM` processes share one mm-level attachment; exec and final
+in the VMA transaction that copies the mappings (`fork_address_space_shm`), since
+the child finds the segment's pages through its attachments; `shmat` prepares the
+attachment before the mapping and publishes both in one such transaction.
+`CLONE_VM` processes share one mm-level attachment; exec and final
 process exit close the old address space's attachments. Segment backing belongs
 to the IPC object rather than its creator process. A segment has a
 creator until that task exits (`shm_creator`): writing 1 to
@@ -2208,13 +2237,20 @@ defers backing destruction until the final attachment closes. Native
 `shmctl(2)` imports the complete `shmid64_ds` before an `IPC_SET` lookup,
 resolves and permission-checks `IPC_STAT` before copyout, and reports owner,
 mode, size, creator/last-operation pids, attach count, and timestamps at their
-architecture ABI offsets. `IPC_INFO` reports the configured eager-backing
-SHMMAX/SHMMNI/SHMALL limits; `SHM_INFO` aggregates namespace-local live ids and
-resident pages; `SHM_STAT` returns the full indexed id, while `SHM_STAT_ANY`
+architecture ABI offsets. `IPC_INFO` reports the configured
+SHMMAX/SHMMNI/SHMALL limits, by default Linux's. A segment can be as long as `shmmax` and
+`MAX_LFS_FILESIZE` allow, and takes memory for the pages that were touched; with
+`SHM_NORESERVE` only these count in `vm_committed_as`. `SHM_INFO` aggregates namespace-local live ids and
+the pages that are in memory and in swap, which `/proc/sysvipc/shm` shows for each segment; `SHM_STAT` returns the full indexed id, while `SHM_STAT_ANY`
 alone bypasses the read-mode check. `SHM_LOCK` and `SHM_UNLOCK` enforce Linux's
 owner/creator rule and `RLIMIT_MEMLOCK` error classes, retain per-user charges
-until delayed backing destruction, expose `SHM_LOCKED`, and make registry
-frames ineligible for explicit NUMA migration. `ShmemSyscallVtable` exposes
+until delayed backing destruction, expose `SHM_LOCKED`, keep the pages of the segment out of
+swap in between, and make registry
+frames ineligible for explicit NUMA migration. A segment is a
+`narf_memory::shmem_object::ShmemObject`: `shmat` maps it without a page, and a fault gets
+each (`shm_fault`, `ShmemSyscallVtable::fault`) with a reference for the mapping. A page that
+is to move to another node is given to nobody new from `begin_move` on until
+`replace_frame` or `end_move`. `ShmemSyscallVtable` exposes
 the backing limit, per-frame lock query, and whole-handle charged lock/unlock
 operations needed to keep those semantics coupled to backing lifetime.
 `frame_refs` reports the mapping references that the registry holds for a frame,
@@ -3112,14 +3148,14 @@ policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
 with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
 file. An overlay hands the policy to the file it shows. `mbind` is `ENOMEM` for
 a file with 65536 ranges of different policies, the mappings before it bound.
-A file of a tmpfs mounted with `mpol=` starts with that policy. The pages of a
-System V segment are made in `shmget`, by the creator's policy and cpuset, where
-Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
+A file of a tmpfs mounted with `mpol=` starts with that policy. Each page of a
+System V segment is made at its first touch, by the policy that an `mbind` in any process
+gave the segment there (`shm_set_policy`), else by that of the task which touches it.
 An interleaved segment starts its cycle at its own number, as tmpfs files do.
-`shmget`, a private or cached file mapping read at `mmap`, `mlock`, `mlockall`
+A private or cached file mapping read at `mmap`, `mlock`, `mlockall`
 and the pages that `MCL_FUTURE` locks wait for a full node as a fault does.
-Below the limit of a memory cgroup they give up after 16 waits: `shmget` and
-`mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the others go on without the page.
+Below the limit of a memory cgroup they give up after 16 waits:
+`mmap` is `ENOMEM`, `mlock` is `EAGAIN`, and the others go on without the page.
 `get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports the effective `cpuset.mems`.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without
@@ -3217,8 +3253,8 @@ before it changed; the check and the change run under the VMA transaction.
 every live address-space alias on every CPU, copying the page and rebinding
 the aliases under one transaction, and committing the shared-object backing
 last. It moves nothing and reports `-EBUSY` when the registry counts a mapping
-that no live address space holds, such as that of a fork's child without a
-task yet. Device/DMA shared mappings remain
+that no live address space holds, such as that of a fault which is about to map
+the page. Device/DMA shared mappings remain
 non-migratable without an owner-specific quiesce protocol.
 Removing a shared-memory handle rejects new attachments immediately but keeps
 each already-mapped backing page registered and movable until its final
@@ -4617,9 +4653,7 @@ meanwhile, since the resolution may sleep and end on another CPU
 and its sample has both.
 `PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
-`PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter; both open and stay 0. On
-aarch64 a major fault on a swapped page has no counting site
-yet (swap-in batching lives only in the x86_64 demand path).
+`PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter; both open and stay 0.
 Hardware events require a real programmable PMU. Task-scoped events follow
 scheduler execution across CPUs; per-CPU events count on their named CPU.
 
@@ -4696,8 +4730,8 @@ Remote access stops at their first page: ptrace's PEEK/POKE and
 LOCK_EXEMPT` region whose frames are not RAM, which these are); `vmsplice`
 cannot pin their pages (`EFAULT`); a shared futex is `EFAULT` while a private
 one needs no page; `MADV_POPULATE_READ`/`WRITE` is `EINVAL` there. A
-`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD` and
-`MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
+`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED`, `MADV_FREE`,
+`MADV_COLD` and `MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
 `can_madv_lru_vma`) after the VMAs before it were acted on. `mlock` succeeds
 and leaves them unlocked and uncharged (`VM_SPECIAL`: `LOCK_EXEMPT`).
 `move_pages` reports `-ENOENT` for their pages and refuses to move them with
@@ -4813,7 +4847,7 @@ whoever's job that is.
   the descriptor's device), an unmount and the forced power-off's emergency sync write every
   file's, including files nothing has open any more. The flusher is an
   ordinary task that may run on any CPU; it exists from the first writable
-  shared file mapping, or from the first time reclaim wants mapped pages back,
+  shared file mapping, or from the first time reclaim meets dirty pages,
   until no user task is left and nothing unmapped is
   waiting for writeback, and teardown restarts it when pages were left.
   Oldest unwritten store with no sync: an unmapped page is written by the
@@ -4821,10 +4855,9 @@ whoever's job that is.
   has been seen dirty for 30 s (about 40 s from the store, Linux about 35 s,
   because the clock starts when a pass first sees the page, not at the
   store), longer when more writable mapped pages exist than one pass's
-  16,384-page sweep covers. When memory is short, on one node too, and there are
-  not enough clean pages, a mapped page does not wait for its 30 s. Clean mapped pages are
-  unmapped for reclaim, here and in a filesystem's own cache, except those of a
-  locked mapping.
+  16,384-page sweep covers. When reclaim meets dirty pages alone, a mapped page does
+  not wait for its 30 s. Reclaim unmaps the oldest pages itself, here and in a
+  filesystem's own cache, except those of a locked mapping, and frees the clean ones.
 - *One batch.* Every writer runs the same engine. Per batch it takes the
   file's writeback lock; pins up to 256 pages (1 MiB) under the cache lock
   without comparing or copying anything; with the cache lock released
@@ -5750,7 +5783,8 @@ Userspace core dumps honor `RLIMIT_CORE` and, like Linux `vma_dump_size` for
 non-write-back memory type, such as DRM VRAM BAR mappings): their `PT_LOAD`
 keeps `p_memsz` with `p_filesz = 0`. The headers come from a snapshot of the
 mappings, the contents from a look at each page when its turn comes
-(`AddressSpace::read_dump_page`), which reads a swapped-out page back: a page
+(`AddressSpace::read_dump_page`), which reads a swapped-out page back. Shared memory
+gives every page that it has, mapped here or not, as reclaim unmaps them: a page
 that a task sharing the address space has unmapped since, that swap could not
 give back, or whose frame is not System RAM, is written as zeros.
 LINUX-GAP: the dump does not wait for those tasks to stop first
@@ -6481,8 +6515,7 @@ LINUX-GAP: UDP / AF_UNIX / vsock sockets cannot be added.
 
 ### 3.11 Swap areas (`swapon(2)`, `swapoff(2)`)
 
-x86_64 only (167, 168; ia32 87, 115). aarch64 page tables have no swap entries
-yet, so its numbers answer `ENOSYS`, as without `CONFIG_SWAP`.
+Numbers 167 and 168 on x86_64 (ia32 87 and 115), 224 and 225 on aarch64.
 
 `swapon(path, flags)` checks in Linux's order: unknown flags (`EINVAL`),
 `CAP_SYS_ADMIN` in the initial user namespace (`EPERM`), a free area (`EPERM`),
@@ -6491,7 +6524,9 @@ for every area, as in current Linux (older releases count down from -2), and
 areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
 once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
 
-`swapoff(path)` stops new pages, then reads every page back into the address
+`swapoff(path)` stops new pages, then reads every page back, those of shared memory into
+their files first (`shmem_unuse`), where one that cannot be read is lost, and the others
+into the address
 spaces that own it, and takes those that have a slot only for the swap cache out of
 that. A signal that would be acted on (`EINTR`) or a lack of memory (`ENOMEM`) puts
 the area back into use. A page that the device cannot read does not: whoever has it gets

@@ -160,21 +160,18 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
 
     match cmd {
         IPC_INFO => {
-            let Some(vtable) = shmem_vtable() else {
+            if shmem_vtable().is_none() {
                 // No shmem backend — as in `shmget`/`shmat`. `invalid_op()`
                 // here returned 0, which IPC_INFO's caller reads as "the
                 // struct shminfo you asked for is filled in", over a buffer
                 // nothing wrote.
                 ctx.set_return(errno_ret(ENOSYS));
                 return;
-            };
+            }
             // `shminfo64` reports the namespace's live limits
-            // (`/proc/sys/kernel/shm{max,all,mni}`), bounded by what the
-            // backing can actually hold.
+            // (`/proc/sys/kernel/shm{max,all,mni}`).
             let limits = crate::sysvipc::current_limits();
-            let shmmax = crate::sysvipc::effective_shmmax(&limits).min((vtable.max_len)());
             let shmmni = limits.shmmni as u64;
-            let shmall = crate::sysvipc::effective_shmall(&limits);
             let max_index = {
                 let segments = SHM_SEGMENTS.lock();
                 segments
@@ -187,11 +184,11 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
                     .unwrap_or(0)
             };
             let mut out = [0u8; SHMINFO64_SIZE];
-            shm_put_u64(&mut out, 0, shmmax);
+            shm_put_u64(&mut out, 0, limits.shmmax);
             shm_put_u64(&mut out, 8, 1);
             shm_put_u64(&mut out, 16, shmmni);
             shm_put_u64(&mut out, 24, shmmni);
-            shm_put_u64(&mut out, 32, shmall);
+            shm_put_u64(&mut out, 32, limits.shmall);
             // Linux snapshots limits/index before validating copyout; an i386
             // caller gets `struct compat_shminfo64`.
             if crate::sysvipc::ipc_ds_to_user(ctx, a.arg2, &out, crate::sysvipc::IpcDs::ShmInfo)
@@ -203,24 +200,26 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
             }
         }
         SHM_INFO => {
-            let (used_ids, total_pages, resident_pages, max_index) = {
-                let segments = SHM_SEGMENTS.lock();
+            let mut handles = alloc::vec::Vec::new();
+            let (used_ids, total_pages, max_index) = {
+                // Room for all of them, made with the lock free.
+                let segments = narf_lib::sync::lock_with_room(
+                    || SHM_SEGMENTS.lock(),
+                    &mut handles,
+                    |segments| segments.as_ref().map_or(0, |map| map.len()),
+                );
                 segments
                     .as_ref()
                     .into_iter()
                     .flat_map(|map| map.iter())
                     .filter(|((namespace, _), _)| *namespace == ipc_ns)
                     .fold(
-                        (0u32, 0u64, 0u64, 0u64),
-                        |(ids, pages, rss, max_id), ((_, id), seg)| {
+                        (0u32, 0u64, 0u64),
+                        |(ids, pages, max_id), ((_, id), seg)| {
+                            handles.extend((!seg.removed).then_some(seg.handle));
                             (
                                 ids.saturating_add(u32::from(!seg.removed)),
                                 pages.saturating_add(seg.len.div_ceil(4096)),
-                                rss.saturating_add(if seg.removed {
-                                    0
-                                } else {
-                                    seg.len.div_ceil(4096)
-                                }),
                                 if seg.removed {
                                     max_id
                                 } else {
@@ -230,13 +229,18 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
                         },
                     )
             };
+            // `shm_get_stat`.
+            let (resident_pages, swapped_pages) = (shmem_vtable().into_iter())
+                .flat_map(|vtable| handles.iter().map(|handle| (vtable.usage)(*handle, 0, u64::MAX)))
+                .fold((0, 0), |sum, more| (sum.0 + more.0, sum.1 + more.1));
             let mut out = [0u8; SHM_INFO_SIZE];
             shm_put_u32(&mut out, 0, used_ids);
             shm_put_u64(&mut out, 8, total_pages);
-            shm_put_u64(&mut out, 16, resident_pages); // live backing is resident
-                                                       // shm_swp, swap_attempts, and swap_successes remain zero.
-                                                       // Linux snapshots namespace usage before copyout; an
-                                                       // i386 caller gets `struct compat_shm_info`.
+            shm_put_u64(&mut out, 16, resident_pages);
+            shm_put_u64(&mut out, 24, swapped_pages);
+            // swap_attempts and swap_successes are zero in Linux too, which counts nothing
+            // there. It snapshots namespace usage before copyout; an
+            // i386 caller gets `struct compat_shm_info`.
             if crate::sysvipc::ipc_ds_to_user(ctx, a.arg2, &out, crate::sysvipc::IpcDs::ShmUsage)
                 .is_err()
             {

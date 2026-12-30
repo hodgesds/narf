@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The `madvise(2)` advice a mapping keeps: Linux `VM_DONTCOPY`,
-//! `VM_WIPEONFORK` and `VM_DONTDUMP` (`mm/madvise.c`, `madvise_vma_behavior`).
+//! `VM_WIPEONFORK`, `VM_DONTDUMP`, `VM_SEQ_READ` and `VM_RAND_READ`
+//! (`mm/madvise.c`, `madvise_vma_behavior`).
 //!
 //! They are flags of the mapping, so they go where it goes: a split leaves
 //! them on every piece, `mremap` and `fork` copy them, an unmap ends them, and
@@ -14,7 +15,7 @@ use alloc::vec::Vec;
 use super::{AddressSpace, AddressSpaceError, HugeRegion, RegionPerms, RegionTable};
 use crate::VirtAddr;
 
-/// Advice that sets or clears a flag of every mapping in a range.
+/// Advice that sets or clears flags of every mapping in a range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmaAdvice {
     /// `MADV_DONTFORK`: a fork child does not get the mapping.
@@ -29,19 +30,35 @@ pub enum VmaAdvice {
     DontDump,
     /// `MADV_DODUMP`.
     DoDump,
+    /// `MADV_NORMAL`: neither of the next two.
+    Normal,
+    /// `MADV_RANDOM`: the pages are used in no order.
+    Random,
+    /// `MADV_SEQUENTIAL`: the pages are used once, one after the other.
+    Sequential,
 }
 
 impl VmaAdvice {
-    /// The flag, and whether the advice sets it.
-    pub const fn flag(self) -> (RegionPerms, bool) {
+    /// The flags that it changes, each with whether it sets it.
+    pub const fn flags(self) -> &'static [(RegionPerms, bool)] {
+        const SEQ: RegionPerms = RegionPerms::SEQ_READ;
+        const RAND: RegionPerms = RegionPerms::RAND_READ;
         match self {
-            Self::DontFork => (RegionPerms::DONT_FORK, true),
-            Self::DoFork => (RegionPerms::DONT_FORK, false),
-            Self::WipeOnFork => (RegionPerms::WIPE_ON_FORK, true),
-            Self::KeepOnFork => (RegionPerms::WIPE_ON_FORK, false),
-            Self::DontDump => (RegionPerms::DONT_DUMP, true),
-            Self::DoDump => (RegionPerms::DONT_DUMP, false),
+            Self::DontFork => &[(RegionPerms::DONT_FORK, true)],
+            Self::DoFork => &[(RegionPerms::DONT_FORK, false)],
+            Self::WipeOnFork => &[(RegionPerms::WIPE_ON_FORK, true)],
+            Self::KeepOnFork => &[(RegionPerms::WIPE_ON_FORK, false)],
+            Self::DontDump => &[(RegionPerms::DONT_DUMP, true)],
+            Self::DoDump => &[(RegionPerms::DONT_DUMP, false)],
+            Self::Normal => &[(RAND, false), (SEQ, false)],
+            Self::Random => &[(SEQ, false), (RAND, true)],
+            Self::Sequential => &[(RAND, false), (SEQ, true)],
         }
+    }
+
+    /// Whether a mapping with `perms` has it already.
+    fn is_kept_by(self, perms: RegionPerms) -> bool {
+        (self.flags().iter()).all(|(flag, set)| perms.contains(*flag) == *set)
     }
 
     /// Whether `madvise_vma_behavior` returns `EINVAL` for a base-page mapping
@@ -50,7 +67,9 @@ impl VmaAdvice {
     fn refused_by(self, perms: RegionPerms) -> bool {
         match self {
             Self::WipeOnFork => {
-                perms.contains(RegionPerms::SHARED) || perms.contains(RegionPerms::FILE_DEMAND)
+                perms.contains(RegionPerms::SHARED)
+                    || perms.contains(RegionPerms::FILE_DEMAND)
+                    || perms.contains(RegionPerms::ZERO_FILE)
             }
             Self::DoDump => {
                 perms.contains(RegionPerms::LOCK_EXEMPT) && !perms.contains(RegionPerms::SYSV_SHM)
@@ -81,7 +100,7 @@ fn take_tail<T>(items: &mut Vec<T>, count: usize) -> Result<Vec<T>, AddressSpace
 }
 
 impl AddressSpace {
-    /// `madvise_vma_behavior` for `[lo, hi)`: set or clear the advice's flag on
+    /// `madvise_vma_behavior` for `[lo, hi)`: set or clear the advice's flags on
     /// the mapped parts, in address order, cutting the first and last mapping
     /// where the range ends inside them. Holes are the caller's to report.
     ///
@@ -99,7 +118,6 @@ impl AddressSpace {
         hi: u64,
         advice: VmaAdvice,
     ) -> Result<(), AddressSpaceError> {
-        let (flag, set) = advice.flag();
         let mut huge = self.huge_regions.lock();
         let mut regions = self.regions.lock();
         let mut refused = regions
@@ -109,7 +127,7 @@ impl AddressSpace {
         for region in huge.iter() {
             let base = region.base.as_u64();
             let end = base.saturating_add(region.len);
-            if end <= lo || base >= hi || region.perms.contains(flag) == set {
+            if end <= lo || base >= hi || advice.is_kept_by(region.perms) {
                 continue;
             }
             let inside = |at: u64| base < at && at < end && at & (region.size.bytes() - 1) != 0;
@@ -119,7 +137,7 @@ impl AddressSpace {
             }
         }
         let end = refused.unwrap_or(hi);
-        if lo < end {
+        for &(flag, set) in advice.flags().iter().filter(|_| lo < end) {
             Self::set_region_flag_range(&mut regions, huge.len(), lo, end, flag, set)?;
             Self::set_huge_flag_range(&mut huge, &mut regions, lo, end, flag, set)?;
         }
@@ -295,6 +313,30 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory", smoke_memory_vma_advice_goes_with_the_mapping);
+
+    /// A mapping is read in order, in none, or neither: each of the three pieces of advice
+    /// ends the one before it, on the pages of its range alone.
+    fn smoke_memory_vma_advice_about_the_order_of_use() -> TestResult {
+        let space = match space(4) {
+            Ok(space) => space,
+            Err(result) => return result,
+        };
+        let flags =
+            |page| [RegionPerms::SEQ_READ, RegionPerms::RAND_READ].map(|f| has(&space, page, f));
+        if !advise(&space, 0, 3, VmaAdvice::Sequential) || !advise(&space, 1, 1, VmaAdvice::Random)
+        {
+            return TestResult::Fail("the advice was refused");
+        }
+        let expected = [[true, false], [false, true], [true, false], [false; 2]];
+        if [0, 1, 2, 3].map(flags) != expected {
+            return TestResult::Fail("the advice is not on the pages of the range");
+        }
+        if !advise(&space, 0, 4, VmaAdvice::Normal) || [0, 1, 2, 3].map(flags) != [[false; 2]; 4] {
+            return TestResult::Fail("MADV_NORMAL does not end the advice");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory", smoke_memory_vma_advice_about_the_order_of_use);
 
     /// `dup_mmap`: a `VM_DONTCOPY` mapping is not in the child, a
     /// `VM_WIPEONFORK` one is there without its pages, and the parent keeps

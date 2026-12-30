@@ -4,9 +4,6 @@
 // Related Linux source: mm/swapfile.c, include/linux/swap.h.
 
 //! `swapon(2)` and `swapoff(2)`.
-//!
-//! aarch64 page tables have no swap entries here, so there both calls are
-//! `ENOSYS`, as on a Linux kernel without `CONFIG_SWAP`.
 
 #[allow(unused_imports)]
 use super::*;
@@ -193,14 +190,74 @@ pub(crate) fn sys_swapon(ctx: &mut dyn TrapContext) {
     });
 }
 
-/// `try_to_unuse`: read every page of the area back into memory, and then free
+/// How [`unuse`] gets on with one area.
+struct Unusing {
+    swap_type: u8,
+    short_of_memory: u32,
+    least: u64,
+}
+
+impl Unusing {
+    /// Before the next page is read: whether there is none left.
+    fn is_done(&mut self) -> Result<bool, i64> {
+        let used = narf_memory::swap_area_used(self.swap_type).unwrap_or(0);
+        if used == 0 {
+            return Ok(true);
+        }
+        if used < self.least {
+            self.least = used;
+            self.short_of_memory = 0;
+        }
+        if has_interrupting_signal(current_task_id()) {
+            return Err(EINTR);
+        }
+        Ok(false)
+    }
+
+    /// `read` is what became of a page, or says that there are no more here. Whether to go
+    /// on.
+    fn goes_on(&mut self, read: Result<bool, SwapError>) -> Result<bool, i64> {
+        match read {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(SwapError::ReclaimPressure(_)) => {
+                self.short_of_memory += 1;
+                if self.short_of_memory > MEMORY_RETRIES {
+                    return Err(ENOMEM);
+                }
+                let _ = poll_blocking(narf_scheduler::narf_time::sleep_ms(1));
+            }
+            // Somebody reads it right now.
+            Err(SwapError::Busy) => {}
+            Err(SwapError::Io | SwapError::BackendFull) => return Err(EIO),
+            Err(_) => return Err(ENOMEM),
+        }
+        cond_resched();
+        Ok(true)
+    }
+}
+
+/// `try_to_unuse`: read every page of the area back into memory, those of shared memory
+/// first, and then free
 /// the slots that only the swap cache still has. The area
 /// takes no new ones meanwhile. A page in transit, or of an address space
 /// that is being set up or torn down, is found by a later round.
 fn unuse(swap_type: u8) -> Result<(), i64> {
-    let mut short_of_memory = 0;
-    let mut least = u64::MAX;
+    let mut area = Unusing {
+        swap_type,
+        short_of_memory: 0,
+        least: u64::MAX,
+    };
     loop {
+        let mut at = narf_memory::shmem::UnuseAt::default();
+        loop {
+            if area.is_done()? {
+                return Ok(());
+            }
+            if !area.goes_on(narf_memory::shmem::unuse(swap_type, &mut at))? {
+                break;
+            }
+        }
         for space in all_address_spaces() {
             // `mmget_not_zero`: one whose last task is gone frees its own.
             let Some(space) = space.mmget_not_zero() else {
@@ -208,33 +265,12 @@ fn unuse(swap_type: u8) -> Result<(), i64> {
             };
             let mut cursor = 0;
             loop {
-                let used = narf_memory::swap_area_used(swap_type).unwrap_or(0);
-                if used == 0 {
+                if area.is_done()? {
                     return Ok(());
                 }
-                if used < least {
-                    least = used;
-                    short_of_memory = 0;
+                if !area.goes_on(space.unuse_swap_area(swap_type, &mut cursor))? {
+                    break;
                 }
-                if has_interrupting_signal(current_task_id()) {
-                    return Err(EINTR);
-                }
-                match space.unuse_swap_area(swap_type, &mut cursor) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(SwapError::ReclaimPressure(_)) => {
-                        short_of_memory += 1;
-                        if short_of_memory > MEMORY_RETRIES {
-                            return Err(ENOMEM);
-                        }
-                        let _ = poll_blocking(narf_scheduler::narf_time::sleep_ms(1));
-                    }
-                    // Somebody reads it right now.
-                    Err(SwapError::Busy) => {}
-                    Err(SwapError::Io | SwapError::BackendFull) => return Err(EIO),
-                    Err(_) => return Err(ENOMEM),
-                }
-                cond_resched();
             }
         }
         narf_memory::swap_cache::release_area(swap_type);

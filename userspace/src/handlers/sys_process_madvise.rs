@@ -8,10 +8,9 @@ use super::*;
 /// `process_madvise(pidfd, iov, iovcnt, advice, flags)` — apply `advice`
 /// to ranges in a target process's address space. NARF supports the
 /// caller's own AS (the common self-advise use); a foreign AS returns
-/// EPERM. Returns the number of bytes advised.
+/// EPERM. Returns the number of bytes advised: those of the ranges before the
+/// first one that fails, or its error if that is the first.
 pub(crate) fn sys_process_madvise(ctx: &mut dyn TrapContext) {
-    const MADV_DONTNEED: i32 = 4;
-    const MADV_FREE: i32 = 8;
     let a = *ctx.args();
     let pidfd = a.arg0 as i32;
     let iovcnt = a.arg2 as usize;
@@ -21,13 +20,16 @@ pub(crate) fn sys_process_madvise(ctx: &mut dyn TrapContext) {
     // (more than UIO_MAXIOV segments -EINVAL, a fault -EFAULT), then
     // `pidfd_get_task`: not a pidfd -EBADF; it resolves PIDTYPE_TGID, so a
     // PIDFD_THREAD pidfd naming a non-leader, or a reaped process, is -ESRCH.
-    if flags != 0 || iovcnt > 1024 {
+    if flags != 0 {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    let Some(iov) = read_iovecs(a.arg1, iovcnt) else {
-        ctx.set_return(errno_ret(EFAULT));
-        return;
+    let iov = match import_iovec_ranges(a.arg1, iovcnt, false) {
+        Ok(iov) => iov,
+        Err(errno) => {
+            ctx.set_return(errno_ret(errno));
+            return;
+        }
     };
     let task = current_task_id();
     let target = match pidfd_get_task(task, pidfd) {
@@ -44,24 +46,26 @@ pub(crate) fn sys_process_madvise(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
-    let as_ref = match current_address_space() {
-        Some(a) => a,
-        None => {
-            ctx.set_return(no_address_space());
-            return;
+    // `madvise_behavior_valid`, also without a range to advise.
+    let mut result = do_madvise(0, 0, advice);
+    // `vector_madvise`: a range counts once all of it was advised, and an
+    // empty one is stepped over with the range before it.
+    let total: usize = iov.iter().map(|(_, len)| len).sum();
+    let mut done = 0;
+    for (index, (base, len)) in iov.into_iter().enumerate() {
+        if result.value != 0 || done == total {
+            break;
         }
-    };
-    let mut total: u64 = 0;
-    for (base, len) in iov {
-        // Same split as sys_madvise: DONTNEED keeps the eager "next read
-        // observes zeros" contract, FREE takes the lazy mark-discardable
-        // path (see AddressSpace::madvise_free).
-        if advice == MADV_DONTNEED {
-            let _ = as_ref.madvise_dontneed(VirtAddr::new(base), len);
-        } else if advice == MADV_FREE {
-            let _ = as_ref.madvise_free(VirtAddr::new(base), len);
+        if index != 0 && len == 0 {
+            continue;
         }
-        total = total.saturating_add(len);
+        result = do_madvise(base, len as u64, advice);
+        if result.value == 0 {
+            done += len;
+        }
     }
-    ctx.set_return(SyscallReturn::ok(total));
+    if done != 0 {
+        result = SyscallReturn::ok(done as u64);
+    }
+    ctx.set_return(result);
 }

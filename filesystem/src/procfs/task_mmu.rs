@@ -182,7 +182,7 @@ pub(super) fn smaps_of<'a>(mm: &AddressSpace, vmas: &'a [ProcVma]) -> Vec<Smap<'
                 .checked_sub(1)
                 .map(|index| &regions[index])
                 .filter(|region| vma.end <= region.base.as_u64().saturating_add(region.len));
-            let stats = region.map_or_else(MemSizeStats::default, |region| {
+            let mut stats = region.map_or_else(MemSizeStats::default, |region| {
                 mm.mem_size_stats(&narf_memory::RegionMetadata {
                     base: VirtAddr::new(vma.start),
                     len: vma.end - vma.start,
@@ -190,6 +190,8 @@ pub(super) fn smaps_of<'a>(mm: &AddressSpace, vmas: &'a [ProcVma]) -> Vec<Smap<'
                     kernel_page_kb: region.kernel_page_kb,
                 })
             });
+            // `smap_gather_stats` leaves them out of `SwapPss`.
+            stats.swap += vma.shmem_swapped * PAGE;
             Smap {
                 vma,
                 perms: region.map_or(RegionPerms(0), |region| region.perms),
@@ -262,8 +264,8 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
         ("pf", device || vm_flags.pfn_map),
         ("lo", perms.contains(RegionPerms::LOCKED)),
         ("io", vm_flags.io),
-        ("sr", advised(0)),
-        ("rr", advised(1)),
+        ("sr", advised(0) || perms.contains(RegionPerms::SEQ_READ)),
+        ("rr", advised(1) || perms.contains(RegionPerms::RAND_READ)),
         (
             "dc",
             vm_flags.dont_copy || perms.contains(RegionPerms::DONT_FORK),

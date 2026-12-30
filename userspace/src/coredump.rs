@@ -889,7 +889,8 @@ fn dump_len(space: &AddressSpace, r: &narf_memory::address_space::Region, filter
             .rfind(|(_, phys)| phys.raw() != 0)
             .map_or(0, |(idx, _)| {
                 ((idx as u64) + 1).saturating_mul(4096).min(r.len)
-            });
+            })
+            .max(crate::mapped_file::dumped_shmem_len(space, r));
     }
     // "If this is the beginning of an executable file mapping, dump the first
     // page to aid in determining what was mapped here": it holds the build id.
@@ -1785,7 +1786,11 @@ fn write_segments(
                 return Ok(());
             }
             let chunk = &mut page[..(ph.p_filesz - done).min(4096) as usize];
-            if !space.read_dump_page(r.base.as_u64() + done, chunk) {
+            let va = r.base.as_u64() + done;
+            let read = space.read_dump_page(va, chunk)
+                || (crate::mapped_file::fault_dumped_shmem(space, va)
+                    && space.read_dump_page(va, chunk));
+            if !read {
                 chunk.fill(0);
             }
             write_at(task, sink, limit, offset, chunk)?;
