@@ -4986,7 +4986,8 @@ fn smoke_rtl8192de_hw_init() -> TestResult {
         Err(_) => return TestResult::Fail("8192DE hw_init efuse"),
     };
     let io = de_mac_fake();
-    let radio = match narf_scheduler::block_on(init::configure(
+    // On the heap: it is too much for the stack of the wait.
+    let radio = match narf_scheduler::block_on(Box::pin(init::configure(
         &io,
         &init::Params {
             mode: MacPhyMode::SingleMacSinglePhy,
@@ -5006,7 +5007,7 @@ fn smoke_rtl8192de_hw_init() -> TestResult {
             },
             support_backdoor: false,
         },
-    )) {
+    ))) {
         Ok(radio) => radio,
         Err(_) => return TestResult::Fail("8192DE hw_init configure"),
     };
