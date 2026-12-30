@@ -254,23 +254,19 @@ impl EpollRegistration {
     /// polled rather than listed, without acting on it.
     fn deliverable(self: &Arc<Self>) -> bool {
         let item = self.snapshot();
-        if (item.events & EPOLLONESHOT) != 0
-            && (item.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE)) == 0
-        {
-            return false;
-        }
-        let Some(file) = item.file.upgrade() else {
-            return false;
-        };
-        let want = item.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
-        let want = want | EPOLLERR | EPOLLHUP;
-        let ready = file.poll_readiness_for(item.offset, want) & want;
+        let ready = item.wanted_events();
         if ready == 0 {
             return false;
         }
         // An edge-triggered registration delivers only bits it has not
         // reported yet.
         (item.events & EPOLLET) == 0 || (ready & !item.last_mask) != 0
+    }
+
+    /// Linux `ep_item_poll`: whether the file has an event that this
+    /// registration asks for, reported before or not.
+    fn has_event(self: &Arc<Self>) -> bool {
+        self.snapshot().wanted_events() != 0
     }
 
     /// Cut the per-fd wake off from the instance. Waits out a wake that is
@@ -573,6 +569,31 @@ impl EpollReady {
             // SAFETY: `head` is linked in this locked queue.
             Some(unsafe { self.unlink_node(node, READY_POLLING) })
         }
+    }
+
+    /// The first registration of the list, which stays there.
+    fn front(&self) -> Option<Arc<EpollRegistration>> {
+        let node = self.head.load(Ordering::Relaxed).cast_const();
+        if node.is_null() {
+            return None;
+        }
+        // SAFETY: `node` came from `Arc::into_raw`, and the membership in this
+        // locked queue owns a reference to it.
+        unsafe { Arc::increment_strong_count(node) };
+        // SAFETY: the reference taken just now.
+        Some(unsafe { Arc::from_raw(node) })
+    }
+
+    /// Take `registration` off the list to ask its file for events. `false` if
+    /// it is not there any more. [`Self::finish_poll_at`] ends it.
+    fn begin_poll(&mut self, registration: &Arc<EpollRegistration>) -> bool {
+        if registration.ready_state.load(Ordering::Relaxed) != READY_QUEUED {
+            return false;
+        }
+        let node = Arc::as_ptr(registration).cast_mut();
+        // SAFETY: as in `unlink`.
+        drop(unsafe { self.unlink_node(node, READY_POLLING) });
+        true
     }
 
     fn unlink(&mut self, registration: &Arc<EpollRegistration>) {
@@ -939,6 +960,22 @@ impl Drop for EpollWaiters {
 /// nests event loops (an inner `wl_event_loop`'s epoll fd is an event source
 /// in the outer loop), so a Wayland compositor blocks on its very first
 /// `epoll_wait` with no wakeup, ever. Polling outside the lock fixes it.
+impl EpollSnapshot {
+    /// The events that the file has and the registration asks for. None once
+    /// `EPOLLONESHOT` has disarmed it.
+    fn wanted_events(&self) -> u32 {
+        if !EpollRegistration::events_enabled(self.events) {
+            return 0;
+        }
+        let Some(file) = self.file.upgrade() else {
+            return 0;
+        };
+        let want = self.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
+        let want = want | EPOLLERR | EPOLLHUP;
+        file.poll_readiness_for(self.offset, want) & want
+    }
+}
+
 fn poll_item_readiness(item: &EpollSnapshot) -> u32 {
     item.file
         .upgrade()
@@ -1172,6 +1209,40 @@ impl EpollInstance {
         let event = if event { narf_filesystem::POLL_IN } else { 0 };
         self.self_readiness
             .publish_sample(sample.number, add, clear, event);
+    }
+
+    /// Linux `__ep_eventpoll_poll`: whether a listed registration has an event.
+    /// One whose event is gone, as the data was read since, leaves the list
+    /// here; the next event lists it again.
+    fn listed_has_event(&self) -> bool {
+        let mut left = self.lock_ready().len;
+        while left != 0 {
+            left -= 1;
+            let first = self.lock_ready().front();
+            let Some(registration) = first else {
+                return false;
+            };
+            // The usual case, which leaves the list alone.
+            if registration.has_event() {
+                return true;
+            }
+            if !self.lock_ready().begin_poll(&registration) {
+                continue;
+            }
+            // Asked again off the list: an event of before that may have found
+            // the registration listed and done nothing. One from here on marks
+            // it, and `finish_poll_at` lists it.
+            let has_event = registration.has_event();
+            self.lock_ready()
+                .finish_poll_at(&registration, has_event, true);
+            if has_event {
+                // `ep_done_scan`: who looked meanwhile found it gone.
+                self.wake_one_waiter();
+                return true;
+            }
+        }
+        // Whatever came in since has an event, or the next look finds out.
+        !self.ready_list_empty()
     }
 
     fn ready_list_empty(&self) -> bool {
@@ -2237,15 +2308,15 @@ impl FileOps for EpollInstance {
         let Some(_nest) = NestGuard::enter() else {
             return 0;
         };
-        // Durable providers publish directly into the authoritative ready list,
-        // matching Linux's O(1) ep_events_available() query. Only legacy/time-
-        // driven fallback sources need an unlocked provider poll.
-        let sample = self.lock_ready().sample();
-        if sample.listed {
+        // Durable providers list their registration with each event. The list
+        // may still hold one whose event is gone, so ask until one has an event.
+        // Legacy and time-driven sources are asked below.
+        if self.listed_has_event() {
             if self
                 .has_nested_parent
                 .load(core::sync::atomic::Ordering::Acquire)
             {
+                let sample = self.lock_ready().sample();
                 self.publish_level(sample, true, false);
             }
             return narf_filesystem::POLL_IN;
@@ -4516,6 +4587,43 @@ mod tests {
     kernel_test_in!(
         "userspace/epoll",
         smoke_nested_epoll_keeps_the_level_of_the_later_sample
+    );
+
+    /// `__ep_eventpoll_poll` asks what is listed whether it still has an event:
+    /// data that was read since does not make the epoll readable.
+    fn smoke_epoll_is_not_readable_for_an_event_that_is_gone() -> TestResult {
+        let (ep, file) = one_fd(EPOLLIN, POLL_IN, 0, true, true);
+        let registration = Arc::clone(&ep.inner.lock().interest[&FD].registration);
+        if ep.poll_readiness() != POLL_IN || ep.ready_list_empty() {
+            return TestResult::Fail("a listed file with data must make the epoll readable");
+        }
+        file.mask.store(0, Ordering::Relaxed);
+        if ep.poll_readiness() != 0 || !ep.ready_list_empty() {
+            return TestResult::Fail("a file whose data was read made the epoll readable");
+        }
+        file.mask.store(POLL_IN, Ordering::Relaxed);
+        ep.push_ready(&registration);
+        if ep.poll_readiness() != POLL_IN || ep.collect_ready(TASK, 1).len() != 1 {
+            return TestResult::Fail("the next event did not list the file again");
+        }
+
+        // An event while the file is asked, off the list, is not lost.
+        let first = ep.lock_ready().front();
+        if !first.is_some_and(|first| Arc::ptr_eq(&first, &registration))
+            || !ep.lock_ready().begin_poll(&registration)
+        {
+            return TestResult::Fail("a level-triggered file with data must stay listed");
+        }
+        ep.push_ready(&registration);
+        ep.lock_ready().finish_poll_at(&registration, false, true);
+        if ep.ready_list_empty() {
+            return TestResult::Fail("an event during the look at the file was lost");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_is_not_readable_for_an_event_that_is_gone
     );
 
     fn smoke_nested_epoll_forwards_fallback_deadline() -> TestResult {

@@ -1590,7 +1590,9 @@ locked scan. Such an instance publishes whether it is readable in its own cell
 with the ready-list lock released, as Linux calls `ep_poll_safewake` after it
 unlocks `ep->lock`: an event holds that cell while it takes the ready-list locks
 of the epolls above. Each level carries the number of the ready-list sample it
-comes from, and the cell keeps the latest. A provider callback reaches its instance through a back-pointer
+comes from, and the cell keeps the latest. An epoll is readable while a file on its
+ready list has an event that the registration asks for (Linux
+`__ep_eventpoll_poll`); one whose event is gone leaves the list when it is asked. A provider callback reaches its instance through a back-pointer
 in the registration (Linux `epitem::ep`) and takes no reference on the epoll
 file. The pointer is read and cleared under a per-registration lock;
 `EPOLL_CTL_DEL`, reaping a dead interest and destruction of the instance clear
