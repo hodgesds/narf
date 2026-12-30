@@ -3982,7 +3982,7 @@ pub type Udp6ErrorHook = fn(&Udp6IcmpError);
 
 static UDP6_ERROR_HOOK: IrqSafeSpinLock<Option<Udp6ErrorHook>> = IrqSafeSpinLock::new(None);
 
-/// Install the userspace layer's error input. Called once at boot.
+/// Install the userspace layer's error input, with its first datagram socket.
 pub fn install_udp6_error_hook(hook: Udp6ErrorHook) {
     *UDP6_ERROR_HOOK.lock() = Some(hook);
 }
@@ -4145,7 +4145,7 @@ pub type Udp6SocketHook = fn(u64, [u8; 16], u16, [u8; 16], u16, u32) -> bool;
 static UDP6_SOCKET_HOOK: IrqSafeSpinLock<Option<Udp6SocketHook>> = IrqSafeSpinLock::new(None);
 
 /// Install the userspace layer's socket lookup, which keeps the AF_INET6
-/// port table this crate cannot see. Called once at boot.
+/// port table this crate cannot see, with its first datagram socket.
 pub fn install_udp6_socket_hook(hook: Udp6SocketHook) {
     *UDP6_SOCKET_HOOK.lock() = Some(hook);
 }

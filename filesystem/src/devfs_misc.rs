@@ -956,7 +956,11 @@ impl FileOps for DevTun {
                     let mut addr = [0u8; 16];
                     if cmd == SIOCSIFHWADDR {
                         addr.copy_from_slice(&ifr[16..32]);
-                        (hooks.set_hwaddr)(id, addr).map_err(errno_to_fs)?;
+                        (hooks.set_hwaddr)(id, addr).map_err(|errno| match errno {
+                            // Of a request about a device `InvalidData` is EFAULT.
+                            22 => FsError::InvalidPath,
+                            errno => errno_to_fs(errno),
+                        })?;
                     } else {
                         addr = (hooks.get_hwaddr)(id).map_err(errno_to_fs)?;
                         ifr[16..32].copy_from_slice(&addr);

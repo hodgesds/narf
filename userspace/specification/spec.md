@@ -5682,8 +5682,10 @@ interface-control operations as rtnetlink. As in Linux `dev_ioctl`, they
 require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
-authorizes its one device. Invalid MTU, hardware type, or address values
-return `EINVAL`. `SIOCSIFFLAGS` sets all the flags of `iface::flags` to those of
+authorizes its one device. An invalid MTU, hardware type or IPv4 address is
+`EINVAL`, a hardware address of zeros or of a group `EADDRNOTAVAIL`
+(`eth_prepare_mac_addr_change`), and a request that the device does not have
+`EOPNOTSUPP`. `SIOCSIFFLAGS` sets all the flags of `iface::flags` to those of
 `ifr_flags`, and the listeners of `RTNLGRP_LINK` hear of those that changed.
 
 The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous

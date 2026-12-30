@@ -166,6 +166,7 @@ fn enqueue6(target: &SocketFile, mut pkt: DgramPacket6) {
         };
         pkt.payload.truncate(kept);
     }
+    target.udp_save_rxhash();
     let rcvbuf = target.options.lock().rcvbuf as usize;
     pkt.dropcount = target.dropcount();
     let mut state = target.state.lock();
@@ -1692,7 +1693,6 @@ pub(super) fn deliver_wire(
         TcbChunks::from_iter(lookup6(&arrival, Some((meta, payload))))
     };
     for target in &targets {
-        target.udp_save_rxhash();
         enqueue6(
             target,
             DgramPacket6 {

@@ -3131,8 +3131,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(EPERM));
         }
         // E2BIG: a well-formed request past an interface bound, e.g. an Xe
-        // user-extension chain longer than MAX_USER_EXTENSIONS. Without this
-        // arm it would fold into the blanket -EINVAL below.
+        // user-extension chain longer than MAX_USER_EXTENSIONS.
         Err(narf_filesystem::FsError::ArgumentListTooLong) => {
             ctx.set_return(errno_ret(E2BIG));
         }
@@ -3201,8 +3200,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         Err(narf_filesystem::FsError::Busy) => {
             // EBUSY = 16. A device ioctl that reports the resource is held —
             // e.g. DRM_IOCTL_SET_MASTER when another client already holds DRM
-            // master. Without this arm the direct ioctl path folds Busy into
-            // the blanket -EINVAL below, giving the wrong errno.
+            // master.
             ctx.set_return(errno_ret(EBUSY));
         }
         Err(narf_filesystem::FsError::WouldBlock)
@@ -3225,15 +3223,10 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
         Err(narf_filesystem::FsError::NoKey) => {
             ctx.set_return(errno_ret(narf_lib::errno::ENOKEY));
         }
-        // The fscrypt ioctls' remaining errors are the filesystem's own
-        // (EOPNOTSUPP without the `encrypt` feature, EROFS, EUCLEAN): the
-        // full FsError map, not the blanket EINVAL below. FITRIM's likewise
-        // (EROFS for a journal that was not loaded, EUCLEAN).
-        Err(e) if narf_filesystem::fscrypt::ioctl::is_fscrypt_ioctl(cmd) || cmd == 0xC018_5879 => {
+        // `vfs_ioctl` returns what the file says: EALREADY of HCIDEVUP, EROFS and EUCLEAN
+        // of a filesystem. What is no more than a wrong argument is EINVAL there too.
+        Err(e) => {
             ctx.set_return(errno_ret(crate::handlers::copy_fs_errno(e)));
-        }
-        Err(_) => {
-            ctx.set_return(errno_ret(EINVAL));
         }
     }
 }

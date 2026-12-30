@@ -536,7 +536,12 @@ impl Held {
             }
             return true;
         }
-        label == 0 || leases.values().all(Lease::is_for_all)
+        if label == 0 {
+            return true;
+        }
+        // `fl_free`: one whose time is over is not there any more.
+        sweep(&mut leases, monotonic_ns());
+        leases.values().all(Lease::is_for_all)
     }
 
     /// `fl6_merge_options`: the extension headers of a packet that the socket sends with
@@ -594,6 +599,13 @@ pub fn list(net_ns_id: u64) -> Vec<Shown> {
     shown.collect()
 }
 
+/// The labels of `net_ns_id` that nobody has go now, and not after their time.
+#[doc(hidden)]
+pub fn __forget_unused_for_test(net_ns_id: u64) {
+    let leases = LEASES.of(net_ns_id);
+    sweep(&mut leases.lock(), u64::MAX);
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
@@ -630,4 +642,41 @@ mod tests {
         TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/ipv6_flowlabel", a_label_goes_after_its_time);
+
+    /// `fl6_sock_lookup`: a label that is for one socket alone keeps others from labels that
+    /// they do not have, while somebody has it and until its time is over.
+    fn a_label_for_one_counts_until_its_time() -> TestResult {
+        const NET: u64 = 0x6f1a_be10;
+        let request = Request {
+            dst: [1; 16],
+            share: SHARE_EXCL,
+            ..Request::default()
+        };
+        let Ok(lease) = Lease::new(&request, &Caller::default(), 0) else {
+            return TestResult::Fail("a lease is refused");
+        };
+        COUNT.fetch_add(1, Ordering::Relaxed);
+        LEASES.of_mut(NET).lock().insert(5, lease);
+        let other = Held::default();
+        let held = other.may_use(NET, 6);
+        let given_back = |at: u64| {
+            if let Some(lease) = LEASES.of(NET).lock().get_mut(&5) {
+                (lease.users, lease.last_use, lease.expires) = (0, at, at);
+            }
+            other.may_use(NET, 6)
+        };
+        let lingers = given_back(monotonic_ns());
+        // It has nobody and has not been used since the boot, nor asked for since.
+        if let Some(lease) = LEASES.of(NET).lock().get_mut(&5) {
+            lease.linger = 0;
+        }
+        let over = given_back(0);
+        let left = LEASES.of(NET).lock().len();
+        remove_namespace(NET);
+        if (held, lingers, over, left) != (false, false, true, 0) {
+            return TestResult::Fail("a label for one socket counts too long, or not long enough");
+        }
+        TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/ipv6_flowlabel", a_label_for_one_counts_until_its_time);
 }

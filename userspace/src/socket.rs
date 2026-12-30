@@ -2361,7 +2361,7 @@ enum SocketState {
 /// Whether an AF_INET6 datagram socket sends from `(local_ip, local_port)` to
 /// `(peer_ip, peer_port)`: `__udp6_lib_err`'s socket lookup for an ICMPv6
 /// error that arrived on `in_ifindex`. Installed into `narf_net::ipv6_stack`
-/// at boot.
+/// with the first datagram socket.
 pub fn udp6_socket_sends(
     net_ns_id: u64,
     local_ip: [u8; 16],
@@ -2376,7 +2376,8 @@ pub fn udp6_socket_sends(
 }
 
 /// Tell the AF_INET6 datagram socket that sent a datagram of an ICMPv6 error
-/// about it (`__udp6_lib_err`). Installed into `narf_net::ipv6_stack` at boot.
+/// about it (`__udp6_lib_err`). Installed into `narf_net::ipv6_stack` with the first
+/// datagram socket.
 pub fn deliver_udp6_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
     inet6_dgram::deliver_icmp_error(e);
 }
@@ -2384,8 +2385,8 @@ pub fn deliver_udp6_icmp_error(e: &narf_net::ipv6_stack::Udp6IcmpError) {
 /// Deliver a UDP datagram that arrived from the wire to a bound AF_INET or
 /// AF_INET6 datagram socket. Address slices are exactly 4 or 16 bytes.
 ///
-/// Installed into `narf_net::udp_sock` at boot, because the RX demux there
-/// cannot see this crate's port table. In-kernel sockets are matched first
+/// Installed into `narf_net::udp_sock` with the first datagram socket, because the
+/// RX demux there cannot see this crate's port table. In-kernel sockets are matched first
 /// and this is the fallback, so a port claimed by an in-kernel consumer
 /// (DHCP, DNS) keeps it.
 ///
@@ -2678,13 +2679,15 @@ fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
         narf_net::AdminError::DeviceError(16) => FsError::Busy,
         // No room in the memory cgroup of the task.
         narf_net::AdminError::DeviceError(12 | 105) => FsError::OutOfMemory,
-        narf_net::AdminError::DeviceError(95) => FsError::Unsupported,
+        narf_net::AdminError::DeviceError(95) => FsError::OperationNotSupported,
         narf_net::AdminError::DeviceError(_) => FsError::Io(narf_block::BlockError::IOError),
         narf_net::AdminError::AuthorityRevoked => FsError::OperationNotPermitted,
         narf_net::AdminError::NoIface => FsError::NotFound,
-        narf_net::AdminError::InvalidMtu
-        | narf_net::AdminError::InvalidMac
-        | narf_net::AdminError::InvalidPrefix => FsError::InvalidPath,
+        // `eth_prepare_mac_addr_change`.
+        narf_net::AdminError::InvalidMac => FsError::AddressNotAvailable,
+        narf_net::AdminError::InvalidMtu | narf_net::AdminError::InvalidPrefix => {
+            FsError::InvalidPath
+        }
     }
 }
 
@@ -2930,6 +2933,15 @@ impl SocketFile {
         if let Some(end) = self.end_within_host() {
             let fields = self.options.lock().ip_fields();
             end.set_ip_fields(&fields);
+        }
+    }
+
+    /// An option of `level` was stored: if it is one of IP, the connection or the listener
+    /// goes by it from its next segment on.
+    fn ip_option_was_set(&self, level: u32) {
+        if matches!(level, IPPROTO_IP | IPPROTO_IPV6) {
+            self.update_tcb(|id, opts| narf_net::tcp::core::set_ip_fields(id, opts.ip_fields()));
+            self.ip_fields_within_host();
         }
     }
 
@@ -3544,6 +3556,14 @@ impl SocketFile {
             narf_net::udp_sock::install_udp_icmp_hook(Self::deliver_udp_icmp_error);
             narf_net::icmp_err::install(raw_err::raw_or_ping4, raw_err::raw_or_ping6);
             narf_net::icmp_err::install_opening(raw_err::opening4, raw_err::opening6);
+            if kind == SOCK_DGRAM {
+                // The port table of datagram sockets is here, so that the net layer asks
+                // for the socket of a datagram, and tells of the errors about one.
+                // Without such a socket there is nobody to ask.
+                narf_net::udp_sock::install_user_deliver_hook(deliver_wire_datagram);
+                narf_net::ipv6_stack::install_udp6_socket_hook(udp6_socket_sends);
+                narf_net::ipv6_stack::install_udp6_error_hook(deliver_udp6_icmp_error);
+            }
         }
         socket
     }
@@ -6230,7 +6250,7 @@ impl FileOps for SocketFile {
                             let mtu = u32::try_from(mtu).map_err(|_| FsError::InvalidPath)?;
                             narf_net::iface::LoopbackChange::Mtu(mtu)
                         }
-                        _ => return Err(FsError::Unsupported),
+                        _ => return Err(FsError::OperationNotSupported),
                     };
                     narf_net::iface::change_namespace_loopback(self.net_ns_id(), change)
                         .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
@@ -10810,6 +10830,9 @@ impl SocketFile {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
         if let Some(r) = self.sockopt_set_ext(level, name, value) {
+            if matches!(r, SocketOpResult::Ok(_)) {
+                self.ip_option_was_set(level);
+            }
             return r;
         }
         // Only `netlink_setsockopt` knows this level (`ip_setsockopt`: -ENOPROTOOPT).
@@ -10922,10 +10945,7 @@ impl SocketFile {
                 }
             });
         }
-        if level == IPPROTO_IP || level == IPPROTO_IPV6 {
-            self.update_tcb(|id, opts| narf_net::tcp::core::set_ip_fields(id, opts.ip_fields()));
-            self.ip_fields_within_host();
-        }
+        self.ip_option_was_set(level);
         if level == SOL_SOCKET && name == SO_KEEPALIVE {
             self.update_tcb(|id, opts| {
                 let _ = narf_net::tcp_stack::setsockopt_int(
