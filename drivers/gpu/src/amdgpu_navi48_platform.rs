@@ -2127,12 +2127,6 @@ impl Submitter {
         let submission = &queued.submission;
         let health = &queued.health;
         let ticket = queued.ticket;
-        let first = submission.ibs.first().ok_or(FsError::InvalidData)?;
-        let ibs: alloc::vec::Vec<(u64, u32)> = submission
-            .ibs
-            .iter()
-            .map(|ib| (crate::amdgpu_vm::sign_extend(ib.va_start), ib.length_dw))
-            .collect();
         let pd_addr = vm.root_pde().ok_or(FsError::InvalidData)?;
         let pasid = vm.pasid().ok_or(FsError::NoSpace)?;
         let request = crate::amdgpu_vmid::GrabRequest {
@@ -2142,15 +2136,12 @@ impl Submitter {
             pasid,
             ring,
         };
-        let mut job = crate::amdgpu_gfx12_queue::Job::new(0, pasid, pd_addr, &ibs)
-            .ok_or(FsError::InvalidData)?;
-        // amdgpu_ib_schedule asks the first IB.
-        job.mem_sync = first.flags & crate::amdgpu_uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC != 0;
+        let mut job = client_job(pasid, pd_addr, &submission.ibs)?;
         // amdgpu_cs_patch_ibs + amdgpu_jpeg_dec_parse_cs: JPEG IBs run as
         // validated kernel copies, read now through the client's mapping.
         let copies = if ring == JPEG_RING {
             let mut copies = alloc::vec::Vec::new();
-            for &(va, dwords) in &ibs {
+            for &(va, dwords) in &job.ibs[..usize::from(job.ib_count)] {
                 let words = crate::amdgpu_vcn_navi22_cs::read_words(vm, va, dwords)?;
                 crate::amdgpu_jpeg_navi48::validate_ib(&words).map_err(|_| FsError::InvalidData)?;
                 copies.push(words);
@@ -2314,12 +2305,34 @@ async fn watchdog(submitter: narf_lib::tcb_arena::TcbArc<Submitter>) {
         submitter.watch().await;
     }
 }
+// Use the bounded address conversion from NARF's gang path
+// (https://github.com/hodgesds/narf, drivers/gpu/src/amdgpu_navi48_gang.rs
+// at 948971b0ae) for every GC12 client ring, including VCN and JPEG.
+fn client_job(
+    pasid: u16,
+    pd_addr: u64,
+    ibs: &[crate::amdgpu_cs::Ib],
+) -> Result<crate::amdgpu_gfx12_queue::Job, narf_filesystem::FsError> {
+    use crate::amdgpu_gfx12_queue::{Job, MAX_JOB_IBS};
+    use narf_filesystem::FsError;
+    let first = ibs.first().ok_or(FsError::InvalidData)?;
+    let mut addresses = [(0, 0); MAX_JOB_IBS];
+    let slots = addresses.get_mut(..ibs.len()).ok_or(FsError::InvalidData)?;
+    for (slot, ib) in slots.iter_mut().zip(ibs) {
+        *slot = (crate::amdgpu_vm::sign_extend(ib.va_start), ib.length_dw);
+    }
+    let mut job = Job::new(0, pasid, pd_addr, slots).ok_or(FsError::InvalidData)?;
+    // Linux amdgpu_ib_schedule takes the flag from the first IB on each ring.
+    job.mem_sync = first.flags & crate::amdgpu_uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC != 0;
+    Ok(job)
+}
+
 impl crate::amdgpu_cs::Submitter for Submitter {
     fn validate_submission(
         &self,
         submission: &crate::amdgpu_cs::Submission,
     ) -> Result<(), narf_filesystem::FsError> {
-        gangs::plan(self, submission).map(|_| ())
+        gangs::classify(self, submission).map(|_| ())
     }
     fn ring_for(&self, ip_type: u32, ip_instance: u32, ring: u32) -> Option<u32> {
         media_clients::native_ring(
@@ -2434,7 +2447,8 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                             gangs::QueuedGang {
                                 order,
                                 vm: vm.clone(),
-                                submission: submission.clone(),
+                                ctx_id: submission.ctx_id,
+                                fence_buffer: submission.fence_buffer.clone(),
                                 health: health.clone(),
                                 deps,
                                 update: vm.last_update(),
@@ -2477,6 +2491,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             if vm.geometry() != crate::amdgpu_vm::Geometry::GMC12 {
                 return Err(FsError::InvalidData);
             }
+            let submission = submission.for_queue()?;
             let ticket = {
                 let seq = self.watch.lock()[ring as usize].reserve()?;
                 u64::from(ring) << 32 | u64::from(seq)
@@ -2489,7 +2504,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             let job = crate::amdgpu_cs::QueuedJob {
                 order: None,
                 vm: vm.clone(),
-                submission: submission.clone(),
+                submission,
                 health: health.clone(),
                 deps,
                 update: vm.last_update(),

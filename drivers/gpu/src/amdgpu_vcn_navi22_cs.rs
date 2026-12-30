@@ -584,10 +584,13 @@ pub async fn submit(
     if submission.user_fence.is_some() {
         return Err(FsError::InvalidData);
     }
-    let ibs: Vec<Ib> = submission.ibs.iter().map(Ib::from).collect();
-    if ibs.is_empty() || ibs.len() > crate::amdgpu_navi22_submit::MEDIA_MAX_IBS {
+    if submission.ibs.is_empty()
+        || submission.ibs.len() > crate::amdgpu_navi22_submit::MEDIA_MAX_IBS
+    {
         return Err(FsError::InvalidData);
     }
+    let mut inline = [Ib::default(); 4];
+    let ibs = submission.native_ibs(&mut inline)?;
     let mut copies = Vec::new();
     let mut messages = Vec::new();
     match ring {
@@ -597,7 +600,7 @@ pub async fn submit(
             if total > crate::amdgpu_vcn_navi22::JPEG_IB_SLOT {
                 return Err(FsError::InvalidData);
             }
-            for ib in &ibs {
+            for ib in ibs.iter() {
                 let words = read_words(vm, ib.va, ib.dwords)?;
                 check_jpeg_ib(&words).map_err(|_| FsError::InvalidData)?;
                 copies.push(words);

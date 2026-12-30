@@ -170,6 +170,54 @@ pub struct Submission {
     pub fence_buffer: Option<Arc<crate::amdgpu_gart::FenceBuffer>>,
 }
 
+// NARF (https://github.com/hodgesds/narf), drivers/gpu/src/amdgpu_navi22_cs.rs
+// at 948971b0ae. Share the RDNA2 queue payload and short IB conversion.
+impl Submission {
+    /// The ioctl has resolved handles, syncobjs and legacy waits. The job
+    /// owns its dependency fences separately. Copy only what the ring needs,
+    /// before reserving a ticket so allocation failure leaves no hole.
+    pub(crate) fn for_queue(&self) -> Result<Self, FsError> {
+        let mut ibs = Vec::new();
+        ibs.try_reserve_exact(self.ibs.len())
+            .map_err(|_| FsError::OutOfMemory)?;
+        ibs.extend_from_slice(&self.ibs);
+        Ok(Self {
+            ctx_id: self.ctx_id,
+            ibs,
+            user_fence: self.user_fence,
+            fence_buffer: self.fence_buffer.clone(),
+            in_syncobjs: Vec::new(),
+            out_syncobjs: Vec::new(),
+            bo_handles: None,
+            dependencies: Vec::new(),
+        })
+    }
+
+    /// Keep a preamble and a few command buffers inline. Larger requests
+    /// use the same native conversion and retain their original ring limits.
+    pub(crate) fn native_ibs<'a, T>(
+        &self,
+        inline: &'a mut [T],
+    ) -> Result<alloc::borrow::Cow<'a, [T]>, FsError>
+    where
+        T: Copy + for<'ib> From<&'ib Ib>,
+    {
+        use alloc::borrow::Cow;
+        let converted = self.ibs.iter().map(T::from);
+        if let Some(slots) = inline.get_mut(..self.ibs.len()) {
+            for (slot, ib) in slots.iter_mut().zip(converted) {
+                *slot = ib;
+            }
+            return Ok(Cow::Borrowed(slots));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.ibs.len())
+            .map_err(|_| FsError::OutOfMemory)?;
+        out.extend(converted);
+        Ok(Cow::Owned(out))
+    }
+}
+
 /// One `drm_amdgpu_cs_chunk_syncobj { handle, flags, point }` (a binary
 /// `drm_amdgpu_cs_chunk_sem` is point 0, flags 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
