@@ -98,9 +98,11 @@ impl ExtensionUnits for FakeUnits {
     }
 }
 
-/// An integer control of the standard from -100 to 100, in unit `unit`.
+/// An integer control of the standard up to 100, in unit `unit`. It begins at -100, or
+/// at 0 if its values have no sign.
 pub(super) fn integer(unit: u8, id: ControlId) -> ControlState {
-    ControlState::integer(id.v4l2_id(), id.name(), -100, 100, 1, 0, 0).of(unit, id)
+    let min = if id.is_signed() { -100 } else { 0 };
+    ControlState::integer(id.v4l2_id(), id.name(), min, 100, 1, 0, 0).of(unit, id)
 }
 
 /// `__uvc_ctrl_commit`: a request sends each UVC control once, with all of its fields,
