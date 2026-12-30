@@ -5087,7 +5087,7 @@ pub fn new_pci(
     mac: alloc::boxed::Box<RtMac<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>>,
     mac_addr: [u8; 6],
     vdev_id: u32,
-) -> (Arc<PciNetdev>, Consumer<Frame, TX_RING_N>) {
+) -> (TcbArc<PciNetdev>, Consumer<Frame, TX_RING_N>) {
     let lifecycle = VirtualLifecycle {
         create: pci_virtual_create,
         delete: pci_virtual_delete,
@@ -5110,7 +5110,7 @@ pub fn new_pci(
 /// initial netdev, bind it to WMI vdev zero, and make it the physical radio's
 /// system-PM owner. Later `NL80211_CMD_NEW_INTERFACE` calls share its
 /// lifecycle hooks while selecting vdevs one and two.
-pub fn register_pci(dev: Arc<PciNetdev>, tx_cons: Consumer<Frame, TX_RING_N>) -> &'static str {
+pub fn register_pci(dev: TcbArc<PciNetdev>, tx_cons: Consumer<Frame, TX_RING_N>) -> &'static str {
     use core::fmt::Write as _;
     let name = dev.name;
     let _ = register_pci_netdev(dev.clone(), tx_cons, true);
