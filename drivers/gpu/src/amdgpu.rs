@@ -90,6 +90,7 @@ use narf_capabilities::{CapError, CapOp};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, Lock as SharedRegistryLock, MmioRegion, Write,
 };
+use narf_filesystem::FsError;
 
 use crate::amdgpu_discovery::{self, IpBlock};
 
@@ -4333,11 +4334,26 @@ fn claim_matching<R, E>(
 }
 
 /// Immutable discovery data only; deliberately does not expose GPU registers.
-pub(crate) fn info_snapshot() -> Option<crate::amdgpu_info::Snapshot> {
-    CONTROLLER
-        .lock()
-        .as_ref()
-        .map(crate::amdgpu_info::Snapshot::from_gpu)
+pub(crate) fn info_snapshot() -> Result<crate::amdgpu_info::Snapshot, FsError> {
+    // CONTROLLER forces atomic allocations. Reserve outside the lock, then
+    // recheck the size and copy all fields from the same controller.
+    let mut ip_blocks = Vec::new();
+    loop {
+        let needed = {
+            let controller = CONTROLLER.lock();
+            let gpu = controller.as_ref().ok_or(FsError::NotFound)?;
+            if ip_blocks.capacity() >= gpu.ip_blocks.len() {
+                ip_blocks.extend_from_slice(&gpu.ip_blocks);
+                return Ok(crate::amdgpu_info::Snapshot::from_gpu_with_blocks(
+                    gpu, ip_blocks,
+                ));
+            }
+            gpu.ip_blocks.len()
+        };
+        ip_blocks
+            .try_reserve_exact(needed)
+            .map_err(|_| FsError::OutOfMemory)?;
+    }
 }
 
 /// The size of the VBIOS image probe retained (`adev->bios_size`), if any.
@@ -4407,7 +4423,7 @@ mod navi22_ownership_tests {
             let claimed = is_navi48()
                 && claim_navi22(|_| Ok::<_, ()>(())).is_none()
                 && claim_navi48(|_| Ok::<_, ()>(())) == Some(Ok(()))
-                && info_snapshot().is_some_and(|info| info.did == u32::from(did));
+                && info_snapshot().is_ok_and(|info| info.did == u32::from(did));
             *CONTROLLER.lock() = None;
             DISCRETE_OWNED.store(false, Ordering::Release);
             if !claimed {
@@ -4423,7 +4439,7 @@ mod navi22_ownership_tests {
         let exclusive = with_controller(|_| true).is_none()
             && with_controller_mut(|_| true).is_none()
             && claim_navi48(|_| Ok::<_, ()>(())).is_none()
-            && info_snapshot().is_some_and(|info| info.did == u32::from(NAVI48))
+            && info_snapshot().is_ok_and(|info| info.did == u32::from(NAVI48))
             && is_navi48()
             && amdgpu_suspend_handler()
                 == Err(narf_power::device_pm::DeviceSuspendError::NotImplemented)
@@ -4457,7 +4473,12 @@ mod navi22_ownership_tests {
         }
         // Fake metadata uses null MMIO: any accidental legacy suspend access
         // faults rather than making this test appear to pass through zeros.
-        let gpu = crate::amdgpu_navi22_boot::tests::gpu();
+        let mut gpu = crate::amdgpu_navi22_boot::tests::gpu();
+        // Match the 39-entry discovery table seen during KWin startup.
+        let mut extra = gpu.ip_blocks[0];
+        extra.instance = 1;
+        gpu.ip_blocks.resize(39, extra);
+        let expected = gpu.ip_blocks.clone();
         let mailbox_blocked = gpu.mp1_mailbox_base().is_none();
         *CONTROLLER.lock() = Some(gpu);
         let prior_pm = PM_SUSPENDED.swap(false, Ordering::AcqRel);
@@ -4472,7 +4493,8 @@ mod navi22_ownership_tests {
             && with_controller(|_| true).is_none()
             && with_controller_mut(|_| true).is_none()
             && claim_navi22(|_| Ok::<_, ()>(())).is_none()
-            && info_snapshot().is_some_and(|info| info.did == u32::from(NAVI22))
+            && info_snapshot()
+                .is_ok_and(|info| info.did == u32::from(NAVI22) && info.ip_blocks == expected)
             && is_probed()
             && amdgpu_suspend_handler()
                 == Err(narf_power::device_pm::DeviceSuspendError::NotImplemented);
@@ -4503,7 +4525,7 @@ mod navi22_ownership_tests {
                 && claim_navi22(|_| Ok::<_, ()>(())).is_none()
                 && claim_navi48(|_| Ok::<_, ()>(())).is_none()
                 && claim_navi31(|_| Ok::<_, ()>(())) == Some(Ok(()))
-                && info_snapshot().is_some_and(|info| info.did == u32::from(did));
+                && info_snapshot().is_ok_and(|info| info.did == u32::from(did));
             *CONTROLLER.lock() = None;
             DISCRETE_OWNED.store(false, Ordering::Release);
             if !claimed {
@@ -4521,7 +4543,7 @@ mod navi22_ownership_tests {
             && claim_navi31(|_| Ok::<_, ()>(())).is_none()
             && claim_navi22(|_| Ok::<_, ()>(())).is_none()
             && claim_navi48(|_| Ok::<_, ()>(())).is_none()
-            && info_snapshot().is_some_and(|info| info.did == u32::from(NAVI31))
+            && info_snapshot().is_ok_and(|info| info.did == u32::from(NAVI31))
             && is_navi31();
         *CONTROLLER.lock() = None;
         DISCRETE_OWNED.store(false, Ordering::Release);

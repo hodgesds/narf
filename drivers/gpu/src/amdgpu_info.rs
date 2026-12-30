@@ -361,12 +361,22 @@ pub fn umc_vram(vbios: &[u8]) -> Option<(u32, u32)> {
     Some((vram_type, channels.checked_shl(width).unwrap_or(0)))
 }
 
-fn snapshot() -> Option<Snapshot> {
-    crate::amdgpu::info_snapshot()
+fn require_controller() -> Result<(), FsError> {
+    crate::amdgpu::is_probed()
+        .then_some(())
+        .ok_or(FsError::NotFound)
 }
 
 impl Snapshot {
+    #[cfg(feature = "kernel-test")]
     pub(crate) fn from_gpu(gpu: &crate::amdgpu::AmdGpu) -> Self {
+        Self::from_gpu_with_blocks(gpu, gpu.ip_blocks.clone())
+    }
+
+    pub(crate) fn from_gpu_with_blocks(
+        gpu: &crate::amdgpu::AmdGpu,
+        ip_blocks: Vec<amdgpu_discovery::IpBlock>,
+    ) -> Self {
         // Discrete GC12 uses umc_info; RDNA2 uses the strapped vram_info
         // module; APUs use the integrated system info. Raphael's graphics
         // owner publishes into the RDNA2 record too.
@@ -400,7 +410,7 @@ impl Snapshot {
             visible_vram_size: gpu.vram.visible_size,
             is_apu: gpu.is_apu(),
             gc: gpu.gc_info,
-            ip_blocks: gpu.ip_blocks.clone(),
+            ip_blocks,
             navi22: published,
             reference_clock_10khz: gpu
                 .vbios
@@ -898,7 +908,7 @@ fn hw_ip_count(snap: &Snapshot, ip_type: u32) -> Result<Vec<u8>, FsError> {
 /// No bound controller is ENODEV, not EINVAL: the ioctl is well formed and
 /// the device is absent. That is the QEMU case.
 pub fn query(query: u32, payload: [u32; 4]) -> Result<Vec<u8>, FsError> {
-    let snap = snapshot().ok_or(FsError::NotFound)?;
+    let snap = crate::amdgpu::info_snapshot()?;
     query_against(&snap, query, payload)
 }
 
@@ -1057,7 +1067,7 @@ fn dispatch_query(
             out
         }
         (uapi::AMDGPU_INFO_NUM_BYTES_MOVED | uapi::AMDGPU_INFO_NUM_EVICTIONS, Some(vm)) => {
-            snapshot().ok_or(FsError::NotFound)?;
+            require_controller()?;
             let stats = vm
                 .card()
                 .map(crate::amdgpu_gem::stats::counters)
@@ -1070,13 +1080,13 @@ fn dispatch_query(
             value.to_le_bytes().to_vec()
         }
         (uapi::AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS, Some(_)) => {
-            snapshot().ok_or(FsError::NotFound)?;
+            require_controller()?;
             // GEM resolves resident BAR/GTT pages at mmap time. This backend
             // has no TTM VRAM CPU-fault migration callback to count.
             0u64.to_le_bytes().to_vec()
         }
         (uapi::AMDGPU_INFO_VRAM_LOST_COUNTER, Some(_)) => {
-            let snap = snapshot().ok_or(FsError::NotFound)?;
+            let snap = crate::amdgpu::info_snapshot()?;
             if !answers_navi22(&snap)
                 && rdna4(&snap).is_none()
                 && !crate::amdgpu_info_phoenix::is_phoenix(&snap)
@@ -1094,7 +1104,7 @@ fn dispatch_query(
         (uapi::AMDGPU_INFO_MEMORY | uapi::AMDGPU_INFO_VRAM_GTT, Some(vm))
             if card_heap(vm).is_some() =>
         {
-            let snap = snapshot().ok_or(FsError::NotFound)?;
+            let snap = crate::amdgpu::info_snapshot()?;
             let heap = card_heap(vm).ok_or(FsError::NotFound)?;
             if which == uapi::AMDGPU_INFO_MEMORY {
                 memory_info_heap(&snap, heap)
@@ -1110,7 +1120,7 @@ fn dispatch_query(
             | uapi::AMDGPU_INFO_GTT_USAGE,
             Some(vm),
         ) => {
-            snapshot().ok_or(FsError::NotFound)?;
+            require_controller()?;
             let usage = match which {
                 uapi::AMDGPU_INFO_VRAM_USAGE => {
                     card_heap(vm).map_or(0, |h| h.visible.1 + h.unmapped.1)
@@ -1122,14 +1132,15 @@ fn dispatch_query(
         }
         // amdgpu_hw_ip_info: the rings the open's card can run its jobs on.
         (uapi::AMDGPU_INFO_HW_IP_INFO, Some(vm)) => {
-            let mut reply = query(which, payload)?;
+            let snap = crate::amdgpu::info_snapshot()?;
+            let mut reply = query_against(&snap, which, payload)?;
             let served = available_rings(vm.card(), payload[0], payload[1]);
             if let Some(field) = reply.get_mut(24..28) {
                 // Navi 22 already answered Linux's multi-ring mask behind its
                 // accel switch (`amdgpu_info_navi22`); keep it while the
                 // card's submitter serves the IP, so a switched-on part
                 // whose submitter failed to register reports no rings.
-                let rings = if snapshot().is_some_and(|snap| answers_navi22(&snap)) {
+                let rings = if answers_navi22(&snap) {
                     let navi22 = u32::from_le_bytes(field[..].try_into().unwrap());
                     if served != 0 {
                         navi22
@@ -1805,13 +1816,8 @@ pub(crate) async fn dispatch_live(card: u32, cmd: u32, arg: usize) -> Option<Res
     if drm_uapi::ioc_nr(cmd) != drm_uapi::DRM_COMMAND_BASE + uapi::DRM_AMDGPU_INFO {
         return None;
     }
-    let snap = snapshot()?;
-    let rdna2 = answers_navi22(&snap) && crate::amdgpu_navi22_cs::drm_card() == Some(card);
-    let rdna4 = rdna4(&snap).is_some()
-        && crate::drm_registry::pci_id(card) == Some((crate::amdgpu::AMD_VENDOR, snap.did as u16));
-    if !rdna2 && !rdna4 {
-        return None;
-    }
+    // Most queries fall through to dispatch_for. Only snapshot discovery
+    // here for queries that can actually need the live hardware owner.
     // SAFETY: same bounded ioctl copy as dispatch_for.
     let bytes = match unsafe { crate::drm_ioctl_bridge::copy_in(arg, 32) } {
         Ok(bytes) => bytes,
@@ -1822,6 +1828,17 @@ pub(crate) async fn dispatch_live(card: u32, cmd: u32, arg: usize) -> Option<Res
         which,
         uapi::AMDGPU_INFO_READ_MMR_REG | uapi::AMDGPU_INFO_TIMESTAMP | uapi::AMDGPU_INFO_SENSOR
     ) {
+        return None;
+    }
+    let snap = match crate::amdgpu::info_snapshot() {
+        Ok(snap) => snap,
+        Err(FsError::NotFound) => return None,
+        Err(error) => return Some(Err(error)),
+    };
+    let rdna2 = answers_navi22(&snap) && crate::amdgpu_navi22_cs::drm_card() == Some(card);
+    let rdna4 = rdna4(&snap).is_some()
+        && crate::drm_registry::pci_id(card) == Some((crate::amdgpu::AMD_VENDOR, snap.did as u16));
+    if !rdna2 && !rdna4 {
         return None;
     }
     if which == uapi::AMDGPU_INFO_READ_MMR_REG && !rdna2 {

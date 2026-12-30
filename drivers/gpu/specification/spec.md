@@ -5453,6 +5453,12 @@ GC version rejects its `DEV_INFO`. This identifies the device; acceleration
 continues to report unavailable. Navi 22 firmware, GMC/GFX10 execution and
 DCN3.0 display bring-up are not enabled by this probe path.
 
+`amdgpu::info_snapshot()` keeps discovery available after a boot owner
+claims the hardware. It reserves space for the IP table outside the
+controller spinlock and rechecks the length before copying the table
+and metadata under one lock. A missing controller returns `FsError::NotFound`
+and a failed reservation returns `FsError::OutOfMemory`.
+
 A bound Navi 22's `AMDGPU_INFO` replies come from `amdgpu_info_navi22`
 (`query`, `query_with(snapshot, Submission, query, payload)`), which mirrors
 `amdgpu_kms.c` for this ASIC: DEV_INFO (`chip_rev`/`external_rev = rev + 0x32`,
