@@ -3338,6 +3338,52 @@ fn smoke_block_sg_split_to_limits() -> TestResult {
 }
 kernel_test_in!("block/sg", smoke_block_sg_split_to_limits);
 
+fn smoke_block_sg_before_dma_mapping() -> TestResult {
+    use crate::queue::QueueLimits;
+    use crate::sg::translated_prefix;
+
+    // A Btrfs superblock read has no IOVAs until the NVMe driver maps
+    // the request. Even a page-sized read can straddle two pages.
+    let limits = QueueLimits {
+        logical_block_size: 512,
+        max_transfer_bytes: 16384,
+        max_segments: 2,
+        max_segment_bytes: 8192,
+        dma_alignment: 4,
+        queue_depth: 8,
+        nr_queues: 1,
+    };
+    if translated_prefix(0, 4096, &limits) != Some(4096)
+        || translated_prefix(4, 4096, &limits) != Some(4096)
+        || translated_prefix(512, 8192, &limits) != Some(7680)
+        || translated_prefix(8192, 512, &limits) != Some(512)
+    {
+        return TestResult::Fail("unmapped request lost a block or exceeded its page budget");
+    }
+    let merged = QueueLimits {
+        max_segment_bytes: 5000,
+        ..limits
+    };
+    if translated_prefix(0, 8192, &merged) != Some(4608)
+        || translated_prefix(2, 4096, &limits).is_some()
+        || translated_prefix(0, 0, &limits).is_some()
+        || translated_prefix(0, 511, &limits).is_some()
+        || translated_prefix(
+            4092,
+            512,
+            &QueueLimits {
+                max_segments: 1,
+                ..limits
+            },
+        )
+        .is_some()
+    {
+        return TestResult::Fail("unmapped request violated alignment or segment limits");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("block/sg", smoke_block_sg_before_dma_mapping);
+
 fn smoke_block_sg_ram_disk_iterates_pages() -> TestResult {
     // A RAM disk has no scatter-gather DMA: `submit_sg` copies page by
     // page. Write a pattern from 3 non-contiguous pages, read it back into

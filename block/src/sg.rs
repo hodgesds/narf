@@ -27,6 +27,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use narf_capabilities::{Cap, Read};
+use narf_io::iommu::{self, IommuMode};
 use narf_io::sg::{PageList, Segment};
 
 use crate::queue::{ready_completion, BoxedCompletion, QueueLimits};
@@ -72,7 +73,7 @@ impl SgRequest {
     }
 
     /// The payload's segments as the device sees them, or `None` when the
-    /// request runs past the page list.
+    /// request runs past the page list or the list lacks a DMA mapping.
     pub fn segments(&self, list: &PageList, lba_size: u32) -> Option<Vec<Segment>> {
         let bytes = (self.blocks as usize).checked_mul(lba_size as usize)?;
         list.segments_in(self.offset, bytes)
@@ -112,6 +113,31 @@ pub fn fit(segments: &[Segment], blocks: u32, l: &QueueLimits) -> Fit {
     }
 }
 
+/// Linux splits bios before the driver maps them. NARF's requester maps a
+/// private view (https://github.com/hodgesds/narf, io/src/coherent_pool.rs
+/// at 43c4a25258, DmaDevice::map_pages_dir). The incoming list's IOVAs
+/// cannot predict that mapping. Bound the number of segments assuming no
+/// pages merge, and the longest segment assuming they all merge.
+pub(crate) fn translated_prefix(offset: usize, bytes: usize, l: &QueueLimits) -> Option<usize> {
+    let page = narf_memory::PAGE_SIZE as usize;
+    let align = l.dma_alignment.max(1) as usize;
+    let lba = l.logical_block_size.max(1) as usize;
+    if page % align != 0 || offset % align != 0 || bytes % align != 0 || bytes % lba != 0 {
+        return None;
+    }
+    let span = (l.max_segments.max(1) as usize).saturating_mul(page) - offset % page;
+    let limit = bytes
+        .min(span)
+        .min(l.max_transfer_bytes as usize)
+        .min(l.max_segment_bytes.max(1) as usize);
+    let mut take = limit - limit % lba;
+    // A split boundary has to align the start of the next request too.
+    while take % align != 0 {
+        take -= lba;
+    }
+    (take != 0).then_some(take)
+}
+
 /// Cut the payload `offset .. offset + total` of `list` into child byte
 /// ranges `(offset, len)` that each conform to `l` — at most
 /// `max_transfer_bytes`, at most `max_segments` device segments, no segment
@@ -129,15 +155,24 @@ pub fn child_ranges(
     let max_bytes = l.max_transfer_bytes as usize;
     let max_segs = l.max_segments.max(1) as usize;
     let max_seg_bytes = l.max_segment_bytes as usize;
-    if total % lba != 0 || lba > max_bytes {
+    let end = offset.checked_add(total)?;
+    if end > list.len() || total % lba != 0 || lba > max_bytes {
         return None;
     }
     let mut out = Vec::new();
+    if iommu::mode() == IommuMode::PerDomain {
+        let mut at = offset;
+        while at < end {
+            let len = translated_prefix(at, end - at, l)?;
+            out.push((at, len));
+            at += len;
+        }
+        return Some(out);
+    }
     let mut start = offset;
     let mut bytes = 0usize; // bytes in the open child
     let mut segs: Vec<Segment> = Vec::new(); // the open child's segments
     let mut at = offset;
-    let end = offset + total;
     while at < end {
         let block = list.segments_in(at, lba)?;
         // Merge the block's segments onto the child's tail.
@@ -186,14 +221,36 @@ pub fn split_to_limits(
         return ready_completion(user_tag, Err(BlockError::PermissionDenied));
     };
     let lba = l.logical_block_size.max(1);
-    let Some(segments) = req.segments(&list, lba) else {
+    let Some(total) = (req.blocks as usize).checked_mul(lba as usize) else {
         return ready_completion(user_tag, Err(BlockError::InvalidRange));
     };
-    match fit(&segments, req.blocks, l) {
+    let plan = match iommu::mode() {
+        IommuMode::Blocked => Fit::Refused(BlockError::InvalidRange),
+        IommuMode::PerDomain => {
+            if req
+                .offset
+                .checked_add(total)
+                .is_none_or(|end| end > list.len())
+            {
+                return ready_completion(user_tag, Err(BlockError::InvalidRange));
+            }
+            match translated_prefix(req.offset, total, l) {
+                Some(n) if n == total => Fit::Fits,
+                Some(_) => Fit::Split,
+                None => Fit::Refused(BlockError::InvalidRange),
+            }
+        }
+        IommuMode::Disabled | IommuMode::Identity => {
+            let Some(segments) = req.segments(&list, lba) else {
+                return ready_completion(user_tag, Err(BlockError::InvalidRange));
+            };
+            fit(&segments, req.blocks, l)
+        }
+    };
+    match plan {
         Fit::Refused(e) => ready_completion(user_tag, Err(e)),
         Fit::Fits => submit_one(req),
         Fit::Split => {
-            let total = req.blocks as usize * lba as usize;
             let Some(ranges) = child_ranges(&list, req.offset, total, l) else {
                 return ready_completion(user_tag, Err(BlockError::InvalidRange));
             };
