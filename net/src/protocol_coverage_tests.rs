@@ -695,6 +695,49 @@ fn smoke_cov_ipv4_loopback_on_namespace_lo() -> TestResult {
 }
 kernel_test_in!("net/coverage/ipv4", smoke_cov_ipv4_loopback_on_namespace_lo);
 
+/// An answer that goes out on `lo` while the request is being received arrives
+/// as well (`loopback_xmit`, `netif_rx`), and a namespace's `lo` takes IPv6.
+fn smoke_cov_loopback_answers_arrive() -> TestResult {
+    use crate::iface::{change_namespace_loopback, lookup_in, LoopbackChange};
+    const NS: u64 = 0x6c6f_007a;
+    const ECHO_REPLY: u16 = 0;
+    const SIX: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    crate::create_network_namespace(NS);
+    let _ = change_namespace_loopback(NS, LoopbackChange::Link(true));
+    let result = (|| {
+        let lo = lookup_in(NS, "lo").ok_or("setup: no lo in the namespace")?;
+        let mut request = [0u8; ETH_HDR_LEN + IPV4_HDR_LEN + 8];
+        crate::pkt::build_icmp_echo_request(
+            &mut request,
+            [0; 6],
+            [0; 6],
+            LOOPBACK,
+            LOOPBACK,
+            0x6c6f,
+            1,
+        )
+        .ok_or("setup: no request")?;
+        let _ = lo.xmit(&request);
+        let types = crate::icmp_mib::snapshot_in(NS).types;
+        if !types.contains(&(ECHO_REPLY, 1)) {
+            return Err("the answer to a request on lo was lost");
+        }
+        let mut six = vec![0u8; ETH_HDR_LEN];
+        write_eth_header(&mut six, [0; 6], [0; 6], crate::pkt::ETHERTYPE_IPV6);
+        six.extend_from_slice(&crate::ipv6_net_tests::echo(SIX, SIX));
+        let received = || crate::ipv6::mib::link_stats(NS, "lo").0[1];
+        let before = received();
+        let _ = lo.xmit(&six);
+        if received() == before {
+            return Err("an IPv6 packet on a namespace's own lo was dropped");
+        }
+        Ok(())
+    })();
+    crate::release_network_namespace(NS);
+    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/coverage/ipv4", smoke_cov_loopback_answers_arrive);
+
 // ═══════════════════════════════════════════════════════════════════════════
 // ICMPv4
 // ═══════════════════════════════════════════════════════════════════════════

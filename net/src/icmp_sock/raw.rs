@@ -262,9 +262,6 @@ pub fn send(
         _ => return Ok(()),
     }
     if route.dev.name == "lo" {
-        // Re-enter the RX path from process context on this namespace's lo,
-        // before lo's xmit path would take its recursion guard. `route.dev`
-        // is the namespace's loopback, so the net-ns is preserved.
         if let Some(req) = &tstamp {
             // `lo` stamps it at once (`loopback_xmit`).
             let network = Some(ETH_HDR_LEN);
@@ -272,7 +269,8 @@ pub fn send(
             stamps.tstamp_sched();
             stamps.skb_tx_timestamp();
         }
-        crate::tcp_stack::rx_handler_native_resolved(&route.dev, &mut frame, None);
+        // `route.dev` is the namespace's own `lo`.
+        let _ = route.dev.xmit(&frame);
         return Ok(());
     }
     let mac = if crate::iface::is_broadcast_in(ns, dst) {

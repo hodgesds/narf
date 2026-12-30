@@ -103,7 +103,7 @@ pub fn send_whole(
     let _ = write_eth_header(&mut frame, [0; 6], dev.mac, ETHERTYPE_IPV6);
     frame[ETH_HDR_LEN..].copy_from_slice(packet);
     if local {
-        crate::tcp_stack::rx_handler_native_resolved(&dev, &mut frame, None);
+        let _ = dev.xmit(&frame);
         return Ok(());
     }
     if to[0] == 0xff {
