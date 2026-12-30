@@ -477,8 +477,8 @@ fn shown(space: &AddressSpace, at: VirtAddr) -> (u64, u64) {
 }
 
 /// `/proc/<pid>/pagemap` and `smaps` show a page that moves as Linux does: as an entry of swap
-/// that names its frame, in memory nevertheless, and maybe shared. Whether it was written to
-/// stays known, and can be asked for anew just then.
+/// that names its frame, in memory nevertheless, and maybe shared, also for one that has not
+/// touched it. Whether it was written to stays known, and can be asked for anew just then.
 fn smoke_move_shared_page_shows_in_pagemap() -> TestResult {
     /// Only there are writes tracked.
     const TRACKED: u64 = if cfg!(target_arch = "x86_64") {
@@ -495,11 +495,9 @@ fn smoke_move_shared_page_shows_in_pagemap() -> TestResult {
         let number = pagemap::MIGRATION_READ | (frame(&spaces[0], at).raw() / PAGE) << 5;
         if shown(&spaces[0], at) != (pagemap::SWAP, number)
             || shown(&spaces[1], at) != (pagemap::SWAP | TRACKED, number)
+            || shown(&spaces[2], at) != (pagemap::SWAP | TRACKED, number)
         {
             wrong("it does not show as a page that moves");
-        }
-        if shown(&spaces[2], at).0 & (pagemap::SWAP | pagemap::PRESENT) != 0 {
-            wrong("one that has not touched it has something there");
         }
         for region in spaces[1].regions_metadata_snapshot() {
             let stats = spaces[1].mem_size_stats(&region);
@@ -525,7 +523,8 @@ fn smoke_move_shared_page_shows_in_pagemap() -> TestResult {
         let old = frame(&spaces[0], at).raw() / PAGE;
         check(
             shown(&spaces[0], at) == (pagemap::PRESENT, old)
-                && shown(&spaces[1], at) == (pagemap::PRESENT | TRACKED, old),
+                && shown(&spaces[1], at) == (pagemap::PRESENT | TRACKED, old)
+                && shown(&spaces[2], at) == (pagemap::PRESENT | TRACKED, old),
             "it does not show before it moves",
         )?;
         while_moving(&spaces, at, look);

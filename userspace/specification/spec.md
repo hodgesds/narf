@@ -1260,7 +1260,8 @@ no exec from a `noexec` path, what `FileOps::mmap_max_prot` or
 its splits, moves and fork copies, and are asked under the locks the change is
 published under. `mincore(2)` samples
 the complete range under one coherent
-address-space metadata snapshot, reports lazy pages as nonresident, swapped-out
+address-space metadata snapshot, reports lazy pages as nonresident, private ones that a
+child has from a fork and has not touched as resident, swapped-out
 ones as resident if the swap cache has them, and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
 for any hole without quadratically cloning a VMA's complete backing list once

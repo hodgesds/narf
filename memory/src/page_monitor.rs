@@ -410,14 +410,20 @@ impl AddressSpace {
                 if phys.raw() == 0 {
                     continue;
                 }
-                // No leaf: a `PROT_NONE` page, which is present on Linux too, one that
-                // moves to another frame, or one that comes back with the next touch.
+                // No leaf: one of a shared mapping comes back with the next touch. A private
+                // one is there all the same, and Linux has an entry for it: behind
+                // `PROT_NONE`, after a fork (`copy_present_ptes`), while it waits for a NUMA
+                // hint fault, or while it moves to another frame.
                 let mut leaf = self.leaf_state(va);
                 let moving = leaf.is_none() && regions.moving_at(va);
                 if moving {
                     leaf = self.moving_state(va);
                 }
-                if leaf.is_none() && self.root.as_u64() != 0 && perms.prot_only().0 != 0 {
+                if leaf.is_none()
+                    && self.root.as_u64() != 0
+                    && perms.contains(RegionPerms::SHARED)
+                    && perms.prot_only().0 != 0
+                {
                     continue;
                 }
                 view.frame = phys.raw() / PAGE;

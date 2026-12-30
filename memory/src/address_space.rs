@@ -3221,6 +3221,23 @@ fn first_leaf_flags(
     }
 }
 
+/// [`first_leaf_flags`] where [`crate::paging::map_4kb_scatter_range`] and its like make the leaf,
+/// and nobody asked for the page: one that was given up is not used by that (`pte_mkold`).
+#[cfg(target_arch = "aarch64")]
+fn leaf_flags_in_run(
+    perms: RegionPerms,
+    writable: bool,
+    phys: PhysAddr,
+    given_up: bool,
+) -> crate::paging::PtFlags {
+    let flags = first_leaf_flags(perms, writable, phys, given_up);
+    if given_up {
+        flags | crate::paging::PtFlags::OLD
+    } else {
+        flags
+    }
+}
+
 /// aarch64 block descriptors carry the same attribute fields as pages.
 #[cfg(target_arch = "aarch64")]
 fn user_huge_leaf_flags(
@@ -10888,7 +10905,7 @@ impl AddressSpace {
             unsafe {
                 map_4kb_scatter_range(self.root, base, slots, |index, phys| {
                     let cow_count = cow_counts.as_ref().map_or(0, |counts| counts[index]);
-                    first_leaf_flags(
+                    leaf_flags_in_run(
                         region.perms,
                         user_page_writable_at_count(region.perms, phys, cow_count),
                         phys,
@@ -11125,9 +11142,11 @@ impl AddressSpace {
     /// The complete rounded range is sampled under the huge -> regular region
     /// locks, so a racing VMA operation cannot mix metadata generations.
     /// Hardware huge leaves are resident for every base-page equivalent.
-    /// Ordinary non-PROT_NONE VMAs consult the actual leaf as well as backing
+    /// Shared non-PROT_NONE VMAs consult the actual leaf as well as backing
     /// metadata so a retained MREMAP_DONTUNMAP source reports nonresident until
-    /// its shared backing faults back in. A page that is swapped out is resident if
+    /// its shared backing faults back in. A private page needs no leaf to be resident: a
+    /// fork leaves the child none, where Linux copies the entry
+    /// (`copy_present_ptes`). A page that is swapped out is resident if
     /// the swap cache has it (`mincore_swap`). Any unmapped page rejects the whole
     /// request without exposing a partial vector.
     pub fn residency_range(&self, base: VirtAddr, len: u64) -> Result<Vec<u8>, AddressSpaceError> {
@@ -11171,7 +11190,10 @@ impl AddressSpace {
                 let va = VirtAddr::new(rb + index as u64 * 4096);
                 let resident = if phys.raw() == 0 {
                     self.is_in_swap_cache(&regular, va)
-                } else if self.root.as_u64() == 0 || region.perms.prot_only().0 == 0 {
+                } else if self.root.as_u64() == 0
+                    || region.perms.prot_only().0 == 0
+                    || !region.perms.contains(RegionPerms::SHARED)
+                {
                     // Metadata-only construction and NARF's PROT_NONE
                     // representation have no leaf to consult.
                     true
@@ -15047,7 +15069,7 @@ impl AddressSpace {
                                 user_page_writable_at_count(r.perms, p, cow_count)
                             };
                             let given_up = (given_up >> i) & 1 != 0;
-                            first_leaf_flags(r.perms, writable, p, given_up)
+                            leaf_flags_in_run(r.perms, writable, p, given_up)
                         },
                         |i| cleared |= 1 << i,
                         |i| installed |= 1 << i,
@@ -15828,7 +15850,7 @@ impl AddressSpace {
                 let install = unsafe {
                     map_4kb_scatter_range(self.root, window_base, slice, |index, phys| {
                         let cow_count = cow_counts.as_ref().map_or(0, |counts| counts[index]);
-                        first_leaf_flags(
+                        leaf_flags_in_run(
                             r.perms,
                             user_page_writable_at_count(r.perms, phys, cow_count),
                             phys,
