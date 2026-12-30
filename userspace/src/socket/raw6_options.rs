@@ -152,7 +152,9 @@ impl SocketFile {
             proto: self.protocol as u8,
             ..Default::default()
         };
-        match send_whole(ns, packet, &to, out.as_deref(), &flow) {
+        let loops = options.ext.ipv6_mc_loop;
+        let recverr = options.ipv6_recverr;
+        match send_whole(ns, packet, &to, out.as_deref(), &flow, loops) {
             Ok(()) => {
                 if ipc.way.confirm {
                     let _ = self.confirm6(ipc.way, &to, oif, &flow);
@@ -166,6 +168,8 @@ impl SocketFile {
                 SocketOpResult::Err(SockError::from_stack(errno))
             }
             Err(SendError::NotPermitted) => SocketOpResult::Err(SockError::PermDenied),
+            Err(SendError::NoRoom) if recverr => SocketOpResult::Err(SockError::NoBufs),
+            Err(SendError::NoRoom) => SocketOpResult::Ok(packet.len() as u64),
         }
     }
 }
