@@ -2547,12 +2547,9 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 if narf_time::monotonic_ns() >= deadline_ns {
                     return Ok(false);
                 }
-                // The interrupt worker notifies on completion; a lost IRQ
-                // must not sleep out the whole ticket deadline, so cap
-                // each park at one watchdog interval.
-                let cap =
-                    deadline_ns.min(narf_time::monotonic_ns().saturating_add(SAMPLE_MAX_AGE_NS));
-                crate::amdgpu_fence_navi22::wait_change(observed, cap).await;
+                // Active ticket waits sample the ring on a missed IRQ.
+                // The longer cache lifetime still applies to idle queries.
+                crate::amdgpu_navi22_cs::wait_for_progress(observed, deadline_ns).await;
             }
         })
     }

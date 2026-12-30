@@ -344,7 +344,43 @@ struct Registered {
     vcn0_harvested: bool,
 }
 static MEDIA: SharedRegistryLock<Option<Registered>> = SharedRegistryLock::new(None);
-static SESSIONS: SharedRegistryLock<Sessions> = SharedRegistryLock::new(Sessions::new());
+// One decode ring. Keep its proposed state private until submission
+// succeeds. Close edits both views, reset discards the proposal, and a
+// cancelled job cannot publish over a newer generation.
+struct SessionTable {
+    active: Sessions,
+    pending: Option<Sessions>,
+    generation: u64,
+}
+static SESSIONS: SharedRegistryLock<SessionTable> = SharedRegistryLock::new(SessionTable {
+    active: Sessions::new(),
+    pending: None,
+    generation: 0,
+});
+impl SessionTable {
+    fn reset(&mut self) {
+        self.active = Sessions::new();
+        self.pending = None;
+    }
+}
+struct Claim(u64);
+impl Claim {
+    fn finish(&self, commit: bool) {
+        let mut table = SESSIONS.lock();
+        if table.generation == self.0 {
+            if let Some(next) = table.pending.take() {
+                if commit {
+                    table.active = next;
+                }
+            }
+        }
+    }
+}
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.finish(false);
+    }
+}
 
 /// The `amdgpu_navi22_cs` ring id of a media IP, when its ring takes jobs.
 pub fn ring_id(ip_type: u32, ip_instance: u32, ring: u32) -> Option<usize> {
@@ -396,9 +432,9 @@ pub(crate) fn register_rings(
     let kept = {
         let mut sessions = SESSIONS.lock();
         if !sessions_kept {
-            *sessions = Sessions::new();
+            sessions.reset();
         }
-        sessions.count()
+        sessions.active.count()
     };
     // Every client ring is instance 0's, so VCN0 is never harvested here;
     // `vcn_v3_0_limit_sched`'s refusal stays in `check_dec_msg`.
@@ -417,18 +453,23 @@ pub(crate) fn register_rings(
 /// Withdraw the media rings (recovery or shutdown).
 pub fn unregister() {
     suspend();
-    *SESSIONS.lock() = Sessions::new();
+    SESSIONS.lock().reset();
 }
 /// Withdraw the media rings before S3, keeping the session table for a
 /// resume that restores the firmware context (`register_rings`).
 pub(crate) fn suspend() {
     *MEDIA.lock() = None;
+    SESSIONS.lock().pending = None;
     crate::amdgpu_info::publish_navi22_media_rings(0);
 }
 /// An address space closed: its sessions go with it.
 pub fn forget_owner(owner: u64) {
     if owner != 0 {
-        SESSIONS.lock().forget(owner);
+        let mut table = SESSIONS.lock();
+        table.active.forget(owner);
+        if let Some(pending) = table.pending.as_mut() {
+            pending.forget(owner);
+        }
     }
 }
 
@@ -493,15 +534,16 @@ fn dec_messages(
     Ok(messages)
 }
 
-/// Apply `messages` of `owner` to the session table all or nothing; the
-/// returned table is what to restore if the job never reaches the ring.
-fn claim_sessions(messages: &[Message], owner: u64) -> Result<Option<Sessions>, FsError> {
+/// Validate the complete batch before publishing any changes.
+fn claim_sessions(messages: &[Message], owner: u64) -> Result<Option<Claim>, FsError> {
     if messages.is_empty() {
         return Ok(None);
     }
     let mut table = SESSIONS.lock();
-    let before = *table;
-    let mut next = before;
+    if table.pending.is_some() {
+        return Err(FsError::Busy);
+    }
+    let mut next = table.active;
     for &m in messages {
         next.apply(m, owner).map_err(|e| match e {
             SessionError::Invalid => FsError::InvalidData,
@@ -509,8 +551,9 @@ fn claim_sessions(messages: &[Message], owner: u64) -> Result<Option<Sessions>, 
             SessionError::Unknown => FsError::NotFound,
         })?;
     }
-    *table = next;
-    Ok(Some(before))
+    table.generation = table.generation.wrapping_add(1);
+    table.pending = Some(next);
+    Ok(Some(Claim(table.generation)))
 }
 
 /// Queue a validated `AMDGPU_CS` job on the media ring `request.ring`
@@ -562,14 +605,16 @@ pub async fn submit(
         }
         MediaRing::Enc(_) => {}
     }
-    let restore = claim_sessions(&messages, vm.owner())?;
-    let result = queue(ring, request, epoch, progress, &ibs, &copies).await;
-    if result.is_err() {
-        if let Some(before) = restore {
-            *SESSIONS.lock() = before;
-        }
-    }
-    result
+    queue(
+        ring,
+        request,
+        epoch,
+        progress,
+        &ibs,
+        &copies,
+        (&messages, vm.owner()),
+    )
+    .await
 }
 
 async fn queue(
@@ -579,6 +624,7 @@ async fn queue(
     progress: &(dyn Fn() -> Option<[u32; RING_IDS]> + Sync),
     ibs: &[Ib],
     copies: &[Vec<u32>],
+    sessions: (&[Message], u64),
 ) -> Result<u32, FsError> {
     use crate::amdgpu_navi22_boot::Error as Boot;
     use crate::amdgpu_navi22_cs::{job_done, vm_ref};
@@ -604,11 +650,18 @@ async fn queue(
                 // unfinished job; wait without the owner.
                 None => None,
                 Some(grant) => {
+                    // Stage only after admission, with the media owner
+                    // held through publication. No claim crosses a wait
+                    // for a VMID or a busy ring's previous ticket.
+                    let claim = claim_sessions(sessions.0, sessions.1)?;
                     match boot
                         .submit_media(ring, vm_ref(&request, grant), ibs, copies)
                         .await
                     {
                         Ok(seq) => {
+                            if let Some(claim) = claim {
+                                claim.finish(true);
+                            }
                             if let Some(m) = MEDIA.lock().as_mut() {
                                 m.vmids.commit(request, grant, ticket(seq));
                             }
@@ -640,7 +693,7 @@ async fn queue(
             if narf_time::monotonic_ns() >= deadline {
                 return Err(FsError::Busy);
             }
-            crate::amdgpu_fence_navi22::wait_change(observed, deadline).await;
+            crate::amdgpu_navi22_cs::wait_for_progress(observed, deadline).await;
             if wait_for.is_none() {
                 break;
             }

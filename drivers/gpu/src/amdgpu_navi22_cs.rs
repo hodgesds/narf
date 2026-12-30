@@ -376,7 +376,7 @@ pub struct Submitter {
 }
 
 /// The writeback remains authoritative even when the fence IRQ is delayed.
-async fn wait_for_progress(observed: u64, deadline: u64) {
+pub(crate) async fn wait_for_progress(observed: u64, deadline: u64) {
     let next_poll = narf_time::monotonic_ns().saturating_add(POLL_CAP_NS);
     crate::amdgpu_fence_navi22::wait_change(observed, deadline.min(next_poll)).await;
 }
@@ -524,36 +524,15 @@ impl Submitter {
             wait_for_progress(observed, deadline_ns).await;
         }
     }
-    /// Linux `amdgpu_gfx_profile_ring_begin_use` on the GFX ring: the
-    /// first submission of a busy period takes the FULLSCREEN_3D profile
-    /// reference (`SetWorkloadMask` of DEFAULT|3D) and spawns the idle watch;
-    /// later submissions only bump the generation. A failed send rolls
-    /// the period back so the next submission retries; the submission
-    /// itself is never failed by a hint. Runs before admission, holding
-    /// no lock, so the mailbox transaction can never stall the submit
-    /// path's owners.
-    async fn begin_gfx_workload(&self) {
+    /// Queue the advisory FULLSCREEN_3D hint once per busy period. A
+    /// slow mailbox must not hold the first GFX job behind its timeout.
+    fn begin_gfx_workload(&self) {
         use crate::amdgpu_workload_profile::BeginUse;
-        if self.workload.lock().begin_use(narf_time::monotonic_ns()) != BeginUse::SendAndWatch {
-            return;
-        }
-        match switch_gfx_profile(true).await {
-            Ok(()) => {
-                // DRIVER_2: as gfx11's idle watch — sleep, workload
-                // scalars, SMU profile switch; no client state.
-                narf_scheduler::spawn_in_domain(
-                    workload_idle_watch(self.epoch),
-                    narf_lib::id::DomainId::DRIVER_2,
-                );
-            }
-            Err(error) => {
-                use core::fmt::Write;
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "amdgpu: navi22 workload mask set: {error:?}"
-                );
-                self.workload.lock().abort_begin_use();
-            }
+        if self.workload.lock().begin_use(narf_time::monotonic_ns()) == BeginUse::SendAndWatch {
+            narf_scheduler::spawn_in_domain(
+                workload_watch(self.epoch),
+                narf_lib::id::DomainId::DRIVER_2,
+            );
         }
     }
     /// Keep the profile for an outstanding GFX job, including a queued dependency.
@@ -919,7 +898,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 // submission of a busy period sends the FULLSCREEN_3D
                 // workload mask and spawns the idle watch. Compute, SDMA
                 // and media submissions never touch the profile.
-                self.begin_gfx_workload().await;
+                self.begin_gfx_workload();
             }
             if vm.geometry() != crate::amdgpu_vm::Geometry::GMC11 {
                 return Err(FsError::InvalidData);
@@ -1185,8 +1164,15 @@ pub(crate) async fn reset_queue(
 /// installed Navi22 SMU. `Invalid` when no SMU is installed — Raphael's
 /// graphics coordinator shares this submitter and has no SMU 11.0.7
 /// mailbox — so the caller treats it as a skipped send, not a device error.
-async fn switch_gfx_profile(enable: bool) -> Result<(), crate::amdgpu_smu_navi22::Error> {
+async fn switch_gfx_profile(
+    epoch: u64,
+    enable: bool,
+) -> Result<(), crate::amdgpu_smu_navi22::Error> {
     let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    // Recovery can replace the engine while this task waits for SMU.
+    if current(epoch).is_none() {
+        return Err(crate::amdgpu_smu_navi22::Error::Invalid);
+    }
     let smu = slot
         .as_mut()
         .ok_or(crate::amdgpu_smu_navi22::Error::Invalid)?;
@@ -1195,6 +1181,32 @@ async fn switch_gfx_profile(enable: bool) -> Result<(), crate::amdgpu_smu_navi22
         enable,
     )
     .await
+}
+
+async fn workload_watch(epoch: u64) {
+    match switch_gfx_profile(epoch, true).await {
+        Ok(()) => workload_idle_watch(epoch).await,
+        Err(error) => {
+            use core::fmt::Write;
+            if current(epoch).is_none() {
+                return;
+            }
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi22 workload mask set failed {error:?}"
+            );
+            // A failed command undoes its PMFW reference. Coalesce
+            // repeated submissions through the normal idle interval.
+            narf_time::SleepUntil::new(
+                narf_time::Deadline::after_ns(crate::amdgpu_workload_profile::IDLE_TIMEOUT_NS)
+                    .as_instant(),
+            )
+            .await;
+            if let Some(submitter) = current(epoch) {
+                submitter.workload.lock().abort_begin_use();
+            }
+        }
+    }
 }
 
 /// Linux `amdgpu_gfx_profile_idle_work_handler`: after
@@ -1229,7 +1241,7 @@ async fn workload_idle_watch(epoch: u64) {
             ClearStep::Send(generation) => generation,
         };
         drop(submitter);
-        match switch_gfx_profile(false).await {
+        match switch_gfx_profile(epoch, false).await {
             Ok(()) => {
                 let Some(submitter) = current(epoch) else {
                     return;
@@ -1241,7 +1253,7 @@ async fn workload_idle_watch(epoch: u64) {
                         drop(submitter);
                         // A submission raced the clear: re-set the mask,
                         // then keep watching for the next idle second.
-                        if switch_gfx_profile(true).await.is_err() {
+                        if switch_gfx_profile(epoch, true).await.is_err() {
                             // PMFW kept the clear but never got the mask
                             // back; roll the period back so the next
                             // submission re-sends it, and stop watching.

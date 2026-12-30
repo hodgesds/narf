@@ -136,6 +136,7 @@ fn engine() -> Engine<Fake> {
         },
         prev_p_state: true,
         requested: None,
+        late_display_off: false,
         memory_dpm: false,
         io: Fake {
             response: 1,
