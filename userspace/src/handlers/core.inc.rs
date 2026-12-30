@@ -4094,10 +4094,10 @@ fn may_reopen(
             return Err(EROFS);
         }
     }
+    if device && mnt & narf_filesystem::mnt_flags::NODEV != 0 {
+        return Err(EACCES);
+    }
     if device {
-        if mnt & narf_filesystem::mnt_flags::NODEV != 0 {
-            return Err(EACCES);
-        }
         #[cfg(feature = "cgroup")]
         {
             let dev_type = if kind == FileType::Block {

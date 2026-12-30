@@ -55,6 +55,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use narf_lib::sync::SharedRegistryLock;
+#[cfg(feature = "kernel-test")]
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
