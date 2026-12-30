@@ -300,7 +300,7 @@ fn dcn401_dp_phy_preflight_rejects_invalid_paths_and_active_consumers_without_wr
     );
     assert!(f.commands.is_empty());
     assert!(e.io.inner.writes.is_empty());
-    let mut busy = e.layout.idle.to_vec();
+    let mut busy = e.layout.idle().to_vec();
     busy.extend([
         (dio(2, 0x20bc), 0x100),
         (dio(2, 0x2134), 1),

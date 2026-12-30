@@ -545,10 +545,10 @@ pub(crate) fn reclaim_in_place(what: InPlaceFor, reclaim: &mut dyn FnMut()) {
 /// others cannot be reached.
 ///
 /// A page fault begins with interrupts off, and Linux turns them on for the rest
-/// of it too: other CPUs wait for this one to invalidate its translations. On aarch64
-/// the hardware does that, and `f` does not swap, so there they stay as they are.
+/// of it too: on x86_64 other CPUs wait for this one to invalidate its translations, and
+/// on both the swap device needs its interrupts.
 fn as_the_kernel<R>(f: impl FnOnce() -> R) -> R {
-    let masked = cfg!(target_arch = "x86_64") && !narf_arch::interrupts_enabled();
+    let masked = !narf_arch::interrupts_enabled();
     if masked {
         // SAFETY: as [`park_until_reclaim`], which lets interrupts in on this CPU while
         // the task is switched out: the trap frame is on the task's own stack, and no
@@ -957,7 +957,6 @@ mod tests {
 
     /// With the value 4 of `vm.zone_reclaim_mode` a page fault has room made first for the
     /// page it is for, whether a program or a system call made the access.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_reclaim_makes_room_for_any_fault() -> TestResult {
         use core::sync::atomic::AtomicU64;
         use narf_memory::reclaim::{set_make_room_hook, set_zone_reclaim_mode, zone_reclaim_mode};
@@ -997,7 +996,6 @@ mod tests {
         }
         TestResult::Pass
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("frame/reclaim_wait", smoke_reclaim_makes_room_for_any_fault);
 
     /// A refused task reclaims itself first and tries again at once if that freed

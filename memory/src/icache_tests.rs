@@ -201,6 +201,32 @@ fn smoke_startup_writes_are_synced() -> TestResult {
 }
 kernel_test_in!("memory/icache", smoke_startup_writes_are_synced);
 
+/// Code that was in swap comes back in a new frame, which is known before the page can be
+/// run again.
+fn smoke_code_from_swap_is_synced() -> TestResult {
+    if crate::swap_stats().resident != 0 {
+        return TestResult::Skip("another swap lifecycle is active");
+    }
+    let Some((text, _)) = space_with(TEXT) else {
+        return TestResult::Skip("no address space");
+    };
+    crate::install_swap_backend(crate::ZramBackend::new());
+    let at = VirtAddr::new(BASE);
+    // SAFETY: the test owns the space, which has the page alone.
+    if unsafe { text.swap_out_private_batch(at, 1) } != Ok(1) || mapped(&text).is_some() {
+        return TestResult::Fail("a page of code was not swapped out");
+    }
+    // SAFETY: as above; this is what the fault does.
+    if unsafe { text.demand_alloc_page(at) }.is_err() {
+        return TestResult::Fail("a page of code did not come back");
+    }
+    if !runs_synced(&text) {
+        return TestResult::Fail("code came back from swap and is not known");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/icache", smoke_code_from_swap_is_synced);
+
 /// All of a huge page is known when it can be run. In the pool it is not.
 fn smoke_huge_code_is_synced_until_it_is_freed() -> TestResult {
     use crate::hugepage::{alloc_hugepage_2m, HugeSize, HUGEPAGE_2M_BYTES};

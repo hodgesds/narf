@@ -152,7 +152,8 @@ pub fn deliver_header(index: usize, header: &[u8], sof: u16, ns: u64) {
             return;
         }
         let meta = video.meta_node.as_ref();
-        meta.is_some_and(|meta| take_header(&mut meta.lock(), header, sof, ns))
+        // The video node comes first, as in `VideoDevice::deliver`.
+        meta.is_some_and(|meta| take_header(&mut meta.lock_nested(1), header, sof, ns))
     };
     if kept && crate::trace::is_on(crate::trace::Flag::Frame) {
         tell_header(header, sof, ns);

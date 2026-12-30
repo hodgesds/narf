@@ -51,8 +51,8 @@ pub(crate) fn migrate_registry_shared_page(
 
 /// Give the registry's page `old` the fresh frame `new`, in every one of
 /// `spaces`, and free `old`. `Pinned` (`-EBUSY`) when someone else has the page
-/// too: a mapping in an address space outside `spaces`, which a fork's child
-/// is until its task exists, or a pin. `new` is freed on failure.
+/// too: a mapping in an address space outside `spaces`, a fault that is about
+/// to map it, or a pin. `new` is freed on failure.
 ///
 /// The caller holds [`narf_memory::with_shared_mapping_transaction`], under
 /// which every mapping reference changes.
@@ -64,6 +64,10 @@ pub(crate) fn move_registry_frame(
 ) -> Result<(), narf_memory::AddressSpaceError> {
     let old_phys = narf_memory::PhysAddr::new(old);
     let new_phys = new.start_address();
+    if !(vtable.begin_move)(old) {
+        narf_memory::free_frame(new);
+        return Err(narf_memory::AddressSpaceError::Pinned);
+    }
     // SAFETY: the caller's transaction covers the reference count and the
     // hand-over below, the registry owns `old`, `new` is this call's own fresh
     // frame, and the snapshot's references keep the roots live.
@@ -76,6 +80,7 @@ pub(crate) fn move_registry_frame(
         )
     };
     if let Err(error) = moved {
+        (vtable.end_move)(old);
         narf_memory::free_frame(new);
         return Err(error);
     }

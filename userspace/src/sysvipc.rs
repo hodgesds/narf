@@ -555,13 +555,10 @@ pub struct IpcLimits {
     pub msgmnb: usize,
     /// `msg_ctlmni` — max message queues.
     pub msgmni: usize,
-    /// `shm_ctlmax` — max bytes in one segment. `None` is "whatever the
-    /// shmem backing can hold", which is the bound NARF enforced before the
-    /// knob existed and the only one it can promise.
-    pub shmmax: Option<u64>,
-    /// `shm_ctlall` — max total shared pages. `None` derives Linux's
-    /// `shmmni * shmmax / PAGE_SIZE`.
-    pub shmall: Option<u64>,
+    /// `shm_ctlmax` — max bytes in one segment.
+    pub shmmax: u64,
+    /// `shm_ctlall` — max total shared pages.
+    pub shmall: u64,
     /// `shm_ctlmni` — max segments.
     pub shmmni: usize,
     /// `shm_rmid_forced`.
@@ -581,14 +578,19 @@ impl Default for IpcLimits {
             msgmax: MSG_MAX_BYTES,
             msgmnb: MSG_DEFAULT_QUEUE_BYTES,
             msgmni: MSG_MAX_QUEUES,
-            shmmax: None,
-            shmall: None,
+            shmmax: SHMMAX,
+            shmall: SHMALL,
             shmmni: SHMMNI,
             shm_rmid_forced: false,
             mq: narf_filesystem::mqueuefs::MqueueLimits::default(),
         }
     }
 }
+
+/// `shm_ctlmax`'s and `shm_ctlall`'s defaults (`include/uapi/linux/shm.h`): as large as
+/// leaves room for a program that adds something to them.
+pub const SHMMAX: u64 = u64::MAX - (1 << 24);
+pub const SHMALL: u64 = SHMMAX;
 
 /// `shm_ctlmni`'s default (`ipc/shm.c`: `SHMMNI`).
 pub const SHMMNI: usize = 4096;
@@ -677,8 +679,8 @@ pub fn sysctl_read(key: IpcSysctl) -> alloc::string::String {
         IpcSysctl::Msgmax => alloc::format!("{}\n", l.msgmax),
         IpcSysctl::Msgmnb => alloc::format!("{}\n", l.msgmnb),
         IpcSysctl::Msgmni => alloc::format!("{}\n", l.msgmni),
-        IpcSysctl::Shmmax => alloc::format!("{}\n", effective_shmmax(&l)),
-        IpcSysctl::Shmall => alloc::format!("{}\n", effective_shmall(&l)),
+        IpcSysctl::Shmmax => alloc::format!("{}\n", l.shmmax),
+        IpcSysctl::Shmall => alloc::format!("{}\n", l.shmall),
         IpcSysctl::Shmmni => alloc::format!("{}\n", l.shmmni),
         IpcSysctl::ShmRmidForced => u8::from(l.shm_rmid_forced).to_string() + "\n",
         IpcSysctl::MqQueuesMax => alloc::format!("{}\n", l.mq.queues_max),
@@ -740,11 +742,11 @@ pub fn sysctl_write(key: IpcSysctl, value: &str) -> Result<(), i64> {
         }
         IpcSysctl::Shmmax => {
             let v = one(&fields)?;
-            with_limits_mut(ns, |l| l.shmmax = Some(v));
+            with_limits_mut(ns, |l| l.shmmax = v);
         }
         IpcSysctl::Shmall => {
             let v = one(&fields)?;
-            with_limits_mut(ns, |l| l.shmall = Some(v));
+            with_limits_mut(ns, |l| l.shmall = v);
         }
         IpcSysctl::Shmmni => {
             let v = usize::try_from(one(&fields)?).map_err(|_| EINVAL)?;
@@ -815,21 +817,6 @@ fn parse_sysctl_u64(text: &str) -> Result<u64, i64> {
         return Err(EINVAL);
     }
     text.parse::<u64>().map_err(|_| EINVAL)
-}
-
-/// `shm_ctlmax`: the tuned value, or the largest segment the shmem backing
-/// can hold.
-pub fn effective_shmmax(limits: &IpcLimits) -> u64 {
-    limits
-        .shmmax
-        .unwrap_or_else(crate::handlers::shm_backing_max_len)
-}
-
-/// `shm_ctlall`: the tuned value, or Linux's `shmmni * shmmax / PAGE_SIZE`.
-pub fn effective_shmall(limits: &IpcLimits) -> u64 {
-    limits
-        .shmall
-        .unwrap_or_else(|| (limits.shmmni as u64).saturating_mul(effective_shmmax(limits) / 4096))
 }
 
 fn with_sem_state<R>(f: impl FnOnce(&mut SemState) -> R) -> R {

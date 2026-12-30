@@ -204,7 +204,7 @@ fn dcn401_hubp_power_requires_fresh_disconnected_stopped_tree() -> TestResult {
             }
         }
     }
-    for (at, mask) in engine().layout.idle {
+    for (at, mask) in engine().layout.idle() {
         let mut e = ready(0xf);
         e.io.inner.regs.insert(at, mask);
         assert_eq!(run(e.set_hubp_power(0, true)), Err(Error::Busy));

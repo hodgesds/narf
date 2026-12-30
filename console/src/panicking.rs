@@ -144,6 +144,15 @@ fn write_panic_report(w: &mut ReportWriter, info: &PanicInfo<'_>) -> fmt::Result
     Ok(())
 }
 
+/// Whether a frame at `next` belongs to the stack of the one at `rbp`. A chain
+/// leads from the CPU's stack for received frames to the one of the task that
+/// sent them, which can lie below it.
+#[cfg(target_arch = "x86_64")]
+fn same_stack(rbp: u64, next: u64) -> bool {
+    let next = narf_memory::kstack::stack_containing(next);
+    next.is_none() || next == narf_memory::kstack::stack_containing(rbp)
+}
+
 /// Best-effort RBP-chain walk. The kernel is built with frame pointers;
 /// each frame is `[saved_rbp, return_addr]`. Stops at null / unaligned /
 /// outside the kernel half, to avoid a fault during panic.
@@ -158,7 +167,7 @@ fn write_backtrace(w: &mut ReportWriter) -> fmt::Result {
         core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, preserves_flags));
     }
     writeln!(w, "    rbp={rbp:#x} rsp={rsp:#x}")?;
-    for depth in 0..16 {
+    for depth in 0..32 {
         // Require a kernel HIGH-HALF rbp before dereferencing it.
         //
         // This also accepted low-half values, for "pre-Wave-2 stack swap"
@@ -185,7 +194,7 @@ fn write_backtrace(w: &mut ReportWriter) -> fmt::Result {
             (frame.read_volatile(), frame.add(1).read_volatile())
         };
         writeln!(w, "    #{depth} {ret_addr:#018x}")?;
-        if next_rbp <= rbp {
+        if next_rbp <= rbp && same_stack(rbp, next_rbp) {
             // Walk only goes deeper; loop detection.
             break;
         }

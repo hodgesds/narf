@@ -311,6 +311,10 @@ impl Layout {
             chip,
         })
     }
+    /// The same registers for an owner that was built with `pool`.
+    pub(crate) fn on_pool(self, pool: crate::amdgpu_rdna4::PipePool) -> Self {
+        Self { pool, ..self }
+    }
     pub(crate) fn hpo_link_clock(self) -> u64 {
         self.dccg + 0x66 * 4
     }

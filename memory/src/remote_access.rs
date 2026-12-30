@@ -65,11 +65,12 @@ enum PageStep {
 /// `VM_PFNMAP`): its frames need not be allocator RAM, so nothing but the
 /// mapping itself says how they may be read. Every mapping of a device's or
 /// kernel object's own frames is made `SHARED | LOCK_EXEMPT`, and declares
-/// `PINNABLE_RAM` when they are ordinary RAM.
+/// `PINNABLE_RAM` or `BPF_RAM` when they are ordinary RAM.
 pub(super) fn is_pfn_mapping(perms: RegionPerms) -> bool {
     perms.contains(RegionPerms::SHARED)
         && perms.contains(RegionPerms::LOCK_EXEMPT)
         && !perms.contains(RegionPerms::PINNABLE_RAM)
+        && !perms.contains(RegionPerms::BPF_RAM)
 }
 
 /// `mm/gup.c::check_vma_flags` for a NARF region.
@@ -125,6 +126,35 @@ fn write_needs_private_copy(perms: RegionPerms, phys: PhysAddr) -> bool {
 /// owner's back the bytes would never reach the file.
 fn write_needs_notify(perms: RegionPerms, phys: PhysAddr) -> bool {
     is_external_shared(perms) && !user_page_writable(perms, phys)
+}
+
+/// Run `f`, which goes through the kernel's own alias of a frame that a region with
+/// `perms` maps, with the right to do so. A page of [`RegionPerms::BPF_RAM`] has the
+/// protection key of the BPF domain there, and the rights of the kernel outside that
+/// domain do not include it. All other rights stay as they are, since the bytes go to or
+/// come from memory of the caller. The caller holds the lock of the regions, so that `f`
+/// stays on this CPU. For any context: it takes no lock.
+///
+/// On aarch64 there is nothing to open: the tags of the domain are checked only within it.
+pub(super) fn with_alias_rights<R>(perms: RegionPerms, f: impl FnOnce() -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::pks;
+        if perms.contains(RegionPerms::BPF_RAM) && pks::is_active() {
+            let key = narf_lib::id::DomainId::BPF.raw();
+            // SAFETY: protection keys are on; `restore` below puts back what was there.
+            let saved = unsafe { pks::save() };
+            // SAFETY: as above, and the key of a domain is one of the 16.
+            unsafe { pks::set_rights(key, pks::DomainRights::ALLOW_ALL) };
+            let result = f();
+            // SAFETY: as above, on the same CPU.
+            unsafe { pks::restore(saved) };
+            return result;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = perms;
+    f()
 }
 
 impl AddressSpace {
@@ -232,15 +262,17 @@ impl AddressSpace {
         if phys.raw() == 0 || !crate::frame::is_system_ram(phys) {
             return false;
         }
-        // SAFETY: the bytes lie within one RAM frame, which the region lock
-        // keeps, read through the direct map; `buf` is the caller's own.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                PhysAddr::new(phys.raw() + in_page).kernel_ptr::<u8>(),
-                buf.as_mut_ptr(),
-                buf.len(),
-            );
-        }
+        with_alias_rights(region.perms, || {
+            // SAFETY: the bytes lie within one RAM frame, which the region lock
+            // keeps, read through the direct map; `buf` is the caller's own.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    PhysAddr::new(phys.raw() + in_page).kernel_ptr::<u8>(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                );
+            }
+        });
         true
     }
 
@@ -294,22 +326,24 @@ impl AddressSpace {
                         // frame stays allocated while this lock is held.
                         if access.write {
                             regions.refuse_swap_out(page);
-                            #[cfg(target_arch = "x86_64")]
-                            if self.tracks_soft_dirty() {
+                            // As for a pin: the store ends an MADV_FREE mark.
+                            if self.root.raw() != 0
+                                && (!perms.contains(RegionPerms::SHARED)
+                                    || self.tracks_soft_dirty())
+                            {
                                 // SAFETY: the region lock keeps this live
                                 // root's leaf tables in place.
                                 unsafe {
-                                    crate::x86_64::paging::lazyfree_cancel_4kb(
-                                        self.root,
-                                        VirtAddr::new(page),
-                                    )
+                                    crate::leaf::lazyfree_cancel_4kb(self.root, VirtAddr::new(page))
                                 };
                             }
                         }
-                        op(
-                            perms,
-                            PhysAddr::new(phys.raw() + in_page).kernel_mut_ptr::<u8>(),
-                        );
+                        with_alias_rights(perms, || {
+                            op(
+                                perms,
+                                PhysAddr::new(phys.raw() + in_page).kernel_mut_ptr::<u8>(),
+                            );
+                        });
                         PageStep::Done
                     }
                 } else {

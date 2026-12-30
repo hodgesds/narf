@@ -277,7 +277,7 @@ impl<I: Io> Engine<I> {
             fe(0x2095),
             fe(0x209b),
         ];
-        for (reg, mask) in l.idle {
+        for (reg, mask) in l.idle() {
             if owned.contains(&reg)
                 || timing && (reg == l.otg(pipe, CONTROL) || reg == l.otg(pipe, CLOCK))
                 || self.sibling_register(reg)

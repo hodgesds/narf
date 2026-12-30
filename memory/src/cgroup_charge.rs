@@ -313,6 +313,13 @@ pub(crate) fn page_stat(id: MemcgId, node: usize, kind: MemcgPageKind, delta: i6
 /// `AnonPages + Cached`; 0 without memory cgroups.
 static USER_CHARGED_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// For a test that gives a page a cgroup of its own: `bytes` count as charged there, as
+/// they are taken off when the page is freed.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __add_user_bytes_for_test(bytes: u64) {
+    USER_CHARGED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
 /// Bytes of user memory charged to memory cgroups right now.
 pub fn user_charged_bytes() -> u64 {
     USER_CHARGED_BYTES.load(Ordering::Relaxed)

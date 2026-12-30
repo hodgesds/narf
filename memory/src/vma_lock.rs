@@ -50,7 +50,6 @@ pub fn install_vma_wait_hook(hook: VmaWaitHook) {
 pub(crate) const NO_TASK_SPINS: u32 = 1 << 14;
 
 /// Attempts after which a waiting fault counts as starved.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const STARVED_AFTER: u32 = 32;
 /// Attempts a quiescer gives way to starved faults for. By then the hook has
 /// both sleeping, and a starved fault looks several times in between.
@@ -126,13 +125,11 @@ impl VmaLock {
         self.lock.try_lock().is_none()
     }
 
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     fn excludes_swap(&self) -> bool {
         self.quiescers.load(Ordering::SeqCst) != 0
     }
 
     /// Register a swap batch, or `None` while swap is quiesced.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(super) fn begin_swap_transition(&self) -> Option<SwapTransition<'_>> {
         if self.excludes_swap() {
             return None;
@@ -159,7 +156,6 @@ impl Drop for SwapQuiesced<'_> {
 }
 
 /// A fault that waits for a page in transit, or for a quiescer.
-#[cfg(target_arch = "x86_64")]
 #[derive(Debug)]
 pub(super) struct SwapWait<'a> {
     owner: &'a VmaLock,
@@ -168,7 +164,6 @@ pub(super) struct SwapWait<'a> {
     spins: u32,
 }
 
-#[cfg(target_arch = "x86_64")]
 impl<'a> SwapWait<'a> {
     pub(super) fn new(owner: &'a VmaLock) -> Self {
         Self {
@@ -199,7 +194,6 @@ impl<'a> SwapWait<'a> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 impl Drop for SwapWait<'_> {
     fn drop(&mut self) {
         if self.attempt == STARVED_AFTER {
@@ -254,7 +248,6 @@ mod tests {
                 return TestResult::Fail("a refused batch stayed registered");
             }
         }
-        #[cfg(target_arch = "x86_64")]
         {
             let mut wait = SwapWait::new(&vma);
             for _ in 0..STARVED_AFTER + 1 {

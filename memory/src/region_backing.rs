@@ -151,7 +151,6 @@ impl RegionBacking {
     }
 
     /// Where the anonymous page `index` belongs.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn anon_place(&self, index: usize) -> AnonPlace {
         AnonPlace {
             area: self.area.get(),

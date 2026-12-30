@@ -35,6 +35,7 @@ blake3::compress_subtree_wide # BLAKE3 subtree hashing; depth is the chunk tree 
 core::clone::Clone::clone # clone glue for a recursive type; depth is the value nesting depth
 core::ptr::drop_in_place<alloc::boxed::Box<narf_drivers_wireless_rtw::rtw88::ht::Request>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::collections::btree::map::BTreeMap<alloc::string::String,serde_json::value::Value>> # B-tree structure recursion; depth is tree height, O(log n) in entry count
+core::ptr::drop_in_place<alloc::collections::btree::map::IntoIter<alloc::string::String,serde_json::value::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::NameValue>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::NameValue,narf_memory::heap_backend::SharedAlloc>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
@@ -46,7 +47,6 @@ core::ptr::drop_in_place<alloc::vec::Vec<narf_modules::kabi_pci_firmware_abi::Va
 core::ptr::drop_in_place<alloc::vec::Vec<serde_json::value::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<core::option::Option<alloc::boxed::Box<narf_net::wireguard::allowedips::Node<16_usize>>>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<core::option::Option<alloc::boxed::Box<narf_net::wireguard::allowedips::Node<4_usize>>>> # drop glue for nested owned values; depth is the nesting depth of the contained type
-core::ptr::drop_in_place<narf_drivers_fs_btrfs::volume::BtrfsVolume<narf_block::registry::SyncBlock>::exclusive<core::result::Result<$LP$$RP$,narf_filesystem::FsError>,core::pin::Pin<alloc::boxed::Box<narf_drivers_fs_btrfs::write::grow_add_chunk<narf_block::registry::SyncBlock>::{{closure}}>>>::{{closure}}> # btrfs write async state machine re-poll; depth is the chunk/subvolume retry nesting
 core::ptr::drop_in_place<narf_aml::StoredNameValue> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<narf_aml::eval::objects::Object> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<narf_drivers_gpu::intel_gpu_gem::GemObject> # a VRAM object drops the system-memory objects that hold its backup; depth is two, as those have no backup
