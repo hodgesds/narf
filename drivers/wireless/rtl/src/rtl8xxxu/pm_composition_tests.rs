@@ -5,6 +5,7 @@
 //! Actual registration/OpenStopTarget/executor/native USB park and wake.
 //! Only physical EP0/bulk/AP replies and entropy are inert fixture inputs.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Clone, Default)]
 struct PmEnv {
@@ -25,7 +26,7 @@ impl Environment for PmEnv {
     }
 }
 type PmDevice = Device<Fake, ChannelLink, PmEnv>;
-static ACTIVE_PM: IrqSafeSpinLock<Option<Arc<PmDevice>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_PM: IrqSafeSpinLock<Option<TcbArc<PmDevice>>> = IrqSafeSpinLock::new(None);
 fn send_pm(bytes: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let device = ACTIVE_PM.lock().clone().ok_or(())?;
     device.enqueue(bytes, meta)
@@ -35,7 +36,7 @@ fn drain_pm() -> bool {
     device.is_some_and(|device| device.drain())
 }
 struct Harness {
-    device: Arc<PmDevice>,
+    device: TcbArc<PmDevice>,
     link: ChannelLink,
     control: Fake,
     source: Cap<FirmwareBlob, Read>,
@@ -86,7 +87,7 @@ impl Harness {
             .map_err(|_| "PM actual initial service")?;
         drive(service.park())?.map_err(|_| "PM actual initial cold park")?;
         let name = narf_net::iface::register("wlan%d", factory.mac, send_pm);
-        let device = Arc::new(Device::new(&name, service));
+        let device = TcbArc::new(Device::new(&name, service));
         let registration = narf_net::iface::lookup(&name).ok_or("PM original registration")?;
         device
             .bind_admin(registration)

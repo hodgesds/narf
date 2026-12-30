@@ -41,7 +41,7 @@ fn hook(
     let late = LATE_FENCE.lock().take();
     if let Some(object) = late {
         object.dma_buf().resv.add_fence(
-            Arc::new(Signalled),
+            narf_lib::tcb_arena::TcbArc::new(Signalled),
             narf_filesystem::dma_buf::DmaResvUsage::Bookkeep,
         );
     }

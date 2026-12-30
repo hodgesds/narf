@@ -41,6 +41,7 @@ mod live;
 
 pub use control::Control;
 use live::LiveDevice;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Linux registers device-mapper dynamically; NARF uses the first number of
 /// the dynamic block range, as an ordinary Linux boot gets.
@@ -71,10 +72,10 @@ pub const BOOT_ACTIVATION_COOKIE: u32 =
 // Serialize mutations across user copies and block/sysfs publication without
 // holding an IRQ-masking lock across allocation, callbacks, or backing I/O.
 static CONTROL: Mutex<()> = Mutex::new(());
-static DEVICES: IrqSafeSpinLock<TcbVec<Arc<Mapping>>> = IrqSafeSpinLock::new(TcbVec::new());
+static DEVICES: IrqSafeSpinLock<TcbVec<TcbArc<Mapping>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Every mapped device.
-fn mappings() -> Vec<Arc<Mapping>> {
+fn mappings() -> Vec<TcbArc<Mapping>> {
     narf_lib::sync::snapshot_pre_reserved(
         || DEVICES.lock(),
         |maps| maps.len(),
@@ -114,10 +115,10 @@ pub struct Geometry {
 struct Mapping {
     registry_name: &'static str,
     minor: u32,
-    live: Arc<LiveDevice>,
+    live: TcbArc<LiveDevice>,
     // Keeping the registry's guard makes held opens/mounts countable. The
     // live adapter has no reference back to Mapping, so this is not a cycle.
-    guarded: Arc<dyn BlockDeviceSync>,
+    guarded: TcbArc<dyn BlockDeviceSync>,
     metadata: IrqSafeSpinLock<Metadata>,
     /// Held over a suspension or resume (`md->suspend_lock`), whose waits
     /// must not hold up the other mappings: the I/O waited for may itself
@@ -129,7 +130,7 @@ struct Mapping {
 }
 impl Mapping {
     fn open_count(&self) -> u32 {
-        Arc::strong_count(&self.guarded)
+        TcbArc::strong_count(&self.guarded)
             .saturating_sub(2)
             .min(i32::MAX as usize) as u32
     }
@@ -152,7 +153,7 @@ pub struct MappingInfo {
     /// of the registration they were opened on.
     pub backings: Vec<(&'static str, narf_block::disk_policy::DevId)>,
 }
-fn mapping(registry_name: &str) -> Option<Arc<Mapping>> {
+fn mapping(registry_name: &str) -> Option<TcbArc<Mapping>> {
     DEVICES
         .lock()
         .iter()
@@ -237,9 +238,9 @@ fn publish(
     name: String,
     uuid: String,
     persistent: Option<u64>,
-    live: Arc<LiveDevice>,
-    register: impl FnOnce(&'static str, Arc<dyn BlockDeviceSync>) -> Result<(), FsError>,
-) -> Result<Arc<Mapping>, FsError> {
+    live: TcbArc<LiveDevice>,
+    register: impl FnOnce(&'static str, TcbArc<dyn BlockDeviceSync>) -> Result<(), FsError>,
+) -> Result<TcbArc<Mapping>, FsError> {
     let maps = mappings();
     if maps.iter().any(|m| {
         let md = m.metadata.lock();
@@ -272,7 +273,7 @@ fn publish(
     register(registry_name, live.clone())?;
     live.set_name(registry_name);
     let guarded = narf_block::find_block_device(registry_name).ok_or(FsError::NoDevice)?;
-    let map = narf_lib::sync::shared_arc(Mapping {
+    let map = TcbArc::new(Mapping {
         registry_name,
         minor,
         live,
@@ -294,11 +295,11 @@ fn publish(
 
 /// Remove `map` from the registry and the mapping list (DM_DEV_REMOVE once
 /// nothing holds it). I/O through a stale handle then fails.
-fn teardown(map: &Arc<Mapping>) {
+fn teardown(map: &TcbArc<Mapping>) {
     map.activation_cookie.store(0, Ordering::Release);
     map.live.remove();
     narf_block::registry::unregister_block_device(map.registry_name);
-    DEVICES.lock().retain(|m| !Arc::ptr_eq(m, map));
+    DEVICES.lock().retain(|m| !TcbArc::ptr_eq(m, map));
     let (inactive, name) = {
         let mut metadata = map.metadata.lock();
         (metadata.inactive.take(), metadata.name.clone())
@@ -416,7 +417,7 @@ pub fn take_activation_cookie(registry_name: &str) -> Option<u32> {
 
 /// The mapping [`activate_boot_root`] published (`dm-<minor>`, its registry
 /// entry), while it is listed.
-pub fn boot_root() -> Option<(&'static str, Arc<dyn BlockDeviceSync>)> {
+pub fn boot_root() -> Option<(&'static str, TcbArc<dyn BlockDeviceSync>)> {
     let name = (*BOOT_ROOT.lock())?;
     DEVICES
         .lock()
@@ -460,9 +461,9 @@ impl DirOps for MapperDir {
     fn ino(&self) -> u64 {
         crate::devfs::named_inode("mapper", 3)
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if name == "control" {
-            return Some(Arc::new(Control));
+            return Some(TcbArc::new(Control));
         }
         let registry = registry_name(name)?;
         Some(crate::devfs::symlink_file(name, format!("/dev/{registry}")))

@@ -35,6 +35,7 @@ use super::{
     kobject_remove_attr, pci_config_read, pci_host_name, pci_slot_name, Kobject,
 };
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The errno a PCI operation answers with.
 /// `CAP_SYS_ADMIN`.
@@ -137,7 +138,7 @@ fn config_byte(cfg_phys: narf_memory::PhysAddr, offset: usize) -> Option<u8> {
 }
 
 /// The function's own kobject (`/sys/devices/pci<seg>:<bus>/<BDF>`).
-pub(super) fn device_kobj(addr: PcieAddr) -> Option<Arc<Kobject>> {
+pub(super) fn device_kobj(addr: PcieAddr) -> Option<TcbArc<Kobject>> {
     get_root()
         .get_child("devices")?
         .get_child(&pci_host_name(addr))?
@@ -145,7 +146,7 @@ pub(super) fn device_kobj(addr: PcieAddr) -> Option<Arc<Kobject>> {
 }
 
 /// Publish every attribute of this file for `device` on `kobj`.
-pub(super) fn populate(kobj: &Arc<Kobject>, device: BusDevice) {
+pub(super) fn populate(kobj: &TcbArc<Kobject>, device: BusDevice) {
     let BusKind::Pcie { addr, cfg_phys } = device.kind else {
         return;
     };
@@ -162,7 +163,7 @@ pub(super) fn populate(kobj: &Arc<Kobject>, device: BusDevice) {
 }
 
 fn identity(
-    kobj: &Arc<Kobject>,
+    kobj: &TcbArc<Kobject>,
     device: BusDevice,
     addr: PcieAddr,
     cfg_phys: narf_memory::PhysAddr,
@@ -262,7 +263,7 @@ pub(super) fn sriov_errno(errno: i32) -> FsError {
 /// hook — the standard `echo N > .../sriov_numvfs` admin path,
 /// CAP_SYS_ADMIN-gated and TotalVFs-bounded like Linux's
 /// `sriov_numvfs_store` / `pci_iov_set_numvfs`.
-fn sriov(kobj: &Arc<Kobject>, addr: PcieAddr, cfg_phys: narf_memory::PhysAddr) {
+fn sriov(kobj: &TcbArc<Kobject>, addr: PcieAddr, cfg_phys: narf_memory::PhysAddr) {
     let Some(caps) = sriov_caps(cfg_phys) else {
         return;
     };
@@ -307,7 +308,7 @@ fn sriov(kobj: &Arc<Kobject>, addr: PcieAddr, cfg_phys: narf_memory::PhysAddr) {
     );
 }
 
-fn link(kobj: &Arc<Kobject>, device: BusDevice, cfg_phys: narf_memory::PhysAddr) {
+fn link(kobj: &TcbArc<Kobject>, device: BusDevice, cfg_phys: narf_memory::PhysAddr) {
     use narf_bus::pci_link;
     // `pcie_dev_attrs_are_visible`: PCI Express functions only.
     if pci_link::is_pcie(&device) {
@@ -402,7 +403,7 @@ fn smbios_onboard(addr: PcieAddr) -> Option<(String, u8)> {
 /// populate; the ACPI owner installs this as a PCI function hook then
 /// ([`super::install_pci_function_hook`]), which re-runs it for every
 /// published function.
-pub fn firmware_attrs(kobj: &Arc<Kobject>, device: BusDevice) {
+pub fn firmware_attrs(kobj: &TcbArc<Kobject>, device: BusDevice) {
     let BusKind::Pcie { addr, .. } = device.kind else {
         return;
     };
@@ -410,7 +411,7 @@ pub fn firmware_attrs(kobj: &Arc<Kobject>, device: BusDevice) {
     reset_attrs(kobj, device);
 }
 
-fn labels(kobj: &Arc<Kobject>, device: BusDevice, addr: PcieAddr) {
+fn labels(kobj: &TcbArc<Kobject>, device: BusDevice, addr: PcieAddr) {
     use narf_bus::pci_firmware;
     // `acpi_attr_is_visible`: the companion implements the PCI firmware
     // `_DSM` device name and returns a well-formed package. The SMBIOS
@@ -447,7 +448,7 @@ fn labels(kobj: &Arc<Kobject>, device: BusDevice, addr: PcieAddr) {
     }
 }
 
-fn reset_attrs(kobj: &Arc<Kobject>, device: BusDevice) {
+fn reset_attrs(kobj: &TcbArc<Kobject>, device: BusDevice) {
     // `pci_dev_reset_attr_is_visible`: a reset method was found when the
     // function was added.
     if narf_bus::pci_reset::reset_supported_at_add(&device) {
@@ -466,7 +467,7 @@ fn reset_attrs(kobj: &Arc<Kobject>, device: BusDevice) {
     }
 }
 
-fn control(kobj: &Arc<Kobject>, device: BusDevice) {
+fn control(kobj: &TcbArc<Kobject>, device: BusDevice) {
     let addr = device.addr;
     // `enable_show` / `enable_store`.
     add_rw_attr(
@@ -571,7 +572,7 @@ fn mem_mmap(device: BusDevice, res: PciResource, wc: bool) -> bin_ops::BinMmapFn
     })
 }
 
-fn resources(kobj: &Arc<Kobject>, device: BusDevice) {
+fn resources(kobj: &TcbArc<Kobject>, device: BusDevice) {
     let Some(text) = kobj.attr_show("resource") else {
         return;
     };
@@ -643,7 +644,7 @@ fn resources(kobj: &Arc<Kobject>, device: BusDevice) {
     }
 }
 
-fn rom(kobj: &Arc<Kobject>, device: BusDevice) {
+fn rom(kobj: &TcbArc<Kobject>, device: BusDevice) {
     // `pci_dev_rom_attr_is_visible`: the function has a ROM BAR.
     let size = narf_bus::pci_rom::rom_size(&device);
     if size == 0 {
@@ -666,7 +667,7 @@ fn rom(kobj: &Arc<Kobject>, device: BusDevice) {
     );
 }
 
-fn aer(kobj: &Arc<Kobject>, device: BusDevice) {
+fn aer(kobj: &TcbArc<Kobject>, device: BusDevice) {
     use narf_bus::pcie_aer_stats as stats;
     // `aer_stats_attrs_are_visible`: functions with AER (`aer_info`); the
     // root-port totals on Root Ports and RC Event Collectors only.
@@ -696,7 +697,7 @@ fn aer(kobj: &Arc<Kobject>, device: BusDevice) {
 /// `msi` or `msix` (`msi_mode_show`); the directory exists while the
 /// function has vectors (`msi_sysfs_populate_desc` /
 /// `msi_sysfs_remove_desc`).
-pub(super) fn sync_msi_irqs(kobj: &Arc<Kobject>, addr: PcieAddr) {
+pub(super) fn sync_msi_irqs(kobj: &TcbArc<Kobject>, addr: PcieAddr) {
     let vectors = narf_interrupts::irq_desc::msi_vectors_of(&narf_bus::pci_name(addr));
     if vectors.is_empty() {
         kobj.remove_child("msi_irqs");
@@ -732,7 +733,7 @@ fn leak_name(vector: u8) -> &'static str {
 
 /// The `iommu_group` link (`iommu_group_add_device`:
 /// `../../../kernel/iommu_groups/<n>` from the function's kobject).
-pub(super) fn sync_iommu_group_link(kobj: &Arc<Kobject>, device: &BusDevice) {
+pub(super) fn sync_iommu_group_link(kobj: &TcbArc<Kobject>, device: &BusDevice) {
     match narf_bus::iommu_group::group_id(device) {
         Some(id) => kobj.add_symlink("iommu_group", format!("../../../kernel/iommu_groups/{id}")),
         None => {

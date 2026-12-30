@@ -43,6 +43,7 @@ use narf_lib::sync::SharedRegistryLock;
 
 use crate::usbdev::{RootHub, UsbDev};
 use crate::xhci::PortSpeed;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `USB_DEVICE_MAJOR`: usbfs's character major.
 pub const USB_DEVICE_MAJOR: u32 = 189;
@@ -215,7 +216,7 @@ fn controller_path(addr: narf_bus::BusAddr) -> String {
 static PUBLISHED: SharedRegistryLock<Vec<(u8, u8, String)>> = SharedRegistryLock::new(Vec::new());
 
 /// The kobject at `path` below `/sys`, if it exists.
-pub(crate) fn kobj_lookup(path: &str) -> Option<Arc<Kobject>> {
+pub(crate) fn kobj_lookup(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = get_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = k.get_child(part)?;
@@ -224,7 +225,7 @@ pub(crate) fn kobj_lookup(path: &str) -> Option<Arc<Kobject>> {
 }
 
 /// The kobject at `path` below `/sys`, created as needed.
-pub(crate) fn kobj_at(path: &str) -> Arc<Kobject> {
+pub(crate) fn kobj_at(path: &str) -> TcbArc<Kobject> {
     let mut k = get_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = get_or_create_child(&k, part);

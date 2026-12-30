@@ -8,6 +8,7 @@ use super::*;
 use crate::mt7921::firmware_transport::{
     boot_p2p::management_tx, tests::p2p_management_model::Observer,
 };
+use narf_lib::tcb_arena::TcbArc;
 #[path = "p2p_management_implicit_tests.rs"]
 mod implicit;
 
@@ -56,7 +57,7 @@ fn tx<'a>(
 ) -> Result<Operation<'a>, &'static str> {
     Ok(Box::pin(management_tx::run_session(
         session,
-        Arc::downgrade(&concrete.child),
+        TcbArc::downgrade(&concrete.child),
         concrete.authority()?,
         0xabc1,
         request,

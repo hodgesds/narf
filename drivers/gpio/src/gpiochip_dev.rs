@@ -30,6 +30,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -75,10 +76,10 @@ fn parse_name(name: &str) -> Option<usize> {
     Some(nr)
 }
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let nr = parse_name(name)?;
     let chip = crate::registry::list().into_iter().nth(nr)?;
-    Some(Arc::new(GpiochipNode { chip, nr }))
+    Some(TcbArc::new(GpiochipNode { chip, nr }))
 }
 
 fn enumerate() -> Vec<(String, FileType)> {
@@ -125,11 +126,11 @@ impl FileOps for GpiochipNode {
     fn ino(&self) -> u64 {
         narf_filesystem::devfs::char_device_inode(rdev_of(self.nr))
     }
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !narf_filesystem::caller_capable(CAP_SYS_RAWIO) {
             return Err(FsError::OperationNotPermitted);
         }
-        Ok(Some(Arc::new(GpiochipFile {
+        Ok(Some(TcbArc::new(GpiochipFile {
             chip: self.chip.clone(),
             nr: self.nr,
         })))
@@ -259,7 +260,7 @@ impl GpiochipFile {
                 let output_values = output_values_attr(&buf, config_off)?;
                 self.apply_config(&offsets, req.flags, output_values)?;
                 // Shared header: installed into the caller's fd table.
-                let line: Arc<dyn FileOps> =
+                let line: TcbArc<dyn FileOps> =
                     narf_filesystem::ioctl_domain::shared_file(GpioLineFile {
                         chip: self.chip.clone(),
                         nr: self.nr,

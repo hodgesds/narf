@@ -5,6 +5,7 @@
 //! Retained hardware transitions. Public cancellation drops only a waiter;
 //! the persistent device continues polling the exact card transition.
 use super::{recovery::Rebuild, *};
+use crate::platform::lib::tcb_arena::TcbArc;
 use core::{
     future::Future,
     pin::Pin,
@@ -40,7 +41,7 @@ where
     E: Rebuild<I, M> + 'static,
 {
     pub(crate) fn schedule(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         operation: Operation,
     ) -> Result<impl Future<Output = Result<(), Error>> + Send + 'static, Error> {
         let result = {

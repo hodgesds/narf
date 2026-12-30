@@ -8,6 +8,7 @@ use super::*;
 use alloc::{boxed::Box, string::String, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_capabilities::{Cap, Invoke, Write};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::Interface;
 use narf_wireless::{ap_control::ApControlAuthority, WirelessNetIface};
@@ -655,7 +656,7 @@ impl WirelessNetIface for Device {
             .map_err(|_| 5)
     }
 }
-struct Adapter(Arc<Device>);
+struct Adapter(TcbArc<Device>);
 impl Interface for Adapter {
     fn name(&self) -> &str {
         self.0.name()
@@ -683,8 +684,8 @@ impl Interface for Adapter {
     }
 }
 struct Bound {
-    device: Arc<Device>,
-    iface: Arc<dyn WirelessNetIface>,
+    device: TcbArc<Device>,
+    iface: TcbArc<dyn WirelessNetIface>,
     cap: Cap<narf_net::NetIface, Write>,
     admin: narf_net::AdminHandle,
     source: Arc<Source>,
@@ -734,7 +735,7 @@ impl Bound {
         let device = Device::for_test(&name, mac, Arc::new(Mutex::new(radio)), || {
             Some(station_tests::policy())
         });
-        let device = Arc::new(if go {
+        let device = TcbArc::new(if go {
             device.into_go_for_test()
         } else {
             device
@@ -754,7 +755,7 @@ impl Bound {
         })
         .unwrap()
         .admin;
-        let iface: Arc<dyn WirelessNetIface> = device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = device.clone();
         narf_wireless::registry::register(iface.clone());
         narf_net::iface::set_link_state(&name, true);
         Self {

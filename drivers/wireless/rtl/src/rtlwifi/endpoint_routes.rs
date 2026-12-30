@@ -5,9 +5,10 @@
 //! Per-logical-device stack dispatch. Cookies never wrap or identify a new
 //! device after removal; callers clone the exact endpoint before unlocking.
 use super::*;
+use crate::platform::lib::tcb_arena::TcbArc;
 pub(super) struct Routes {
     next: u64,
-    entries: Vec<(u64, Arc<dyn Endpoint>)>,
+    entries: Vec<(u64, TcbArc<dyn Endpoint>)>,
 }
 impl Routes {
     pub(super) const fn new() -> Self {
@@ -16,14 +17,14 @@ impl Routes {
             entries: Vec::new(),
         }
     }
-    pub(super) fn insert(&mut self, endpoint: Arc<dyn Endpoint>) -> Result<u64, Error> {
+    pub(super) fn insert(&mut self, endpoint: TcbArc<dyn Endpoint>) -> Result<u64, Error> {
         let cookie = self.next.checked_add(1).ok_or(Error::State)?;
         self.entries.try_reserve(1).map_err(|_| Error::Allocation)?;
         self.entries.push((cookie, endpoint));
         self.next = cookie;
         Ok(cookie)
     }
-    pub(super) fn get(&self, cookie: u64) -> Option<Arc<dyn Endpoint>> {
+    pub(super) fn get(&self, cookie: u64) -> Option<TcbArc<dyn Endpoint>> {
         self.entries
             .iter()
             .find(|entry| entry.0 == cookie)
@@ -31,9 +32,9 @@ impl Routes {
     }
     pub(super) fn remove(&mut self, cookie: u64, endpoint: *const ()) {
         self.entries
-            .retain(|entry| entry.0 != cookie || Arc::as_ptr(&entry.1) as *const () != endpoint);
+            .retain(|entry| entry.0 != cookie || TcbArc::as_ptr(&entry.1) as *const () != endpoint);
     }
-    pub(super) fn snapshot(&self) -> Vec<Arc<dyn Endpoint>> {
+    pub(super) fn snapshot(&self) -> Vec<TcbArc<dyn Endpoint>> {
         self.entries.iter().map(|entry| entry.1.clone()).collect()
     }
 }
@@ -47,8 +48,8 @@ mod tests {
         drains: AtomicUsize,
     }
     impl Sink {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
+        fn new() -> TcbArc<Self> {
+            TcbArc::new(Self {
                 sends: AtomicUsize::new(0),
                 drains: AtomicUsize::new(0),
             })
@@ -76,7 +77,7 @@ mod tests {
             .unwrap()
             .send(&[], crate::platform::net::TxMeta::default())
             .unwrap();
-        routes.remove(first, Arc::as_ptr(&a) as *const ());
+        routes.remove(first, TcbArc::as_ptr(&a) as *const ());
         let third = routes.insert(a.clone()).unwrap();
         old.send(&[], crate::platform::net::TxMeta::default())
             .unwrap();
@@ -106,7 +107,7 @@ mod tests {
         let a = Sink::new();
         let b = Sink::new();
         let cookie = routes.insert(a.clone()).unwrap();
-        routes.remove(cookie, Arc::as_ptr(&b) as *const ());
+        routes.remove(cookie, TcbArc::as_ptr(&b) as *const ());
         routes.next = u64::MAX;
         if routes.insert(b).is_ok() || routes.entries.len() != 1 || routes.get(cookie).is_none() {
             return TestResult::Fail(

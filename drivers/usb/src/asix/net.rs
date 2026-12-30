@@ -22,13 +22,14 @@
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
 
 use narf_drivers_net_core::publish::{self, IfName, LinkSample};
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
@@ -245,20 +246,20 @@ pub struct Port {
     /// The frames to be sent, the first of them maybe on its way.
     /// Filled by the network stack in its domain, sent by the port's task.
     frames: SharedRegistryLock<VecDeque<Frame>>,
-    txq: Arc<TxQueue>,
+    txq: TcbArc<TxQueue>,
     pub selftest: selftest::Listener,
     pub troubles: Troubles,
 }
 
 /// Every bound adapter. Cookies are never used twice.
-static PORTS: IrqSafeSpinLock<Vec<Arc<Port>>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: IrqSafeSpinLock<TcbVec<TcbArc<Port>>> = IrqSafeSpinLock::new(TcbVec::new());
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(0);
 
-pub fn ports() -> Vec<Arc<Port>> {
-    PORTS.lock().clone()
+pub fn ports() -> Vec<TcbArc<Port>> {
+    PORTS.lock().iter().cloned().collect()
 }
 
-fn by_cookie(cookie: u64) -> Option<Arc<Port>> {
+fn by_cookie(cookie: u64) -> Option<TcbArc<Port>> {
     PORTS.lock().iter().find(|p| p.cookie == cookie).cloned()
 }
 
@@ -634,7 +635,7 @@ fn deliver(port: &Port, batch: &mut iface::RxBatch<'_>, frame: &mut [u8], errors
 }
 
 /// The frames that come in.
-async fn receive(port: Arc<Port>) {
+async fn receive(port: TcbArc<Port>) {
     let mut handle = iface::RxHandle::new(port.name());
     let mut framer = Framer::default();
     let mut rate = ErrorRate::default();
@@ -713,7 +714,7 @@ async fn receive(port: Arc<Port>) {
 }
 
 /// The frames that go out.
-async fn transmit(port: Arc<Port>) {
+async fn transmit(port: TcbArc<Port>) {
     let max_packet = port.bus.max_packet();
     let mut in_a_row = 0;
     while port.wait_running(Pipe::Out).await {
@@ -779,7 +780,7 @@ async fn transmit(port: Arc<Port>) {
 }
 
 /// What the status endpoint says of the link (`asix_status`).
-async fn listen(port: Arc<Port>) {
+async fn listen(port: TcbArc<Port>) {
     let mut into = [0u8; 8];
     while port.wait_running(Pipe::Status).await {
         let claim = port.claim(Pipe::Status);
@@ -801,7 +802,7 @@ async fn listen(port: Arc<Port>) {
 
 /// The task that owns the chip.
 struct Controller {
-    port: Arc<Port>,
+    port: TcbArc<Port>,
     chip: Chip,
     /// What the chip was set to.
     now: Wanted,
@@ -1084,7 +1085,7 @@ impl TxBackpressure for Port {
     fn tx_queue_count(&self) -> u16 {
         1
     }
-    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+    fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>> {
         (q == 0).then(|| self.txq.clone())
     }
     fn tx_select_queue(&self, _: &[u8]) -> u16 {
@@ -1166,6 +1167,19 @@ impl AsyncSystemPm for Port {
             let _ = self.ask(Ask::Resume).await;
             Ok(())
         })
+    }
+}
+
+/// Arena-backed `AsyncSystemPm` handle for a port; the port object itself
+/// stays driver-private.
+struct PortSystemPm(TcbArc<Port>);
+
+impl AsyncSystemPm for PortSystemPm {
+    fn prepare_suspend(&self) -> SystemPmFuture<'_> {
+        self.0.prepare_suspend()
+    }
+    fn resume_from_suspend(&self) -> SystemPmFuture<'_> {
+        self.0.resume_from_suspend()
     }
 }
 
@@ -1364,7 +1378,7 @@ fn admin_hook(name: &str, up: bool) {
 
 /// `usbnet_probe`, once the chip is bound: the interface and its tasks. An
 /// interface here is up from the start; the administrator may take it down.
-pub fn publish_port(chip: Chip, place: Option<Place>, bus_info: String) -> Arc<Port> {
+pub fn publish_port(chip: Chip, place: Option<Place>, bus_info: String) -> TcbArc<Port> {
     let bus = chip.regs.bus.clone();
     let wanted = Wanted {
         up: false,
@@ -1373,7 +1387,7 @@ pub fn publish_port(chip: Chip, place: Option<Place>, bus_info: String) -> Arc<P
         filter: Filter::default(),
     };
     let most = (bus.queue_bytes() / (68 + HEADER as usize)).clamp(4, 1024) as u32;
-    let port = Arc::new(Port {
+    let port = TcbArc::new(Port {
         model: chip.model,
         cookie: NEXT_COOKIE.fetch_add(1, Ordering::Relaxed),
         place,
@@ -1421,7 +1435,7 @@ pub fn publish_port(chip: Chip, place: Option<Place>, bus_info: String) -> Arc<P
     let _ = iface::set_tx_backpressure(&name, port.clone());
     let _ = iface::set_device_control(&name, port.clone());
     let _ = iface::set_open_stop(&name, admin_hook);
-    narf_power::system_pm::register_async_system_pm(&name, port.clone());
+    narf_power::system_pm::register_async_system_pm(&name, TcbArc::new(PortSystemPm(port.clone())));
 
     let status = port.bus.has_status();
     narf_scheduler::spawn(
@@ -1438,7 +1452,7 @@ pub fn publish_port(chip: Chip, place: Option<Place>, bus_info: String) -> Arc<P
     if status {
         narf_scheduler::spawn(listen(port.clone()));
     }
-    let weak: Weak<dyn narf_net::watchdog::NetdevWatchdog> = Arc::downgrade(&port) as _;
+    let weak: TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> = TcbArc::downgrade(&port) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
     port
 }

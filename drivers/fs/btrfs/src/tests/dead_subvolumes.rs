@@ -13,9 +13,10 @@ use crate::volume::Subvol;
 use crate::write::drop_tree::{drop_step, Step};
 use alloc::string::String;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
+use narf_lib::tcb_arena::TcbArc;
 
-type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
-type Dir = Arc<dyn DirOps>;
+type Vol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
+type Dir = TcbArc<dyn DirOps>;
 type Outcome = Result<(), &'static str>;
 
 /// Files of a subvolume: enough for a tree of several leaves.
@@ -36,7 +37,7 @@ fn sync(vol: &Vol) -> Outcome {
     done(poll_once(vol.sync_to_disk()), "sync failed")
 }
 
-fn put(file: &Arc<dyn FileOps>, body: &[u8]) -> Outcome {
+fn put(file: &TcbArc<dyn FileOps>, body: &[u8]) -> Outcome {
     match poll_once(file.write(0, body)) {
         Some(Ok(n)) if n == body.len() => Ok(()),
         _ => Err("write failed"),
@@ -89,7 +90,7 @@ fn is_recorded(vol: &Vol, id: u64) -> Result<bool, &'static str> {
 }
 
 /// The data extent of `file` in subvolume `id`.
-fn extent_of(vol: &Vol, id: u64, file: &Arc<dyn FileOps>) -> Result<(u64, u64), &'static str> {
+fn extent_of(vol: &Vol, id: u64, file: &TcbArc<dyn FileOps>) -> Result<(u64, u64), &'static str> {
     let view = BtrfsVolume::view_for_tree(vol.core(), id);
     file_data_extent(&view, file.ino()).ok_or("the file has no data extent")
 }

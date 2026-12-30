@@ -23,9 +23,10 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbWeak;
 
 use narf_filesystem::write_count::WriteCount;
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, SuperActive};
@@ -35,13 +36,14 @@ pub mod locks;
 pub(crate) mod names;
 mod read_index;
 pub(crate) mod readahead;
+use narf_lib::tcb_arena::TcbArc;
 pub(crate) use read_index::ResolvedFd;
 use read_index::{ReadIndex, SharedTable};
 
 /// Per-task fd table entry.
 #[derive(Clone)]
 pub struct FdEntry {
-    pub ops: Arc<dyn FileOps>,
+    pub ops: TcbArc<dyn FileOps>,
     /// Initial/debug mirror of the shared description position. Runtime users
     /// must call `FdTable::offset`; dup/fork aliases intentionally do not keep
     /// every slot mirror synchronized.
@@ -136,7 +138,7 @@ pub(crate) struct OpenFileDescription {
     /// callback, and to tell of the close of a pipe or a socket. Weak avoids a
     /// description -> file -> waker -> description cycle; the callback itself also
     /// retains only a Weak description.
-    fasync_ops: Weak<dyn FileOps>,
+    fasync_ops: TcbWeak<dyn FileOps>,
     /// What the file names — Linux `file::f_path`, kept as [`names`]
     /// describes. Set when the file is opened by path and read by everything
     /// that asks what a descriptor refers to: the `/proc/<pid>/fd` link, a
@@ -150,12 +152,12 @@ pub(crate) struct OpenFileDescription {
     /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
     /// program runs from: until the last use of the description is gone. Held for
     /// its drop, before the superblock, as it holds the inode.
-    _write_count: Option<Arc<WriteCount>>,
+    _write_count: Option<TcbArc<WriteCount>>,
     /// The active reference on the superblock of the mount the file was
     /// opened through — Linux's `file::f_path.mnt`, whose reference keeps a
     /// lazily detached mount, and so its superblock, alive until `__fput`
     /// drops it last. Dropped with the description, after its `Drop` ran.
-    mount: IrqSafeSpinLock<Option<Arc<narf_filesystem::SuperActive>>>,
+    mount: IrqSafeSpinLock<Option<TcbArc<narf_filesystem::SuperActive>>>,
     /// The rights among Landlock's `TRUNCATE` and `IOCTL_DEV` that the opener
     /// did not have (`landlock_file(file)->allowed_access`, inverted). Decided
     /// by the open and kept, whoever uses the file later.
@@ -281,12 +283,12 @@ pub(crate) const OPEN_FILE_BYTES: u64 = size_of::<OpenFileDescription>() as u64;
 /// `O_PATH`. It has no name until it is bound to one. `run` is what
 /// [`deny_write_access`] said of it.
 pub(crate) fn open_without_descriptor(
-    ops: &Arc<dyn FileOps>,
-    run: Option<Arc<WriteCount>>,
+    ops: &TcbArc<dyn FileOps>,
+    run: Option<TcbArc<WriteCount>>,
     status_flags: u32,
 ) -> Description {
     let entry = FdEntry {
-        ops: Arc::clone(ops),
+        ops: TcbArc::clone(ops),
         offset: 0,
         flags: 0,
         status_flags,
@@ -299,37 +301,37 @@ pub(crate) fn open_without_descriptor(
 /// this returns is dropped.
 #[inline(never)]
 pub(crate) fn get_write_access(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     active: Option<&SuperActive>,
-) -> Result<Option<Arc<WriteCount>>, i64> {
+) -> Result<Option<TcbArc<WriteCount>>, i64> {
     let count = WriteCount::writer(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
-    Ok(count.map(Arc::new))
+    Ok(count.map(TcbArc::new))
 }
 
 /// `deny_write_access`, as [`get_write_access`] for a file that is to run:
 /// `ETXTBSY` while it is open for writing, as an active swap file is.
 #[inline(never)]
 pub(crate) fn deny_write_access(
-    ops: &Arc<dyn FileOps>,
+    ops: &TcbArc<dyn FileOps>,
     active: Option<&SuperActive>,
-) -> Result<Option<Arc<WriteCount>>, i64> {
+) -> Result<Option<TcbArc<WriteCount>>, i64> {
     crate::handlers::swapfile_check(&**ops)?;
     let count = WriteCount::runner(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
-    Ok(count.map(Arc::new))
+    Ok(count.map(TcbArc::new))
 }
 
 const APPEND_LOCK_SHARDS: usize = 64;
 static APPEND_LOCKS: [narf_lib::mutex::Mutex<()>; APPEND_LOCK_SHARDS] =
     [const { narf_lib::mutex::Mutex::new(()) }; APPEND_LOCK_SHARDS];
 
-fn append_lock_index(ops: &Arc<dyn FileOps>) -> usize {
+fn append_lock_index(ops: &TcbArc<dyn FileOps>) -> usize {
     // Stable inode numbers also cover filesystems that return a fresh FileOps
     // wrapper per lookup. Synthetic zero-inode objects fall back to Arc
     // identity. Collisions only serialize unrelated appenders; they cannot
     // weaken atomicity, and the fixed table avoids an unbounded global map.
     let mut key = ops.ino() as usize;
     if key == 0 {
-        key = Arc::as_ptr(ops) as *const () as usize;
+        key = TcbArc::as_ptr(ops) as *const () as usize;
     }
     key ^= key >> 17;
     key ^= key >> 9;
@@ -370,7 +372,7 @@ fn file_caps_given(file: &dyn FileOps) -> Option<u64> {
 
 impl OpenFileDescription {
     /// What a lock on `ops`, the file that this description has open, is on.
-    pub(crate) fn lock_key(&self, ops: &Arc<dyn FileOps>) -> locks::FileKey {
+    pub(crate) fn lock_key(&self, ops: &TcbArc<dyn FileOps>) -> locks::FileKey {
         locks::FileKey::of(ops, self.mount_reference().as_ref())
     }
 
@@ -449,7 +451,7 @@ impl OpenFileDescription {
     /// Hold `active`, the superblock of the mount this file was opened
     /// through, for as long as the description lives. A file opened on one
     /// path has one mount; naming it again replaces the reference.
-    pub(crate) fn hold_mount(&self, active: Option<Arc<narf_filesystem::SuperActive>>) {
+    pub(crate) fn hold_mount(&self, active: Option<TcbArc<narf_filesystem::SuperActive>>) {
         let previous = core::mem::replace(&mut *self.mount.lock(), active);
         // Released outside the lock: it may be the superblock's last.
         drop(previous);
@@ -472,7 +474,7 @@ impl OpenFileDescription {
     /// Another reference on the superblock this description holds — what
     /// `path_get(&file->f_path)` takes for a cwd set by `fchdir`, a mapping
     /// (`vma->vm_file`) or an executable (`mm->exe_file`).
-    pub(crate) fn mount_reference(&self) -> Option<Arc<narf_filesystem::SuperActive>> {
+    pub(crate) fn mount_reference(&self) -> Option<TcbArc<narf_filesystem::SuperActive>> {
         self.mount.lock().clone()
     }
 
@@ -677,7 +679,7 @@ impl OpenFileDescription {
         }
     }
 
-    pub(crate) fn fasync_ops(&self) -> Option<Arc<dyn FileOps>> {
+    pub(crate) fn fasync_ops(&self) -> Option<TcbArc<dyn FileOps>> {
         self.fasync_ops.upgrade()
     }
 
@@ -790,7 +792,7 @@ pub struct FdTable {
 #[allow(missing_debug_implementations)] // `FileOps` has none.
 pub struct ClosedFile {
     description: Option<Description>,
-    pub ops: Arc<dyn FileOps>,
+    pub ops: TcbArc<dyn FileOps>,
     /// [`FdTable::owner_id`] of the table it was in.
     owner: u64,
     /// The table may hold POSIX record locks on the file.
@@ -1072,7 +1074,7 @@ impl FdTable {
         fd: u32,
         entry: FdEntry,
         landlock_denied: u32,
-        writer: Option<Arc<WriteCount>>,
+        writer: Option<TcbArc<WriteCount>>,
         unnotified: bool,
     ) -> bool {
         if !self.reserved.contains(&fd) || self.slots.get(fd as usize).is_some_and(Option::is_some)
@@ -1118,7 +1120,7 @@ impl FdTable {
     fn description_with(
         entry: &FdEntry,
         landlock_denied: u32,
-        write_count: Option<Arc<WriteCount>>,
+        write_count: Option<TcbArc<WriteCount>>,
     ) -> Description {
         Arc::new(OpenFileDescription {
             state: IrqSafeSpinLock::new(OpenFileState {
@@ -1140,7 +1142,7 @@ impl FdTable {
                 enabled: false,
             }),
             fasync_waiter_id: next_fasync_waiter_id(),
-            fasync_ops: Arc::downgrade(&entry.ops),
+            fasync_ops: TcbArc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
             unnotified: AtomicBool::new(false),
             asked_about: AtomicBool::new(false),
@@ -1231,7 +1233,7 @@ impl FdTable {
     pub(crate) fn export_description(
         &self,
         fd: u32,
-    ) -> Option<(Arc<dyn FileOps>, Description, u32)> {
+    ) -> Option<(TcbArc<dyn FileOps>, Description, u32)> {
         let i = fd as usize;
         let entry = self.slots.get(i)?.as_ref()?;
         let description = self.descriptions.get(i)?.as_ref()?.clone();
@@ -1248,7 +1250,7 @@ impl FdTable {
     /// limit it set.
     pub(crate) fn open_transferred(
         &mut self,
-        ops: Arc<dyn FileOps>,
+        ops: TcbArc<dyn FileOps>,
         description: Option<Description>,
         status_flags: u32,
         flags: u32,
@@ -1286,7 +1288,7 @@ impl FdTable {
     pub(crate) fn open_transferred_at(
         &mut self,
         newfd: u32,
-        ops: Arc<dyn FileOps>,
+        ops: TcbArc<dyn FileOps>,
         description: Description,
         status_flags: u32,
         flags: u32,
@@ -1334,13 +1336,10 @@ impl FdTable {
     }
 
     /// Whether a descriptor in this table refers to `ops`.
-    pub(crate) fn contains_ops(
-        &self,
-        ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
-    ) -> bool {
+    pub(crate) fn contains_ops(&self, ops: &TcbArc<dyn narf_filesystem::FileOps>) -> bool {
         self.slots.iter().any(|slot| {
             slot.as_ref()
-                .map(|entry| alloc::sync::Arc::ptr_eq(&entry.ops, ops))
+                .map(|entry| narf_lib::tcb_arena::TcbArc::ptr_eq(&entry.ops, ops))
                 .unwrap_or(false)
         })
     }
@@ -1503,7 +1502,7 @@ type Tables = BTreeMap<u64, Arc<TableBinding>>;
 /// kernel console (stdin reads EOF until a real backing lands).
 fn fresh_table() -> FdTable {
     let mut t = FdTable::new();
-    let console: Arc<dyn FileOps> = Arc::new(ConsoleFile::new());
+    let console: TcbArc<dyn FileOps> = TcbArc::new(ConsoleFile::new());
     for fd in 0..3u32 {
         t.set(
             fd,
@@ -1674,7 +1673,7 @@ pub(crate) struct FdReservation {
     fd: u32,
     active: bool,
     landlock_denied: u32,
-    writer: Option<Arc<WriteCount>>,
+    writer: Option<TcbArc<WriteCount>>,
     unnotified: bool,
     kept: Option<Arc<KeptFile>>,
 }
@@ -1687,8 +1686,8 @@ impl FdReservation {
     /// for writing ([`get_write_access`]).
     pub(crate) fn get_write_access(
         &mut self,
-        ops: &Arc<dyn FileOps>,
-        active: Option<Arc<SuperActive>>,
+        ops: &TcbArc<dyn FileOps>,
+        active: Option<TcbArc<SuperActive>>,
     ) -> Result<(), i64> {
         self.writer = get_write_access(ops, active.as_deref())?;
         Ok(())
@@ -1878,7 +1877,7 @@ pub fn open_fds(task_id: u64) -> Vec<u32> {
 /// instance owns its own foreground process group, so once `/dev/pts`
 /// lands a per-PTY TIOCSPGRP write only affects that one tty.
 ///
-/// The stdio fast-path (fd 0/1/2 sharing one `Arc<ConsoleFile>`) still
+/// The stdio fast-path (fd 0/1/2 sharing one `TcbArc<ConsoleFile>`) still
 /// shares fg_pgrp across the three slots — that matches POSIX: stdio
 /// inherits from the controlling tty, so tcsetpgrp on fd 0 is visible
 /// on fd 1/2 of the same shell.
@@ -2240,7 +2239,7 @@ impl FileOps for ConsoleFile {
     fn tty_write_lock(&self) -> Option<narf_filesystem::devfs_pty::PtyWriter<'_>> {
         console_port().write_lock()
     }
-    fn tty_redirect(&self) -> Option<Arc<dyn FileOps>> {
+    fn tty_redirect(&self) -> Option<TcbArc<dyn FileOps>> {
         narf_filesystem::console_tty::redirect()
     }
     /// Job control: TOSTOP from the shared console termios.
@@ -2803,7 +2802,7 @@ fn release_closed(task: u64, file: ClosedFile) {
 ///
 /// A file still open in this task's table or any other task's (a fork or
 /// SCM_RIGHTS sharer) stays bound, and so does one that a kernel service keeps.
-fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
+fn release_registration(task: u64, ops: &TcbArc<dyn FileOps>) {
     // Unnamed socketpair endpoints have no global registration, so they
     // avoid all alias scans. A duplicated listener remains bound when
     // either descriptor is closed; Arc strong counts also include epoll
@@ -2823,7 +2822,7 @@ fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
 }
 
 /// The socket behind `ops`, if it holds something globally.
-fn registered(ops: &Arc<dyn FileOps>) -> Option<&crate::socket::SocketFile> {
+fn registered(ops: &TcbArc<dyn FileOps>) -> Option<&crate::socket::SocketFile> {
     let sock = ops.as_any()?.downcast_ref::<crate::socket::SocketFile>()?;
     sock.has_registration().then_some(sock)
 }
@@ -2835,7 +2834,7 @@ fn registered(ops: &Arc<dyn FileOps>) -> Option<&crate::socket::SocketFile> {
 /// lookup.
 #[cold]
 #[inline(never)]
-fn release_later(task: u64, left: Vec<Arc<dyn FileOps>>) {
+fn release_later(task: u64, left: Vec<TcbArc<dyn FileOps>>) {
     narf_scheduler::spawn_with_spec(
         async move {
             for ops in left {
@@ -2848,7 +2847,7 @@ fn release_later(task: u64, left: Vec<Arc<dyn FileOps>>) {
 
 /// The last kernel service that kept the socket `ops` let go of it: do what the
 /// close of its last descriptor would have done, if that is past already.
-pub(crate) fn release_unopened(ops: &Arc<dyn FileOps>) {
+pub(crate) fn release_unopened(ops: &TcbArc<dyn FileOps>) {
     /// No task has this id, so every table is looked at.
     const NOBODY: u64 = u64::MAX;
     release_registration(NOBODY, ops);
@@ -2870,7 +2869,7 @@ pub(crate) fn release_unopened(ops: &Arc<dyn FileOps>) {
 /// descriptor that actually owns a registration — not on every close.
 pub fn ops_held_by_other_task(
     closing_task: u64,
-    ops: &alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+    ops: &TcbArc<dyn narf_filesystem::FileOps>,
 ) -> bool {
     let own = TABLES[table_shard(closing_task)]
         .tables
@@ -2893,7 +2892,7 @@ pub fn ops_held_by_other_task(
             }
             let held = table.table.lock().slots.iter().any(|slot| {
                 slot.as_ref()
-                    .map(|entry| alloc::sync::Arc::ptr_eq(&entry.ops, ops))
+                    .map(|entry| narf_lib::tcb_arena::TcbArc::ptr_eq(&entry.ops, ops))
                     .unwrap_or(false)
             });
             if held {

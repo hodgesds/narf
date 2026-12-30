@@ -70,6 +70,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::ops::Bound;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
@@ -96,23 +97,23 @@ use permission::Mover;
 /// advertises them. No-op for controllers whose sub-feature is off.
 pub fn register_builtin_controllers() {
     #[cfg(feature = "cgroup-pids")]
-    register_controller(Arc::new(pids::PidsController));
+    register_controller(TcbArc::new(pids::PidsController));
     #[cfg(feature = "cgroup-misc")]
-    register_controller(Arc::new(misc::MiscController));
+    register_controller(TcbArc::new(misc::MiscController));
     #[cfg(feature = "cgroup-memory")]
-    register_controller(Arc::new(memory::MemoryController));
+    register_controller(TcbArc::new(memory::MemoryController));
     #[cfg(feature = "cgroup-cpu")]
-    register_controller(Arc::new(cpu::CpuController));
+    register_controller(TcbArc::new(cpu::CpuController));
     #[cfg(feature = "cgroup-cpuset")]
-    register_controller(Arc::new(cpuset::CpuSetController));
+    register_controller(TcbArc::new(cpuset::CpuSetController));
     #[cfg(feature = "cgroup-io")]
-    register_controller(Arc::new(io::IoController));
+    register_controller(TcbArc::new(io::IoController));
     #[cfg(feature = "cgroup-hugetlb")]
-    register_controller(Arc::new(hugetlb::HugetlbController));
+    register_controller(TcbArc::new(hugetlb::HugetlbController));
     #[cfg(feature = "cgroup-rdma")]
-    register_controller(Arc::new(rdma::RdmaController));
+    register_controller(TcbArc::new(rdma::RdmaController));
     #[cfg(feature = "cgroup-dmem")]
-    register_controller(Arc::new(dmem::DmemController));
+    register_controller(TcbArc::new(dmem::DmemController));
 }
 
 // ── Cgroup type (v2 §"Threads") ─────────────────────────────────────
@@ -248,7 +249,7 @@ pub struct Cgroup {
     enabled: IrqSafeSpinLock<TcbSet<&'static str>>,
     /// Per-controller state active on *this* cgroup (its name is in the
     /// parent's `enabled` set). Keyed by controller name.
-    ctrl_state: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn ControllerState>>>,
+    ctrl_state: IrqSafeSpinLock<TcbMap<&'static str, TcbArc<dyn ControllerState>>>,
     /// The reference that keeps the cgroup from being gone, until it is removed.
     refs: IrqSafeSpinLock<Option<Arc<Refs>>>,
     /// What `perf_event` has for the cgroup, which has no state here.
@@ -352,6 +353,17 @@ impl core::fmt::Debug for Cgroup {
 fn drop_parents<T>(first: Option<Arc<T>>, mut parent: impl FnMut(&mut T) -> Option<Arc<T>>) {
     let mut next = first;
     while let Some(mut last) = next.and_then(Arc::into_inner) {
+        next = parent(&mut last);
+    }
+}
+
+/// [`drop_parents`] for arena-held parents (controller states).
+pub(super) fn drop_parents_tcb<T>(
+    first: Option<TcbArc<T>>,
+    mut parent: impl FnMut(&mut T) -> Option<TcbArc<T>>,
+) {
+    let mut next = first;
+    while let Some(mut last) = next.and_then(TcbArc::into_inner) {
         next = parent(&mut last);
     }
 }
@@ -1160,7 +1172,7 @@ fn move_from_where_it_is<T>(
 /// drop while one is locked must not recursively enter that walk.
 fn mutate_ctrl_state<R>(
     cg: &Cgroup,
-    f: impl FnOnce(&mut TcbMap<&'static str, Arc<dyn ControllerState>>) -> R,
+    f: impl FnOnce(&mut TcbMap<&'static str, TcbArc<dyn ControllerState>>) -> R,
 ) -> R {
     let mut states = cg.ctrl_state.lock();
     #[cfg(feature = "cgroup-memory")]
@@ -1174,7 +1186,7 @@ fn mutate_ctrl_state<R>(
 
 /// Clone the small controller-state set under its lock, then release the lock
 /// before invoking controller callbacks or allocating caller-owned output.
-fn snapshot_ctrl_states(cg: &Cgroup) -> Vec<(&'static str, Arc<dyn ControllerState>)> {
+fn snapshot_ctrl_states(cg: &Cgroup) -> Vec<(&'static str, TcbArc<dyn ControllerState>)> {
     let states = cg.ctrl_state.lock();
     #[cfg(feature = "cgroup-memory")]
     let _charge_bypass = memory::bypass_charge();
@@ -1188,7 +1200,7 @@ fn snapshot_ctrl_states(cg: &Cgroup) -> Vec<(&'static str, Arc<dyn ControllerSta
 /// may allocate, and allocator charging walks this same map, so every caller
 /// must invoke the returned state only after this helper has released the
 /// lock.
-fn snapshot_ctrl_state(cg: &Cgroup, name: &'static str) -> Option<Arc<dyn ControllerState>> {
+fn snapshot_ctrl_state(cg: &Cgroup, name: &'static str) -> Option<TcbArc<dyn ControllerState>> {
     cg.ctrl_state.lock().get(name).cloned()
 }
 
@@ -1196,10 +1208,10 @@ fn snapshot_ctrl_state(cg: &Cgroup, name: &'static str) -> Option<Arc<dyn Contro
 /// cgroup below it: the processes a memory-cgroup OOM may choose from.
 /// `None` when no live cgroup carries `state` (it has gone offline).
 #[cfg(feature = "cgroup-memory")]
-pub(super) fn memcg_member_pids(state: &Arc<dyn ControllerState>) -> Option<Vec<u64>> {
+pub(super) fn memcg_member_pids(state: &TcbArc<dyn ControllerState>) -> Option<Vec<u64>> {
     let root = root();
     let carries = |cg: &Arc<Cgroup>| {
-        snapshot_ctrl_state(cg, "memory").is_some_and(|s| Arc::ptr_eq(&s, state))
+        snapshot_ctrl_state(cg, "memory").is_some_and(|s| TcbArc::ptr_eq(&s, state))
     };
     let cg = if carries(&root) {
         root
@@ -1365,7 +1377,7 @@ fn caller_pid() -> Option<u64> {
 /// allocator charging pages, the block layer attributing I/O — rather
 /// than by membership. The callee downcasts via
 /// [`ControllerState::as_any`].
-pub fn with_chain_states<F: FnMut(&Arc<dyn ControllerState>)>(
+pub fn with_chain_states<F: FnMut(&TcbArc<dyn ControllerState>)>(
     pid: u64,
     name: &'static str,
     mut f: F,
@@ -1386,7 +1398,7 @@ pub fn with_chain_states<F: FnMut(&Arc<dyn ControllerState>)>(
 /// lookups, `Arc` clones, parent traversal, and state downcasts do not allocate;
 /// callers must keep `f` allocation-free as well.
 #[cfg(feature = "cgroup-memory")]
-pub(super) fn with_existing_chain_states<F: FnMut(&Arc<dyn ControllerState>)>(
+pub(super) fn with_existing_chain_states<F: FnMut(&TcbArc<dyn ControllerState>)>(
     pid: u64,
     name: &'static str,
     mut f: F,
@@ -1643,7 +1655,7 @@ pub struct Fork {
     /// The cgroup it was to start in before that one was killed.
     killed: bool,
     /// The states that have counted the child and that it has not joined.
-    counted: Vec<Arc<dyn ControllerState>>,
+    counted: Vec<TcbArc<dyn ControllerState>>,
 }
 
 impl Fork {
@@ -1682,7 +1694,7 @@ impl Fork {
         }
         for node in charge_chain(dst) {
             for (_, state) in snapshot_ctrl_states(&node) {
-                let counted = self.counted.iter().position(|c| Arc::ptr_eq(c, &state));
+                let counted = self.counted.iter().position(|c| TcbArc::ptr_eq(c, &state));
                 match counted {
                     Some(at) => {
                         self.counted.swap_remove(at);
@@ -2122,7 +2134,7 @@ struct Zombie {
     /// Where it was, which `/proc/<pid>/cgroup` shows on.
     cgroup: Arc<Cgroup>,
     /// The states that count it still ([`ControllerState::counts_zombies`]).
-    counting: TcbVec<Arc<dyn ControllerState>>,
+    counting: TcbVec<TcbArc<dyn ControllerState>>,
     /// The cgroup is not gone before that, nor is what the controllers had for the process,
     /// whatever is removed or turned off (`css_set::dfl_cgrp`, `css_set::subsys`).
     _refs: (Option<Arc<Refs>>, TcbVec<Arc<Css>>),
@@ -2239,7 +2251,7 @@ pub fn ctrl_read_charge_reentry_for_test(pid: u64, delta_bytes: i64) -> bool {
     mutate_ctrl_state(&cg, |states| {
         states.insert(
             "__test_charge_on_read",
-            Arc::new(ChargeOnRead {
+            TcbArc::new(ChargeOnRead {
                 pid,
                 delta_bytes,
                 allowed: allowed.clone(),
@@ -3027,17 +3039,18 @@ fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
     cg.threaded.store(true, Ordering::Release);
     // `cgroup_apply_control`: a threaded cgroup keeps only threaded
     // controllers; its domain controller states go offline.
-    let removed: Vec<(&'static str, Arc<dyn ControllerState>)> = mutate_ctrl_state(cg, |states| {
-        let names: Vec<&'static str> = states
-            .keys()
-            .copied()
-            .filter(|name| !is_threaded_controller(name))
-            .collect();
-        names
-            .into_iter()
-            .filter_map(|name| states.remove(name).map(|state| (name, state)))
-            .collect()
-    });
+    let removed: Vec<(&'static str, TcbArc<dyn ControllerState>)> =
+        mutate_ctrl_state(cg, |states| {
+            let names: Vec<&'static str> = states
+                .keys()
+                .copied()
+                .filter(|name| !is_threaded_controller(name))
+                .collect();
+            names
+                .into_iter()
+                .filter_map(|name| states.remove(name).map(|state| (name, state)))
+                .collect()
+        });
     for (name, state) in removed {
         go_offline(name, &state);
     }
@@ -3046,7 +3059,7 @@ fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
 
 /// `kill_css`: `state` is what the controller `name` had for a cgroup that was removed, or
 /// that it was turned off for. The state counts as dying until nobody refers to it.
-fn go_offline(name: &str, state: &Arc<dyn ControllerState>) {
+fn go_offline(name: &str, state: &TcbArc<dyn ControllerState>) {
     let css = dying::kill(state);
     // Pages still charged to a memory cgroup keep uncharging it, and those above it,
     // until they are freed.
@@ -3407,7 +3420,7 @@ impl CgroupAttrFile {
     /// Open a fresh view, capturing the cgroup's current `cgroup.events`
     /// generation so this fd starts level with the live state (no
     /// spurious POLLPRI on the first poll after open).
-    fn open(cg: Arc<Cgroup>, kind: FileKind) -> Arc<dyn FileOps> {
+    fn open(cg: Arc<Cgroup>, kind: FileKind) -> TcbArc<dyn FileOps> {
         let seen_gen = AtomicU64::new(kind.generation(&cg));
         let name = match &kind {
             FileKind::Core(file) => file.file_name(),
@@ -3415,7 +3428,7 @@ impl CgroupAttrFile {
             FileKind::CpuStatBase => "cpu.stat",
         };
         let ino = cg.attr_ino(name);
-        Arc::new(CgroupAttrFile {
+        TcbArc::new(CgroupAttrFile {
             cg,
             kind,
             ino,
@@ -3480,11 +3493,11 @@ impl FileOps for CgroupAttrFile {
 
     /// `cgroup_file_open`: what a write may do is decided by who opened the
     /// file, not by who holds it at the time.
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !write {
             return Ok(None);
         }
-        Ok(Some(Arc::new(CgroupAttrFile {
+        Ok(Some(TcbArc::new(CgroupAttrFile {
             cg: self.cg.clone(),
             kind: self.kind.clone(),
             ino: self.ino,
@@ -3853,7 +3866,7 @@ impl DirOps for CgroupDir {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         if let Some(f) = CoreFile::from_name(name) {
             if core_files_for(&self.cg).contains(&f) && core_file_shown(f) {
                 return Some(CgroupAttrFile::open(self.cg.clone(), FileKind::Core(f)));
@@ -3882,9 +3895,9 @@ impl DirOps for CgroupDir {
         None
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         let child = self.child(name)?;
-        Some(Arc::new(CgroupDir { cg: child }))
+        Some(TcbArc::new(CgroupDir { cg: child }))
     }
 
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
@@ -3946,7 +3959,7 @@ impl DirOps for CgroupDir {
         Box::pin(async move { Ok(entries) })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             if !valid_cgroup_name(name) {
                 return Err(FsError::InvalidPath);
@@ -3965,7 +3978,7 @@ impl DirOps for CgroupDir {
             if let Some(hooks) = PERF_HOOKS.get() {
                 (hooks.css_online)(&child);
             }
-            Ok(Arc::new(CgroupDir { cg: child }) as Arc<dyn DirOps>)
+            Ok(TcbArc::new(CgroupDir { cg: child }) as TcbArc<dyn DirOps>)
         })
     }
 
@@ -4067,9 +4080,9 @@ pub fn cgroup_dev() -> u64 {
 }
 
 impl crate::FsInstance for CgroupFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         let cg = self.top.clone().unwrap_or_else(root);
-        Arc::new(CgroupDir { cg })
+        TcbArc::new(CgroupDir { cg })
     }
 
     fn name(&self) -> &str {

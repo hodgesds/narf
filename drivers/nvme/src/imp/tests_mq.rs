@@ -15,6 +15,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::{
     BlockDevice, BlockDeviceSync, BlockOp, BlockQueue, BlockRequest, LbaRange, QosHint,
@@ -687,7 +688,7 @@ fn smoke_nvme_mq_concurrent_integrity_qemu() -> TestResult {
     let (lba_bytes, nsid) =
         super::with_controller(|c| (c.lba_bytes, c.primary_nsid)).unwrap_or((512, 1));
     let bytes = BLOCKS as usize * lba_bytes as usize;
-    let ns_dev: Arc<dyn BlockDeviceSync> = Arc::new(super::NvmeNamespaceBlock::new(0, nsid));
+    let ns_dev: TcbArc<dyn BlockDeviceSync> = TcbArc::new(super::NvmeNamespaceBlock::new(0, nsid));
     let Some(queue) = ns_dev.queue() else {
         return TestResult::Fail("NvmeNamespaceBlock exposes no queue");
     };
@@ -815,7 +816,7 @@ fn smoke_nvme_mq_scatter_gather_round_trip_qemu() -> TestResult {
     }
     let (lba_bytes, nsid) =
         super::with_controller(|c| (c.lba_bytes, c.primary_nsid)).unwrap_or((512, 1));
-    let ns_dev: Arc<dyn BlockDeviceSync> = Arc::new(super::NvmeNamespaceBlock::new(0, nsid));
+    let ns_dev: TcbArc<dyn BlockDeviceSync> = TcbArc::new(super::NvmeNamespaceBlock::new(0, nsid));
     let Some(queue) = ns_dev.queue() else {
         return TestResult::Fail("no queue");
     };

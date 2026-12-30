@@ -6,10 +6,11 @@
 use super::*;
 use core::sync::atomic::AtomicUsize;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 struct EmptyDir;
 impl narf_filesystem::DirOps for EmptyDir {
-    fn lookup(&self, _: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _: &str) -> Option<TcbArc<dyn FileOps>> {
         None
     }
     fn iter<'a>(
@@ -21,8 +22,8 @@ impl narf_filesystem::DirOps for EmptyDir {
 
 struct ReleaseProbe(Arc<AtomicUsize>);
 impl FsInstance for ReleaseProbe {
-    fn root(&self) -> Arc<dyn narf_filesystem::DirOps> {
-        Arc::new(EmptyDir)
+    fn root(&self) -> TcbArc<dyn narf_filesystem::DirOps> {
+        TcbArc::new(EmptyDir)
     }
     fn name(&self) -> &str {
         "mount-release-probe"
@@ -38,7 +39,7 @@ impl Drop for ReleaseProbe {
     }
 }
 
-fn context_file(released: &Arc<AtomicUsize>) -> Arc<dyn FileOps> {
+fn context_file(released: &Arc<AtomicUsize>) -> TcbArc<dyn FileOps> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let made_in = ContextNamespaces::of_caller();
     with_contexts(|contexts| {
@@ -46,7 +47,7 @@ fn context_file(released: &Arc<AtomicUsize>) -> Arc<dyn FileOps> {
             id,
             FsContext {
                 fsname: String::from("mount-release-probe"),
-                created: Some(Arc::new(ReleaseProbe(released.clone()))),
+                created: Some(TcbArc::new(ReleaseProbe(released.clone()))),
                 active: None,
                 options: BTreeMap::new(),
                 sb_flags: 0,
@@ -59,10 +60,10 @@ fn context_file(released: &Arc<AtomicUsize>) -> Arc<dyn FileOps> {
             },
         )
     });
-    Arc::new(FsContextFile { id })
+    TcbArc::new(FsContextFile { id })
 }
 
-fn entry(ops: Arc<dyn FileOps>) -> fd::FdEntry {
+fn entry(ops: TcbArc<dyn FileOps>) -> fd::FdEntry {
     fd::FdEntry {
         ops,
         offset: 0,
@@ -123,7 +124,7 @@ kernel_test_in!(
 fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
     let root_released = Arc::new(AtomicUsize::new(0));
     let child_released = Arc::new(AtomicUsize::new(0));
-    let fs: Arc<dyn FsInstance> = Arc::new(ReleaseProbe(root_released.clone()));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(ReleaseProbe(root_released.clone()));
     // An independently retained namespace mount must survive handle close.
     let namespace_mount = fs.clone();
     let root = MountRoot::of(&fs);
@@ -135,7 +136,7 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
                 fs,
                 descendants: alloc::vec![TreeMount {
                     path: String::from("/child"),
-                    fs: Arc::new(ReleaseProbe(child_released.clone())),
+                    fs: TcbArc::new(ReleaseProbe(child_released.clone())),
                     flags: 0,
                     devname: None,
                     propagation: MountPropagation::default(),
@@ -148,7 +149,7 @@ fn smoke_detached_mount_last_close_releases_tree_and_attrs() -> TestResult {
             },
         )
     });
-    let first = Arc::new(MountObjectFile::new(id, root));
+    let first = TcbArc::new(MountObjectFile::new(id, root));
     let alias = first.clone();
     drop(first);
     if !with_mounts(|mounts| mounts.contains_key(&id)) {
@@ -213,7 +214,7 @@ kernel_test_in!(
 fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
     const TASK: u64 = 0x4d4f_554e_5402;
     let released = Arc::new(AtomicUsize::new(0));
-    let fs: Arc<dyn FsInstance> = Arc::new(ReleaseProbe(released.clone()));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(ReleaseProbe(released.clone()));
     let root = MountRoot::of(&fs);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_mounts(|mounts| {
@@ -230,7 +231,7 @@ fn smoke_mount_operation_pins_attrs_after_concurrent_close() -> TestResult {
         )
     });
     let fd_no = fd::with_table(TASK, |table| {
-        table.open(entry(Arc::new(MountObjectFile::new(id, root))))
+        table.open(entry(TcbArc::new(MountObjectFile::new(id, root))))
     })
     .flatten()
     .unwrap();
@@ -274,14 +275,14 @@ fn smoke_detached_mount_keeps_its_superblock() -> TestResult {
     const BELOW: &str = "/__narf_detached_top/below";
     let auth = narf_filesystem::bootstrap_mount_authority();
     let registry = narf_filesystem::registry();
-    let active = |fs: &Arc<dyn FsInstance>| narf_filesystem::active_of(&**fs).is_some();
+    let active = |fs: &TcbArc<dyn FsInstance>| narf_filesystem::active_of(&**fs).is_some();
     for (purpose, want) in [
         (CloneFor::Detached, [true, true]),
         (CloneFor::Walk, [true, false]),
     ] {
-        let mounted =
-            ["top", "below"].map(|name| Arc::new(narf_filesystem::MemFs::new(name)) as Arc<_>);
-        let [top, below]: &[Arc<dyn FsInstance>; 2] = &mounted;
+        let mounted = ["top", "below"]
+            .map(|name| TcbArc::new(narf_filesystem::MemFs::new(name)) as TcbArc<_>);
+        let [top, below]: &[TcbArc<dyn FsInstance>; 2] = &mounted;
         let _ = crate::handlers::poll_blocking(top.root().mkdir("below"));
         let (Ok(on_top), Ok(on_below)) = (
             registry.mount_arc(&auth, TOP, top.clone()),
@@ -327,7 +328,7 @@ kernel_test_in!(
 /// So does a filesystem context, from `FSCONFIG_CMD_CREATE` on: what was made
 /// and never mounted is shut down with the last descriptor.
 fn smoke_fscontext_keeps_its_superblock() -> TestResult {
-    let fs: Arc<dyn FsInstance> = Arc::new(narf_filesystem::MemFs::new("context"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(narf_filesystem::MemFs::new("context"));
     let Ok(active) = narf_filesystem::activate_created(&fs, Some("none")) else {
         return TestResult::Fail("a new filesystem did not become active");
     };
@@ -357,7 +358,7 @@ fn smoke_fscontext_keeps_its_superblock() -> TestResult {
     if !held || narf_filesystem::active_of(&*fs).is_some() {
         return TestResult::Fail("the superblock does not go with the context");
     }
-    if !narf_filesystem::__test_flush_deactivations() || Arc::strong_count(&fs) != 1 {
+    if !narf_filesystem::__test_flush_deactivations() || TcbArc::strong_count(&fs) != 1 {
         return TestResult::Fail("a filesystem that was never mounted was not shut down");
     }
     TestResult::Pass

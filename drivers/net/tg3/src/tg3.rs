@@ -53,8 +53,8 @@ extern crate alloc;
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
-use alloc::sync::Arc;
 use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
@@ -1022,7 +1022,7 @@ impl Tg3Nic {
     pub unsafe fn bring_up(
         device: &BusDevice,
         _cap: &Cap<BusDeviceCap, Write>,
-    ) -> Result<Arc<Self>, NicError> {
+    ) -> Result<TcbArc<Self>, NicError> {
         let dma_device =
             narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| NicError::NoMemory)?;
 
@@ -1225,7 +1225,7 @@ impl Tg3Nic {
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
-        let tg3 = Arc::new(Self {
+        let tg3 = TcbArc::new(Self {
             mmio,
             tx_ring,
             tx_pool,
@@ -1367,7 +1367,7 @@ impl Tg3Nic {
 
     /// Live carrier read: the same BMSR sample
     /// [`Self::refresh_link_state`] takes, without the `&mut` store.
-    /// The RX pump holds only an `Arc<Tg3Nic>`, so the publication
+    /// The RX pump holds only an `TcbArc<Tg3Nic>`, so the publication
     /// path (issue #791) samples through this.
     pub fn live_link_up(&self) -> bool {
         // SAFETY: identity-mapped MMIO; we own the device.
@@ -1848,6 +1848,18 @@ impl narf_power::device_pm::DevicePmOps for Tg3Nic {
     }
 }
 
+/// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
+struct Tg3Pm(TcbArc<Tg3Nic>);
+
+impl narf_power::device_pm::DevicePmOps for Tg3Pm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 // ── Driver-match registration ────────────────────────────────────────
 
 /// Every probed controller, by probe order. The index is the cookie
@@ -1857,7 +1869,7 @@ impl narf_power::device_pm::DevicePmOps for Tg3Nic {
 /// traffic instead of being dropped by a singleton slot (issue
 /// #1631). The vec never shrinks, so a live controller's cookie
 /// stays valid for the kernel lifetime.
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Arc<Tg3Nic>>> =
+static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<TcbArc<Tg3Nic>>> =
     IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// `SendCtxFn` registered with `narf_net::iface` at probe time. Routes
@@ -1942,7 +1954,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // interface name. There is no tg3 detach path to withdraw the
     // entry from yet — the CONTROLLER slot is never drained either,
     // so the entry lives as long as the device does.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(Tg3Pm(dev.clone())));
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {
@@ -1970,7 +1982,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 }
 
 fn spawn_pumps(
-    device: Arc<Tg3Nic>,
+    device: TcbArc<Tg3Nic>,
     rx_prod: Producer<Frame, RX_RING_N>,
     tx_cons: Consumer<Frame, TX_RING_N>,
 ) {
@@ -1986,8 +1998,8 @@ fn spawn_pumps(
     // `dev_watchdog` (issue #796): a timer every `watchdog_timeo`
     // (5 s) that queues the reset when a transmit is stuck; it
     // stops with the device.
-    let weak: alloc::sync::Weak<dyn narf_net::watchdog::NetdevWatchdog> =
-        alloc::sync::Arc::downgrade(&device) as _;
+    let weak: narf_lib::tcb_arena::TcbWeak<dyn narf_net::watchdog::NetdevWatchdog> =
+        narf_lib::tcb_arena::TcbArc::downgrade(&device) as _;
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
 
     let d2 = device;
@@ -1996,7 +2008,7 @@ fn spawn_pumps(
     });
 }
 
-async fn tg3_rx_pump(device: Arc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
+async fn tg3_rx_pump(device: TcbArc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
     // Carrier refresh (issue #791): the datapath is polled (LinkChg
     // IRQ is a Stage-2 follow-up in this driver), so this pump is the
     // family's link observer; a BMSR transition republishes the iface
@@ -2046,7 +2058,7 @@ async fn tg3_rx_pump(device: Arc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RING_N
     }
 }
 
-async fn tg3_tx_pump(device: Arc<Tg3Nic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
+async fn tg3_tx_pump(device: TcbArc<Tg3Nic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
     while let Ok(frame) = tx_cons.recv().await {
         let _ = device.transmit(frame.payload(), &TxMeta::plain());
     }
@@ -2102,7 +2114,7 @@ fn name_for(did: u16) -> &'static str {
 
 /// One probed port, as the net stack sees it.
 ///
-/// This owns its `Arc<Tg3Nic>` rather than looking the controller up
+/// This owns its `TcbArc<Tg3Nic>` rather than looking the controller up
 /// in a module-level static. That is what makes multiple ports work:
 /// `Interface::rx_ring` / `tx_ring` return references borrowed from
 /// `&self`, so an interface with no storage of its own has to hand
@@ -2112,7 +2124,7 @@ fn name_for(did: u16) -> &'static str {
 #[derive(Debug)]
 pub struct Tg3HwNic {
     /// This port's controller; the rings are borrowed out of it.
-    nic: Arc<Tg3Nic>,
+    nic: TcbArc<Tg3Nic>,
     /// Pre-publish fallback name, used by [`narf_net::Interface::name`]
     /// before probe publishes the dynamic `eth%d` name.
     name: &'static str,
@@ -2198,7 +2210,7 @@ pub fn is_probed() -> bool {
 /// The probed controller at `index`, if it exists. The index is the
 /// cookie probe assigned (see `CONTROLLERS`); it is stable for the
 /// kernel lifetime because the vec never shrinks.
-pub fn controller(index: usize) -> Option<Arc<Tg3Nic>> {
+pub fn controller(index: usize) -> Option<TcbArc<Tg3Nic>> {
     CONTROLLERS.lock().get(index).cloned()
 }
 

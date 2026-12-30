@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Pinned control upcalls; no module pointer escapes into the net registry.
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 type Callback = extern "C" fn(u64, u32, *mut u8, usize) -> i32;
 #[derive(Debug)]
 struct Transport {
@@ -57,7 +57,7 @@ pub fn register(owner: u64, token: u64, ifindex: u32, callback: Callback) -> i32
     }
     if !narf_net::iface::set_device_control(
         &name,
-        Arc::new(narf_net::nic_wire::Control(Transport {
+        TcbArc::new(narf_net::nic_wire::Control(Transport {
             owner,
             token,
             ifindex,

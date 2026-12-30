@@ -56,6 +56,7 @@ use narf_lib::sync::SharedRegistryLock;
 
 use crate::chardev::MTD_CHAR_MAJOR;
 use crate::MtdInfo;
+use narf_lib::tcb_arena::TcbArc;
 
 const CLASS: &str = "mtd";
 
@@ -77,7 +78,7 @@ pub(crate) fn publishing() -> bool {
 }
 
 /// The `mtdN/` class device directory of a published `mtd`.
-pub(crate) fn device_dir(mtd: &Arc<MtdInfo>) -> Option<Arc<Kobject>> {
+pub(crate) fn device_dir(mtd: &Arc<MtdInfo>) -> Option<TcbArc<Kobject>> {
     PUBLISHED
         .lock()
         .iter()
@@ -89,16 +90,16 @@ struct Published {
     mtd: Arc<MtdInfo>,
     index: u32,
     /// `mtdN/`.
-    dir: Arc<Kobject>,
+    dir: TcbArc<Kobject>,
     /// The directory holding `mtdN/` and `mtdNro/`.
-    holder: Arc<Kobject>,
+    holder: TcbArc<Kobject>,
     /// Where the `mtd` glue directory hangs, when there is one.
-    glue_base: Option<Arc<Kobject>>,
+    glue_base: Option<TcbArc<Kobject>>,
 }
 
 static PUBLISHED: SharedRegistryLock<Vec<Published>> = SharedRegistryLock::new(Vec::new());
 
-pub(crate) fn sys_child(path: &[&str]) -> Arc<Kobject> {
+pub(crate) fn sys_child(path: &[&str]) -> TcbArc<Kobject> {
     let mut k = get_root();
     for c in path {
         k = get_or_create_child(&k, c);
@@ -119,7 +120,7 @@ pub fn relative_link(from: &str, to: &str) -> String {
 }
 
 /// The `/sys/devices/` directory at `parent`, when it exists.
-pub(crate) fn parent_device(parent: Option<&str>) -> Option<Arc<Kobject>> {
+pub(crate) fn parent_device(parent: Option<&str>) -> Option<TcbArc<Kobject>> {
     let mut k = sys_child(&["devices"]);
     for c in parent?.split('/').filter(|c| !c.is_empty()) {
         k = k.get_child(c)?;
@@ -154,7 +155,7 @@ fn live(w: &Weak<MtdInfo>) -> Result<Arc<MtdInfo>, FsError> {
 
 /// Add the `mtd_attrs` group (and `offset` for a partition) to
 /// `dir`, reading `mtd` through a weak reference.
-pub fn populate(dir: &Arc<Kobject>, mtd: &Arc<MtdInfo>) {
+pub fn populate(dir: &TcbArc<Kobject>, mtd: &Arc<MtdInfo>) {
     let w = Arc::downgrade(mtd);
     macro_rules! ro {
         ($name:literal, |$m:ident| $body:expr) => {{
@@ -209,7 +210,13 @@ pub fn populate(dir: &Arc<Kobject>, mtd: &Arc<MtdInfo>) {
 
 /// The device node half of a class device: `dev`, `uevent` and the
 /// links.
-fn add_node(dir: &Arc<Kobject>, name: &str, minor: u32, devtype: bool, device: Option<&Kobject>) {
+fn add_node(
+    dir: &TcbArc<Kobject>,
+    name: &str,
+    minor: u32,
+    devtype: bool,
+    device: Option<&Kobject>,
+) {
     let path = dir.path();
     let devt = format!("{MTD_CHAR_MAJOR}:{minor}\n");
     kobject_add_attr(dir, "dev", move || devt.clone());

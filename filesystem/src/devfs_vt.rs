@@ -32,6 +32,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::console_tty::{is_callers_ctty, vt_perm, TtyPort};
 use crate::uaccess::{copy_in, copy_out};
@@ -734,8 +735,8 @@ impl DevVcs {
 }
 
 impl FileOps for DevVcs {
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
-        Some(Arc::new(Self::new(self.kind, self.vt)))
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
+        Some(TcbArc::new(Self::new(self.kind, self.vt)))
     }
 
     /// `vcs_poll`: `POLLPRI` when the text changed since it was read, or was never

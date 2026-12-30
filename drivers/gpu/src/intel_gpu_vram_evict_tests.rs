@@ -33,7 +33,7 @@ fn poll_now<F: core::future::Future>(future: F) -> F::Output {
 
 pub(super) struct EvictBackend {
     platform: GtPlatform,
-    mailbox: Arc<Mailbox>,
+    mailbox: TcbArc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
     pool: narf_lib::tcb_arena::TcbArc<Vram>,
     copies: core::sync::atomic::AtomicUsize,
@@ -143,7 +143,7 @@ pub(super) fn evict_fixture(
 ) -> (
     narf_memory::frame::PhysFrame,
     narf_lib::tcb_arena::TcbArc<Vram>,
-    Arc<EvictBackend>,
+    TcbArc<EvictBackend>,
     DeviceInfo,
 ) {
     let (w, _arena, mut gt) = hardware_model(platform, ack);
@@ -172,7 +172,7 @@ pub(super) fn evict_fixture(
     }
     .unwrap();
     vram_clear::fixture_seed(0, len, bar.virt);
-    let mailbox = Arc::new(Mailbox {
+    let mailbox = TcbArc::new(Mailbox {
         status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,
@@ -181,7 +181,7 @@ pub(super) fn evict_fixture(
         })),
         pending: IrqSafeSpinLock::new(Vec::new()),
     });
-    let backend = Arc::new(EvictBackend {
+    let backend = TcbArc::new(EvictBackend {
         platform,
         mailbox,
         facts: gt.device_facts().unwrap(),

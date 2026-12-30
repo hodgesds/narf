@@ -22,9 +22,9 @@
 //!   `ext2_rename`.
 //! - OSDev Wiki, "Ext2 — Directory Entry" — wire format reference.
 
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDevice;
 use narf_filesystem::{FsError, NewDirAttrs};
@@ -1229,7 +1229,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         uid: u32,
         gid: u32,
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+    ) -> Result<TcbArc<Ext2Node<B>>, FsError> {
         self.retry_alloc(|| {
             self.try_dir_create_leaf(parent_inode_no, name, new_inode, uid, gid, crypt_ctx)
         })
@@ -1244,7 +1244,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         uid: u32,
         gid: u32,
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+    ) -> Result<TcbArc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
         let mut parent_inode = self.authoritative_inode(parent_inode_no).await?;
         if !parent_inode.is_dir() {
@@ -1307,7 +1307,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         inode: Inode,
         owner: (u32, u32),
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+    ) -> Result<TcbArc<Ext2Node<B>>, FsError> {
         self.retry_alloc(|| self.try_create_tmpfile(dir_no, inode, owner, crypt_ctx))
             .await
     }
@@ -1318,7 +1318,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         mut inode: Inode,
         (uid, gid): (u32, u32),
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+    ) -> Result<TcbArc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
         let dir = self.authoritative_inode(dir_no).await?;
         // `__ext4_new_inode`: "if (!dir || !dir->i_nlink) return -EPERM".
@@ -1398,7 +1398,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         attrs: NewDirAttrs,
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+    ) -> Result<TcbArc<Ext2Node<B>>, FsError> {
         self.retry_alloc(|| {
             self.try_dir_create_directory_crypt(parent_inode_no, name, attrs, crypt_ctx)
         })
@@ -1411,7 +1411,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         name: &[u8],
         attrs: NewDirAttrs,
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+    ) -> Result<TcbArc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
         let now = self.current_time();
         let bs = self.block_size();
@@ -2275,7 +2275,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         target: &[u8],
         owner: (u32, u32),
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+    ) -> Result<TcbArc<Ext2Node<B>>, FsError> {
         self.retry_alloc(|| {
             self.try_dir_create_symlink_crypt(parent_inode_no, name, target, owner, crypt_ctx)
         })
@@ -2289,7 +2289,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         target: &[u8],
         (uid, gid): (u32, u32),
         crypt_ctx: Option<&[u8]>,
-    ) -> Result<Arc<Ext2Node<B>>, FsError> {
+    ) -> Result<TcbArc<Ext2Node<B>>, FsError> {
         let _update = self.lock_inode_updates().await?;
         let now = self.current_time();
         if target.is_empty() {

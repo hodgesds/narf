@@ -4,6 +4,7 @@
 
 //! Concrete FRAME owner obtains real private CNM grants and retires them.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn started(secure: Option<bool>) -> Result<(NativeSession, Concrete), &'static str> {
     let (mut session, concrete) = setup()?;
@@ -48,7 +49,7 @@ fn granted_and_terminal() -> Result<(), &'static str> {
             let (mut session, concrete) = started(secure)?;
             boot_p2p::management::register_session(
                 &mut session,
-                Arc::downgrade(&concrete.child),
+                TcbArc::downgrade(&concrete.child),
                 concrete.authority()?,
                 0xd0,
                 &[4, 9],
@@ -259,7 +260,7 @@ fn terminal_cleanup_loss() -> Result<(), &'static str> {
         let (mut session, concrete) = started(Some(true))?;
         boot_p2p::management::register_session(
             &mut session,
-            Arc::downgrade(&concrete.child),
+            TcbArc::downgrade(&concrete.child),
             concrete.authority()?,
             0xd0,
             &[4, 9],

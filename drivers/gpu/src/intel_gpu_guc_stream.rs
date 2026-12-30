@@ -24,6 +24,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN,
 };
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{readiness::Readiness, sync::SharedRegistryLock};
 
 const MAX_CARDS: usize = 64;
@@ -1023,12 +1024,12 @@ fn stat() -> Stat {
     }
 }
 impl FileOps for Node {
-    fn open_instance_checked(&self, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         self.gate.check()?;
         if write {
             return Err(FsError::ReadOnly);
         }
-        Ok(Some(Arc::new(File {
+        Ok(Some(TcbArc::new(File {
             session: StreamSession::open(self.index)?,
             gate: self.gate,
         })))
@@ -1173,12 +1174,12 @@ pub(crate) fn visible(index: u32) -> bool {
         && crate::drm_registry::card(index)
             .is_some_and(|c| c.vendor_id() == 0x8086 && c.intel_user_backend().is_some())
 }
-pub(crate) fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+pub(crate) fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let index = name.strip_prefix("guc-log-stream")?.parse::<u32>().ok()?;
     if name != alloc::format!("guc-log-stream{index}") || !visible(index) {
         return None;
     }
-    Some(Arc::new(Node {
+    Some(TcbArc::new(Node {
         index,
         gate: Gate::PHYSICAL,
     }))

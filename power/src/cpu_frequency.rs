@@ -126,7 +126,7 @@ async fn record_cpu_info() {
 // Register once on the BSP, so creating the shared CPU hierarchy cannot
 // race another CPU. The read itself is local cache access.
 fn install_sysfs_reader(
-    cpu_dir: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>,
+    cpu_dir: &narf_lib::tcb_arena::TcbArc<narf_filesystem::sysfs::Kobject>,
     cpu: u32,
     measure: fn(u32) -> Option<u64>,
 ) {

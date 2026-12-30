@@ -26,7 +26,7 @@ struct Row {
     space: Arc<AddressSpace>,
     base: u64,
     len: u64,
-    file: Arc<dyn FileOps>,
+    file: narf_lib::tcb_arena::TcbArc<dyn FileOps>,
     offset: u64,
 }
 

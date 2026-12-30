@@ -18,7 +18,6 @@
 //! those namespace-keyed objects.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use narf_filesystem::{mqueuefs, FileOps, MqueueAttr, MqueueOpenOptions};
@@ -28,6 +27,7 @@ use crate::handlers::{copy_user_cstr, current_task_id};
 use crate::syscall::{SyscallReturn, TrapContext};
 
 use crate::errno::{to_ret as err, *};
+use narf_lib::tcb_arena::TcbArc;
 
 // open-flag bits we honour (shared with the generic open path).
 const O_NONBLOCK: u64 = 0o4000;
@@ -95,10 +95,12 @@ fn namespace_id(task: u64) -> u64 {
 }
 
 /// Build a mount of the IPC namespace that the context was made in.
-pub fn mount_namespace(made_in: &narf_filesystem::MadeIn) -> Arc<dyn narf_filesystem::FsInstance> {
+pub fn mount_namespace(
+    made_in: &narf_filesystem::MadeIn,
+) -> TcbArc<dyn narf_filesystem::FsInstance> {
     let namespace = made_in.ipc_ns();
     let namespace = namespace.unwrap_or_else(|| namespace_id(current_task_id()));
-    Arc::new(narf_filesystem::MqueueFs::new(namespace))
+    TcbArc::new(narf_filesystem::MqueueFs::new(namespace))
 }
 
 fn mq_errno(error: narf_filesystem::MqueueError) -> i64 {
@@ -307,7 +309,7 @@ pub fn sys_mq_open(ctx: &mut dyn TrapContext) {
 /// Helper bundling the closure for `fd::with_table` open — keeps the
 /// borrow of `task` short and the call sites readable.
 fn task_open(
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     flags: u32,
     status_flags: u32,
 ) -> impl FnOnce(&mut fd::FdTable) -> Option<u32> {
@@ -712,7 +714,7 @@ pub(crate) fn mount_reference(
     task: u64,
     path: &str,
     mount_id: Option<u64>,
-) -> Option<(bool, Arc<narf_filesystem::SuperActive>)> {
+) -> Option<(bool, TcbArc<narf_filesystem::SuperActive>)> {
     let (id, root, active) = crate::handlers::mount_reference_at(task, path)?;
     (Some(id) == mount_id).then_some((root, active))
 }
@@ -725,7 +727,7 @@ pub(crate) fn register_fd_tmpfile(
     fd: u32,
     dir: &str,
     mount_id: Option<u64>,
-    parent: &Arc<dyn narf_filesystem::DirOps>,
+    parent: &TcbArc<dyn narf_filesystem::DirOps>,
 ) {
     let opened = crate::fd::with_table(task, |t| {
         t.get(fd).map(|e| e.ops.clone()).zip(t.description(fd))

@@ -32,6 +32,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::ram::RamBlockDevice;
 use narf_filesystem::{FileOps, FsInstance};
@@ -76,7 +77,7 @@ type KeepAlive = Option<alloc::boxed::Box<dyn core::any::Any>>;
 /// Give the harness task an address space, install `ops` as an fd opened
 /// read-write, and run `body` against them.
 fn with_file(
-    make_ops: impl FnOnce() -> Result<(Arc<dyn FileOps>, KeepAlive), &'static str>,
+    make_ops: impl FnOnce() -> Result<(TcbArc<dyn FileOps>, KeepAlive), &'static str>,
     hole_fault_zero: bool,
     body: impl FnOnce(&Fixture) -> Result<(), &'static str>,
 ) -> TestResult {
@@ -96,7 +97,7 @@ fn with_file(
             let fd = crate::fd::install(
                 FAKE_TASK,
                 crate::fd::FdEntry {
-                    ops: Arc::clone(&ops),
+                    ops: TcbArc::clone(&ops),
                     offset: 0,
                     flags: 0,
                     status_flags: O_RDWR,

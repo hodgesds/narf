@@ -9,10 +9,11 @@
 
 use super::*;
 use narf_filesystem::sysfs::Kobject;
+use narf_lib::tcb_arena::TcbArc;
 
 struct Published {
     monitor: Arc<Monitor>,
-    node: Arc<Kobject>,
+    node: TcbArc<Kobject>,
 }
 impl Published {
     fn new(card: u32, platform: GtPlatform) -> Self {

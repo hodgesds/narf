@@ -34,15 +34,15 @@ they grow with a spinlock held (lib spec §3.20).
 ## Leftovers, with reasons
 
 - `Arc<TxQueue>`: public driver trait (`TxBackpressure::tx_queue`)
-  returns it and construction uses `Arc::new_cyclic`; `TcbArc` has no
-  cyclic constructor and the type cannot change without editing
+  returns it, and the type cannot change without editing
   outside `net/`. The queue *contents* (bands, lists) are arena-backed.
 - Raw-refcount `Arc`s (timer/work reconstruction via
-  `Arc::from_raw`/`into_raw`/`increment_strong_count`): `Arc<BondDev>`,
-  wireguard `Arc<Peer>`, TCP owner/neighbour-timer `Arc`s, VLAN
-  GARP/MRP applicants, watchdog, skmsg psock. `TcbArc` has no raw API.
+  `Arc::from_raw`/`into_raw`/`increment_strong_count`): wireguard
+  `Arc<Peer>`, TCP owner/neighbour-timer `Arc`s, VLAN GARP/MRP
+  applicants, watchdog, skmsg psock. `TcbArc` has the raw API now, and
+  `BondDev` uses it; these are shared with owners outside a registry.
   Their registry buffers are arena-backed.
-- Dyn/unsized payloads (`TcbArc`/`TcbBox` are sized-only):
+- Dyn/unsized payloads, which still are plain `Arc`/`Box`:
   `Arc<dyn TxBackpressure/OpenStopTarget/DeviceControl/CanDevice/
   MacsecOffload/RxFlowSteer>`, `Box<dyn Interface>`, neighbour
   `Box<dyn FnOnce>` continuations, `Arc<str>` interface names.

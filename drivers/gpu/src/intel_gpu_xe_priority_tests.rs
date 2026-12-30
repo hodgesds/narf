@@ -59,7 +59,7 @@ fn registered_info(
     gt: &mut GuCGt<Window, Arena>,
     w: &Window,
     platform: GtPlatform,
-) -> (Arc<Mailbox>, DeviceInfo, u32) {
+) -> (TcbArc<Mailbox>, DeviceInfo, u32) {
     let (mailbox, info) = setup(gt, w, platform);
     let card = Arc::new(crate::drm_devfs_bridge::IntelGpuCard::new(
         alloc::string::String::new(),

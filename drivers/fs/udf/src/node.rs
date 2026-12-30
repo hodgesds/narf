@@ -30,6 +30,7 @@ use narf_filesystem::{
     Mode, ReaddirEntry, Stat,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::descriptor::read_descriptor_tag;
 use super::fid::{decode_fid, fid_record_length, Fid, FID_HEADER_LEN};
@@ -78,7 +79,7 @@ impl UdfNodeState {
 /// A file or directory in a UDF volume.
 #[derive(Debug)]
 pub struct UdfNode<B: BlockDevice> {
-    pub volume: Arc<UdfVolume<B>>,
+    pub volume: TcbArc<UdfVolume<B>>,
     pub state: IrqSafeSpinLock<UdfNodeState>,
     /// Absolute LSN of this file's ICB, mirrored out of the state at
     /// construction (it never changes for a node) so the page-cache
@@ -97,7 +98,7 @@ impl<B: BlockDevice + 'static> UdfNode<B> {
     /// root entry's layout and times decoded at mount (Linux reads the root
     /// inode in `udf_fill_super`).
     pub fn root_from_icb(
-        volume: Arc<UdfVolume<B>>,
+        volume: TcbArc<UdfVolume<B>>,
         icb: LongAd,
         decoded: (EntryLayout, EntryTimes),
     ) -> Self {
@@ -127,7 +128,7 @@ impl<B: BlockDevice + 'static> UdfNode<B> {
     }
 
     /// Construct a node from a child FID.
-    pub fn from_fid(volume: Arc<UdfVolume<B>>, fid: &Fid) -> Result<Self, FsError> {
+    pub fn from_fid(volume: TcbArc<UdfVolume<B>>, fid: &Fid) -> Result<Self, FsError> {
         let icb_lsn = volume.translate_long_ad(&fid.icb)?;
         let mode = if fid.is_directory() {
             Mode::DIR_RO
@@ -157,7 +158,7 @@ impl<B: BlockDevice + 'static> UdfNode<B> {
     /// A child node with its ICB read, as Linux's lookup does (`udf_iget`
     /// → `udf_fill_inode`), so `stat` reports the real size and times
     /// rather than a placeholder until the first `read`.
-    async fn load_fid(volume: &Arc<UdfVolume<B>>, fid: &Fid) -> Result<Self, FsError> {
+    async fn load_fid(volume: &TcbArc<UdfVolume<B>>, fid: &Fid) -> Result<Self, FsError> {
         let node = Self::from_fid(volume.clone(), fid)?;
         let icb_lsn = node.state.lock().icb_lsn;
         let icb = read_and_decode_icb(volume, icb_lsn).await?;
@@ -518,7 +519,7 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
 
     fn dcache_identity(&self) -> (usize, u64, u64) {
         (
-            Arc::as_ptr(&self.volume) as *const () as usize,
+            TcbArc::as_ptr(&self.volume) as *const () as usize,
             0,
             self.icb_lsn,
         )
@@ -528,7 +529,7 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
         true
     }
 
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, _name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Disk-backed FS — synchronous lookup is unsupported. The
         // VFS prefers `lookup_async` automatically.
         None
@@ -536,35 +537,35 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
 
     // No synchronous answer: `lookup`'s `None` is not proof of absence, so
     // the fallible forms say so and the VFS caches nothing from them.
-    fn try_lookup(&self, _name: &str) -> Result<Arc<dyn FileOps>, FsError> {
+    fn try_lookup(&self, _name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn try_lookup_dir(&self, _name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, _name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         Err(FsError::Unsupported)
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move {
             let fid = self
                 .find_fid(|fid| names_match(&fid.identifier, name))
                 .await?;
             let node = UdfNode::load_fid(&self.volume, &fid).await?;
-            Ok(Arc::new(node) as Arc<dyn FileOps>)
+            Ok(TcbArc::new(node) as TcbArc<dyn FileOps>)
         })
     }
 
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> {
         None
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move {
             let fid = self
                 .find_fid(|fid| names_match(&fid.identifier, name) && fid.is_directory())
                 .await?;
             let node = UdfNode::load_fid(&self.volume, &fid).await?;
-            Ok(Arc::new(node) as Arc<dyn DirOps>)
+            Ok(TcbArc::new(node) as TcbArc<dyn DirOps>)
         })
     }
 
@@ -614,11 +615,11 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
-    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
-    fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
@@ -626,7 +627,11 @@ impl<B: BlockDevice + 'static> DirOps for UdfNode<B> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
-    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(
+        &'a self,
+        _name: &'a str,
+        _target: &'a str,
+    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 
@@ -686,7 +691,7 @@ impl<B: BlockDevice + 'static> FidStream<'_, B> {
 /// is visited, and the error says what stopped the walk (Linux
 /// `udf_fiiter_init`, `udf_fiiter_advance`).
 async fn scan_directory<B: BlockDevice + 'static>(
-    volume: &Arc<UdfVolume<B>>,
+    volume: &TcbArc<UdfVolume<B>>,
     state: &IrqSafeSpinLock<UdfNodeState>,
     visit: &mut (dyn FnMut(Fid) -> bool + Send),
 ) -> Result<(), FsError> {

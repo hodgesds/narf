@@ -10,8 +10,7 @@
 extern crate alloc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::page_cache::{register_for_reclaim, CacheFolio, FileMapping, PageCache, PageKey};
 
@@ -37,8 +36,8 @@ fn clean_order_folio(order: u8, fill: u8) -> CacheFolio {
 }
 
 /// A cache whose pages reclaim finds.
-fn registered_cache() -> Arc<PageCache> {
-    let cache = Arc::new(PageCache::new());
+fn registered_cache() -> TcbArc<PageCache> {
+    let cache = TcbArc::new(PageCache::new());
     register_for_reclaim(&cache);
     cache
 }
@@ -206,7 +205,7 @@ kernel_test_in!("filesystem/page_cache", smoke_page_cache_never_evicts_dirty);
 /// Reclaim finds the pages that were in a cache before it was registered, and does not
 /// take one that somebody holds.
 fn smoke_page_cache_is_known_to_reclaim_once_registered() -> TestResult {
-    let cache = Arc::new(PageCache::new());
+    let cache = TcbArc::new(PageCache::new());
     cache.__insert_folio_for_test(key(0), clean_folio(0));
     if cache.__reclaim_for_test(key(0), key(8)) != 0 {
         return TestResult::Fail("reclaim took a page that it has no name for");
@@ -288,7 +287,7 @@ kernel_test_in!(
 /// A page installed in a borrowed user PTE carries an external folio hold.
 /// Reclaim may evict it only after the last PTE releases that hold.
 fn smoke_page_cache_mapped_folio_is_pinned_until_unmap() -> TestResult {
-    let cache = alloc::sync::Arc::new(PageCache::new());
+    let cache = TcbArc::new(PageCache::new());
     let mapping = FileMapping::new(cache.clone(), 7, 42);
     cache.__insert_folio_for_test(
         PageKey {
@@ -324,7 +323,7 @@ kernel_test_in!(
 fn smoke_page_cache_store_forgets_icache_sync() -> TestResult {
     use narf_memory::icache::{__is_synced_for_test, __sync_for_test};
 
-    let cache = alloc::sync::Arc::new(PageCache::new());
+    let cache = TcbArc::new(PageCache::new());
     let mapping = FileMapping::new(cache.clone(), 7, 43);
     cache.__insert_folio_for_test(
         PageKey {
@@ -379,7 +378,7 @@ kernel_test_in!(
 /// the cache. A dirty page, a user-mapped page and a page someone holds all
 /// stay; the mapped one becomes droppable once unmapped.
 fn smoke_page_cache_drop_clean_range_spares_dirty_mapped_and_held() -> TestResult {
-    let cache = alloc::sync::Arc::new(PageCache::new());
+    let cache = TcbArc::new(PageCache::new());
     let mapping = FileMapping::new(cache.clone(), 7, 42);
     for page in 0..5 {
         cache.__insert_folio_for_test(
@@ -605,7 +604,6 @@ kernel_test_in!(
 mod fill_protocol {
     use super::*;
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use core::future::Future;
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -918,7 +916,7 @@ mod fill_protocol {
     /// Reclaim never touches a fill ticket (it owns no frame yet) and the
     /// later publication accounts the folio exactly once.
     fn smoke_page_cache_reclaim_skips_fill_tickets() -> TestResult {
-        let cache = Arc::new(PageCache::new());
+        let cache = TcbArc::new(PageCache::new());
         let gate = AtomicBool::new(false);
         let runs = AtomicUsize::new(0);
         let mut fill = gated_fill(&cache, 7, &gate, &runs, 0x77, false);

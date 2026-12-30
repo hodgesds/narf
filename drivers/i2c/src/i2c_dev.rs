@@ -51,6 +51,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sysfs::{
     get_or_create_child, get_root, kobject_add_attr, kobject_add_uevent_attr,
@@ -138,12 +139,12 @@ impl I2cDevNode {
 
 struct Published {
     adapter: Arc<I2cAdapter>,
-    dir: Arc<Kobject>,
-    node: Arc<I2cDevNode>,
+    dir: TcbArc<Kobject>,
+    node: TcbArc<I2cDevNode>,
 }
 
-static PUBLISHED: SharedRegistryLock<Vec<Arc<Published>>> = SharedRegistryLock::new(Vec::new());
-static CLIENT_DIRS: SharedRegistryLock<Vec<(Arc<I2cClient>, Arc<Kobject>)>> =
+static PUBLISHED: SharedRegistryLock<Vec<TcbArc<Published>>> = SharedRegistryLock::new(Vec::new());
+static CLIENT_DIRS: SharedRegistryLock<Vec<(Arc<I2cClient>, TcbArc<Kobject>)>> =
     SharedRegistryLock::new(Vec::new());
 
 /// The relative symlink sysfs stores for a link in directory `from_dir`
@@ -161,7 +162,7 @@ fn rel_link(from_dir: &str, to: &str) -> String {
     out
 }
 
-fn sys_child(path: &[&str]) -> Arc<Kobject> {
+fn sys_child(path: &[&str]) -> TcbArc<Kobject> {
     let mut k = get_root();
     for c in path {
         k = get_or_create_child(&k, c);
@@ -170,7 +171,7 @@ fn sys_child(path: &[&str]) -> Arc<Kobject> {
 }
 
 /// `/sys/bus/i2c/{devices,drivers}` (`bus_register(&i2c_bus_type)`).
-fn bus_devices() -> Arc<Kobject> {
+fn bus_devices() -> TcbArc<Kobject> {
     let _ = sys_child(&["bus", "i2c", "drivers"]);
     sys_child(&["bus", "i2c", "devices"])
 }
@@ -178,7 +179,7 @@ fn bus_devices() -> Arc<Kobject> {
 /// The adapter's parent directory under `/sys/devices`: the driver's
 /// [`crate::I2cBus::sysfs_parent`] when that device is published,
 /// `/sys/devices` itself otherwise (a parentless `device_add`).
-fn parent_dir(adapter: &I2cAdapter) -> Arc<Kobject> {
+fn parent_dir(adapter: &I2cAdapter) -> TcbArc<Kobject> {
     let devices = sys_child(&["devices"]);
     adapter
         .bus()
@@ -256,7 +257,7 @@ pub fn attach_adapter(adapter: &Arc<I2cAdapter>) {
         rel_link("/sys/dev/char", &cpath),
     );
 
-    let node = Arc::new(I2cDevNode {
+    let node = TcbArc::new(I2cDevNode {
         adapter: adapter.clone(),
         meta: IrqSafeSpinLock::new(NodeMeta {
             uid: 0,
@@ -264,7 +265,7 @@ pub fn attach_adapter(adapter: &Arc<I2cAdapter>) {
             perms: 0o600,
         }),
     });
-    PUBLISHED.lock().push(Arc::new(Published {
+    PUBLISHED.lock().push(TcbArc::new(Published {
         adapter: adapter.clone(),
         dir: dir.clone(),
         node,
@@ -315,7 +316,7 @@ pub fn detach_adapter(adapter: &Arc<I2cAdapter>) {
     parent_of(&entry.dir).map(|p| p.remove_child(&name));
 }
 
-fn parent_of(dir: &Arc<Kobject>) -> Option<Arc<Kobject>> {
+fn parent_of(dir: &TcbArc<Kobject>) -> Option<TcbArc<Kobject>> {
     let path = dir.path();
     let parent = path.rsplit_once('/')?.0;
     let mut k = get_root();
@@ -329,7 +330,7 @@ fn parent_of(dir: &Arc<Kobject>) -> Option<Arc<Kobject>> {
     Some(k)
 }
 
-fn published(adapter: &I2cAdapter) -> Option<Arc<Published>> {
+fn published(adapter: &I2cAdapter) -> Option<TcbArc<Published>> {
     PUBLISHED
         .lock()
         .iter()
@@ -339,7 +340,7 @@ fn published(adapter: &I2cAdapter) -> Option<Arc<Published>> {
 
 /// The adapter device's sysfs directory (`/sys/devices/.../i2c-<N>`), while
 /// it is published: what a DRM connector's `ddc` link points at.
-pub fn adapter_kobject(adapter: &I2cAdapter) -> Option<Arc<Kobject>> {
+pub fn adapter_kobject(adapter: &I2cAdapter) -> Option<TcbArc<Kobject>> {
     published(adapter).map(|p| p.dir.clone())
 }
 
@@ -519,7 +520,7 @@ fn delete_device_store(adapter: &Arc<I2cAdapter>, buf: &[u8]) -> Result<(), FsEr
 
 // ── devfs ──────────────────────────────────────────────────────────────
 
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let nr: u32 = name.strip_prefix("i2c-")?.parse().ok()?;
     if format!("i2c-{nr}") != name {
         return None;
@@ -582,7 +583,7 @@ impl FileOps for I2cDevNode {
 
     /// `i2cdev_open`, behind NARF's `CAP_SYS_RAWIO` gate (module docs):
     /// a fresh anonymous client per open, ENODEV once the adapter is gone.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !narf_filesystem::caller_capable(CAP_SYS_RAWIO) {
             return Err(FsError::OperationNotPermitted);
         }
@@ -592,11 +593,11 @@ impl FileOps for I2cDevNode {
 
 /// `i2cdev_open` without the capability gate: the per-open file of
 /// `adapter`. Kernel-internal and test entry point.
-pub fn open_client(adapter: &Arc<I2cAdapter>) -> Result<Arc<dyn FileOps>, FsError> {
+pub fn open_client(adapter: &Arc<I2cAdapter>) -> Result<TcbArc<dyn FileOps>, FsError> {
     let entry = published(adapter)
         .filter(|_| adapter.is_live())
         .ok_or(FsError::NoDevice)?;
-    Ok(Arc::new(I2cDevFile {
+    Ok(TcbArc::new(I2cDevFile {
         // i2cdev_open → i2c_get_adapter.
         adapter: AdapterUser::new(adapter).ok_or(FsError::NoDevice)?,
         node: entry.node.clone(),
@@ -618,7 +619,7 @@ struct Client {
 struct I2cDevFile {
     /// Put back when the file is closed (`i2cdev_release`).
     adapter: AdapterUser,
-    node: Arc<I2cDevNode>,
+    node: TcbArc<I2cDevNode>,
     client: IrqSafeSpinLock<Client>,
 }
 

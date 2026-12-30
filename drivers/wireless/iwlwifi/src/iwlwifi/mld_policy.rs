@@ -8,8 +8,6 @@
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;
 use alloc::sync::Arc;
-#[cfg(feature = "builtin")]
-use alloc::sync::Weak;
 use core::sync::atomic::{AtomicBool, AtomicI8, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_wireless::reg::RegulatoryDomain;
@@ -236,7 +234,7 @@ pub(super) struct ScanAuthority(Arc<ScanProof>);
 #[cfg(feature = "builtin")]
 struct ScanProof {
     policy: Transaction,
-    device: Weak<super::device::Device>,
+    device: narf_lib::tcb_arena::TcbWeak<super::device::Device>,
     event: narf_wireless::ap_control::RadioEventAuthority,
     cancel: Arc<AtomicBool>,
 }
@@ -244,7 +242,7 @@ struct ScanProof {
 impl ScanAuthority {
     pub fn new(
         policy: Transaction,
-        device: Weak<super::device::Device>,
+        device: narf_lib::tcb_arena::TcbWeak<super::device::Device>,
         event: narf_wireless::ap_control::RadioEventAuthority,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, &'static str> {

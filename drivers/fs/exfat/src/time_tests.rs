@@ -17,6 +17,7 @@ use narf_lib::id::DomainId;
 use super::dir::{MAX_SEC, MIN_SEC};
 use super::tests::{build_exfat_image, exfat_file_entry, poll_once};
 use super::volume::ExfatVolume;
+use narf_lib::tcb_arena::TcbArc;
 
 const SEC: WallNs = 1_000_000_000;
 /// 2001-01-01, long before any change that a test makes.
@@ -28,7 +29,7 @@ fn now() -> WallNs {
     now.max(WallNs::from(MIN_SEC) * SEC) / 10_000_000 * 10_000_000
 }
 
-type Volume = Arc<ExfatVolume<RamBlockDevice>>;
+type Volume = TcbArc<ExfatVolume<RamBlockDevice>>;
 
 fn mount(device: &Arc<RamBlockDevice>) -> Option<Volume> {
     poll_once(ExfatVolume::mount(device.clone(), DomainId::DRIVER_0))?.ok()

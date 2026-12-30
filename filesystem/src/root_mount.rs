@@ -22,7 +22,7 @@
 //!
 //! Drivers register their `(FsType, factory_fn)` at boot time via
 //! [`register_fs_factory`]. The factory takes a parent block
-//! device and returns an `Arc<dyn FsInstance>` ready to mount.
+//! device and returns an `TcbArc<dyn FsInstance>` ready to mount.
 //!
 //! Per-device root-device selection (commonly `root=/dev/nvme0n1p2`
 //! on Linux) is a follow-up — currently we mount the first
@@ -32,11 +32,11 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_block::fs_detect::{detect_filesystem, FsType};
 use narf_block::BlockDeviceSync;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::{FsError, FsInstance, TmpFs};
@@ -45,7 +45,7 @@ use crate::{FsError, FsInstance, TmpFs};
 /// the corresponding `FsInstance`. Returns an `FsError` on
 /// superblock-validation failure (in which case the walker skips
 /// this candidate and tries the next).
-pub type FsFactory = fn(Arc<dyn BlockDeviceSync>) -> Result<Arc<dyn FsInstance>, FsError>;
+pub type FsFactory = fn(TcbArc<dyn BlockDeviceSync>) -> Result<TcbArc<dyn FsInstance>, FsError>;
 
 static FS_FACTORIES: IrqSafeSpinLock<TcbVec<(FsType, FsFactory)>> =
     IrqSafeSpinLock::new(TcbVec::new());
@@ -288,7 +288,7 @@ fn build_named_root(
     detect: FsType,
     source: &str,
     options: &RootMountOptions,
-) -> Result<Arc<dyn FsInstance>, RootMountError> {
+) -> Result<TcbArc<dyn FsInstance>, RootMountError> {
     let name = fstype_name(detect).ok_or(RootMountError::NoFactory(detect))?;
     let fs_type = crate::lookup_fstype(name).ok_or(RootMountError::NoFactory(detect))?;
     let mut data = String::from(options.flags.as_deref().unwrap_or(""));
@@ -323,14 +323,16 @@ pub const ROOT_TMPFS_OVERLAY_NAME: &str = "root-tmpfs-overlay";
 /// of half of managed RAM.  Root ownership and mode are copied from the lower
 /// root so mounting the overlay cannot weaken the installed system's top-level
 /// DAC policy before any copy-up occurs.
-pub fn tmpfs_overlay_root(lower: Arc<dyn FsInstance>) -> Result<Arc<dyn FsInstance>, FsError> {
+pub fn tmpfs_overlay_root(
+    lower: TcbArc<dyn FsInstance>,
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let lower_root = lower.root();
     let (uid, gid) = lower_root.dir_owners();
     let upper = TmpFs::from_options("mode=0755", uid, gid)?;
     let upper_root = upper.root();
     upper_root.set_dir_mode(lower_root.dir_mode());
     upper_root.set_dir_owners(uid, gid);
-    Ok(Arc::new(
+    Ok(TcbArc::new(
         crate::overlayfs::OverlayFs::new(
             ROOT_TMPFS_OVERLAY_NAME,
             upper_root,
@@ -569,7 +571,7 @@ pub(crate) enum RootVolumeKind {
 }
 
 pub(crate) fn root_volume_kind(
-    dev: &Arc<dyn BlockDeviceSync>,
+    dev: &TcbArc<dyn BlockDeviceSync>,
 ) -> Result<Option<RootVolumeKind>, RootMountError> {
     match narf_block::encrypted::probe_luks_volume(dev.as_ref()) {
         Ok(Some(_)) => Ok(Some(RootVolumeKind::Luks)),

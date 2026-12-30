@@ -244,11 +244,11 @@ fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) ->
         }
         let mut state = socket.state.lock();
         let SocketState::InetRaw {
-            local_addr,
+            ref mut local_addr,
             peer,
             inbox,
-            rx_bytes,
-            icmp_filter,
+            ref mut rx_bytes,
+            ref mut icmp_filter,
             ..
         } = &mut *state
         else {

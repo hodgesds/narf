@@ -86,7 +86,7 @@ pub(crate) fn sys_socket_sendmsg(ctx: &mut dyn TrapContext) {
 /// socket. `allow_msg_eor` is true only for sendmmsg, matching Linux's
 /// `allowed_msghdr_flags` argument.
 pub(super) fn sendmsg_on_socket(
-    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    sock: &narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>,
     msg_ptr: u64,
     mut flags: u32,
     allow_msg_eor: bool,
@@ -425,7 +425,7 @@ pub(super) fn sendmsg_on_socket(
 /// ordinary blocking syscall supplies a trap context and enters this loop.
 fn unix_stream_sendmsg_all(
     ctx: &mut dyn TrapContext,
-    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    sock: &narf_lib::tcb_arena::TcbArc<crate::socket::SocketFile>,
     total: &[u8],
     fds: alloc::vec::Vec<crate::socket::ScmRightsFile>,
     explicit_cred: Option<crate::socket::Ucred>,

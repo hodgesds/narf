@@ -5,9 +5,10 @@
 //! Common Device::step regression over the actual RFH and native TX queues.
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 struct Fixture {
-    device: Option<Arc<Device>>,
+    device: Option<TcbArc<Device>>,
     firmware: super::super::runtime::model::Firmware,
     producer: Producer<Frame, TX_RING_N>,
     policy_db: Arc<narf_wireless::reg::db::Database>,
@@ -39,7 +40,7 @@ impl Fixture {
             .unwrap();
         let mut phy = super::super::ht_vht::Local::from_nvm(0, 1, 1);
         phy.eht = eht;
-        let device = Arc::new_cyclic(|me| Device {
+        let device = TcbArc::new_cyclic(|me| Device {
             // Private model owners must not consume the adapter's cached
             // production wlan-name reservation. Other families legitimately
             // allocate a name once its test registration is removed.
@@ -154,7 +155,7 @@ impl Drop for Fixture {
             return;
         };
         *device.control.try_lock().unwrap() = None;
-        let device = Arc::try_unwrap(device).expect("private fixture owner");
+        let device = TcbArc::try_unwrap(device).expect("private fixture owner");
         let state = device.state.into_inner();
         // SAFETY: only model::create produced this unarmed hardware. No
         // future or device reference remains, and firmware storage is live

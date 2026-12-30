@@ -63,6 +63,7 @@ use narf_drivers_usb::{
 #[cfg(feature = "builtin")]
 use narf_drivers_wireless_rtl_usb::{UsbControl, UsbIo};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 #[cfg(feature = "builtin")]
 pub(super) type Backend = usb_firmware::Backend<UsbControl, UsbIo>;
@@ -137,7 +138,7 @@ pub(super) fn chip(vendor: u16, product: u16) -> Option<u16> {
 #[cfg(feature = "builtin")]
 struct Bound {
     device: Arc<USBDevice>,
-    station: Option<Arc<Station>>,
+    station: Option<TcbArc<Station>>,
     lifecycle: Option<Arc<Lifecycle<Backend>>>,
     /// Fixed by the first attach; every restart generation reuses it.
     origin: Option<Origin>,
@@ -162,7 +163,7 @@ pub(super) struct Origin {
 #[cfg(feature = "builtin")]
 pub(super) struct Current {
     pub(super) device: Arc<USBDevice>,
-    pub(super) station: Arc<Station>,
+    pub(super) station: TcbArc<Station>,
     pub(super) lifecycle: Arc<Lifecycle<Backend>>,
     pub(super) origin: Origin,
 }
@@ -273,7 +274,7 @@ pub(super) fn driver_name(did: u16) -> &'static str {
 
 /// The published RTL8821CU/RTL8822BU station shell claimed on USB `slot_id`.
 #[cfg(feature = "builtin")]
-pub(super) fn station(slot_id: u8) -> Option<Arc<Station>> {
+pub(super) fn station(slot_id: u8) -> Option<TcbArc<Station>> {
     BOUND
         .lock()
         .iter()
@@ -283,10 +284,12 @@ pub(super) fn station(slot_id: u8) -> Option<Arc<Station>> {
 
 /// True while `device` is still bound and `station` is its generation.
 #[cfg(feature = "builtin")]
-pub(super) fn is_current(device: &Arc<USBDevice>, station: &Arc<Station>) -> bool {
+pub(super) fn is_current(device: &Arc<USBDevice>, station: &TcbArc<Station>) -> bool {
     BOUND.lock().iter().any(|b| {
         Arc::ptr_eq(&b.device, device)
-            && b.station.as_ref().is_some_and(|s| Arc::ptr_eq(s, station))
+            && b.station
+                .as_ref()
+                .is_some_and(|s| TcbArc::ptr_eq(s, station))
     })
 }
 
@@ -529,7 +532,7 @@ async fn attach(device: Arc<USBDevice>, did: u16) -> Result<(), Error> {
 pub(super) struct Generation {
     device: Arc<USBDevice>,
     pub(super) lifecycle: Arc<Lifecycle<Backend>>,
-    pub(super) station: Arc<Station>,
+    pub(super) station: TcbArc<Station>,
     factory: Factory,
     /// The backend moves into the lifecycle on the first attempt whose
     /// firmware image is registered; until then it stays here, unclaimed.
@@ -545,7 +548,7 @@ impl Generation {
     /// the fresh shell withdrawn again.
     pub(super) fn publish(
         device: &Arc<USBDevice>,
-        old: Option<&Arc<Station>>,
+        old: Option<&TcbArc<Station>>,
         name: &'static str,
         factory: Factory,
         backend: Box<Backend>,
@@ -580,10 +583,10 @@ impl Generation {
         product: u16,
         name: &'static str,
         mac: [u8; 6],
-    ) -> (Arc<Lifecycle<Backend>>, Arc<Station>) {
+    ) -> (Arc<Lifecycle<Backend>>, TcbArc<Station>) {
         let lifecycle: Arc<Lifecycle<Backend>> =
             Arc::new(Lifecycle::new(did).on(super::phy8821c::Interface::Usb { vendor, product }));
-        let station = Arc::new(Station::new(
+        let station = TcbArc::new(Station::new(
             name,
             mac,
             lifecycle.clone(),
@@ -597,8 +600,8 @@ impl Generation {
     #[inline(never)]
     fn install(
         device: &Arc<USBDevice>,
-        old: Option<&Arc<Station>>,
-        station: &Arc<Station>,
+        old: Option<&TcbArc<Station>>,
+        station: &TcbArc<Station>,
         lifecycle: &Arc<Lifecycle<Backend>>,
     ) -> bool {
         let mut all = BOUND.lock();
@@ -606,7 +609,7 @@ impl Generation {
             Some(entry)
                 if match (old, entry.station.as_ref()) {
                     (None, None) => true,
-                    (Some(old), Some(current)) => Arc::ptr_eq(old, current),
+                    (Some(old), Some(current)) => TcbArc::ptr_eq(old, current),
                     _ => false,
                 } =>
             {

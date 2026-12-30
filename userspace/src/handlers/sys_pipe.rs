@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 pub(crate) fn sys_pipe(ctx: &mut dyn TrapContext) {
@@ -19,13 +20,13 @@ pub(crate) fn sys_pipe(ctx: &mut dyn TrapContext) {
     let fds = fd::install_pair(
         task,
         crate::fd::FdEntry {
-            ops: rd as alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+            ops: rd as TcbArc<dyn narf_filesystem::FileOps>,
             offset: 0,
             flags: 0,
             status_flags: crate::fd::O_RDONLY,
         },
         crate::fd::FdEntry {
-            ops: wr as alloc::sync::Arc<dyn narf_filesystem::FileOps>,
+            ops: wr as TcbArc<dyn narf_filesystem::FileOps>,
             offset: 0,
             flags: 0,
             status_flags: crate::fd::O_WRONLY,

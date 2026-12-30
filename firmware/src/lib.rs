@@ -42,6 +42,7 @@
 extern crate alloc;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -724,7 +725,7 @@ async fn read_rootfs_blob(
 /// original starting directory so the canonical name reconstructed
 /// here matches the name a driver would pass to `open()`.
 fn walk_and_register_dir(
-    dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    dir: TcbArc<dyn narf_filesystem::DirOps>,
     path_prefix: alloc::string::String,
     source: BlobSource,
     auth: &Cap<FirmwareRegistry, Write>,

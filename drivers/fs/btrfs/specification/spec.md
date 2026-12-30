@@ -135,7 +135,7 @@ pub mod harness {                                               // test-workload
     pub fn is_harness_fsid(fsid: &str) -> bool;
     pub fn check_disposable(fsid: &str, root_uuid: Option<&str>, on_root: bool)
         -> Result<(), &'static str>;
-    pub fn device_is_disposable(dev: &Arc<dyn BlockDeviceSync>, what: &str, on_root: bool) -> bool;
+    pub fn device_is_disposable(dev: &TcbArc<dyn BlockDeviceSync>, what: &str, on_root: bool) -> bool;
 }
 BtrfsVolume::sync_fs(&self) -> Result<(), FsError>  // syncfs: commit + superblock + flush
 ```

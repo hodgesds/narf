@@ -453,7 +453,6 @@ fn smoke_tty_background_read_raises_sigttin() -> TestResult {
         syscall::__test_clear_global, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
     use narf_filesystem::{FileOps, FsFuture, Mode, Stat};
 
@@ -511,7 +510,7 @@ fn smoke_tty_background_read_raises_sigttin() -> TestResult {
         tbl.set(
             5,
             FdEntry {
-                ops: Arc::new(FakeTty { fg: 0x7777 }),
+                ops: narf_lib::tcb_arena::TcbArc::new(FakeTty { fg: 0x7777 }),
                 offset: 0,
                 flags: 0,
                 status_flags: 0,

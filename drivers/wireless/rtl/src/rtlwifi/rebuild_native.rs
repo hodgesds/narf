@@ -4,6 +4,7 @@
 
 //! Fresh firmware and packet rings after verified physical retirement.
 use super::*;
+use crate::platform::lib::tcb_arena::TcbWeak;
 impl
     recovery::Rebuild<
         super::super::firmware_transport::PacketIo<super::super::firmware_native::PciIo>,
@@ -194,7 +195,7 @@ impl NativeEnvironment {
             io.read8(wow::REG_MCUTST_WOWLAN)
                 .map_err(prepare::Error::Access)?,
         );
-        let device = self.device.lock().upgrade();
+        let device = (*self.device.lock()).as_ref().and_then(TcbWeak::upgrade);
         if let Some(device) = device {
             *device.lifecycle.wakeup.lock() = Some(reason);
             // cfg80211_report_wowlan_wakeup.

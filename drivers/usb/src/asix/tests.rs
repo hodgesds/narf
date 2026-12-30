@@ -15,6 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_net::iface::{self, DeviceConfig, DeviceControl, HwAddr, LinkDuplex};
@@ -586,7 +587,7 @@ kernel_test_in!("drivers/usb/asix", smoke_asix_sleep);
 /// An adapter with its interface and tasks.
 struct Rig {
     a: Arc<Adapter>,
-    port: Arc<Port>,
+    port: TcbArc<Port>,
 }
 
 impl Drop for Rig {
@@ -595,7 +596,7 @@ impl Drop for Rig {
         // The tasks see it, and let go of the port.
         self.a.change(|_| {});
         let port = &self.port;
-        wait(|| Arc::strong_count(port) == 1);
+        wait(|| TcbArc::strong_count(port) == 1);
         PUMPED.store(false, Ordering::Release);
     }
 }

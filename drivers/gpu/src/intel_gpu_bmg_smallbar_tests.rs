@@ -127,7 +127,7 @@ struct PublishPending {
     reply: Arc<PublishReply>,
 }
 struct Backend {
-    ordinary: Arc<Mailbox>,
+    ordinary: TcbArc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
     pool: narf_lib::tcb_arena::TcbArc<Vram>,
     clears: IrqSafeSpinLock<Vec<ClearPending>>,
@@ -316,7 +316,7 @@ struct Rig {
     local: narf_bus::MmioRegion,
     prefix: Option<UnmappedReservation>,
     pool: narf_lib::tcb_arena::TcbArc<Vram>,
-    backend: Arc<Backend>,
+    backend: TcbArc<Backend>,
     info: DeviceInfo,
 }
 impl Rig {
@@ -370,7 +370,7 @@ impl Rig {
         vram_clear::fixture_add_window(0, BO, local.virt);
         let inner = core.io.inner.clone();
         let (ordinary, mut info) = setup(&mut core.gt, &inner, GtPlatform::Battlemage);
-        let backend = Arc::new(Backend {
+        let backend = TcbArc::new(Backend {
             facts: core.gt.device_facts().unwrap(),
             ordinary,
             pool: pool.clone(),

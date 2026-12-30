@@ -26,6 +26,7 @@
 //! deterministic sequence.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_memory::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
 
@@ -305,7 +306,7 @@ pub(crate) unsafe fn load_elf_into_at_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     addr_space: &AddressSpace,
     vaddr_bias: u64,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
     demand_writable_segments: bool,
     provenance: Option<&alloc::sync::Arc<crate::mapped_file::MappingProvenance>>,
 ) -> Result<u64, LoadBytesError> {
@@ -353,7 +354,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     addr_space: &AddressSpace,
     vaddr_bias: u64,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
     demand_writable_segments: bool,
     provenance: Option<&alloc::sync::Arc<crate::mapped_file::MappingProvenance>>,
 ) -> Result<u64, LoadBytesError> {
@@ -523,7 +524,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
     // of the image, so it takes the same publication pin as a file
     // mapping (`FileOps::mmap_pinned_file`): an overlay executable must
     // not switch layers under a running image.
-    let pinned_file = file.map(|ops| ops.mmap_pinned_file(alloc::sync::Arc::clone(ops)));
+    let pinned_file = file.map(|ops| ops.mmap_pinned_file(narf_lib::tcb_arena::TcbArc::clone(ops)));
 
     for (index, (seg, &(file_pages, memory_pages))) in
         image.segments.iter().zip(page_counts.iter()).enumerate()
@@ -558,7 +559,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                                 base: region_base,
                                 len,
                                 file_offset: seg.file_off & !0xFFF,
-                                ops: alloc::sync::Arc::clone(ops),
+                                ops: narf_lib::tcb_arena::TcbArc::clone(ops),
                                 lifetime: None,
                                 fallback: false,
                                 futex_identity: None,
@@ -729,7 +730,7 @@ pub unsafe fn load_elf_bytes(
 #[inline(never)]
 pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Result<LoadedElf, LoadBytesError> {
     let (image, address_space) = prepare_elf(src)?;
     // SAFETY: forwarding this function's contract.
@@ -767,7 +768,7 @@ pub(crate) unsafe fn map_prepared_elf<S: crate::elf::ExecBytes + ?Sized>(
     image: ExecImage,
     address_space: Arc<AddressSpace>,
     src: &S,
-    file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
+    file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Result<LoadedElf, LoadBytesError> {
     let addr_space = &*address_space;
     // ET_EXEC names absolute load addresses in its PT_LOAD vaddrs (NARF's

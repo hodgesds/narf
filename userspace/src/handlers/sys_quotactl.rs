@@ -126,7 +126,7 @@ fn quota_kind(type_: u32) -> Option<QuotaKind> {
 /// its filesystem instance, re-rooting through the caller's namespace.
 fn fs_for_special(
     special_ptr: u64,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, i64> {
+) -> Result<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>, i64> {
     // `copy_user_cstr_checked` reports a POSITIVE errno, while every errno
     // in this file is the pre-negated `wire::` form. Passing it through with
     // `?` returned +EFAULT (14) for a faulting `special` — a "successful"
@@ -250,7 +250,7 @@ fn check_quotactl_permission(subcmd: u32, kind: QuotaKind, id: u32) -> Result<u3
 fn quotactl_on_fs(
     subcmd: u32,
     kind: QuotaKind,
-    fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance>,
+    fs: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>,
     id: u32,
     addr: u64,
 ) -> i64 {

@@ -11,7 +11,8 @@ use crate::brcmfmac::{
     monitor::Session,
     monitor_scope::{Capture, Received as RawReceived},
 };
-use alloc::sync::Weak;
+use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 
 #[derive(Clone)]
 struct Selection {
@@ -78,7 +79,7 @@ impl Host {
         }
     }
 }
-struct Target<R: Fullmac + 'static>(Weak<Device<R>>);
+struct Target<R: Fullmac + 'static>(TcbWeak<Device<R>>);
 impl<R: Fullmac + 'static> core::fmt::Debug for Target<R> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("FullmacMonitorTarget")
@@ -94,7 +95,7 @@ impl<R: Fullmac + 'static> narf_net::iface::OpenStopTarget for Target<R> {
 impl<R: Fullmac + 'static> Device<R> {
     #[cfg(any(test, feature = "kernel-test"))]
     pub(super) async fn monitor_fixture_setup(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         database: Arc<narf_wireless::reg::db::Database>,
     ) -> Result<(), Error> {
         self.ap_fixture_setup(database);
@@ -122,8 +123,8 @@ impl<R: Fullmac + 'static> Device<R> {
             && !self.withdrawn()
             && self.lifecycle.monitor.capable.load(Ordering::Acquire)
     }
-    pub(super) fn monitor_target(self: &Arc<Self>) -> Arc<dyn narf_net::iface::OpenStopTarget> {
-        Arc::new(Target(Arc::downgrade(self)))
+    pub(super) fn monitor_target(self: &TcbArc<Self>) -> Arc<dyn narf_net::iface::OpenStopTarget> {
+        Arc::new(Target(TcbArc::downgrade(self)))
     }
     fn monitor_event(&self, event: narf_net::iface::OpenStopEvent) {
         if event.name() != self.name || self.withdrawn() {

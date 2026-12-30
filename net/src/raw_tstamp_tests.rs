@@ -12,6 +12,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -66,7 +67,7 @@ fn ignore(_: &[u8], _: crate::TxMeta) -> Result<(), ()> {
 
 struct Setup {
     name: alloc::string::String,
-    socket: Arc<PacketSock>,
+    socket: TcbArc<PacketSock>,
     bytes: [u8; 60],
 }
 

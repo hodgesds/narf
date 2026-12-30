@@ -5,6 +5,7 @@
 //! Linux /dev/ptpN character devices backed by the precision-clock registry.
 use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug)]
 pub struct PtpFile {
@@ -14,15 +15,15 @@ pub struct PtpFile {
     /// descriptor's external-timestamp queue (Linux `ptp_open`).
     handle: Option<(narf_time::phc::ClockHandle, Arc<narf_time::phc::EventQueue>)>,
 }
-fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
+fn lookup(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let index = name.strip_prefix("ptp")?.parse().ok()?;
-    PtpFile::open(index).map(|f| f as Arc<dyn FileOps>)
+    PtpFile::open(index).map(|f| f as TcbArc<dyn FileOps>)
 }
 impl PtpFile {
-    pub fn open(index: u32) -> Option<Arc<Self>> {
+    pub fn open(index: u32) -> Option<TcbArc<Self>> {
         let handle = narf_time::phc::open(index)?;
         let events = handle.subscribe();
-        Some(Arc::new(Self {
+        Some(TcbArc::new(Self {
             index,
             clock: handle.clock().clone(),
             handle: Some((handle, events)),

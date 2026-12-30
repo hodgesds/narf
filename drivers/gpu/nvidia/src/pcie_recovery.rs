@@ -111,6 +111,7 @@ impl ErrorCallback for CardRecovery {
 /// after the card lands in the global list. Idempotent: re-registers
 /// override the prior entry per `bus::pcie_recovery` semantics.
 pub fn register_for_card(card: &Arc<NvidiaCard>) {
-    let rec = Arc::new(CardRecovery::new(card.card_index, card.bus_device.addr));
+    let rec =
+        narf_lib::tcb_arena::TcbArc::new(CardRecovery::new(card.card_index, card.bus_device.addr));
     register_error_callback(card.bus_device.addr, rec);
 }

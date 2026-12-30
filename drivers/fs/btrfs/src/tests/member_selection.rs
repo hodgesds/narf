@@ -11,6 +11,7 @@
 use super::*;
 use narf_block::{BlockDeviceSync, DiskIdentity, SyncBlock};
 use narf_filesystem::FsInstance;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `generation`, `num_devices`, `nodesize`, `dev_item.devid` and
 /// `dev_item.uuid` in the superblock.
@@ -23,8 +24,8 @@ const DEV_UUID: usize = format::SUPERBLOCK_DEV_ITEM_OFFSET + format::DEV_ITEM_UU
 /// LBAs of a superblock copy on a [`WritableSparseDevice`].
 const SUPER_BLOCKS: u16 = (format::SUPERBLOCK_SIZE / 512) as u16;
 
-type Disk = Arc<WritableSparseDevice>;
-type Volume = Arc<BtrfsVolume<SyncBlock>>;
+type Disk = TcbArc<WritableSparseDevice>;
+type Volume = TcbArc<BtrfsVolume<SyncBlock>>;
 
 fn read_super(disk: &Disk, offset: u64) -> Result<Vec<u8>, &'static str> {
     let mut raw = alloc::vec![0u8; format::SUPERBLOCK_SIZE];
@@ -54,7 +55,7 @@ fn put(raw: &mut [u8], at: usize, value: u64) {
     raw[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn as_source(disk: &Disk) -> Arc<dyn BlockDeviceSync> {
+fn as_source(disk: &Disk) -> TcbArc<dyn BlockDeviceSync> {
     disk.clone()
 }
 
@@ -65,7 +66,7 @@ fn runs_on(vol: &Volume, disks: &[&Disk]) -> bool {
         && members
             .iter()
             .zip(disks)
-            .all(|(member, disk)| Arc::ptr_eq(&member.0, &as_source(disk)))
+            .all(|(member, disk)| TcbArc::ptr_eq(&member.0, &as_source(disk)))
 }
 
 fn mount(disks: &[&Disk]) -> Result<Volume, &'static str> {
@@ -272,9 +273,9 @@ impl BlockDeviceSync for Plugged {
 fn external_disk_follows_the_named_one() -> Result<(), &'static str> {
     // `old` is `two` as it was before the last commit.
     let ([one, two, old], newest) = replaced_set()?;
-    let external: Arc<dyn BlockDeviceSync> = Arc::new(Plugged(one));
+    let external: TcbArc<dyn BlockDeviceSync> = TcbArc::new(Plugged(one));
     let (two, old) = (as_source(&two), as_source(&old));
-    let mount = |set: [&Arc<dyn BlockDeviceSync>; 2]| {
+    let mount = |set: [&TcbArc<dyn BlockDeviceSync>; 2]| {
         let devices = set.iter().map(|&disk| SyncBlock::new(disk.clone()));
         match poll_once(BtrfsVolume::mount_devices(
             devices.collect(),
@@ -284,13 +285,13 @@ fn external_disk_follows_the_named_one() -> Result<(), &'static str> {
             _ => Err("the set did not mount"),
         }
     };
-    let on = |vol: &Volume, disks: &[&Arc<dyn BlockDeviceSync>]| {
+    let on = |vol: &Volume, disks: &[&TcbArc<dyn BlockDeviceSync>]| {
         let members = vol.member_devices();
         members.len() == disks.len()
             && members
                 .iter()
                 .zip(disks)
-                .all(|(member, &disk)| Arc::ptr_eq(&member.0, disk))
+                .all(|(member, &disk)| TcbArc::ptr_eq(&member.0, disk))
     };
 
     let vol = mount([&old, &external])?;
@@ -383,14 +384,14 @@ fn settle_unmounts() -> Result<(), &'static str> {
 }
 
 /// Mount `source` alone, read-only, through the shared-instance registry.
-fn mount_shared(source: &Arc<dyn BlockDeviceSync>) -> Result<Volume, FsError> {
+fn mount_shared(source: &TcbArc<dyn BlockDeviceSync>) -> Result<Volume, FsError> {
     mount_shared_with(source, &[])
 }
 
 /// Mount `source`, read-only, through the shared-instance registry, with
 /// `others` as the other candidate members.
 fn mount_shared_with(
-    source: &Arc<dyn BlockDeviceSync>,
+    source: &TcbArc<dyn BlockDeviceSync>,
     others: &[&Disk],
 ) -> Result<Volume, FsError> {
     let mut devices = alloc::vec![SyncBlock::new(source.clone())];
@@ -421,7 +422,7 @@ fn mounted_filesystem_is_its_own_disks() -> Result<(), &'static str> {
     }
     drop((first, again));
     match mount_shared(&copy) {
-        Ok(vol) if Arc::ptr_eq(&vol.member_devices()[0].0, &copy) => Ok(()),
+        Ok(vol) if TcbArc::ptr_eq(&vol.member_devices()[0].0, &copy) => Ok(()),
         _ => Err("an unmounted filesystem did not mount from its new place"),
     }
 }

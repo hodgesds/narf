@@ -16,6 +16,7 @@ use alloc::boxed::Box;
 use narf_filesystem::sysfs::{get_or_create_child, get_root};
 use narf_filesystem::{UeventEnv, UeventReader};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Debug)]
 struct Fixture;
@@ -155,7 +156,7 @@ fn fixture_card() -> Card {
 struct Harness {
     index: u32,
     root: String,
-    minor: Arc<Kobject>,
+    minor: TcbArc<Kobject>,
 }
 
 impl Harness {
@@ -174,7 +175,7 @@ impl Harness {
         Self { index, root, minor }
     }
 
-    fn node(&self, name: &str) -> Option<Arc<Kobject>> {
+    fn node(&self, name: &str) -> Option<TcbArc<Kobject>> {
         self.minor.get_child(&format!("card{}-{name}", self.index))
     }
 

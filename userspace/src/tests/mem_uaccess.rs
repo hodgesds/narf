@@ -135,7 +135,6 @@ fn smoke_smap_sys_write_kbuf_roundtrip() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, Ordering};
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
@@ -177,7 +176,7 @@ fn smoke_smap_sys_write_kbuf_roundtrip() -> TestResult {
     let fd_n = fd::install(
         FAKE_TASK_W,
         FdEntry {
-            ops: Arc::new(SentinelFile),
+            ops: narf_lib::tcb_arena::TcbArc::new(SentinelFile),
             offset: 0,
             flags: 0,
             status_flags: fd::O_WRONLY,
@@ -334,7 +333,6 @@ fn smoke_smap_sys_read_kbuf_roundtrip() -> TestResult {
         syscall::__test_clear_global, FdEntry, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
         TrapContext,
     };
-    use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FsFuture, Stat};
 
     static FAKE_TASK_R: u64 = 0xF004;
@@ -369,7 +367,7 @@ fn smoke_smap_sys_read_kbuf_roundtrip() -> TestResult {
     let fd_n = fd::install(
         FAKE_TASK_R,
         FdEntry {
-            ops: Arc::new(CcFile),
+            ops: narf_lib::tcb_arena::TcbArc::new(CcFile),
             offset: 0,
             flags: 0,
             status_flags: 0,

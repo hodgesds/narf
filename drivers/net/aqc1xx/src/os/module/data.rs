@@ -43,6 +43,7 @@ use narf_module_rt::sync::SpinLock;
 use super::bus::narf_io::DmaBuffer;
 use super::data_ffi as ffi;
 use super::net::narf_net::{RxMeta, TxMeta, TxTiming};
+use crate::os::narf_lib::tcb_arena::TcbArc;
 
 /// `narf_net::txq`: the per-queue transmit contract.
 pub mod txq {
@@ -50,7 +51,7 @@ pub mod txq {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use super::super::data_ffi as ffi;
-    use super::{Frame, TxMeta};
+    use super::{Frame, TcbArc, TxMeta};
 
     /// `TxQueueGeometry`.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -92,7 +93,7 @@ pub mod txq {
     /// `narf_netif_set_tx_backpressure` (`iface::set_tx_backpressure`).
     pub trait TxBackpressure: core::fmt::Debug + Send + Sync {
         fn tx_queue_count(&self) -> u16;
-        fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>>;
+        fn tx_queue(&self, q: u16) -> Option<TcbArc<TxQueue>>;
         fn tx_select_queue(&self, frame: &[u8]) -> u16;
         fn tx_link_speed_mbps(&self) -> u32;
         fn try_xmit(&self, q: u16, frame: Frame, meta: TxMeta) -> Result<(), TxRefusal>;
@@ -509,7 +510,7 @@ struct TxNetif {
     /// `ndo_start_xmit` for an owned frame (`enable_zero_copy_tx_context`).
     send_owned: Option<(SendFrameCtxFn, u64)>,
     /// The driver's queue contract (`set_tx_backpressure`).
-    bp: Option<Arc<dyn txq::TxBackpressure>>,
+    bp: Option<TcbArc<dyn txq::TxBackpressure>>,
 }
 
 static NETIFS: SpinLock<Vec<TxNetif>> = SpinLock::new(Vec::new());
@@ -545,7 +546,7 @@ pub(crate) fn netif_unregistered(name: &str) {
 
 /// `iface::set_tx_backpressure`: the driver's per-queue contract becomes
 /// the interface's (`narf_netif_set_tx_backpressure`).
-pub(crate) fn set_tx_backpressure(name: &str, driver: Arc<dyn txq::TxBackpressure>) -> bool {
+pub(crate) fn set_tx_backpressure(name: &str, driver: TcbArc<dyn txq::TxBackpressure>) -> bool {
     // The driver's own `try_xmit_copy` runs here (`XMIT_COPY`).
     let flags = ffi::BP_XMIT_COPY
         | if driver.tx_uses_picked_queue() {
@@ -582,7 +583,7 @@ pub(crate) fn enable_zero_copy_tx_context(
     name: &str,
     cookie: u64,
     send: SendFrameCtxFn,
-    pools: Vec<Arc<super::bus::narf_io::pool::DmaPool>>,
+    pools: Vec<TcbArc<super::bus::narf_io::pool::DmaPool>>,
     headroom: usize,
     flow_affine: bool,
 ) {
@@ -613,7 +614,7 @@ pub(crate) fn enable_zero_copy_tx_context(
     };
 }
 
-fn netif_bp(dev: u64) -> Option<Arc<dyn txq::TxBackpressure>> {
+fn netif_bp(dev: u64) -> Option<TcbArc<dyn txq::TxBackpressure>> {
     NETIFS
         .lock()
         .iter()

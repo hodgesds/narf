@@ -44,6 +44,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDevice;
 use narf_filesystem::fscrypt::ioctl::{self as fsioctl, FscryptInode};
@@ -232,7 +233,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// directory in between. Linux's `ext4_lookup` holds the directory's
     /// `i_rwsem` from finding the name to `iget`; without that, an unlink
     /// in between leaves the number free, or naming another file.
-    pub(crate) async fn find_child(&self, name: &str) -> Result<(Arc<Ext2Node<B>>, u8), FsError> {
+    pub(crate) async fn find_child(
+        &self,
+        name: &str,
+    ) -> Result<(TcbArc<Ext2Node<B>>, u8), FsError> {
         let (ino, ftype, child) = self
             .volume
             .dir_read(self.inode_no, || async {

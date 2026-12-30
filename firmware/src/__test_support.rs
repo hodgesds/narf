@@ -3,8 +3,8 @@
 //!
 //! Everything built here is synthetic. No vendor firmware is involved.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FsError, FsInstance, MemFs};
 
@@ -123,7 +123,7 @@ fn wait<T>(future: narf_filesystem::FsFuture<'_, T>) -> Result<T, FsError> {
     narf_scheduler::block_on_spin(future)
 }
 
-fn directory(root: &Arc<dyn DirOps>, path: &str) -> Result<Arc<dyn DirOps>, FsError> {
+fn directory(root: &TcbArc<dyn DirOps>, path: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
     let mut dir = root.clone();
     for part in path.split('/').filter(|part| !part.is_empty()) {
         dir = match wait(dir.lookup_dir_async(part)) {

@@ -39,8 +39,8 @@ use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tracepoint::filter::Symbol;
 use narf_lib::tracepoint::format as trace_format;
 use narf_lib::tracepoint::{ids, syscalls, EVENTS};
@@ -309,15 +309,15 @@ impl DirOps for Dir {
             DIR_MODE
         }
     }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         match self.find(name)? {
-            Node::File(file) => Some(Arc::new(TraceFile(file))),
+            Node::File(file) => Some(TcbArc::new(TraceFile(file))),
             Node::Dir(_) => None,
         }
     }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         match self.find(name)? {
-            Node::Dir(dir) => Some(Arc::new(dir)),
+            Node::Dir(dir) => Some(TcbArc::new(dir)),
             Node::File(_) => None,
         }
     }
@@ -378,7 +378,7 @@ impl TraceFs {
 }
 
 impl crate::FsInstance for TraceFs {
-    fn root(&self) -> Arc<dyn DirOps> {
+    fn root(&self) -> TcbArc<dyn DirOps> {
         root()
     }
     fn name(&self) -> &str {
@@ -390,8 +390,8 @@ impl crate::FsInstance for TraceFs {
 }
 
 /// The root directory, for `trace_automount` in debugfs too.
-pub(crate) fn root() -> Arc<dyn DirOps> {
-    Arc::new(Dir::Root)
+pub(crate) fn root() -> TcbArc<dyn DirOps> {
+    TcbArc::new(Dir::Root)
 }
 
 // ── Tests ───────────────────────────────────────────────────────────

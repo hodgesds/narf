@@ -530,7 +530,7 @@ mod tests {
             crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap(),
         ));
         let frame = Frame::from_plane(plane, None).unwrap();
-        let fence = Arc::new(Fence(AtomicBool::new(false)));
+        let fence = narf_lib::tcb_arena::TcbArc::new(Fence(AtomicBool::new(false)));
         object
             .dma_buf()
             .resv
@@ -572,7 +572,7 @@ mod tests {
         let fixture = Fixture::new();
         let object = fixture.object();
         let pin = crate::amdgpu_gem::GemObject::pin_scanout(&object).unwrap();
-        let fence = Arc::new(Fence(AtomicBool::new(false)));
+        let fence = narf_lib::tcb_arena::TcbArc::new(Fence(AtomicBool::new(false)));
         object
             .dma_buf()
             .resv

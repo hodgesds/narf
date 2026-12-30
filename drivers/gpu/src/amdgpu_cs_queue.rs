@@ -7,6 +7,7 @@
 //! sched_main.c). Hardware emission and recovery stay with the backend.
 use super::*;
 use core::task::Waker;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_map::{TcbMap, TcbQueue};
 
 /// A Navi48 gang shares hardware lanes with two single-ring workers. Keep a
@@ -59,7 +60,7 @@ impl LaneTails {
 
 pub(crate) trait SchedJob {
     fn health(&self) -> &narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>;
-    fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>];
+    fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>];
     /// The edit of the job's address space that goes before it, as Linux has
     /// each job wait for `vm->last_update`. It takes as long as the jobs that
     /// the edit waits for.
@@ -372,15 +373,15 @@ mod tests {
     struct Job {
         seq: usize,
         health: narf_lib::tcb_arena::TcbArc<Health>,
-        deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
-        update: Option<Arc<crate::amdgpu_vm::Update>>,
+        deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
+        update: Option<TcbArc<crate::amdgpu_vm::Update>>,
         order: Option<LaneOrder>,
     }
     impl SchedJob for Job {
         fn health(&self) -> &narf_lib::tcb_arena::TcbArc<Health> {
             &self.health
         }
-        fn deps(&self) -> &[Arc<dyn narf_filesystem::DrmFence>] {
+        fn deps(&self) -> &[TcbArc<dyn narf_filesystem::DrmFence>] {
             &self.deps
         }
         fn update(&self) -> Option<&crate::amdgpu_vm::Update> {
@@ -390,13 +391,17 @@ mod tests {
             self.order.as_ref()
         }
     }
-    fn job(seq: usize, ctx: &narf_lib::tcb_arena::TcbArc<Health>, gate: Option<&Arc<Gate>>) -> Job {
+    fn job(
+        seq: usize,
+        ctx: &narf_lib::tcb_arena::TcbArc<Health>,
+        gate: Option<&TcbArc<Gate>>,
+    ) -> Job {
         Job {
             seq,
             health: ctx.clone(),
             deps: gate
                 .into_iter()
-                .map(|g| g.clone() as Arc<dyn narf_filesystem::DrmFence>)
+                .map(|g| g.clone() as TcbArc<dyn narf_filesystem::DrmFence>)
                 .collect(),
             update: None,
             order: None,
@@ -427,7 +432,7 @@ mod tests {
         let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let c = narf_lib::tcb_arena::TcbArc::new(Health::default());
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         assert!(q.try_push(job(1, &a, Some(&gate))).unwrap());
         assert!(!q.try_push(job(2, &a, None)).unwrap());
         assert!(poll(&q).is_pending());
@@ -464,7 +469,7 @@ mod tests {
             jobs.and_then(|jobs| jobs.front())
                 .is_some_and(|entry| entry.deadline.is_some())
         };
-        let (made, lost) = (Arc::new(Update::default()), Arc::new(Update::default()));
+        let (made, lost) = (Update::new(), Update::new());
         for (seq, update) in [(1, &made), (2, &lost)] {
             q.try_push(Job {
                 update: Some(update.clone()),
@@ -474,7 +479,7 @@ mod tests {
         }
         q.try_push(job(3, &b, None)).unwrap();
         assert_eq!(emit(&q), 3);
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         q.try_push(job(4, &b, Some(&gate))).unwrap();
         assert!(poll(&q).is_pending());
         assert!(!limited(&a) && limited(&b));
@@ -566,7 +571,7 @@ mod tests {
     fn amd_closed_queue_wakes_blocked_job_and_rejects_new_reservations() -> TestResult {
         let q = SubmitQueue::new();
         let ctx = narf_lib::tcb_arena::TcbArc::new(Health::default());
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         q.try_push(job(1, &ctx, Some(&gate))).unwrap();
         let wakes = Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
         let waker = Waker::from(wakes.clone());
@@ -628,7 +633,7 @@ mod tests {
         let gangs = SubmitQueue::new();
         let a = narf_lib::tcb_arena::TcbArc::new(Health::default());
         let b = narf_lib::tcb_arena::TcbArc::new(Health::default());
-        let gate = Arc::new(Gate(AtomicBool::new(false)));
+        let gate = TcbArc::new(Gate(AtomicBool::new(false)));
         let push = |q: &SubmitQueue<Job>, mask, gang, mut j: Job| {
             let health = j.health.clone();
             health

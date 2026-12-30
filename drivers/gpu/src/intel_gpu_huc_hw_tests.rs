@@ -5,6 +5,7 @@
 // Real boot/GT/scheduler owners and raw native Xe dispatcher. The mailbox only
 // carries requests to the !Send device model, as existing userspace fixtures do.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use crate::{
     intel_gpu_huc as huc,
     intel_gpu_render::{tests::User, DeviceInfo, RenderFile},
@@ -260,8 +261,8 @@ impl Backend {
         }
     }
 }
-fn raw_info(gt: &GuCGt<Window, Arena>) -> (Arc<Backend>, DeviceInfo) {
-    let backend = Arc::new(Backend {
+fn raw_info(gt: &GuCGt<Window, Arena>) -> (TcbArc<Backend>, DeviceInfo) {
+    let backend = TcbArc::new(Backend {
         status: SharedRegistryLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform: huc::PLATFORM,

@@ -6,6 +6,7 @@
 //! (`p2p_scan_async.rs`): IFINDEX scans keep their path, a netdev WDEV is
 //! the same request as its IFINDEX, and the control-WDEV hook is opt-in.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 fn reply_attr(reply: &GenlReply, kind: u16) -> Option<Vec<u8>> {
     attributes(&reply.attrs)
@@ -16,7 +17,7 @@ fn reply_attr(reply: &GenlReply, kind: u16) -> Option<Vec<u8>> {
 }
 
 fn smoke_nl80211_wdev_scan_routing_keeps_ifindex_scans() -> TestResult {
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(InterfaceStub {
+    let iface: TcbArc<dyn crate::WirelessNetIface> = TcbArc::new(InterfaceStub {
         name: "nlwifi-wscan",
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),

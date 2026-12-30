@@ -7,9 +7,9 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::{
     pagemap, AddressSpace, ClearRefs, MemSizeStats, PageView, RegionPerms, VirtAddr,
 };
@@ -61,10 +61,10 @@ impl FileOps for PagemapNode {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::proc_attrs()
     }
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let mm = BoundMm::new();
         mm.open(self.task)?;
-        Ok(Some(Arc::new(Pagemap {
+        Ok(Some(TcbArc::new(Pagemap {
             node: PagemapNode { ..*self },
             mm,
             show_pfn: ops()?.sys_admin(),

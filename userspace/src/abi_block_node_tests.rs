@@ -7,7 +7,6 @@
 //! The node of a disk whose blocks are larger than a page: its ioctls,
 //! `statx(2)`, buffered and direct transfers.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_block::BlockIoError as Error;
@@ -84,7 +83,7 @@ fn transfer(syscall: Syscall, fd: u64, at: u64, len: usize, offset: u64) -> i64 
 /// Run `body` with the disk registered and full of 0x11.
 fn with_disk(body: impl FnOnce(&Disk) -> Result<(), &'static str>) -> TestResult {
     with_setup(|| {
-        let disk = Arc::new(Disk(IrqSafeSpinLock::new(
+        let disk = narf_lib::tcb_arena::TcbArc::new(Disk(IrqSafeSpinLock::new(
             alloc::vec![0x11; BLOCKS * BLOCK],
         )));
         narf_block::register_block_device("abilbs0", disk.clone());

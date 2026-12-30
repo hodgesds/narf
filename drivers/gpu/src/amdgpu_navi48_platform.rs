@@ -15,6 +15,7 @@ use core::ops::Range;
 use narf_capabilities::{Cap, Read};
 use narf_graphics_driver::generic::GenericFb;
 use narf_lib::mutex::SharedMutex;
+use narf_lib::tcb_arena::TcbArc;
 #[path = "amdgpu_navi48_client_draw.rs"]
 mod client_draw;
 #[path = "amdgpu_navi48_client_shader.rs"]
@@ -544,14 +545,13 @@ fn register_submitter(
                 [None; crate::amdgpu_jpeg_navi48::SLOTS],
             ),
             contexts: [const { narf_lib::sync::IrqSafeSpinLock::new((0, 0)) }; RINGS],
-            vmids: narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_vmid::VmidManager::new(
+            vmids: narf_lib::sync::SharedRegistryLock::new(crate::amdgpu_vmid::VmidManager::new(
                 CLIENT_VMIDS.0,
                 CLIENT_VMIDS.1,
             )),
-            mm_vmids: narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_vmid::VmidManager::new(
-                CLIENT_VMIDS.0,
-                CLIENT_VMIDS.1,
-            )),
+            mm_vmids: narf_lib::sync::SharedRegistryLock::new(
+                crate::amdgpu_vmid::VmidManager::new(CLIENT_VMIDS.0, CLIENT_VMIDS.1),
+            ),
             watch: narf_lib::sync::IrqSafeSpinLock::new(watches),
             queues: (0..RINGS)
                 .map(|_| crate::amdgpu_cs::SubmitQueue::new())
@@ -1148,10 +1148,7 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
 /// The caller accepts [`prepare_suspend`]'s contract for every user, as
 /// [`set_automatic_recovery`] does for recovery.
 pub unsafe fn register_system_pm() {
-    narf_power::system_pm::register_async_system_pm(
-        "amdgpu-navi48",
-        narf_lib::sync::shared_arc(SystemPm),
-    );
+    narf_power::system_pm::register_async_system_pm("amdgpu-navi48", TcbArc::new(SystemPm));
 }
 
 /// A withdrawn owner between `quiesce` and `restart`.
@@ -1624,9 +1621,9 @@ struct Submitter {
     /// a reset reuses the retained copy. Touched only under OWNER.
     jpeg_slots: narf_lib::sync::IrqSafeSpinLock<[Option<u64>; crate::amdgpu_jpeg_navi48::SLOTS]>,
     /// Touched only under OWNER, beside the submission it grants.
-    vmids: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager>,
+    vmids: narf_lib::sync::SharedRegistryLock<crate::amdgpu_vmid::VmidManager>,
     /// MMHUB VMIDs are independent of the graphics/compute/SDMA namespace.
-    mm_vmids: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager>,
+    mm_vmids: narf_lib::sync::SharedRegistryLock<crate::amdgpu_vmid::VmidManager>,
     /// Each ring's last job's context, `(VmState::owner, ctx_id)`: the
     /// scheduler entity Linux compares for AMDGPU_HAVE_CTX_SWITCH. One
     /// lock per ring: a submit on GFX never waits on a submit on SDMA.
@@ -2388,7 +2385,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         vm: &'a crate::amdgpu_vm::VmState,
         submission: &'a crate::amdgpu_cs::Submission,
         health: &'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_ctx::Health>,
-        deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
+        deps: &'a [TcbArc<dyn narf_filesystem::DrmFence>],
     ) -> core::pin::Pin<
         alloc::boxed::Box<
             dyn core::future::Future<Output = Result<u64, narf_filesystem::FsError>> + Send + 'a,
@@ -2978,7 +2975,7 @@ fn requeue_clears(completed: u32) {
 #[derive(Clone)]
 struct Clear {
     work: Work,
-    fence: Arc<ClearFence>,
+    fence: TcbArc<ClearFence>,
     /// What the request reaches, retained until it leaves the ring.
     _held: Option<Arc<dyn Send + Sync>>,
 }
@@ -3364,14 +3361,14 @@ impl crate::amdgpu_gem::VramClear for VramClearer {
         address: u64,
         bytes: u64,
         held: Arc<dyn Send + Sync>,
-    ) -> Result<Arc<dyn narf_filesystem::DrmFence>, narf_filesystem::FsError> {
+    ) -> Result<TcbArc<dyn narf_filesystem::DrmFence>, narf_filesystem::FsError> {
         if !clear_fits(address, bytes) {
             return Err(narf_filesystem::FsError::InvalidData);
         }
         if crate::amdgpu_navi48_interrupts::failed() || (self.0.progress)().is_none() {
             return Err(narf_filesystem::FsError::NoDevice);
         }
-        let fence = Arc::new(ClearFence::new(self.0.progress.clone()));
+        let fence = TcbArc::new(ClearFence::new(self.0.progress.clone()));
         let start = {
             let mut state = self.0.state.lock();
             state
@@ -9745,7 +9742,7 @@ mod tests {
         use core::sync::atomic::Ordering;
         let progress: SdmaProgress = Arc::new(|| Some(0));
         let clear = |address, seq: u64| {
-            let fence = Arc::new(ClearFence::new(progress.clone()));
+            let fence = TcbArc::new(ClearFence::new(progress.clone()));
             fence.seq.store(seq, Ordering::Release);
             Clear {
                 work: if address == 0x3000 {
@@ -9847,7 +9844,7 @@ mod tests {
         let progress: SdmaProgress = Arc::new(|| Some(0));
         let request = |work| Clear {
             work,
-            fence: Arc::new(ClearFence::new(progress.clone())),
+            fence: TcbArc::new(ClearFence::new(progress.clone())),
             _held: None,
         };
         let fill = || {
@@ -9915,7 +9912,7 @@ mod tests {
         if refused.status() >= 0 || fence.status() != 0 {
             return TestResult::Fail("status of a refused or pending clear");
         }
-        let gone = Arc::new(ClearFence::new(Arc::new(|| None)));
+        let gone = TcbArc::new(ClearFence::new(Arc::new(|| None)));
         gone.seq.store(1, Ordering::Release);
         let mut state = ClearState::default();
         state.inflight.push_back(Clear {

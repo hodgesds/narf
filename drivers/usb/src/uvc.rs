@@ -3635,9 +3635,12 @@ impl narf_power::system_pm::AsyncSystemPm for UvcSystemPm {
 pub fn register_pm() {
     narf_power::system_pm::register_async_system_pm(
         "uvcvideo",
-        narf_lib::sync::shared_arc(UvcSystemPm),
+        narf_lib::tcb_arena::TcbArc::new(UvcSystemPm),
     );
-    narf_power::device_pm::register_device_pm_ops("uvcvideo", narf_lib::sync::shared_arc(UvcPm));
+    narf_power::device_pm::register_device_pm_ops(
+        "uvcvideo",
+        narf_lib::tcb_arena::TcbArc::new(UvcPm),
+    );
 }
 
 // ── UVC payload header (§2.4.3.3) ──────────────────────────────────

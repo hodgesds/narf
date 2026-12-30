@@ -39,10 +39,10 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::BlockDevice;
 use narf_filesystem::{FileOps, FsError, FsInstance};
@@ -173,7 +173,7 @@ impl From<FsError> for Error {
 
 /// One boot's append-only log file.
 pub struct Session {
-    file: Arc<dyn FileOps>,
+    file: TcbArc<dyn FileOps>,
     /// `<n>` of the file.
     pub index: u32,
     offset: u64,
@@ -243,7 +243,7 @@ impl Session {
 
 /// Every root-directory name on `volume`.
 async fn root_names<B: BlockDevice + 'static>(
-    volume: &Arc<FatVolume<B>>,
+    volume: &TcbArc<FatVolume<B>>,
 ) -> Result<Vec<String>, FsError> {
     let root = volume.root();
     let mut names = Vec::new();
@@ -261,7 +261,7 @@ async fn root_names<B: BlockDevice + 'static>(
 /// True when `volume`'s root carries [`MARKER_FILE`] holding `token`. Reads
 /// only; this is how the boot medium is positively identified.
 pub async fn marker_present<B: BlockDevice + 'static>(
-    volume: &Arc<FatVolume<B>>,
+    volume: &TcbArc<FatVolume<B>>,
     token: &str,
 ) -> Result<bool, FsError> {
     let root = volume.root();
@@ -278,7 +278,7 @@ pub async fn marker_present<B: BlockDevice + 'static>(
 /// Check `volume` for the boot-medium marker and, when it matches, create
 /// the next log file (header written). `Ok(None)`: not the boot medium.
 pub async fn open_session<B: BlockDevice + 'static>(
-    volume: &Arc<FatVolume<B>>,
+    volume: &TcbArc<FatVolume<B>>,
     token: &str,
     cap: u64,
     header: &[u8],
@@ -440,7 +440,7 @@ fn persist_hook(why: narf_console::PersistFlush<'_>) {
 async fn probe(
     name: &'static str,
     disk: narf_block::disk_policy::DiskId,
-    dev: Arc<dyn narf_block::BlockDeviceSync>,
+    dev: TcbArc<dyn narf_block::BlockDeviceSync>,
     token: &str,
     header: &[u8],
 ) -> Result<Option<Session>, Error> {

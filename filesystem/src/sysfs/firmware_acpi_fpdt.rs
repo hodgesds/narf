@@ -23,6 +23,7 @@ use super::super::{
 };
 use super::{intern, PhysRead, Table};
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `enum fpdt_subtable_type`.
 const SUBTABLE_FBPT: u16 = 0;
@@ -283,7 +284,7 @@ fn walk(read: &PhysRead, fpdt: &Table, valid: &dyn Fn(u64) -> bool) -> Result<Fo
 /// A `name_ns` (or `resume_count`) file reading the record live:
 /// `"%llu\n"`, `"%u\n"` for the 32-bit count.
 fn add_group(
-    fpdt: &Arc<Kobject>,
+    fpdt: &TcbArc<Kobject>,
     group: &str,
     record: u64,
     counters: &'static [Counter],
@@ -329,12 +330,12 @@ fn add_subtable(fpdt: &Kobject, name: &'static str, phys: u64, length: u32, read
 }
 
 /// Publish `fpdt/` under `acpi` for the first FPDT in the root table list.
-pub(super) fn populate(acpi: &Arc<Kobject>, read: &PhysRead, list: &[Table]) {
+pub(super) fn populate(acpi: &TcbArc<Kobject>, read: &PhysRead, list: &[Table]) {
     populate_with(acpi, read, list, &address_valid);
 }
 
 fn populate_with(
-    acpi: &Arc<Kobject>,
+    acpi: &TcbArc<Kobject>,
     read: &PhysRead,
     list: &[Table],
     valid: &dyn Fn(u64) -> bool,

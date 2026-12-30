@@ -31,6 +31,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use core::future::Future;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -211,7 +212,7 @@ pub struct CameraInfo {
     pub bus_info: String,
     /// The sysfs directory of the interface that the nodes belong to. Without one
     /// they are under `/sys/devices/virtual`.
-    pub parent: Option<Arc<Kobject>>,
+    pub parent: Option<TcbArc<Kobject>>,
     /// Its inputs, each with its name and whether it is a camera. `None` for one
     /// that does not lead to a terminal. Without any there is one camera.
     pub inputs: Vec<Option<(String, bool)>>,
@@ -1030,10 +1031,10 @@ impl FileOps for VideoFile {
     /// readiness cell.
     ///
     /// Linux ref: `v4l2_open` → `v4l2_fh_init` per `struct file`.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         crate::uvc_dbg!(Calls, "uvc_v4l2_open");
         Ok(Some(
-            Arc::new(VideoFile::with(self.dev.clone(), true)) as Arc<dyn FileOps>
+            TcbArc::new(VideoFile::with(self.dev.clone(), true)) as TcbArc<dyn FileOps>
         ))
     }
 
@@ -1095,11 +1096,11 @@ impl FileOps for VideoFile {
 // ── devfs lookup integration ──────────────────────────────────────────────
 
 /// Look up a camera by its `video<N>` minor number.
-pub fn lookup_video(name: &str) -> Option<Arc<dyn FileOps>> {
+pub fn lookup_video(name: &str) -> Option<TcbArc<dyn FileOps>> {
     let rest = name.strip_prefix("video")?;
     let idx: usize = rest.parse().ok()?;
     let dev = get_device(idx)?;
-    Some(Arc::new(VideoFile::new(dev)) as Arc<dyn FileOps>)
+    Some(TcbArc::new(VideoFile::new(dev)) as TcbArc<dyn FileOps>)
 }
 
 /// All registered video nodes as `(name, FileType::Special)` pairs.
@@ -1180,7 +1181,7 @@ pub mod tests {
     );
 
     /// The directory of a node in sysfs.
-    fn node_kobject(name: &str) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+    fn node_kobject(name: &str) -> Option<TcbArc<narf_filesystem::sysfs::Kobject>> {
         let devices = narf_filesystem::sysfs::sysfs_root().get_child("devices")?;
         let class = devices.get_child("virtual")?.get_child("video4linux")?;
         class.get_child(name)
@@ -1367,7 +1368,7 @@ pub mod v4l2_tests {
         /// The caller is a 32-bit program.
         compat: bool,
         /// Files "installed" via `install_file`, indexed by returned fd.
-        installed: IrqSafeSpinLock<Vec<Arc<dyn FileOps>>>,
+        installed: IrqSafeSpinLock<Vec<TcbArc<dyn FileOps>>>,
         /// The pages that are mapped at [`PAGES`].
         pages: Vec<PhysFrame>,
     }
@@ -1411,7 +1412,7 @@ pub mod v4l2_tests {
             // SAFETY: the page is this mock's, and `at % 4096` is within it.
             unsafe { *page.kernel_ptr::<u8>().add(at % 4096) }
         }
-        fn installed_file(&self, fd: i32) -> Arc<dyn FileOps> {
+        fn installed_file(&self, fd: i32) -> TcbArc<dyn FileOps> {
             self.installed.lock()[fd as usize].clone()
         }
         fn put_u32(&self, off: usize, v: u32) {
@@ -1456,13 +1457,13 @@ pub mod v4l2_tests {
         fn in_compat_syscall(&self) -> bool {
             self.compat
         }
-        fn install_file(&self, file: Arc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
+        fn install_file(&self, file: TcbArc<dyn FileOps>, _cloexec: bool) -> Result<i32, FsError> {
             let mut t = self.installed.lock();
             let fd = t.len() as i32;
             t.push(file);
             Ok(fd)
         }
-        fn file(&self, fd: i32) -> Result<Arc<dyn FileOps>, FsError> {
+        fn file(&self, fd: i32) -> Result<TcbArc<dyn FileOps>, FsError> {
             self.installed
                 .lock()
                 .get(fd as usize)
@@ -4084,8 +4085,8 @@ pub mod v4l2_tests {
             written: written.clone(),
         };
         let needed = (640u64 * 480 * 2).div_ceil(4096) * 4096;
-        m.installed.lock().push(Arc::new(file(needed - 1)));
-        m.installed.lock().push(Arc::new(file(needed)));
+        m.installed.lock().push(TcbArc::new(file(needed - 1)));
+        m.installed.lock().push(TcbArc::new(file(needed)));
         if queue_dmabuf(&dev, &m, 0) != eno(22) {
             return TestResult::Fail("QBUF of a dma-buf that is too short should be EINVAL");
         }
@@ -4142,7 +4143,7 @@ pub mod v4l2_tests {
         let Ok(page) = narf_memory::frame::alloc_frame() else {
             return TestResult::Skip("no frame");
         };
-        m.installed.lock().push(Arc::new(PageFile(page)));
+        m.installed.lock().push(TcbArc::new(PageFile(page)));
         let refused = queue_dmabuf(&importer, &m, 0) == eno(22)
             && importer.lock().buffers[0].frames.is_empty();
         m.installed.lock().clear();
@@ -4164,7 +4165,7 @@ pub mod v4l2_tests {
         if queue_dmabuf(&importer, &m, 0) != 0 {
             return TestResult::Fail("QBUF of a dma-buf should succeed");
         }
-        let file = Arc::downgrade(&m.installed_file(0));
+        let file = TcbArc::downgrade(&m.installed_file(0));
         m.installed.lock().clear();
         if file.upgrade().is_none() {
             return TestResult::Fail("a queued buffer let its dma-buf go");

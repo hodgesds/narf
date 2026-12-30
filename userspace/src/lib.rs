@@ -36,6 +36,7 @@
 
 #![no_std]
 #![feature(allocator_api)]
+#![feature(arbitrary_self_types)]
 #![feature(generic_const_exprs)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]

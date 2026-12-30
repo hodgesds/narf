@@ -26,7 +26,7 @@ impl Factory for Native {
 }
 impl Fixture for Harness {
     type Radio = Runtime<Bus>;
-    fn device(&self) -> &Arc<ModelDevice> {
+    fn device(&self) -> &narf_lib::tcb_arena::TcbArc<ModelDevice> {
         &self.device
     }
     fn configure(&self, plan: Conversation) {

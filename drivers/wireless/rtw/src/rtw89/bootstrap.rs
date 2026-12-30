@@ -16,6 +16,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use narf_bus::{BusAddr, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +44,7 @@ pub(super) struct Bootstrap {
     authority: Cap<BusDeviceCap, Write>,
     reset: Mutex<Option<pci_reset::Reset>>,
     lifecycle: IrqSafeSpinLock<Option<Arc<Lifecycle<startup::Startup>>>>,
-    shell: IrqSafeSpinLock<Option<Arc<Device<startup::Startup>>>>,
+    shell: IrqSafeSpinLock<Option<TcbArc<Device<startup::Startup>>>>,
     desired: Arc<super::monitor::Desired>,
     stage: AtomicU8,
     error: IrqSafeSpinLock<Option<Error>>,
@@ -404,7 +405,7 @@ impl Bootstrap {
             let name = kept
                 .and_then(narf_net::iface::rebind_name)
                 .unwrap_or_else(|| narf_net::iface::reserve_name("wlan%d"));
-            let shell = Arc::new(Device::new_selected(
+            let shell = TcbArc::new(Device::new_selected(
                 name,
                 identity.mac(),
                 lifecycle.clone(),
@@ -751,7 +752,7 @@ async fn pci_wake(owner: &Bootstrap, saved: &PciState) -> bool {
 }
 /// The WoW suspend branch; false means the cold path must run (a failed
 /// WoW owner already closed its shell).
-async fn wow_suspend_owner(owner: &Bootstrap, shell: &Arc<Device<startup::Startup>>) -> bool {
+async fn wow_suspend_owner(owner: &Bootstrap, shell: &TcbArc<Device<startup::Startup>>) -> bool {
     // The WoW resume needs the bound MSI vector: refuse WoW unless it is
     // enabled and saved (polled delivery keeps the cold path).
     let Some(saved) = pci_save(owner).filter(|saved| saved.msi.enabled()) else {
@@ -952,7 +953,7 @@ fn publish_owner(owner: Arc<Bootstrap>, reservation: Reservation) {
         "rtw89-pci-pm",
         owner.authority,
         device,
-        alloc::sync::Arc::new(move || {
+        TcbArc::new(move || {
             weak.upgrade()
                 .is_some_and(|owner| owner.wow.lock().is_some())
         }),

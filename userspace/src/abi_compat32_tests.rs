@@ -1155,7 +1155,6 @@ kernel_test_in!(
 /// has the letter of V4L2 but the number of a private one stays ENOTTY.
 fn smoke_compat32_ioctl_hands_video_requests_to_the_driver() -> TestResult {
     use alloc::boxed::Box;
-    use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 
     /// Answers whether the caller is a 32-bit one.
@@ -1192,7 +1191,7 @@ fn smoke_compat32_ioctl_hands_video_requests_to_the_driver() -> TestResult {
 
     with_memfs("/compat32-v4l", "compat32-v4l", &[("f", b"")], || {
         let entry = crate::fd::FdEntry {
-            ops: Arc::new(Node),
+            ops: narf_lib::tcb_arena::TcbArc::new(Node),
             offset: 0,
             flags: 0,
             status_flags: crate::fd::O_RDWR,

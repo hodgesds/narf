@@ -680,7 +680,7 @@ fn smoke_tun_later_files_change_nothing() -> TestResult {
 kernel_test_in!("net/tun", smoke_tun_later_files_change_nothing);
 
 /// A packet socket that is bound to the device `name`, which is up.
-fn packet_socket(name: &str) -> Result<alloc::sync::Arc<PacketSock>, &'static str> {
+fn packet_socket(name: &str) -> Result<narf_lib::tcb_arena::TcbArc<PacketSock>, &'static str> {
     if !iface::set_link_state(name, true) {
         return Err("the device did not come up");
     }

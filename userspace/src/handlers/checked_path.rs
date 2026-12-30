@@ -37,13 +37,14 @@ use narf_filesystem::{
 #[allow(unused_imports)]
 use super::*;
 use crate::fd::Description;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The way from a directory that a walk ended at to the one above it.
 enum Above {
     /// It is the root of its mount: its name is in another one.
     MountRoot,
     In {
-        dir: Arc<Dentry>,
+        dir: TcbArc<Dentry>,
         name: String,
     },
 }
@@ -53,11 +54,11 @@ enum End {
     /// A name that was looked up in `dir`: that of a file, of a symlink that
     /// was not followed, or one that is not there.
     Name {
-        dir: Arc<Dentry>,
+        dir: TcbArc<Dentry>,
         name: String,
     },
     Directory {
-        dir: Arc<Dentry>,
+        dir: TcbArc<Dentry>,
         above: Above,
     },
     /// The walk stopped before the last component, so no such file was there.
@@ -65,7 +66,7 @@ enum End {
     /// A `/proc/<pid>` link to an open file that no name leads to: its own is
     /// gone or covered, or it never had one. The path is that of the link.
     OpenFile {
-        file: Arc<dyn FileOps>,
+        file: TcbArc<dyn FileOps>,
         opened: Description,
     },
 }
@@ -92,7 +93,7 @@ impl Place {
         if walked.mount.fs.name() == "proc" || walked.dir.is_mountpoint_placeholder() {
             return None;
         }
-        let dir = Arc::clone(&walked.dir);
+        let dir = TcbArc::clone(&walked.dir);
         let end = match (&walked.target, walked.remaining.as_slice()) {
             (Some(PinnedTarget::Directory), _) => Self::directory(dir, &walked.mount)?,
             // "/" has no component to walk.
@@ -122,8 +123,8 @@ impl Place {
 
     /// `None` for the root of a tree that is not the root of `mount`: nothing
     /// says what it is in.
-    fn directory(dir: Arc<Dentry>, mount: &MountLink) -> Option<End> {
-        let above = if Arc::ptr_eq(&dir, &mount.root) {
+    fn directory(dir: TcbArc<Dentry>, mount: &MountLink) -> Option<End> {
+        let above = if TcbArc::ptr_eq(&dir, &mount.root) {
             Above::MountRoot
         } else {
             // Moved or removed right after the walk, it is not there any more,
@@ -135,7 +136,7 @@ impl Place {
     }
 
     /// The open file that the walk landed on, where no name leads to it.
-    pub(super) fn open_file(&self) -> Option<(&Arc<dyn FileOps>, &Description)> {
+    pub(super) fn open_file(&self) -> Option<(&TcbArc<dyn FileOps>, &Description)> {
         match &self.end {
             End::OpenFile { file, opened } => Some((file, opened)),
             _ => None,
@@ -148,7 +149,7 @@ impl Place {
     /// The walk of `.` has not searched it. So whoever looks the name up there
     /// asks [`DirOps::admits_caller`] first, as the resolvers of
     /// `narf_filesystem` do.
-    pub(super) fn parent(&self) -> Option<(Arc<dyn DirOps>, &str)> {
+    pub(super) fn parent(&self) -> Option<(TcbArc<dyn DirOps>, &str)> {
         match &self.end {
             End::Name { dir, name }
             | End::Directory {
@@ -200,18 +201,18 @@ impl Place {
     }
 
     /// The filesystem of the mount that the path leads to.
-    pub(super) fn mount_fs(&self) -> Arc<dyn FsInstance> {
+    pub(super) fn mount_fs(&self) -> TcbArc<dyn FsInstance> {
         if let Some((_, opened)) = self.open_file() {
             let superblock = opened.mount_reference();
             if let Some(fs) = superblock.as_deref().and_then(SuperActive::filesystem) {
-                return Arc::clone(fs);
+                return TcbArc::clone(fs);
             }
         }
         self.mount_link(self.mount_identity().0).fs
     }
 
     /// [`Self::mount_identity`] with a reference on the superblock of the mount.
-    pub(super) fn mount_reference(&self) -> (u64, bool, Arc<SuperActive>) {
+    pub(super) fn mount_reference(&self) -> (u64, bool, TcbArc<SuperActive>) {
         let (id, is_root) = self.mount_identity();
         let superblock = self
             .open_file()
@@ -245,7 +246,7 @@ impl Place {
     }
 
     /// The directory the walk ended at, if it is one.
-    pub(super) fn end_directory(&self) -> Option<&Arc<Dentry>> {
+    pub(super) fn end_directory(&self) -> Option<&TcbArc<Dentry>> {
         match &self.end {
             End::Directory { dir, .. } => Some(dir),
             _ => None,
@@ -257,7 +258,7 @@ impl Place {
     /// whole way.
     pub(super) fn resolve<R, F>(&self, resolve: F) -> Option<R>
     where
-        F: FnOnce(&dyn FsInstance, Arc<Dentry>, &str, (u64, bool)) -> R,
+        F: FnOnce(&dyn FsInstance, TcbArc<Dentry>, &str, (u64, bool)) -> R,
     {
         let id = self.mount.id;
         match &self.end {
@@ -267,14 +268,14 @@ impl Place {
                     if rel.is_empty() {
                         resolve(fs, root, rel, on)
                     } else {
-                        resolve(self.fs(), Arc::clone(dir), name, (id, false))
+                        resolve(self.fs(), TcbArc::clone(dir), name, (id, false))
                     }
                 })
             }
             End::Directory { dir, above } => match above {
-                Above::MountRoot => Some(resolve(self.fs(), Arc::clone(dir), "", (id, true))),
+                Above::MountRoot => Some(resolve(self.fs(), TcbArc::clone(dir), "", (id, true))),
                 Above::In { dir, name } => {
-                    Some(resolve(self.fs(), Arc::clone(dir), name, (id, false)))
+                    Some(resolve(self.fs(), TcbArc::clone(dir), name, (id, false)))
                 }
             },
             End::Nothing | End::OpenFile { .. } => None,
@@ -343,10 +344,10 @@ pub(super) fn place_of(path: &str) -> Option<Arc<Place>> {
 
 /// The open file that the walk of `path` landed on, if the calling task has it
 /// checked and no name leads there: what the lookup of the path is to find.
-pub(crate) fn open_file_at(path: &str) -> Option<(Arc<dyn FileOps>, Description)> {
+pub(crate) fn open_file_at(path: &str) -> Option<(TcbArc<dyn FileOps>, Description)> {
     let place = place_of(path)?;
     let (file, opened) = place.open_file()?;
-    Some((Arc::clone(file), Arc::clone(opened)))
+    Some((TcbArc::clone(file), Arc::clone(opened)))
 }
 
 /// The place of `path`, for a lookup of the directory that its last component
@@ -372,7 +373,7 @@ pub(crate) fn is_walked(path: &str) -> bool {
 
 /// Whether `found`, which has the name `path`, is not the directory that the
 /// walk of `path` ended at.
-pub(super) fn is_replaced(path: &str, found: &Arc<dyn FileOps>) -> bool {
+pub(super) fn is_replaced(path: &str, found: &TcbArc<dyn FileOps>) -> bool {
     let Some(place) = place_of(path) else {
         return false;
     };
@@ -715,9 +716,9 @@ impl CheckedPath {
                 return Ok(Landing::Unknown);
             };
             let dir = FsPath {
-                dentry: Arc::clone(&walked.dir),
+                dentry: TcbArc::clone(&walked.dir),
                 mount_id: walked.mount.id,
-                active: Some(Arc::clone(&walked.mount.active)),
+                active: Some(TcbArc::clone(&walked.mount.active)),
             };
             let found = run_pinned_walk(dir, bound, &link, true, scope, Some(&mut search));
             let Some(found) = found else {

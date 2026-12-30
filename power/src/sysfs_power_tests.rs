@@ -5,7 +5,6 @@
 //! `/sys/power` formats against Linux `kernel/power/{main,hibernate}.c`.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
@@ -14,8 +13,9 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use super::{bracketed, new_decode_dev, parse_resume_device, populate};
 use crate::mem_sleep::MemSleep;
 use crate::suspend_stats::{self, SuspendStep};
+use narf_lib::tcb_arena::TcbArc;
 
-fn fresh_power() -> Arc<Kobject> {
+fn fresh_power() -> TcbArc<Kobject> {
     let power = Kobject::new_root("power");
     populate(&power);
     power

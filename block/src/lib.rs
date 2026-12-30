@@ -152,7 +152,7 @@ pub trait BlockDevice: Send + Sync {
     /// The registered device underneath, with the same block numbers, for a
     /// user that goes on without the filesystem (swap files). `None` (the
     /// default) for a device that is not backed by one.
-    fn sync_device(&self) -> Option<alloc::sync::Arc<dyn BlockDeviceSync>> {
+    fn sync_device(&self) -> Option<narf_lib::tcb_arena::TcbArc<dyn BlockDeviceSync>> {
         None
     }
 

@@ -16,6 +16,7 @@ use crate::{
     bootstrap_mount_authority, clone_filesystem_subtree, super_owner, FsInstance, MemFs,
     MountNamespace, NsOwner,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 type Outcome = Result<(), &'static str>;
 
@@ -38,7 +39,7 @@ impl NsOwner for UserNs {
     }
 }
 
-fn owner_id(fs: &Arc<dyn FsInstance>) -> Option<u64> {
+fn owner_id(fs: &TcbArc<dyn FsInstance>) -> Option<u64> {
     fs.user_ns().map(|owner| owner.ns_id())
 }
 
@@ -46,7 +47,7 @@ fn every_view_has_the_first_owner() -> Outcome {
     // A shutdown that an earlier test left behind also releases owners.
     let _ = crate::__test_flush_deactivations();
     let (first, second) = (Arc::new(UserNs(1)), Arc::new(UserNs(2)));
-    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new("super-owner"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("super-owner"));
     super_owner::record(&fs, None);
     if owner_id(&fs).is_some() {
         return Err("a filesystem of the initial user namespace has another owner");
@@ -85,7 +86,7 @@ kernel_test_in!(
 );
 
 fn mounted_filesystem_keeps_the_host_as_owner() -> Outcome {
-    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new("super-owner-host"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("super-owner-host"));
     let ns = MountNamespace::from_mounts(&[], None, None);
     ns.mount_arc_on_top(&bootstrap_mount_authority(), "/", fs.clone(), 0, None)
         .map(|_| ())

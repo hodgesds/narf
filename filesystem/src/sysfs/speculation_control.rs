@@ -89,14 +89,14 @@
 //! offline, so it never silently moves only part of a domain.
 
 use super::{
-    cpu_list, get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Arc, FsError,
-    Kobject,
+    cpu_list, get_or_create_child, kobject_add_attr, kobject_add_writable_attr, FsError, Kobject,
 };
 use alloc::{format, string::String, vec::Vec};
 use narf_arch::speculation::{self, Policy, State};
 use narf_interrupts::speculation as system;
 use narf_lib::cpumask::CpuMask;
 use narf_lib::smp;
+use narf_lib::tcb_arena::TcbArc;
 use narf_scheduler::{llc_id, CpuId};
 
 fn status(online: CpuMask, state_of: impl Fn(usize) -> State) -> &'static str {
@@ -346,7 +346,7 @@ pub(super) fn core_domains(
 }
 
 pub(super) fn populate(
-    cpu_dir: &Arc<Kobject>,
+    cpu_dir: &TcbArc<Kobject>,
     locations: &[super::CpuLocation],
     online: fn() -> CpuMask,
 ) {
@@ -380,7 +380,7 @@ pub(super) fn populate(
 /// grouping collapses to a single group covering every online CPU, its
 /// file behaves exactly like the system-wide one.
 fn populate_domain(
-    cpu_dir: &Arc<Kobject>,
+    cpu_dir: &TcbArc<Kobject>,
     prefix: &str,
     groups: &[DomainGroup],
     cores: &[DomainGroup],
@@ -409,7 +409,7 @@ fn populate_domain(
 /// SSBD form is the core-shared `LS_CFG` bit, exactly that CPU otherwise
 /// (see `expand_mask`). `cores` is [`core_domains`], computed once for
 /// every CPU's file rather than per CPU.
-pub(super) fn populate_cpu(cpu_kobj: &Arc<Kobject>, cpu: u32, cores: &[DomainGroup]) {
+pub(super) fn populate_cpu(cpu_kobj: &TcbArc<Kobject>, cpu: u32, cores: &[DomainGroup]) {
     let bit = CpuMask::single(cpu as usize);
     let effective = expand_mask(bit, cores, ssbd_is_core_level());
     kobject_add_writable_attr(
@@ -472,7 +472,7 @@ narf_kernel_test::kernel_test_in!(
 /// Build a populated CPU device tree for the store tests, or say why the
 /// environment cannot run them (no CAP_SYS_ADMIN, no supported controls, no
 /// applied baseline, or a previously failed baseline).
-fn test_cpu_dir() -> Result<Arc<Kobject>, narf_kernel_test::TestResult> {
+fn test_cpu_dir() -> Result<TcbArc<Kobject>, narf_kernel_test::TestResult> {
     use super::flat_cpu_locations;
     test_cpu_dir_with(&flat_cpu_locations(smp::cpu_count().max(1)))
 }
@@ -481,7 +481,7 @@ fn test_cpu_dir() -> Result<Arc<Kobject>, narf_kernel_test::TestResult> {
 /// an SMT fixture (two threads per core) instead of the flat one.
 fn test_cpu_dir_with(
     locations: &[super::CpuLocation],
-) -> Result<Arc<Kobject>, narf_kernel_test::TestResult> {
+) -> Result<TcbArc<Kobject>, narf_kernel_test::TestResult> {
     use super::{populate_cpu_devices_with, Kobject};
     use narf_kernel_test::TestResult;
     if !crate::caller_capable(21) {

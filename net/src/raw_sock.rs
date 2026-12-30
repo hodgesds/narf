@@ -34,10 +34,11 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use narf_lib::readiness::Readiness;
@@ -381,13 +382,13 @@ struct Inner {
     mclist: Vec<McEntry>,
     opts: PacketOpts,
     /// `po->fanout`: the group this socket joined (`fanout_add`).
-    fanout: Option<Arc<Fanout>>,
+    fanout: Option<TcbArc<Fanout>>,
     /// `po->rollover`.
     rollover: Option<Rollover>,
     /// `PACKET_SOCK_PRESSURE`.
     pressure: bool,
     /// This socket, for a fanout group's member array.
-    me: Weak<PacketSock>,
+    me: TcbWeak<PacketSock>,
 }
 
 /// An AF_PACKET socket's kernel half.
@@ -408,7 +409,7 @@ pub struct PacketSock {
 }
 
 /// `net->packet.sklist`: every live packet socket.
-static SKLIST: IrqSafeSpinLock<TcbVec<Arc<PacketSock>>> = IrqSafeSpinLock::new(TcbVec::new());
+static SKLIST: IrqSafeSpinLock<TcbVec<TcbArc<PacketSock>>> = IrqSafeSpinLock::new(TcbVec::new());
 /// Number of sockets with a registered hook; lets the per-frame paths skip
 /// all work when nobody is listening.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -427,7 +428,7 @@ impl PacketSock {
     /// non-zero protocol, `__register_prot_hook` on every device.
     /// `protocol_be` is the `socket(2)` argument as given (network order).
     #[must_use]
-    pub fn create(net_ns_id: u64, sock_type: u32, protocol_be: u16, rcvbuf: usize) -> Arc<Self> {
+    pub fn create(net_ns_id: u64, sock_type: u32, protocol_be: u16, rcvbuf: usize) -> TcbArc<Self> {
         Self::create_with_tstamp(net_ns_id, sock_type, protocol_be, rcvbuf, None)
     }
 
@@ -441,9 +442,9 @@ impl PacketSock {
         protocol_be: u16,
         rcvbuf: usize,
         tstamp: Option<Arc<crate::sock_tstamp::SockTstamp>>,
-    ) -> Arc<Self> {
+    ) -> TcbArc<Self> {
         let num = u16::from_be(protocol_be);
-        let sock = Arc::new_cyclic(|me| Self {
+        let sock = TcbArc::new_cyclic(|me| Self {
             net_ns_id,
             sock_type,
             inner: IrqSafeSpinLock::new(Inner {
@@ -477,7 +478,7 @@ impl PacketSock {
                 Arc::new(crate::sock_tstamp::SockTstamp::new(
                     false,
                     true,
-                    me.clone() as Weak<dyn crate::sock_tstamp::ErrQueue>,
+                    me.clone() as TcbWeak<dyn crate::sock_tstamp::ErrQueue>,
                 ))
             }),
         });
@@ -535,8 +536,8 @@ impl PacketSock {
 
     /// `packet_release`: unhook, drop every multicast membership and purge
     /// the queue.
-    pub fn release(self: &Arc<Self>) {
-        SKLIST.lock().retain(|s| !Arc::ptr_eq(s, self));
+    pub fn release(self: &TcbArc<Self>) {
+        SKLIST.lock().retain(|s| !TcbArc::ptr_eq(s, self));
         crate::sock_tstamp::forget_socket(&self.tstamp);
         let mclist = {
             let mut g = self.inner.lock();
@@ -981,11 +982,11 @@ impl PacketSock {
     /// `packet_sendmsg` / `packet_sendmsg_spkt`. `name` is the raw sockaddr
     /// the caller passed (family included) — `None` for `send(2)`/`write(2)`.
     /// Returns the byte count Linux reports (`len`).
-    pub fn sendmsg(self: &Arc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
+    pub fn sendmsg(self: &TcbArc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
         self.sendmsg_timestamped(data, name, false)
     }
     pub fn sendmsg_timestamped(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         data: &[u8],
         name: Option<&[u8]>,
         timestamp: bool,
@@ -996,7 +997,7 @@ impl PacketSock {
     /// `packet_sendmsg` with the hardware timestamp request
     /// (`SOF_TIMESTAMPING_TX_HARDWARE`), launch time and `skb->priority`.
     pub fn sendmsg_timed(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         data: &[u8],
         name: Option<&[u8]>,
         timestamp: bool,
@@ -1016,7 +1017,7 @@ impl PacketSock {
     /// `sock_set_timestamping`'s checks) and sends with `sockcm_init`'s
     /// cookie.
     pub fn sendmsg_tsflags(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         data: &[u8],
         name: Option<&[u8]>,
         tsflags: u32,
@@ -1125,7 +1126,7 @@ impl PacketSock {
     /// launch time (`SCM_TXTIME`) and `skb->priority` (`sockc.priority`,
     /// the socket's `SO_PRIORITY`: `packet_snd` sets it on every frame).
     pub fn sendmsg_sockc(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         data: &[u8],
         name: Option<&[u8]>,
         sockc: crate::sock_tstamp::Sockcm,
@@ -1284,7 +1285,7 @@ impl PacketSock {
     }
 
     /// `packet_sendmsg_spkt`.
-    fn sendmsg_spkt(self: &Arc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
+    fn sendmsg_spkt(self: &TcbArc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
         let len = data.len();
         let (dev, proto) = self.spkt_target(len, name)?;
         if len < dev.hard_header_len().max(1) {
@@ -1449,8 +1450,8 @@ pub(crate) fn eth_skb_pkt_type(frame: &[u8], dev_addr: [u8; 6], hatype: u16) -> 
 /// One entry of a hook list: a packet socket's own `prot_hook`, or a
 /// fanout group's (`match->prot_hook`, `packet_rcv_fanout`).
 enum Hook {
-    Sock(Arc<PacketSock>),
-    Group(Arc<Fanout>),
+    Sock(TcbArc<PacketSock>),
+    Group(TcbArc<Fanout>),
 }
 
 /// The packet hooks of one list for a matching protocol, in Linux's walk
@@ -1500,7 +1501,7 @@ pub fn __ptype_all_order_for_test(net_ns_id: u64, ifindex: u32) -> Vec<(bool, us
     ptype_all(net_ns_id, ifindex)
         .into_iter()
         .map(|h| match h {
-            Hook::Sock(s) => (false, Arc::as_ptr(&s) as usize),
+            Hook::Sock(s) => (false, TcbArc::as_ptr(&s) as usize),
             Hook::Group(f) => (true, usize::from(f.id)),
         })
         .collect()
@@ -1731,7 +1732,7 @@ pub fn dev_queue_xmit_nit(
     for hook in ptype_all(dev.net_ns_id, dev.ifindex) {
         match hook {
             Hook::Sock(sock) => {
-                if origin.is_some_and(|o| core::ptr::eq(o, Arc::as_ptr(&sock))) {
+                if origin.is_some_and(|o| core::ptr::eq(o, TcbArc::as_ptr(&sock))) {
                     continue;
                 }
                 if sock.inner.lock().opts.ignore_outgoing {
@@ -1740,7 +1741,8 @@ pub fn dev_queue_xmit_nit(
                 sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
             }
             Hook::Group(f) => {
-                if f.ignore_outgoing || origin_group.as_ref().is_some_and(|o| Arc::ptr_eq(o, &f)) {
+                if f.ignore_outgoing || origin_group.as_ref().is_some_and(|o| TcbArc::ptr_eq(o, &f))
+                {
                     continue;
                 }
                 let hook_dev = f.dev.unwrap_or(dev.ifindex);
@@ -1803,7 +1805,7 @@ fn netdev_event_inner(
     let live_dev = cleanup_dev
         .cloned()
         .or_else(|| dev_by_index(net_ns_id, ifindex));
-    let socks: Vec<Arc<PacketSock>> = narf_lib::sync::snapshot_pre_reserved(
+    let socks: Vec<TcbArc<PacketSock>> = narf_lib::sync::snapshot_pre_reserved(
         || SKLIST.lock(),
         |socks| socks.len(),
         |socks, here| here.extend(socks.iter().filter(|s| s.net_ns_id == net_ns_id).cloned()),
@@ -1883,7 +1885,7 @@ pub fn snapshot() -> Vec<RawSocketSnapshot> {
 
 #[must_use]
 pub fn snapshot_in(net_ns_id: u64) -> Vec<RawSocketSnapshot> {
-    let snapshot_of = |s: &Arc<PacketSock>| {
+    let snapshot_of = |s: &TcbArc<PacketSock>| {
         let num = s.inner.lock().num;
         RawSocketSnapshot {
             local_addr: [0u8; 4],
@@ -1910,9 +1912,9 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RawSocketSnapshot> {
 }
 
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    let mut removed: Vec<Arc<PacketSock>> = Vec::new();
+    let mut removed: Vec<TcbArc<PacketSock>> = Vec::new();
     {
-        let of_it = |sock: &&Arc<PacketSock>| sock.net_ns_id == net_ns_id;
+        let of_it = |sock: &&TcbArc<PacketSock>| sock.net_ns_id == net_ns_id;
         let mut list = lock_with_room(
             || SKLIST.lock(),
             &mut removed,
@@ -2041,7 +2043,7 @@ pub struct Fanout {
 #[derive(Debug, Default)]
 struct FanoutState {
     /// `f->arr[0 .. num_members]`: the members whose hook is registered.
-    arr: TcbChunks<Weak<PacketSock>>,
+    arr: TcbChunks<TcbWeak<PacketSock>>,
     /// When `match->prot_hook` was last added to its list (the first member
     /// linking, [`next_hook_seq`]).
     hook_seq: u64,
@@ -2060,7 +2062,7 @@ impl Fanout {
 
     /// `__fanout_link`: the first member registers the group's hook
     /// (`dev_add_pack(&f->prot_hook)`).
-    fn link(&self, me: Weak<PacketSock>) {
+    fn link(&self, me: TcbWeak<PacketSock>) {
         let mut st = self.state.lock();
         st.arr.push(me);
         if st.arr.len() == 1 {
@@ -2069,7 +2071,7 @@ impl Fanout {
     }
 
     /// `__fanout_unlink`: the last member moves into the hole.
-    fn unlink(&self, me: &Weak<PacketSock>) {
+    fn unlink(&self, me: &TcbWeak<PacketSock>) {
         let mut st = self.state.lock();
         if let Some(i) = st.arr.iter().position(|w| w.ptr_eq(me)) {
             st.arr.swap_remove(i);
@@ -2078,7 +2080,7 @@ impl Fanout {
 }
 
 /// `fanout_list`.
-static FANOUTS: IrqSafeSpinLock<TcbChunks<Arc<Fanout>>> = IrqSafeSpinLock::new(TcbChunks::new());
+static FANOUTS: IrqSafeSpinLock<TcbChunks<TcbArc<Fanout>>> = IrqSafeSpinLock::new(TcbChunks::new());
 /// `fanout_next_id`.
 static FANOUT_NEXT_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
 
@@ -2158,7 +2160,7 @@ fn fanout_flow_is_huge(po: &PacketSock, skb: &Skb<'_>) -> bool {
 
 /// `fanout_demux_rollover`.
 fn fanout_demux_rollover(
-    arr: &[Arc<PacketSock>],
+    arr: &[TcbArc<PacketSock>],
     skb: &Skb<'_>,
     idx: usize,
     try_self: bool,
@@ -2167,7 +2169,7 @@ fn fanout_demux_rollover(
     let num = arr.len();
     let po = &arr[idx];
     let mut room = Room::None;
-    let mut po_skip: Option<&Arc<PacketSock>> = None;
+    let mut po_skip: Option<&TcbArc<PacketSock>> = None;
     if try_self {
         room = packet_rcv_has_room(po, truesize);
         if room == Room::Normal || (room == Room::Low && !fanout_flow_is_huge(po, skb)) {
@@ -2180,7 +2182,7 @@ fn fanout_demux_rollover(
     let mut i = j;
     loop {
         let po_next = &arr[i];
-        let skip = po_skip.is_some_and(|p| Arc::ptr_eq(p, po_next));
+        let skip = po_skip.is_some_and(|p| TcbArc::ptr_eq(p, po_next));
         if !skip
             && !po_next.inner.lock().pressure
             && packet_rcv_has_room(po_next, truesize) == Room::Normal
@@ -2214,17 +2216,17 @@ fn fanout_demux_rollover(
 /// `packet_rcv_fanout`: pick one member of `f` for the frame and run its
 /// `packet_rcv`.
 fn packet_rcv_fanout(
-    f: &Arc<Fanout>,
+    f: &TcbArc<Fanout>,
     dev: &NetDev,
     orig_ifindex: u32,
     hook_dev: u32,
     skb: &Skb<'_>,
 ) {
     // Up to PACKET_FANOUT_MAX of them.
-    let arr: Vec<Arc<PacketSock>> = narf_lib::sync::snapshot_pre_reserved(
+    let arr: Vec<TcbArc<PacketSock>> = narf_lib::sync::snapshot_pre_reserved(
         || f.state.lock(),
         |st| st.arr.len(),
-        |st, arr| arr.extend(st.arr.iter().filter_map(Weak::upgrade)),
+        |st, arr| arr.extend(st.arr.iter().filter_map(TcbWeak::upgrade)),
     );
     let (prog, ebpf) = {
         let st = f.state.lock();
@@ -2389,7 +2391,7 @@ impl PacketSock {
                 if max_num_members > PACKET_FANOUT_MAX {
                     return Err(errno::EINVAL);
                 }
-                let f = Arc::new(Fanout {
+                let f = TcbArc::new(Fanout {
                     net_ns_id: self.net_ns_id,
                     id,
                     kind,
@@ -2435,7 +2437,7 @@ impl PacketSock {
         }
         if err != 0 {
             if created && group.state.lock().sk_ref == 0 {
-                all.retain(|f| !Arc::ptr_eq(f, &group));
+                all.retain(|f| !TcbArc::ptr_eq(f, &group));
             }
             return Err(err);
         }
@@ -2454,7 +2456,7 @@ impl PacketSock {
             st.sk_ref == 0
         };
         if last {
-            all.retain(|x| !Arc::ptr_eq(x, &f));
+            all.retain(|x| !TcbArc::ptr_eq(x, &f));
         }
     }
 

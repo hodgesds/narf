@@ -18,6 +18,7 @@
 //! every vector turn (events routed to the GO session, see
 //! `Session::claims`).
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 /// `NL80211_IFTYPE_P2P_GO`.
 pub(super) const IFTYPE: u32 = 9;
@@ -25,13 +26,13 @@ pub(super) const IFTYPE: u32 = 9;
 /// The P2P GO netdev of the current radio generation, from NEW_INTERFACE
 /// until its session is torn down after DEL or the generation retires. At
 /// most one exists (the radio owns one AP session).
-static GO: IrqSafeSpinLock<Option<Arc<Native>>> = IrqSafeSpinLock::new(None);
+static GO: IrqSafeSpinLock<Option<TcbArc<Native>>> = IrqSafeSpinLock::new(None);
 
-pub(super) fn current() -> Option<Arc<Native>> {
+pub(super) fn current() -> Option<TcbArc<Native>> {
     GO.lock().clone()
 }
 
-pub(super) fn of(radio: &Arc<Mutex<Radio<super::super::boot::PciBoot>>>) -> Option<Arc<Native>> {
+pub(super) fn of(radio: &Arc<Mutex<Radio<super::super::boot::PciBoot>>>) -> Option<TcbArc<Native>> {
     GO.lock()
         .as_ref()
         .filter(|go| Arc::ptr_eq(&go.radio, radio))
@@ -64,9 +65,9 @@ pub(super) fn retire(radio: &Arc<Mutex<Radio<super::super::boot::PciBoot>>>) {
     }
 }
 
-fn forget(device: &Arc<Native>) {
+fn forget(device: &TcbArc<Native>) {
     let mut slot = GO.lock();
-    if slot.as_ref().is_some_and(|go| Arc::ptr_eq(go, device)) {
+    if slot.as_ref().is_some_and(|go| TcbArc::ptr_eq(go, device)) {
         *slot = None;
     }
 }
@@ -85,7 +86,7 @@ impl Native {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         if !p2p_wdev::P2P_ADVERTISED
             || !self.p2p_capable
             || !self.ap_capable
@@ -175,7 +176,7 @@ impl Native {
         device.go = true;
         device.mode = AtomicU8::new(3);
         device.wiphy = self.wiphy;
-        let device = Arc::new(device);
+        let device = TcbArc::new(device);
         let registration = narf_net::registry()
             .register(&authority, Registered(device.clone()))
             .map_err(|error| match error {
@@ -262,7 +263,7 @@ impl Native {
 /// The GO netdev's service worker: AP drains woken by its own TX kicks, its
 /// AP waker and the home worker's vector turns (bounded backstop); after DEL
 /// the GO session (if any) is stopped and its vdev deleted.
-async fn serve(device: Arc<Native>, signal: Arc<super::super::irq::Signal>, delivered: bool) {
+async fn serve(device: TcbArc<Native>, signal: Arc<super::super::irq::Signal>, delivered: bool) {
     loop {
         if device.retired.load(Ordering::Acquire) {
             // The vdev ends with the radio generation.

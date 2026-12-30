@@ -17,7 +17,6 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,6 +24,7 @@ use narf_module_rt::sync::SpinLock;
 
 use super::ffi;
 use super::net::narf_net::iface::DeviceControl;
+use crate::os::narf_lib::tcb_arena::TcbArc;
 
 /// The type universe [`abi`] encodes (`super::nic`, `super::rss`).
 pub(crate) use super::ctl_nic as nic;
@@ -108,7 +108,7 @@ struct EthtoolReg {
     cookie: u64,
     dev: u64,
     ifindex: u32,
-    ops: Arc<dyn DeviceControl>,
+    ops: TcbArc<dyn DeviceControl>,
 }
 
 static ETHTOOL: SpinLock<Vec<EthtoolReg>> = SpinLock::new(Vec::new());
@@ -116,7 +116,7 @@ static ETHTOOL: SpinLock<Vec<EthtoolReg>> = SpinLock::new(Vec::new());
 /// `narf_netif_set_ethtool_callback` for an interface whose device control
 /// has ethtool ops (`DeviceControl::nic`); called when the driver installs
 /// it (`narf_net::iface::set_device_control`).
-pub(crate) fn attach_ethtool(dev: u64, ifindex: u32, ops: Arc<dyn DeviceControl>) {
+pub(crate) fn attach_ethtool(dev: u64, ifindex: u32, ops: TcbArc<dyn DeviceControl>) {
     let names = match ops.nic() {
         Some(n) => abi::encode_names(n.priv_flag_names().iter().copied()),
         None => return,

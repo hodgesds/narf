@@ -31,9 +31,10 @@ use narf_wireless::ap_control::{ApControlAuthority, ApEmissionAuthority};
 
 pub(super) use super::super::ap::Operation;
 use super::super::ap::Staging;
+use narf_lib::tcb_arena::TcbArc;
 
 /// One received AP record for delivery after the state lock is released.
-pub(super) type Delivery = (Arc<VifDevice>, Received);
+pub(super) type Delivery = (TcbArc<VifDevice>, Received);
 
 impl VifDevice {
     pub(super) fn ap_capable(&self) -> bool {
@@ -82,11 +83,11 @@ impl VifDevice {
     pub(super) fn ap_retire(&self) {
         self.ap.retire();
     }
-    fn this(&self) -> Result<Arc<VifDevice>, WirelessError> {
+    fn this(&self) -> Result<TcbArc<VifDevice>, WirelessError> {
         SHELLS
             .lock()
             .iter()
-            .find(|shell| core::ptr::eq(Arc::as_ptr(shell), self))
+            .find(|shell| core::ptr::eq(TcbArc::as_ptr(shell), self))
             .cloned()
             .ok_or(WirelessError::NotSupported)
     }
@@ -157,7 +158,7 @@ impl<R: Fullmac + 'static> Device<R> {
 
     pub(super) async fn secondary_ap_control(
         &self,
-        shell: &Arc<VifDevice>,
+        shell: &TcbArc<VifDevice>,
         authority: &ApControlAuthority,
         operation: Operation,
     ) -> Result<bool, WirelessError> {
@@ -584,7 +585,7 @@ pub(super) async fn secondary_ap_pass<R: Fullmac>(
     runtime: &mut R,
     owner: &mut Owner,
     slot: &mut Secondary<R>,
-    shell: &Arc<VifDevice>,
+    shell: &TcbArc<VifDevice>,
     delivered: &mut Vec<Delivery>,
 ) -> bool {
     let Some(parked) = slot.station.take() else {

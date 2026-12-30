@@ -19,7 +19,7 @@ Defined by `filesystem/src/lib.rs::FsInstance`.
 ```rust
 pub trait FsInstance: Send + Sync + 'static {
     /// Root directory of this filesystem.
-    fn root(&self) -> Arc<dyn DirOps>;
+    fn root(&self) -> TcbArc<dyn DirOps>;
     /// Filesystem type name, e.g. "tmpfs" (shown in /proc/mounts).
     fn name(&self) -> &str;
 }
@@ -35,27 +35,27 @@ Defined by `filesystem/src/lib.rs::DirOps`. The core shape is:
 ```rust
 pub trait DirOps: Send + Sync {
     // ── Required ──
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>>;
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>>;
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a>;
 
     // ── Default-provided (override as needed) ──
-    fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> { None }
+    fn lookup_dir(&self, _name: &str) -> Option<TcbArc<dyn DirOps>> { None }
     fn enumerate(&self, cursor: usize, max: usize)
         -> alloc::vec::Vec<(alloc::string::String, FileType)>; // default walks iter()
     fn lookup_async<'a>(&'a self, name: &'a str)
-        -> FsFuture<'a, Arc<dyn FileOps>>;   // default: wraps lookup()
+        -> FsFuture<'a, TcbArc<dyn FileOps>>;   // default: wraps lookup()
     fn lookup_dir_async<'a>(&'a self, name: &'a str)
-        -> FsFuture<'a, Arc<dyn DirOps>>;    // default: wraps lookup_dir()
+        -> FsFuture<'a, TcbArc<dyn DirOps>>;    // default: wraps lookup_dir()
     fn enumerate_async<'a>(&'a self, cursor: usize, max: usize)
         -> FsFuture<'a, alloc::vec::Vec<(alloc::string::String, FileType)>>;
-    fn snapshot_async<'a>(&'a self, source: Arc<dyn DirOps>, name: &'a str,
+    fn snapshot_async<'a>(&'a self, source: TcbArc<dyn DirOps>, name: &'a str,
         readonly: bool) -> FsFuture<'a, ()>;                         // default: Unsupported
     fn unlink<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()>;          // default: Unsupported
-    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>>; // default: Unsupported
-    fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>>;    // default: Unsupported
+    fn create<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>>; // default: Unsupported
+    fn mkdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>>;    // default: Unsupported
     fn rmdir<'a>(&'a self, _name: &'a str) -> FsFuture<'a, ()>;           // default: Unsupported
     fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str)
-        -> FsFuture<'a, Arc<dyn FileOps>>;   // default: Unsupported
+        -> FsFuture<'a, TcbArc<dyn FileOps>>;   // default: Unsupported
     fn rename<'a>(&'a self, _old: &'a str, _new: &'a str) -> FsFuture<'a, ()>; // default: Unsupported
     fn rename_to<'a>(&'a self, old: &'a str, dst: &'a dyn DirOps,
         new: &'a str, flags: u32) -> FsFuture<'a, ()>;               // default: Unsupported
@@ -96,7 +96,7 @@ The defaults you are most likely to override:
 | `fsync` / `syncfs` | success | durability barriers |
 | `ioctl_async` | `Unsupported` | remote/filesystem-specific ioctls |
 | `poll_readiness(&self) -> u32` | `POLL_IN\|POLL_OUT` | pollable streams |
-| `as_dir(&self) -> Option<Arc<dyn DirOps>>` | `None` | a node that is also a directory |
+| `as_dir(&self) -> Option<TcbArc<dyn DirOps>>` | `None` | a node that is also a directory |
 | `mmap_frames` / `mmap_fault` | `Unsupported` | file/device-backed mmap |
 | `rdev(&self) -> u64` | `0` | char/block device major:minor |
 
@@ -180,7 +180,7 @@ best template to copy.
 - `impl FsInstance for MemFs` is straightforward:
 
 ```rust
-fn root(&self) -> Arc<dyn DirOps> { Arc::clone(&self.root) as Arc<dyn DirOps> }
+fn root(&self) -> TcbArc<dyn DirOps> { TcbArc::clone(&self.root) as TcbArc<dyn DirOps> }
 fn name(&self) -> &str { self.name }
 ```
 
@@ -226,8 +226,8 @@ impl FileOps for HelloFile {
 struct HelloDir;
 
 impl DirOps for HelloDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        if name == "hello" { Some(Arc::new(HelloFile) as Arc<dyn FileOps>) } else { None }
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
+        if name == "hello" { Some(TcbArc::new(HelloFile) as TcbArc<dyn FileOps>) } else { None }
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(core::iter::once(DirEntry {
@@ -245,7 +245,7 @@ impl HelloFs {
 }
 
 impl FsInstance for HelloFs {
-    fn root(&self) -> Arc<dyn DirOps> { self.root.clone() as Arc<dyn DirOps> }
+    fn root(&self) -> TcbArc<dyn DirOps> { self.root.clone() as TcbArc<dyn DirOps> }
     fn name(&self) -> &str { "hellofs" }
 }
 ```
@@ -283,7 +283,7 @@ args), so returned futures cannot outlive the call.
 ### File operations run outside the fd-table lock
 
 The read/write/readv/writev and directory-enumeration syscall paths snapshot an
-`Arc<dyn FileOps>` plus handle state under the fd-table lock, release the lock,
+`TcbArc<dyn FileOps>` plus handle state under the fd-table lock, release the lock,
 and only then call the filesystem. Preserve that ordering in new syscall paths:
 filesystem objects such as proc fd views legitimately consult the fd table, and
 calling them while holding its non-reentrant lock deadlocks.

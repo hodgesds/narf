@@ -40,6 +40,7 @@ use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, MmapLifetime, Mode, Stat,
 };
 use narf_lib::id::DomainId;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The domain of every file here: what `ioctl_domain` answers, what each entry
 /// point enters, and whose memory the files' state is.
@@ -721,7 +722,7 @@ impl FileOps for DriCardFile {
     }
 
     /// Consume this task's pending fenced-EXECBUFFER fence for FENCE_FD_OUT.
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn narf_filesystem::DrmFence>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.virtgpu.take_execbuf_fence()
@@ -1285,7 +1286,7 @@ impl FileOps for DriCardFile {
         Some(self.index)
     }
 
-    fn drm_prime_export_file(&self, gem_handle: u32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn drm_prime_export_file(&self, gem_handle: u32) -> Result<TcbArc<dyn FileOps>, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
@@ -1313,7 +1314,7 @@ impl FileOps for DriCardFile {
         prime_export_dumb(self.index, self.open_id, gem_handle).ok_or(FsError::NotFound)
     }
 
-    fn drm_prime_import_file(&self, dmabuf: &Arc<dyn FileOps>) -> Result<u32, FsError> {
+    fn drm_prime_import_file(&self, dmabuf: &TcbArc<dyn FileOps>) -> Result<u32, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
@@ -1506,7 +1507,7 @@ fn intel_mmap_object(
 pub(crate) fn intel_dma_buf_file(
     card: u32,
     object: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>,
-) -> Arc<dyn FileOps> {
+) -> TcbArc<dyn FileOps> {
     let (card, object) = object.prime_origin().unwrap_or((card, object));
     // Shared header: the syscall layer installs this into the
     // caller's fd table after the instance scope closes.
@@ -1521,7 +1522,7 @@ pub(crate) fn intel_dma_buf_file(
 pub(crate) fn intel_prime_import(
     card: u32,
     gem: &crate::intel_gpu_gem::GemState,
-    dmabuf: &Arc<dyn FileOps>,
+    dmabuf: &TcbArc<dyn FileOps>,
 ) -> Result<u32, FsError> {
     let prime = dmabuf
         .as_any()
@@ -2025,7 +2026,7 @@ pub(crate) struct AmdgpuDmaBufFile {
 #[cfg(feature = "amdgpu")]
 pub(crate) fn amdgpu_prime_import(
     gem: &crate::amdgpu_gem::GemState,
-    dmabuf: &Arc<dyn FileOps>,
+    dmabuf: &TcbArc<dyn FileOps>,
 ) -> Result<u32, FsError> {
     use crate::amdgpu_gem::ForeignLease;
     let any = dmabuf.as_any().ok_or(FsError::InvalidData)?;
@@ -2063,7 +2064,7 @@ pub(crate) fn amdgpu_prime_import(
 #[cfg(feature = "amdgpu")]
 pub(crate) fn amdgpu_dma_buf_file(
     object: narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>,
-) -> Result<Arc<dyn FileOps>, FsError> {
+) -> Result<TcbArc<dyn FileOps>, FsError> {
     // ...and a userptr (amdgpu_ttm_tt_get_usermm).
     if object.is_userptr()
         || object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_VM_ALWAYS_VALID) != 0
@@ -2218,8 +2219,8 @@ impl FileOps for AmdgpuDmaBufFile {
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
 pub(crate) fn test_virtgpu_dma_buf_file(
     resource: Arc<crate::drm_ioctl_bridge::VirtGpuResource>,
-) -> Arc<dyn FileOps> {
-    Arc::new(VirtGpuPrimeDmaBufFile {
+) -> TcbArc<dyn FileOps> {
+    TcbArc::new(VirtGpuPrimeDmaBufFile {
         resource: InstanceOwned::new(DRIVER_2, resource),
         inode: dma_buf_inode(),
     })
@@ -2234,7 +2235,7 @@ pub(crate) fn prime_export_dumb(
     card_index: u32,
     open_id: u64,
     gem_handle: u32,
-) -> Option<Arc<dyn FileOps>> {
+) -> Option<TcbArc<dyn FileOps>> {
     let ms = crate::drm_registry::mode_state(card_index)?;
     let (phys, byte_len, dma_buf) = {
         let mut card = ms.lock();
@@ -2892,7 +2893,7 @@ impl FileOps for DriRenderFile {
     }
 
     /// Consume this task's pending fenced-EXECBUFFER fence for FENCE_FD_OUT.
-    fn drm_execbuf_fence(&self) -> Option<Arc<dyn narf_filesystem::DrmFence>> {
+    fn drm_execbuf_fence(&self) -> Option<TcbArc<dyn narf_filesystem::DrmFence>> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         self.virtgpu.take_execbuf_fence()
@@ -2904,7 +2905,7 @@ impl FileOps for DriRenderFile {
         Some(self.virtgpu.execbuf_context(ring_idx))
     }
 
-    fn drm_prime_export_file(&self, gem_handle: u32) -> Result<Arc<dyn FileOps>, FsError> {
+    fn drm_prime_export_file(&self, gem_handle: u32) -> Result<TcbArc<dyn FileOps>, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
@@ -2929,7 +2930,7 @@ impl FileOps for DriRenderFile {
         ))
     }
 
-    fn drm_prime_import_file(&self, dmabuf: &Arc<dyn FileOps>) -> Result<u32, FsError> {
+    fn drm_prime_import_file(&self, dmabuf: &TcbArc<dyn FileOps>) -> Result<u32, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         #[cfg(feature = "intel")]
@@ -2984,9 +2985,9 @@ struct DriNode {
 }
 
 impl DriNode {
-    fn find(index: u32, render: bool) -> Option<Arc<dyn FileOps>> {
+    fn find(index: u32, render: bool) -> Option<TcbArc<dyn FileOps>> {
         let metadata = crate::drm_registry::node_metadata(index, render)?;
-        Some(Arc::new(Self {
+        Some(TcbArc::new(Self {
             index,
             render,
             metadata,
@@ -2994,11 +2995,11 @@ impl DriNode {
     }
 
     /// A new `drm_file` of the node; `None` while the driver refuses clients.
-    fn new_file(&self) -> Option<Arc<dyn FileOps>> {
+    fn new_file(&self) -> Option<TcbArc<dyn FileOps>> {
         if self.render {
-            DriRenderFile::new(self.index).map(|file| Arc::new(file) as Arc<dyn FileOps>)
+            DriRenderFile::new(self.index).map(|file| TcbArc::new(file) as TcbArc<dyn FileOps>)
         } else {
-            DriCardFile::new(self.index).map(|file| Arc::new(file) as Arc<dyn FileOps>)
+            DriCardFile::new(self.index).map(|file| TcbArc::new(file) as TcbArc<dyn FileOps>)
         }
     }
 }
@@ -3009,7 +3010,7 @@ impl FileOps for DriNode {
     /// compute slices with the recovery after one, keeps the caller waiting
     /// (`WouldBlock`), as `drm_open_helper` waits for `filelist_mutex`; EBUSY
     /// where a failure left the card without clients.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         if !crate::drm_registry::is_present(self.index) {
             return Err(FsError::NoDevice);
         }
@@ -3032,7 +3033,7 @@ impl FileOps for DriNode {
         &self,
         flags: u32,
         _context: &dyn narf_filesystem::IoctlContext,
-    ) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    ) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         const O_EXCL: u32 = 0o200;
         if flags & O_EXCL != 0 && crate::drm_registry::is_present(self.index) {
             return Err(FsError::Busy);
@@ -3116,7 +3117,7 @@ impl FileOps for DriNode {
 /// device refuses it.
 #[cfg(any(test, feature = "kernel-test"))]
 #[doc(hidden)]
-pub fn open_node(node: Arc<dyn FileOps>) -> Option<Arc<dyn FileOps>> {
+pub fn open_node(node: TcbArc<dyn FileOps>) -> Option<TcbArc<dyn FileOps>> {
     node.open_instance_checked(true).ok().flatten()
 }
 
@@ -3133,7 +3134,7 @@ pub fn open_node(node: Arc<dyn FileOps>) -> Option<Arc<dyn FileOps>> {
 pub struct DriDir;
 
 impl DirOps for DriDir {
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         #[cfg(feature = "intel")]
         if let Some(file) = crate::intel_gpu_guc_log::stream::lookup(name) {
             return Some(file);
@@ -3656,7 +3657,7 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
         }
         narf_filesystem::wait_sync(crate::amdgpu_navi22_platform::pp_dpm_mclk())
     }
-    fn populate_hwmon_device_dir(&self, dev_kobj: &Arc<narf_filesystem::sysfs::Kobject>) {
+    fn populate_hwmon_device_dir(&self, dev_kobj: &TcbArc<narf_filesystem::sysfs::Kobject>) {
         if self.rdna4() {
             crate::amdgpu_navi48_power::publish_device_hwmon(dev_kobj);
         } else if self.rdna2() {
@@ -3685,7 +3686,7 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
 ///
 /// Linux ref: `drm_dev_register` (drivers/gpu/drm/drm_drv.c).
 pub fn install_dri_dir() {
-    narf_filesystem::devfs::register_dri_dir(narf_lib::sync::shared_arc(DriDir));
+    narf_filesystem::devfs::register_dri_dir(TcbArc::new(DriDir));
 }
 // ── IntelGpuCard ──────────────────────────────────────────────────────────
 
@@ -3703,7 +3704,8 @@ pub struct IntelGpuCard {
     hwconfig:
         narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::intel_gpu_hwconfig::HardwareConfig>>>,
     topology: narf_lib::sync::IrqSafeSpinLock<Option<Arc<crate::intel_gpu_topology::GtTopology>>>,
-    backend: narf_lib::sync::IrqSafeSpinLock<Option<Arc<dyn crate::intel_gpu_user::UserBackend>>>,
+    backend:
+        narf_lib::sync::IrqSafeSpinLock<Option<TcbArc<dyn crate::intel_gpu_user::UserBackend>>>,
     /// The function's LMEM BAR, mapped write-combining at discrete probe.
     lmem_bar: narf_lib::sync::IrqSafeSpinLock<Option<narf_bus::MmioRegion>>,
     vram: narf_lib::sync::IrqSafeSpinLock<
@@ -3819,7 +3821,7 @@ impl IntelGpuCard {
 
     pub(crate) fn install_user_backend(
         &self,
-        backend: Arc<dyn crate::intel_gpu_user::UserBackend>,
+        backend: TcbArc<dyn crate::intel_gpu_user::UserBackend>,
     ) -> Result<(), FsError> {
         let mut slot = self.backend.lock();
         if slot.is_some() {
@@ -3906,7 +3908,9 @@ impl crate::drm_registry::DrmCard for IntelGpuCard {
     fn intel_vram(&self) -> Option<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_vram::Vram>> {
         self.vram.lock().clone()
     }
-    fn intel_user_backend(&self) -> Option<Arc<dyn crate::intel_gpu_user::UserBackend>> {
+    fn intel_user_backend(
+        &self,
+    ) -> Option<narf_lib::tcb_arena::TcbArc<dyn crate::intel_gpu_user::UserBackend>> {
         self.backend.lock().clone()
     }
     fn subsystem_vendor(&self) -> u16 {

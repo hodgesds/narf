@@ -8446,7 +8446,7 @@ fn smoke_kabi_fs_node_ops_roundtrip() -> TestResult {
     if rc != 0 {
         return TestResult::Fail("narf_fs_register2 failed");
     }
-    let cleanup = |fs: Option<alloc::sync::Arc<dyn narf_filesystem::FsInstance>>| {
+    let cleanup = |fs: Option<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>>| {
         if let Some(fs) = fs {
             fs.kill_sb();
             drop(fs);

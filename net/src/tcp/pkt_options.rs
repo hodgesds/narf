@@ -9,8 +9,8 @@
 //! options say what the last packet had.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -126,7 +126,7 @@ pub(crate) fn wanted() -> bool {
 /// that arrived as `rx` says, is processed. If it was the next one, the connection keeps
 /// what its socket asked for. The segment that opens a connection for a listener is not
 /// looked at (`tcp_child_process`).
-pub(super) fn after_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, end: u32, rx: Arrived) {
+pub(super) fn after_segment(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, end: u32, rx: Arrived) {
     let mut t = arc.lock();
     let gone = matches!(
         t.state,

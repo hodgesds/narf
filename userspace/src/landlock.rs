@@ -28,6 +28,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{DirOps, FileOps, FileType, InodeHold, InodeKey};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -761,7 +762,7 @@ pub(crate) fn change_mounts(task: u64) -> Result<(), i64> {
 pub(crate) fn unix_find(
     task: u64,
     server: Option<&Arc<Domain>>,
-    find: impl FnOnce() -> Option<(String, Arc<dyn FileOps>)>,
+    find: impl FnOnce() -> Option<(String, TcbArc<dyn FileOps>)>,
 ) -> Result<(), i64> {
     const REQUEST: u32 = access_fs::RESOLVE_UNIX;
     let Some(domain) = domain_that(task, |handled| handled.fs & REQUEST != 0) else {

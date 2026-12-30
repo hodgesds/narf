@@ -17,7 +17,7 @@
 //! returns a *pending* future, so N callers have N commands at the device.
 //!
 //! The trait is object-safe (boxed futures) because registry devices are
-//! `Arc<dyn BlockDeviceSync>`; wrappers that window (partitions) or gate
+//! `TcbArc<dyn BlockDeviceSync>`; wrappers that window (partitions) or gate
 //! (disk policy) a device forward the queue through [`OffsetQueue`] and
 //! their own guard so every layer keeps its contract on the async path too.
 

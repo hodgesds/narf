@@ -19,6 +19,7 @@ use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc, vec::V
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use core::task::{Poll, Waker};
 use narf_ipc::{Consumer, Producer};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use narf_wireless::{
@@ -371,9 +372,9 @@ pub async fn resume_sdio() -> Result<(), Error> {
 pub fn last_wowlan_wakeup_sdio() -> Option<super::station::wowl::Wakeup> {
     ACTIVE_SDIO.lock().clone()?.wowlan_wakeup()
 }
-static ACTIVE_SDIO: IrqSafeSpinLock<Option<Arc<dyn Endpoint>>> = IrqSafeSpinLock::new(None);
-static ACTIVE_PCIE: IrqSafeSpinLock<Option<Arc<dyn Endpoint>>> = IrqSafeSpinLock::new(None);
-fn active_slot(family: Family) -> &'static IrqSafeSpinLock<Option<Arc<dyn Endpoint>>> {
+static ACTIVE_SDIO: IrqSafeSpinLock<Option<TcbArc<dyn Endpoint>>> = IrqSafeSpinLock::new(None);
+static ACTIVE_PCIE: IrqSafeSpinLock<Option<TcbArc<dyn Endpoint>>> = IrqSafeSpinLock::new(None);
+fn active_slot(family: Family) -> &'static IrqSafeSpinLock<Option<TcbArc<dyn Endpoint>>> {
     match family {
         Family::Sdio => &ACTIVE_SDIO,
         Family::Pcie => &ACTIVE_PCIE,
@@ -387,7 +388,7 @@ pub async fn attach<T: PacketTransport + 'static>(
     name: &str,
     transport: T,
     clm: &[u8],
-) -> Result<Arc<Device<Runtime<T>>>, Error> {
+) -> Result<TcbArc<Device<Runtime<T>>>, Error> {
     crate::future_heap::build(move || attach_runtime(name, Box::new(Runtime::new(transport)), clm))
         .await
 }
@@ -397,7 +398,7 @@ pub async fn attach_runtime<R: Fullmac + 'static>(
     name: &str,
     runtime: Box<R>,
     clm: &[u8],
-) -> Result<Arc<Device<R>>, Error> {
+) -> Result<TcbArc<Device<R>>, Error> {
     let slot = active_slot(R::FAMILY);
     if name.is_empty()
         || name.len() > 15
@@ -453,7 +454,7 @@ pub async fn attach_runtime<R: Fullmac + 'static>(
     let telemetry = Arc::new(super::telemetry::Counters::default());
     let (rx_producer, rx_consumer) = narf_ipc::channel();
     let (tx_producer, tx_consumer) = narf_ipc::channel();
-    let device = Arc::new(Device {
+    let device = TcbArc::new(Device {
         name: name.into(),
         mac: station.mac,
         channels: station.channels.iter().map(|&ch| u32::from(ch)).collect(),
@@ -581,7 +582,7 @@ impl<R: Fullmac + 'static> Device<R> {
     /// same function reclaims its name, ifindex and configuration. The
     /// receive worker exits at its next iteration. The transport itself is
     /// stopped by [`Self::teardown`].
-    pub fn withdraw(self: &Arc<Self>) {
+    pub fn withdraw(self: &TcbArc<Self>) {
         if self.lifecycle.withdrawn.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -590,10 +591,10 @@ impl<R: Fullmac + 'static> Device<R> {
         self.close_host();
         {
             let mut active = active_slot(R::FAMILY).lock();
-            let this = Arc::as_ptr(self) as *const ();
+            let this = TcbArc::as_ptr(self) as *const ();
             if active
                 .as_ref()
-                .is_some_and(|owner| Arc::as_ptr(owner) as *const () == this)
+                .is_some_and(|owner| TcbArc::as_ptr(owner) as *const () == this)
             {
                 *active = None;
             }
@@ -609,7 +610,7 @@ impl<R: Fullmac + 'static> Device<R> {
     /// release IRQ, then the ring/scratch buffers). Returns true only when
     /// the confirmed stop proved every published mapping reclaimable and
     /// they were freed; otherwise they stay pinned.
-    pub async fn teardown(self: &Arc<Self>) -> bool {
+    pub async fn teardown(self: &TcbArc<Self>) -> bool {
         self.withdraw();
         let mut state = self.state.lock().await;
         state.clear_transmit();
@@ -1106,7 +1107,7 @@ impl<R: Fullmac + 'static> Device<R> {
         .await;
     }
 
-    async fn receive_worker(self: Arc<Self>) {
+    async fn receive_worker(self: TcbArc<Self>) {
         let mut wake = None;
         while !self.withdrawn() {
             // A transport generation may rebind its vector; re-read the wake
@@ -1396,11 +1397,11 @@ impl<R: Fullmac + 'static> WirelessNetIface for Device<R> {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         if !VIF_ROLES {
             return Err(WirelessError::NotSupported);
         }
-        Ok(self.vif_new(name, iftype, mac)? as Arc<dyn WirelessNetIface>)
+        Ok(self.vif_new(name, iftype, mac)? as TcbArc<dyn WirelessNetIface>)
     }
     /// Only P2P_DEVICE (10) is a control-only WDEV (`interface_p2p.rs`);
     /// STA/AP/P2P_CLIENT/P2P_GO stay on `new_virtual_interface`.
@@ -1416,7 +1417,7 @@ impl<R: Fullmac + 'static> WirelessNetIface for Device<R> {
         name: &str,
         iftype: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         if iftype != 10 || !self.p2p_device_enabled() {
             return Err(WirelessError::NotSupported);
         }
@@ -1950,7 +1951,7 @@ fn wireless_error(error: Error) -> WirelessError {
 /// Secondary STA (`interface_vif.rs`) and firmware-SME AP
 /// (`interface_vif_ap.rs`) shells carry their per-bsscfg role owners.
 const VIF_ROLES: bool = true;
-struct Registered<R: Fullmac>(Arc<Device<R>>);
+struct Registered<R: Fullmac>(TcbArc<Device<R>>);
 /// What the stack gets of a received packet: any type, length and source, as
 /// from Linux `brcmf_netif_rx`, so 802.3 length frames too. A unicast packet
 /// for another address goes up as well: the stack knows it by

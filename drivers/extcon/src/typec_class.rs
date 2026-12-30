@@ -22,6 +22,7 @@ use narf_lib::sync::SharedRegistryLock;
 
 use crate::class::ExtconDevice;
 use crate::typec::{TypecConnector, TypecMux};
+use narf_lib::tcb_arena::TcbArc;
 
 /// All registered Type-C connector instances.
 ///
@@ -110,7 +111,7 @@ pub fn typec_register(conn: Arc<TypecConnector>) {
 /// holds the port in its `typec/` directory.
 pub fn typec_register_with_parent(
     conn: Arc<TypecConnector>,
-    parent: Option<Arc<narf_filesystem::sysfs::Kobject>>,
+    parent: Option<TcbArc<narf_filesystem::sysfs::Kobject>>,
 ) {
     // The port driver, sysfs and the alternate modes use it, each in its own
     // domain.

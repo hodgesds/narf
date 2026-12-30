@@ -7,6 +7,7 @@
 //! A class device with a parent device: its directory, its three links.
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::*;
 use crate::sysfs::get_root;
@@ -47,7 +48,7 @@ fn smoke_sysfs_class_device_with_parent() -> TestResult {
         )?;
         check(
             class_device_with_parent(&parent, "power_supply", "NARFTBAT")
-                .is_some_and(|again| Arc::ptr_eq(&node, &again)),
+                .is_some_and(|again| TcbArc::ptr_eq(&node, &again)),
             "second call made another directory",
         )?;
         check(

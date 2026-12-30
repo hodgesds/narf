@@ -16,7 +16,7 @@ struct ClearPending {
     reply: Arc<Reply>,
 }
 struct ClearBackend {
-    ordinary: Arc<Mailbox>,
+    ordinary: TcbArc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
     pool: narf_lib::tcb_arena::TcbArc<Vram>,
     clears: IrqSafeSpinLock<Vec<ClearPending>>,
@@ -99,7 +99,7 @@ struct Rig {
     gt: GuCGt<Window, Arena>,
     frame: narf_memory::frame::PhysFrame,
     pool: narf_lib::tcb_arena::TcbArc<Vram>,
-    backend: Arc<ClearBackend>,
+    backend: TcbArc<ClearBackend>,
     info: DeviceInfo,
 }
 impl Rig {
@@ -128,7 +128,7 @@ impl Rig {
         let pool = unsafe { Vram::new_dg2(bar, layout) }.unwrap();
         FIXTURE_VRAM.store(bar.phys.raw(), Ordering::Relaxed);
         fixture_seed(0, bar.len, bar.virt);
-        let backend = Arc::new(ClearBackend {
+        let backend = TcbArc::new(ClearBackend {
             ordinary,
             facts: gt.device_facts().unwrap(),
             pool: pool.clone(),
@@ -572,7 +572,7 @@ kernel_test_in!(
 
 #[derive(Debug)]
 struct CpuOwner {
-    ordinary: Arc<Mailbox>,
+    ordinary: TcbArc<Mailbox>,
     facts: crate::intel_gpu_user::DeviceFacts,
     pool: narf_lib::tcb_arena::TcbArc<Vram>,
     access: core::sync::atomic::AtomicBool,
@@ -643,7 +643,7 @@ fn smoke_bmg_vram_private_cpu_owner_checks_each_chunk_and_cancellation() -> Test
     };
     // SAFETY: only this fixture owns these retained fake LMEM frames.
     let pool = unsafe { Vram::new(bar, layout) }.unwrap();
-    let owner = Arc::new(CpuOwner {
+    let owner = TcbArc::new(CpuOwner {
         ordinary,
         facts: gt.device_facts().unwrap(),
         pool: pool.clone(),

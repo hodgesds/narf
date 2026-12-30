@@ -67,7 +67,11 @@ fn request(cpu: &Cpu, id: u32, flags: u32) {
     cpu.write(192, &u64::from(id).to_le_bytes()).unwrap();
     cpu.write(200, &512u64.to_le_bytes()).unwrap();
 }
-fn submit(queue: &queue::Queue, cpu: &Cpu, events: &Events) -> Arc<queue::Completion> {
+fn submit(
+    queue: &queue::Queue,
+    cpu: &Cpu,
+    events: &Events,
+) -> narf_lib::tcb_arena::TcbArc<queue::Completion> {
     let mut future = Box::pin(admit(
         queue,
         7,
@@ -695,7 +699,7 @@ fn submit_as(
     command: u32,
     cpu: &Cpu,
     events: &Events,
-) -> Arc<queue::Completion> {
+) -> narf_lib::tcb_arena::TcbArc<queue::Completion> {
     match run(admit(
         queue,
         open,

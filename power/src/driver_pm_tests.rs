@@ -49,7 +49,7 @@ impl DriverPowerOps for Hardware {
 fn driver_pm_runtime_system_and_retirement() -> TestResult {
     use crate::runtime_pm::{ManualEnv, RpmOk};
     let env = ManualEnv::new();
-    let hw = Arc::new(Hardware {
+    let hw = narf_lib::tcb_arena::TcbArc::new(Hardware {
         idle: AtomicBool::new(false),
         asleep: AtomicBool::new(false),
         fail: AtomicBool::new(false),

@@ -17,6 +17,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -112,14 +113,14 @@ impl ProcFile for Table {
     }
 
     /// The rows depend on the opener's credential and not on who reads.
-    fn open(&self, ino: u64, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open(&self, ino: u64, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         Ok(self.for_caller().map(|table| {
             let file = Arc::new(OpenTable {
                 table,
                 contents: IrqSafeSpinLock::new(None),
             });
             let sysctl = None;
-            Arc::new(ProcDynFile { file, ino, sysctl }) as Arc<dyn FileOps>
+            TcbArc::new(ProcDynFile { file, ino, sysctl }) as TcbArc<dyn FileOps>
         }))
     }
 }

@@ -45,6 +45,7 @@
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
+#![feature(arbitrary_self_types)]
 
 extern crate alloc;
 

@@ -6,7 +6,9 @@
 //! No netdev, administrative UP bit or native started receipt is invented.
 use super::*;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::future::Future;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::DeferredRequest;
 
 pub(super) enum Operation {
@@ -198,7 +200,7 @@ pub(super) fn frame(
 pub(super) fn interface(
     attrs: &[(u16, &[u8])],
     namespace: u64,
-) -> Result<(Arc<dyn crate::WirelessNetIface>, Option<u32>), i32> {
+) -> Result<(TcbArc<dyn crate::WirelessNetIface>, Option<u32>), i32> {
     let index = u32_attr(attrs, 3)?;
     let id = u64_attr(attrs, 153)?;
     if let Some(id) = id {
@@ -257,7 +259,7 @@ pub(super) fn device(
 }
 
 pub(super) fn defer(
-    iface: Arc<dyn crate::WirelessNetIface>,
+    iface: TcbArc<dyn crate::WirelessNetIface>,
     admin: narf_net::AdminHandle,
     namespace: u64,
     index: Option<u32>,

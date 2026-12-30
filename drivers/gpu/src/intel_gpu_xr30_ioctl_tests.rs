@@ -213,7 +213,11 @@ fn admission(
 ) -> Result<queue::Submitted, queue::SubmitError> {
     run(admit(q, open, cmd, 64, cpu, Some(events), geometry(), 1))
 }
-fn submit(q: &queue::Queue, cpu: &Cpu, events: &Events) -> Arc<queue::Completion> {
+fn submit(
+    q: &queue::Queue,
+    cpu: &Cpu,
+    events: &Events,
+) -> narf_lib::tcb_arena::TcbArc<queue::Completion> {
     let admitted = admission(q, cpu, events, 7, drm_uapi::DRM_IOCTL_MODE_ATOMIC)
         .unwrap()
         .unwrap();
@@ -336,7 +340,7 @@ fn smoke_mtl_xr30_discovery_addfb_and_copy_boundaries() -> TestResult {
     let id = fb(&mode, o, XR30, 7);
     let frame = mode.lock().framebuffer(id).unwrap().clone();
     let intel = intel_frame(&frame).unwrap();
-    let no_wait = Arc::new(NoLegacyWait(AtomicBool::new(false)));
+    let no_wait = narf_lib::tcb_arena::TcbArc::new(NoLegacyWait(AtomicBool::new(false)));
     intel.object.dma_buf.resv.add_fence(
         no_wait.clone(),
         narf_filesystem::dma_buf::DmaResvUsage::Write,

@@ -28,6 +28,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bpf::prog::BpfProg;
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
@@ -210,7 +211,10 @@ impl FileOps for IterFile {
 
 /// Build the iterator fd for `BPF_ITER_CREATE`, given the object behind the
 /// caller's `link_fd`. `None` if that fd is not an iterator link.
-pub(crate) fn iter_from_link(link_ops: &Arc<dyn FileOps>) -> Option<Arc<dyn FileOps>> {
+pub(crate) fn iter_from_link(link_ops: &TcbArc<dyn FileOps>) -> Option<TcbArc<dyn FileOps>> {
     let link = link_ops.as_any()?.downcast_ref::<IterLinkFile>()?;
-    Some(Arc::new(IterFile::new(Arc::clone(&link.prog), link.kind)))
+    Some(TcbArc::new(IterFile::new(
+        Arc::clone(&link.prog),
+        link.kind,
+    )))
 }

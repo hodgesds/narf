@@ -6,6 +6,7 @@ use super::*;
 use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, kt_assert_eq, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 #[derive(Debug)]
 struct Model(Arc<IrqSafeSpinLock<[u8; 48]>>);
 impl Transport for Model {
@@ -53,7 +54,7 @@ fn rtl_controls_reach_driver_and_reject_unsupported_features() -> TestResult {
         [2, 1, 2, 3, 4, 5],
         |_, _| Ok(()),
     ));
-    crate::iface::set_device_control(&iface.0, Arc::new(Control(Model(state.clone()))));
+    crate::iface::set_device_control(&iface.0, TcbArc::new(Control(Model(state.clone()))));
     let mut ring = [0; 36];
     p::put(&mut ring, 0, 0x10);
     kt_assert_eq!(crate::ethtool::execute(&iface.0, &mut ring), Ok(()));

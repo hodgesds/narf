@@ -29,6 +29,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::TcbChunks;
 
@@ -480,17 +481,17 @@ pub struct RegisteredBlockDevice {
     pub identity: Option<Arc<DiskIdentity>>,
     /// The registered device behind its [`crate::disk_policy::PolicyGuard`].
     /// Every consumer of the registry writes through the guard.
-    pub dev: Arc<dyn BlockDeviceSync>,
+    pub dev: TcbArc<dyn BlockDeviceSync>,
     /// Block-layer counters for this registration.
     pub stats: Arc<crate::stats::DiskStats>,
     /// The driver's device under the guard. Only the partition code opens a
     /// window on it, which it registers behind a guard of its own.
-    raw: Arc<dyn BlockDeviceSync>,
+    raw: TcbArc<dyn BlockDeviceSync>,
     /// Minor number under the extended block major, kept while the device is
     /// registered (`blk_alloc_ext_minor`).
     pub minor: u32,
     /// The window of a partition the partition code made.
-    pub(crate) window: Option<Arc<crate::partition::PartitionBlockDevice>>,
+    pub(crate) window: Option<TcbArc<crate::partition::PartitionBlockDevice>>,
     /// Physical-disk identity shared by a disk and its partitions; the unit
     /// [`crate::disk_policy::trust_boot_medium`] trusts.
     pub disk: crate::disk_policy::DiskId,
@@ -530,14 +531,14 @@ static REGISTRY: IrqSafeSpinLock<TcbVec<RegisteredBlockDevice>> =
 /// Register a block device. Idempotent on `name` — re-registering
 /// replaces the prior entry so a driver can re-bring-up itself
 /// without doubling its registry footprint.
-pub fn register_block_device(name: &'static str, dev: Arc<dyn BlockDeviceSync>) {
+pub fn register_block_device(name: &'static str, dev: TcbArc<dyn BlockDeviceSync>) {
     register_block_device_with_meta(name, dev, None);
 }
 
 /// Register a disk that cannot be read just now, as one whose requests are
 /// served by a program that the caller keeps waiting. Its content matters to
 /// the write policy, so call [`check_block_device`] as soon as it can be read.
-pub fn register_block_device_unread(name: &'static str, dev: Arc<dyn BlockDeviceSync>) {
+pub fn register_block_device_unread(name: &'static str, dev: TcbArc<dyn BlockDeviceSync>) {
     if let Ok((entry, replaced)) = enter(name, None, dev, None, None, None) {
         crate::disk_policy::note_replaced(&entry, replaced);
     }
@@ -559,7 +560,7 @@ pub fn check_block_device(name: &str) {
 /// `root=PARTUUID=` selectors match against this metadata.
 pub fn register_block_device_with_meta(
     name: &'static str,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     partition: Option<PartitionMetadata>,
 ) {
     let _ = register_entry(name, None, dev, partition, None, None);
@@ -570,7 +571,7 @@ pub fn register_block_device_with_meta(
 /// identity. The device is wrapped in the disk-policy guard like any other.
 pub fn register_block_device_with_identity(
     name: &'static str,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     identity: DiskIdentity,
 ) {
     // The driver made the strings where it probed.
@@ -585,7 +586,7 @@ pub fn register_block_device_with_identity(
 pub fn register_partition_device(
     name: &'static str,
     parent_name: &str,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     partition: Option<PartitionMetadata>,
 ) {
     let _ = register_entry(name, Some(parent_name), dev, partition, None, None);
@@ -605,7 +606,7 @@ pub fn register_encrypted_root(
     name: &'static str,
     parent_name: &str,
     crypt: &crate::encrypted::EncryptedBlockDevice,
-    view: Arc<dyn BlockDeviceSync>,
+    view: TcbArc<dyn BlockDeviceSync>,
 ) -> Result<(), BlockIoError> {
     let parent = block_devices()
         .into_iter()
@@ -652,7 +653,7 @@ fn build_entry(
     registered: &[RegisteredBlockDevice],
     name: &'static str,
     parent_name: Option<&str>,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     partition: Option<PartitionMetadata>,
     identity: Option<Arc<DiskIdentity>>,
     write_parent: Option<DevId>,
@@ -695,8 +696,9 @@ fn build_entry(
     // child registered as a device of its own, has its own queue.
     let window_of = parent_entry.filter(|p| {
         write_parent.is_none()
-            && backing_id
-                .is_some_and(|b| b == p.raw_id() || b == Arc::as_ptr(&p.dev).cast::<()>() as usize)
+            && backing_id.is_some_and(|b| {
+                b == p.raw_id() || b == TcbArc::as_ptr(&p.dev).cast::<()>() as usize
+            })
     });
     let knobs = window_of.map_or_else(
         || Arc::new(crate::knobs::QueueKnobs::new(disk)),
@@ -726,7 +728,7 @@ fn build_entry(
         raw,
         minor,
         window: None,
-        dev: Arc::new(guard) as Arc<dyn BlockDeviceSync>,
+        dev: TcbArc::new(guard) as TcbArc<dyn BlockDeviceSync>,
         disk,
         dev_id,
         write_parent,
@@ -751,7 +753,7 @@ fn list_entry(
 fn register_entry(
     name: &'static str,
     parent_name: Option<&str>,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     partition: Option<PartitionMetadata>,
     identity: Option<Arc<DiskIdentity>>,
     write_parent: Option<DevId>,
@@ -767,7 +769,7 @@ fn register_entry(
 fn enter(
     name: &'static str,
     parent_name: Option<&str>,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     partition: Option<PartitionMetadata>,
     identity: Option<Arc<DiskIdentity>>,
     write_parent: Option<DevId>,
@@ -803,7 +805,7 @@ fn enter(
 pub(crate) struct NewPartition {
     pub(crate) name: &'static str,
     pub(crate) partno: u32,
-    pub(crate) window: Arc<crate::partition::PartitionBlockDevice>,
+    pub(crate) window: TcbArc<crate::partition::PartitionBlockDevice>,
     pub(crate) metadata: PartitionMetadata,
 }
 
@@ -832,11 +834,11 @@ impl RegisteredBlockDevice {
     /// What a window's [`BlockDeviceSync::partition_backing_id`] calls the
     /// driver's device.
     fn raw_id(&self) -> usize {
-        Arc::as_ptr(&self.raw).cast::<()>() as usize
+        TcbArc::as_ptr(&self.raw).cast::<()>() as usize
     }
 
     /// The driver's device, for a window on it. A partition has none.
-    pub(crate) fn raw_disk(&self) -> Result<&Arc<dyn BlockDeviceSync>, PartitionError> {
+    pub(crate) fn raw_disk(&self) -> Result<&TcbArc<dyn BlockDeviceSync>, PartitionError> {
         match self.partno {
             None => Ok(&self.raw),
             Some(_) => Err(PartitionError::NoDevice),
@@ -852,7 +854,7 @@ impl RegisteredBlockDevice {
     /// in the registry, under its lock. A look at the registry
     /// ([`block_devices`]) holds every device while it lasts.
     fn is_held(&self) -> bool {
-        Arc::strong_count(&self.dev) > 1
+        TcbArc::strong_count(&self.dev) > 1
     }
 }
 
@@ -924,7 +926,7 @@ fn list_partitions(
     let _shared = SharedAllocScope::enter();
     let mut listed = Vec::with_capacity(new.len());
     for partition in new {
-        let dev = partition.window.clone() as Arc<dyn BlockDeviceSync>;
+        let dev = partition.window.clone() as TcbArc<dyn BlockDeviceSync>;
         // Only a write parent, which there is none of, can fail this.
         let Ok(mut entry) = build_entry(
             registered,
@@ -1181,7 +1183,7 @@ pub fn block_device_count() -> usize {
 }
 
 /// Look up a device by name.
-pub fn find_block_device(name: &str) -> Option<Arc<dyn BlockDeviceSync>> {
+pub fn find_block_device(name: &str) -> Option<TcbArc<dyn BlockDeviceSync>> {
     find_block_device_indexed(name).map(|(_, dev)| dev)
 }
 
@@ -1193,13 +1195,13 @@ pub fn with_idle_block_device<R>(name: &str, f: impl FnOnce() -> R) -> Option<R>
     let registry = REGISTRY.lock();
     let idle = registry
         .iter()
-        .any(|entry| entry.name == name && Arc::strong_count(&entry.dev) == 1);
+        .any(|entry| entry.name == name && TcbArc::strong_count(&entry.dev) == 1);
     idle.then(f)
 }
 
 /// Look up a device by name together with its minor number under the
 /// extended block major.
-pub fn find_block_device_indexed(name: &str) -> Option<(u32, Arc<dyn BlockDeviceSync>)> {
+pub fn find_block_device_indexed(name: &str) -> Option<(u32, TcbArc<dyn BlockDeviceSync>)> {
     REGISTRY
         .lock()
         .iter()
@@ -1211,7 +1213,7 @@ pub fn find_block_device_indexed(name: &str) -> Option<(u32, Arc<dyn BlockDevice
 /// defaults from, captured under one registry lock.
 pub(crate) fn knobs_by_name(
     name: &str,
-) -> Option<(Arc<crate::knobs::QueueKnobs>, Arc<dyn BlockDeviceSync>)> {
+) -> Option<(Arc<crate::knobs::QueueKnobs>, TcbArc<dyn BlockDeviceSync>)> {
     REGISTRY
         .lock()
         .iter()
@@ -1284,7 +1286,7 @@ use crate::{
 /// Keeps a device open ([`BlockDeviceSync::open`]).
 pub type Opener = Arc<dyn core::any::Any + Send + Sync>;
 
-/// Adapter: wrap any `Arc<dyn BlockDeviceSync>` and present the
+/// Adapter: wrap any `TcbArc<dyn BlockDeviceSync>` and present the
 /// async `BlockDevice` trait. Use this to feed registry-resident
 /// devices (`block_devices()` results) to filesystem-mount helpers
 /// that demand a `BlockDevice`.
@@ -1294,7 +1296,7 @@ pub type Opener = Arc<dyn core::any::Any + Send + Sync>;
 /// device stays open for as long as this exists.
 #[derive(Clone)]
 pub struct SyncBlock(
-    pub Arc<dyn BlockDeviceSync>,
+    pub TcbArc<dyn BlockDeviceSync>,
     Option<Arc<dyn crate::BlockQueue>>,
     /// Closes the device last.
     #[allow(dead_code)]
@@ -1312,7 +1314,7 @@ impl core::fmt::Debug for SyncBlock {
 }
 
 impl SyncBlock {
-    pub fn new(dev: Arc<dyn BlockDeviceSync>) -> Arc<Self> {
+    pub fn new(dev: TcbArc<dyn BlockDeviceSync>) -> Arc<Self> {
         let opener = dev.open();
         let queue = dev.queue();
         Arc::new(Self(dev, queue, opener))
@@ -1444,7 +1446,7 @@ impl BlockDevice for SyncBlock {
     fn crypto_profile(&self) -> Option<Arc<crate::blk_crypto::CryptoProfile>> {
         self.0.crypto_profile()
     }
-    fn sync_device(&self) -> Option<Arc<dyn BlockDeviceSync>> {
+    fn sync_device(&self) -> Option<TcbArc<dyn BlockDeviceSync>> {
         Some(self.0.clone())
     }
     /// Performed synchronously through

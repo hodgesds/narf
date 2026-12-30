@@ -16,7 +16,6 @@
 //! it is made again, and in the end the request is refused.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::{
@@ -27,6 +26,7 @@ use super::{Found, Node};
 use crate::handlers::{
     current_mount_namespace, current_resolve_absolute_with_root_identity, poll_io_to_completion,
 };
+use narf_lib::tcb_arena::TcbArc;
 
 /// How often a path is walked before a tree that keeps changing under it is
 /// given up on.
@@ -96,7 +96,7 @@ fn node(superblock: usize, key: InodeKey, place: impl FnOnce() -> String) -> Nod
 }
 
 fn superblock_of(mount: &MountLink) -> usize {
-    Arc::as_ptr(&mount.active) as usize
+    TcbArc::as_ptr(&mount.active) as usize
 }
 
 /// Where the root of the mount `fs` is within the filesystem, without a trailing
@@ -122,11 +122,11 @@ fn place_of(dentry: &Dentry, mount: &MountLink) -> String {
 
 /// The node of `found`, the root of the mount `fs`.
 pub(super) fn root_node(
-    superblock: &Arc<SuperActive>,
+    superblock: &TcbArc<SuperActive>,
     fs: &dyn FsInstance,
     found: Found<'_>,
 ) -> Node {
-    node(Arc::as_ptr(superblock) as usize, key_of(found), || {
+    node(TcbArc::as_ptr(superblock) as usize, key_of(found), || {
         place_of_root(fs)
     })
 }
@@ -134,7 +134,7 @@ pub(super) fn root_node(
 /// What the walk of a path came to.
 struct Walked {
     /// The directory, and those above it, each with its mount.
-    above: Vec<(Arc<Dentry>, MountLink)>,
+    above: Vec<(TcbArc<Dentry>, MountLink)>,
     /// The path is a file that is itself a mount (`mount --bind file file`).
     /// `above` then starts at the stand-in directory of that mount.
     file_mount: bool,
@@ -172,7 +172,7 @@ fn same_inode(a: Found<'_>, b: Found<'_>) -> bool {
     key_of(a) == key_of(b) && (dev_a == dev_b || dev_a == 0 || dev_b == 0)
 }
 
-fn directory_nodes(above: &[(Arc<Dentry>, MountLink)]) -> Vec<Node> {
+fn directory_nodes(above: &[(TcbArc<Dentry>, MountLink)]) -> Vec<Node> {
     above
         .iter()
         .map(|(dentry, mount)| {
@@ -270,7 +270,7 @@ pub(super) fn nodes_of_deleted(
         };
         let is_same_mount = description
             .mount_reference()
-            .is_none_or(|active| Arc::ptr_eq(&active, &mount.active));
+            .is_none_or(|active| TcbArc::ptr_eq(&active, &mount.active));
         if walked.file_mount || !is_same_mount || !is_there {
             return None;
         }
@@ -286,7 +286,7 @@ pub(super) fn nodes_of_deleted(
 /// The object that the resolved path `path` leads to, if that is `file`: what
 /// the filesystem has there, where opening a device, pipe or socket makes
 /// something else.
-pub(super) fn in_filesystem(path: &str, file: &dyn FileOps) -> Option<Arc<dyn FileOps>> {
+pub(super) fn in_filesystem(path: &str, file: &dyn FileOps) -> Option<TcbArc<dyn FileOps>> {
     let walked = walk(parent_of(path))?;
     let dir = walked.above.first()?.0.directory()?;
     let there = entry(&*dir, last_of(path))?;
@@ -295,7 +295,7 @@ pub(super) fn in_filesystem(path: &str, file: &dyn FileOps) -> Option<Arc<dyn Fi
     (there.ino() == file.ino() && !is_other_tty).then_some(there)
 }
 
-fn entry(dir: &dyn DirOps, name: &str) -> Option<Arc<dyn FileOps>> {
+fn entry(dir: &dyn DirOps, name: &str) -> Option<TcbArc<dyn FileOps>> {
     match dir.lookup(name) {
         Some(there) => Some(there),
         None => poll_io_to_completion(dir.lookup_async(name))?.ok(),

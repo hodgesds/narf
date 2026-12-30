@@ -57,6 +57,7 @@ use narf_net::bypass::xdp_buff::XDP_MAX_FRAGS;
 // The kernel services, through the OS facade (`crate::os`).
 use crate::os::narf_lib::cpumask::CpuMask;
 use crate::os::narf_lib::sync::with_shared_alloc;
+use crate::os::narf_lib::tcb_arena::TcbArc;
 use crate::os::{narf_driver_runtime, narf_io, narf_net};
 
 use crate::hw::{
@@ -587,14 +588,14 @@ pub struct AqRing {
     /// The ring's `netdev_queue` (`netdev_get_tx_queue(ndev,
     /// AQ_NIC_RING2QMAP(ring->idx))`), bound by the netdev when the TX
     /// queues start; its stopped flag is `__netif_subqueue_stopped`.
-    pub(crate) txq: Option<Arc<narf_net::txq::TxQueue>>,
+    pub(crate) txq: Option<TcbArc<narf_net::txq::TxQueue>>,
     /// `__netif_subqueue_stopped` of a ring no netdev queue is bound to
     /// (fixture-built rings).
     xoff: bool,
     /// The zero-copy pool of the ring's `netdev_queue`, bound with
     /// [`Self::txq`]: a frame the stack built in a pool buffer returns it
     /// here when the clean frees the frame.
-    pub(crate) tx_pool: Option<Arc<narf_io::pool::DmaPool>>,
+    pub(crate) tx_pool: Option<TcbArc<narf_io::pool::DmaPool>>,
     /// `aq_nic_get_dev(aq_nic)` for this ring's page allocations, kept by
     /// [`Self::alloc`] (`None`: the fixture device).
     pub(crate) dma: Option<narf_io::DmaDevice>,

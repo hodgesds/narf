@@ -3,6 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 #[allow(unused_imports)]
+use narf_lib::tcb_arena::TcbArc;
 use super::*;
 
 fn chown_errno(error: narf_filesystem::FsError) -> i64 {
@@ -149,7 +150,7 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
 fn chown_dir(
     ctx: &mut dyn TrapContext,
     path: &str,
-    dir: alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    dir: TcbArc<dyn narf_filesystem::DirOps>,
     ids: Option<(u32, u32)>,
     task: u64,
 ) {

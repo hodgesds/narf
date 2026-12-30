@@ -32,7 +32,8 @@
 //! After every phase the image is unmounted and checked with `e2fsck`, and
 //! the files read back with `debugfs`.
 
-use std::sync::{Arc, Condvar, Mutex};
+use narf_lib::tcb_arena::TcbArc;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use narf_block::{BlockCaps, BlockDeviceSync, BlockIoError};
@@ -59,13 +60,13 @@ struct Gate {
 /// An [`ImageDev`] whose next write, once armed, is held until the peer
 /// finishes or [`HOLD`] runs out.
 struct GateDev {
-    image: Arc<ImageDev>,
+    image: TcbArc<ImageDev>,
     gate: Mutex<Gate>,
     changed: Condvar,
 }
 
 impl GateDev {
-    fn new(image: Arc<ImageDev>) -> Self {
+    fn new(image: TcbArc<ImageDev>) -> Self {
         Self {
             image,
             gate: Mutex::new(Gate::default()),
@@ -170,7 +171,7 @@ fn run_io<T>(
     host::block_on(f).map_err(|e| format!("{what}: {e:?}"))
 }
 
-fn write_all(file: &Arc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), String> {
+fn write_all(file: &TcbArc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), String> {
     let mut done = 0usize;
     while done < data.len() {
         let n = run_io("write", file.write(offset + done as u64, &data[done..]))?;
@@ -183,22 +184,22 @@ fn write_all(file: &Arc<dyn FileOps>, offset: u64, data: &[u8]) -> Result<(), St
 }
 
 struct Mounted {
-    dev: Arc<GateDev>,
-    fs: Arc<dyn FsInstance>,
-    dir: Arc<dyn DirOps>,
+    dev: TcbArc<GateDev>,
+    fs: TcbArc<dyn FsInstance>,
+    dir: TcbArc<dyn DirOps>,
 }
 
 impl Mounted {
     fn new(image: &std::path::Path) -> Result<Self, String> {
-        let image = Arc::new(ImageDev::open(image, 512));
+        let image = TcbArc::new(ImageDev::open(image, 512));
         image.set_recording(true);
-        let dev = Arc::new(GateDev::new(image));
-        let fs = crate::narf::mount(dev.clone() as Arc<dyn BlockDeviceSync>)?;
+        let dev = TcbArc::new(GateDev::new(image));
+        let fs = crate::narf::mount(dev.clone() as TcbArc<dyn BlockDeviceSync>)?;
         let dir = run_io("mkdir /stall", fs.root().mkdir("stall"))?;
         Ok(Self { dev, fs, dir })
     }
 
-    fn create(&self, name: &str) -> Result<Arc<dyn FileOps>, String> {
+    fn create(&self, name: &str) -> Result<TcbArc<dyn FileOps>, String> {
         run_io(&format!("create {name}"), self.dir.create(name))
     }
 

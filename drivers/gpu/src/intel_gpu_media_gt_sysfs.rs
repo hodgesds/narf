@@ -34,11 +34,12 @@
 //! `MTL_MEDIA_PERF_LIMIT_REASONS` (xe_gt_throttle.c) as
 //! `freq0/throttle/*` and `throttle_reason_*`.
 
-use alloc::{format, string::String, sync::Arc};
+use alloc::{format, string::String};
 use narf_filesystem::sysfs::{get_or_create_child, kobject_add_attr, Kobject};
 
 use crate::intel_gpu_gt_sysfs::{throttle_bool, THROTTLE_ATTRS};
 use crate::intel_gpu_user::UserBackend;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Telemetry metrics snapshot for the standalone Media GT (GT1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,8 +101,8 @@ impl MediaGtTelemetry {
 /// Populate GT1 telemetry attributes on the card's sysfs nodes.
 pub(crate) fn populate_card(
     card_index: u32,
-    card_node: &Arc<Kobject>,
-    dev_node: Option<&Arc<Kobject>>,
+    card_node: &TcbArc<Kobject>,
+    dev_node: Option<&TcbArc<Kobject>>,
 ) {
     // 1) /sys/class/drm/card<N>/gt1/ directory
     let gt1_kobj = get_or_create_child(card_node, "gt1");

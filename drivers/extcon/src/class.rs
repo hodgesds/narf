@@ -42,6 +42,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_uevent_attr,
@@ -113,7 +114,7 @@ pub fn register(dev: Arc<dyn ExtconDevice>) {
 
 /// [`register`] below the provider's device node, which then holds the
 /// class device in its `extcon/` directory and is its `device` link.
-pub fn register_with_parent(dev: Arc<dyn ExtconDevice>, parent: Option<Arc<Kobject>>) {
+pub fn register_with_parent(dev: Arc<dyn ExtconDevice>, parent: Option<TcbArc<Kobject>>) {
     // Notified by its driver, read by sysfs and by the consumers of its
     // cables, each in its own domain.
     narf_memory::debug_assert_shared(&*dev);
@@ -259,8 +260,8 @@ pub fn __reset_for_test() {
 struct ClassEntry {
     dev: Arc<dyn ExtconDevice>,
     id: u32,
-    parent: Option<Arc<Kobject>>,
-    node: Option<Arc<Kobject>>,
+    parent: Option<TcbArc<Kobject>>,
+    node: Option<TcbArc<Kobject>>,
 }
 
 static DEVICES: SharedRegistryLock<Vec<ClassEntry>> = SharedRegistryLock::new(Vec::new());
@@ -292,7 +293,7 @@ fn take_stale() -> Vec<ClassEntry> {
 
 /// Record `node` as `dev`'s class device, or drop it again if `dev` was
 /// unregistered meanwhile.
-fn attach_node(dev: &dyn ExtconDevice, node: Arc<Kobject>, parent: Option<&Arc<Kobject>>) {
+fn attach_node(dev: &dyn ExtconDevice, node: TcbArc<Kobject>, parent: Option<&TcbArc<Kobject>>) {
     let orphan = {
         let mut devices = DEVICES.lock();
         match devices.iter_mut().find(|e| same(&*e.dev, dev)) {
@@ -308,11 +309,11 @@ fn attach_node(dev: &dyn ExtconDevice, node: Arc<Kobject>, parent: Option<&Arc<K
     }
 }
 
-fn class_dir() -> Arc<Kobject> {
+fn class_dir() -> TcbArc<Kobject> {
     class_register("extcon")
 }
 
-fn virtual_container() -> Arc<Kobject> {
+fn virtual_container() -> TcbArc<Kobject> {
     let devices = get_or_create_child(&get_root(), "devices");
     let virt = get_or_create_child(&devices, "virtual");
     get_or_create_child(&virt, "extcon")
@@ -349,7 +350,11 @@ fn state_show(dev: &dyn ExtconDevice) -> String {
 /// `device_register` of `extcon<id>`: the node with `uevent` (empty: no
 /// device number, no named type), `subsystem`, `device`, `name`, `state`
 /// and the `cable.<i>` groups, the class link, then `KOBJ_ADD`.
-fn publish(dev: &Arc<dyn ExtconDevice>, id: u32, parent: Option<&Arc<Kobject>>) -> Arc<Kobject> {
+fn publish(
+    dev: &Arc<dyn ExtconDevice>,
+    id: u32,
+    parent: Option<&TcbArc<Kobject>>,
+) -> TcbArc<Kobject> {
     let class = class_dir();
     // get_device_parent: the parent's `extcon/` glue directory.
     let container = match parent {
@@ -399,7 +404,7 @@ fn unpublish(entry: ClassEntry) {
 
 /// `KOBJ_REMOVE`, the class link, the node, and an emptied glue
 /// directory. A node a sysfs reset already dropped is left alone.
-fn remove_node(node: &Arc<Kobject>, parent: Option<&Arc<Kobject>>) {
+fn remove_node(node: &TcbArc<Kobject>, parent: Option<&TcbArc<Kobject>>) {
     if !crate::typec::devices::is_attached(node) {
         return;
     }

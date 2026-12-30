@@ -6,7 +6,6 @@
 
 #![cfg(any(test, feature = "kernel-test"))]
 
-use alloc::sync::Arc;
 use alloc::vec;
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
@@ -16,6 +15,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::atime::{needs_update, touch_atime, touch_dir_atime};
 use crate::idmap::{IdMap, IdRange, IdmappedFs};
 use crate::{mnt_flags, DirOps, FsInstance, MemFs, OverlayFs, WallNs};
+use narf_lib::tcb_arena::TcbArc;
 
 const OLD: WallNs = 1_000_000_000;
 
@@ -130,13 +130,13 @@ kernel_test_in!("filesystem/atime", smoke_atime_policy_is_the_mounts);
 fn smoke_atime_overlay_leaves_the_lower_layer() -> TestResult {
     let lower = MemFs::with_seeds("atime-lower", &[("low", b"data"), ("both", b"data")]);
     let upper = MemFs::new("atime-upper");
-    let lower_root = lower.root() as Arc<dyn DirOps>;
-    let ov = OverlayFs::new("atime-ov", upper.root(), vec![Arc::clone(&lower_root)]);
+    let lower_root = lower.root() as TcbArc<dyn DirOps>;
+    let ov = OverlayFs::new("atime-ov", upper.root(), vec![TcbArc::clone(&lower_root)]);
     let root = ov.root();
     if now(lower_root.mkdir("dir")).is_err() || now(root.create("up")).is_err() {
         return TestResult::Fail("could not make the files");
     }
-    let moves = |dir: &Arc<dyn DirOps>, name: &str| -> Option<bool> {
+    let moves = |dir: &TcbArc<dyn DirOps>, name: &str| -> Option<bool> {
         let file = now(dir.lookup_async(name)).ok()?;
         touch_atime(&*file, 0, || true);
         Some(file.inode_attrs().atime_ns != OLD)
@@ -181,7 +181,7 @@ kernel_test_in!(
 /// `atime_needs_update` leaves an inode alone whose owner the mount does not
 /// know.
 fn smoke_atime_idmapped_owner_must_be_known() -> TestResult {
-    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::new("atime-idmap"));
+    let fs: TcbArc<dyn FsInstance> = TcbArc::new(MemFs::new("atime-idmap"));
     let root = fs.root();
     for (name, uid) in [("known", 5), ("unknown", 5000)] {
         if now(root.create_with_attrs(name, 0o640, uid, uid)).is_err() {

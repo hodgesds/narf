@@ -12,8 +12,9 @@
 //! physical metadata (`set_link_metadata_for`/`withdraw_link_metadata_for`)
 //! and never changes the operator's IFF_UP.
 use super::*;
+use crate::platform::lib::tcb_arena::TcbArc;
+use crate::platform::lib::tcb_arena::TcbWeak;
 use crate::platform::net::iface::{NetIfaceSnapshot, OpenStopEvent, OpenStopTarget};
-use alloc::sync::Weak;
 
 pub(super) struct Admin {
     binding: Option<NetIfaceSnapshot>,
@@ -39,7 +40,7 @@ impl Admin {
         }
     }
 }
-struct Target<C: ControlIo, B: PacketIo>(Weak<Device<C, B>>);
+struct Target<C: ControlIo, B: PacketIo>(TcbWeak<Device<C, B>>);
 impl<C: ControlIo, B: PacketIo> core::fmt::Debug for Target<C, B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Rtl8xxxuGen2AdminTarget")
@@ -141,7 +142,7 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
     /// Bind the registered netdev's open/stop hook. The radio must already
     /// be physically parked (register_netdevice starts IFF_DOWN).
     pub(super) fn bind_admin(
-        self: &Arc<Self>,
+        self: &TcbArc<Self>,
         registration: NetIfaceSnapshot,
     ) -> Result<(), gen2_radio::Error> {
         if registration.name != self.name || registration.mac != self.mac || registration.link_up {
@@ -160,7 +161,7 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
         drop(admin);
         if !crate::platform::net::iface::set_open_stop_target(
             &registration,
-            Arc::new(Target(Arc::downgrade(self))),
+            Arc::new(Target(TcbArc::downgrade(self))),
         ) {
             self.close();
             return Err(gen2_radio::Error::State);
@@ -168,7 +169,7 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
         self.publish_carrier(false);
         Ok(())
     }
-    fn request_admin(self: &Arc<Self>, event: OpenStopEvent) {
+    fn request_admin(self: &TcbArc<Self>, event: OpenStopEvent) {
         let binding = if event.up() {
             let Some(binding) = crate::platform::net::iface::lookup(event.name()) else {
                 return;
@@ -225,7 +226,7 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
     /// `rtl.ko`: the `IFF_UP` a module never receives (the netif bridge owns
     /// its netdev), run once at publication: `run_admin`'s UP branch.
     #[cfg(feature = "module")]
-    pub(in crate::rtl8xxxu) async fn module_open(self: Arc<Self>) {
+    pub(in crate::rtl8xxxu) async fn module_open(self: TcbArc<Self>) {
         let mut state = self.state.lock().await;
         state.clear_transmit();
         let result = match state.park().await {
@@ -252,7 +253,7 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
     /// core forced-unbinds it, and this park is that quiesce ahead of
     /// re-enumeration). A terminal device has nothing live to park.
     /// `Busy` while an administrative transition runs.
-    pub(in crate::rtl8xxxu) async fn system_park(self: &Arc<Self>) -> Result<(), WirelessError> {
+    pub(in crate::rtl8xxxu) async fn system_park(self: &TcbArc<Self>) -> Result<(), WirelessError> {
         {
             let mut admin = self.admin.lock();
             if admin.sleeping {
@@ -292,7 +293,9 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
     /// `wake`, the IFF_UP path) when the interface was open at park time
     /// or a later administrative UP superseded it; otherwise it stays
     /// parked DOWN. No association or key survives.
-    pub(in crate::rtl8xxxu) async fn system_resume(self: &Arc<Self>) -> Result<(), WirelessError> {
+    pub(in crate::rtl8xxxu) async fn system_resume(
+        self: &TcbArc<Self>,
+    ) -> Result<(), WirelessError> {
         let (generation, want_open) = {
             let admin = self.admin.lock();
             if !admin.sleeping {
@@ -345,7 +348,7 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Device<C, B> {
         }
         result.map_err(|_| WirelessError::HardwareError)
     }
-    async fn run_admin(self: Arc<Self>) {
+    async fn run_admin(self: TcbArc<Self>) {
         loop {
             let (generation, event) = {
                 let admin = self.admin.lock();

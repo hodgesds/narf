@@ -19,6 +19,32 @@ use narf_net::sock_tstamp::{
     TstampSkb,
 };
 
+/// Arena-backed `ErrQueue` handle for a socket: the timestamping state
+/// holds a `TcbWeak` to this, and this holds the socket weakly, so
+/// neither side keeps the other alive.
+pub(crate) struct SocketErrSink(TcbWeak<SocketFile>);
+
+impl SocketErrSink {
+    pub(crate) fn new(socket: TcbWeak<SocketFile>) -> Self {
+        Self(socket)
+    }
+}
+
+impl core::fmt::Debug for SocketErrSink {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SocketErrSink").finish_non_exhaustive()
+    }
+}
+
+impl ts::ErrQueue for SocketErrSink {
+    fn queue_err_skb(&self, skb: TstampSkb) -> bool {
+        match self.0.upgrade() {
+            Some(socket) => ts::ErrQueue::queue_err_skb(socket.as_ref(), skb),
+            None => false,
+        }
+    }
+}
+
 /// One `sk_error_queue` skb.
 #[derive(Clone, Debug)]
 pub(crate) enum ErrQueueEntry {

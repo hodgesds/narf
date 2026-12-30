@@ -448,7 +448,7 @@ kernel_test_in!(
 
 /// A second open station vif (vdev 1) on the rig's physical radio.
 struct WowSibling {
-    dev: Arc<TNetdev>,
+    dev: narf_lib::tcb_arena::TcbArc<TNetdev>,
     name: &'static str,
     shared: Arc<TShared>,
 }
@@ -502,7 +502,7 @@ fn wow_rig() -> Result<(Up, WowSibling), &'static str> {
         1,
         2,
     );
-    let dev = Arc::new(nd);
+    let dev = narf_lib::tcb_arena::TcbArc::new(nd);
     narf_net::iface::register(name, own, test_send);
     let sibling = WowSibling {
         dev,
@@ -518,7 +518,7 @@ fn wow_rig() -> Result<(Up, WowSibling), &'static str> {
     Ok((u, sibling))
 }
 
-fn wow_armed(dev: &Arc<TNetdev>) -> bool {
+fn wow_armed(dev: &narf_lib::tcb_arena::TcbArc<TNetdev>) -> bool {
     run!(dev.mac.lock()).wow_armed()
 }
 

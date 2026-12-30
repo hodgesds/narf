@@ -207,7 +207,7 @@ unsafe fn write_next(mut blk: NonNull<FreeBlock>, next: Option<NonZeroU64>) {
 // that value in a register while the block is being handed out.
 // rustc fills an enum's undefined padding lanes from whatever a
 // scratch register last held when a `Clone`/move writes the element
-// by value — and `Option<(Arc<dyn FileOps>, u64)>::None` defines only
+// by value — and `Option<(TcbArc<dyn FileOps>, u64)>::None` defines only
 // its niche pointer, leaving bytes 8..23 as padding. When
 // `canary_on_alloc` computed the expected value `addr ^ SALT` for its
 // compare, the very next thing the caller did (clone a `[None]` poll
@@ -4222,7 +4222,7 @@ kernel_test_in!("memory", smoke_slab_churn_no_double_issue);
 /// rustc is free to fill an enum's padding lanes from whatever a
 /// scratch register last held when a `Clone` writes the full element
 /// by value. `poll_scan`'s clone of a `[None]` poll-file vec did
-/// precisely that — `Option<(Arc<dyn FileOps>, u64)>::None` defines
+/// precisely that — `Option<(TcbArc<dyn FileOps>, u64)>::None` defines
 /// only the niche pointer, so bytes 8..23 of the element store came
 /// from leftovers of the allocation that had JUST checked this very
 /// block's canary. Result: a spurious kernel panic

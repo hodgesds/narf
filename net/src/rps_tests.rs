@@ -562,7 +562,8 @@ impl crate::nic::NicControl for ChannelCtl {
 fn smoke_rps_channel_change_releases_queues() -> TestResult {
     isolated(|uid| {
         let me = this_cpu();
-        let ctl = alloc::sync::Arc::new(ChannelCtl(core::sync::atomic::AtomicU32::new(4)));
+        let ctl =
+            narf_lib::tcb_arena::TcbArc::new(ChannelCtl(core::sync::atomic::AtomicU32::new(4)));
         if !iface::set_device_control(IFACE, ctl.clone()) {
             return TestResult::Fail("could not install the device control");
         }

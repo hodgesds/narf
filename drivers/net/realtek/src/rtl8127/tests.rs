@@ -12,6 +12,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 use super::{
     build_rx_desc, build_tx_desc, cr_reset_value, decode_mac, decode_xid, firmware_name_for_xid,
@@ -818,7 +819,6 @@ kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_mtu_switch);
 // ── NicModel mapping (#2447) ───────────────────────────────────────
 
 fn smoke_rtl8127_model() -> TestResult {
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicU64};
 
     use super::{
@@ -882,7 +882,7 @@ fn smoke_rtl8127_model() -> TestResult {
         rx_mirror: IrqSafeSpinLock::new(None),
     };
     let iface = Rtl8127NicIface {
-        nic: Arc::new(nic),
+        nic: narf_lib::tcb_arena::TcbArc::new(nic),
         name: "rtl8127",
     };
     if iface.model() != NicModel::RealtekRtl8127 {
@@ -898,7 +898,6 @@ kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_model);
 // ── TX doorbell ────────────────────────────────────────────────────
 
 fn smoke_rtl8127_tx_rings_txpoll_8125_doorbell() -> TestResult {
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicU64};
 
     use super::{
@@ -931,7 +930,7 @@ fn smoke_rtl8127_tx_rings_txpoll_8125_doorbell() -> TestResult {
         Ok(b) => b,
         Err(_) => return TestResult::Fail("fixture TX buffer alloc failed"),
     };
-    let nic = Arc::new(Rtl8127Nic {
+    let nic = TcbArc::new(Rtl8127Nic {
         mmio: csr,
         tx_ring,
         tx_pool: alloc::vec![tx_buf],

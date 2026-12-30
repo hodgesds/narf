@@ -10,6 +10,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -275,14 +276,14 @@ const POLL_ONCE_LIMIT: u32 = 1 << 20;
 /// Mount a `NARFBTR1` sparse image on a fresh `RamBlockDevice` (512-byte LBAs).
 fn mount_sparse(
     sparse: &[u8],
-) -> Result<Arc<BtrfsVolume<narf_block::ram::RamBlockDevice>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<narf_block::ram::RamBlockDevice>>, FsError> {
     use narf_block::ram::RamBlockDevice;
     let device = RamBlockDevice::from_image(512, decode_sparse(sparse));
     poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)).ok_or(FsError::InvalidData)?
 }
 
 /// Mount the primary (uncompressed) fixture.
-fn mount_fixture() -> Result<Arc<BtrfsVolume<narf_block::ram::RamBlockDevice>>, FsError> {
+fn mount_fixture() -> Result<TcbArc<BtrfsVolume<narf_block::ram::RamBlockDevice>>, FsError> {
     mount_sparse(FIXTURE_SPARSE)
 }
 
@@ -358,9 +359,11 @@ impl narf_block::BlockDeviceSync for SparseImageDevice {
 
 /// Mount a sparse image through the `SyncBlock` adapter (sparse-backed, so a
 /// large logical image costs only its non-zero payload in RAM).
-fn mount_sparse_device(sparse: &[u8]) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+fn mount_sparse_device(
+    sparse: &[u8],
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let (total, runs) = decode_sparse_runs(sparse);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(SparseImageDevice {
         runs,
         total,
         lba_size: 512,
@@ -371,7 +374,7 @@ fn mount_sparse_device(sparse: &[u8]) -> Result<Arc<BtrfsVolume<narf_block::Sync
 
 fn sparse_async_device(sparse: &[u8]) -> Arc<narf_block::SyncBlock> {
     let (total, runs) = decode_sparse_runs(sparse);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(SparseImageDevice {
         runs,
         total,
         lba_size: 512,
@@ -381,7 +384,7 @@ fn sparse_async_device(sparse: &[u8]) -> Arc<narf_block::SyncBlock> {
 
 fn mount_sparse_devices(
     sparse: &[&[u8]],
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let devices = sparse
         .iter()
         .map(|image| sparse_async_device(image))
@@ -509,9 +512,9 @@ impl narf_block::BlockDeviceSync for WritableSparseDevice {
 }
 
 /// Build a writable sparse-backed device from a `NARFBTR1` fixture (shared `Arc`).
-fn writable_sparse(sparse: &[u8]) -> Arc<WritableSparseDevice> {
+fn writable_sparse(sparse: &[u8]) -> TcbArc<WritableSparseDevice> {
     let (total, runs) = decode_sparse_runs(sparse);
-    Arc::new(WritableSparseDevice {
+    TcbArc::new(WritableSparseDevice {
         runs,
         total,
         lba_size: 512,
@@ -523,8 +526,8 @@ fn writable_sparse(sparse: &[u8]) -> Arc<WritableSparseDevice> {
 impl WritableSparseDevice {
     /// An independent copy of the image as it stands: what a power cut
     /// would leave on this device while the others move on.
-    fn clone_image(&self) -> Arc<WritableSparseDevice> {
-        Arc::new(WritableSparseDevice {
+    fn clone_image(&self) -> TcbArc<WritableSparseDevice> {
+        TcbArc::new(WritableSparseDevice {
             runs: self.runs.clone(),
             total: self.total,
             lba_size: self.lba_size,
@@ -534,8 +537,8 @@ impl WritableSparseDevice {
     }
 }
 
-fn blank_writable(total: u64) -> Arc<WritableSparseDevice> {
-    Arc::new(WritableSparseDevice {
+fn blank_writable(total: u64) -> TcbArc<WritableSparseDevice> {
+    TcbArc::new(WritableSparseDevice {
         runs: Vec::new(),
         total,
         lba_size: 512,
@@ -546,23 +549,23 @@ fn blank_writable(total: u64) -> Arc<WritableSparseDevice> {
 
 /// Mount a writable sparse-backed device (fresh `SyncBlock` over `dev`).
 fn mount_writable(
-    dev: Arc<WritableSparseDevice>,
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
-    let async_dev = narf_block::SyncBlock::new(dev as Arc<dyn narf_block::BlockDeviceSync>);
+    dev: TcbArc<WritableSparseDevice>,
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+    let async_dev = narf_block::SyncBlock::new(dev as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount(async_dev, DomainId::DRIVER_0)).ok_or(FsError::InvalidData)?
 }
 
-fn writable_sparse_devices(sparse: &[&[u8]]) -> Vec<Arc<WritableSparseDevice>> {
+fn writable_sparse_devices(sparse: &[&[u8]]) -> Vec<TcbArc<WritableSparseDevice>> {
     sparse.iter().map(|image| writable_sparse(image)).collect()
 }
 
 fn mount_writable_devices(
-    devices: &[Arc<WritableSparseDevice>],
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+    devices: &[TcbArc<WritableSparseDevice>],
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     let async_devices = devices
         .iter()
         .cloned()
-        .map(|device| narf_block::SyncBlock::new(device as Arc<dyn narf_block::BlockDeviceSync>))
+        .map(|device| narf_block::SyncBlock::new(device as TcbArc<dyn narf_block::BlockDeviceSync>))
         .collect();
     poll_once(BtrfsVolume::mount_devices(
         async_devices,
@@ -1537,7 +1540,7 @@ fn smoke_btrfs_multidevice_write_roundtrip() -> TestResult {
         // syndromes, rather than only the original mkfs parity, are usable.
         if fixtures.as_ptr() != FIXTURE_RAID0.as_ptr() {
             for omitted in 0..devices.len() {
-                let remaining: Vec<Arc<WritableSparseDevice>> = devices
+                let remaining: Vec<TcbArc<WritableSparseDevice>> = devices
                     .iter()
                     .enumerate()
                     .filter_map(|(index, device)| (index != omitted).then_some(device.clone()))
@@ -1564,7 +1567,7 @@ fn smoke_btrfs_multidevice_write_roundtrip() -> TestResult {
         if fixtures.as_ptr() == FIXTURE_RAID6.as_ptr() {
             for first in 0..devices.len() {
                 for second in first + 1..devices.len() {
-                    let remaining: Vec<Arc<WritableSparseDevice>> = devices
+                    let remaining: Vec<TcbArc<WritableSparseDevice>> = devices
                         .iter()
                         .enumerate()
                         .filter_map(|(index, device)| {
@@ -1691,7 +1694,7 @@ fn smoke_btrfs_device_lifecycle() -> TestResult {
     };
     let added = blank_writable(devices[0].total);
     let added_async =
-        narf_block::SyncBlock::new(added.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(added.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(added_async)), Some(Ok(3))) {
         return TestResult::Fail("device add failed");
     }
@@ -1754,7 +1757,8 @@ fn smoke_btrfs_device_lifecycle() -> TestResult {
     }
 
     let unused = blank_writable(devices[0].total);
-    let unused_async = narf_block::SyncBlock::new(unused as Arc<dyn narf_block::BlockDeviceSync>);
+    let unused_async =
+        narf_block::SyncBlock::new(unused as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(unused_async)), Some(Ok(4)))
         || !matches!(poll_once(vol.remove_device(4)), Some(Ok(())))
     {
@@ -1763,7 +1767,7 @@ fn smoke_btrfs_device_lifecycle() -> TestResult {
 
     let replacement = blank_writable(devices[1].total);
     let replacement_async =
-        narf_block::SyncBlock::new(replacement.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(replacement.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(
         poll_once(vol.replace_device(2, replacement_async)),
         Some(Ok(()))
@@ -1821,7 +1825,7 @@ fn smoke_btrfs_mount_after_replace_remove_crash_windows() -> TestResult {
     // the removal commit, scanned beside the survivors.
     let added = blank_writable(devices[0].total);
     let added_async =
-        narf_block::SyncBlock::new(added.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(added.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(added_async)), Some(Ok(3))) {
         return TestResult::Fail("device add failed");
     }
@@ -1853,7 +1857,7 @@ fn smoke_btrfs_balance_profile_conversion() -> TestResult {
     };
     let third = blank_writable(devices[0].total);
     let third_async =
-        narf_block::SyncBlock::new(third.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+        narf_block::SyncBlock::new(third.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     if !matches!(poll_once(vol.add_device(third_async)), Some(Ok(3))) {
         return TestResult::Fail("balance target member add failed");
     }
@@ -1914,7 +1918,7 @@ fn smoke_btrfs_balance_profile_conversion() -> TestResult {
     // RAID1C3 remains readable with either original member absent, proving the
     // new third copy and both retained copies describe the same logical bytes.
     for omitted in 0..2 {
-        let degraded_members: Vec<Arc<WritableSparseDevice>> = members
+        let degraded_members: Vec<TcbArc<WritableSparseDevice>> = members
             .iter()
             .enumerate()
             .filter(|(index, _)| *index != omitted)
@@ -2164,7 +2168,7 @@ fn drop_deleted_subvolumes<B: narf_block::BlockDevice + 'static>(vol: &BtrfsVolu
     poll_once(vol.clean_dead_roots()).is_some()
 }
 
-fn read_all(file: &alloc::sync::Arc<dyn narf_filesystem::FileOps>, size: usize) -> Option<Vec<u8>> {
+fn read_all(file: &TcbArc<dyn narf_filesystem::FileOps>, size: usize) -> Option<Vec<u8>> {
     let mut buf = alloc::vec![0u8; size];
     match poll_once(file.read(0, &mut buf))? {
         Ok(n) => {
@@ -3629,7 +3633,7 @@ fn smoke_btrfs_mmap_identity_is_per_inode() -> TestResult {
     else {
         return TestResult::Fail("fixture lookups failed");
     };
-    if alloc::sync::Arc::ptr_eq(&first, &second) {
+    if TcbArc::ptr_eq(&first, &second) {
         return TestResult::Fail("expected two distinct opens of big.dat");
     }
     if first.mmap_backing_identity() != second.mmap_backing_identity() {
@@ -4718,7 +4722,7 @@ fn smoke_btrfs_subvolume_tree_log_replay() -> TestResult {
     // that UNSYNCED data survives, which nothing promises.
     let _ = poll_once(top.sync_to_disk());
     let child = match poll_once(BtrfsVolume::mount_subvol(
-        narf_block::SyncBlock::new(device.clone() as Arc<dyn narf_block::BlockDeviceSync>),
+        narf_block::SyncBlock::new(device.clone() as TcbArc<dyn narf_block::BlockDeviceSync>),
         DomainId::DRIVER_0,
         true,
         Some(crate::volume::Subvol::Name("logchild".into())),
@@ -4754,7 +4758,7 @@ fn smoke_btrfs_subvolume_tree_log_replay() -> TestResult {
     // Deliberately NOT synced: this mount is what must replay the log, so
     // forcing a commit here would leave the log with nothing to do.
     let replayed_child = match poll_once(BtrfsVolume::mount_subvol(
-        narf_block::SyncBlock::new(device as Arc<dyn narf_block::BlockDeviceSync>),
+        narf_block::SyncBlock::new(device as TcbArc<dyn narf_block::BlockDeviceSync>),
         DomainId::DRIVER_0,
         true,
         Some(crate::volume::Subvol::Name("logchild".into())),
@@ -5217,7 +5221,7 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_write_fst_maintenance);
 // ── Namespace mutations (create / unlink) ──────────────────────────
 
 /// Sorted entry names of a directory (via `enumerate_async`).
-fn dir_names(dir: &Arc<dyn narf_filesystem::DirOps>) -> Vec<alloc::string::String> {
+fn dir_names(dir: &TcbArc<dyn narf_filesystem::DirOps>) -> Vec<alloc::string::String> {
     match poll_once(dir.enumerate_async(0, 1024)) {
         Some(Ok(e)) => e.into_iter().map(|(n, _)| n).collect(),
         _ => Vec::new(),
@@ -8091,7 +8095,7 @@ fn smoke_btrfs_autodetect_and_mount() -> TestResult {
     use narf_filesystem::FsInstance;
 
     let img = decode_sparse(FIXTURE_SPARSE);
-    let sync: Arc<dyn BlockDeviceSync> = Arc::new(FixtureSyncDevice {
+    let sync: TcbArc<dyn BlockDeviceSync> = TcbArc::new(FixtureSyncDevice {
         data: img,
         lba_size: 512,
     });
@@ -8110,7 +8114,7 @@ fn smoke_btrfs_autodetect_and_mount() -> TestResult {
         Some(Ok(v)) => v,
         _ => return TestResult::Fail("mount via SyncBlock adapter failed"),
     };
-    let fs: Arc<dyn FsInstance> = vol;
+    let fs: TcbArc<dyn FsInstance> = vol;
     let entries = match poll_once(fs.root().enumerate_async(0, 64)) {
         Some(Ok(e)) => e,
         _ => return TestResult::Fail("auto-mounted root enumerate failed"),
@@ -10748,7 +10752,7 @@ fn smoke_btrfs_laptop_image() -> TestResult {
 
     // Reach the `home` subvolume via the top-level tree and read a file in it.
     let (total, runs) = decode_sparse_runs(FIXTURE_LAPTOP_SPARSE);
-    let dev: Arc<dyn narf_block::BlockDeviceSync> = Arc::new(SparseImageDevice {
+    let dev: TcbArc<dyn narf_block::BlockDeviceSync> = TcbArc::new(SparseImageDevice {
         runs,
         total,
         lba_size: 512,
@@ -11860,7 +11864,7 @@ fn smoke_btrfs_link_new_name() -> TestResult {
         Err(_) => return TestResult::Fail("fst fixture failed to mount"),
     };
     let root = vol.root();
-    let nlink = |f: &Arc<dyn narf_filesystem::FileOps>| {
+    let nlink = |f: &TcbArc<dyn narf_filesystem::FileOps>| {
         poll_once(f.statx_async(0, 0x7ff))
             .and_then(|r| r.ok())
             .map(|sx| sx.nlink)
@@ -11912,14 +11916,14 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_link_new_name);
 /// Mount `device` behind a real `narf.disks=boot-only` guard on an untrusted
 /// disk.
 fn mount_through_boot_only_guard(
-    device: &Arc<WritableSparseDevice>,
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+    device: &TcbArc<WritableSparseDevice>,
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
     use narf_block::disk_policy::{DiskPolicy, PolicyGuard};
-    let guard = Arc::new(PolicyGuard::new(
+    let guard = TcbArc::new(PolicyGuard::new(
         "btrfs-ro-test",
         u64::MAX - 0xb7f5,
-        device.clone() as Arc<dyn narf_block::BlockDeviceSync>,
-    )) as Arc<dyn narf_block::BlockDeviceSync>;
+        device.clone() as TcbArc<dyn narf_block::BlockDeviceSync>,
+    )) as TcbArc<dyn narf_block::BlockDeviceSync>;
     narf_block::disk_policy::__set_policy_for_test(Some(DiskPolicy::BootOnly));
     let mounted = poll_once(BtrfsVolume::mount(
         narf_block::SyncBlock::new(guard),
@@ -12075,9 +12079,9 @@ fn patch_feature_flags(
 }
 
 fn mount_writable_ro(
-    dev: Arc<WritableSparseDevice>,
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
-    let async_dev = narf_block::SyncBlock::new(dev as Arc<dyn narf_block::BlockDeviceSync>);
+    dev: TcbArc<WritableSparseDevice>,
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+    let async_dev = narf_block::SyncBlock::new(dev as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount_devices_read_only(
         alloc::vec![async_dev],
         DomainId::DRIVER_0,
@@ -12666,7 +12670,7 @@ fn smoke_btrfs_rw_gate_one_core_per_fsid() -> TestResult {
     // Another copy of the fixture still being unmounted would be refused.
     let _ = narf_filesystem::__test_flush_deactivations();
     let dev = writable_sparse(FIXTURE_LAPTOP_SPARSE);
-    let source = dev.clone() as Arc<dyn narf_block::BlockDeviceSync>;
+    let source = dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>;
     let mount = |subvol: &str| {
         poll_once(crate::registry::mount(
             &source,
@@ -13151,7 +13155,7 @@ async fn join2<A: core::future::Future, C: core::future::Future>(
 
 /// Write `count` files named `{prefix}-{i}` of 16 KiB each through `dir`.
 async fn write_files(
-    dir: Arc<dyn narf_filesystem::DirOps>,
+    dir: TcbArc<dyn narf_filesystem::DirOps>,
     prefix: &str,
     count: u8,
 ) -> Result<(), FsError> {
@@ -13164,7 +13168,7 @@ async fn write_files(
 }
 
 /// Check every `{prefix}-{i}` file `write_files` produced.
-fn files_intact(dir: &Arc<dyn narf_filesystem::DirOps>, prefix: &str, count: u8) -> bool {
+fn files_intact(dir: &TcbArc<dyn narf_filesystem::DirOps>, prefix: &str, count: u8) -> bool {
     (0..count).all(|i| {
         let Some(Ok(f)) = poll_once(dir.lookup_async(&alloc::format!("{prefix}-{i}"))) else {
             return false;
@@ -13241,7 +13245,7 @@ fn smoke_btrfs_shared_instance_views() -> TestResult {
         let file = poll_once(dir.lookup_async(name))?.ok()?;
         Some(file.inode_key())
     };
-    let in_view = |view: &Arc<dyn narf_filesystem::DirOps>, name: &str| {
+    let in_view = |view: &TcbArc<dyn narf_filesystem::DirOps>, name: &str| {
         let file = poll_once(view.lookup_async(name))?.ok()?;
         Some(file.inode_key())
     };
@@ -13373,7 +13377,11 @@ fn smoke_btrfs_shared_instance_nvme() -> TestResult {
 }
 
 /// [`files_intact`] for a device whose I/O completes asynchronously.
-fn files_intact_blocking(dir: &Arc<dyn narf_filesystem::DirOps>, prefix: &str, count: u8) -> bool {
+fn files_intact_blocking(
+    dir: &TcbArc<dyn narf_filesystem::DirOps>,
+    prefix: &str,
+    count: u8,
+) -> bool {
     (0..count).all(|i| {
         narf_scheduler::block_on(async {
             let f = dir.lookup_async(&alloc::format!("{prefix}-{i}")).await?;
@@ -13404,12 +13412,12 @@ enum DevOp {
 /// fail flushes.
 #[derive(Debug)]
 struct RecordingDevice {
-    inner: Arc<WritableSparseDevice>,
+    inner: TcbArc<WritableSparseDevice>,
     log: narf_lib::sync::IrqSafeSpinLock<Vec<DevOp>>,
     fail_flush: core::sync::atomic::AtomicBool,
     /// A copy of the image at each primary-superblock FUA write: the state
     /// a power cut just after that write would leave behind.
-    super_snapshots: narf_lib::sync::IrqSafeSpinLock<Vec<Arc<WritableSparseDevice>>>,
+    super_snapshots: narf_lib::sync::IrqSafeSpinLock<Vec<TcbArc<WritableSparseDevice>>>,
 }
 
 impl narf_block::BlockDeviceSync for RecordingDevice {
@@ -13432,7 +13440,7 @@ impl narf_block::BlockDeviceSync for RecordingDevice {
         if lba * 512 == format::SUPERBLOCK_OFFSET {
             self.super_snapshots
                 .lock()
-                .push(Arc::new(WritableSparseDevice {
+                .push(TcbArc::new(WritableSparseDevice {
                     runs: self.inner.runs.clone(),
                     total: self.inner.total,
                     lba_size: self.inner.lba_size,
@@ -13462,8 +13470,8 @@ impl narf_block::BlockDeviceSync for RecordingDevice {
     }
 }
 
-fn recording(sparse: &[u8]) -> Arc<RecordingDevice> {
-    Arc::new(RecordingDevice {
+fn recording(sparse: &[u8]) -> TcbArc<RecordingDevice> {
+    TcbArc::new(RecordingDevice {
         inner: writable_sparse(sparse),
         log: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
         fail_flush: core::sync::atomic::AtomicBool::new(false),
@@ -13472,9 +13480,10 @@ fn recording(sparse: &[u8]) -> Arc<RecordingDevice> {
 }
 
 fn mount_recording(
-    dev: &Arc<RecordingDevice>,
-) -> Result<Arc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
-    let async_dev = narf_block::SyncBlock::new(dev.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+    dev: &TcbArc<RecordingDevice>,
+) -> Result<TcbArc<BtrfsVolume<narf_block::SyncBlock>>, FsError> {
+    let async_dev =
+        narf_block::SyncBlock::new(dev.clone() as TcbArc<dyn narf_block::BlockDeviceSync>);
     poll_once(BtrfsVolume::mount(async_dev, DomainId::DRIVER_0)).ok_or(FsError::InvalidData)?
 }
 
@@ -13686,7 +13695,7 @@ kernel_test_in!(
 
 // ── truncate / fallocate / punch / zero-range / remount ────────────
 
-type SyncVol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
+type SyncVol = TcbArc<BtrfsVolume<narf_block::SyncBlock>>;
 
 fn file_layout(vol: &SyncVol, ino: u64) -> Vec<crate::write::fileops::FileItem> {
     let (fs_root, _) = vol.fs_tree_root();
@@ -13823,12 +13832,12 @@ fn size_invariants(vol: &SyncVol, ino: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn read_back(file: &Arc<dyn narf_filesystem::FileOps>, len: usize) -> Option<Vec<u8>> {
+fn read_back(file: &TcbArc<dyn narf_filesystem::FileOps>, len: usize) -> Option<Vec<u8>> {
     read_all(file, len + 4096)
 }
 
 struct SizeCase {
-    dev: Arc<WritableSparseDevice>,
+    dev: TcbArc<WritableSparseDevice>,
     vol: SyncVol,
 }
 
@@ -13843,7 +13852,7 @@ impl SizeCase {
         &self,
         name: &str,
         data: &[u8],
-    ) -> Result<Arc<dyn narf_filesystem::FileOps>, &'static str> {
+    ) -> Result<TcbArc<dyn narf_filesystem::FileOps>, &'static str> {
         use narf_filesystem::FsInstance;
         let f = match poll_once(self.vol.root().create(name)) {
             Some(Ok(f)) => f,
@@ -14400,7 +14409,7 @@ kernel_test_in!("drivers/fs/btrfs/bigtree", smoke_btrfs_bigtree_nvme);
 /// Hundreds of creates, mkdirs, writes, renames and unlinks in fresh
 /// directories, then a sync and a full read-back.
 async fn bigtree_workload<B: narf_block::BlockDevice + 'static>(
-    vol: &Arc<BtrfsVolume<B>>,
+    vol: &TcbArc<BtrfsVolume<B>>,
     report: impl Fn(&str, FsError),
 ) -> Result<(), &'static str> {
     use narf_filesystem::FsInstance;
@@ -14513,8 +14522,8 @@ async fn bigtree_workload<B: narf_block::BlockDevice + 'static>(
 /// the futures interleave at every await, which is what exposes an operation
 /// that reads tree state outside the lock under which it stages its edits.
 async fn racing_writers<B: narf_block::BlockDevice + 'static>(
-    vol: &Arc<BtrfsVolume<B>>,
-    other: Option<&Arc<BtrfsVolume<B>>>,
+    vol: &TcbArc<BtrfsVolume<B>>,
+    other: Option<&TcbArc<BtrfsVolume<B>>>,
     tag: &str,
     report: &dyn Fn(&str, FsError),
 ) -> Result<(), &'static str> {
@@ -15269,7 +15278,7 @@ fn smoke_btrfs_handed_off_operation_keeps_its_transaction() -> TestResult {
         narf_filesystem::killable::replace_kill_hooks(saved);
         return TestResult::Fail("joining the transaction blocked");
     };
-    let handed = Arc::clone(&vol);
+    let handed = TcbArc::clone(&vol);
     narf_scheduler::spawn(HandedOff {
         owner,
         inner: alloc::boxed::Box::pin(async move {
@@ -15515,7 +15524,7 @@ fn smoke_btrfs_commit_survives_a_kill_in_every_phase() -> TestResult {
         STALL_SEEN.store(0, Ordering::Release);
         STALL_AT.store(at, Ordering::Release);
         let owner = crate::txn_gate::identity();
-        let committing = Arc::clone(&vol);
+        let committing = TcbArc::clone(&vol);
         let mut commit: core::pin::Pin<
             alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send>,
         > = alloc::boxed::Box::pin(async move { committing.sync_to_disk().await });
@@ -15547,7 +15556,7 @@ fn smoke_btrfs_commit_survives_a_kill_in_every_phase() -> TestResult {
         STALL_YIELD.store(true, Ordering::Release);
         PHASE_READER_STOP.store(false, Ordering::Release);
         PHASE_READER_DONE.store(false, Ordering::Release);
-        let reader_vol = Arc::clone(&vol);
+        let reader_vol = TcbArc::clone(&vol);
         narf_scheduler::spawn(async move {
             let mut buf = alloc::vec![0u8; 16 * 1024];
             while !PHASE_READER_STOP.load(Ordering::Acquire) {
@@ -15630,7 +15639,7 @@ kernel_test_in!(
 /// over `file`.
 fn fuzz_op<'a>(
     kind: u8,
-    file: &'a Arc<dyn narf_filesystem::FileOps>,
+    file: &'a TcbArc<dyn narf_filesystem::FileOps>,
     data: &'a [u8],
 ) -> core::pin::Pin<
     alloc::boxed::Box<dyn core::future::Future<Output = Result<(), FsError>> + Send + 'a>,

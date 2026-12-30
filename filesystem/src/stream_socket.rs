@@ -16,10 +16,10 @@
 //! What they wait for besides the socket is the caller's: `stop` ends the
 //! wait, and the caller sees to it that the task is woken when it changes.
 
-use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_time::{Deadline, SleepUntil};
 
@@ -43,17 +43,17 @@ pub trait StreamSocket: Send + Sync {
     fn keep(&self) {}
     /// The service is done with the socket, which is `file`. If no other keeps
     /// it and no descriptor is left, this closes it.
-    fn let_go(&self, _file: &Arc<dyn FileOps>) {}
+    fn let_go(&self, _file: &TcbArc<dyn FileOps>) {}
 }
 
 /// A stream socket that a kernel service keeps (Linux: the reference that
 /// `sockfd_lookup` takes). Dropping it may close the socket, so do that where
 /// no lock is held.
-pub struct KeptSocket(Arc<dyn FileOps>);
+pub struct KeptSocket(TcbArc<dyn FileOps>);
 
 impl KeptSocket {
     /// `None` if `file` is no stream socket.
-    pub fn new(file: Arc<dyn FileOps>) -> Option<Self> {
+    pub fn new(file: TcbArc<dyn FileOps>) -> Option<Self> {
         file.stream_socket()?.keep();
         Some(Self(file))
     }

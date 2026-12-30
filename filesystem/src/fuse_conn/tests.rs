@@ -6,12 +6,12 @@
 //! answers when the test says so.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicI32, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -59,7 +59,7 @@ fn reply(conn: &FuseConnection, unique: u64, error: i32, body: &[u8]) -> Result<
 /// and under a number that says so. Only an answer to that number counts.
 fn smoke_fs_fuse_resends_unanswered_requests() -> TestResult {
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let mut first = Box::pin(conn.request(FuseOpcode::Unlink, 1, b"a\0".to_vec()));
         let mut second = Box::pin(conn.request(FuseOpcode::Unlink, 1, b"b\0".to_vec()));
         let mut third = Box::pin(conn.request(FuseOpcode::Unlink, 1, b"c\0".to_vec()));
@@ -182,8 +182,8 @@ fn smoke_fs_fuse_requests_wait_for_the_init() -> TestResult {
             (FUSE_KERNEL_VERSION, Ok(())),
             (FUSE_KERNEL_VERSION + 1, Err(FsError::ConnectionRefused)),
         ] {
-            let conn = Arc::new(FuseConnection::new());
-            let fs = FuseFs::new("fuse-init", Arc::clone(&conn));
+            let conn = TcbArc::new(FuseConnection::new());
+            let fs = FuseFs::new("fuse-init", TcbArc::clone(&conn));
             let unique = fs.send_init().map_err(|_| "no FUSE_INIT")?;
             let mut early = Box::pin(conn.request_syncfs());
             check(
@@ -286,8 +286,8 @@ fn smoke_fs_fuse_names_and_attributes_hold() -> TestResult {
     use core::cell::Cell;
 
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
-        let fs = FuseFs::new("fuse-names", Arc::clone(&conn));
+        let conn = TcbArc::new(FuseConnection::new());
+        let fs = FuseFs::new("fuse-names", TcbArc::clone(&conn));
         let root = fs.root();
         let (lookups, getattrs, forgotten) = (Cell::new(0), Cell::new(0), Cell::new(0));
         let valid = Cell::new(1000);
@@ -450,12 +450,12 @@ fn smoke_fs_fuse_open_passes_the_flags_on() -> TestResult {
     const O_APPEND: u32 = 0o2000;
 
     as_plain_caller(|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let flags = FuseInitFlag::AtomicOTrunc as u64
             | FuseInitFlag::HandleKillprivV2 as u64
             | FuseInitFlag::DontMask as u64;
         conn.negotiated_flags.store(flags, Ordering::Release);
-        let fs = FuseFs::new("fuse-open", Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-open", TcbArc::clone(&conn));
         let root = fs.root();
         let opened = Cell::new((0, 0));
         let created = Cell::new((0, 0, 0));
@@ -526,7 +526,7 @@ fn smoke_fs_fuse_open_passes_the_flags_on() -> TestResult {
             "a new size did not come through the open file and its caller",
         )?;
         // A watch keeps the inode, and not the open file.
-        let watched = crate::HeldInode::of_file(Arc::clone(&file));
+        let watched = crate::HeldInode::of_file(TcbArc::clone(&file));
         drop(file);
         serve_queued(&conn, &server);
         check(released.get() == O_WRONLY, "FUSE_RELEASE got other flags")?;
@@ -564,13 +564,13 @@ fn smoke_fs_fuse_open_modes_exclude_each_other() -> TestResult {
     use core::cell::Cell;
 
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         conn.__test_negotiate_passthrough(1);
         let store = crate::MemFs::with_seeds("fuse-modes", &[("f", b"back")]);
         let backing = store.root().lookup("f").ok_or("no backing file")?;
         let id = conn.register_backing(opened(backing, true), true);
         let id = id.map_err(|_| "no backing")? as u32;
-        let fs = FuseFs::new("fuse-modes", Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-modes", TcbArc::clone(&conn));
         let answer = Cell::new(0);
         let releases = Cell::new(0);
         let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
@@ -597,7 +597,8 @@ fn smoke_fs_fuse_open_modes_exclude_each_other() -> TestResult {
             let open = node.open_file(2, false).ok_or("nothing to open")?;
             serve(&conn, open, &server)
         };
-        let eio = |opened: Result<Arc<dyn FileOps>, FsError>| matches!(opened, Err(FsError::Io(_)));
+        let eio =
+            |opened: Result<TcbArc<dyn FileOps>, FsError>| matches!(opened, Err(FsError::Io(_)));
 
         let cached = open(FOPEN_NONSEEKABLE)?.map_err(|_| "a plain open failed")?;
         check(
@@ -641,12 +642,12 @@ fn next_read(conn: &FuseConnection) -> Option<(u64, u64, usize)> {
 /// A regular file on `conn`, node 2 of `size` bytes, open with `flags`; the
 /// server answers the open with `open_flags`.
 fn open_node(
-    conn: &Arc<FuseConnection>,
+    conn: &TcbArc<FuseConnection>,
     size: u64,
     flags: u32,
     open_flags: u32,
-) -> Result<Arc<dyn FileOps>, &'static str> {
-    let fs = FuseFs::new("fuse-node", Arc::clone(conn));
+) -> Result<TcbArc<dyn FileOps>, &'static str> {
+    let fs = FuseFs::new("fuse-node", TcbArc::clone(conn));
     let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
         let is = |opcode: FuseOpcode| header.opcode == opcode as u32;
         Some(Ok(if is(FuseOpcode::Lookup) {
@@ -676,7 +677,7 @@ fn open_node(
 fn smoke_fs_fuse_reads_through_the_page_cache() -> TestResult {
     const P: usize = PAGE_SIZE;
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let flags = FuseInitFlag::AsyncRead as u64;
         conn.negotiated_flags.store(flags, Ordering::Release);
         let file = open_node(&conn, 40 * PAGE, 0, FOPEN_KEEP_CACHE)?;
@@ -788,7 +789,7 @@ fn smoke_fs_fuse_direct_reads_bypass_the_page_cache() -> TestResult {
     use core::cell::Cell;
     as_plain_caller(|| {
         for (flags, open_flags) in [(0, FOPEN_DIRECT_IO), (open::O_DIRECT, FOPEN_KEEP_CACHE)] {
-            let conn = Arc::new(FuseConnection::new());
+            let conn = TcbArc::new(FuseConnection::new());
             let file = open_node(&conn, PAGE, flags, open_flags)?;
             let reads = Cell::new(0u8);
             let server = |header: &FuseInHeader, body: &[u8]| -> Answer {
@@ -849,7 +850,7 @@ fn took(conn: &FuseConnection, unique: u64, size: usize) -> Checked {
 fn smoke_fs_fuse_writes_through_the_page_cache() -> TestResult {
     const P: usize = PAGE_SIZE;
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let flags = FuseInitFlag::BigWrites as u64;
         conn.negotiated_flags.store(flags, Ordering::Release);
         conn.max_write.store(1 << 20, Ordering::Release);
@@ -935,7 +936,7 @@ fn smoke_fs_fuse_writes_through_the_page_cache() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_writes_through_the_page_cache);
 
 /// The inode of node 2.
-fn fuse_node(conn: &FuseConnection) -> Option<Arc<FuseInode>> {
+fn fuse_node(conn: &FuseConnection) -> Option<TcbArc<FuseInode>> {
     conn.ilookup(2).ok()
 }
 
@@ -950,7 +951,7 @@ fn smoke_fs_fuse_direct_writes_side_by_side() -> TestResult {
             (PARALLEL, PAGE, false),
             (FOPEN_DIRECT_IO, 0, false),
         ] {
-            let conn = Arc::new(FuseConnection::new());
+            let conn = TcbArc::new(FuseConnection::new());
             let file = open_node(&conn, PAGE, 2, open_flags)?;
             let mut one = file.write(at, b"one");
             let mut two = file.write(at, b"two");
@@ -1040,7 +1041,7 @@ fn store_mapped(node: &FuseInode, page: u64, bytes: &[u8]) -> Checked {
 fn smoke_fs_fuse_mapped_stores_reach_the_server() -> TestResult {
     const P: usize = PAGE_SIZE;
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         conn.max_write.store(1 << 20, Ordering::Release);
         let file = open_node(&conn, 2 * PAGE + 10, 2, FOPEN_KEEP_CACHE)?;
         let node = fuse_node(&conn).ok_or("no inode")?;
@@ -1157,9 +1158,9 @@ fn smoke_fs_fuse_what_may_be_mapped() -> TestResult {
     const SHARED: u32 = 1;
     const PRIVATE: u32 = 2;
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let direct = open_node(&conn, PAGE, 2, FOPEN_DIRECT_IO)?;
-        let map = |file: &Arc<dyn FileOps>, flags| file.validate_mmap(0, PAGE_SIZE, 3, flags);
+        let map = |file: &TcbArc<dyn FileOps>, flags| file.validate_mmap(0, PAGE_SIZE, 3, flags);
         check(
             map(&direct, SHARED) == Err(FsError::NoDevice) && map(&direct, PRIVATE) == Ok(3),
             "a direct file was mapped as shared, or not as private",
@@ -1181,7 +1182,7 @@ fn smoke_fs_fuse_what_may_be_mapped() -> TestResult {
         conn.__test_negotiate_passthrough(1);
         let store = crate::MemFs::with_seeds("fuse-map", &[("f", b"back")]);
         let backing = store.root().lookup("f").ok_or("no backing file")?;
-        let id = conn.register_backing(opened(Arc::clone(&backing), false), true);
+        let id = conn.register_backing(opened(TcbArc::clone(&backing), false), true);
         let id = id.map_err(|_| "no backing")? as u32;
         let node = fuse_node(&conn).map_or_else(|| open_again(&conn), Ok)?;
         let answer = FuseOpenOut {
@@ -1193,8 +1194,8 @@ fn smoke_fs_fuse_what_may_be_mapped() -> TestResult {
         let Poll::Ready(Ok(handle)) = opened else {
             return Err("an open on a backing failed");
         };
-        let through: Arc<dyn FileOps> = Arc::new(FuseFile::new(node, Some(handle)));
-        let pinned = through.mmap_pinned_file(Arc::clone(&through));
+        let through: TcbArc<dyn FileOps> = TcbArc::new(FuseFile::new(node, Some(handle)));
+        let pinned = through.mmap_pinned_file(TcbArc::clone(&through));
         check(
             pinned.mmap_backing_identity() == backing.mmap_backing_identity(),
             "a mapping is not of the backing",
@@ -1209,7 +1210,7 @@ fn smoke_fs_fuse_what_may_be_mapped() -> TestResult {
 kernel_test_in!("filesystem", smoke_fs_fuse_what_may_be_mapped);
 
 /// The inode of node 2, which nothing refers to.
-fn open_again(conn: &Arc<FuseConnection>) -> Result<Arc<FuseInode>, &'static str> {
+fn open_again(conn: &TcbArc<FuseConnection>) -> Result<TcbArc<FuseInode>, &'static str> {
     Ok(conn.iget(&entry_of(2, S_IFREG | 0o644), 0))
 }
 
@@ -1219,7 +1220,7 @@ fn open_again(conn: &Arc<FuseConnection>) -> Result<Arc<FuseInode>, &'static str
 fn smoke_fs_fuse_writeback_cache_delays_writes() -> TestResult {
     use core::cell::{Cell, RefCell};
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let flags = FuseInitFlag::WritebackCache as u64;
         conn.negotiated_flags.store(flags, Ordering::Release);
         conn.negotiated_minor.store(45, Ordering::Release);
@@ -1327,13 +1328,13 @@ fn smoke_fs_fuse_listings_and_links_are_kept() -> TestResult {
     use core::cell::{Cell, RefCell};
     const NAMES: [&str; 3] = ["a", "link", "c"];
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let flags = FuseInitFlag::DoReaddirplus as u64
             | FuseInitFlag::ReaddirplusAuto as u64
             | FuseInitFlag::ParallelDirops as u64
             | FuseInitFlag::CacheSymlinks as u64;
         conn.negotiated_flags.store(flags, Ordering::Release);
-        let fs = FuseFs::new("fuse-list", Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-list", TcbArc::clone(&conn));
         let root = fs.root();
         let left = Cell::new(3);
         let asked: RefCell<Vec<(u32, u64)>> = RefCell::new(Vec::new());
@@ -1447,7 +1448,7 @@ fn smoke_fs_fuse_tells_a_server_what_it_asked_for() -> TestResult {
     as_plain_caller(|| {
         let dev = DevFuse::open_new();
         let conn = DevFuse::connection_of(&dev).ok_or("no connection")?;
-        let fs = FuseFs::new("fuse-extensions", Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-extensions", TcbArc::clone(&conn));
         let root = fs.root();
         let last: RefCell<(u16, Vec<u8>)> = RefCell::new((0, Vec::new()));
         let server = |header: &FuseInHeader, body: &[u8]| -> Answer {
@@ -1522,7 +1523,7 @@ kernel_test_in!("filesystem", smoke_fs_fuse_tells_a_server_what_it_asked_for);
 /// with it counts, and not what that brings.
 fn smoke_fs_fuse_store_outdates_a_read_on_its_way() -> TestResult {
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let file = open_node(&conn, PAGE, 0, FOPEN_KEEP_CACHE)?;
         let mut data = [0u8; 4];
         let mut read = file.read(0, &mut data);
@@ -1552,9 +1553,9 @@ kernel_test_in!("filesystem", smoke_fs_fuse_store_outdates_a_read_on_its_way);
 /// end the connection, and the file is released before that.
 fn smoke_fs_fuse_connection_outlasts_the_last_data() -> TestResult {
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let file = open_node(&conn, PAGE, 2, FOPEN_KEEP_CACHE)?;
-        let fs = FuseFs::new("fuse-last", Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-last", TcbArc::clone(&conn));
         let handle = file
             .as_any()
             .and_then(|any| any.downcast_ref::<FuseFile>())
@@ -1596,14 +1597,14 @@ kernel_test_in!(
 /// clean by then, and the end of the last superblock does not take them back.
 fn smoke_fs_fuse_last_use_counts_pages_on_their_way() -> TestResult {
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let file = open_node(&conn, PAGE, 2, FOPEN_KEEP_CACHE)?;
-        let fs = FuseFs::new("fuse-sent", Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-sent", TcbArc::clone(&conn));
         let node = fuse_node(&conn).ok_or("no inode")?;
         node.store_page(0, 0, &[1; PAGE_SIZE], true)
             .map_err(|_| "no page")?;
         store_mapped(&node, 0, b"new")?;
-        let host = Arc::clone(node.host().ok_or("no writeback state")?);
+        let host = TcbArc::clone(node.host().ok_or("no writeback state")?);
         let mut flusher = Box::pin(crate::writeback::write_inode_now(&host, false));
         check(
             poll_once(flusher.as_mut()) == Poll::Ready(Ok(())),
@@ -1635,13 +1636,13 @@ kernel_test_in!(
 fn smoke_fs_fuse_last_use_keeps_the_error() -> TestResult {
     result((|| {
         for (error, kept) in [(-5, EIO), (-12, FsError::OutOfMemory)] {
-            let conn = Arc::new(FuseConnection::new());
+            let conn = TcbArc::new(FuseConnection::new());
             let _file = open_node(&conn, PAGE, 2, FOPEN_KEEP_CACHE)?;
             let node = fuse_node(&conn).ok_or("no inode")?;
             node.store_page(0, 0, &[1; PAGE_SIZE], true)
                 .map_err(|_| "no page")?;
             store_mapped(&node, 0, b"new")?;
-            let host = Arc::clone(node.host().ok_or("no writeback state")?);
+            let host = TcbArc::clone(node.host().ok_or("no writeback state")?);
             let mut last = Box::pin(writeback::write_last(&host));
             check(
                 poll_once(last.as_mut()).is_pending(),
@@ -1664,14 +1665,14 @@ kernel_test_in!("filesystem", smoke_fs_fuse_last_use_keeps_the_error);
 /// one takes its time over the last data of a file.
 fn smoke_fs_fuse_shutdown_does_not_wait_for_the_last_data() -> TestResult {
     result((|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = TcbArc::new(FuseConnection::new());
         let _file = open_node(&conn, PAGE, 2, FOPEN_KEEP_CACHE)?;
-        let fs = FuseFs::new("fuse-slow", Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-slow", TcbArc::clone(&conn));
         let node = fuse_node(&conn).ok_or("no inode")?;
         node.store_page(0, 0, &[1; PAGE_SIZE], true)
             .map_err(|_| "no page")?;
         store_mapped(&node, 0, b"new")?;
-        let host = Arc::clone(node.host().ok_or("no writeback state")?);
+        let host = TcbArc::clone(node.host().ok_or("no writeback state")?);
         let counted = writeback::LastWrite::new(&conn);
         let mut last = Box::pin(writeback::write_last(&host));
         check(
@@ -1708,8 +1709,8 @@ kernel_test_in!(
 fn smoke_fs_fuse_writeback_cache_excludes_passthrough() -> TestResult {
     result((|| {
         for writeback in [false, true] {
-            let conn = Arc::new(FuseConnection::new());
-            let fs = FuseFs::new("fuse-init", Arc::clone(&conn));
+            let conn = TcbArc::new(FuseConnection::new());
+            let fs = FuseFs::new("fuse-init", TcbArc::clone(&conn));
             let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
                 let cache = FuseInitFlag::WritebackCache as u32;
                 (header.opcode == FuseOpcode::Init as u32).then(|| {
@@ -1752,8 +1753,8 @@ kernel_test_in!(
 fn smoke_fs_fuse_directory_without_a_position() -> TestResult {
     result((|| {
         for (open_flags, positioned) in [(0, true), (FOPEN_NONSEEKABLE, false)] {
-            let conn = Arc::new(FuseConnection::new());
-            let fs = FuseFs::new("fuse-dir", Arc::clone(&conn));
+            let conn = TcbArc::new(FuseConnection::new());
+            let fs = FuseFs::new("fuse-dir", TcbArc::clone(&conn));
             let server = |header: &FuseInHeader, _: &[u8]| -> Answer {
                 (header.opcode == FuseOpcode::OpenDir as u32).then(|| {
                     Ok(pod_as_bytes(&FuseOpenOut {
@@ -1780,8 +1781,8 @@ kernel_test_in!("filesystem", smoke_fs_fuse_directory_without_a_position);
 /// (`FUSE_NO_EXPORT_SUPPORT`), and whether it looks one up that is not in use
 /// (`FUSE_EXPORT_SUPPORT`).
 fn smoke_fs_fuse_handles_are_up_to_the_server() -> TestResult {
-    let conn = Arc::new(FuseConnection::new());
-    let fs = FuseFs::new("fuse-handles", Arc::clone(&conn));
+    let conn = TcbArc::new(FuseConnection::new());
+    let fs = FuseFs::new("fuse-handles", TcbArc::clone(&conn));
     let lookup = FuseInitFlag::ExportSupport as u64;
     for (flags, want) in [
         (0, (true, false)),

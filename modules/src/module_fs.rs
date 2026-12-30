@@ -92,9 +92,9 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
 use narf_filesystem::{
@@ -571,7 +571,7 @@ pub fn __type_count_for_test(owner: u64) -> usize {
 /// request's type name to the registration record; the record — not
 /// the catalog copy — carries the owner and ops, so an unregistered
 /// type fails here even if a stale descriptor was looked up first.
-fn module_fs_init(request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
+fn module_fs_init(request: &MountRequest<'_>) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let entry = TYPES
         .lock()
         .iter()
@@ -589,7 +589,7 @@ fn module_fs_init(request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsE
 fn mount(
     entry: &narf_lib::tcb_arena::TcbArc<FsTypeEntry>,
     request: &MountRequest<'_>,
-) -> Result<Arc<dyn FsInstance>, FsError> {
+) -> Result<TcbArc<dyn FsInstance>, FsError> {
     let owner = entry.owner;
     let pinned = owner != crate::symbols::KERNEL_MODULE_ID.0;
     if pinned && !crate::pin_module(crate::symbols::ModuleId(owner)) {
@@ -651,7 +651,7 @@ fn mount(
         },
     };
     LIVE_INSTANCES.lock().push(owner);
-    Ok(Arc::new(ModuleFsInstance {
+    Ok(TcbArc::new(ModuleFsInstance {
         entry: entry.clone(),
         instance,
         root,
@@ -849,7 +849,7 @@ struct ModuleFsNode {
     /// Root wrappers share the instance's one root reference and
     /// must not release it; lookup children own theirs.
     release_on_drop: bool,
-    self_weak: IrqSafeSpinLock<Option<alloc::sync::Weak<ModuleFsNode>>>,
+    self_weak: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbWeak<ModuleFsNode>>>,
 }
 
 impl core::fmt::Debug for ModuleFsNode {
@@ -868,19 +868,19 @@ impl ModuleFsNode {
         instance: u64,
         info: Option<NodeInfo>,
         release_on_drop: bool,
-    ) -> Arc<Self> {
-        let node = Arc::new(Self {
+    ) -> TcbArc<Self> {
+        let node = TcbArc::new(Self {
             entry,
             instance,
             info,
             release_on_drop,
             self_weak: IrqSafeSpinLock::new(None),
         });
-        *node.self_weak.lock() = Some(Arc::downgrade(&node));
+        *node.self_weak.lock() = Some(TcbArc::downgrade(&node));
         node
     }
 
-    fn child(&self, name: &str) -> Result<Arc<Self>, FsError> {
+    fn child(&self, name: &str) -> Result<TcbArc<Self>, FsError> {
         let (Some(info), Some(nodes)) = (self.info, self.entry.ops.nodes) else {
             return Err(FsError::NotFound);
         };
@@ -1265,7 +1265,7 @@ impl FileOps for ModuleFsNode {
         self.info.map_or((0, 0), |i| (i.uid, i.gid))
     }
 
-    fn as_dir(&self) -> Option<Arc<dyn DirOps>> {
+    fn as_dir(&self) -> Option<TcbArc<dyn DirOps>> {
         if self.info.is_some_and(|i| i.kind != FileType::Dir) {
             return None;
         }
@@ -1273,7 +1273,7 @@ impl FileOps for ModuleFsNode {
             .lock()
             .as_ref()
             .and_then(|w| w.upgrade())
-            .map(|node| node as Arc<dyn DirOps>)
+            .map(|node| node as TcbArc<dyn DirOps>)
     }
 }
 
@@ -1313,22 +1313,24 @@ impl DirOps for ModuleFsNode {
         self.info.is_none()
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        self.child(name).ok().map(|node| node as Arc<dyn FileOps>)
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
+        self.child(name)
+            .ok()
+            .map(|node| node as TcbArc<dyn FileOps>)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         self.try_lookup_dir(name).ok()
     }
 
-    fn try_lookup(&self, name: &str) -> Result<Arc<dyn FileOps>, FsError> {
-        self.child(name).map(|node| node as Arc<dyn FileOps>)
+    fn try_lookup(&self, name: &str) -> Result<TcbArc<dyn FileOps>, FsError> {
+        self.child(name).map(|node| node as TcbArc<dyn FileOps>)
     }
 
-    fn try_lookup_dir(&self, name: &str) -> Result<Arc<dyn DirOps>, FsError> {
+    fn try_lookup_dir(&self, name: &str) -> Result<TcbArc<dyn DirOps>, FsError> {
         let child = self.child(name)?;
         if child.info.is_some_and(|i| i.kind == FileType::Dir) {
-            Ok(child as Arc<dyn DirOps>)
+            Ok(child as TcbArc<dyn DirOps>)
         } else {
             Err(FsError::NotFound)
         }
@@ -1355,7 +1357,7 @@ impl DirOps for ModuleFsNode {
         Box::pin(async move { result })
     }
 
-    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let result = (|| {
             let Some(create) = self.entry.ops.mut_ops.and_then(|m| m.create) else {
                 return Err(self.mut_refusal());
@@ -1363,12 +1365,12 @@ impl DirOps for ModuleFsNode {
             self.call_name_op(name, |instance, parent, ptr, len| {
                 create(instance, parent, ptr, len, NODE_REG, 0o644)
             })?;
-            self.child(name).map(|node| node as Arc<dyn FileOps>)
+            self.child(name).map(|node| node as TcbArc<dyn FileOps>)
         })();
         Box::pin(async move { result })
     }
 
-    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         let result = (|| {
             let Some(create) = self.entry.ops.mut_ops.and_then(|m| m.create) else {
                 return Err(self.mut_refusal());
@@ -1378,7 +1380,7 @@ impl DirOps for ModuleFsNode {
             })?;
             let child = self.child(name)?;
             if child.info.is_some_and(|i| i.kind == FileType::Dir) {
-                Ok(child as Arc<dyn DirOps>)
+                Ok(child as TcbArc<dyn DirOps>)
             } else {
                 Err(FsError::Io(narf_block::BlockError::IOError))
             }
@@ -1443,7 +1445,7 @@ impl DirOps for ModuleFsNode {
         Box::pin(async move { result })
     }
 
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         let result = (|| {
             let Some(symlink) = self.entry.ops.mut_ops.and_then(|m| m.symlink) else {
                 return Err(self.mut_refusal());
@@ -1451,7 +1453,7 @@ impl DirOps for ModuleFsNode {
             self.call_name_op(name, |instance, parent, ptr, len| {
                 symlink(instance, parent, ptr, len, target.as_ptr(), target.len())
             })?;
-            self.child(name).map(|node| node as Arc<dyn FileOps>)
+            self.child(name).map(|node| node as TcbArc<dyn FileOps>)
         })();
         Box::pin(async move { result })
     }
@@ -1492,8 +1494,9 @@ impl DirOps for ModuleFsNode {
 }
 
 impl FsInstance for ModuleFsInstance {
-    fn root(&self) -> Arc<dyn DirOps> {
-        ModuleFsNode::wrap(self.entry.clone(), self.instance, self.root, false) as Arc<dyn DirOps>
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        ModuleFsNode::wrap(self.entry.clone(), self.instance, self.root, false)
+            as TcbArc<dyn DirOps>
     }
 
     fn name(&self) -> &str {
@@ -1569,7 +1572,7 @@ struct BlkHandle {
     owner: u64,
     id: u64,
     name: narf_lib::tcb_arena::TcbString,
-    dev: Arc<dyn BlockDeviceSync>,
+    dev: TcbArc<dyn BlockDeviceSync>,
     writable: bool,
 }
 
@@ -1616,12 +1619,12 @@ pub fn blk_open(owner: u64, name: &[u8], writable: bool) -> Result<u64, i32> {
     Ok(id)
 }
 
-fn blk_lookup(owner: u64, id: u64) -> Result<(Arc<dyn BlockDeviceSync>, bool), i32> {
+fn blk_lookup(owner: u64, id: u64) -> Result<(TcbArc<dyn BlockDeviceSync>, bool), i32> {
     BLK_HANDLES
         .lock()
         .iter()
         .find(|h| h.owner == owner && h.id == id)
-        .map(|h| (Arc::clone(&h.dev), h.writable))
+        .map(|h| (h.dev.clone(), h.writable))
         .ok_or(EINVAL)
 }
 

@@ -13,16 +13,12 @@ use super::{
         Memory, Phase, Prepared,
     },
 };
+use crate::platform::lib::tcb_arena::TcbArc;
+use crate::platform::lib::tcb_arena::TcbWeak;
 use crate::platform::lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 use crate::platform::net::{Frame, Interface, RX_RING_N, TX_RING_N};
 use crate::platform::wireless::WirelessNetIface;
-use alloc::{
-    boxed::Box,
-    string::String,
-    sync::{Arc, Weak},
-    vec,
-    vec::Vec,
-};
+use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use narf_wireless::{
     AssociateRequest, BssInfo, ScanRequest, SecurityConfig, WirelessConfig, WirelessError,
@@ -929,7 +925,7 @@ impl<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'stati
     /// (`Prepared::quiesce`) before it is dropped and its rings released.
     /// Returns whether the DMA mappings were reclaimed; otherwise they stay
     /// pinned for the kernel's lifetime. Idempotent.
-    pub(super) async fn remove(self: &Arc<Self>) -> bool {
+    pub(super) async fn remove(self: &TcbArc<Self>) -> bool {
         self.removed.store(true, Ordering::Release);
         self.close();
         if let Some(signal) = self.environment.interrupt() {
@@ -956,12 +952,14 @@ impl<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'stati
         reclaimed && publishers_retired
     }
     /// Withdraw this device from every registry `publish` entered.
-    fn withdraw(self: &Arc<Self>) {
+    fn withdraw(self: &TcbArc<Self>) {
         if !self.published.swap(false, Ordering::AcqRel) {
             return;
         }
         let cookie = self.route.swap(0, Ordering::AcqRel);
-        ROUTES.lock().remove(cookie, Arc::as_ptr(self) as *const ());
+        ROUTES
+            .lock()
+            .remove(cookie, TcbArc::as_ptr(self) as *const ());
         #[cfg(feature = "builtin")]
         {
             narf_wireless::registry::unregister(&self.name);
@@ -1142,7 +1140,7 @@ impl<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'stati
     pub(crate) fn pending_for_test(&self) -> Option<bool> {
         self.state.try_lock().map(|state| state.pending.is_some())
     }
-    fn attach_route(self: &Arc<Self>) -> Result<u64, Error> {
+    fn attach_route(self: &TcbArc<Self>) -> Result<u64, Error> {
         if self.removed.load(Ordering::Acquire) {
             return Err(Error::State);
         }
@@ -1152,13 +1150,15 @@ impl<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'stati
             .compare_exchange(0, cookie, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            ROUTES.lock().remove(cookie, Arc::as_ptr(self) as *const ());
+            ROUTES
+                .lock()
+                .remove(cookie, TcbArc::as_ptr(self) as *const ());
             return Err(Error::State);
         }
         Ok(cookie)
     }
     #[cfg(any(test, feature = "kernel-test"))]
-    pub(crate) fn attach_stack_for_test(self: &Arc<Self>) -> Result<(), Error> {
+    pub(crate) fn attach_stack_for_test(self: &TcbArc<Self>) -> Result<(), Error> {
         let cookie = self.attach_route()?;
         crate::platform::net::iface::register_with_context(
             &self.name,
@@ -1171,7 +1171,7 @@ impl<I: Port<Buffer = M> + 'static, M: Memory + 'static, E: Environment + 'stati
         Ok(())
     }
     #[cfg(any(test, feature = "kernel-test"))]
-    pub(crate) fn withdraw_stack_for_test(self: &Arc<Self>) {
+    pub(crate) fn withdraw_stack_for_test(self: &TcbArc<Self>) {
         self.request_abort();
         self.withdraw();
     }
@@ -1731,7 +1731,7 @@ pub(super) mod publication_test {
         M: Memory + 'static,
         E: recovery::Rebuild<I, M> + 'static,
     >(
-        device: &Arc<Device<I, M, E>>,
+        device: &TcbArc<Device<I, M, E>>,
     ) -> Result<(), &'static str> {
         let old = device
             .progress()
@@ -1863,7 +1863,7 @@ pub(super) mod publication_test {
 pub(super) struct NativeEnvironment {
     admission: Arc<station::Admission>,
     firmware: IrqSafeSpinLock<Arc<super::firmware_transport::Owner<super::firmware_native::PciIo>>>,
-    device: IrqSafeSpinLock<Weak<Native>>,
+    device: IrqSafeSpinLock<Option<TcbWeak<Native>>>,
     /// 0 active, 1 verified card-disabled, 2 unacknowledged transition,
     /// 3 RTL8821AE WoWLAN firmware armed (`rtl8821ae_card_disable`'s
     /// WoWLAN branch; MAC powered, host DMA retired).
@@ -1887,7 +1887,7 @@ impl NativeEnvironment {
         Self {
             firmware: IrqSafeSpinLock::new(firmware),
             admission: Arc::new(station::Admission::new()),
-            device: IrqSafeSpinLock::new(Weak::new()),
+            device: IrqSafeSpinLock::new(None),
             power_state: AtomicU8::new(0),
             wow_mailbox: IrqSafeSpinLock::new(None),
         }
@@ -1924,7 +1924,12 @@ impl Environment for NativeEnvironment {
 
     fn allow_channel(&self, factory: &Factory, channel: u8) -> Result<(), Error> {
         if self.firmware().device_id() == super::regs::RTL_DEV_8723AE {
-            let device = self.device.lock().upgrade().ok_or(Error::State)?;
+            let device = self
+                .device
+                .lock()
+                .as_ref()
+                .and_then(TcbWeak::upgrade)
+                .ok_or(Error::State)?;
             let storage = device.prepared.try_lock().ok_or(Error::Busy)?;
             let owner = storage.as_ref().ok_or(Error::State)?;
             return owner
@@ -2024,7 +2029,7 @@ impl Environment for NativeEnvironment {
         channel: u8,
     ) -> Option<core::pin::Pin<Box<dyn core::future::Future<Output = Result<(), Error>> + Send>>>
     {
-        let device = self.device.lock().upgrade()?;
+        let device = self.device.lock().as_ref().and_then(TcbWeak::upgrade)?;
         Some(
             match device.schedule(supervisor::Operation::Retune(channel)) {
                 Ok(waiter) => Box::pin(waiter),
@@ -2039,7 +2044,8 @@ impl Environment for NativeEnvironment {
         let channel = self
             .device
             .lock()
-            .upgrade()
+            .as_ref()
+            .and_then(TcbWeak::upgrade)
             .ok_or(Error::State)?
             .lifecycle
             .channel
@@ -2054,7 +2060,8 @@ impl Environment for NativeEnvironment {
     fn rts_threshold(&self) -> Option<u16> {
         self.device
             .lock()
-            .upgrade()
+            .as_ref()
+            .and_then(TcbWeak::upgrade)
             .and_then(|d| d.configured_rts_threshold())
     }
     fn protection(
@@ -2065,7 +2072,8 @@ impl Environment for NativeEnvironment {
         let channel = self
             .device
             .lock()
-            .upgrade()
+            .as_ref()
+            .and_then(TcbWeak::upgrade)
             .ok_or(Error::State)?
             .lifecycle
             .channel
@@ -2088,7 +2096,8 @@ impl Environment for NativeEnvironment {
         let channel = self
             .device
             .lock()
-            .upgrade()
+            .as_ref()
+            .and_then(TcbWeak::upgrade)
             .ok_or(Error::State)?
             .lifecycle
             .channel
@@ -2124,7 +2133,8 @@ impl Environment for NativeEnvironment {
         let channel = self
             .device
             .lock()
-            .upgrade()
+            .as_ref()
+            .and_then(TcbWeak::upgrade)
             .ok_or(Error::State)?
             .lifecycle
             .channel
@@ -2145,7 +2155,8 @@ impl Environment for NativeEnvironment {
         let channel = self
             .device
             .lock()
-            .upgrade()
+            .as_ref()
+            .and_then(TcbWeak::upgrade)
             .ok_or(Error::State)?
             .lifecycle
             .channel
@@ -2164,7 +2175,8 @@ impl Environment for NativeEnvironment {
         let channel = self
             .device
             .lock()
-            .upgrade()
+            .as_ref()
+            .and_then(TcbWeak::upgrade)
             .ok_or(Error::State)?
             .lifecycle
             .channel
@@ -2208,7 +2220,7 @@ impl Environment for NativeEnvironment {
         &self,
     ) -> Option<core::pin::Pin<Box<dyn core::future::Future<Output = Result<(), Error>> + Send>>>
     {
-        let device = self.device.lock().upgrade()?;
+        let device = self.device.lock().as_ref().and_then(TcbWeak::upgrade)?;
         match device.schedule(supervisor::Operation::Recover) {
             Ok(waiter) => Some(Box::pin(waiter)),
             Err(error) => Some(Box::pin(async move { Err(error) })),
@@ -2255,13 +2267,13 @@ fn drain() -> bool {
 /// Publish the native station: the netdev and wiphy (the kernel's
 /// registries built in, the netif bridge and `WIFI` host in `rtl.ko`),
 /// then MSI, the watchdog and the station worker, which both builds share.
-pub(super) fn publish(device: Arc<Native>) -> Result<(), Error> {
+pub(super) fn publish(device: TcbArc<Native>) -> Result<(), Error> {
     #[cfg(feature = "builtin")]
     let authority = crate::platform::net::trusted_net_authority()
         .and_then(|cap| cap.derive().ok())
         .ok_or(Error::Profile)?;
     let cookie = device.attach_route()?;
-    *device.environment.device.lock() = Arc::downgrade(&device);
+    *device.environment.device.lock() = Some(TcbArc::downgrade(&device));
     if device.environment.firmware().device_id() == super::regs::RTL_DEV_8821AE {
         device
             .lifecycle
@@ -2281,7 +2293,7 @@ pub(super) fn publish(device: Arc<Native>) -> Result<(), Error> {
     if !registered {
         ROUTES
             .lock()
-            .remove(cookie, Arc::as_ptr(&device) as *const ());
+            .remove(cookie, TcbArc::as_ptr(&device) as *const ());
         device.route.store(0, Ordering::Release);
         return Err(Error::Profile);
     }
@@ -2298,8 +2310,8 @@ pub(super) fn publish(device: Arc<Native>) -> Result<(), Error> {
     {
         crate::platform::net::iface::install_rx_drain(drain);
         narf_wireless::registry::register(device.clone());
-        let pm = Arc::new(system_sleep::SystemPm {
-            device: Arc::downgrade(&device),
+        let pm = TcbArc::new(system_sleep::SystemPm {
+            device: TcbArc::downgrade(&device),
             config: IrqSafeSpinLock::new(None),
             wake: IrqSafeSpinLock::new(None),
         });
@@ -2338,7 +2350,7 @@ fn worker_vector(_device: &Native) -> Option<u8> {
 /// it runs on the CPU that takes `vector`; polled, on any one. The future is
 /// built on the heap, as the worker itself comes through here.
 #[inline(never)]
-fn spawn_worker(device: Arc<Native>, vector: Option<u8>, retry: Retry) {
+fn spawn_worker(device: TcbArc<Native>, vector: Option<u8>, retry: Retry) {
     let worker = crate::future_heap::build(|| serve(device, vector, retry));
     #[cfg(feature = "builtin")]
     if let Some(irq) = vector {
@@ -2349,7 +2361,7 @@ fn spawn_worker(device: Arc<Native>, vector: Option<u8>, retry: Retry) {
 }
 /// The station worker, until removal. When the vector is not `vector` any
 /// more, a new worker takes over for the new one: there is always just one.
-async fn serve(device: Arc<Native>, vector: Option<u8>, mut retry: Retry) {
+async fn serve(device: TcbArc<Native>, vector: Option<u8>, mut retry: Retry) {
     loop {
         let now = worker_vector(&device);
         if now != vector {
@@ -2445,7 +2457,7 @@ where
         self.removed.load(Ordering::Acquire)
     }
     fn watchdog_step(
-        self: Arc<Self>,
+        self: TcbArc<Self>,
     ) -> core::pin::Pin<Box<dyn core::future::Future<Output = ()> + Send>> {
         Box::pin(async move { self.watchdog().await })
     }
@@ -2453,7 +2465,7 @@ where
 /// Housekeeping tick while a bound vector drives RX/TX service.
 const HOUSEKEEPING_NS: u64 = 20_000_000;
 #[cfg(feature = "builtin")]
-struct Registered(Arc<Native>);
+struct Registered(TcbArc<Native>);
 #[cfg(feature = "builtin")]
 impl Interface for Registered {
     fn name(&self) -> &str {

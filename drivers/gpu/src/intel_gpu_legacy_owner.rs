@@ -26,6 +26,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FsError, FsFuture};
 use narf_lib::mutex::Mutex;
@@ -1145,7 +1146,7 @@ impl Owner {
                 continue;
             }
             if !published {
-                let backend = Arc::new(Backend(this.clone()));
+                let backend = TcbArc::new(Backend(this.clone()));
                 if this.card.install_user_backend(backend).is_err() {
                     log(this.index, "render backend already installed");
                     return;
@@ -1430,7 +1431,7 @@ pub(crate) fn start_pending() {
         // System sleep (`narf.intel.execlists_suspend=1`, default off).
         if sleep_hooks {
             let name = alloc::format!("intel-execlists-card{}", owner.index);
-            let pm = narf_lib::sync::shared_arc(SleepPm(owner.clone()));
+            let pm = TcbArc::new(SleepPm(owner.clone()));
             narf_power::system_pm::register_async_system_pm(&name, pm.clone());
             narf_power::device_pm::register_device_pm_ops(&name, pm);
         }

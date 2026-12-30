@@ -57,6 +57,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::SharedRegistryLock;
 use narf_power::system_pm::SystemSleepState;
@@ -901,8 +902,10 @@ pub(crate) fn install(
     }));
     drop(slot);
     dc::hand_suspend_to_owner(&bar);
-    narf_power::system_pm::register_async_system_pm(PM_NAME, narf_lib::sync::shared_arc(SystemPm));
-    narf_power::device_pm::register_device_pm_ops(PM_NAME, narf_lib::sync::shared_arc(SystemPm));
+    narf_power::system_pm::register_async_system_pm(PM_NAME, TcbArc::new(SystemPm));
+    narf_power::device_pm::register_device_pm_ops(PM_NAME, TcbArc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm(PM_NAME, TcbArc::new(SystemPm));
+    narf_power::device_pm::register_device_pm_ops(PM_NAME, TcbArc::new(SystemPm));
     log("Gen9 display suspend owner installed: the panel turns off for system sleep");
     true
 }

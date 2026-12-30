@@ -18,8 +18,9 @@ use narf_lib::id::DomainId;
 use super::mount_opts::{ErrorsMode, FatOpts};
 use super::tests::{build_fat12_image, poll_once};
 use super::volume::FatVolume;
+use narf_lib::tcb_arena::TcbArc;
 
-type Volume = Arc<FatVolume<RamBlockDevice>>;
+type Volume = TcbArc<FatVolume<RamBlockDevice>>;
 
 /// Clusters of one sector.
 const CLUSTER: usize = 512;
@@ -35,7 +36,7 @@ fn mounted() -> Option<(Arc<RamBlockDevice>, Volume)> {
 }
 
 /// A new file of `len` times `byte`.
-fn write_new(dir: &dyn DirOps, name: &str, len: usize, byte: u8) -> Option<Arc<dyn FileOps>> {
+fn write_new(dir: &dyn DirOps, name: &str, len: usize, byte: u8) -> Option<TcbArc<dyn FileOps>> {
     let file = poll_once(dir.create(name))?.ok()?;
     let wrote = poll_once(file.write(0, &vec![byte; len]))?.ok()?;
     (wrote == len).then_some(file)

@@ -13,6 +13,7 @@ use super::super::{
     runtime::p2p::{Event, Kind},
 };
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use narf_wireless::ap_control::RadioControlAuthority;
 
 impl Device {
@@ -59,7 +60,7 @@ impl Device {
             && ACTIVE
                 .lock()
                 .as_ref()
-                .is_some_and(|device| core::ptr::eq(Arc::as_ptr(device), self))
+                .is_some_and(|device| core::ptr::eq(TcbArc::as_ptr(device), self))
             && self
                 .p2p
                 .registration()
@@ -71,7 +72,7 @@ impl Device {
         name: &str,
         mode: u32,
         mac: Option<[u8; 6]>,
-    ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+    ) -> Result<TcbArc<dyn WirelessNetIface>, WirelessError> {
         authority.check_for(self)?;
         authority.require_mode(2)?;
         if mode != 10 || !self.p2p_capable || !authority.has_reservation() {

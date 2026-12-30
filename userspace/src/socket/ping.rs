@@ -781,7 +781,7 @@ pub(super) fn sender_of(
     identifier: u16,
     local: IpAddr,
     dif: u32,
-) -> Option<Arc<SocketFile>> {
+) -> Option<TcbArc<SocketFile>> {
     let inet6 = domain == AF_INET6;
     let theirs = ping_table::lookup(ns, inet6, identifier, octets_of(Some(local)), dif)?;
     let protocol = if inet6 { IPPROTO_ICMPV6 } else { IPPROTO_ICMP };
@@ -808,7 +808,7 @@ fn lines(ns: u64, domain: u16, protocol: u32) -> Vec<String> {
         let _ = write!(text, ":{port:04X}");
         text
     };
-    let line = |socket: Arc<SocketFile>| {
+    let line = |socket: TcbArc<SocketFile>| {
         let (echo, local, peer) = {
             let ping = socket.ping.lock();
             (ping.socket.clone()?, ping.local, ping.peer)
@@ -832,7 +832,7 @@ fn lines(ns: u64, domain: u16, protocol: u32) -> Vec<String> {
                 0,
                 socket.inode.ino,
                 // Without the reference that is held here.
-                Arc::strong_count(&socket) - 1,
+                TcbArc::strong_count(&socket) - 1,
                 0,
             )
         })

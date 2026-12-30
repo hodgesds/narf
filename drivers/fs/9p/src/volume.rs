@@ -21,6 +21,7 @@ use super::message::{
 };
 use super::node::{NinepNode, P9Times};
 use super::session::{frame_message, P9Session, Transport};
+use narf_lib::tcb_arena::TcbArc;
 
 /// 9P2000 base protocol version string (version(5)).
 pub const PROTO_VERSION: &str = "9P2000";
@@ -50,7 +51,7 @@ impl NinepVolume {
     pub async fn mount(
         transport: Arc<dyn Transport>,
         domain: DomainId,
-    ) -> Result<Arc<Self>, FsError> {
+    ) -> Result<TcbArc<Self>, FsError> {
         let session = Arc::new(P9Session::new());
 
         // ── Tversion ────────────────────────────────────────────
@@ -120,7 +121,7 @@ impl NinepVolume {
         let root_times = P9Times::from_stat(&root_stat);
         let root_length = root_stat.length;
 
-        Ok(Arc::new(Self {
+        Ok(TcbArc::new(Self {
             transport,
             session,
             root_fid,
@@ -141,8 +142,8 @@ impl FsInstance for NinepVolume {
         "9p"
     }
 
-    fn root(&self) -> Arc<dyn DirOps> {
-        Arc::new(NinepNode::new_root(
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        TcbArc::new(NinepNode::new_root(
             self.transport.clone(),
             self.session.clone(),
             self.root_fid,

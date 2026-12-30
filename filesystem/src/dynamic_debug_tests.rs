@@ -9,6 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -40,7 +41,7 @@ fn poll_once<F: core::future::Future>(mut fut: F) -> Option<F::Output> {
 }
 
 /// The whole file, read in page-sized pieces.
-fn read_all(file: &Arc<dyn FileOps>) -> Option<String> {
+fn read_all(file: &TcbArc<dyn FileOps>) -> Option<String> {
     let mut out = alloc::vec::Vec::new();
     let mut buf = vec![0u8; 4096];
     loop {
@@ -53,7 +54,7 @@ fn read_all(file: &Arc<dyn FileOps>) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn debugfs_control() -> Option<Arc<dyn FileOps>> {
+fn debugfs_control() -> Option<TcbArc<dyn FileOps>> {
     let lookup = || {
         DebugFs::new()
             .root()

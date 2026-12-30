@@ -44,6 +44,7 @@ use super::firmware_transport::Owner as FirmwareOwner;
 use super::mac;
 use super::power;
 use super::regs::*;
+use crate::platform::lib::tcb_arena::TcbArc;
 
 /// A bound rtlwifi PCIe device.  Holds BAR2 + MAC + device-ID.
 pub struct RtlwifiDevice {
@@ -57,7 +58,7 @@ pub struct RtlwifiDevice {
     pub(super) firmware: Option<Arc<FirmwareOwner<PciIo>>>,
     pub(super) prepared: Option<Arc<super::prepare_native::Retained>>,
     pub(super) factory: Option<Arc<super::efuse::Factory>>,
-    pub(super) native: Option<Arc<super::interface::Native>>,
+    pub(super) native: Option<TcbArc<super::interface::Native>>,
     pub(super) ae: Option<Arc<super::rtl8723ae::retained::Retained>>,
     pub link_up: AtomicBool,
     pub rx_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
@@ -626,7 +627,7 @@ pub(super) fn bind(dev: RtlwifiDevice) -> bool {
                     with_controller_at(address, |dev| {
                         dev.native
                             .as_ref()
-                            .is_some_and(|bound| Arc::ptr_eq(bound, &native))
+                            .is_some_and(|bound| TcbArc::ptr_eq(bound, &native))
                             && provisioning(Some(dev)).is_ok()
                     })
                     .unwrap_or(false)
@@ -830,7 +831,7 @@ pub(super) fn assemble(
     };
     let native = match (&firmware, &prepared, &factory) {
         (Some(firmware), Some(prepared), Some(factory)) => {
-            Some(Arc::new(super::interface::Device::new(
+            Some(TcbArc::new(super::interface::Device::new(
                 name,
                 prepared.clone(),
                 factory.clone(),
@@ -844,7 +845,7 @@ pub(super) fn assemble(
         ae.attach_native(native.clone())
             .map_err(|_| ProbeError::PciAccess)?;
     }
-    let device_arc = Arc::new(RtlwifiDevice {
+    let device_arc = TcbArc::new(RtlwifiDevice {
         bus_addr,
         name,
         registers,
@@ -1157,7 +1158,7 @@ mod provision_tests {
         if ae.attach_transport(prepared.clone()).is_err() {
             return TestResult::Fail("AE capsule refused the prepared transport");
         }
-        let native = Arc::new(super::super::interface::Device::new(
+        let native = narf_lib::tcb_arena::TcbArc::new(super::super::interface::Device::new(
             controller.name,
             prepared,
             controller.factory.as_ref().unwrap().clone(),

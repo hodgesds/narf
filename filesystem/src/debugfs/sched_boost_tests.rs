@@ -5,8 +5,8 @@
 //! `sched/boost/` through the debugfs tree.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_scheduler::{BoostTunable, BOOST_TUNABLES};
@@ -15,7 +15,7 @@ use crate::debugfs::sched_linux::tests::poll_once;
 use crate::debugfs::DebugFs;
 use crate::{FileOps, FileType, FsError, FsInstance};
 
-fn read(file: &Arc<dyn FileOps>) -> String {
+fn read(file: &TcbArc<dyn FileOps>) -> String {
     let mut buf = vec![0u8; 32];
     match poll_once(file.read(0, &mut buf)) {
         Some(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
@@ -23,7 +23,7 @@ fn read(file: &Arc<dyn FileOps>) -> String {
     }
 }
 
-fn write(file: &Arc<dyn FileOps>, text: &str) -> Option<Result<usize, FsError>> {
+fn write(file: &TcbArc<dyn FileOps>, text: &str) -> Option<Result<usize, FsError>> {
     poll_once(file.write(0, text.as_bytes()))
 }
 
@@ -60,7 +60,7 @@ fn smoke_debugfs_sched_boost_files() -> TestResult {
 }
 kernel_test_in!("filesystem/debugfs_sched", smoke_debugfs_sched_boost_files);
 
-fn file_checks(tunable: &BoostTunable, file: &Arc<dyn FileOps>) -> Result<(), &'static str> {
+fn file_checks(tunable: &BoostTunable, file: &TcbArc<dyn FileOps>) -> Result<(), &'static str> {
     if file.stat().mode.perms != 0o644 {
         return Err("a file of sched/boost/ is not 0644");
     }

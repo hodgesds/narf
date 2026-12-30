@@ -35,6 +35,7 @@ use crate::hidraw::{
 use crate::sysfs::{get_root, Kobject};
 use crate::uevent::{UeventAction, UeventEnv, UeventReader};
 use crate::{FileOps, FileType, FsError, FsInstance, IoctlContext};
+use narf_lib::tcb_arena::TcbArc;
 
 const POLL_IN: u32 = crate::POLL_IN;
 const POLL_OUT: u32 = crate::POLL_OUT;
@@ -199,28 +200,28 @@ impl IoctlContext for User {
     }
 }
 
-fn ioctl(f: &Arc<dyn FileOps>, cmd: u32, arg: u64, user: &User) -> Result<u64, FsError> {
+fn ioctl(f: &TcbArc<dyn FileOps>, cmd: u32, arg: u64, user: &User) -> Result<u64, FsError> {
     now(f.ioctl_user(cmd, arg, user)).unwrap_or(Err(FsError::WouldBlock))
 }
 
-fn read(f: &Arc<dyn FileOps>, len: usize) -> Result<Vec<u8>, FsError> {
+fn read(f: &TcbArc<dyn FileOps>, len: usize) -> Result<Vec<u8>, FsError> {
     let mut buf = vec![0u8; len];
     let n = now(f.read(0, &mut buf)).unwrap_or(Err(FsError::WouldBlock))?;
     buf.truncate(n);
     Ok(buf)
 }
 
-fn write(f: &Arc<dyn FileOps>, data: &[u8]) -> Result<usize, FsError> {
+fn write(f: &TcbArc<dyn FileOps>, data: &[u8]) -> Result<usize, FsError> {
     now(f.write(0, data)).unwrap_or(Err(FsError::WouldBlock))
 }
 
-fn lookup(minor: u32) -> Option<Arc<dyn FileOps>> {
+fn lookup(minor: u32) -> Option<TcbArc<dyn FileOps>> {
     crate::devfs::DevFs::new()
         .root()
         .lookup(&format!("hidraw{minor}"))
 }
 
-fn open(minor: u32) -> Result<Arc<dyn FileOps>, &'static str> {
+fn open(minor: u32) -> Result<TcbArc<dyn FileOps>, &'static str> {
     lookup(minor)
         .ok_or("no /dev/hidrawN")?
         .open_instance_checked(true)
@@ -232,7 +233,7 @@ fn minor_of(dev: &Arc<HidDevice>) -> Result<u32, &'static str> {
     Ok(node_of(dev).ok_or("device has no hidraw node")?.minor())
 }
 
-fn walk(path: &str) -> Option<Arc<Kobject>> {
+fn walk(path: &str) -> Option<TcbArc<Kobject>> {
     let mut k = get_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = k.get_child(part)?;
@@ -382,7 +383,7 @@ fn smoke_hidraw_sysfs_topology_and_uevents() -> TestResult {
             .drain(64)
             .iter()
             .all(|e| !e.devpath.starts_with(&format!("/{hid_path}")))
-            || !walk(&hid_path).is_some_and(|k| Arc::ptr_eq(&k, &hid))
+            || !walk(&hid_path).is_some_and(|k| TcbArc::ptr_eq(&k, &hid))
         {
             return Err("hook replay republished a published device");
         }

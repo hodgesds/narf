@@ -25,9 +25,9 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -54,8 +54,11 @@ impl Controller for PidsController {
         "pids"
     }
 
-    fn new_state(&self, _parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState> {
-        Arc::new(PidsState {
+    fn new_state(
+        &self,
+        _parent: Option<TcbArc<dyn ControllerState>>,
+    ) -> TcbArc<dyn ControllerState> {
+        TcbArc::new(PidsState {
             css: CssRef::new(),
             current: AtomicI64::new(0),
             peak: AtomicU64::new(0),

@@ -6,15 +6,19 @@
 //! active radio; it uses the same native callback/publication implementation.
 use super::*;
 use narf_capabilities::{Cap, Invoke};
+use narf_lib::tcb_arena::TcbArc;
 pub(crate) struct Binding {
-    pub iface: Arc<Mt76Iface>,
+    pub iface: TcbArc<Mt76Iface>,
     pub admin: narf_net::AdminHandle,
     pub daemon: Cap<narf_net::stack::StackDaemon, Invoke>,
 }
 impl Drop for Binding {
     fn drop(&mut self) {
         let mut active = ACTIVE.lock();
-        if active.as_ref().is_some_and(|a| Arc::ptr_eq(a, &self.iface)) {
+        if active
+            .as_ref()
+            .is_some_and(|a| TcbArc::ptr_eq(a, &self.iface))
+        {
             *active = None;
         }
         drop(active);
@@ -55,7 +59,7 @@ pub(crate) fn bind_profile(
     let mut unpublished = Unpublished(Some(name.clone()));
     let mut iface = Mt76Iface::new(name.clone(), info).map_err(|_| "concrete iface identity")?;
     iface.p2p_profile = profile;
-    let iface = Arc::new(iface);
+    let iface = TcbArc::new(iface);
     let authority = narf_net::bootstrap_authority();
     let cap = narf_net::registry()
         .register(&authority, RegisteredIface(iface.clone()))

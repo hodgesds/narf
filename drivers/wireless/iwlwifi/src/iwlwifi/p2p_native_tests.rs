@@ -6,6 +6,7 @@
 //! queues and the actual control-WDEV frontend. No model opens a host gate.
 use super::*;
 use narf_capabilities::{Cap, Invoke};
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::DeferredReplySink;
 use narf_wireless::ap_control::RadioControlAuthority;
 const NODE: [u8; 6] = [2, 0x75, 1, 2, 3, 4];
@@ -545,7 +546,7 @@ struct Fixture {
     parent: Cap<narf_net::NetIface, narf_capabilities::Write>,
     admin: narf_net::AdminHandle,
     source: Arc<Source>,
-    child: Option<Arc<dyn WirelessNetIface>>,
+    child: Option<TcbArc<dyn WirelessNetIface>>,
 }
 impl Fixture {
     #[inline(never)]
@@ -596,12 +597,12 @@ impl Fixture {
             child: None,
         })
     }
-    fn device(&self) -> &Arc<Device> {
+    fn device(&self) -> &TcbArc<Device> {
         self.guard.device()
     }
     fn parent_authority(&self) -> R<RadioControlAuthority> {
         let device = self.device();
-        let iface: Arc<dyn WirelessNetIface> = device.clone();
+        let iface: TcbArc<dyn WirelessNetIface> = device.clone();
         let index = narf_net::iface::lookup(device.name())
             .ok_or("P2P physical registration absent")?
             .ifindex;
@@ -634,7 +635,7 @@ impl Fixture {
         self.child = Some(child);
         Ok(())
     }
-    fn child(&self) -> &Arc<dyn WirelessNetIface> {
+    fn child(&self) -> &TcbArc<dyn WirelessNetIface> {
         self.child.as_ref().unwrap()
     }
     fn authority(&self) -> R<RadioControlAuthority> {

@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 use narf_filesystem::{DrmFence, FsError, IoctlContext};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 struct Fence(AtomicI32);
 impl DrmFence for Fence {
@@ -31,8 +32,8 @@ fn sync_file_completion_watch_publishes_after_all_leaves() -> TestResult {
     use core::future::Future;
     use core::task::{Context, Waker};
     use narf_lib::readiness::Readiness;
-    let a = Arc::new(Fence(AtomicI32::new(0)));
-    let b = Arc::new(Fence(AtomicI32::new(0)));
+    let a = TcbArc::new(Fence(AtomicI32::new(0)));
+    let b = TcbArc::new(Fence(AtomicI32::new(0)));
     let file = DrmSyncFile::from_singleton(alloc::vec![a.clone(), b.clone()]);
     let cell = Arc::new(Readiness::new(0));
     let mut watch = core::pin::pin!(DrmSyncFile::watch_completion(
@@ -132,7 +133,7 @@ impl IoctlContext for Memory {
 }
 
 fn smoke_sync_file_native_terminal_failure_is_readable_and_keeps_errno() -> TestResult {
-    let fence = Arc::new(Fence(AtomicI32::new(0)));
+    let fence = TcbArc::new(Fence(AtomicI32::new(0)));
     let file = DrmSyncFile::device(fence.clone());
     let memory = Memory::new();
     assert_eq!(narf_filesystem::FileOps::poll_readiness(&file), 0);
@@ -158,9 +159,9 @@ kernel_test_in!(
 
 fn smoke_sync_file_error_pending_leaf_order_matches_linux_info_queries() -> TestResult {
     for error_first in [false, true] {
-        let pending = Arc::new(Fence(AtomicI32::new(0)));
-        let failed = Arc::new(Fence(AtomicI32::new(-5)));
-        let leaves: Vec<Arc<dyn DrmFence>> = if error_first {
+        let pending = TcbArc::new(Fence(AtomicI32::new(0)));
+        let failed = TcbArc::new(Fence(AtomicI32::new(-5)));
+        let leaves: Vec<TcbArc<dyn DrmFence>> = if error_first {
             alloc::vec![failed.clone(), pending.clone()]
         } else {
             alloc::vec![pending.clone(), failed.clone()]
@@ -203,8 +204,8 @@ struct Timed {
     context: u64,
 }
 impl Timed {
-    fn new(context: u64) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(context: u64) -> TcbArc<Self> {
+        TcbArc::new(Self {
             status: AtomicI32::new(0),
             at: core::sync::atomic::AtomicU64::new(0),
             context,
@@ -284,7 +285,9 @@ fn smoke_sync_file_info_reports_signal_times_like_sync_fill_fence_info() -> Test
         return TestResult::Fail("a signalled fence did not report its signal time");
     }
     // A fence completing between the two samples FILE_INFO takes of it.
-    let file = DrmSyncFile::device(Arc::new(Completing(core::sync::atomic::AtomicU32::new(0))));
+    let file = DrmSyncFile::device(TcbArc::new(Completing(core::sync::atomic::AtomicU32::new(
+        0,
+    ))));
     let (status, _) = memory.query(&file, true, 1);
     let (leaf, timestamp) = entry(&memory, 0);
     if (status != 0 || leaf != 0) && timestamp == 0 {
@@ -394,7 +397,7 @@ kernel_test_in!(
 /// A device fence whose completion hint is its interrupt.
 struct HintedFence {
     done: core::sync::atomic::AtomicBool,
-    irq: narf_lib::readiness::Readiness,
+    irq: Arc<narf_lib::readiness::Readiness>,
 }
 impl DrmFence for HintedFence {
     fn is_signalled(&self) -> bool {
@@ -404,12 +407,13 @@ impl DrmFence for HintedFence {
         self.is_signalled()
     }
     fn completion_hint(
-        self: Arc<Self>,
+        &self,
+        _this: &TcbArc<dyn DrmFence>,
         _deadline_ns: u64,
     ) -> Option<narf_filesystem::FsFuture<'static, bool>> {
+        let irq = self.irq.clone();
         Some(alloc::boxed::Box::pin(core::future::poll_fn(move |cx| {
-            self.irq
-                .arm(POLLER + 1, narf_filesystem::POLL_IN, cx.waker())
+            irq.arm(POLLER + 1, narf_filesystem::POLL_IN, cx.waker())
                 .map(|_| Ok(true))
         })))
     }
@@ -419,9 +423,9 @@ impl DrmFence for HintedFence {
 /// task signalling the fence (its interrupt) wakes the parked poller.
 fn sync_file_poll_wakes_when_another_task_signals_its_device_fence() -> TestResult {
     use narf_filesystem::{FileOps, POLL_IN};
-    let fence = Arc::new(HintedFence {
+    let fence = TcbArc::new(HintedFence {
         done: core::sync::atomic::AtomicBool::new(false),
-        irq: narf_lib::readiness::Readiness::new(0),
+        irq: Arc::new(narf_lib::readiness::Readiness::new(0)),
     });
     let file = DrmSyncFile::device(fence.clone());
     let count = Arc::new(WakeCount::default());
@@ -463,9 +467,9 @@ kernel_test_in!(
 /// in one long poll, a signalled fence still wakes the poller.
 fn sync_file_poll_wakes_without_the_boot_cpu() -> TestResult {
     use narf_filesystem::{FileOps, POLL_IN};
-    let fence = Arc::new(HintedFence {
+    let fence = TcbArc::new(HintedFence {
         done: core::sync::atomic::AtomicBool::new(false),
-        irq: narf_lib::readiness::Readiness::new(0),
+        irq: Arc::new(narf_lib::readiness::Readiness::new(0)),
     });
     let file = DrmSyncFile::device(fence.clone());
     let count = Arc::new(WakeCount::default());

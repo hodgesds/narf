@@ -17,6 +17,7 @@ use alloc::sync::Arc;
 use core::future::poll_fn;
 use core::sync::atomic::Ordering;
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, HeldInode};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -90,7 +91,7 @@ struct Opened {
     /// It is where the file is, also after a rename, and keeps the file and the
     /// superblock, as `path_get` does.
     place: Description,
-    ops: Arc<dyn FileOps>,
+    ops: TcbArc<dyn FileOps>,
     object: Inode,
     mount_id: Option<u64>,
     /// The path that the event happened at.
@@ -101,8 +102,8 @@ impl Opened {
     /// `None` for what is no file and no directory.
     fn new(name: &FileName) -> Option<Self> {
         let ops = match name.held.as_ref()? {
-            HeldInode::File(file) => Arc::clone(file),
-            HeldInode::Dir(dir) => handlers::directory_file(Arc::clone(dir)),
+            HeldInode::File(file) => TcbArc::clone(file),
+            HeldInode::Dir(dir) => handlers::directory_file(TcbArc::clone(dir)),
         };
         let place = crate::fd::open_without_descriptor(&ops, None, crate::fd::O_PATH);
         names::bind_name(&place, name.clone(), name.superblock());

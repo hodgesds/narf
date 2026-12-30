@@ -52,10 +52,10 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::mem;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_input::evdev::{
@@ -616,15 +616,15 @@ impl FileOps for InputEventFile {
         true
     }
 
-    fn open_instance(&self) -> Option<Arc<dyn FileOps>> {
+    fn open_instance(&self) -> Option<TcbArc<dyn FileOps>> {
         self.open_instance_checked(false).ok().flatten()
     }
 
     /// `evdev_open`: a fresh client, or `-ENODEV` when the device went away
     /// after the lookup.
-    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let file = Self::open(self.device_id, self.kind).ok_or(FsError::NoDevice)?;
-        Ok(Some(Arc::new(file)))
+        Ok(Some(TcbArc::new(file)))
     }
 
     fn ioctl_domain(&self) -> narf_lib::id::DomainId {
@@ -803,7 +803,7 @@ impl DirOps for DevInputAliasDir {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         let (_, node) = self.entries().into_iter().find(|(n, _)| n == name)?;
         Some(crate::devfs::symlink_file(
             name,
@@ -846,34 +846,34 @@ impl DirOps for DevInputDir {
         20
     }
 
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+    fn lookup(&self, name: &str) -> Option<TcbArc<dyn FileOps>> {
         // Accept "eventN" where N is the 0-based device index.
         let Some(n_str) = name.strip_prefix("event") else {
-            return LegacyNode::lookup(name).map(|file| Arc::new(file) as Arc<dyn FileOps>);
+            return LegacyNode::lookup(name).map(|file| TcbArc::new(file) as TcbArc<dyn FileOps>);
         };
         let n: u32 = n_str.parse().ok()?;
         let device_id = DeviceId(n.checked_add(1)?);
         let file = InputEventFile::prototype(device_id, DeviceKind::Hardware)?;
-        Some(Arc::new(file) as Arc<dyn FileOps>)
+        Some(TcbArc::new(file) as TcbArc<dyn FileOps>)
     }
 
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+    fn lookup_dir(&self, name: &str) -> Option<TcbArc<dyn DirOps>> {
         match name {
-            "by-id" => Some(Arc::new(DevInputAliasDir {
+            "by-id" => Some(TcbArc::new(DevInputAliasDir {
                 kind: InputAliasKind::ById,
             })),
-            "by-path" => Some(Arc::new(DevInputAliasDir {
+            "by-path" => Some(TcbArc::new(DevInputAliasDir {
                 kind: InputAliasKind::ByPath,
             })),
             _ => None,
         }
     }
 
-    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
+    fn lookup_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { self.lookup(name).ok_or(FsError::NotFound) })
     }
 
-    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
+    fn lookup_dir_async<'a>(&'a self, name: &'a str) -> FsFuture<'a, TcbArc<dyn DirOps>> {
         Box::pin(async move { self.lookup_dir(name).ok_or(FsError::NotFound) })
     }
 
@@ -1077,7 +1077,7 @@ fn smoke_evdev_usb_identity_aliases() -> narf_kernel_test::TestResult {
 narf_kernel_test::kernel_test_in!("filesystem/devfs_input", smoke_evdev_usb_identity_aliases);
 
 /// `/dev/input/<name>` as programs see it.
-fn dev_input_dir(name: &str) -> Option<Arc<dyn DirOps>> {
+fn dev_input_dir(name: &str) -> Option<TcbArc<dyn DirOps>> {
     use crate::FsInstance;
     let root = crate::devfs::DevFs::new().root();
     root.lookup_dir("input")?.lookup_dir(name)

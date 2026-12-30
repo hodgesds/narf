@@ -46,11 +46,11 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::device_pm::DevicePmError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
 
@@ -139,8 +139,8 @@ impl ModuleDevicePm {
     /// A registration for `(owner, token)`. Publication into the system
     /// registries is separate ([`publish`]) so tests can drive the object
     /// without making it part of real transitions.
-    pub fn new(owner: u64, token: u64, callback: ModulePmFn, cookie: u64) -> Arc<Self> {
-        narf_lib::sync::shared_arc(Self {
+    pub fn new(owner: u64, token: u64, callback: ModulePmFn, cookie: u64) -> TcbArc<Self> {
+        TcbArc::new(Self {
             owner,
             token,
             callback,
@@ -262,7 +262,7 @@ impl AsyncSystemPm for ModuleDevicePm {
 
 /// Live registrations, in registration order (shutdown runs them reversed,
 /// like the kernel's own hooks).
-static ENTRIES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Arc<ModuleDevicePm>>> =
+static ENTRIES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<TcbArc<ModuleDevicePm>>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 
 /// The kernel shutdown hook that fans SHUTDOWN out to module devices.
@@ -277,7 +277,7 @@ fn shutdown_all() {
 /// retired entry of the same device), the shutdown fan-out, and the one
 /// kernel shutdown hook that drives it. `-EBUSY` when the device already
 /// has a live registration.
-pub fn publish(entry: Arc<ModuleDevicePm>) -> i32 {
+pub fn publish(entry: TcbArc<ModuleDevicePm>) -> i32 {
     {
         let mut entries = ENTRIES.lock();
         if entries
@@ -290,7 +290,7 @@ pub fn publish(entry: Arc<ModuleDevicePm>) -> i32 {
         entries.push(entry.clone());
     }
     narf_power::system::register_shutdown_hook("module-devices", shutdown_all);
-    let ops: Arc<dyn AsyncSystemPm> = entry.clone();
+    let ops: TcbArc<dyn AsyncSystemPm> = entry.clone();
     narf_power::system_pm::register_async_system_pm(&entry.name(), ops);
     0
 }
@@ -367,7 +367,7 @@ mod tests {
         RESULT.store(result, Ordering::Release);
     }
 
-    fn entry(token: u64) -> Arc<ModuleDevicePm> {
+    fn entry(token: u64) -> TcbArc<ModuleDevicePm> {
         ModuleDevicePm::new(crate::symbols::KERNEL_MODULE_ID.0, token, callback, 0x5a)
     }
 

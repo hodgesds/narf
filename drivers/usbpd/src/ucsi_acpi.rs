@@ -12,6 +12,7 @@ use core::{
 };
 use narf_aml::{resource::ResourceItem, NameValue, Value};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::ioremap::{ioremap, iounmap, IoMapping, MmioAttrs};
 
 const UUID: [u8; 16] = [
@@ -41,7 +42,7 @@ impl narf_power::device_pm::DevicePmOps for PowerState {
 /// alternate-mode operations ([`super::ucsi_altmodes::PpmCommands`]).
 struct SharedPpm {
     ppm: narf_lib::mutex::Mutex<Ppm<AcpiTransport>>,
-    pm: Arc<PowerState>,
+    pm: TcbArc<PowerState>,
 }
 impl super::ucsi_altmodes::PpmCommands for SharedPpm {
     fn command<'a>(
@@ -288,7 +289,7 @@ pub(crate) fn probe() -> narf_init::InitResult {
             mapping,
             len: len as usize,
         };
-        let pm = Arc::new(PowerState {
+        let pm = TcbArc::new(PowerState {
             phase: AtomicU8::new(1),
             reset: AtomicBool::new(true),
         });

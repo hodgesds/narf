@@ -22,6 +22,7 @@ use alloc::string::String;
 use core::fmt::Write;
 use narf_bpf::idreg::IdRegistry;
 use narf_bpf::prog::{BpfProg, BPF_PROG_TYPE_PERF_EVENT};
+use narf_lib::tcb_arena::TcbArc;
 
 /// `enum bpf_link_type`.
 pub(crate) const BPF_LINK_TYPE_PERF_EVENT: u32 = 7;
@@ -39,7 +40,7 @@ pub(crate) fn links() -> &'static IdRegistry<PerfEventLink> {
 pub(crate) struct PerfEventLink {
     id: u32,
     prog: Arc<BpfProg>,
-    event: Arc<dyn FileOps>,
+    event: TcbArc<dyn FileOps>,
     cookie: u64,
 }
 
@@ -60,9 +61,9 @@ pub(crate) enum Target {
 /// `set_program`.
 pub(crate) fn create(
     prog: Arc<BpfProg>,
-    event: Arc<dyn FileOps>,
+    event: TcbArc<dyn FileOps>,
     cookie: u64,
-) -> Result<Arc<dyn FileOps>, i64> {
+) -> Result<TcbArc<dyn FileOps>, i64> {
     set_program(
         as_perf_event(&event).ok_or(EBADF)?,
         Arc::clone(&prog),
@@ -75,7 +76,7 @@ pub(crate) fn create(
         cookie,
     });
     LINKS.insert(link.id, &link);
-    Ok(Arc::new(PerfEventLinkFile::new(link)))
+    Ok(TcbArc::new(PerfEventLinkFile::new(link)))
 }
 
 impl PerfEventLink {

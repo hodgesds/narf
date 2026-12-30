@@ -17,10 +17,10 @@
 //! observable as which subset reached the media). FUA writes are never torn
 //! (btrfs, like Linux, treats a superblock write as atomic).
 
+use narf_lib::tcb_arena::TcbArc;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use crate::dev::{sb_generation, sb_log_root, Ev, RecDev, SB_LEN, SB_OFFSETS};
@@ -291,7 +291,7 @@ fn narf_verify(
     want: &[Vec<FlatTree>],
     write_after: bool,
 ) -> Result<(), String> {
-    let dev = Arc::new(RecDev::open(img, inp.lba, inp.fsid, inp.nodesize));
+    let dev = TcbArc::new(RecDev::open(img, inp.lba, inp.fsid, inp.nodesize));
     let views = if inp.default_profile {
         vec![crate::narf::mount_default(
             dev.clone(),

@@ -60,7 +60,12 @@ fn fixture() -> (MockPlatform, ModeState, queue::Queue, Worker, Cpu, Events) {
         Events::new(narf_lib::sync::IrqSafeSpinLock::new(Default::default())),
     )
 }
-fn admit_as(queue: &queue::Queue, cpu: &Cpu, events: &Events, open: u64) -> Arc<queue::Completion> {
+fn admit_as(
+    queue: &queue::Queue,
+    cpu: &Cpu,
+    events: &Events,
+    open: u64,
+) -> narf_lib::tcb_arena::TcbArc<queue::Completion> {
     run(admit(
         queue,
         open,

@@ -19,7 +19,6 @@
 
 #![allow(dead_code)]
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::os::{narf_drivers_hwmon, narf_lib};
@@ -29,6 +28,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hw::{AqResult, FwOp, HwOp, EIO, EOPNOTSUPP};
 use crate::nic::AqNic;
+use crate::os::narf_lib::tcb_arena::TcbArc;
 
 /// `atl_temp_label[]`.
 pub const ATL_TEMP_LABEL: [&str; 2] = ["PHY Temperature", "MAC Temperature"];
@@ -36,7 +36,7 @@ pub const ATL_TEMP_LABEL: [&str; 2] = ["PHY Temperature", "MAC Temperature"];
 /// The hwmon device of one Atlantic port (`devm_hwmon_device_register_with_info`
 /// with `aq_hwmon_chip_info`; `dev_get_drvdata` is [`AqHwmon::nic`]).
 pub struct AqHwmon {
-    nic: Arc<AqNic>,
+    nic: TcbArc<AqNic>,
 }
 
 impl core::fmt::Debug for AqHwmon {
@@ -49,7 +49,7 @@ impl core::fmt::Debug for AqHwmon {
 
 impl AqHwmon {
     /// The device for `nic`.
-    pub fn new(nic: Arc<AqNic>) -> Self {
+    pub fn new(nic: TcbArc<AqNic>) -> Self {
         Self { nic }
     }
 }
@@ -180,7 +180,7 @@ fn devres_key(nic: &AqNic) -> usize {
 /// after `register_netdev`, what Linux's ethtool core asks the driver for
 /// on every call (`get_drvinfo`) and the netdev's toggleable features
 /// (`crate::ethtool::aq_ethtool_init`).
-pub fn aq_drvinfo_init(nic: &Arc<AqNic>) -> AqResult {
+pub fn aq_drvinfo_init(nic: &TcbArc<AqNic>) -> AqResult {
     let id = narf_drivers_hwmon::registry::hwmon_device_register_with_info(
         narf_drivers_hwmon::registry::RegisteredSensor {
             name: nic.ifname(),

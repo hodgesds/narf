@@ -9,8 +9,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_input::evdev::{key, rel, DeviceCaps, EventType, InputId, ROUTER};
 use narf_input::{abs, btn, AxisInfo};
@@ -72,7 +72,7 @@ fn mouse_name(device: &Device) -> Result<String, &'static str> {
     Ok(format!("mouse{number}"))
 }
 
-fn open(name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
+fn open(name: &str) -> Result<TcbArc<dyn FileOps>, &'static str> {
     let node = DevInputDir.lookup(name).ok_or("the node must exist")?;
     node.open_instance_checked(true)
         .ok()
@@ -80,7 +80,7 @@ fn open(name: &str) -> Result<Arc<dyn FileOps>, &'static str> {
         .ok_or("the node must open")
 }
 
-fn read(file: &Arc<dyn FileOps>, len: usize) -> Result<Vec<u8>, FsError> {
+fn read(file: &TcbArc<dyn FileOps>, len: usize) -> Result<Vec<u8>, FsError> {
     let mut buf = alloc::vec![0u8; len];
     let read = wait_sync(file.read(0, &mut buf))?;
     buf.truncate(read);
