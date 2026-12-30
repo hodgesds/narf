@@ -431,6 +431,8 @@ pub(crate) unsafe fn free_unique_frame_batch(frames: &[PhysFrame]);
 pub fn cow::inc_ref_batch(frames: &[PhysAddr]);
 /// Return counts in input order while locking each touched shard once.
 pub fn cow::count_batch(frames: &[PhysAddr]) -> Vec<u32>;
+/// The count of one frame without the reference of the swap cache.
+pub(crate) fn cow::count_beside_cache(phys: PhysAddr) -> u32;
 /// The count that decides whether a private page is written in place: one for
 /// a pinned page, which is a single mapping's, and `count` otherwise.
 pub(crate) fn cow::sharers(phys: PhysAddr) -> u32;
@@ -658,7 +660,9 @@ pub fn tier_nodes(tier: u8) -> u64;
 /// Closest allowed node in the nearest strictly slower tier.
 pub fn demotion_target(source: usize, allowed: u64) -> Option<usize>;
 
-/// Temporarily remove an eligible private resident leaf for NUMA sampling.
+/// Temporarily remove an eligible private resident leaf for NUMA sampling. A page that
+/// others have too, that KSM merged, or that is pinned is not eligible
+/// (`folio_can_map_prot_numa`).
 pub unsafe fn protect_numa_hint_page(vaddr: VirtAddr) -> Result<bool, AddressSpaceError>;
 /// Consume the recorded hint before restoring or migrating its backing.
 pub fn take_numa_hint(vaddr: VirtAddr) -> bool;
@@ -921,7 +925,8 @@ pub fn set_make_room_hook(hook: fn(RoomFor)) -> Option<fn(RoomFor)>;
 pub fn make_room_outside(what: RoomFor, may_swap: bool);
 /// Users of an address space that reclaim takes (`mmput_async`). One that turns out to be
 /// the last is left to a worker, which the hook has call `put_last_users`: closing the
-/// files that were mapped may need locks that the task which reclaims holds.
+/// files that were mapped may need locks that the task which reclaims holds. So is the
+/// last reference to an address space without a user that reclaim finds in a fork family.
 impl LateUser { pub fn of(space: &Arc<AddressSpace>) -> Option<LateUser>; }
 pub fn set_last_user_hook(hook: fn());
 pub fn put_last_users();
@@ -968,6 +973,14 @@ pub fn memcg::reclaim_proactively(id: u32, pages: usize, swappiness: Option<u64>
 /// else can find the page there, and goes with the page when that is migrated.
 pub type lru::FileKey = [u64; 3];
 pub fn lru::set_file_key(phys: PhysAddr, key: FileKey);
+/// A private page has in the same place in which fork family it is, where it belongs in all of
+/// that (`home`, Linux `folio->index`), and the number of the first address space that left it
+/// to a child (`oldest`, 0 if that is not certain): whoever has it without an owner in the
+/// reverse map has none that is smaller. Fork writes that where it counts its reference. `word`
+/// is that of the frame, and `own` the number of the parent.
+pub(crate) struct lru::ForkNote { pub(crate) family: u64, pub(crate) home: u64, pub(crate) oldest: u64 }
+pub(crate) fn lru::note_fork(phys: PhysAddr, word: u32, family: u64, home: u64, alone: bool, own: u64);
+pub(crate) fn lru::fork_note(phys: PhysAddr) -> Option<ForkNote>;
 /// Use of a page through a file (`folio_mark_accessed`): the first one marks it, the second
 /// one makes it active. A mapping of shared pages that ends, gets guard markers there, or lets
 /// go of them (`MADV_DONTNEED`), counts as one use of each that was used through it
@@ -983,7 +996,8 @@ pub fn active::is_active(phys: PhysAddr) -> bool;
 /// few (`inactive_is_low`) or came back too often; one of a file that a program runs and used
 /// stays once more. An inactive one that was used stays, and is active if that happened
 /// twice. Use through a mapping with SEQ_READ or RAND_READ does not count, and in a pass for a
-/// cgroup only that of its processes does (`invalid_folio_referenced_vma`). `memory.min` and
+/// cgroup only that of its processes does (`invalid_folio_referenced_vma`). Who has a page
+/// since a fork and has not touched it has not used it. `memory.min` and
 /// `memory.low` spare their part of a cgroup's pages.
 /// A pass that got ahead of what it waits for sleeps a moment if its caller holds no lock
 /// (`reclaim_throttle`): 20 ms if others have too many pages off the lists, 100 ms if kswapd
@@ -1005,7 +1019,8 @@ pub fn vmscan::end_writeback(phys: PhysAddr);
 /// `zone_reclaimable_pages` for the scope of a pass.
 pub fn vmscan::reclaimable_pages(ctx: &ReclaimCtx) -> usize;
 /// `MADV_COLD`, and with `page_out` `MADV_PAGEOUT`, for pages that nobody else has mapped. A
-/// private one that a fork child shares and has not touched counts as mapped by it. The
+/// private one that a fork child shares and has not touched counts as mapped by it, and is
+/// the child's alone once the others have ended. The
 /// pages that a mapping has of its file go only if `page_out` allows it for an address there;
 /// it is called with no lock held. Errors are those of the walk of `madvise_dontneed`.
 impl AddressSpace {
@@ -1492,6 +1507,8 @@ pub fn install_policy_nodes_hook(f: fn() -> Option<u64>); // nr_hugepages_mempol
 // the same contents form a chain where `max_page_sharing` leaves no room.
 /// `folio_test_ksm`.
 pub fn is_merged(phys: PhysAddr) -> bool;
+/// `is_ksm_zero_pte`: the page of `use_zero_pages`, which is KSM's own.
+pub fn is_zero_page(phys: PhysAddr) -> bool;
 /// For `mremap`, which does not move merged pages (`prep_move_vma`): whether the
 /// range has any, or the zero page of `use_zero_pages`, and to give it pages of
 /// its own. The second waits for memory; no lock may be held.
@@ -1504,7 +1521,7 @@ pub fn madvise(aspace: &Arc<AddressSpace>, base: u64, len: u64, mergeable: bool)
     -> Result<(), KsmError>;
 pub fn set_merge_any(aspace: &Arc<AddressSpace>, on: bool) -> Result<(), KsmError>; // PR_SET_MEMORY_MERGE
 pub fn merge_any(aspace: &AddressSpace) -> bool;                                    // PR_GET_MEMORY_MERGE
-pub fn fork(parent: &AddressSpace, child: &Arc<AddressSpace>);   // ksm_fork
+pub fn fork(parent: &AddressSpace, child: &Arc<AddressSpace>);   // ksm_fork, after join_fork_family
 pub fn execve(old: &AddressSpace, new: &Arc<AddressSpace>);      // ksm_execve
 /// `run_store` (Ok(true): wake ksmd); 2 unshares everything.
 pub fn set_run(flags: u32) -> Result<bool, KsmError>;
@@ -1598,9 +1615,6 @@ impl UserPagePin {
 /// parent's write while the child has the page mapped (hugetlb_wp).
 /// Physical migration to another node rejects pinned backing with
 /// AddressSpaceError::Pinned (move_pages reports per-page EBUSY).
-/// migrate::migrate_shared_frame moves a page to a node for all its mappings, which
-/// move_pages asks for a page that KSM merged with MPOL_MF_MOVE_ALL; without that flag
-/// such a page is EACCES.
 /// Reclaim and compaction never move or drop a pinned base page (Linux
 /// folio_maybe_dma_pinned; NARF's pin count is exact, `cow::is_pinned`):
 ///   - swap_out_private_batch skips it and swaps the rest of the batch; the
@@ -1619,10 +1633,21 @@ impl UserPagePin {
 ///     set DIRTY and pins carry no dirty mark, so a marked page is never
 ///     pinned under the region lock.
 ///   - migrate::migrate_frame returns MigrateError::Pinned for a pinned
-///     frame, single- or multi-owner, and repoint_shared_page refuses a
-///     pinned source under the owner's region lock. It also refuses a
-///     destination whose contents are not the source's any more: an owner that
-///     the others left has written to the page, and keeps it.
+///     frame, whoever has it. One that several mappings have moves for all of them
+///     or stays for all (`move_shared`, below), and the pin is looked for again once
+///     every holder is marked, when none can take one.
+///     migrate::shared_private_page tells the frame of a private page that other
+///     mappings have too, after a fork or because KSM merged it, whoever else
+///     holds it, and migrate::migrate_shared_private_page moves that to another
+///     node for all of them. A frame with more references than holders, but for
+///     that of the swap cache, stays (MigrateError::Raced; Pinned for one that
+///     the kernel keeps, as of the vDSO, or the zero page of KSM), and so does one
+///     with a holder whose address space is not known (NoAddressSpace), after ten
+///     tries (`NR_MAX_MIGRATE_PAGES_RETRY`). However many address spaces may have
+///     the page, all are asked. migrate_misplaced_shared_page, for the page fault of
+///     NUMA balancing, tries three times and does not wait in between.
+///     migrate_page_to_node moves only a page that one
+///     mapping has: SharedMapping for one that others have too.
 /// All of this holds on x86_64 and aarch64 alike.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
@@ -1677,7 +1702,7 @@ pub fn registered_intervals() -> usize;
 ///                 swap-out, lazy-free discard;
 ///   ProtectionVma mprotect_range* / change_perms_range removing READ or WRITE;
 ///   Migrate       relocate_leaf (compaction, NUMA migration), huge-page
-///                 migration, multi-owner repoint_shared_page;
+///                 migration, move_shared for each who has the page;
 ///   Release       reclaim_unshared_on_exit and AddressSpace::drop, once per
 ///                 interval, which is then removed and marked released.
 /// Fork, NUMA-hint protection, growth and new mappings do not fire: none
@@ -2061,6 +2086,7 @@ impl AddressSpace {
     /// Install this address space's architecture root for the current CPU.
     pub fn activate(&self) -> Result<(), AddressSpaceError>;
     /// One ownership-integrated same-root page-out submission.
+    /// A page without a leaf stays for this; reclaim takes it as one that several have.
     pub unsafe fn swap_out_private_batch(
         &self,
         base: VirtAddr,
@@ -2096,8 +2122,14 @@ impl AddressSpace {
     /// Ordinary child leaves may remain absent and fault in from retained
     /// Region backing; huge mappings are copied and installed eagerly. A mapping
     /// of shared memory (SHMEM or SYSV_SHM, with FILE_DEMAND) has no backing in
-    /// the child: each page comes from the file with its first fault there.
+    /// the child: each page comes from the file with its first fault there. A page
+    /// that the parent gave up with `MADV_FREE` and has not written to since is there
+    /// for the child as it was, and the child has given it up too (`copy_present_ptes`).
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
+    /// Enter such a child in the family of its parent, by which reclaim and migration
+    /// find who has a page without a leaf (`fork_family`). O(log n) of the address
+    /// spaces that share a lock. The end of the last user takes it out.
+    pub fn join_fork_family(parent: &Arc<Self>, child: &Arc<Self>);
     /// What a memory cgroup is charged at least for that copy; `fork` has as much
     /// ready before (`kmem::charge_first`).
     pub fn fork_bytes(&self) -> u64;
@@ -2226,7 +2258,8 @@ impl AddressSpace {
     /// one that a pin or a fork in progress holds stays as it is for them, and the
     /// mapping gets an empty page of the pool. Without one there it keeps its page, and
     /// the answer is `AllocationFailed` (ENOMEM) once the rest is done. `MADV_FREE`
-    /// gives resident pages up lazily and drops swapped ones.
+    /// gives resident pages up lazily, those that a fork shares too, and drops swapped
+    /// ones.
     pub fn madvise_dontneed(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
     pub fn madvise_dontneed_locked(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
@@ -2370,9 +2403,10 @@ impl AddressSpace {
     /// that `mapped_bytes` and `resident_pages` have been (VmPeak, VmHWM).
     pub fn memory_stats(&self) -> AddressSpaceMemoryStats;
     /// `/proc/<pid>/pagemap` and `smaps`, page by page: present, swapped,
-    /// file, special, guard, young, dirty, soft-dirty, lazyfree, hugetlb, with
+    /// file, special, guard, young, dirty, soft-dirty, lazyfree, hugetlb, moving, with
     /// the frame and how many address spaces map it. Holds the region lock for
-    /// at most one leaf table's worth of pages. `pagemap::entry` makes the
+    /// at most one leaf table's worth of pages. A private page without a leaf, as after a
+    /// fork, is present (`copy_present_ptes`). `pagemap::entry` makes the
     /// file's 64-bit entry of one.
     pub fn page_views(&self, start: VirtAddr, out: &mut [PageView]);
     /// `struct mem_size_stats` of one mapping.
@@ -2449,7 +2483,8 @@ impl AddressSpace {
     pub fn read_dump_page(&self, addr: u64, buf: &mut [u8]) -> bool;
     /// Non-owning per-region resident-page counts grouped by SRAT node.
     pub fn numa_regions_snapshot(&self) -> Vec<NumaRegionSnapshot>;
-    /// One mincore-shaped residency byte per rounded base page; holes fail.
+    /// One mincore-shaped residency byte per rounded base page; holes fail. A private page
+    /// counts without a leaf too, as after a fork.
     pub fn residency_range(&self, base: VirtAddr, len: u64)
         -> Result<Vec<u8>, AddressSpaceError>;
     /// Move one complete private base-page region without copying resident
@@ -2520,6 +2555,8 @@ impl AddressSpace {
     /// Publish an ordinary private anonymous VMA. Compatible neighbours are
     /// coalesced best-effort while preserving each materialized page's virtual
     /// offset; padding needed before appending a resident prefix is fallible.
+    /// One that `mremap` moved with its pages is compatible with those whose
+    /// pages belong beside its own (`can_vma_merge_after`).
     /// COW is retained but ignored for compatibility because its authority is
     /// per backing page.
     /// Held to `vm.max_map_count` and to every limit in `limits`.
@@ -2605,6 +2642,9 @@ impl AddressSpace {
     pub fn quiesce_swap(&self) -> SwapQuiesced<'_>;
     /// `va` is swapped out, or on its way to or from swap.
     pub fn is_page_swapping(&self, va: VirtAddr) -> bool;
+    /// Bytes of `[base, base + len)` up to the end of its last page that is in swap, or on
+    /// its way there or back; 0 without one. For a core dump.
+    pub fn swapped_extent(&self, base: VirtAddr, len: u64) -> u64;
     /// Serialize ordinary shared-alias publication and retirement for one
     /// address-space incarnation against cross-address-space migration.
     pub fn with_address_space_shared_mapping_transaction<R>(
@@ -2828,8 +2868,10 @@ impl AddressSpace {
     /// descriptor, guard markers, page tables — so a file that grows again
     /// faults the range back in place (Linux `unmap_mapping_range`). The
     /// outcome distinguishes retention from the fallback to full range
-    /// removal (windows intersecting swap-backed pages or a huge leaf),
-    /// so upper file-owner tables mirror exactly what memory did. The
+    /// removal (windows intersecting a huge leaf),
+    /// so upper file-owner tables mirror exactly what memory did. The private
+    /// pages of the window go too, those in swap as well; one on its way to swap
+    /// or back refuses the window with InSwap, for the caller to wait. The
     /// pass also cancels in-flight demand claims in the window (the
     /// removal paths' `retain_outside` discipline, applied to the
     /// retained window under the same lock hold), so a fault that
@@ -3018,15 +3060,19 @@ impl AddressSpace {
         target_node: usize,
     ) -> Result<usize, AddressSpaceError>;
 
-    /// Bulk form used by Linux migrate_pages(2); returns pages not moved.
+    /// Bulk form used by Linux migrate_pages(2); returns pages not moved. A page
+    /// that a fork shares moves for all who have it with `all`, and else stays,
+    /// which is no failure.
     pub unsafe fn migrate_pages_between(
         &self,
         old_nodes: u64,
         new_nodes: u64,
+        all: bool,
     ) -> Result<usize, AddressSpaceError>;
 
     /// Migrate one private base page or complete huge leaf to the nearest
-    /// strictly slower memory tier within the caller's allowed-node mask.
+    /// strictly slower memory tier within the caller's allowed-node mask. A base
+    /// page that others have too moves for all of them.
     pub unsafe fn demote_page(
         &self,
         va: VirtAddr,
@@ -3038,7 +3084,8 @@ impl AddressSpace {
 
     /// Count the resident pages of a virtual range outside `keep_nodes`
     /// (`Conform::Audit`), only those that cannot be moved
-    /// (`CountUnmovable`), or migrate them (`Move`) and count those left.
+    /// (`CountUnmovable`), or migrate them (`Move`) and count those left. The
+    /// kernel's own, as of the vDSO, and the zero page of KSM do not count.
     pub unsafe fn conform_range_to_nodes(
         &self,
         start: VirtAddr,
@@ -3056,7 +3103,8 @@ pub type MoveShared<'a> = dyn Fn(VirtAddr, usize) -> bool + 'a;
 pub enum Conform<'a> {
     Audit,
     CountUnmovable,
-    Move(&'a PlacePage<'a>, &'a MoveShared<'a>),
+    /// The flag is `all` of `migrate_pages_between`.
+    Move(&'a PlacePage<'a>, &'a MoveShared<'a>, bool),
 }
 
 /// Failure-atomic revocation of every CPU alias of externally owned shared
@@ -3551,8 +3599,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   refuses it even if already dropped (the committed leaf comes back and no
   frame is freed),
   lazy-free at mark, pin and discard time (no pinned page carries an
-  unconsumed `LAZYFREE` mark), and multi-owner migration per owner before
-  its repoint. The frame itself was already safe (the pin holds a
+  unconsumed `LAZYFREE` mark), and migration of a page with several holders
+  once each of them is marked, from when on none can take a pin until the page
+  is in its new frame. The frame itself was already safe (the pin holds a
   reference); this invariant keeps the device's writes visible.
 - A private fork preserves each VMA's logical POSIX WRITE bit and marks it
   COW. Hardware leaves remain read-only while their backing-frame refcount is
@@ -3630,6 +3679,18 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   separate. Merge preparation reserves by source block counts, and preserves
   every frame's page offset without allocating the gap. Reserve failure leaves
   the VMAs separate.
+  A private page belongs where it was first, in every address space that has it
+  since a fork. A backing remembers how far away from there it is
+  (`RegionBacking::home_offset`, Linux `vma_start_anon_pgoff`): 0 until `mremap` moves
+  the mapping with pages in it. A mapping that never had one belongs where it is
+  after a move too (`copy_vma`), as does what comes to the source of
+  `MREMAP_DONTUNMAP` afterwards (`dontunmap_complete`). Splits and forks keep the
+  distance, neighbours are joined only if they have the same one, and a stack
+  that was moved up does not grow to where a page would belong below address 0
+  (`expand_downwards`). The mappings with a distance are in a table of their own in the
+  address space (`moved_ranges`, for the interval tree of an `anon_vma`), by the logarithm of
+  their length and by where they belong. One that moved nothing has no such table,
+  only a null pointer. The memory cgroup is charged for a row with its mapping.
   File, shared, heap, stack, and special mappings never carry ordinary
   anonymous provenance. A region-wide COW marker is ignored only for
   compatibility and ORed into a complete-logical-prefix merge; virtual addresses, PTEs,
@@ -3848,7 +3909,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   no memory for a page table (aarch64). So whatever takes a page out of a
   region, moves it to another address or frame, or ends the address space
   takes its owner along by the region's backing, whether there is a leaf or
-  not. A page that fork left without a leaf has no owner either: `mprotect`
+  not. A page that fork left without a leaf has no owner either, and fork leaves all
+  without one: `mprotect`
   (`rewrite_perms_pages`), `remap_page` and private relocation
   (`MREMAP_DONTUNMAP` included) record one with the leaf that they install;
   KSM, migration and `refresh_shared_page` leave such a page without both. The
@@ -4021,8 +4083,23 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   bounded stack chunks (the callback can stop the walk with
   `ControlFlow::Break`; the walk is a candidate hint that may skip or repeat a
   key across a concurrent resize), and single-owner migration reads its owner
-  with the allocation-free `rmap::sole_owner`. Compaction migrates only
-  single-owner frames; a COW-shared frame leaves its block uncompacted.
+  with the allocation-free `rmap::sole_owner`. A page that several mappings
+  have moves for all of them (`isolate_migratepages_block` takes it on Linux
+  too), after a fork, merged by KSM, or in a child that has not touched it and of
+  which no owner is on record. What that needs is there before: each
+  node has 64 KiB for the lists of one mover (`move_room`), enough for about a
+  thousand holders, and 1024 `LateUser` keep their address spaces from exiting.
+  `register_address_space_resolver` reserves both. A page can have as many holders as
+  address spaces forked from one another, so the fork that takes their number past what
+  there is memory for gets more: another block for every node, twice as large as the
+  last, and a `LateUser`. It stays for good. Only a second mover on a node, and a page that KSM
+  merged at more places than that, ask the heap, fallibly, and the page stays if it has
+  nothing. A frame known to hold a private
+  page counts as movable without an owner. One of a file or of shared memory that
+  several mappings have does not. Up to half of the candidate blocks come from a walk
+  over the frames of the node, 32768 at a time from where the last one stopped
+  (`compact_cached_migrate_pfn`), which takes blocks with private pages that the reverse map
+  does not name; the others come from the reverse map.
 - **Panic reserve** (`panic_reserve::reserve(bytes) -> bool`). A panic hook
   that has to allocate sets memory aside when it is installed. While the kernel
   panics, `GlobalAlloc` on the panicking CPU serves requests from that memory
@@ -4350,7 +4427,10 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   maps the one page that is needed, and has pages around it read into the swap
   cache. Teardown atomically clears all stable swap leaves and discards their
   slots as one backend batch. Fork gives the child a reference to each slot.
-  Pages of files and locked pages stay resident.
+  Locked pages stay resident. The private pages of a mapping of a file go to swap
+  like those of anonymous memory, the ones too that nobody wrote to: each is a copy
+  of the mapping's own, where Linux maps the page of the file until the first
+  write, and drops that. Pages behind `PROT_NONE` go like others.
 - **A page of shared memory is in its file or in swap, never in both** (`shmem`; Linux
   `shmem_writeout`, `shmem_swapin_folio`). The file has one reference to the page's frame,
   and so has each mapping, from the fault that gets it to the unmap. To write a page out,
@@ -4371,21 +4451,118 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `ShmemPage`, are unevictable (`NodeItem::ShmemStays`); the others count on the anonymous
   lists, and a pass over anonymous memory takes as large a part of its target from them as
   they have of both.
-- **A page that a fork shares leaves memory for all its owners or for none**
+- **A page that a fork shares leaves memory for all its holders or for none**
   (`SharedSwapOut`, `swap_shared`; Linux `folio_check_references` and
-  `try_to_unmap` over every mapping). The reverse map names the owners. Each
+  `try_to_unmap` over every mapping). The reverse map names those with a leaf, and
+  the fork family finds those without one. Each
   address space registers a swap batch and marks its page `Evicting`; a page
   that one of them has locked, pinned or used since the last look, or that has
-  more references than owners, as one that a fork child has not touched, stays
-  for all of them. With every
-  owner's page marked the owners are settled: fork, mremap, munmap and mprotect
-  wait, migration refuses the page, and a COW break of it is made again later.
-  Then `swap_out_shared_owned` puts the same swap entry, one slot with a
-  reference for each owner, into every leaf, retires all translations, writes
+  more references than holders, but for that of the swap cache, stays for all of
+  them. With every holder's page marked the holders are settled: fork, mremap, munmap
+  and mprotect wait, migration refuses the page, and a COW break of it or a first
+  access to it is made again later.
+  Then `swap_out_shared_owned` takes one slot with a
+  reference for each holder, puts the same swap entry into every leaf there is, retires
+  all translations, writes
   the frame once, and asks again whether a pin or a kernel write reached it: if
-  so, every leaf comes back. Each owner then lets go under its region lock, and
+  so, every leaf is as it was. Each holder then lets go under its
+  region lock, and
   the references to the frame are dropped after the last one. The slot counts
-  once in the swap of the cgroup that the frame is charged to.
+  once in the swap of the cgroup that the frame is charged to. A page goes this way too
+  if one has it alone and has no leaf for it: behind `PROT_NONE`, or while it waits for a
+  NUMA hint fault.
+- **A page in swap without a leaf has its swap entry where its region had the frame**
+  (`swap_leafless`, `RegionBacking::swap_entry`). A fork child that has touched nothing
+  has no page table for the entry, where Linux built one in the fork, and there is no leaf
+  behind `PROT_NONE`, where Linux has one. The slot of the frame is there in any case, as
+  the page table entry is on Linux. So swap-out allocates nothing for such a holder,
+  however many there are. The marker of an entry (`SWP_MARKER`) is a bit below the page
+  offset, which no frame has in its address. Every reader of the record takes such a slot
+  for an empty one, and a store into it is refused; only who asks for entries gets them:
+  swap faults, swapoff, `madvise(MADV_WILLNEED)` and readahead, fork, `pagemap`, `smaps`,
+  `VmSwap` and core dumps. The entry is copied, cut and moved with the record, so
+  `mremap`, `mprotect` and a split need nothing for it, and whoever drops a part of a
+  mapping drops the entries there first (`discard_swap_range`). A fork takes a reference to
+  each slot in batches of 64, and gives the child no page table. Whoever needs the page
+  puts the entry into the leaf first (`settle_entry`), under the region lock, with a
+  `Swapped` record beside it, and builds the page tables then, for which the address space
+  is charged. A page has such an entry or a record, never both.
+- **A page that `MADV_FREE` gave up goes once nobody who has it wants it** (`given_up`;
+  Linux `folio_mark_lazyfree` and `ttu_anon_lazyfree_folio`). The word of the frame says that
+  it was given up, and puts it among the pages of files. The leaf of each holder says
+  whether that one gave it up and has not written to it since. Where a holder has no leaf,
+  after a fork or behind `PROT_NONE`, a bit beside the slot of the frame in its region says it
+  (`RegionBacking::given_up`), so neither fork nor `madvise(MADV_FREE)` builds a page table
+  for that. It is at one of the two places, never at both: whoever makes the first leaf takes
+  the bit and makes the leaf with the mark, read-only on aarch64 and unused
+  (`first_leaf_flags`), and `mprotect` to `PROT_NONE` puts back into the bit what the leaves
+  say (`hide_given_up`). A store of another page into the slot clears the bit, and a page
+  whose mark is lost is wanted, which costs swap and nothing else. `mprotect` between other
+  protections, `mremap`, `MREMAP_DONTUNMAP` and a move to another frame keep the mark
+  (`change_pte_range`, `move_ptes`, `remove_migration_pte`). `mremap` looks once more when it
+  takes the old leaves away: what was written to through one until then is wanted. A pin and a
+  write of the kernel take the mark away wherever it is (`want_page`). Reclaim marks the page
+  `Evicting` for all
+  holders, as for swap. If none of them wants it, reclaim takes the leaves there are
+  away, has every CPU forget them, asks again for a pin or a kernel write, and then each
+  holder lets go under its region lock and finds zeroes with its next access. If one wants
+  it, every leaf is as it was, and the page is one of anonymous memory again
+  (`folio_set_swapbacked`), which goes to swap. A page that KSM merged is never given up.
+- **A page that several mappings have moves to another frame for all of them or for
+  none** (`move_shared`; Linux `migrate_folio_unmap`, `__folio_migrate_mapping`,
+  `remove_migration_ptes`). The holders are found as for swap-out, and must be as many
+  as the references of the frame. Its frame is named in a table of 32 pages that move
+  at one time. Each address space registers with its `vma_lock` as a swap batch does, and
+  under its region lock marks all that it has of the page, in one word of the region
+  table (`RegionTable::moving`), so that nothing is allocated for that. While a page is
+  marked no mapping gets a reference to it or lets go of one: `claim_swap_in`,
+  `demand_page_in`, a COW break, `remap_page`, a pin and a write by `access_remote` wait
+  or report `InSwap`; fork, munmap, mremap, mprotect and mlock wait, and refuse the range
+  if they cannot; swap-out, KSM, ageing, the discard of `MADV_FREE` pages and another
+  move leave the page alone; the OOM reaper returns `Blocked`. If the references still
+  match, every leaf is exchanged for an entry of a type that no swap area has, which keeps
+  whether the page was written to and given up, all CPUs
+  forget it under the same region lock, and the page is copied once. Then the new frame
+  gets a reference for each holder, the list of owners as a whole (`rmap::move_all`, which
+  allocates nothing), the charge and the slot in the swap cache, which cannot fail; and
+  each holder gets the new frame and its leaf back, with its marks of use and of
+  `MADV_FREE`, under its region lock. A failure before that puts the exact old leaves back.
+  Meanwhile `pagemap` shows the page as an entry of swap with the type and the frame of a
+  migration entry, `smaps` counts it as resident and maybe shared, and
+  `clear_refs(SoftDirty)` reaches it through the entry. A truncate
+  zap does not wait: it takes a marked page out of the
+  mapping, entry included, and leaves the reference and the owner to the mover.
+- **The holders of a private page are its owners in the reverse map and those of
+  their fork family that have it without a leaf** (`fork_family`; Linux `anon_vma`
+  and `rmap_walk_anon`). Fork makes no leaf and records no owner for a page of the
+  child, so a page there has neither before its first access, nor
+  behind `PROT_NONE` after a move. Address spaces
+  that forked from one another are in one family from the first fork on until
+  their last user ends; `execve` makes one in none. Rows are weak references under a
+  leaf lock. Whoever needs all holders compares what the reverse map names with
+  the references of the frame, and only if there are more asks the members of the
+  family for the page, until there are none missing. The page itself tells the family
+  and where it belongs (`lru::note_fork`, Linux `folio->mapping` and `index`), which is one
+  place for all of them, however often and whoever moved it. So each is asked once: for its
+  region's backing there, and at the same place in the mappings that it moved
+  (`moved_ranges`), of which any number may have come from there. Those who are older than
+  the first that left the page to a child are not asked, nor those whom the reverse map
+  names. A page that nobody maps is found too, which stays on its list until it is freed.
+  The search has no limit, as in Linux: a program that forks more often has the pass take
+  longer for a page, and does not have the page stay. The list of a family is read 64 rows at
+  a time and an address space goes through 64 moved mappings at a time, since these locks keep
+  interrupts off, and others get the CPU between the parts of a family (`cond_resched`).
+  Only those who have the page are kept, so what a search needs of memory goes by the holders of
+  the page and not by the size of the family. A page that KSM
+  merged is at unrelated addresses in unrelated
+  families, so each family is asked at those that the page has there. Where nobody of a
+  family has a leaf, ksmd knows the address, from when it last came by (`ksm::for_each_place`,
+  Linux `rmap_walk_ksm`), also once the address space that it met the page in has ended:
+  its record goes with ksmd's next scan (`__ksm_exit`), which finds the page in the others.
+  `mremap` gives a merged page a copy, so it stays where ksmd met it. The answer is a hint:
+  every holder is checked
+  again under its region lock, and the references decide. A holder that is not in
+  the family yet, or came or went meanwhile, does not fit them, and the page stays.
 - **A page that KSM merged goes the same way**, also with one mapping left, and
   is locked meanwhile, so that ksmd maps it nowhere else. The slot remembers that
   its entries can be of areas that have nothing to do with each other. What is read
@@ -4411,8 +4588,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   at a time, before the region lock goes. The store that faults then is
   resolved only if the region is logically writable, and gets a leaf without the
   mark; the region's `WRITE`, `COW` and write-notify rules come first and decide
-  as they do without tracking. Nothing that installs a leaf sets the mark, so a
-  page that was swapped, migrated or copied for a fork child reads as written:
+  as they do without tracking. A page that moves to another frame keeps the mark. Nothing
+  else that installs a leaf sets it, so a
+  page that was swapped or copied for a fork child reads as written:
   an error only on that side.
 
 ## 5. Architecture notes

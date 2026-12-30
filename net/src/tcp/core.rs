@@ -618,7 +618,7 @@ pub struct Tcb {
     /// A connect of this host to itself that the netfilter hooks do not let
     /// through ([`connect_unheard_in`]): its segments meet the hooks on `lo`
     /// and go nowhere.
-    unheard: bool,
+    pub(super) unheard: bool,
     /// Nobody listens there: a reset is what answers a SYN that they let through.
     refused: bool,
     /// Told of each SYN that is sent again ([`ConnectOptions::on_syn`]).
@@ -10744,7 +10744,7 @@ pub fn __tcb_frame_pool_queue_for_test(
 ) -> Option<(u16, Vec<u8>)> {
     let mut frame = build_unstamped_frame(
         dev,
-        &FrameEnds::of(t),
+        &FrameEnds::of(t, false),
         dev.mac,
         t.snd_nxt,
         t.rcv_nxt,

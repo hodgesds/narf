@@ -1260,7 +1260,8 @@ no exec from a `noexec` path, what `FileOps::mmap_max_prot` or
 its splits, moves and fork copies, and are asked under the locks the change is
 published under. `mincore(2)` samples
 the complete range under one coherent
-address-space metadata snapshot, reports lazy pages as nonresident, swapped-out
+address-space metadata snapshot, reports lazy pages as nonresident, private ones that a
+child has from a fork and has not touched as resident, swapped-out
 ones as resident if the swap cache has them, and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
 for any hole without quadratically cloning a VMA's complete backing list once
@@ -3153,13 +3154,20 @@ their vDSO topology cookies exist; libc `sched_getcpu()` therefore agrees with
 the syscall after migration. `move_pages(2)` walks the caller's page tables,
 reports physical placement, and can replace resident private backing on
 another node. What is wrong with one page is its status (`-EFAULT` without a
-mapping, `-ENOENT` without a page, `-EACCES` when others map it too and
+mapping and for the zero page of KSM, `-ENOENT` without a page, `-EACCES` when others map it too and
 `MPOL_MF_MOVE_ALL`, which needs `CAP_SYS_NICE`, is not given, `-EBUSY`) and no
-failure of the call. A page that KSM merged counts as one that others map; with
-`MPOL_MF_MOVE_ALL` it moves for all who have it. A node without memory ends it with `ENODEV`, one outside
+failure of the call. A node without memory ends it with `ENODEV`, one outside
 `cpuset.mems` with `EACCES`, and a page that found no memory there with the
-number of pages left (`do_pages_move`). `migrate_pages(2)` moves the caller's resident private pages
-between node masks. `set_mempolicy(2)` and `mbind(2)` placement
+number of pages left (`do_pages_move`). A private page that several mappings have after a
+fork, or because KSM merged it, counts as mapped by others, also while they have not
+touched it, and `MPOL_MF_MOVE_ALL` moves it for all of them. A query without nodes finds
+such a page too (`do_pages_stat_array`). `migrate_pages(2)` moves
+the caller's resident private pages between node masks. There, and in `mbind(2)`, such a
+page stays without `MPOL_MF_MOVE_ALL`, which is no failure
+(`migrate_folio_add`); `migrate_pages(2)` has that with `CAP_SYS_NICE`. The kernel's own
+page of the vDSO stays too, and is `-EBUSY` for `move_pages(2)`. A page that others have too
+since NUMA balancing sampled it moves for all of them at the fault (`do_numa_page`).
+`set_mempolicy(2)` and `mbind(2)` placement
 is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
 covers private anonymous pages, pages read back from swap, copy-on-write
 copies, the pages a private mapping of a file keeps, pages that `mlock` fills,
@@ -5816,7 +5824,8 @@ Userspace core dumps honor `RLIMIT_CORE` and, like Linux `vma_dump_size` for
 non-write-back memory type, such as DRM VRAM BAR mappings): their `PT_LOAD`
 keeps `p_memsz` with `p_filesz = 0`. The headers come from a snapshot of the
 mappings, the contents from a look at each page when its turn comes
-(`AddressSpace::read_dump_page`), which reads a swapped-out page back. Shared memory
+(`AddressSpace::read_dump_page`), which reads a swapped-out page back. A private mapping
+is written up to its last page in memory or in swap. Shared memory
 gives every page that it has, mapped here or not, as reclaim unmaps them: a page
 that a task sharing the address space has unmapped since, that swap could not
 give back, or whose frame is not System RAM, is written as zeros.

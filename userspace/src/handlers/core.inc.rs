@@ -13397,9 +13397,15 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
         && (targets >> local) & 1 != 0
         && before.is_some_and(|(_, node)| node != local);
     if misplaced {
-        // SAFETY: the sampled page belongs to the active address space and
-        // remains resident/owned while its leaf is temporarily absent.
-        let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
+        use narf_memory::migrate::{migrate_misplaced_shared_page, shared_private_page};
+        if let Some(phys) = shared_private_page(&as_ref, page) {
+            // Others have it too since it was sampled: it moves for all of them.
+            let _ = migrate_misplaced_shared_page(&as_ref, page, phys, local);
+        } else {
+            // SAFETY: the sampled page belongs to the active address space and
+            // remains resident/owned while its leaf is temporarily absent.
+            let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
+        }
     }
     if let (Some((_, before)), Some((perms, node))) = (before, node()) {
         let scope = as_ref.identity();
@@ -17096,6 +17102,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // `clone_for_fork` has already write-protected only the present parent
         // leaves whose backing became newly shared.
         let dup = alloc::sync::Arc::new(dup);
+        narf_memory::AddressSpace::join_fork_family(&parent_as, &dup);
         narf_memory::ksm::fork(&parent_as, &dup);
         narf_memory::as_origin::note_arc(&dup);
         dup

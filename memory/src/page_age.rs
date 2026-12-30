@@ -158,6 +158,7 @@ impl AddressSpace {
             if keeps.into_iter().any(|flag| perms.contains(flag))
                 || table.swap_pages.contains_key(&at)
                 || table.cow_pages.contains_key(&at)
+                || table.moving_at(at)
             {
                 return None;
             }
@@ -251,12 +252,12 @@ impl AddressSpace {
         }
     }
 
-    /// `folio_mark_lazyfree`: the program gave the page at `phys` up, and nobody else has it.
-    /// It is among the pages of files from then on, which go without swap.
+    /// `folio_mark_lazyfree`: the program gave the page at `phys` up. It is among the pages of
+    /// files from then on, which go without swap. Whether others want it reclaim finds out
+    /// ([`super::given_up`]). Those who have a page that KSM merged do not know of each other.
     pub(super) fn give_up_page(phys: PhysAddr) {
         let word = cow::frame_memcg_word(phys);
         if matches!(split_frame_word(word), Some((_, PageKind::Anon)))
-            && cow::count_beside_cache(phys) <= 1
             && !crate::ksm::is_merged(phys)
         {
             lru::queue(Move::LazyFree, phys);
@@ -391,6 +392,7 @@ impl AddressSpace {
                 looked += 1;
                 let away = phys.raw() == 0
                     || table.swap_pages.contains_key(&va)
+                    || table.moving_at(va)
                     || crate::ksm::is_zero_page(phys);
                 if away || self.root.as_u64() == 0 {
                     continue;
@@ -398,9 +400,11 @@ impl AddressSpace {
                 let is_anon = crate::vmstat::kind_of(phys) == Some(PageKind::Anon);
                 // `folio_maybe_mapped_shared`. A private page that a fork child has not touched
                 // is not in the reverse map for it, so whether others have one goes by its
-                // references.
-                let mine = crate::rmap::sole_owner(phys)
-                    .is_some_and(|owner| owner.root == self.root && owner.va.as_u64() == va);
+                // references. The child may be the last who has it, and nobody is there then.
+                let mine = match crate::rmap::sole_owner(phys) {
+                    Some(owner) => owner.root == self.root && owner.va.as_u64() == va,
+                    None => is_anon && crate::rmap::owner_count(phys) == 0,
+                };
                 if !mine || (is_anon && cow::count_beside_cache(phys) > 1) {
                     continue;
                 }

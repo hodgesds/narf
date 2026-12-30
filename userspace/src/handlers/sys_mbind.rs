@@ -237,7 +237,7 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             // A range that was not bound to its end leaves the pages where they
             // are; those that could not have moved still count.
             let conform = if stopped.is_none() {
-                Conform::Move(&place, &shared)
+                Conform::Move(&place, &shared, all)
             } else {
                 Conform::CountUnmovable
             };
