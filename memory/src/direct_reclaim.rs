@@ -44,11 +44,10 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::buddy::Zone;
 use crate::frame::MAX_NUMA_NODES;
 use crate::reclaim::{
-    reclaim_alone, reclaim_anon_pages_ctx, shrink_files, split_reclaim_target, swappiness,
-    try_to_free_ctx, watermark_min_node, ReclaimCtx, ReclaimFlags, ReclaimTicket,
-    SWAPPINESS_ANON_ONLY,
+    free_by, reclaim_alone, swappiness, watermark_min_node, ReclaimCtx, ReclaimFlags, ReclaimTicket,
 };
 use crate::vmstat::{count_event, VmEvent};
 
@@ -84,15 +83,20 @@ fn is_throttled(node: usize) -> bool {
 pub fn direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize {
     // Linux counts by the highest zone that the allocation can use, which for user
     // memory is `ZONE_MOVABLE`.
-    reclaim_counted(ticket, caller, VmEvent::AllocstallMovable)
+    reclaim_counted(ticket, caller, Zone::Normal, VmEvent::AllocstallMovable)
 }
 
-/// [`direct_reclaim`] for memory of the kernel ([`crate::slowpath`]).
-pub(crate) fn reclaim_for_kernel(ticket: ReclaimTicket, caller: Caller) -> usize {
-    reclaim_counted(ticket, caller, VmEvent::AllocstallNormal)
+/// [`direct_reclaim`] for memory of the kernel that has to be in `zone` or below
+/// ([`crate::slowpath`]).
+pub(crate) fn reclaim_for_kernel(ticket: ReclaimTicket, caller: Caller, zone: Zone) -> usize {
+    let stall = match zone {
+        Zone::Dma32 => VmEvent::AllocstallDma32,
+        Zone::Normal => VmEvent::AllocstallNormal,
+    };
+    reclaim_counted(ticket, caller, zone, stall)
 }
 
-fn reclaim_counted(ticket: ReclaimTicket, caller: Caller, stall: VmEvent) -> usize {
+fn reclaim_counted(ticket: ReclaimTicket, caller: Caller, zone: Zone, stall: VmEvent) -> usize {
     // With what the context itself forbids: an interrupt, or a spinlock held.
     let context = crate::context::alloc_flags();
     if !context.may_reclaim() {
@@ -111,6 +115,10 @@ fn reclaim_counted(ticket: ReclaimTicket, caller: Caller, stall: VmEvent) -> usi
     }
     count_event(stall, 1);
     let mut flags = ReclaimFlags::DIRECT;
+    if !caller.may_swap {
+        // It can hold a lock that who has the page mapped needs.
+        flags = flags.union(ReclaimFlags::NO_UNMAP);
+    }
     if !caller.may_swap || !crate::swap::has_free_slots() {
         flags = flags.union(ReclaimFlags::NO_SWAP);
     }
@@ -118,11 +126,11 @@ fn reclaim_counted(ticket: ReclaimTicket, caller: Caller, stall: VmEvent) -> usi
     if !enters_fs {
         flags = flags.union(ReclaimFlags::NO_FS);
     }
-    crate::slowpath::as_reclaim(enters_fs, || reclaim_on_nodes(ticket, caller, flags))
+    crate::slowpath::as_reclaim(enters_fs, || reclaim_on_nodes(ticket, zone, flags))
 }
 
 /// The passes of [`direct_reclaim`], node by node until a batch is free.
-fn reclaim_on_nodes(ticket: ReclaimTicket, caller: Caller, flags: ReclaimFlags) -> usize {
+fn reclaim_on_nodes(ticket: ReclaimTicket, zone: Zone, flags: ReclaimFlags) -> usize {
     let mut left = crate::frame::online_node_mask() | 1;
     if let Some(nodes) = ticket.constraint.nodes() {
         left &= nodes;
@@ -136,13 +144,10 @@ fn reclaim_on_nodes(ticket: ReclaimTicket, caller: Caller, flags: ReclaimFlags) 
         left &= !(1 << node);
         let ctx = ReclaimCtx {
             flags,
+            zone,
             ..ReclaimCtx::for_node(node, BATCH - freed)
         };
-        freed += if caller.may_swap {
-            shrink_node(&ctx, swappiness())
-        } else {
-            try_to_free_ctx(&ctx)
-        };
+        freed += shrink_node(&ctx, swappiness());
     }
     freed
 }
@@ -214,13 +219,35 @@ fn take_clean_files(node: usize) -> usize {
         flags,
         ..ReclaimCtx::for_node(node.min(MAX_NUMA_NODES - 1), BATCH)
     };
-    match shrink_files(&near) {
-        0 => shrink_files(&ReclaimCtx {
+    match clean_files_pass(&near) {
+        0 => clean_files_pass(&ReclaimCtx {
             flags: flags.union(ReclaimFlags::GLOBAL),
             ..ReclaimCtx::global(BATCH)
         }),
         freed => freed,
     }
+}
+
+/// A pass of a test in place of those of [`take_clean_files`]; 0 for none.
+static PASS_OF_TEST: AtomicUsize = AtomicUsize::new(0);
+
+/// Test-only: have `pass` run in place of the passes that take clean pages of files for an
+/// allocation. It returns how many pages it freed.
+pub(crate) fn __set_in_place_pass_for_test(pass: Option<fn(&ReclaimCtx) -> usize>) {
+    PASS_OF_TEST.store(pass.map_or(0, |pass| pass as usize), Ordering::Release);
+}
+
+/// One pass of [`take_clean_files`].
+fn clean_files_pass(ctx: &ReclaimCtx) -> usize {
+    if cfg!(feature = "kernel-test") {
+        let pass = PASS_OF_TEST.load(Ordering::Acquire);
+        if pass != 0 {
+            // SAFETY: only `__set_in_place_pass_for_test` stores there, such a function.
+            let pass: fn(&ReclaimCtx) -> usize = unsafe { core::mem::transmute(pass) };
+            return pass(ctx);
+        }
+    }
+    crate::vmscan::shrink(ctx, swappiness()).freed
 }
 
 /// One pass over `node`, for a program that asked for it (`user_proactive_reclaim`), for
@@ -247,17 +274,11 @@ pub fn reclaim_proactively(node: usize, pages: usize, swappiness: Option<u64>) -
     })
 }
 
-/// One pass over the node of `ctx`: caches and anonymous memory by `swappiness`, and
-/// from one what the other could not give.
+/// One pass over the node of `ctx`: the lists of pages by `swappiness`, and the caches of
+/// objects. Returns how many pages went, up to the target: they go in clusters, and it can be
+/// a few more.
 fn shrink_node(ctx: &ReclaimCtx, swappiness: u64) -> usize {
-    let target = ctx.target_pages;
-    let (anon_share, file_share) = split_reclaim_target(target, swappiness);
-    let mut freed = try_to_free_ctx(&ctx.with_target(file_share));
-    freed += reclaim_anon_pages_ctx(&ctx.with_target(target.saturating_sub(freed)));
-    if freed < target && anon_share != 0 && swappiness != SWAPPINESS_ANON_ONLY {
-        freed += try_to_free_ctx(&ctx.with_target(target - freed));
-    }
-    freed.min(target)
+    free_by(ctx, swappiness).min(ctx.target_pages)
 }
 
 #[cfg(feature = "kernel-test")]
@@ -280,13 +301,9 @@ mod tests {
         kernel_thread: false,
     };
 
-    /// What a task gets at least: the caches of the kernel have a share in each pass,
-    /// whether they give it or not.
-    const ENOUGH: usize = BATCH - 2;
-
-    /// More than all other caches have.
+    /// The first pass asks for [`BATCH`] pages of that.
     fn count(_ctx: &ReclaimCtx) -> usize {
-        1 << 40
+        BATCH << 11
     }
 
     fn scan(ctx: &ReclaimCtx, pages: usize) -> usize {
@@ -324,7 +341,6 @@ mod tests {
 
     /// Refuse no task for want of free memory while `f` runs, or all of them.
     fn with_reserve<R>(all: bool, f: impl FnOnce() -> R) -> R {
-        use crate::buddy::Zone;
         use crate::reclaim::__test_swap_watermark_min as swap_min;
 
         let zones = [Zone::Dma32, Zone::Normal];
@@ -348,13 +364,16 @@ mod tests {
             let before = [VmEvent::AllocstallMovable, VmEvent::SlabsScanned].map(events);
             let freed = with_reserve(false, || direct_reclaim(ticket(Constraint::None), USER));
             let after = [VmEvent::AllocstallMovable, VmEvent::SlabsScanned].map(events);
-            if !(ENOUGH..=BATCH).contains(&freed) {
+            if freed != BATCH {
                 return Err("a task did not get its pages back itself");
             }
             if after[0] != before[0] + 1 || after[1] <= before[1] {
                 return Err("reclaim by a task is not counted");
             }
-            let flags = ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP).bits();
+            let flags = ReclaimFlags::DIRECT
+                .union(ReclaimFlags::NO_SWAP)
+                .union(ReclaimFlags::NO_UNMAP)
+                .bits();
             if SEEN_FLAGS.load(Ordering::Relaxed) != flags {
                 return Err("a cache does not see that a task reclaims itself, without swap");
             }
@@ -405,7 +424,7 @@ mod tests {
             if events(VmEvent::AllocstallMovable) != stalls {
                 return Err("reclaim that did not happen is counted");
             }
-            if with_reserve(false, try_it) < ENOUGH {
+            if with_reserve(false, try_it) != BATCH {
                 return Err("a task does not reclaim once it may");
             }
             Ok(())
@@ -463,26 +482,15 @@ mod tests {
     fn smoke_refused_kernel_memory_reclaims_in_place() -> TestResult {
         use crate::frame::{alloc_frame, alloc_frame_above_min, alloc_pages_above_min, free_frame};
 
-        const FILES: &str = "reclaim-in-place-test";
         static IN_PLACE: AtomicUsize = AtomicUsize::new(0);
-        /// kswapd, which a refusal wakes, may unmap.
-        fn scan_files(ctx: &ReclaimCtx, pages: usize) -> usize {
+        fn pass(ctx: &ReclaimCtx) -> usize {
             let gentle = ReclaimFlags::DIRECT
                 .union(ReclaimFlags::NO_SWAP)
                 .union(ReclaimFlags::NO_UNMAP);
-            if ctx.flags.contains(gentle) {
-                IN_PLACE.fetch_add(1, Ordering::Relaxed);
-            }
-            pages
+            IN_PLACE.fetch_add(usize::from(ctx.flags.contains(gentle)), Ordering::Relaxed);
+            ctx.target_pages
         }
-        if !crate::reclaim::__register_shrinker_first_for_test(Shrinker {
-            name: FILES,
-            holds: Holds::File,
-            count,
-            scan: scan_files,
-        }) {
-            return TestResult::Fail("test shrinker registry was full");
-        }
+        __set_in_place_pass_for_test(Some(pass));
         let passes = |allocate: fn() -> bool| {
             IN_PLACE.store(0, Ordering::Relaxed);
             let refused = with_reserve(true, allocate);
@@ -500,7 +508,7 @@ mod tests {
         let atomic = passes(|| alloc_frame_above_min().map(free_frame).is_err());
         drop(inside);
         let reserve = passes(|| alloc_frame().map(free_frame).is_err());
-        crate::reclaim::__unregister_shrinker_for_test(FILES);
+        __set_in_place_pass_for_test(None);
         if !page.0 || page.1 == 0 || !block.0 || block.1 == 0 {
             return TestResult::Fail("refused kernel memory did not reclaim in place");
         }
@@ -532,7 +540,7 @@ mod tests {
             if by_task != 0 || events(VmEvent::PgscanDirectThrottle) != throttled + 1 {
                 return Err("a task went on although the reserve is all but gone");
             }
-            if by_kernel < ENOUGH {
+            if by_kernel != BATCH {
                 return Err("a thread of the kernel was held up");
             }
             Ok(())

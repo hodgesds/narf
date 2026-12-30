@@ -24,10 +24,10 @@
 //!   (`cgroup_favor_dynmods`, see `threadgroup.rs`). Taking the option back clears
 //!   the flag, and the locks stay as they are, which is logged. `cgroup_favordynmods=`
 //!   on the kernel command line sets it for every mount.
-//! - `memory_recursiveprot`: recursive `memory.min` / `memory.low`
-//!   protection. LINUX-GAP: NARF stores those protections but does not act
-//!   on them (no per-cgroup reclaim, see `memory.rs`), so the flag is
-//!   recorded and shown with nothing to change.
+//! - `memory_recursiveprot`: what a cgroup has of `memory.min` and
+//!   `memory.low` and its children do not claim goes to all of them, by how
+//!   much memory each has beside what it claims (`memory.rs`,
+//!   `effective_protection`).
 //!
 //! Not accepted (`EINVAL`, as an unknown parameter): `memory_localevents`,
 //! `pids_localevents` and `memory_hugetlb_accounting`, which would change

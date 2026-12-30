@@ -88,7 +88,7 @@ impl LateUser {
     /// [`Self::of`] what `find` gives, a reference that may be the last one: that of an
     /// address space without a user, as a fork has it that fails late, goes to the worker.
     /// `find` is asked once there is memory for that.
-    pub(super) fn take(find: impl FnOnce() -> Option<Arc<AddressSpace>>) -> Option<Self> {
+    pub(crate) fn take(find: impl FnOnce() -> Option<Arc<AddressSpace>>) -> Option<Self> {
         let mut held = Held::empty()?;
         let space = find()?;
         held.user = space.mmget_not_zero();

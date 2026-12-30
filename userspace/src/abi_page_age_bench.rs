@@ -196,7 +196,7 @@ fn peers() -> Vec<usize> {
 /// The nanoseconds for one page of each kind, with this CPU and `others` at work.
 fn round(fx: &Fixture, others: &[usize], first_inode: u64) -> Result<Took, &'static str> {
     let cpus = others.len() + 1;
-    let cache = Arc::new(PageCache::with_capacity(0));
+    let cache = Arc::new(PageCache::new());
     let mut shares = Vec::with_capacity(cpus);
     for cpu in 0..cpus {
         let mut maps = Vec::with_capacity(MAPPINGS as usize);

@@ -148,6 +148,43 @@ pub unsafe fn test_and_clear_accessed_for_reclaim(root: PhysAddr, virt: VirtAddr
     accessed
 }
 
+/// Pages that [`used_pages`] and [`mark_used`] know of at once.
+pub(crate) const USED_PAGES: usize = u64::BITS as usize;
+
+/// `pte_young` for the `pages` pages from `base` on, [`USED_PAGES`] at most: whether each was
+/// used since that was last asked, the first one in the lowest bit.
+///
+/// # Safety
+/// As [`with_leaf`].
+pub(crate) unsafe fn used_pages(root: PhysAddr, base: VirtAddr, pages: usize) -> u64 {
+    let mut used = 0;
+    let look = |page: u64, _: VirtAddr, leaf: &AtomicU64| {
+        let accessed = leaf.load(Ordering::Relaxed) & PtFlags::ACCESSED.bits() != 0;
+        used |= u64::from(accessed) << page;
+    };
+    // SAFETY: forwarded.
+    let walked = unsafe { for_each_leaf(root, base, pages.min(USED_PAGES) as u64, look) };
+    walked.map_or(0, |()| used)
+}
+
+/// `pte_mkyoung` for those of the pages from `base` on that `used` names as [`used_pages`]
+/// does, if they are mapped.
+///
+/// # Safety
+/// As [`with_leaf`].
+pub(crate) unsafe fn mark_used(root: PhysAddr, base: VirtAddr, used: u64) {
+    let mark = |page: u64, _: VirtAddr, leaf: &AtomicU64| {
+        if (used >> page) & 1 != 0 {
+            leaf.fetch_or(PtFlags::ACCESSED.bits(), Ordering::Relaxed);
+        }
+    };
+    if used != 0 {
+        let pages = u64::from(u64::BITS - used.leading_zeros());
+        // SAFETY: forwarded.
+        let _ = unsafe { for_each_leaf(root, base, pages, mark) };
+    }
+}
+
 /// Test-only: have the page at `virt` look used, as an access does that kernel tests cannot
 /// make through page tables no CPU has loaded. Returns whether it has a present 4 KiB leaf.
 ///
@@ -390,8 +427,6 @@ pub enum LazyFree {
     Take,
     /// It is in use after all: it stays, and is not given up any more.
     Keep,
-    /// Leave it for another pass.
-    Leave,
 }
 
 /// Retire the still-clean [`PtFlags::LAZYFREE`] leaves in the run: each such
@@ -440,14 +475,10 @@ pub unsafe fn lazyfree_take_clean_4kb_range(
         } else {
             verdict(page)
         };
-        match what {
-            LazyFree::Take => {}
-            LazyFree::Keep => {
-                // The MMU ignores the bit, so no translation needs to be forgotten.
-                leaf.fetch_and(!given_up, Ordering::AcqRel);
-                return;
-            }
-            LazyFree::Leave => return,
+        if what == LazyFree::Keep {
+            // The MMU ignores the bit, so no translation needs to be forgotten.
+            leaf.fetch_and(!given_up, Ordering::AcqRel);
+            return;
         }
         let old = PageTableEntry::from_raw(leaf.swap(0, Ordering::AcqRel));
         if old.is_written() {

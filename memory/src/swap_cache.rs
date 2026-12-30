@@ -43,15 +43,13 @@ use narf_lib::tcb_arena::TcbVec;
 use crate::address_space::{swap_pause, SWAP_PAUSES_WITHOUT_TASK};
 use crate::frame::{cow, node_for_phys, PhysFrame, PAGE_SIZE};
 use crate::memcg::FileUse;
-use crate::reclaim::{ReclaimCtx, ReclaimFlags};
 use crate::region_backing::AnonPlace;
 use crate::swap::{
     release_slots, SwapAreas, SwapBackend, SwapError, SwapPte, SwapSlot, MAX_SWAP_AREAS, POISONED,
     SWAP,
 };
 use crate::vmstat::{
-    count_event, mod_node_of, NodeItem, ReclaimTally, VmEvent, SWAPCACHE, SWAPCACHE_ONLY,
-    SWAPCACHE_WRITABLE,
+    count_event, mod_node_of, NodeItem, VmEvent, SWAPCACHE, SWAPCACHE_ONLY, SWAPCACHE_WRITABLE,
 };
 use crate::PhysAddr;
 
@@ -67,8 +65,6 @@ mod tests;
 const READING: u64 = 1;
 /// It could not be read (not `folio_test_uptodate`).
 const FAILED: u64 = 1 << 1;
-/// Reclaim has not come by since it was read.
-const FRESH: u64 = 1 << 2;
 /// There is no page here, but what the slot is to hold is being written to it: it must not
 /// be read yet.
 pub(crate) const BUSY: u64 = 1 << 3;
@@ -306,7 +302,7 @@ fn insert(swap: &mut SwapAreas, entry: SwapPte, phys: PhysAddr) -> bool {
         return false;
     }
     match area.slots.page_mut(entry.offset) {
-        Some(word) if *word == 0 => *word = phys.raw() | READING | FRESH,
+        Some(word) if *word == 0 => *word = phys.raw() | READING,
         _ => return false,
     }
     area.slots.count_cached(entry.offset, true);
@@ -472,7 +468,7 @@ enum Look {
     /// Nothing. The page was charged to this cgroup, and left this behind.
     Absent {
         memcg: u32,
-        shadow: u32,
+        shadow: u64,
     },
     /// The slot is being written.
     Busy,
@@ -970,7 +966,7 @@ pub(crate) fn evict(entry: SwapPte, phys: PhysAddr, freeing: impl FnOnce()) -> b
         let mut swap = SWAP.lock();
         match state_of(&mut swap, phys) {
             Some((there, _)) if there == entry && cow::count(phys) <= 1 => {
-                swap.remember(entry, crate::workingset::evicted(phys, 1));
+                swap.remember(entry, crate::workingset::evicted(phys, 1, false));
                 leave(&mut swap, entry)
             }
             _ => None,
@@ -982,6 +978,15 @@ pub(crate) fn evict(entry: SwapPte, phys: PhysAddr, freeing: impl FnOnce()) -> b
     freeing();
     leaving.finish();
     true
+}
+
+/// [`evict`] for the page at `phys`, which reclaim took off its list. Whether it is gone.
+pub(crate) fn evict_unmapped(phys: PhysAddr) -> bool {
+    let entry = {
+        let mut swap = SWAP.lock();
+        state_of(&mut swap, phys).map(|(entry, _)| entry)
+    };
+    entry.is_some_and(|entry| evict(entry, phys, || {}))
 }
 
 /// Who drops an entry for a slot, which decides about a page that is here when no other
@@ -1036,9 +1041,6 @@ impl Place {
 /// What a walk is for.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Pick {
-    /// Pages that nobody has mapped, in the second round after they were read, or with
-    /// `true` at once.
-    Idle(bool),
     /// Pages whose slot no swap entry names.
     Unnamed,
     /// All.
@@ -1094,12 +1096,6 @@ fn walk(
         let picked = match pick {
             Pick::Any => true,
             Pick::Unnamed => refs == 0,
-            Pick::Idle(_) if cow::count(phys) > 1 => false,
-            Pick::Idle(at_once) => {
-                let fresh = *word & FRESH != 0;
-                *word &= !FRESH;
-                at_once || !fresh
-            }
         };
         if picked {
             found[count] = (entry, phys);
@@ -1116,49 +1112,6 @@ const NOTHING: (SwapPte, PhysAddr) = (
     },
     PhysAddr::new(0),
 );
-
-/// Free up to the target of `ctx` of the pages that nobody but the cache has. They need not
-/// be written, for their slots have them. Goes once round all areas, from where the last
-/// pass ended.
-pub(crate) fn reclaim(ctx: &ReclaimCtx) -> usize {
-    if !has_pages() || ctx.target_pages == 0 {
-        return 0;
-    }
-    let covers = |phys: PhysAddr| {
-        (ctx.node).is_none_or(|node| node_for_phys(phys.raw()) == node)
-            && (ctx.memcg == 0 || crate::memcg::frame_within(phys, ctx.memcg as u32))
-    };
-    let pick = Pick::Idle(ctx.flags.contains(ReclaimFlags::LAST_TRY));
-    let mut tally = ReclaimTally::new(ctx, false);
-    let start = SWAP.lock().clock;
-    let mut at = start;
-    let mut wrapped = false;
-    let mut freed = 0;
-    loop {
-        let mut found = [NOTHING; FOUND];
-        let (count, next) = walk(&mut SWAP.lock(), at, pick, &mut found);
-        for &(entry, phys) in &found[..count] {
-            if freed == ctx.target_pages || !covers(phys) {
-                continue;
-            }
-            tally.scanned(phys, 1);
-            freed += usize::from(evict(entry, phys, || tally.stolen(phys, 1)));
-        }
-        at = match next {
-            Some(next) => next,
-            None if wrapped => break,
-            None => {
-                wrapped = true;
-                Place::START
-            }
-        };
-        if freed == ctx.target_pages || (wrapped && at >= start) {
-            break;
-        }
-    }
-    SWAP.lock().clock = at;
-    freed
-}
 
 /// Take pages out of the cache, from `from` on to the end of its area, or of all if
 /// `area_only` is not set. At most `most`; returns how many.

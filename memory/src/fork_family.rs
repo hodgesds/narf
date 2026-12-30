@@ -7,13 +7,17 @@
 //! private page are found.
 //!
 //! A fork gives the child the pages of its parent without a leaf and without an
-//! owner in the reverse map, so that it does no work for each page there. Such a page
-//! lies in the child at the address that it had in the parent: a move records an owner,
-//! but for `PROT_NONE`, where the page is found again once the program may use it.
+//! owner in the reverse map. Such a page lies in the child at the address that it had in
+//! the parent: a move records an owner, but for `PROT_NONE`, where the page is found again
+//! once the program may use it.
 //! So whoever needs everybody who has a page asks the reverse map, and where that names
-//! fewer than the page has references, the family of those ([`find_holders`]), at the
+//! fewer than the page has references, the families of those ([`find_holders`]), at the
 //! addresses that are known. Linux finds them through the `anon_vma` of the page and its
 //! interval tree (`rmap_walk_anon`).
+//!
+//! The reverse map may name nobody, as after the end of the parent. So the page itself says
+//! too in which family it is, and at which addresses forks left it
+//! ([`crate::lru::note_fork`]). The fork writes that where it counts its reference.
 //!
 //! A page that KSM merged is at unrelated addresses in unrelated families. So each family
 //! is asked at the addresses that the page has there and at no others ([`Places`]), and
@@ -40,6 +44,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_map::TcbMap;
 
 use super::{AddressSpace, RegionPerms};
+use crate::reclaim::{ReclaimCtx, ReclaimFlags};
 use crate::rmap::Owner;
 use crate::{PhysAddr, VirtAddr};
 
@@ -62,6 +67,71 @@ const BATCH: usize = 64;
 /// page that moves, or by a task that reclaims itself in one pass. The places that ksmd
 /// knows count too. Linux asks all.
 pub(crate) const ASK_DIRECT: usize = 1 << 15;
+/// The same for a pass of kswapd. A page can have as many holders as there are processes. A
+/// task leaves the rest to kswapd, and that to its next pass.
+const ASK: usize = 1 << 18;
+
+/// Page tables that a pass may build before it has freed a page.
+///
+/// A holder that has touched nothing near a page has no table for the swap entry, and a
+/// program decides how many such holders there are. So a pass builds this many, a part of
+/// what lies above the reserve of the node, and one more for each page that it frees. A
+/// page that needs more stays for now. Mostly the first page of 2 MiB needs one for each
+/// holder, and the others none. Linux has built them all in the fork.
+const SPARE_TABLES: usize = 64;
+
+/// What one pass of reclaim may still do for those who have a page without a leaf (part of
+/// its `scan_control`).
+#[derive(Debug)]
+pub(crate) struct Budget {
+    /// How often it may ask an address space for a page.
+    asks: usize,
+    /// How many page tables it may build. `None` before the first page.
+    tables: Option<usize>,
+    /// The cgroup that it is for, 0 for none.
+    memcg: u64,
+}
+
+impl Budget {
+    /// Of the pass of `ctx`. The last try before the OOM killer asks everybody.
+    pub(crate) fn of_pass(ctx: &ReclaimCtx) -> Self {
+        let asks = if ctx.flags.contains(ReclaimFlags::LAST_TRY) {
+            usize::MAX
+        } else if ctx.flags.contains(ReclaimFlags::DIRECT) {
+            ASK_DIRECT
+        } else {
+            ASK
+        };
+        Self {
+            asks,
+            tables: None,
+            memcg: ctx.memcg,
+        }
+    }
+
+    pub(crate) fn asks(&self) -> usize {
+        self.asks
+    }
+
+    /// It has asked so often.
+    pub(crate) fn asked(&mut self, times: usize) {
+        self.asks = self.asks.saturating_sub(times);
+    }
+
+    /// What is left of [`SPARE_TABLES`] and the rest. A cgroup at its limit is charged for
+    /// the tables, so memory that is free elsewhere is no help to it.
+    pub(crate) fn tables(&mut self) -> &mut usize {
+        let memcg = self.memcg;
+        self.tables.get_or_insert_with(|| {
+            if memcg != 0 {
+                return SPARE_TABLES;
+            }
+            let node = crate::frame::local_node();
+            let reserve = crate::reclaim::watermark_min_node(node) as usize;
+            SPARE_TABLES + crate::frame::node_free(node).saturating_sub(reserve) / 4
+        })
+    }
+}
 
 /// Call `each` for the address spaces that are listed for `family`, going through
 /// `most` of them at the most. No lock is held meanwhile. Whoever upgrades the reference
@@ -98,9 +168,9 @@ pub(crate) fn for_each_member(
 pub(crate) type Places = Vec<(u64, u64)>;
 
 /// Where to look for the page in `phys`: at the address where one of a family is `known` to
-/// have it, for all of that family, and where ksmd had it if KSM merged it. Goes through
-/// `most` of the places that ksmd knows at the most, and returns how many those were.
-/// Without memory some are missing.
+/// have it, for all of that family, where forks left it, and where ksmd had it if KSM merged
+/// it. Goes through `most` of the places that ksmd knows at the most, and returns how many
+/// those were. Without memory some are missing.
 #[inline(never)]
 pub(crate) fn places(
     phys: PhysAddr,
@@ -108,7 +178,10 @@ pub(crate) fn places(
     most: usize,
 ) -> (Places, usize) {
     let (mut places, asked) = crate::ksm::places_of(phys, most);
-    for (family, va) in known.filter(|&(family, _)| family != 0) {
+    let forked = crate::lru::forked_at(phys);
+    let left =
+        (forked.into_iter()).flat_map(|(family, at)| at.map(|va| (family, VirtAddr::new(va))));
+    for (family, va) in known.chain(left).filter(|&(family, _)| family != 0) {
         if places.try_reserve(1).is_err() {
             break;
         }
@@ -202,6 +275,14 @@ impl AddressSpace {
             let left = shard(family).lock().remove(&(family, self.identity()));
             // Not under the lock.
             drop(left);
+        }
+    }
+
+    /// Which family a fork of this address space will be in with it.
+    pub(super) fn family_of_forks(&self) -> u64 {
+        match self.fork_family() {
+            0 => self.identity(),
+            family => family,
         }
     }
 

@@ -594,7 +594,7 @@ fn smoke_hugetlb_dontneed_clears_whole_pages() -> TestResult {
         let refused = Err(AddressSpaceError::OutOfRange);
         if dontneed(HERE + 0x1000, PAGE) != refused
             || space.madvise_free(VirtAddr::new(HERE), PAGE) != refused
-            || space.madvise_cold(VirtAddr::new(HERE), PAGE) != refused
+            || space.madvise_cold(VirtAddr::new(HERE), PAGE, None) != refused
             || kept() != [true; 4]
         {
             return Err("advice that is not for the huge pages is not EINVAL, or changed one");

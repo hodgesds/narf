@@ -188,6 +188,11 @@ mod spaces {
         node_pages(None, NodeItem::SwapCached)
     }
 
+    /// The page that the cache has for `entry`.
+    fn page_of(entry: SwapPte) -> Option<PhysAddr> {
+        slot_state(&mut SWAP.lock(), entry).and_then(|(word, _)| page_in(word))
+    }
+
     /// Run `body` with an empty [`SlowArea`] and without readahead. After it no slot is in
     /// use, and the cache has no page.
     fn run(body: impl FnOnce() -> Check) -> TestResult {
@@ -744,8 +749,8 @@ mod spaces {
         smoke_swap_cache_swapoff_passes_unreadable_page
     );
 
-    /// Reclaim frees pages that nobody has mapped, not those that were just read, and
-    /// leaves what is mapped alone. They are read again when they are needed.
+    /// Reclaim frees pages that nobody has mapped, and each keeps its slot. They are read
+    /// again when they are needed.
     fn smoke_swap_cache_reclaim_frees_idle_pages() -> TestResult {
         const BASE: u64 = 0x0000_0080_3506_0000;
         run(|| {
@@ -756,9 +761,12 @@ mod spaces {
             check(cached() == 3 && idle() == 3, "the pages are miscounted")?;
             check(reads(&space, at(BASE, 0), 0x71), "contents")?;
             check(cached() == 3 && idle() == 2, "a mapped page counts as idle")?;
-            let ctx = ReclaimCtx::global(8);
-            check(reclaim(&ctx) == 0, "a page that was just read went")?;
-            check(reclaim(&ctx) == 2, "the idle pages did not go")?;
+            let pages: Vec<PhysAddr> = wanted.iter().filter_map(|entry| page_of(*entry)).collect();
+            check(pages.len() == 3, "the pages are not in the cache")?;
+            check(
+                crate::vmscan::__test_reclaim(&pages[1..]) == 2,
+                "the idle pages did not go",
+            )?;
             check(cached() == 1 && idle() == 0, "the mapped page went")?;
             check(resident() == 3, "a page went with its slot")?;
             check(reads(&space, at(BASE, 1), 0x72), "contents after that")?;

@@ -74,6 +74,7 @@ mod leaf;
 #[cfg(target_arch = "aarch64")]
 mod leaf_aarch64_tests;
 mod leaf_lock;
+pub mod lru;
 pub mod memcg;
 pub mod mempolicy;
 pub mod memtype;
@@ -89,6 +90,7 @@ pub mod panic_reserve;
 pub mod per_domain_root;
 pub mod pkeys;
 pub mod reclaim;
+mod reclaim_throttle;
 pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
@@ -117,6 +119,7 @@ pub mod tcb_arena;
 pub mod text_poke;
 pub mod tlb_shootdown;
 pub mod vmalloc;
+pub mod vmscan;
 pub mod vmstat;
 pub mod workingset;
 pub mod wx;
@@ -162,7 +165,7 @@ pub use address_space::{
     FutureLockPolicy, HugeRegion, LateUser, LockedPage, MappingReceipt, MemSizeStats, MmUser,
     MmapPlacement, MoveShared, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
     PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    SharedSwapOut, StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
+    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 

@@ -10,7 +10,8 @@ use alloc::sync::Arc;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{AddressSpace, LateUser, SharedSwapOut};
+use super::tests::take;
+use super::AddressSpace;
 use crate::frame::cow;
 use crate::ksm;
 use crate::ksm_tests::{
@@ -68,27 +69,23 @@ fn reads(space: &AddressSpace, at: u64, byte: u8) -> bool {
     got == [byte; 16]
 }
 
+/// Pages in use too.
+const ANY: AnonScan = AnonScan {
+    used: true,
+    ..AnonScan::ALL
+};
+
 /// Swap out the page in `phys`, which only `spaces` have, as a pass of reclaim does.
 fn swap_out(spaces: &[&Arc<AddressSpace>], phys: PhysAddr) -> bool {
     for space in spaces {
+        crate::migrate::__resolve_for_test(space);
         space.scheduler_attach_user_task();
     }
-    let mut pass = SharedSwapOut {
-        spaces: (spaces.iter())
-            .map(|space| (space.root.as_u64(), LateUser::of(space)))
-            .collect(),
-        ..SharedSwapOut::new()
-    };
-    let scan = AnonScan {
-        used: true,
-        ..AnonScan::ALL
-    };
-    let gone = pass.swap_out_page(phys, None, &scan, &mut scan.tally());
-    drop(pass);
+    let gone = take(&[phys.raw()], 1, ANY);
     for space in spaces {
         space.scheduler_detach_user_task();
     }
-    gone
+    gone == 1
 }
 
 /// A fork of `parent` that has touched its pages.
@@ -256,15 +253,12 @@ fn smoke_ksm_page_that_nobody_maps() -> TestResult {
         for space in [&child, &cousin] {
             space.scheduler_attach_user_task();
         }
-        let scan = AnonScan {
-            used: true,
-            ..AnonScan::ALL
-        };
-        let gone = SharedSwapOut::new().swap_out_unlisted(&child, 1, scan);
+        // Off its list, on which it is all the same.
+        let gone = crate::vmscan::__test_reclaim(&[phys]);
         for space in [&child, &cousin] {
             space.scheduler_detach_user_task();
         }
-        check(gone == 1, "one child did not lead to the other")?;
+        check(gone == 1, "the children were not found")?;
         check(
             entry(&child, ONE).is_some() && entry(&child, ONE) == entry(&cousin, OTHER),
             "the children have not one swap entry",
@@ -283,17 +277,9 @@ fn smoke_ksm_page_of_one_is_swapped_out() -> TestResult {
         let phys = merge(&[(&*one, ONE), (&*other, OTHER)])?;
         drop(other);
         check(cow::count(phys) == 1, "more than one mapping is left")?;
+        crate::migrate::__resolve_for_test(&one);
         one.scheduler_attach_user_task();
-        let mut pass = SharedSwapOut {
-            spaces: [(one.root.as_u64(), LateUser::of(&one))].into(),
-            ..SharedSwapOut::new()
-        };
-        let scan = AnonScan {
-            used: true,
-            ..AnonScan::ALL
-        };
-        let gone = pass.swap_out_of(&one, 1, scan);
-        drop(pass);
+        let gone = take(&[phys.raw()], 1, ANY);
         one.scheduler_detach_user_task();
         check(gone == 1, "a pass does not find the page")?;
         check(entry(&one, ONE).is_some(), "no swap entry")?;

@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use narf_memory::frame::{node_zone_free, node_zone_total, page_set, zone_span};
 use narf_memory::hugepage::HugeSize;
 use narf_memory::hugetlb::{hstate_node_stats, hstate_present};
-use narf_memory::vmstat::{zone_pages, NodeItem};
+use narf_memory::vmstat::{node_pages, zone_pages, NodeItem};
 use narf_memory::{reclaim, slab, MigrateType, Zone, FRAME_MAX_NUMA_NODES};
 
 use crate::node_stat::{Lists, NodeUse, ZONES};
@@ -84,8 +84,8 @@ pub fn show_mem(out: &mut dyn Write, nodes: u64, lowmem: bool) -> fmt::Result {
     let lists = all.lists;
     writeln!(
         out,
-        "active_anon:{} inactive_anon:{} isolated_anon:0\n \
-         active_file:{} inactive_file:{} isolated_file:0\n \
+        "active_anon:{} inactive_anon:{} isolated_anon:{}\n \
+         active_file:{} inactive_file:{} isolated_file:{}\n \
          unevictable:{} dirty:{} writeback:{}\n \
          slab_reclaimable:{} slab_unreclaimable:{}\n \
          mapped:{} shmem:{} pagetables:{}\n \
@@ -94,8 +94,10 @@ pub fn show_mem(out: &mut dyn Write, nodes: u64, lowmem: bool) -> fmt::Result {
          free:{} free_pcp:{cached} free_cma:0",
         lists.active_anon,
         lists.inactive_anon,
+        node_pages(None, NodeItem::IsolatedAnon),
         lists.active_file,
         lists.inactive_file,
+        node_pages(None, NodeItem::IsolatedFile),
         lists.unevictable,
         all.dirty,
         all.writeback,
@@ -136,7 +138,7 @@ pub fn show_mem(out: &mut dyn Write, nodes: u64, lowmem: bool) -> fmt::Result {
     // An area without a size does not count.
     let swap = narf_memory::swap_stats();
     let total = swap.capacity_pages.unwrap_or(0);
-    writeln!(out, "0 pages in swap cache")?;
+    writeln!(out, "{} pages in swap cache", all.swap_cached)?;
     writeln!(
         out,
         "Free swap  = {}kB",
@@ -166,8 +168,14 @@ fn show_node(out: &mut dyn Write, node: usize) -> fmt::Result {
         ("active_file", lists.active_file),
         ("inactive_file", lists.inactive_file),
         ("unevictable", lists.unevictable),
-        ("isolated(anon)", 0),
-        ("isolated(file)", 0),
+        (
+            "isolated(anon)",
+            node_pages(Some(node), NodeItem::IsolatedAnon),
+        ),
+        (
+            "isolated(file)",
+            node_pages(Some(node), NodeItem::IsolatedFile),
+        ),
         ("mapped", used.mapped),
         ("dirty", used.dirty),
         ("writeback", used.writeback),
@@ -183,7 +191,12 @@ fn show_node(out: &mut dyn Write, node: usize) -> fmt::Result {
     }
     writeln!(
         out,
-        " all_unreclaimable? no Balloon:{}kB gpu_active:0kB gpu_reclaim:0kB",
+        " all_unreclaimable? {} Balloon:{}kB gpu_active:0kB gpu_reclaim:0kB",
+        if reclaim::kswapd_is_hopeless(node) {
+            "yes"
+        } else {
+            "no"
+        },
         used.balloon * KB
     )
 }

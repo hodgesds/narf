@@ -294,7 +294,11 @@ impl AddressSpace {
                         // frame stays allocated while this lock is held.
                         if access.write {
                             regions.refuse_swap_out(page);
-                            if self.tracks_soft_dirty() || regions.lazyfree.get() {
+                            // As for a pin: the store ends an MADV_FREE mark.
+                            if self.root.raw() != 0
+                                && (!perms.contains(RegionPerms::SHARED)
+                                    || self.tracks_soft_dirty())
+                            {
                                 // SAFETY: the region lock keeps this live
                                 // root's leaf tables in place.
                                 unsafe {

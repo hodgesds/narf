@@ -49,7 +49,6 @@ mod creator;
 pub mod linux_compat;
 
 pub mod alloc_report;
-pub mod anon_reclaim;
 pub(crate) mod bpf_iter;
 #[cfg(feature = "cgroup")]
 pub(crate) mod cgroup_bpf;
@@ -87,6 +86,7 @@ pub mod jobctl;
 pub mod keyring;
 mod killable_wait;
 pub mod landlock;
+pub mod last_users;
 pub mod loader;
 mod local_port_files;
 #[cfg(feature = "kernel-test")]

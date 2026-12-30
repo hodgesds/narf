@@ -31,7 +31,6 @@
 //! No lock is held while a page is written, read or waited for. The lock of a file is a
 //! spinlock, and that of the swap areas is taken inside it.
 
-use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -40,16 +39,16 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_map::TcbChunks;
 
-use crate::address_space::{swap_pause, LateUser, SWAP_PAUSES_WITHOUT_TASK};
+use crate::address_space::{swap_pause, SWAP_PAUSES_WITHOUT_TASK};
 use crate::frame::{cow, free_frame, set_shmem_stays, PhysFrame, PAGE_SIZE};
+use crate::lru::{FileKey, Isolated};
 use crate::memcg::SwapScope;
 use crate::reclaim::{AnonScan, ReclaimCtx, ReclaimFlags};
 use crate::rmap::Owner;
 use crate::swap::{swap_discard, SwapError, SwapPte, SWAP_BATCH_PAGES_MAX};
 use crate::swap_cache::{self, Beside, CachedPage};
-use crate::vmstat::{
-    count_event, node_pages, NodeItem, PageKind, ReclaimTally, VmEvent, SHMEM_COUNTED,
-};
+use crate::vmscan::Spaces;
+use crate::vmstat::{count_event, PageKind, ReclaimTally, VmEvent, SHMEM_COUNTED};
 use crate::{FrameAllocError, PhysAddr};
 
 // ── What is at an index ────────────────────────────────────────────
@@ -392,12 +391,21 @@ impl ShmemInfo {
         }
     }
 
-    /// Have reclaim look at `file`, whose information this is, from its first page on. Under
+    /// Have reclaim find `file`, whose information this is, from its first page on. Under
     /// the lock of the file.
     pub fn list(&self, file: impl FnOnce() -> TcbWeak<dyn ShmemFile>) {
-        if self.listed.load(Ordering::Relaxed) == 0 && !self.stays() {
+        if self.listed.load(Ordering::Relaxed) == 0 {
             let row = FILES.lock().add(file());
             self.listed.store(row + 1, Ordering::Relaxed);
+        }
+    }
+
+    /// The file, which is listed, has `page` at `index` from now on: say so where reclaim
+    /// finds the page (`folio->mapping` and `folio->index`). Under the lock of the file.
+    pub fn place(&self, page: &ShmemPage, index: u64) {
+        if let Some(phys) = page.in_memory() {
+            let row = self.listed.load(Ordering::Relaxed) as u64;
+            crate::lru::set_file_key(phys, [row, index, 0]);
         }
     }
 }
@@ -502,6 +510,16 @@ impl Files {
         let gone = core::mem::replace(&mut self.rows[row], Row::Free(self.free));
         self.free = row + 1;
         gone
+    }
+}
+
+/// The file whose [`ShmemInfo::place`] gave a page `key`.
+fn file_of(key: FileKey) -> Option<TcbArc<dyn ShmemFile>> {
+    let row = usize::try_from(key[0]).ok()?.checked_sub(1)?;
+    let files = FILES.lock();
+    match files.rows.get(row)? {
+        Row::File(file) => file.upgrade(),
+        Row::Free(_) => None,
     }
 }
 
@@ -634,6 +652,7 @@ fn take(file: &dyn ShmemFile, index: u64, entry: SwapPte, page: CachedPage) {
         match at.accept(cached, file.info().stays()) {
             Ok(()) => {
                 taken = true;
+                file.info().place(at, index);
                 file.info().swapped.fetch_sub(1, Ordering::Relaxed);
             }
             Err(cached) => page = Some(cached),
@@ -756,9 +775,6 @@ pub fn unuse(swap_type: u8, at: &mut UnuseAt) -> Result<bool, SwapError> {
 /// Pages looked at under one hold of the lock of a file.
 const LOOK: usize = 256;
 
-/// Where the next pass goes on: a row of [`FILES`], and an index.
-static CLOCK: IrqSafeSpinLock<(usize, u64)> = IrqSafeSpinLock::new((0, 0));
-
 /// Whether pages of shared memory go when memory is short.
 ///
 /// A kernel with tests in it has no kswapd, and tests put swap areas in and take them away
@@ -781,73 +797,38 @@ pub fn __test_with_reclaim<R>(body: impl FnOnce() -> R) -> R {
     result
 }
 
-/// How many of `pages` pages of anonymous memory that a pass is to free are to be shared
-/// memory: as many as that has of all of it.
-pub(crate) fn share(pages: usize) -> usize {
-    if !takes_part() {
-        return 0;
-    }
-    let shmem = node_pages(None, NodeItem::Shmem)
-        .saturating_sub(node_pages(None, NodeItem::ShmemStays)) as usize;
-    let anon = node_pages(None, NodeItem::AnonPages) as usize;
-    if shmem == 0 {
-        return 0;
-    }
-    (pages.saturating_mul(shmem)).div_ceil(shmem.saturating_add(anon))
-}
-
-/// Write out up to the target of `ctx` of the pages of shared memory that it covers and that
-/// were not used lately, going round all files from where the last pass ended. Returns how
-/// many were freed.
+/// Write out `pages`, which reclaim took off its lists. Those that somebody holds, or that
+/// their file gave up meanwhile, stay. Returns how many were freed.
 ///
 /// For a context that may sleep, with no lock held.
-pub(crate) fn reclaim(ctx: &ReclaimCtx) -> usize {
-    if ctx.target_pages == 0
-        || ctx.flags.contains(ReclaimFlags::NO_SWAP)
-        || !takes_part()
-        || !crate::swap::has_free_slots()
-    {
+pub(crate) fn write_out_pages(pages: &[Isolated]) -> usize {
+    if !takes_part() || !crate::swap::has_free_slots() {
         return 0;
     }
-    let most = if ctx.flags.contains(ReclaimFlags::LAST_TRY) {
-        usize::MAX
-    } else if ctx.flags.contains(ReclaimFlags::DIRECT) {
-        LOOK * 32
-    } else {
-        LOOK * 512
-    };
-    let mut pass = WriteOut::new(ctx);
-    let start = *CLOCK.lock();
-    let mut at = start;
-    let mut wrapped = false;
+    let mut pass = WriteOut::new(&PASS);
     let mut freed = 0;
-    while freed < ctx.target_pages && pass.looked < most {
-        let Some((row, file)) = next_file(at.0) else {
-            if wrapped {
-                break;
-            }
-            wrapped = true;
-            at = (0, 0);
+    let mut order: Vec<&Isolated> = pages.iter().collect();
+    order.sort_unstable_by_key(|page| page.key);
+    for of_file in order.chunk_by(|a, b| a.key[0] == b.key[0]) {
+        let Some(file) = file_of(of_file[0].key).filter(|file| !file.info().stays()) else {
             continue;
         };
-        if row != at.0 {
-            at = (row, 0);
-        }
-        if wrapped && at >= start {
-            break;
-        }
-        let next = if file.info().stays() {
-            None
-        } else {
-            let (gone, next) = pass.write_out_of(&*file, at.1, ctx.target_pages - freed);
-            freed += gone;
-            next
-        };
-        at = next.map_or((row + 1, 0), |index| (row, index));
+        let found = (of_file.iter())
+            .map(|page| (page.key[1], page.phys, false))
+            .collect();
+        freed += pass.write_out_found(&*file, found);
     }
-    *CLOCK.lock() = at;
     freed
 }
+
+/// Takes pages used lately or not, and counts nothing: who took them off their lists does.
+const PASS: ReclaimCtx = ReclaimCtx {
+    node: None,
+    zone: crate::buddy::Zone::Normal,
+    memcg: 0,
+    target_pages: usize::MAX,
+    flags: ReclaimFlags::LAST_TRY,
+};
 
 /// `shmem_writeout` for the pages of `file`, up to `wanted` of them, used lately or not, for
 /// somebody who knows that they are not needed soon. Returns how many were freed.
@@ -875,10 +856,8 @@ struct WriteOut {
     tally: ReclaimTally,
     /// Pages that programs have mapped stay.
     no_unmap: bool,
-    /// The address spaces met so far, by page-table root, each kept from exiting. `None` is
-    /// one that is gone or about to be.
-    spaces: BTreeMap<u64, Option<LateUser>>,
-    looked: usize,
+    /// The address spaces met so far, each kept from exiting.
+    spaces: Spaces,
 }
 
 impl WriteOut {
@@ -894,8 +873,7 @@ impl WriteOut {
             scope: SwapScope::new(ctx.memcg as u32),
             tally: ReclaimTally::new(ctx, false),
             no_unmap: ctx.flags.contains(ReclaimFlags::NO_UNMAP),
-            spaces: BTreeMap::new(),
-            looked: 0,
+            spaces: Spaces::default(),
         }
     }
 
@@ -923,8 +901,22 @@ impl WriteOut {
             }
             true
         });
-        self.looked += looked;
-        found.retain(|&(index, phys, _)| self.isolate(file, index, phys));
+        (self.write_out_found(file, found), next)
+    }
+
+    /// Write out the pages `found` of `file`, by index, with whether each is known to hold what
+    /// nobody has written to. Returns how many were freed.
+    fn write_out_found(
+        &mut self,
+        file: &dyn ShmemFile,
+        mut found: Vec<(u64, PhysAddr, bool)>,
+    ) -> usize {
+        found.retain_mut(|(index, phys, clean)| {
+            let mut now = *clean;
+            let isolated = self.isolate(file, *index, *phys, &mut now);
+            *clean = now;
+            isolated
+        });
         // What nobody has written to needs no slot.
         let frames: Vec<PhysAddr> = (found.iter())
             .filter(|(_, _, clean)| !clean)
@@ -940,18 +932,27 @@ impl WriteOut {
             };
             freed += usize::from(self.finish(file, index, phys, to));
         }
-        (freed, next)
+        freed
     }
 
     /// Mark the page at `index`, which lies in `phys`, and unmap it, so that nobody can reach
-    /// it but through the file. `false`, and it stays, if somebody used it lately, holds it, or
-    /// has it locked.
-    fn isolate(&mut self, file: &dyn ShmemFile, index: u64, phys: PhysAddr) -> bool {
+    /// it but through the file. `clean` is whether nobody has written to it. `false`, and it
+    /// stays, if somebody used it lately, holds it, or has it locked.
+    fn isolate(
+        &mut self,
+        file: &dyn ShmemFile,
+        index: u64,
+        phys: PhysAddr,
+        clean: &mut bool,
+    ) -> bool {
         if cow::is_pinned(phys) || !self.scope.takes(phys) || file.refuses(index) {
             return false;
         }
         let mut begun = false;
-        file.with_page(index, &mut |page| begun = page.begin_writeout(phys));
+        file.with_page(index, &mut |page| {
+            *clean = page.is_clean();
+            begun = page.begin_writeout(phys);
+        });
         if !begun {
             return false;
         }
@@ -967,41 +968,34 @@ impl WriteOut {
     fn unmap(&mut self, phys: PhysAddr) -> bool {
         let mut owners: Vec<Owner> = Vec::new();
         crate::rmap::for_each_owner(phys, |owner| owners.push(owner));
-        self.looked += owners.len();
         if self.no_unmap && !owners.is_empty() {
             return false;
         }
         self.tally.scanned(phys, 1);
-        let Some(used) = self.used(&owners) else {
+        let Some(used) = self.used(&owners, phys) else {
             return false;
         };
-        self.scan.takes(phys, Some(used)) && self.unmap_from(&owners, phys)
+        self.scan.takes(Some(used)) && self.unmap_from(&owners, phys)
     }
 
     /// Whether one of `owners` has used its page since this was last asked. `None` if one of
     /// them is about to exit.
-    fn used(&mut self, owners: &[Owner]) -> Option<bool> {
+    fn used(&mut self, owners: &[Owner], phys: PhysAddr) -> Option<bool> {
         let mut used = false;
         for owner in owners {
             // Each is asked, so that all of them start anew.
-            used |= self.space(owner.root)?.shmem_page_used(owner.va);
+            let space = self.spaces.get(owner.root)?;
+            used |= space.page_use(owner.va, phys, true).used;
         }
         Some(used)
     }
 
     fn unmap_from(&mut self, owners: &[Owner], phys: PhysAddr) -> bool {
         owners.iter().all(|owner| {
-            self.space(owner.root)
+            self.spaces
+                .get(owner.root)
                 .is_some_and(|space| space.unmap_shmem_page(owner.va, phys))
         })
-    }
-
-    /// The address space with the page tables at `root`, kept from exiting for the pass.
-    fn space(&mut self, root: PhysAddr) -> Option<&crate::AddressSpace> {
-        let space = self.spaces.entry(root.as_u64()).or_insert_with(|| {
-            crate::migrate::resolve_address_space(root).and_then(|space| LateUser::of(&space))
-        });
-        space.as_deref()
     }
 
     /// The end of what [`Self::isolate`] began. Whether the page was freed.

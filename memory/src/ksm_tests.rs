@@ -29,16 +29,9 @@ pub(crate) fn check(ok: bool, why: &'static str) -> Check {
     ok.then_some(()).ok_or(TestResult::Fail(why))
 }
 
-#[cfg(target_arch = "x86_64")]
 fn mapped(aspace: &AddressSpace, va: u64) -> Option<PhysAddr> {
     // SAFETY: the test owns this live root; translate only reads it.
-    unsafe { crate::x86_64::paging::translate(aspace.root, VirtAddr::new(va)) }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn mapped(aspace: &AddressSpace, va: u64) -> Option<PhysAddr> {
-    // SAFETY: as above.
-    unsafe { crate::aarch64::paging::translate(aspace.root, VirtAddr::new(va)) }
+    unsafe { crate::paging::translate(aspace.root, VirtAddr::new(va)) }
 }
 
 fn fill(p: PhysAddr, byte: u8) {
