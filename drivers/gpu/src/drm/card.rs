@@ -970,6 +970,16 @@ impl DrmEventQueue {
         (0, false)
     }
 
+    /// Ensure an accepted commit cannot fail growing the completion
+    /// queue. Include reservations still owned by async display workers.
+    pub(crate) fn prepare_flip_events(&mut self, count: usize) -> Result<(), DrmEventQueueFull> {
+        self.ensure_flip_event_space(count)?;
+        let charged = (Self::EVENT_SPACE_BYTES - self.event_space) / Self::FLIP_EVENT_BYTES;
+        self.events
+            .try_reserve(charged.saturating_sub(self.events.len()) + count)
+            .map_err(|_| DrmEventQueueFull)
+    }
+
     pub(crate) fn ensure_flip_event_space(
         &self,
         event_count: usize,
@@ -1067,16 +1077,7 @@ impl FlipEventReservation {
             if events.closed {
                 return Err(DrmEventQueueFull);
             }
-            events.ensure_flip_event_space(1)?;
-            // Reserve storage for every charged event, including reservations
-            // not yet published by the asynchronous display worker.
-            let charged = (DrmEventQueue::EVENT_SPACE_BYTES - events.event_space)
-                / DrmEventQueue::FLIP_EVENT_BYTES
-                + 1;
-            events
-                .events
-                .try_reserve(charged)
-                .map_err(|_| DrmEventQueueFull)?;
+            events.prepare_flip_events(1)?;
             events.event_space -= DrmEventQueue::FLIP_EVENT_BYTES;
         }
         Ok(Self {
@@ -3692,15 +3693,25 @@ impl Card {
     /// dumb backings to buddy-free.
     pub fn collect_closed_fbs(&mut self) -> Vec<(u64, u8)> {
         let mut freed = Vec::new();
-        for id in core::mem::take(&mut self.closed_fbs) {
+        self.reap_closed_fbs(|phys, order| freed.push((phys, order)));
+        freed
+    }
+
+    /// Keep the list's storage and hand backing pages directly to the
+    /// caller. Reaping an old scanout cannot depend on a new allocation.
+    pub(crate) fn reap_closed_fbs(&mut self, mut free: impl FnMut(u64, u8)) {
+        let mut i = 0;
+        while i < self.closed_fbs.len() {
+            let id = self.closed_fbs[i];
             if self.fb_shown(id) {
-                self.closed_fbs.push(id);
-            } else {
-                // One that a closing open's modeset removed is gone already.
-                freed.extend(self.rmfb(id).ok().flatten());
+                i += 1;
+                continue;
+            }
+            self.closed_fbs.swap_remove(i);
+            if let Ok(Some((phys, order))) = self.rmfb(id) {
+                free(phys, order);
             }
         }
-        freed
     }
 
     /// drm_client_modeset_commit for the console (lastclose with no master):

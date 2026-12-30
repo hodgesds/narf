@@ -889,17 +889,27 @@ impl SyncObjCore {
         point: u64,
         available: bool,
         deadline: u64,
-    ) -> FsFuture<'static, bool> {
+    ) -> Option<FsFuture<'static, bool>> {
         static NEXT_ARM: AtomicU64 = AtomicU64::new(1);
-        let (payload, cell) = {
-            let mut slot = self.payload.lock();
-            let cell = slot
-                .change
-                .get_or_insert_with(|| Arc::new(Readiness::new(0)))
-                .clone();
-            (slot.fence.clone(), cell)
+        let cached = {
+            let slot = self.payload.lock();
+            slot.change
+                .as_ref()
+                .map(|cell| (slot.fence.clone(), cell.clone()))
         };
-        Box::pin(async move {
+        let (payload, cell) = match cached {
+            Some(pair) => pair,
+            None => {
+                // Sample the payload again when installing the cell. A
+                // concurrent attach may have replaced it while unlocked.
+                let fresh =
+                    narf_lib::sync::with_shared_alloc(|| Arc::try_new(Readiness::new(0))).ok()?;
+                let mut slot = self.payload.lock();
+                let cell = slot.change.get_or_insert_with(|| fresh.clone()).clone();
+                (slot.fence.clone(), cell)
+            }
+        };
+        let hint = Box::try_new(async move {
             let mut hardware = match find_seqno(payload, point) {
                 Ok(None) => return Ok(true),
                 Ok(Some(fence)) if available || fence.is_signalled() => return Ok(true),
@@ -921,6 +931,8 @@ impl SyncObjCore {
             })
             .await
         })
+        .ok()?;
+        Some(Box::into_pin(hint))
     }
 
     /// Whether the payload (every point) is signalled; no payload is not.

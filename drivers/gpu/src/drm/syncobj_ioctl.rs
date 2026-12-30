@@ -522,7 +522,7 @@ fn wait_array_hint(
 ) -> Option<FsFuture<'static, bool>> {
     let available = flags & so::SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0;
     if let [obj] = objs {
-        return Some(obj.wait_hint(points[0], available, deadline));
+        return obj.wait_hint(points[0], available, deadline);
     }
     let all = flags & so::SYNCOBJ_WAIT_FLAGS_WAIT_ALL != 0;
     let mut hints = Vec::new();
@@ -536,22 +536,31 @@ fn wait_array_hint(
             flags,
         ) {
             WaitPoll::Ready(_) if all => continue,
-            WaitPoll::Pending if all => return Some(obj.wait_hint(*point, available, deadline)),
-            WaitPoll::Pending => hints.push(obj.wait_hint(*point, available, deadline)),
-            _ => return Some(Box::pin(core::future::ready(Ok(true)))),
+            WaitPoll::Pending if all => return obj.wait_hint(*point, available, deadline),
+            WaitPoll::Pending => hints.push(obj.wait_hint(*point, available, deadline)?),
+            _ => {
+                return Some(Box::into_pin(
+                    Box::try_new(core::future::ready(Ok(true))).ok()?,
+                ))
+            }
         }
     }
     if hints.is_empty() {
-        return Some(Box::pin(core::future::ready(Ok(true))));
+        return Some(Box::into_pin(
+            Box::try_new(core::future::ready(Ok(true))).ok()?,
+        ));
     }
-    Some(Box::pin(core::future::poll_fn(move |cx| {
-        for h in &mut hints {
-            if let core::task::Poll::Ready(result) = h.as_mut().poll(cx) {
-                return core::task::Poll::Ready(result);
+    Some(Box::into_pin(
+        Box::try_new(core::future::poll_fn(move |cx| {
+            for h in &mut hints {
+                if let core::task::Poll::Ready(result) = h.as_mut().poll(cx) {
+                    return core::task::Poll::Ready(result);
+                }
             }
-        }
-        core::task::Poll::Pending
-    })))
+            core::task::Poll::Pending
+        }))
+        .ok()?,
+    ))
 }
 
 /// Keep the bounded retry for uninstrumented fences and descriptor teardown.

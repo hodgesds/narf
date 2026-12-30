@@ -788,7 +788,7 @@ pub fn check(
     mode_of: impl Fn(u32) -> Option<crate::Mode>,
 ) -> Result<Vec<DisplayPlanes>, FsError> {
     let mut out = Vec::new();
-    check_into(card, state, mode_of, &mut out)?;
+    check_into(card, state, mode_of, &mut out, Vec::new(), Vec::new())?;
     Ok(out)
 }
 
@@ -798,6 +798,8 @@ pub(crate) fn check_into(
     state: &AtomicState,
     mode_of: impl Fn(u32) -> Option<crate::Mode>,
     out: &mut Vec<DisplayPlanes>,
+    mut crtcs: Vec<u32>,
+    mut cursor_crtcs: Vec<u32>,
 ) -> Result<(), FsError> {
     out.clear();
     // Cursor planes alone: drm_atomic_plane_check and the cursor checks;
@@ -817,9 +819,13 @@ pub(crate) fn check_into(
         }
         return Ok(());
     }
-    let mut crtcs: Vec<u32> = state.crtcs.iter().map(|c| c.id).collect();
-    // The CRTCs only a cursor plane brings in.
-    let mut cursor_crtcs: Vec<u32> = Vec::new();
+    // One old and one new CRTC per plane, plus explicit CRTC state.
+    // Atomic ioctl callers supply both scratch buffers before locking.
+    crtcs
+        .try_reserve_exact(state.crtcs.len() + 2 * state.planes.len())
+        .and_then(|()| cursor_crtcs.try_reserve_exact(2 * state.planes.len()))
+        .map_err(|_| FsError::OutOfMemory)?;
+    crtcs.extend(state.crtcs.iter().map(|c| c.id));
     for p in &state.planes {
         let Some(native) = card.native_plane(p.id) else {
             continue;
@@ -914,11 +920,21 @@ pub(crate) fn checked_display(
         .find(|p| p.primary_of == Some(crtc_id))
         .map(|p| p.id);
     let primary = primary_id.and_then(|id| final_state(card, state, id));
-    let overlays: Vec<PlaneState> = overlay_ids(card)
-        .into_iter()
-        .filter_map(|id| final_state(card, state, id))
+    let mut storage: [PlaneState; MAX_OVERLAYS] = core::array::from_fn(|_| PlaneState::default());
+    let mut len = 0;
+    for plane in card
+        .native_planes
+        .iter()
+        .filter(|p| p.is_overlay())
+        .filter_map(|n| final_state(card, state, n.id))
         .filter(|p| p.crtc_id == Some(crtc_id) && p.fb_id.is_some())
-        .collect();
+    {
+        *storage
+            .get_mut(len)
+            .ok_or_else(|| refused("too many overlay planes"))? = plane;
+        len += 1;
+    }
+    let overlays = &storage[..len];
     let primary = primary.filter(|p| p.fb_id.is_some());
     // dm_crtc_helper_atomic_check: an enabled CRTC needs its primary.
     let Some(primary) = primary else {
@@ -927,16 +943,10 @@ pub(crate) fn checked_display(
         ));
     };
     let mode = mode.ok_or_else(|| refused("enabled CRTC has no mode after the commit"))?;
-    for p in core::iter::once(&primary).chain(&overlays) {
+    for p in core::iter::once(&primary).chain(overlays) {
         check_plane(p, (mode.width, mode.height))?;
     }
-    display_planes(
-        card,
-        crtc_id,
-        &primary,
-        &overlays,
-        (mode.width, mode.height),
-    )
+    display_planes(card, crtc_id, &primary, overlays, (mode.width, mode.height))
 }
 
 /// A cursor plane's framebuffer as dm_check_cursor_fb reads it: its size,
@@ -1064,30 +1074,33 @@ pub struct CursorChange {
 /// before `commit`). A cursor neither shown before nor after changes
 /// nothing (handle_cursor_update returns early).
 pub fn cursor_changes(card: &Card, state: &AtomicState) -> Vec<CursorChange> {
-    state
-        .planes
-        .iter()
-        .filter_map(|p| {
-            let native = card.native_plane(p.id).filter(|n| n.is_cursor())?;
-            if p.fb_id.is_none() && native.fb_id.is_none() {
-                return None;
-            }
-            let crtc_id = if p.fb_id.is_some() {
-                p.crtc_id
-            } else {
-                native.crtc_id
-            }?;
-            Some(CursorChange {
-                plane: p.id,
-                crtc_id,
-                fb_id: p.fb_id,
-                position: (p.crtc_x, p.crtc_y),
-                released_fb: native
-                    .fb_id
-                    .filter(|&f| native.internal_fb && p.fb_id != Some(f)),
-            })
+    changed_cursors(card, state).collect()
+}
+
+pub(crate) fn changed_cursors<'a>(
+    card: &'a Card,
+    state: &'a AtomicState,
+) -> impl Iterator<Item = CursorChange> + 'a {
+    state.planes.iter().filter_map(move |p| {
+        let native = card.native_plane(p.id).filter(|n| n.is_cursor())?;
+        if p.fb_id.is_none() && native.fb_id.is_none() {
+            return None;
+        }
+        let crtc_id = if p.fb_id.is_some() {
+            p.crtc_id
+        } else {
+            native.crtc_id
+        }?;
+        Some(CursorChange {
+            plane: p.id,
+            crtc_id,
+            fb_id: p.fb_id,
+            position: (p.crtc_x, p.crtc_y),
+            released_fb: native
+                .fb_id
+                .filter(|&f| native.internal_fb && p.fb_id != Some(f)),
         })
-        .collect()
+    })
 }
 
 /// A cursor framebuffer's premultiplied ARGB8888 pixels, row by row, read
@@ -1216,8 +1229,14 @@ fn display_planes(
     };
     let zpos = |p: &PlaneState| p.props.map_or(0, |r| r.zpos);
     // Normalized order: by zpos, then plane id.
-    let mut order: Vec<&PlaneState> = core::iter::once(primary).chain(overlays).collect();
-    order.sort_by_key(|p| (zpos(p), p.id));
+    let mut planes = [primary; MAX_OVERLAYS + 1];
+    let order = planes
+        .get_mut(..=overlays.len())
+        .ok_or_else(|| refused("too many overlay planes"))?;
+    for (dst, plane) in order[1..].iter_mut().zip(overlays) {
+        *dst = plane;
+    }
+    order.sort_unstable_by_key(|p| (zpos(p), p.id));
     let primary_at = order
         .iter()
         .position(|p| p.id == primary.id)
@@ -1315,8 +1334,6 @@ fn display_planes(
 /// framebuffer (an overlay's; a primary's is its CRTC's), rectangles and
 /// properties.
 pub fn commit(card: &mut Card, state: &AtomicState) {
-    // The CRTCs whose primary this commit switches off.
-    let mut off: Vec<u32> = Vec::new();
     for p in &state.planes {
         let Some(native) = card.native_planes.iter_mut().find(|n| n.id == p.id) else {
             continue;
@@ -1342,18 +1359,13 @@ pub fn commit(card: &mut Card, state: &AtomicState) {
                 native.fb_id = None;
                 native.src = (0, 0, 0, 0);
                 native.dst = (0, 0, 0, 0);
-                off.push(crtc);
+                if let Some(c) = card.crtcs.iter_mut().find(|c| c.id == crtc) {
+                    c.primary_fb = None;
+                }
             }
         }
         if let Some(props) = p.props {
             native.props = props;
-        }
-    }
-    // The primary's framebuffer is its CRTC's `primary_fb`
-    // (`plane_state`): a primary switched off shows none.
-    for crtc in off {
-        if let Ok(c) = card.crtc_mut(crtc) {
-            c.primary_fb = None;
         }
     }
 }
