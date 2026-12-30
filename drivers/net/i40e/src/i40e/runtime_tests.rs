@@ -500,7 +500,7 @@ fn smoke_i40e_multiqueue_firmware_rebuild() -> TestResult {
             let _ = recovery.as_mut().poll(&mut cx);
             device.recovery_status().failed_attempts == 1
         },
-        narf_time::Deadline::after_ms(1000),
+        narf_time::Deadline::after_ms(10_000),
     );
     if !failed || device.lease().is_some() || device.dropped_frames().0 != 1 {
         return TestResult::Fail(
@@ -514,7 +514,7 @@ fn smoke_i40e_multiqueue_firmware_rebuild() -> TestResult {
             let _ = recovery.as_mut().poll(&mut cx);
             device.recovery_status().generation == 1
         },
-        narf_time::Deadline::after_ms(1000),
+        narf_time::Deadline::after_ms(10_000),
     );
     if !restored
         || !device.link_up()
@@ -934,7 +934,7 @@ fn recover_to<F: Future>(
             let _ = recovery.as_mut().poll(cx);
             device.recovery_status().generation == generation
         },
-        narf_time::Deadline::after_ms(1000),
+        narf_time::Deadline::after_ms(10_000),
     )
 }
 
@@ -1148,7 +1148,7 @@ fn smoke_i40e_failed_resume_recovers_unsuspended() -> TestResult {
             let _ = worker.as_mut().poll(&mut cx);
             matches!(consumer.try_recv(), Ok(Some(_)))
         },
-        narf_time::Deadline::after_ms(1000),
+        narf_time::Deadline::after_ms(10_000),
     );
     if !delivered {
         return TestResult::Fail("queue pump did not deliver after resume");

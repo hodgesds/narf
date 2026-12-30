@@ -1285,8 +1285,9 @@ mod tests {
             Ok(Some(peripheral.regs.get(&addr).copied().unwrap_or(0)))
         }
         fn bus_reset(&self) -> Result<(), SdwError> {
-            let mut assigned = self.assigned.lock();
+            // In the order of the enumeration.
             let mut pending = self.pending.lock();
+            let mut assigned = self.assigned.lock();
             for (_, peripheral) in assigned.iter() {
                 pending.push(ModelPeripheral::new(peripheral.id));
             }

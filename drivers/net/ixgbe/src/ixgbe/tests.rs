@@ -7362,6 +7362,8 @@ fn smoke_ixgbe_vfs_come_back_after_a_sleep() -> TestResult {
     if !start_vf0() || read(vmdq::vfre(0)) & 1 == 0 {
         return TestResult::Fail("VF 0 did not start");
     }
+    let vt_mode = || (read(vmdq::REG_VT_CTL), read(vmdq::REG_MTQC));
+    let before = vt_mode();
     // As above: no EEPROM answers.
     write(super::link::REG_FWSM, super::link::FWSM_FW_MODE_PT);
     if device.suspend(None).is_err() {
@@ -7386,7 +7388,8 @@ fn smoke_ixgbe_vfs_come_back_after_a_sleep() -> TestResult {
     if device.resume().is_err() {
         return TestResult::Fail("resume with VFs");
     }
-    if read(vmdq::REG_VT_CTL) & vmdq::VT_CTL_VT_ENABLE == 0
+    if before == (0, 0)
+        || vt_mode() != before
         || read(vmdq::vmolr(0)) & vmdq::VMOLR_AUPE == 0
         || read(vmdq::vmolr(1)) & vmdq::VMOLR_AUPE == 0
     {

@@ -996,7 +996,8 @@ fn smoke_asix_suspend() -> TestResult {
     });
     kt_assert!(wait(|| STEP.load(Ordering::Acquire) == 2));
     kt_assert!(wait(|| r.port.link_up()));
-    kt_assert_eq!(r.a.with(|s| s.rx_ctl), 0x0088);
+    // With or without the groups that the network stack has joined.
+    kt_assert_eq!(r.a.with(|s| s.rx_ctl) & !hw::rx_ctl::AM, 0x0088);
     kt_assert!(wait(|| r.stats().rx_packets == before + 1));
     TestResult::Pass
 }
