@@ -586,12 +586,15 @@ impl AdminHandle {
     /// [`AdminError::DeviceError`] with its errno (`fib_table_insert`). Only
     /// with `any_iface`, which is for CAP_NET_ADMIN over the namespace, does
     /// NLM_F_REPLACE take away a route out of another interface.
+    ///
+    /// Returns the message for the listeners (`rtmsg_fib`), which is the caller's to
+    /// send. There is none if the very same route is there already.
     pub fn add_ipv4_route(
         &self,
         route: AdminIpv4Route,
         nlflags: u16,
         any_iface: bool,
-    ) -> Result<(), AdminError> {
+    ) -> Result<Option<crate::netlink_route::RouteEvent>, AdminError> {
         self.check_live()?;
         if route.prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
@@ -602,20 +605,25 @@ impl AdminHandle {
             linkdown: iface.no_carrier(),
             ..route.out_of(iface.net_ns_id, self.iface_name.clone())
         };
-        crate::route::table_insert(alias, nlflags, any_iface).map_err(AdminError::DeviceError)?;
+        let event = crate::netlink_route::insert_ipv4_route(alias, nlflags, any_iface)
+            .map_err(AdminError::DeviceError)?;
         crate::route::recheck_device(&iface);
-        Ok(())
+        Ok(event)
     }
 
     /// `fib_table_delete` on this interface: remove the first route that `key`
-    /// names. `Ok(false)` when there was none.
-    pub fn del_ipv4_route(&self, key: AdminIpv4RouteKey) -> Result<bool, AdminError> {
+    /// names. Returns the message for the listeners, which is the caller's to send, or
+    /// `None` when there was no such route.
+    pub fn del_ipv4_route(
+        &self,
+        key: AdminIpv4RouteKey,
+    ) -> Result<Option<crate::netlink_route::RouteEvent>, AdminError> {
         self.check_live()?;
         if key.prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
         let iface = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
-        Ok(crate::route::route_delete_matching_in(
+        let gone = crate::route::take_matching_in(
             iface.net_ns_id,
             key.prefix(),
             key.table,
@@ -624,7 +632,8 @@ impl AdminHandle {
                 single: true,
                 ..key.of_device(Some(&self.iface_name))
             },
-        ))
+        );
+        Ok(gone.map(|gone| crate::netlink_route::ipv4_route_deleted(&gone)))
     }
 
     /// Add a route as an RTM_NEWROUTE with the flags `nlflags` does

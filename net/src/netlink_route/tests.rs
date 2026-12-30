@@ -1235,7 +1235,8 @@ fn an_address_has_the_label_of_its_longest_prefix() -> narf_kernel_test::TestRes
         ("2001::1", 6),
         ("2001:10::1", 7),
         ("fec0::1", 11),
-        ("::", 1),
+        // `::` has no type of its own, and no more has the entry `::/96`.
+        ("::", 3),
     ];
     for (text, label) in labels {
         narf_kernel_test::kt_assert_eq!(label_of(NET, &address(text)), label);
@@ -2256,9 +2257,15 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
         let (_, notes) = super::link_event_tests::heard_all(|| {
             ask(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body)
         });
-        let [note] = notes.as_slice() else {
-            return Err("create: not one notification");
+        // NETDEV_CHANGEUPPER of the device below comes first (`rtnetlink_event`).
+        let [below, note] = notes.as_slice() else {
+            return Err("create: not a message of the device below and one of the new device");
         };
+        if parse_hdr(below).map(|h| h.msg_type) != Some(RTM_NEWLINK)
+            || index_of(below) != real_ifindex
+        {
+            return Err("create: the first message is not that of the device below");
+        }
         let name = find_rtattr(note, 16, IFLA_IFNAME)
             .and_then(|n| {
                 alloc::string::String::from_utf8(n.split(|b| *b == 0).next()?.to_vec()).ok()

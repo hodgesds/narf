@@ -16,9 +16,10 @@ use narf_lib::tcb_arena::TcbArc;
 
 use super::nexthop::{explained, RTNH_F_ONLINK};
 use super::{
-    build_newroute, build_route_v6, find_attr, multipath, next_hop, push_rtattr, Answers, Hop6,
-    MutationAuthority, Node6, Sender, AF_INET6, EINVAL, EPERM, ESRCH, NLMSG_HDRLEN, NLM_F_REPLACE,
-    RTATTR_MAX, RTA_GATEWAY, RTA_OIF, RTM_DELROUTE, RTM_NEWROUTE, RTN_BLACKHOLE,
+    build_newroute, build_route_v6, find_attr, ifindex_for_name_in, multipath, next_hop,
+    push_rtattr, Answers, Hop6, MutationAuthority, Node6, Sender, AF_INET6, EINVAL, EPERM, ESRCH,
+    NLMSG_HDRLEN, NLM_F_REPLACE, RTATTR_MAX, RTA_GATEWAY, RTA_OIF, RTM_DELROUTE, RTM_NEWROUTE,
+    RTN_BLACKHOLE,
 };
 use crate::ipv6::route::{Group, RouteKey, Share};
 use crate::nexthop::{self, Info, Nexthop, Shape, Users};
@@ -27,8 +28,7 @@ use crate::route::{refusal, FibAlias};
 
 const RTA_NH_ID: u16 = 30;
 
-/// A message for the listeners, and the mask of their group.
-type Event = (u32, Vec<u8>);
+type Event = super::RouteEvent;
 
 const NO_OBJECT: (i32, &str) = (EINVAL, "Nexthop id does not exist");
 
@@ -75,8 +75,8 @@ pub(super) fn named(
     Ok(id)
 }
 
-/// `fib_create_info` with RTA_NH_ID `id`: add `route` through that object. Returns the
-/// message for the listeners.
+/// `fib_create_info` with RTA_NH_ID `id`: add `route` through that object. Returns what
+/// [`insert4`] does.
 #[inline(never)]
 pub(super) fn add4(
     net_ns_id: u64,
@@ -84,7 +84,7 @@ pub(super) fn add4(
     id: u32,
     nlflags: u16,
     msg: &mut Option<&'static str>,
-) -> Result<Event, i32> {
+) -> Result<Option<Event>, i32> {
     // No object is deleted or replaced meanwhile.
     let _rtnl = crate::rtnl::rtnl_lock();
     let nh = crate::nexthop::for_route(net_ns_id, id);
@@ -98,8 +98,7 @@ pub(super) fn add4(
         nh: Some(nh.clone()),
         ..route.out_of(net_ns_id, String::new())
     };
-    let event = event4(&alias, RTM_NEWROUTE, 0);
-    crate::route::table_insert(alias, nlflags, true)?;
+    let event = insert4(alias, nlflags, true)?;
     // Its device went down meanwhile, and nobody saw this route.
     if nh.is_dead() {
         crate::route::forget_objects(net_ns_id);
@@ -262,11 +261,31 @@ fn flags_of(info: &Info) -> u8 {
     }
 }
 
+/// `fib_table_insert`: add `alias` as a request with `nlflags` asks, which may take a route
+/// out of another device away with `any_iface`. Returns the message for the listeners, or
+/// `None` where the very same route is there already.
+pub(super) fn insert4(
+    alias: FibAlias,
+    nlflags: u16,
+    any_iface: bool,
+) -> Result<Option<Event>, i32> {
+    let (group, mut message) = event4(&alias, RTM_NEWROUTE, 0);
+    let flags = crate::route::fib_table_insert(alias, nlflags, any_iface)?;
+    Ok(flags.map(|flags| {
+        message[6..8].copy_from_slice(&flags.to_ne_bytes());
+        (group, message)
+    }))
+}
+
 /// `rtmsg_fib`: the message about the IPv4 route `alias` for the listeners.
 pub(super) fn event4(alias: &FibAlias, msg_type: u16, flags: u16) -> Event {
     /// `RTNLGRP_IPV4_ROUTE` as a legacy group mask.
     const IPV4_ROUTE_GROUP: u32 = 1 << (7 - 1);
-    let mut message = build_newroute(alias, 0, 0, 0);
+    // Several next hops, and an object, have their devices themselves.
+    let route = &alias.route;
+    let single = alias.hops.is_empty() && alias.nh.is_none() && !route.iface.is_empty();
+    let ifindex = single.then(|| ifindex_for_name_in(route.net_ns_id, &route.iface));
+    let mut message = build_newroute(alias, ifindex.flatten().unwrap_or(0), 0, 0);
     message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
     message[6..8].copy_from_slice(&flags.to_ne_bytes());
     (IPV4_ROUTE_GROUP, message)

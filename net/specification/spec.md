@@ -1148,8 +1148,8 @@ pub fn set_primary_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Resul
 pub fn del_ipv4(admin: &AdminHandle, addr: [u8; 4], prefix: u8) -> Result<(), AdminError>;
 pub fn add_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8, config: Ifa6Config) -> Result<(), AdminError>;
 pub fn del_ipv6(admin: &AdminHandle, addr: [u8; 16], prefix: u8) -> Result<(), AdminError>;
-pub fn add_ipv4_route(admin: &AdminHandle, route: AdminIpv4Route, nlflags: u16, any_iface: bool) -> Result<(), AdminError>;
-pub fn del_ipv4_route(admin: &AdminHandle, key: AdminIpv4RouteKey) -> Result<bool, AdminError>;
+pub fn add_ipv4_route(admin: &AdminHandle, route: AdminIpv4Route, nlflags: u16, any_iface: bool) -> Result<Option<RouteEvent>, AdminError>;
+pub fn del_ipv4_route(admin: &AdminHandle, key: AdminIpv4RouteKey) -> Result<Option<RouteEvent>, AdminError>;
 pub fn add_ipv6_route(admin: &AdminHandle, route: AdminIpv6Route, nlflags: u16, any_iface: bool) -> Result<(), AdminError>;
 pub fn del_ipv6_route(admin: &AdminHandle, key: AdminIpv6RouteKey, any_iface: bool) -> Result<bool, AdminError>;
 pub fn set_neighbor(admin: &AdminHandle, neighbor: Neighbor) -> Result<(), AdminError>;
@@ -1528,7 +1528,15 @@ table. The Linux syscall surface never accepts raw admin-handle bytes.
 Successful mutations emit kernel-originated sequence-zero notifications to
 the Linux rtnetlink multicast group for the changed object (link, neighbor,
 IPv4/IPv6 address, or IPv4/IPv6 route). Address and route notifications use
-the family-specific IPv4 or IPv6 group. Link notifications contain the
+the family-specific IPv4 or IPv6 group. That about an IPv4 route has what the
+table has of it, its next hops among it, and not the attributes of the request
+(`rtmsg_fib`): `add_ipv4_route` and `del_ipv4_route` return it as a
+`netlink_route::RouteEvent`, with the mask of its group, for the caller to send. The
+flags of the message are those of `fib_table_insert`: `NLM_F_CREATE`, with
+`NLM_F_EXCL` for the first route of a prefix, type of service and metric and with
+`NLM_F_APPEND` for one appended to others, or `NLM_F_REPLACE` for one that takes the
+place of another. A replacement by the very same route changes nothing and is
+not told. Link notifications contain the
 complete post-mutation interface snapshot (flags including `IFF_LOWER_UP`,
 operstate, carrier, address, MTU, queue metadata, and statistics), rather than
 echoing the caller's partial `RTM_SETLINK` request. Only sockets subscribed

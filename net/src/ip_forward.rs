@@ -986,11 +986,9 @@ pub fn ip6_forward_frame(
     Some(frame)
 }
 
-/// Originate an ICMPv6 error about a transit packet from a source
-/// address on the ingress interface (Linux reports from the
-/// ingress side for hop-limit, and the same source selection
-/// serves Packet Too Big here). No source address: silent, as
-/// Linux drops when it cannot pick one.
+/// Originate an ICMPv6 error about a transit packet, from the best source for packets
+/// to its sender by the device that it came in on (`icmp6_send`: `ipv6_dev_get_saddr`),
+/// which may be an address of another device. Without any address none is sent.
 pub(crate) fn ip6_forward_error(
     net_ns_id: u64,
     iface_in: &str,
@@ -998,9 +996,9 @@ pub(crate) fn ip6_forward_error(
     kind: crate::ipv6_stack::Icmp6ErrorKind,
     mark: u32,
 ) {
-    let mut dst = [0u8; 16];
-    dst.copy_from_slice(&packet[24..40]);
-    let Some(src) = crate::ipv6::addrs::pick_source_in(net_ns_id, iface_in, &dst) else {
+    let mut sender = [0u8; 16];
+    sender.copy_from_slice(&packet[8..24]);
+    let Some(src) = crate::ipv6::addrs::source_for(net_ns_id, iface_in, &sender) else {
         return;
     };
     let _ = crate::ipv6_stack::send_marked_error(net_ns_id, iface_in, src, kind, packet, mark);

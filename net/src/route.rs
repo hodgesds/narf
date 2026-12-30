@@ -681,7 +681,16 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
 /// (`ENOENT`). A caller that may not change `any_iface` takes no route out of
 /// another device away (`EPERM`). `ENOBUFS` when the memory cgroup of the task
 /// has no room for it.
-pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Result<(), i32> {
+///
+/// Returns the `nlmsg_flags` of the message about it: NLM_F_REPLACE, or NLM_F_CREATE with
+/// NLM_F_EXCL for the first of its entry and with NLM_F_APPEND where that was asked for.
+/// `None` where NLM_F_REPLACE finds that the first is the very same route: nothing
+/// changes, and nobody is told.
+pub(crate) fn fib_table_insert(
+    alias: FibAlias,
+    nlflags: u16,
+    any_iface: bool,
+) -> Result<Option<u16>, i32> {
     use crate::netlink_route::{NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
     use narf_lib::errno::{EEXIST, ENOBUFS, ENOENT, EPERM};
     let has = |flag: u16| nlflags & flag != 0;
@@ -701,7 +710,9 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
     });
     let first = equals.start;
     let mut place = first;
+    let mut told = NLM_F_CREATE | NLM_F_EXCL;
     if let Some(node) = node.filter(|_| !equals.is_empty()) {
+        told = NLM_F_CREATE;
         let held = table.items(node);
         if has(NLM_F_EXCL) {
             return Err(EEXIST as i32);
@@ -709,7 +720,7 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
         let twin = equals.clone().find(|at| held[*at].same_info(&alias));
         if has(NLM_F_REPLACE) {
             return match twin {
-                Some(at) if at == first => Ok(()),
+                Some(at) if at == first => Ok(None),
                 Some(_) => Err(EEXIST as i32),
                 None if !any_iface
                     && (held[first].route.iface != alias.route.iface
@@ -723,7 +734,7 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
                         nexthop::default_added(table, first);
                     }
                     fib.changed_at(net_ns_id, dst);
-                    Ok(())
+                    Ok(Some(NLM_F_REPLACE))
                 }
             };
         }
@@ -731,6 +742,7 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
             return Err(EEXIST as i32);
         }
         if has(NLM_F_APPEND) {
+            told |= NLM_F_APPEND;
             place = equals.end;
         }
     }
@@ -742,7 +754,13 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
         nexthop::default_added(table, place);
     }
     fib.changed_at(net_ns_id, dst);
-    Ok(())
+    Ok(Some(told))
+}
+
+/// [`fib_table_insert`] for who tells nobody.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Result<(), i32> {
+    fib_table_insert(alias, nlflags, any_iface).map(|_| ())
 }
 
 /// Delete the first route whose (dst, iface, table) matches.

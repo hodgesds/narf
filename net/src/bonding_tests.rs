@@ -1337,7 +1337,8 @@ kernel_test_in!("net/bonding", smoke_bond_workqueues_are_used_again);
 /// A bond stays in its network namespace and goes with it.
 fn smoke_bond_namespace() -> TestResult {
     const OTHER_NS: u64 = 0xb0d2;
-    result((|| {
+    crate::create_network_namespace(OTHER_NS);
+    let outcome = (|| {
         bonding::__reset_for_test();
         iface::unregister("bondn0");
         bonding::masters_store(OTHER_NS, b"+bondn0").map_err(|_| "create in a namespace")?;
@@ -1365,7 +1366,9 @@ fn smoke_bond_namespace() -> TestResult {
             return Err("the bond was not made in the namespace it is for");
         }
         Ok(())
-    })())
+    })();
+    crate::release_network_namespace(OTHER_NS);
+    result(outcome)
 }
 kernel_test_in!("net/bonding", smoke_bond_namespace);
 

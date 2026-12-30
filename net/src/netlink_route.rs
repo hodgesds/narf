@@ -4198,11 +4198,7 @@ fn apply_mutation(
                     let prefix = key.prefix();
                     let gone = crate::route::take_matching_in(net_ns_id, prefix, table, which)
                         .ok_or(ESRCH)?;
-                    if gone.hops.is_empty() && gone.nh.is_none() {
-                        done(&gone.route.iface);
-                    } else {
-                        events.push(via_nexthop::event4(&gone, RTM_DELROUTE, 0));
-                    }
+                    events.push(ipv4_route_deleted(&gone));
                     return Ok(());
                 }
                 let admin = match &named {
@@ -4213,14 +4209,9 @@ fn apply_mutation(
                         authority.for_iface(&dev.ok_or(ESRCH)?)?
                     }
                 };
-                return match admin.del_ipv4_route(key) {
-                    Ok(true) => {
-                        done(admin.iface_name());
-                        Ok(())
-                    }
-                    Ok(false) => Err(ESRCH),
-                    Err(error) => Err(admin_errno(error)),
-                };
+                let gone = admin.del_ipv4_route(key).map_err(admin_errno)?;
+                events.push(gone.ok_or(ESRCH)?);
+                return Ok(());
             }
             let metric = given_metric.unwrap_or(0);
             // Only a new route's scope is validated (`fib_create_info`:
@@ -4251,12 +4242,14 @@ fn apply_mutation(
             let refuses = next_hop::check_type4(&mut route, has_hops, msg)?;
             if nh_id != 0 {
                 let net_ns_id = authority.net_ns_id;
-                let event = via_nexthop::add4(net_ns_id, &route, nh_id, hdr.flags, msg)?;
-                events.push(event);
+                events.extend(via_nexthop::add4(net_ns_id, &route, nh_id, hdr.flags, msg)?);
                 return Ok(());
             }
             if let Some(raw) = several {
-                return multipath::add4(authority, &route, raw, oif, hdr.flags, msg);
+                events.extend(multipath::add4(
+                    authority, &route, raw, oif, hdr.flags, msg,
+                )?);
+                return Ok(());
             }
             if refuses {
                 if !authority.net_admin {
@@ -4264,16 +4257,17 @@ fn apply_mutation(
                 }
                 let none = alloc::string::String::new();
                 let alias = route.out_of(authority.net_ns_id, none);
-                return crate::route::table_insert(alias, hdr.flags, true);
+                events.extend(insert_ipv4_route(alias, hdr.flags, true)?);
+                return Ok(());
             }
             let dev =
                 next_hop::check4(authority.net_ns_id, table, scope, gateway, oif, onlink, msg)?;
             next_hop::check_source4(authority.net_ns_id, preferred_src, msg)?;
-            authority
+            let told = authority
                 .for_iface(&dev)?
                 .add_ipv4_route(route, hdr.flags, authority.net_admin)
                 .map_err(admin_errno)?;
-            done(&dev);
+            events.extend(told);
             Ok(())
         }
         RTM_NEWNEIGH | RTM_DELNEIGH if request.get(NLMSG_HDRLEN) == Some(&dump::AF_BRIDGE) => {
@@ -4522,9 +4516,9 @@ pub type RepliesAndNotifications = (Vec<Vec<u8>>, Vec<(u32, Vec<u8>)>);
 /// `(legacy group mask, message)` in request order. Of the link mutations only a
 /// move to another namespace has one here, that the device is gone. A new device, each
 /// change of one and its end go to the event sink when they are made, and with NLM_F_ECHO
-/// the messages about a new device and its end are among the replies. Address, route and neighbour
-/// notifications are the request's, as [`successful_mutation_notifications_in`]
-/// builds them.
+/// the messages about a new device and its end are among the replies. The notifications of
+/// neighbours and of IPv6 routes are the request's, as
+/// [`successful_mutation_notifications_in`] builds them.
 pub fn build_replies_and_notifications_in(
     net_ns_id: u64,
     datagram: &[u8],
@@ -4808,14 +4802,28 @@ fn multicast_link(net_ns_id: u64, name: &str, msg_type: u16, change: u32) {
     }
 }
 
+/// A message about a change of the routes for its listeners, and the legacy mask of their
+/// group.
+pub type RouteEvent = (u32, Vec<u8>);
+
 /// `rtmsg_fib` with RTM_DELROUTE for a route that the kernel took away itself.
 pub(crate) fn route_gone(net_ns_id: u64, alias: &crate::route::FibAlias) {
-    let ifindex = ifindex_for_name_in(net_ns_id, &alias.route.iface).unwrap_or(0);
-    let mut message = build_newroute(alias, ifindex, 0, 0);
-    clear_multipart(&mut message);
-    message[4..6].copy_from_slice(&RTM_DELROUTE.to_ne_bytes());
-    // `RTNLGRP_IPV4_ROUTE`.
-    multicast(net_ns_id, 1 << (7 - 1), &message);
+    let (group_mask, message) = ipv4_route_deleted(alias);
+    multicast(net_ns_id, group_mask, &message);
+}
+
+/// `rtmsg_fib` with RTM_DELROUTE.
+pub(crate) fn ipv4_route_deleted(alias: &crate::route::FibAlias) -> RouteEvent {
+    via_nexthop::event4(alias, RTM_DELROUTE, 0)
+}
+
+/// `fib_table_insert`: see [`via_nexthop::insert4`].
+pub(crate) fn insert_ipv4_route(
+    alias: crate::route::FibAlias,
+    nlflags: u16,
+    any_iface: bool,
+) -> Result<Option<RouteEvent>, i32> {
+    via_nexthop::insert4(alias, nlflags, any_iface)
 }
 
 /// `rtnl_notify` for a message of the kernel's own to namespace `net_ns_id`.
@@ -5097,8 +5105,8 @@ pub fn successful_mutation_notifications_in(
     out
 }
 
-/// [`request_notification`] for a route request that names no device: the route
-/// is or was out of `dev`, which `rtmsg_fib` and `rt6_fill_node` tell.
+/// [`request_notification`] for an IPv6 route request that names no device: the route
+/// is or was out of `dev`, which `rt6_fill_node` tells.
 fn route_notification(
     net_ns_id: u64,
     request: &[u8],
@@ -5130,10 +5138,8 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
         // [`crate::ipv6::addrs`] tells of an IPv6 address itself.
         RTM_NEWADDR | RTM_DELADDR if family == AF_INET6 => return None,
         RTM_NEWADDR | RTM_DELADDR => (hdr.msg_type, 1u32 << (5 - 1)),
-        RTM_NEWROUTE | RTM_DELROUTE => {
-            let group = if family == AF_INET6 { 11 } else { 7 };
-            (hdr.msg_type, 1u32 << (group - 1))
-        }
+        // The message about an IPv4 route is that of the change ([`via_nexthop::event4`]).
+        RTM_NEWROUTE | RTM_DELROUTE if family == AF_INET6 => (hdr.msg_type, 1u32 << (11 - 1)),
         _ => return None,
     };
     let mut message = if matches!(hdr.msg_type, RTM_NEWLINK | RTM_SETLINK) {

@@ -78,13 +78,16 @@ fn send(msg_type: u16, flags: u16, ifindex: u32, up: bool, attrs: &[(u16, &[u8])
     let _ = ask(msg_type, flags, ifindex, up, attrs);
 }
 
-/// [`send`], with the answers.
+/// [`send`], with the answers. A request about a device that is there names `IFF_UP` in
+/// `ifi_change` also where it clears it: without both words it says nothing of the flags
+/// (`do_setlink`).
 fn ask(msg_type: u16, flags: u16, ifindex: u32, up: bool, attrs: &[(u16, &[u8])]) -> Vec<Vec<u8>> {
     let mut body = alloc::vec![0u8; 4];
     body.extend_from_slice(&ifindex.to_ne_bytes());
     let up = if up { IFF_UP } else { 0 };
+    let change = if msg_type == RTM_SETLINK { IFF_UP } else { up };
     body.extend_from_slice(&up.to_ne_bytes());
-    body.extend_from_slice(&up.to_ne_bytes());
+    body.extend_from_slice(&change.to_ne_bytes());
     for (kind, payload) in attrs {
         push_rtattr(&mut body, *kind, payload);
     }
@@ -265,7 +268,9 @@ fn smoke_link_events_come_before_the_notifiers() -> TestResult {
     if at(&mut || send(RTM_SETLINK, 0, index, true, &[])) != up
         || at(&mut || send(RTM_SETLINK, 0, index, false, &[])) != down
     {
-        outcome = Err("the flags of a request: the notifiers are not after the message");
+        outcome = outcome.and(Err(
+            "the flags of a request: the notifiers are not after the message",
+        ));
     }
     let mut open = || {
         iface::set_link_state(DEV, true);
@@ -274,14 +279,18 @@ fn smoke_link_events_come_before_the_notifiers() -> TestResult {
         iface::set_link_state(DEV, false);
     };
     if at(&mut open) != up || at(&mut close) != down {
-        outcome = Err("dev_open and dev_close: the notifiers are not after the message");
+        outcome = outcome.and(Err(
+            "dev_open and dev_close: the notifiers are not after the message",
+        ));
     }
     open();
     let mut end = || {
         iface::unregister(DEV);
     };
     if at(&mut end) != down {
-        outcome = Err("the end of a device: the notifiers are not after the message");
+        outcome = outcome.and(Err(
+            "the end of a device: the notifiers are not after the message",
+        ));
     }
     let mut info = Vec::new();
     push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, b"dummy\0");
@@ -291,7 +300,7 @@ fn smoke_link_events_come_before_the_notifiers() -> TestResult {
     ];
     let mut create = || send(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, 0, true, &attrs);
     if at(&mut create) != up {
-        outcome = Err("a new device: the notifiers are not after the message");
+        outcome = outcome.and(Err("a new device: the notifiers are not after the message"));
     }
     let _ = nn::unregister_netdevice_notifier(&NOTE);
     send(

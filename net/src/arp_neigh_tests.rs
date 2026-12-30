@@ -486,6 +486,8 @@ fn link_messages_have_the_limits_of_the_device() -> TestResult {
             let raw = attr(message, 16, kind)?;
             Some(u32::from_ne_bytes(raw.try_into().ok()?))
         };
+        // Until now the driver of this device has not said that there is carrier.
+        iface::set_link_metadata(DEV, true, None, None);
         let before = message()?;
         for (kind, wanted) in [
             // IFLA_MIN_MTU, _MAX_MTU, _GSO_MAX_SEGS, _GSO_MAX_SIZE, _GRO_MAX_SIZE.

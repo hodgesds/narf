@@ -581,7 +581,14 @@ fn the_address_of_lo_can_be_taken_away() -> TestResult {
             let _ = iface::change_namespace_loopback(net, iface::LoopbackChange::Link(up));
         };
         let own: (u16, &[u8]) = (rt::IFA_ADDRESS, &addrs::LOOPBACK);
-        let heard = |messages: Vec<Vec<u8>>| kinds_with(&messages, own.1);
+        // The messages about the address. That of the link has numbers that may look like it.
+        let heard = |messages: Vec<Vec<u8>>| -> Vec<u16> {
+            let of_address = messages.iter().filter(|m| {
+                matches!(kind_of(m), rt::RTM_NEWADDR | rt::RTM_DELADDR)
+                    && attr(m, 8, rt::IFA_ADDRESS) == Some(own.1)
+            });
+            of_address.map(|m| kind_of(m)).collect()
+        };
         if heard(told(net, || link(true))) != [rt::RTM_NEWADDR] {
             return Err("nobody was told that lo has ::1");
         }

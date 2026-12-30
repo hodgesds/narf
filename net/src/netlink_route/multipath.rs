@@ -11,8 +11,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 
 use super::{
-    iface_name_for_index_in, next_hop, push_rtattr, rta_align, MutationAuthority, EINVAL, ENODEV,
-    EOPNOTSUPP, EPERM, ESRCH, MAX_CONFIGURED, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTA_GATEWAY,
+    iface_name_for_index_in, next_hop, push_rtattr, rta_align, via_nexthop, MutationAuthority,
+    RouteEvent, EINVAL, ENODEV, EOPNOTSUPP, EPERM, ESRCH, MAX_CONFIGURED, NLM_F_CREATE, NLM_F_EXCL,
+    NLM_F_REPLACE, RTA_GATEWAY,
 };
 use crate::route::{refusal, Gateway, Hop, HopMatch, Scope};
 
@@ -128,7 +129,7 @@ fn gateway_of(mut attrs: &[u8]) -> Result<Gateways<'_>, i32> {
 
 /// `fib_create_info` with RTA_MULTIPATH `raw`: add `route` with these next hops.
 /// `oif`, if given, has to be the device of the first, as the gateway of `route`
-/// has to be its gateway.
+/// has to be its gateway. Returns what [`via_nexthop::insert4`] does.
 #[inline(never)]
 pub(super) fn add4(
     authority: &MutationAuthority<'_>,
@@ -137,7 +138,7 @@ pub(super) fn add4(
     oif: Option<&str>,
     nlflags: u16,
     msg: &mut Option<&'static str>,
-) -> Result<(), i32> {
+) -> Result<Option<RouteEvent>, i32> {
     // Its routes lead out of more than one device.
     if !authority.net_admin {
         return Err(EPERM);
@@ -191,9 +192,9 @@ pub(super) fn add4(
         .filter_map(|hop| crate::iface::lookup_in(net_ns_id, &hop.iface))
         .collect();
     let alias = route.out_of(net_ns_id, String::new()).through(hops);
-    crate::route::table_insert(alias, nlflags, true)?;
+    let event = via_nexthop::insert4(alias, nlflags, true)?;
     devices.iter().for_each(crate::route::recheck_device);
-    Ok(())
+    Ok(event)
 }
 
 /// The next hops that an RTM_DELROUTE of an IPv4 route names in RTA_MULTIPATH
