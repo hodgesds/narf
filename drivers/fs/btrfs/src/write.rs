@@ -11533,9 +11533,11 @@ pub(crate) fn root_rw_grow<'a, B: BlockDevice + 'static>(
 pub async fn grow_add_chunk<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Result<(), FsError> {
     // Growth is its own transaction over the committed trees: every
     // operation out, one grower at a time.
-    if !vol.txn_closed() {
-        return vol.exclusive(Box::pin(grow_add_chunk(vol))).await;
-    }
+    vol.exclusive(Box::pin(grow_closed(vol))).await
+}
+
+/// [`grow_add_chunk`] once the transaction is closed.
+async fn grow_closed<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Result<(), FsError> {
     // The growth rewrites the free-space tree with the new group's range; a
     // filesystem without one (mixed groups written through the bump
     // allocator) cannot grow here, and its caller is out of space.
