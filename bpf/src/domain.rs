@@ -104,9 +104,9 @@ pub struct Confined {
 /// reads under MTE, and a plain construction when no backend is live.
 #[inline]
 pub fn enter() -> Confined {
-    // Record the scope before narrowing. `current_domain()` must be true for
-    // the whole guard, and BPF is a domain like any other: code that asks
-    // which domain it is running in should get BPF here, not FRAME.
+    // Record the scope before narrowing: the reported domain is BPF for the
+    // whole guard ([`is_open`]). `current_domain()`, which says whose memory an
+    // allocation is, is FRAME all the same, for the window opened below.
     let prev_domain = narf_scheduler::enter_domain_scope(narf_lib::id::DomainId::BPF.raw());
     let preempt = narf_scheduler::preempt_disable();
     let run = crate::perf::Run::begin();
@@ -189,6 +189,12 @@ pub fn enter() -> Confined {
             guard_cleanup,
         }
     }
+}
+
+/// Whether the caller runs inside the BPF domain on this CPU.
+#[must_use]
+pub fn is_open() -> bool {
+    narf_arch::current_routing().domain() == narf_lib::id::DomainId::BPF.raw()
 }
 
 /// Poll a sleepable BPF computation inside the BPF domain.
