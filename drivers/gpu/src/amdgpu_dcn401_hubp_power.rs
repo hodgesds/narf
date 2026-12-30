@@ -60,7 +60,7 @@ impl<I: Io> Engine<I> {
     pub(super) fn hubp_tree_stopped_mask(&mut self, staged: u8) -> Result<(), Error> {
         let l = self.layout;
         // A fused OTG's witnesses are (0, 0): never read.
-        for (at, mask) in l.idle.into_iter().filter(|&(_, mask)| mask != 0) {
+        for (at, mask) in l.idle().into_iter().filter(|&(_, mask)| mask != 0) {
             if !self.sibling_register(at) && self.read(at)? & mask != 0 {
                 return Err(Error::Busy);
             }

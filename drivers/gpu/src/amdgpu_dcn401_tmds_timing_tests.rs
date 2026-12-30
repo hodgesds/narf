@@ -183,7 +183,7 @@ fn dcn401_tmds_timing_rejects_live_frontends_foreign_links_and_transactions() ->
         assert_eq!(e.status.state, State::Ready);
     }
     let baseline = live(2, 0xf);
-    for (reg, mask) in baseline.layout.idle {
+    for (reg, mask) in baseline.layout.idle() {
         if (0..4).any(|p| {
             reg == dio(p, 0x20bb)
                 || reg == dio(p, 0x20bd)
