@@ -338,7 +338,8 @@ impl Families {
 /// owner that raced (COW-split / unmapped `src` first, or wrote to it as the only owner
 /// left) fails its
 /// repoint; its pre-counted `dst` reference is dropped and it keeps the frame it
-/// has. `src`'s refcount is then released once per
+/// has, which is a page of its own then ([`crate::frame::keep_page_that_moved`]).
+/// `src`'s refcount is then released once per
 /// moved owner, and the physical frame is freed by whichever caller drops its
 /// last reference (the atomic `dec_ref` 1→0 transition, so never double-freed).
 ///
@@ -496,6 +497,10 @@ fn migrate_frame_multi(
     crate::frame::transfer_frame_memcg(src, dst);
     if let Some(moving) = moving {
         moving.done();
+    }
+    // Beside those that moved, whose references are still there, somebody has `src`.
+    if moved != n && crate::frame::cow::count(src) as usize > moved {
+        crate::frame::keep_page_that_moved(src, dst);
     }
     crate::frame::free_frame(dst_frame);
 

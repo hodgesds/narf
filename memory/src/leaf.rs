@@ -420,6 +420,22 @@ pub unsafe fn lazyfree_cancel_4kb(root: PhysAddr, virt: VirtAddr) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether MADV_FREE gave up the page of the present 4 KiB leaf mapping `virt`, and nothing was
+/// written to it through this leaf since.
+///
+/// # Safety
+/// As [`with_leaf`].
+pub(crate) unsafe fn is_lazyfree_and_clean(root: PhysAddr, virt: VirtAddr) -> bool {
+    // SAFETY: forwarded.
+    unsafe {
+        with_leaf(root, virt, |leaf| {
+            let now = PageTableEntry::from_raw(leaf.load(Ordering::Acquire));
+            now.is_given_up() && !now.is_written()
+        })
+    }
+    .unwrap_or(false)
+}
+
 /// What [`lazyfree_take_clean_4kb_range`] does with a page that MADV_FREE gave up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LazyFree {

@@ -275,7 +275,8 @@ impl AddressSpace {
             crate::rmap::add(phys, self.root, va);
             self.mark_if_locked(perms, phys, va.as_u64());
         } else {
-            crate::lru::note_fork(phys, self.family_of_forks(), va.as_u64(), false);
+            let word = crate::frame::cow::frame_memcg_word(phys);
+            crate::lru::note_fork(phys, word, self.family_of_forks(), va.as_u64(), false);
         }
     }
 

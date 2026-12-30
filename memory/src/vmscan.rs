@@ -701,7 +701,7 @@ fn swap_out(
 /// it was written to since. Then it is a page like any other again.
 fn discard(spaces: &mut Spaces, phys: PhysAddr) -> Fate {
     let Some(owner) = crate::rmap::sole_owner(phys) else {
-        // Several have it since a fork, or nobody has it mapped any more.
+        // Several have it, so it was written to before a fork, or nobody has it mapped any more.
         take_back(phys);
         return Fate::Activate;
     };

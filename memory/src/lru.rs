@@ -1150,11 +1150,10 @@ pub fn set_file_key(phys: PhysAddr, key: FileKey) {
 /// may have it at the address of the first fork, which stays known beside that of the last.
 /// A page that `mremap` moves without a leaf and an owner counts as left at its new address.
 ///
-/// The caller has the page. Takes no lock and allocates nothing. Who frees the frame clears
-/// the note, also if the page has just moved to another one.
+/// The caller has the page, whose word is `word`. Takes no lock and allocates nothing. Who
+/// frees the frame clears the note, also if the page has just moved to another one.
 #[inline]
-pub(crate) fn note_fork(phys: PhysAddr, family: u64, va: u64, alone: bool) {
-    let word = cow::frame_memcg_word(phys);
+pub(crate) fn note_fork(phys: PhysAddr, word: u32, family: u64, va: u64, alone: bool) {
     if !matches!(split_frame_word(word), Some((_, PageKind::Anon))) {
         return;
     }
@@ -1167,6 +1166,13 @@ pub(crate) fn note_fork(phys: PhysAddr, family: u64, va: u64, alone: bool) {
     } else if va != first && va != last {
         links.key[2].store(va, Ordering::Relaxed);
     }
+}
+
+/// Whether a page with the word `word` is one that its program gave up with `MADV_FREE`
+/// (`!folio_test_swapbacked`). It may have been written to since.
+#[inline]
+pub(crate) fn is_given_up(word: u32) -> bool {
+    word & LAZYFREE != 0 && matches!(split_frame_word(word), Some((_, PageKind::Anon)))
 }
 
 /// What [`note_fork`] said of the page at `phys`: the family, and two addresses in it. A

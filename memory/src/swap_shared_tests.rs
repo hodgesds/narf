@@ -20,6 +20,7 @@ use crate::leaf::{__set_accessed_for_test, missing_tables};
 use crate::migrate::{migrate_shared_private_page, MigrateError};
 use crate::paging::{flags_at, translate};
 use crate::reclaim::{AnonScan, ReclaimCtx, ReclaimFlags};
+use crate::vmstat::{kind_of, PageKind};
 use crate::{PhysAddr, VirtAddr, ZramBackend};
 
 const PAGE: u64 = 0x1000;
@@ -550,6 +551,49 @@ fn smoke_migrate_page_that_moved_behind_prot_none() -> TestResult {
 kernel_test_in!(
     "memory/migrate",
     smoke_migrate_page_that_moved_behind_prot_none
+);
+
+/// Two share a page that moves, and one of them cannot be asked. It keeps the frame, which has
+/// a page of its own then: it is on a list and goes to swap from there.
+fn smoke_migrate_page_that_one_keeps_is_on_a_list() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3530_0000;
+    run(|| {
+        let parent = Process::new(mapped(BASE, &[0x6f])?);
+        // SAFETY: a live, inactive address space.
+        let stray = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+        // SAFETY: as above.
+        unsafe { stray.materialize() }.map_err(|_| TestResult::Fail("materialize the child"))?;
+        let at = page(BASE, 0);
+        let phys = frame(&parent, at);
+        check(crate::rmap::owner_count(phys) == 2, "not two owners")?;
+        // SAFETY: a live frame.
+        let node = unsafe { crate::frame::narf_phys_node(phys.raw()) };
+        let moved = migrate_shared_private_page(&parent.0, at, phys, node)
+            .map_err(|_| TestResult::Fail("the page did not move"))?;
+        check(
+            has(&parent, at, moved) && has(&stray, at, phys),
+            "it moved for both, or for the other one",
+        )?;
+        check(
+            cow::count(moved) <= 1 && cow::count(phys) <= 1,
+            "one of them has not a frame alone",
+        )?;
+        for phys in [moved, phys] {
+            check(
+                kind_of(phys) == Some(PageKind::Anon),
+                "a frame does not count as anonymous memory",
+            )?;
+        }
+        let child = Process::new(stray);
+        check(pass(&child) == 1, "the page that stayed is on no list")?;
+        check(pass(&parent) == 1, "the page that moved is on no list")?;
+        check(reads(&child, at, 0x6f), "the child's contents")?;
+        check(reads(&parent, at, 0x6f), "the parent's contents")
+    })
+}
+kernel_test_in!(
+    "memory/migrate",
+    smoke_migrate_page_that_one_keeps_is_on_a_list
 );
 
 /// A pass that has asked all that it may looks for nobody, and takes a page still whose

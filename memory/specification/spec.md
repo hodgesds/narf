@@ -937,8 +937,8 @@ pub type lru::FileKey = [u64; 3];
 pub fn lru::set_file_key(phys: PhysAddr, key: FileKey);
 /// A private page has in the same place in which fork family it is, and at which address the
 /// first and the last fork left it to a child (`fork_family`). Fork writes that where it
-/// counts its reference.
-pub(crate) fn lru::note_fork(phys: PhysAddr, family: u64, va: u64, alone: bool);
+/// counts its reference. `word` is that of the frame.
+pub(crate) fn lru::note_fork(phys: PhysAddr, word: u32, family: u64, va: u64, alone: bool);
 pub(crate) fn lru::forked_at(phys: PhysAddr) -> Option<(u64, [u64; 2])>;
 /// Use of a page through a file (`folio_mark_accessed`): the first one marks it, the second
 /// one makes it active. A mapping of shared pages that ends, gets guard markers there, or lets
@@ -1574,9 +1574,6 @@ impl UserPagePin {
 /// parent's write while the child has the page mapped (hugetlb_wp).
 /// Physical migration to another node rejects pinned backing with
 /// AddressSpaceError::Pinned (move_pages reports per-page EBUSY).
-/// migrate::migrate_shared_frame moves a page to a node for all its mappings, which
-/// move_pages asks for a page that KSM merged with MPOL_MF_MOVE_ALL; without that flag
-/// such a page is EACCES.
 /// Reclaim and compaction never move or drop a pinned base page (Linux
 /// folio_maybe_dma_pinned; NARF's pin count is exact, `cow::is_pinned`):
 ///   - swap_out_private_batch skips it and swaps the rest of the batch; the
@@ -1598,7 +1595,9 @@ impl UserPagePin {
 ///     frame, single- or multi-owner, and repoint_shared_page refuses a
 ///     pinned source under the owner's region lock. It also refuses a
 ///     destination whose contents are not the source's any more: an owner that
-///     the others left has written to the page, and keeps it.
+///     the others left has written to the page, and keeps it. If some move and
+///     another cannot, that one keeps the source as a page of its own, which its
+///     cgroup is charged for and which is on a list of reclaim (`folio_putback_lru`).
 ///     migrate::shared_private_page tells the frame of a private page that other
 ///     mappings have too, after a fork or because KSM merged it, whoever else
 ///     holds it, and migrate::migrate_shared_private_page moves that to another
@@ -2076,7 +2075,10 @@ impl AddressSpace {
     /// Ordinary child leaves may remain absent and fault in from retained
     /// Region backing; huge mappings are copied and installed eagerly. A mapping
     /// of shared memory (SHMEM or SYSV_SHM, with FILE_DEMAND) has no backing in
-    /// the child: each page comes from the file with its first fault there.
+    /// the child: each page comes from the file with its first fault there. A page
+    /// that the parent gave up with `MADV_FREE` and has not written to since is not
+    /// in the child either, which finds zeroes there, so that it goes without swap
+    /// (Linux frees it for both, `ttu_anon_lazyfree_folio`).
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
     /// Enter such a child in the family of its parent, by which reclaim and migration
     /// find who has a page without a leaf (`fork_family`). O(log n) of the address

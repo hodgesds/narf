@@ -3075,6 +3075,26 @@ pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
     crate::rmap::count_mapped(new);
 }
 
+/// Somebody keeps the page at `old` that [`transfer_frame_memcg`] has just moved to `new` for
+/// others. That is a page of its own from now on, as after a copy on write: the same cgroup is
+/// charged for it, unless that is full or gone, and it is on a list, where reclaim finds it
+/// (`folio_putback_lru`). The caller has a reference to both. The locks may be held that
+/// [`transfer_frame_memcg`] allows.
+pub(crate) fn keep_page_that_moved(old: PhysAddr, new: PhysAddr) {
+    let word = cow::frame_memcg_word(new);
+    let Some((id, PageKind::Anon)) = crate::vmstat::split_frame_word(word) else {
+        return;
+    };
+    #[cfg(feature = "cgroup")]
+    let id = crate::cgroup_charge::charge_memcg(id, PAGE_SIZE).unwrap_or(0);
+    record_user_block(old, id, PageKind::Anon, PAGE_SIZE);
+    // Who has it may have no leaf of it.
+    if let Some((family, [first, last])) = crate::lru::forked_at(new) {
+        crate::lru::set_file_key(old, [family, first, last]);
+    }
+    crate::rmap::count_mapped(old);
+}
+
 /// A memory-cgroup charge taken for an allocation that has not happened yet: the
 /// charged cgroup, 0 for none, or `None` when the memory is not a program's.
 #[derive(Copy, Clone)]
@@ -6917,9 +6937,15 @@ pub mod cow {
     // final free; both are plain atomic swaps.
     static MEMCG_WORDS: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
     static MEMCG_FRAMES: AtomicUsize = AtomicUsize::new(0);
+    /// In the order of the frames.
     type MemcgMap = narf_lib::tcb_arena::TcbVec<(u64, u32)>;
     static SPILL_MEMCG: [IrqSafeSpinLock<Option<MemcgMap>>; REFCOUNT_SHARDS] =
         [const { IrqSafeSpinLock::new(None) }; REFCOUNT_SHARDS];
+
+    /// Where the word of `phys` is in `map`, or where it would come.
+    fn spill_place(map: &MemcgMap, phys: PhysAddr) -> Result<usize, usize> {
+        map.binary_search_by_key(&phys.raw(), |&(frame, _)| frame)
+    }
 
     fn memcg_word(key: u64) -> Option<&'static AtomicU32> {
         let ptr = MEMCG_WORDS.load(Ordering::Acquire);
@@ -6956,10 +6982,9 @@ pub mod cow {
         }
         let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
         let map = guard.get_or_insert_with(MemcgMap::new);
-        if let Some(slot) = map.iter_mut().find(|(p, _)| *p == phys.raw()) {
-            slot.1 = id;
-        } else {
-            map.push((phys.raw(), id));
+        match spill_place(map, phys) {
+            Ok(at) => map[at].1 = id,
+            Err(at) => map.insert(at, (phys.raw(), id)),
         }
     }
 
@@ -6972,11 +6997,7 @@ pub mod cow {
         SPILL_MEMCG[ref_shard(phys.raw())]
             .lock()
             .as_mut()
-            .and_then(|map| {
-                map.iter()
-                    .position(|(p, _)| *p == phys.raw())
-                    .map(|at| map.remove(at).1)
-            })
+            .and_then(|map| spill_place(map, phys).ok().map(|at| map.remove(at).1))
             .unwrap_or(0)
     }
 
@@ -6994,11 +7015,7 @@ pub mod cow {
         SPILL_MEMCG[ref_shard(phys.raw())]
             .lock()
             .as_ref()
-            .and_then(|map| {
-                map.iter()
-                    .find(|(p, _)| *p == phys.raw())
-                    .map(|&(_, id)| id)
-            })
+            .and_then(|map| spill_place(map, phys).ok().map(|at| map[at].1))
             .unwrap_or(0)
     }
 
@@ -7013,7 +7030,9 @@ pub mod cow {
                 .ok()?
         } else {
             let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
-            let slot = guard.as_mut()?.iter_mut().find(|(p, _)| *p == phys.raw())?;
+            let map = guard.as_mut()?;
+            let at = spill_place(map, phys).ok()?;
+            let slot = &mut map[at];
             let before = slot.1;
             slot.1 = change(before)?;
             before
@@ -7046,7 +7065,10 @@ pub mod cow {
         }
         let mut guard = SPILL_MEMCG[ref_shard(phys.raw())].lock();
         let slot = (guard.as_mut())
-            .and_then(|map| map.iter_mut().find(|(p, _)| *p == phys.raw()))
+            .and_then(|map| {
+                let at = spill_place(map, phys).ok()?;
+                map.get_mut(at)
+            })
             .filter(|(_, word)| *word == before);
         if let Some((_, word)) = slot {
             *word = after;

@@ -15043,7 +15043,8 @@ impl AddressSpace {
             let mut failure = None;
             if !shared {
                 let writable = perms.contains(RegionPerms::WRITE);
-                'chunks: for (chunk_first, slots) in phys.chunks(0, phys.len()) {
+                // `phys` has the same pages, but for those that the child does not get.
+                'chunks: for (chunk_first, slots) in region.phys.chunks(0, phys.len()) {
                     let mut run_start = None;
                     for (offset, page) in slots.iter().enumerate() {
                         let page_index = chunk_first + offset;
@@ -15057,7 +15058,23 @@ impl AddressSpace {
                             // missed.
                             let pinned = crate::frame::cow::is_dma_pinned(*page);
                             let got = crate::frame::cow::is_got(*page);
-                            if pinned {
+                            let word = crate::frame::cow::frame_memcg_word(*page);
+                            let at = region.base.as_u64() + page_index as u64 * 4096;
+                            // What the parent gave up with MADV_FREE and has not
+                            // written to since is gone for the child at once, as if
+                            // memory had been short. With a share of the page the
+                            // child would keep it from going without swap, since only
+                            // the leaf of the parent tells that nobody wants it.
+                            let is_gone = root_live && crate::lru::is_given_up(word) && {
+                                let at = VirtAddr::new(at);
+                                // SAFETY: the region lock keeps the tables of this
+                                // live root.
+                                unsafe { crate::leaf::is_lazyfree_and_clean(self.root, at) }
+                            };
+                            if is_gone {
+                                *phys.get_mut(page_index).expect("cloned slot") = PhysAddr::new(0);
+                                false
+                            } else if pinned {
                                 match copy_pinned_for_child(*page) {
                                     Ok(copy) => copies.push((page_index, copy)),
                                     Err(error) => {
@@ -15072,8 +15089,7 @@ impl AddressSpace {
                                 // mapping, so more than one owner does not say
                                 // that the parent's leaf is read-only already.
                                 let alone = retain.retain(*page);
-                                let at = region.base.as_u64() + page_index as u64 * 4096;
-                                crate::lru::note_fork(*page, family, at, alone);
+                                crate::lru::note_fork(*page, word, family, at, alone);
                                 (alone || got) && writable
                             }
                         };
@@ -15812,6 +15828,9 @@ impl AddressSpace {
     /// the faulting AS's PTE at the new frame, and `dec_ref`s the
     /// old shared frame.
     ///
+    /// A page that the parent gave up with `MADV_FREE` and has not written to since is not
+    /// shared: the child begins with zeroes there, as if reclaim had taken the page.
+    ///
     /// # Safety
     /// - Paging is live (same Stage-4 contract `materialize`
     ///   rides on).
@@ -15862,6 +15881,8 @@ impl AddressSpace {
                 false
             }
         };
+        // Pages that this CPU gave up a moment ago (`MADV_FREE`) are marked so then.
+        crate::lru::drain();
         // Both before the first spinlock: one may sleep, the other allocates
         // a record per swapped-out page.
         let quiesced = self.quiesce_swap();
@@ -16548,6 +16569,11 @@ impl AddressSpace {
         // Every CPU's translation of `page_va` was already invalidated before
         // the copy.
         self.hand_on_owner(perms, page_va, old_phys, new_phys);
+        // Others that have the page since a fork keep the old frame. This mapping has a
+        // reference to it still.
+        if crate::frame::cow::count(old_phys) > 1 {
+            crate::frame::keep_page_that_moved(old_phys, new_phys);
+        }
         drop(regions);
         crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
         Ok(old_node)

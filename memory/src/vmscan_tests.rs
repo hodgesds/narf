@@ -798,6 +798,77 @@ fn smoke_vmscan_given_up_pages_need_no_swap() -> TestResult {
 }
 kernel_test_in!("memory/vmscan", smoke_vmscan_given_up_pages_need_no_swap);
 
+/// A page that a program gave up before it forked goes without swap, though the child lives:
+/// that one has zeroes there. It has a page too that was given up and written to since.
+fn smoke_vmscan_given_up_page_goes_after_a_fork() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3ae0_0000;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let parent = space_with(BASE, 2, id)?;
+        let frame = |space: &AddressSpace, index| {
+            space
+                .page_backing(page(BASE, index))
+                .map_or(PhysAddr::new(0), |(_, phys)| phys)
+        };
+        let frames = [0, 1].map(|index| frame(&parent, index));
+        let node = node_for_phys(frames[0].raw());
+        let given_up = parent.madvise_free(page(BASE, 0), 2 * PAGE_SIZE).is_ok();
+        // As a write of the kernel does.
+        // SAFETY: the fixture's live root.
+        let written = unsafe { crate::leaf::lazyfree_cancel_4kb(parent.root, page(BASE, 1)) };
+        let on_lists = on_list(id, node, Lru::InactiveFile).len();
+        let child = match fork_untouched(&parent) {
+            Ok(child) => child,
+            Err(result) => {
+                leave(parent);
+                return Err(result);
+            }
+        };
+        let outcome = (|| {
+            check(
+                given_up && written && on_lists == 2,
+                "setup: two pages given up, one of them written to",
+            )?;
+            check(
+                [0, 1].map(|index| frame(&child, index)) == [PhysAddr::new(0), frames[1]],
+                "the child has the page given up, or not the one that was written to",
+            )?;
+            check(
+                cow::count(frames[0]) <= 1 && cow::count(frames[1]) == 2,
+                "the references of the two pages",
+            )?;
+            let ctx = ReclaimCtx {
+                flags: ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP),
+                ..ReclaimCtx::for_memcg(id, 8)
+            };
+            check(
+                shrink(&ctx, 60).freed == 1 && !is_here(&parent, page(BASE, 0)),
+                "the page that was given up stayed",
+            )?;
+            check(
+                [&parent, &child].map(|space| frame(space, 1)) == [frames[1]; 2],
+                "a page went that was written to",
+            )?;
+            // SAFETY: the fixture's live root; the ordinary fault path.
+            unsafe { child.demand_alloc_page(page(BASE, 0)) }
+                .map_err(|_| TestResult::Fail("the child gets no page"))?;
+            let mut byte = [0xffu8; 1];
+            check(
+                child.copy_user_bytes_nofault(page(BASE, 0), &mut byte) == 1 && byte == [0],
+                "the child does not begin with zeroes",
+            )
+        })();
+        leave(child);
+        leave(parent);
+        outcome
+    })
+}
+kernel_test_in!(
+    "memory/vmscan",
+    smoke_vmscan_given_up_page_goes_after_a_fork
+);
+
 /// A pass for a cgroup takes from the cgroups below it as well, and nothing from others; one
 /// that may not unmap leaves what is mapped.
 fn smoke_vmscan_keeps_to_its_cgroup() -> TestResult {
