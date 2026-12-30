@@ -24,6 +24,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::SharedRegistryLock;
 use narf_power::device_pm::DevicePmError;
@@ -367,10 +368,7 @@ impl AsyncSystemPm for UsbSystemPm {
 }
 
 pub(crate) fn register() {
-    narf_power::system_pm::register_async_system_pm(
-        "usb-bus",
-        narf_lib::sync::shared_arc(UsbSystemPm),
-    );
+    narf_power::system_pm::register_async_system_pm("usb-bus", TcbArc::new(UsbSystemPm));
 }
 
 #[cfg(feature = "kernel-test")]

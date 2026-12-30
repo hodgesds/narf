@@ -317,7 +317,7 @@ impl DevicePmOps for Quiesced {
 /// Have the bus put the function at `addr` to sleep after `entry` SUSPENDs.
 fn give_to_the_bus(entry: &ModuleDevicePm, addr: narf_bus::BusAddr) {
     let name = entry.name();
-    narf_power::device_pm::register_device_pm_ops(&name, narf_lib::sync::shared_arc(Quiesced));
+    narf_power::device_pm::register_device_pm_ops(&name, TcbArc::new(Quiesced));
     narf_power::device_pm::device_pm_add_device(&name, addr);
 }
 

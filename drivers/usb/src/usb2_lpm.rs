@@ -28,6 +28,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sysfs::{kobject_add_writable_attr, Kobject};
 use narf_filesystem::{fsopts, FsError};
@@ -309,7 +310,7 @@ fn number(buf: &[u8], max: u32) -> Result<u32, FsError> {
 
 /// `usb2_hardware_lpm_attr_group`, in the directory `power` of `dev`. The
 /// timeout and the BESL count from the next time that L1 starts.
-pub(crate) fn publish_device(power: &Arc<Kobject>, dev: &Arc<UsbDev>) {
+pub(crate) fn publish_device(power: &TcbArc<Kobject>, dev: &Arc<UsbDev>) {
     if dev.usb2_lpm.is_none() {
         return;
     }

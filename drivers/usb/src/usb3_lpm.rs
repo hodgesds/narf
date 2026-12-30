@@ -40,6 +40,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::ops::Deref;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sysfs::{kobject_add_attr, Kobject};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -779,7 +780,7 @@ pub(crate) async fn run_pending(xhci: &Xhci) {
 }
 
 /// `usb3_hardware_lpm_attr_group`, in the directory `power` of `dev`.
-pub(crate) fn publish_device(power: &Arc<Kobject>, dev: &Arc<UsbDev>) {
+pub(crate) fn publish_device(power: &TcbArc<Kobject>, dev: &Arc<UsbDev>) {
     if dev.usb3_lpm.is_none() {
         return;
     }

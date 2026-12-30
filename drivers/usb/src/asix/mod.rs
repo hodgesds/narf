@@ -525,7 +525,7 @@ pub(crate) fn is_bound(controller: u8, slot: u8) -> bool {
     port_in(controller, slot).is_some()
 }
 
-fn port_in(controller: u8, slot: u8) -> Option<Arc<Port>> {
+fn port_in(controller: u8, slot: u8) -> Option<TcbArc<Port>> {
     let here = |p: &Place| (p.controller, p.slot) == (controller, slot);
     let mut ports = net::ports().into_iter();
     ports.find(|port| port.place.as_ref().is_some_and(here))

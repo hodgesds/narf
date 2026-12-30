@@ -59,6 +59,7 @@
 //!     + sampling-frequency table
 
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Class triple ───────────────────────────────────────────────────
 
@@ -3212,10 +3213,7 @@ pub fn register_initcalls() {
     // System power management (#779): one registry entry; the
     // handlers read live state at call time, so registration at
     // init time covers every device bound later.
-    narf_power::system_pm::register_async_system_pm(
-        "snd-usb-audio",
-        narf_lib::sync::shared_arc(UacSystemPm),
-    );
+    narf_power::system_pm::register_async_system_pm("snd-usb-audio", TcbArc::new(UacSystemPm));
 }
 
 /// `usb_audio_suspend` and `usb_audio_resume` for every bound card, before the

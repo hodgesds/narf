@@ -20,6 +20,7 @@ use core::future::{poll_fn, Future};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use async_trait::async_trait;
 use narf_bus::wakeup;
@@ -562,7 +563,7 @@ impl AsyncSystemPm for UsbnetPm {
 /// Register the adapters' part of a system sleep. Called once from the
 /// Stage::Subsys initcalls of this crate.
 pub(crate) fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("usbnet", narf_lib::sync::shared_arc(UsbnetPm));
+    narf_power::system_pm::register_async_system_pm("usbnet", TcbArc::new(UsbnetPm));
 }
 
 /// `device_can_wakeup(&udev->dev)`.

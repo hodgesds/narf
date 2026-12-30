@@ -39,6 +39,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use core::task::Poll;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{BusDevice, BusDeviceCap, DeviceId};
 use narf_capabilities::{Cap, Write};
@@ -1224,7 +1225,7 @@ pub(super) fn register_pm(
     }
     // A function that cannot wake is no error.
     let _ = narf_bus::wakeup::device_set_wakeup_enable(cap, device, true);
-    let pm = narf_lib::sync::shared_arc(ControllerPm {
+    let pm = TcbArc::new(ControllerPm {
         controller: controller.clone(),
         device: *device,
     });

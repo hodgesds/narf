@@ -83,6 +83,7 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{dma_alloc_coherent, DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 // Spec-aligned submodules. These factor out the register-field decode,
@@ -9076,7 +9077,7 @@ fn register_pm(
     cap: &Cap<BusDeviceCap, Write>,
 ) {
     let pm = |pci| {
-        narf_lib::sync::shared_arc(sleep::ControllerPm {
+        TcbArc::new(sleep::ControllerPm {
             xhci: controller.clone(),
             device: *device,
             pci,

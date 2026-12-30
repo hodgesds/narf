@@ -387,7 +387,7 @@ pub fn ep0_descriptor(dev: &UsbDev) -> [u8; 7] {
 /// named `name`, bound to `usb` (`usb_generic_driver_probe` binds every
 /// device, authorized or not).
 pub(crate) fn publish_device(k: &TcbArc<Kobject>, path: &str, name: &str, dev: &UsbDev) {
-    publish_endpoint(k, ep0_descriptor(dev), dev.speed);
+    publish_endpoint(k, ep0_descriptor(dev), dev.speed());
     k.add_symlink(
         String::from("driver"),
         format!("{}bus/usb/drivers/usb", up_to_root(path)),
