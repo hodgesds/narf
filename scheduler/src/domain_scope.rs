@@ -63,6 +63,9 @@ pub struct BuiltinDomainScope {
     /// in either swap window lands on a stack the live rights deny.
     transition: Option<<narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState>,
     trap_stacks: Option<([u64; 6], [u64; 6])>,
+    /// The domain that [`run_closed`](Self::run_closed) leaves reachable, for a
+    /// scope that the gate let close FRAME.
+    closes: Option<DomainId>,
     #[cfg(target_arch = "aarch64")]
     tco: Option<bool>,
     _preempt: crate::PreemptGuard,
@@ -126,6 +129,7 @@ impl BuiltinDomainScope {
                 saved: None,
                 transition: None,
                 trap_stacks: None,
+                closes: None,
                 #[cfg(target_arch = "aarch64")]
                 tco: None,
                 _preempt: preempt,
@@ -165,6 +169,7 @@ impl BuiltinDomainScope {
             saved,
             transition: None,
             trap_stacks: None,
+            closes: None,
             #[cfg(target_arch = "aarch64")]
             tco,
             _preempt: preempt,
@@ -177,8 +182,9 @@ impl BuiltinDomainScope {
     /// and return the decision so the caller logs it. The pilot
     /// dispatch (`crate::frame_close`) carries the full record
     /// and closes; other built-in dispatch stays ordinary until
-    /// it runs the same shape. `Close` attempts
-    /// `enter_domain_only`; a backend that cannot
+    /// it runs the same shape. `Close` gets the scope ready, with
+    /// FRAME still open: [`run_closed`](Self::run_closed) closes it
+    /// around the work alone. A backend that cannot
     /// express closure downgrades to the ordinary scope with
     /// [`FrameCloseDecision::BackendCannotClose`], never a silent
     /// FRAME-open scope claiming closure.
@@ -186,7 +192,7 @@ impl BuiltinDomainScope {
     /// # Safety
     /// When the gate returns `Close`, the caller asserts the
     /// prerequisite record is verified truth for this domain —
-    /// in particular that code inside the scope does not touch
+    /// in particular that what `run_closed` runs does not touch
     /// FRAME-keyed memory (stack, globals, shared heap) except
     /// through enumerated crossings, with the built-in fault
     /// guard armed so an enforcement fault is contained and
@@ -227,8 +233,12 @@ impl BuiltinDomainScope {
                 },
             );
         }
+        if !can_close_frame() {
+            return (Self::enter(domain), FrameCloseDecision::BackendCannotClose);
+        }
         // Close: same pinning/logical-scope dance as `enter`, but
-        // hardware rights allow only `domain`.
+        // the hardware rights stay those of the transition until
+        // `run_closed`.
         let preempt = crate::preempt_disable();
         if narf_arch::current_domain_byte() == domain.raw() {
             // Already inside this domain: its rights were set by
@@ -239,6 +249,7 @@ impl BuiltinDomainScope {
                     saved: None,
                     transition: None,
                     trap_stacks: None,
+                    closes: None,
                     #[cfg(target_arch = "aarch64")]
                     tco: None,
                     _preempt: preempt,
@@ -270,36 +281,54 @@ impl BuiltinDomainScope {
         let previous = crate::enter_domain_scope(domain.raw());
         #[cfg(target_arch = "aarch64")]
         let tco = None;
-        // SAFETY: caller asserted the gate record (see above);
-        // preemption pinned until Drop restores rights. This saves
-        // the transition rights; Drop restores them, restores the
-        // trap stacks under them, then exits the transition.
-        let saved = unsafe { narf_arch::Domain::enter_domain_only(domain.raw()) };
-        match saved {
-            Some(saved) => (
-                Self {
-                    previous: Some(previous),
-                    saved: Some(saved),
-                    transition,
-                    trap_stacks: Some(trap_stacks),
-                    #[cfg(target_arch = "aarch64")]
-                    tco,
-                    _preempt: preempt,
-                    _not_send: core::marker::PhantomData,
-                },
-                FrameCloseDecision::Close,
-            ),
-            None => {
-                trap_restore(trap_stacks.0, trap_stacks.1);
-                if let Some(transition) = transition {
-                    // SAFETY: matching entry above, same CPU pinned.
-                    unsafe { narf_arch::Domain::exit_domain(transition) };
-                }
-                crate::exit_domain_scope(previous);
-                drop(preempt);
-                (Self::enter(domain), FrameCloseDecision::BackendCannotClose)
-            }
+        (
+            Self {
+                previous: Some(previous),
+                saved: None,
+                transition,
+                trap_stacks: Some(trap_stacks),
+                closes: Some(domain),
+                #[cfg(target_arch = "aarch64")]
+                tco,
+                _preempt: preempt,
+                _not_send: core::marker::PhantomData,
+            },
+            FrameCloseDecision::Close,
+        )
+    }
+
+    /// Run `body` with FRAME closed, if [`enter_gated`](Self::enter_gated)
+    /// decided so, else with the rights of the scope as they are.
+    ///
+    /// Only `body` runs closed. A move of a value of more than a few words is a
+    /// call of `memcpy`, whose address the compiler reads from a table in FRAME
+    /// memory, and which picks its way by statics of FRAME. So the scope, its
+    /// captures and its outcome are moved with FRAME open, and `body` returns
+    /// something small.
+    ///
+    /// A fault that ends `body` early leaves the rights to the fault guard, which
+    /// has put back those of the transition.
+    #[inline(always)]
+    pub fn run_closed<R>(&self, body: impl FnOnce() -> R) -> R {
+        const { assert!(core::mem::size_of::<R>() <= 64) };
+        // `body` is called in one place, as inline assembly in it may have labels.
+        #[cfg(target_arch = "x86_64")]
+        let saved = self.closes.map(|domain| {
+            // SAFETY: PKS is live (`can_close_frame`), the stack and the trap
+            // stacks are keyed to `domain`, the CPU is pinned, and the caller of
+            // `enter_gated` vouched for what runs here.
+            unsafe { narf_arch::x86_64::pks::enter_domain_only(domain.raw()) }
+        });
+        #[cfg(not(target_arch = "x86_64"))]
+        debug_assert!(self.closes.is_none(), "only PKS closes FRAME");
+        let out = body();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(saved) = saved {
+            // SAFETY: the matching entry is above, on this CPU. Which backend is
+            // active is a static of FRAME, so this goes to the register directly.
+            unsafe { narf_arch::x86_64::pks::exit_domain(saved) };
         }
+        out
     }
 }
 
@@ -913,19 +942,16 @@ fn current_stack_keyed_to(domain: DomainId) -> bool {
     }
 }
 
-/// Leave the rights of a scope with FRAME closed. Which backend is active is
-/// a static of FRAME, which such a scope cannot read; only PKS closes FRAME, so
-/// `saved` is its register, which goes back without a look at any memory.
-#[inline]
-fn reopen_frame(saved: <narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState) {
+/// Whether the live backend can deny FRAME: only the protection keys of PKS can.
+fn can_close_frame() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: PKS is live, as it has closed FRAME; `saved` is what the
-        // matching entry displaced on this CPU, to which the scope is pinned.
-        unsafe { narf_arch::x86_64::pks::exit_domain(saved) };
+        narf_arch::x86_64::pks::is_active()
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = saved;
+    {
+        false
+    }
 }
 
 impl Drop for BuiltinDomainScope {
@@ -933,21 +959,13 @@ impl Drop for BuiltinDomainScope {
         use narf_arch::DomainPrimitive;
 
         if let Some(saved) = self.saved {
-            #[cfg(target_arch = "x86_64")]
-            let closed = self.trap_stacks.is_some();
-            #[cfg(not(target_arch = "x86_64"))]
-            let closed = false;
-            if closed {
-                reopen_frame(saved);
-            } else {
-                // SAFETY: matching entry above, still pinned to the same
-                // CPU; restore caller rights before returning to its
-                // logical domain.
-                unsafe { narf_arch::Domain::exit_domain(saved) };
-            }
+            // SAFETY: matching entry above, still pinned to the same
+            // CPU; restore caller rights before returning to its
+            // logical domain.
+            unsafe { narf_arch::Domain::exit_domain(saved) };
         }
         if let Some((saved_tops, swapped_tops)) = self.trap_stacks {
-            // Still under the transition rights restored above
+            // Still under the transition rights of the entry
             // (FRAME+TCB+domain+stack): a trap in this window lands
             // on either the domain or the displaced trap stacks,
             // both of which those rights allow. Restoring the outer
