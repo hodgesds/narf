@@ -1114,7 +1114,7 @@ mod tests {
             swap_type: 3,
             offset: n as u64,
         };
-        let is_kept = |n: usize| n.is_multiple_of(3) || (70..90).contains(&n);
+        let is_kept = |n: usize| n % 3 == 0 || (70..90).contains(&n);
         let page = |n: usize| PhysAddr::new((n as u64 + 1) << 12);
         let mut backing: RegionBacking = (0..200).map(page).collect();
         for n in (0..200).filter(|&n| is_kept(n)) {
