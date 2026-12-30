@@ -5420,10 +5420,19 @@ pub(crate) fn retire_unsplittable_within(address_space_id: u64, start: u64, end:
     scrub_advice_range(address_space_id, start, end - start);
 }
 
-/// Whether another holds the address space's [`with_unsplittable_lock`].
-pub(crate) fn unsplittable_lock_held_for_test(address_space_id: u64) -> bool {
-    existing_mapping_owners(address_space_id)
-        .is_some_and(|owners| owners.unsplittable.try_lock().is_none())
+/// Looks at the [`with_unsplittable_lock`] of one address space. Looking waits for
+/// no lock, so a callback of the address space may do it.
+pub(crate) struct UnsplittableLockProbe(MappingOwners);
+
+impl UnsplittableLockProbe {
+    pub(crate) fn new(address_space_id: u64) -> Option<Self> {
+        existing_mapping_owners(address_space_id).map(Self)
+    }
+
+    /// Whether another holds the lock.
+    pub(crate) fn held(&self) -> bool {
+        self.0.unsplittable.try_lock().is_none()
+    }
 }
 
 /// Whether an operation on `[start, end)` would cut a `no_split` row:

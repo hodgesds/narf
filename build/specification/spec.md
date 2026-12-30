@@ -265,7 +265,8 @@ kernel IPC. CI checks both native-ring feature configurations.
   suite) selects; the two filters compose, and both thread onto the kernel
   cmdline (`test_subsystem=` / `test_subsystem_exclude=`). CI's primary
   kernel-test invocation always excludes `drivers/gpu`; that group runs in
-  the dedicated `kernel-test-gpu` job, gated by the affected plan's
+  the dedicated `kernel-test-gpu` job (three boots, the last of which is the
+  exact complement of the other two), gated by the affected plan's
   `run_gpu_tests` output, so an intermittent GPU-fixture hang cannot stall
   the primary suite.
 - `cargo narf test test --arch=x86_64 --split` — run the kernel-test phase as

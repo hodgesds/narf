@@ -71,7 +71,7 @@ fn with_btrfs(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             Ok(aspace) => Arc::new(aspace),
             Err(_) => return Err("failed to create the test address space"),
         };
-        *COH_AS.lock() = Some(Arc::clone(&aspace));
+        drop(COH_AS.replace(Some(Arc::clone(&aspace))));
         crate::handlers::install_address_space_lookup(lookup_coh_as);
         let result = (|| {
             // The free-space-tree fixture: the allocator the soak's root
@@ -98,7 +98,7 @@ fn with_btrfs(seed: &[u8], body: impl FnOnce(&Fixture) -> Result<(), &'static st
             })
         })();
         crate::handlers::restore_address_space_lookup(None);
-        *COH_AS.lock() = None;
+        drop(COH_AS.replace(None));
         result
     })
 }

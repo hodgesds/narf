@@ -386,7 +386,7 @@ fn dcn401_unlit_abort_refuses_live_failed_and_uncertain_hardware() -> TestResult
         } else {
             // Historical staging never overrides a newly active stream.
             let (at, mask) = l
-                .idle
+                .idle()
                 .iter()
                 .copied()
                 .find(|&(at, mask)| {

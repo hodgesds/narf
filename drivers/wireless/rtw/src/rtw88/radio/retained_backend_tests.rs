@@ -294,13 +294,14 @@ fn smoke_rtw8822ce_actual_reserved_backend_composes_radio_park_disarm_and_failur
             }
         }
         {
+            let written = frame.lock().bytes[48..] == payload;
             let seen = seen.lock();
             if pages == 0
                 || seen.pages != pages
                 || seen.finished != usize::from(outcome == 0)
                 || seen.parks != usize::from(outcome != 3)
                 || seen.cpu != usize::from(matches!(outcome, 0 | 2))
-                || frame.lock().bytes[48..] != payload
+                || !written
                 || drops.load(Ordering::SeqCst) != 0
                 || owner.phase()
                     != if outcome == 0 {

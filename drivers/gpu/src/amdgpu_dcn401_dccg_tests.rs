@@ -221,7 +221,7 @@ fn dcn401_dccg_retained_references_validate_live_clocks_without_granting_writes(
         let a = run(e.prepare(request(0), clocks())).unwrap();
         // A trained backend blocks all existing programming and ordinary
         // idle-only references, but permits a read-only retained reference.
-        e.io.regs.insert(e.layout.idle[2].0, 1);
+        e.io.regs.insert(e.layout.idle()[2].0, 1);
         let writes = e.io.writes.len();
         assert_eq!(e.current_pipe(0, clocks()), Err(Error::Busy));
         assert_eq!(run(e.prepare(request(0), clocks())), Err(Error::Busy));
@@ -426,7 +426,7 @@ kernel_test_in!(
 );
 
 fn dcn401_dccg_all_live_consumers_block_programming() -> TestResult {
-    let idle = engine().layout.idle;
+    let idle = engine().layout.idle();
     for (at, mask) in idle {
         for value in core::iter::once(u32::MAX)
             .chain((0..32).map(|bit| 1u32 << bit).filter(|v| mask & v != 0))
@@ -759,7 +759,7 @@ fn dcn401_routing_failure_or_revocation_prevents_clock_reuse() -> TestResult {
             }
         }
     }
-    let idle = engine().layout.idle;
+    let idle = engine().layout.idle();
     for (at, mask) in idle {
         let mut e = engine();
         run(e.prepare(request(0), clocks())).unwrap();
@@ -998,7 +998,7 @@ fn dcn401_dccg_live_dpp_dtos_follow_dcn401_update_clocks() -> TestResult {
         return TestResult::Fail("records rebound");
     }
     // Programming a pipe beside another display's busy consumer.
-    let idle = e.layout.idle;
+    let idle = e.layout.idle();
     let (busy, mask) = idle[0];
     e.io.regs.insert(busy, mask);
     if run(e.prepare(request(1), new)) != Err(Error::Busy)

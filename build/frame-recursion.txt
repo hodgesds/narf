@@ -35,6 +35,7 @@ blake3::compress_subtree_wide # BLAKE3 subtree hashing; depth is the chunk tree 
 core::clone::Clone::clone # clone glue for a recursive type; depth is the value nesting depth
 core::ptr::drop_in_place<alloc::boxed::Box<narf_drivers_wireless_rtw::rtw88::ht::Request>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::collections::btree::map::BTreeMap<alloc::string::String,serde_json::value::Value>> # B-tree structure recursion; depth is tree height, O(log n) in entry count
+core::ptr::drop_in_place<alloc::collections::btree::map::IntoIter<alloc::string::String,serde_json::value::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::NameValue>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::NameValue,narf_memory::heap_backend::SharedAlloc>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
