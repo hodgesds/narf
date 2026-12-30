@@ -359,7 +359,7 @@ impl VmInner {
         let mut clear = Vec::new();
         if replace {
             self.cut_range(va, size)?;
-            removed = self.clear(va, size);
+            removed = self.clear(va, size)?;
             clear.push((va, size));
         }
         self.insert(mapping, object, false)?;

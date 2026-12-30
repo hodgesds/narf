@@ -780,15 +780,14 @@ fn va_records_of_a_range_are_removed_in_steps() -> TestResult {
     vm.insert(record(end + PAGE, 1), None, false).unwrap();
     // All but the first page of the first record and the last of the last.
     let (va, size) = (BASE + PAGE, end - BASE - 2 * PAGE);
-    drop(VmInner::clear_range(
-        vm.mappings.lock().as_mut().unwrap(),
-        va,
-        size,
-    ));
+    let mut batch = narf_lib::tcb_arena::TcbVec::new();
+    batch.reserve(RECORDS_PER_HOLD);
+    VmInner::clear_range(vm.mappings.lock().as_mut().unwrap(), va, size, &mut batch);
+    drop(batch);
     if vm.mapping_count() != COUNT + 1 - RECORDS_PER_HOLD + 1 {
         return TestResult::Fail("one step removes a bounded number of records");
     }
-    vm.clear(va, size);
+    vm.clear(va, size).unwrap();
     if vm.mapping_count() != 3
         || vm.lookup(BASE) != Some(record(BASE, 1))
         || vm.lookup(va).is_some()

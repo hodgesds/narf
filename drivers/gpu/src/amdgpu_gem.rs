@@ -1717,7 +1717,7 @@ fn free_backing(backing: &Backing, byte_len: u64) {
 
 /// The backing of a placement that is gone, kept until VMID 0 has no
 /// translation of it left (`amdgpu_gart::release`).
-struct Unbound {
+pub(crate) struct Unbound {
     backing: Backing,
     dma: Option<narf_io::sg::PageList>,
     byte_len: u64,
@@ -1822,7 +1822,7 @@ impl Drop for GemPlacement {
             ),
             byte_len: self.byte_len,
         };
-        crate::amdgpu_gart::release(&binding, alloc::boxed::Box::new(unbound));
+        crate::amdgpu_gart::release(binding, unbound);
     }
 }
 

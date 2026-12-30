@@ -535,7 +535,7 @@ pub struct Mapping {
 /// Mapping records one hold of the records' lock removes. The lock is IRQ-safe,
 /// so a range with many mappings is cleared in such steps; the card gate keeps
 /// other edits of the space out between them.
-const RECORDS_PER_HOLD: usize = 512;
+const RECORDS_PER_HOLD: usize = 32;
 
 /// Rings an address space tracks jobs on (`amdgpu_cs` ticket ring indices).
 const RINGS: usize = 16;
@@ -1568,7 +1568,7 @@ impl VmInner {
         self.make_room()?;
         if replace {
             // Their entries are gone already (`dematerialise`).
-            let removed = self.clear(mapping.va, mapping.size);
+            let removed = self.clear(mapping.va, mapping.size)?;
             let any = !removed.is_empty();
             self.release_removed(removed, any);
         }
@@ -1606,12 +1606,14 @@ impl VmInner {
         map: &mut Records,
         va: u64,
         size: u64,
-    ) -> narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<MappedObject>> {
+        removed: &mut narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<MappedObject>>,
+    ) {
         let end = va.saturating_add(size);
-        let mut removed = narf_lib::tcb_arena::TcbVec::new();
         // Records do not overlap: besides those that start inside the range,
         // only the last one before it can reach in.
-        let doomed: Vec<u64> = map
+        let mut doomed = [0; RECORDS_PER_HOLD];
+        let mut count = 0;
+        for key in map
             .range_before(va)
             .last()
             .filter(|e| va < e.mapping.va.saturating_add(e.mapping.size))
@@ -1619,8 +1621,11 @@ impl VmInner {
             .chain(map.range_between(va, end))
             .take(RECORDS_PER_HOLD)
             .map(|e| e.mapping.va)
-            .collect();
-        for k in doomed {
+        {
+            doomed[count] = key;
+            count += 1;
+        }
+        for &k in &doomed[..count] {
             let Some(Entry { mapping: m, object }) = map.remove(k) else {
                 continue;
             };
@@ -1649,7 +1654,6 @@ impl VmInner {
                 });
             }
         }
-        removed
     }
 
     /// The mapping at `va` of the buffer `object`, or of a PRT range.
@@ -1720,17 +1724,34 @@ impl VmInner {
         &self,
         va: u64,
         size: u64,
-    ) -> narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<MappedObject>> {
+    ) -> Result<narf_lib::tcb_arena::TcbVec<narf_lib::tcb_arena::TcbArc<MappedObject>>, FsError>
+    {
+        // The card gate excludes other edits. Count with binary searches:
+        // mappings beginning in the interval and at most one predecessor.
+        // Reserve the entire retirement list before removing the first row.
+        let count = {
+            let g = self.mappings.lock();
+            let Some(map) = g.as_ref() else {
+                return Ok(Default::default());
+            };
+            if size == 0 || !Self::overlaps(map, va, size) {
+                return Ok(Default::default());
+            }
+            map.lower_bound(va.saturating_add(size)) - map.lower_bound(va) + 1
+        };
         let mut removed = narf_lib::tcb_arena::TcbVec::new();
+        removed
+            .try_reserve_exact(count)
+            .map_err(|_| FsError::OutOfMemory)?;
         loop {
             let mut g = self.mappings.lock();
-            let map = g.get_or_insert_with(Records::default);
-            if size == 0 || !Self::overlaps(map, va, size) {
-                return removed;
+            let Some(map) = g.as_mut() else {
+                return Ok(removed);
+            };
+            if !Self::overlaps(map, va, size) {
+                return Ok(removed);
             }
-            let step = Self::clear_range(map, va, size);
-            drop(g);
-            removed.extend(step);
+            Self::clear_range(map, va, size, &mut removed);
         }
     }
 
@@ -1755,32 +1776,45 @@ impl VmInner {
     fn unmap_all(&self, object: &narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>) {
         let jobs = self.running_jobs();
         loop {
-            let removed: Vec<Entry> = {
+            let mut doomed = [0; RECORDS_PER_HOLD];
+            let count = {
+                let mappings = self.mappings.lock();
+                let Some(records) = mappings.as_ref() else {
+                    return;
+                };
+                let mut count = 0;
+                for entry in records.of(object).take(RECORDS_PER_HOLD) {
+                    doomed[count] = entry.mapping.va;
+                    count += 1;
+                }
+                count
+            };
+            if count == 0 {
+                return;
+            }
+            // Final-handle cleanup has no errno channel. Reserve before
+            // removing records, then revalidate identity after relocking.
+            let mut ranges = Vec::with_capacity(count);
+            let mut removed = narf_lib::tcb_arena::TcbVec::new();
+            removed.reserve(count);
+            {
                 let mut mappings = self.mappings.lock();
                 let Some(records) = mappings.as_mut() else {
                     return;
                 };
-                let doomed: Vec<u64> = records
-                    .of(object)
-                    .take(RECORDS_PER_HOLD)
-                    .map(|entry| entry.mapping.va)
-                    .collect();
-                doomed
-                    .into_iter()
-                    .filter_map(|va| records.remove(va))
-                    .collect()
-            };
-            if removed.is_empty() {
-                return;
+                for &va in &doomed[..count] {
+                    if Self::mapping_of(records, Some(object), va).is_err() {
+                        continue;
+                    }
+                    if let Some(entry) = records.remove(va) {
+                        ranges.push((va, entry.mapping.size));
+                        removed.extend(entry.object);
+                    }
+                }
             }
-            let ranges = removed
-                .iter()
-                .map(|entry| (entry.mapping.va, entry.mapping.size))
-                .collect();
-            let removed = removed
-                .into_iter()
-                .filter_map(|entry| entry.object)
-                .collect();
+            if ranges.is_empty() {
+                continue;
+            }
             self.clear_freed(jobs.clone(), ranges, removed);
         }
     }
@@ -2414,7 +2448,7 @@ fn dispatch_inner(
         }
         uapi::AMDGPU_VA_OP_CLEAR => {
             vm.cut_range(va, size)?;
-            let removed = vm.clear(va, size);
+            let removed = vm.clear(va, size)?;
             vm.clear_freed(jobs, alloc::vec![(va, size)], removed);
         }
         _ => unreachable!("operation validated above"),
