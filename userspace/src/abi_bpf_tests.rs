@@ -3138,6 +3138,78 @@ fn smoke_abi_bpf_ringbuf_mmap_write_access() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_bpf_ringbuf_mmap_write_access);
 
+/// `remap_vmalloc_range`: the pages of a mapped ring buffer are ordinary ones, which
+/// `process_vm_readv` and `process_vm_writev` reach as far as the mapping allows, and
+/// the mapping is `VM_DONTEXPAND | VM_DONTDUMP`.
+fn smoke_abi_bpf_ringbuf_mapping_is_open_to_a_debugger() -> TestResult {
+    const PAGE: u64 = 4096;
+    const PROT_READ: u64 = 1;
+    const PROT_READ_WRITE: u64 = 3;
+    const MAP_SHARED: u64 = 1;
+    with_setup(|| {
+        install_test_address_space()?;
+        let space = crate::handlers::current_address_space().ok_or("no address space")?;
+        let fd = create_map(BPF_MAP_TYPE_RINGBUF, 0, 0, 4096)
+            .filter(|fd| *fd >= 0)
+            .ok_or("BPF_MAP_CREATE refused a valid ring buffer")? as u64;
+        let map = |page: u64, pages: u64, prot| {
+            let args = a5(0, pages * PAGE, prot, MAP_SHARED, fd, page * PAGE);
+            call(Syscall::Mmap.raw(), args)
+                .filter(|base| *base > 0)
+                .map(|base| base as u64)
+                .ok_or("a mapping libbpf makes was refused")
+        };
+        let consumer = map(0, 1, PROT_READ_WRITE)?;
+        let producer = map(1, 2, PROT_READ)?;
+        let access = |write| narf_memory::RemoteAccess {
+            write,
+            force: false,
+            expand_stack: None,
+        };
+        let write = |at: u64, value: u64| {
+            let bytes = value.to_ne_bytes();
+            let buf = narf_memory::RemoteBuf::Write(&bytes);
+            // SAFETY: `space` is the live address space of the test.
+            unsafe { space.access_remote(at, buf, access(true)) }
+        };
+        let read = |at: u64| {
+            let mut bytes = [0xffu8; 8];
+            let buf = narf_memory::RemoteBuf::Read(&mut bytes);
+            // SAFETY: as above.
+            let len = unsafe { space.access_remote(at, buf, access(false)) };
+            (len == 8).then(|| u64::from_ne_bytes(bytes))
+        };
+        // The consumer's position is the program's own to set.
+        let seen = (write(consumer, 8), read(consumer), write(consumer, 0));
+        // Nothing was produced yet; nobody may write there.
+        let kernels = (read(producer), write(producer, 8), read(producer));
+        let mut dumped = [0xffu8; 8];
+        let in_reach = space.read_dump_page(producer, &mut dumped) && dumped == [0; 8];
+        let flags = crate::mapped_file::vm_flags_at(space.identity(), producer);
+        for (base, pages) in [(consumer, 1), (producer, 2)] {
+            let _ = call(Syscall::Munmap.raw(), a1(base, pages * PAGE));
+        }
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if seen != (8, Some(8), 8) {
+            return Err("the consumer's position is not another process's to read and write");
+        }
+        if kernels != (Some(0), 0, Some(0)) {
+            return Err("the producer's page is not another process's to read alone");
+        }
+        if !in_reach {
+            return Err("a page of the ring could not be copied for a dump");
+        }
+        if !flags.dont_expand || !flags.dont_dump || flags.dont_copy {
+            return Err("the mapping has other flags than Linux gives it");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_bpf_ringbuf_mapping_is_open_to_a_debugger
+);
+
 /// A mapping of a BPF map, which chooses its own addresses (`bpf_get_unmapped_area`), moves
 /// alone. Together with another one it is `EFAULT`: at once where it is the first, and with
 /// those before it moved where it is not (`vma_multi_allowed`, mm/mremap.c).

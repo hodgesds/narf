@@ -96,8 +96,9 @@ env:
 # boot-smoke (med 86m x86_64 / 76m aarch64, p90 110/93m, max 111m) also had
 # no cap; 120m is a cap only, not a strangle -- revisit once the ESP
 # disk-full fix (#3745) lands and durations drop. build-module 30->20m
-# (p90 ~7m, max 7.3m), musl-build 45->40m (p90 21.4m, max 22.9m) and
-# net-smoke 45->40m (p90 27.6m, max 28.5m) keep cold-cache slack.
+# (p90 ~7m, max 7.3m) and musl-build 45->40m (p90 21.4m, max 22.9m) keep
+# cold-cache slack. net-smoke has 60m: a cold build takes 30m, and a busy
+# runner needs 17m for the phases of the guest.
 # Kernel-test fan-out caps (L2): build 90m/arch (29-50m with a partly
 # filled compiler cache; one x86_64 build ran past the old 60m cap, and
 # without the image no kernel test group can run), group 40m (longest
@@ -1180,7 +1181,7 @@ jobs:
     needs: [changes, lint-gate]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_net_smoke == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 

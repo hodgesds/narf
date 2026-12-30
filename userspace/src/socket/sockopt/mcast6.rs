@@ -585,11 +585,19 @@ mod tests {
         mreq
     }
 
-    /// Run `body` with a datagram socket, which has left its groups at the end.
+    /// Run `body` with a datagram socket, which has left its groups at the end. There is a
+    /// `lo` for it: the tests run before the boot registers that one.
     fn with_socket(body: impl FnOnce(&SocketFile) -> Result<(), &'static str>) -> TestResult {
+        let adds_lo = narf_net::iface::lookup_in(0, "lo").is_none();
+        if adds_lo {
+            narf_net::iface::register_loopback_iface();
+        }
         let socket = SocketFile::new(AF_INET6, SOCK_DGRAM);
         let outcome = body(&socket);
         socket.release_groups6();
+        if adds_lo {
+            narf_net::iface::unregister("lo");
+        }
         match outcome {
             Ok(()) => TestResult::Pass,
             Err(why) => TestResult::Fail(why),

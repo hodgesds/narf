@@ -14691,12 +14691,21 @@ fn bridge_pump() {
     });
 }
 
+/// [`bridge_pump`], and when it is due again: a timer is served within a tick even where
+/// `done` or a turn of the loop is slow, as in an emulated machine.
+#[inline(never)]
+fn bridge_pump_for_a_tick() -> narf_time::Deadline {
+    bridge_pump();
+    narf_time::Deadline::after_ms(1)
+}
+
 #[inline]
 pub fn responsive_spin_until<F: FnMut() -> bool>(
     mut done: F,
     deadline: narf_time::Deadline,
 ) -> bool {
     let mut i: u32 = 0;
+    let mut next_pump = deadline;
     loop {
         if done() {
             note_forward_progress();
@@ -14709,10 +14718,11 @@ pub fn responsive_spin_until<F: FnMut() -> bool>(
             }
             return done;
         }
-        if i & 0xFFF == 0 {
-            bridge_pump();
+        let pump = i & 0xFFF == 0 || next_pump.expired();
+        if pump {
+            next_pump = bridge_pump_for_a_tick();
         }
-        if i & 0xFF == 0 {
+        if pump || i & 0xFF == 0 {
             narf_lib::sync::service_masked_spin();
         }
         core::hint::spin_loop();
