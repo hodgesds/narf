@@ -447,13 +447,14 @@ fn smoke_mvm_gen2_wowlan_offloads_interface_arp_and_ns_addresses() -> TestResult
         };
         let mut tentative = link_local;
         tentative[15] ^= 1;
-        narf_net::ipv6::addrs::add(entry(
-            link_local,
-            narf_net::ipv6::addrs::AddrState::Preferred,
-        ));
+        // The newest address of a scope is listed first (ipv6_link_dev_addr).
         narf_net::ipv6::addrs::add(entry(
             tentative,
             narf_net::ipv6::addrs::AddrState::Tentative,
+        ));
+        narf_net::ipv6::addrs::add(entry(
+            link_local,
+            narf_net::ipv6::addrs::AddrState::Preferred,
         ));
         let result = (|| {
             h.device
