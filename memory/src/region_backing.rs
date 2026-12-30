@@ -85,6 +85,8 @@ pub struct RegionBacking {
     /// Which page of the area page 0 is. Counted from where the area began, so it may be
     /// below 0, as two's complement.
     area_page: u64,
+    /// See [`Self::home_offset`].
+    home_offset: u64,
     #[cfg(any(test, feature = "kernel-test"))]
     fail_next_reserve: bool,
 }
@@ -108,6 +110,7 @@ impl RegionBacking {
             head: 0,
             area: AreaId(AtomicU64::new(0)),
             area_page: 0,
+            home_offset: 0,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         }
@@ -145,6 +148,7 @@ impl RegionBacking {
             head: 0,
             area: AreaId::default(),
             area_page: 0,
+            home_offset: 0,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         })
@@ -164,6 +168,25 @@ impl RegionBacking {
         if !self.blocks.is_empty() {
             self.area.get();
         }
+    }
+
+    /// What an address in the mapping needs added to it to be the one where its page
+    /// belongs, in two's complement. A private page belongs where it was first, and `mremap`
+    /// does not change that: parent and child have a page that they share at one place, though
+    /// not at one address. 0 for a mapping that is where it was made, or was moved before it had
+    /// a page (`vma_start_anon_pgoff`, `linear_anon_page_index`).
+    pub(crate) fn home_offset(&self) -> u64 {
+        self.home_offset
+    }
+
+    /// `mremap` moves the mapping from `from` to `to`, and its pages belong where they did.
+    pub(crate) fn move_from(&mut self, from: u64, to: u64) {
+        self.home_offset = self.home_offset.wrapping_add(from).wrapping_sub(to);
+    }
+
+    /// The mapping never had a page, so those that come belong where it is now (`copy_vma`).
+    pub(crate) fn settle_here(&mut self) {
+        self.home_offset = 0;
     }
 
     /// Logical prefix length. This is NOT the number of allocated slots.
@@ -362,6 +385,7 @@ impl RegionBacking {
         let mut copy = Self::new();
         copy.area = self.area.clone();
         copy.area_page = self.area_page.wrapping_add(first as u64);
+        copy.home_offset = self.home_offset;
         copy.len = end.saturating_sub(first);
         // An unaligned source block may straddle two destination blocks, and
         // neighboring source chunks may share the boundary block. Count the
@@ -412,6 +436,7 @@ impl RegionBacking {
             head: self.head,
             area: self.area.clone(),
             area_page: self.area_page,
+            home_offset: self.home_offset,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         })
@@ -589,6 +614,53 @@ mod tests {
         }
         Ok(())
     }
+
+    /// A page belongs to the same address in a copy, and in a piece that was cut off or moved.
+    fn homes_follow_the_pages() -> Result<(), &'static str> {
+        const FROM: u64 = 0x1000_0000;
+        const TO: u64 = 0x3000_0000;
+        let pages = || (1..=8).map(|n| PhysAddr::new(n * 4096));
+        let home = |backing: &RegionBacking, at: u64| at.wrapping_add(backing.home_offset());
+        let mut parent: RegionBacking = pages().collect();
+        if home(&parent, FROM) != FROM {
+            return Err("a mapping that never moved is not at home");
+        }
+        parent.move_from(FROM, TO);
+        let child = parent.try_clone().map_err(|_| "clone failed")?;
+        let mut piece = child.try_window(2, 4).map_err(|_| "split failed")?;
+        if home(&child, TO) != FROM || home(&piece, TO + 2 * 4096) != FROM + 2 * 4096 {
+            return Err("a copy or a piece belongs somewhere else");
+        }
+        piece.prepend(1);
+        if home(&piece, TO + 4096) != FROM + 4096 {
+            return Err("a mapping that grew down belongs somewhere else");
+        }
+        piece.move_from(TO + 4096, FROM + 4096);
+        if piece.home_offset() != 0 {
+            return Err("a piece that came back is not at home");
+        }
+        parent.settle_here();
+        if home(&parent, TO) != TO {
+            return Err("a mapping without a page belongs where it was");
+        }
+        Ok(())
+    }
+    #[test]
+    fn region_backing_homes_follow_the_pages() {
+        homes_follow_the_pages().unwrap();
+    }
+    #[cfg(feature = "kernel-test")]
+    fn smoke_region_backing_homes_follow_the_pages() -> narf_kernel_test::TestResult {
+        match homes_follow_the_pages() {
+            Ok(()) => narf_kernel_test::TestResult::Pass,
+            Err(why) => narf_kernel_test::TestResult::Fail(why),
+        }
+    }
+    #[cfg(feature = "kernel-test")]
+    narf_kernel_test::kernel_test_in!(
+        "memory/region_backing",
+        smoke_region_backing_homes_follow_the_pages
+    );
     #[cfg(feature = "kernel-test")]
     fn smoke_region_backing_places_follow_the_pages() -> narf_kernel_test::TestResult {
         match places_follow_the_pages() {

@@ -3089,9 +3089,7 @@ pub(crate) fn keep_page_that_moved(old: PhysAddr, new: PhysAddr) {
     let id = crate::cgroup_charge::charge_memcg(id, PAGE_SIZE).unwrap_or(0);
     record_user_block(old, id, PageKind::Anon, PAGE_SIZE);
     // Who has it may have no leaf of it.
-    if let Some((family, [first, last])) = crate::lru::forked_at(new) {
-        crate::lru::set_file_key(old, [family, first, last]);
-    }
+    crate::lru::copy_fork_note(new, old);
     crate::rmap::count_mapped(old);
 }
 

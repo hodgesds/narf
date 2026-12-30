@@ -26,8 +26,10 @@
 //! So every owner is asked for the page by name and checks that it is still in this frame,
 //! with its own lock held, before anything happens to it.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
+use alloc::sync::Weak;
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::address_space::fork_family::{self, Budget};
@@ -163,10 +165,6 @@ pub fn deactivate_file(phys: PhysAddr, busy: bool) {
 #[derive(Default)]
 pub(crate) struct Spaces {
     met: BTreeMap<u64, Option<Met>>,
-    /// The fork families met, each with all who are in it.
-    families: BTreeSet<u64>,
-    /// Which of `met` are in which of them, by family and root.
-    members: BTreeSet<(u64, u64)>,
     /// The cgroup that the pass is for, 0 for none.
     target: u32,
 }
@@ -228,57 +226,78 @@ impl Spaces {
     }
 
     /// [`Self::meet`] for all who have a page. Each is looked for among all tasks. So if there
-    /// are several, the family of one comes before the next: mostly they are of it. That goes
-    /// through a few times as many address spaces as there are owners at the most.
-    pub(crate) fn meet_all(&mut self, owners: impl ExactSizeIterator<Item = Owner>) {
-        // A pass for a cgroup asks for the process of each in any case.
-        let several = self.target == 0 && owners.len() > 1;
-        let mut most = if several { 4 * owners.len() } else { 0 };
+    /// are several, the family of one is gone through for the others first: mostly they are of
+    /// it.
+    pub(crate) fn meet_all(&mut self, owners: impl Iterator<Item = Owner>) {
+        let mut roots: Vec<u64> = Vec::new();
         for Owner { root, .. } in owners {
             if self.met.contains_key(&root.as_u64()) {
                 continue;
             }
+            // A pass for a cgroup asks for the process of each in any case.
+            if self.target != 0 || roots.try_reserve(1).is_err() {
+                self.meet(root);
+            } else {
+                roots.push(root.as_u64());
+            }
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        while let Some(root) = roots.pop() {
+            let root = PhysAddr::new(root);
             self.meet(root);
-            if most != 0 {
-                let family = self.there(root).map_or(0, AddressSpace::fork_family);
-                most -= self.meet_family(family, most);
+            let family = self.there(root).map_or(0, AddressSpace::fork_family);
+            if family != 0 && !roots.is_empty() {
+                self.meet_family(family, &roots);
+                roots.retain(|root| !self.met.contains_key(root));
             }
         }
     }
 
-    /// Keep the address spaces of `family`, for [`Self::members`]. It goes through `most` at
-    /// the most, and returns how many it went through. One that is missed, or joins the
-    /// family later, has its pages stay for this time.
-    pub(crate) fn meet_family(&mut self, family: u64, most: usize) -> usize {
-        if family == 0 || self.families.contains(&family) {
-            return 0;
-        }
-        let matches = (self.target == 0).then_some(true);
-        let (met, members) = (&mut self.met, &mut self.members);
-        let seen = fork_family::for_each_member(family, most, |space| {
-            let Some(space) = LateUser::take(|| space.upgrade()) else {
-                return;
-            };
-            let root = space.root.as_u64();
-            let there = (met.entry(root)).or_insert_with(|| Some(Met::new(space, matches)));
-            if there.is_some() {
-                members.insert((family, root));
+    /// Keep those of `family` whose page-table roots are among `roots`, which are in order.
+    fn meet_family(&mut self, family: u64, roots: &[u64]) {
+        let met = &mut self.met;
+        let mut left = roots.len();
+        let wants = |root: PhysAddr| roots.binary_search(&root.as_u64()).is_ok();
+        fork_family::for_each_member(family, 0, wants, |root, space| {
+            if let Some(space) = LateUser::take(|| space.upgrade()) {
+                met.insert(root.as_u64(), Some(Met::new(space, Some(true))));
+            }
+            left = left.saturating_sub(1);
+            if left == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
         });
-        if seen < most {
-            self.families.insert(family);
+    }
+
+    /// Have `look` look at the address space of a fork family that `space` leads to, whose
+    /// page tables are at `root`. It is kept, for [`Self::there`], if the answer is yes. One that
+    /// is gone or about to be has its pages stay for this time.
+    pub(crate) fn ask(
+        &mut self,
+        root: PhysAddr,
+        space: &Weak<AddressSpace>,
+        look: &mut dyn FnMut(&AddressSpace) -> bool,
+    ) {
+        if let Some(met) = self.met.get(&root.as_u64()) {
+            if let Some(met) = met {
+                look(&met.space);
+            }
+            return;
         }
-        seen
+        let Some(space) = LateUser::take(|| space.upgrade()) else {
+            return;
+        };
+        let met = Met::new(space, (self.target == 0).then_some(true));
+        if look(&met.space) {
+            self.met.insert(root.as_u64(), Some(met));
+        }
     }
 
     pub(crate) fn there(&self, root: PhysAddr) -> Option<&AddressSpace> {
         Some(&self.met.get(&root.as_u64())?.as_ref()?.space)
-    }
-
-    /// Those of `family`, once it was met.
-    pub(crate) fn members(&self, family: u64) -> impl Iterator<Item = &AddressSpace> {
-        (self.members.range((family, 0)..=(family, u64::MAX)))
-            .filter_map(move |&(_, root)| self.there(PhysAddr::new(root)))
     }
 
     /// `folio_referenced_one` for the mapping `owner` of the page at `phys`. A process outside
@@ -738,11 +757,7 @@ pub(crate) fn reclaim_pages(pages: &[Isolated]) -> usize {
         by: 0,
         only_writeback: false,
     };
-    // A program waits for it.
-    let mut budget = Budget::of_pass(&ReclaimCtx {
-        flags: ReclaimFlags::DIRECT,
-        ..ReclaimCtx::global(pages.len())
-    });
+    let mut budget = Budget::of_pass(&ReclaimCtx::global(pages.len()));
     let mut freed = 0;
     for part in pages.chunks(CLUSTER) {
         let mut taken = Cluster::new();

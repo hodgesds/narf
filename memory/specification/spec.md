@@ -954,11 +954,16 @@ pub fn lru::memcg_offline(id: u32);
 /// else can find the page there, and goes with the page when that is migrated.
 pub type lru::FileKey = [u64; 3];
 pub fn lru::set_file_key(phys: PhysAddr, key: FileKey);
-/// A private page has in the same place in which fork family it is, and at which address the
-/// first and the last fork left it to a child (`fork_family`). Fork writes that where it
-/// counts its reference. `word` is that of the frame.
-pub(crate) fn lru::note_fork(phys: PhysAddr, word: u32, family: u64, va: u64, alone: bool);
-pub(crate) fn lru::forked_at(phys: PhysAddr) -> Option<(u64, [u64; 2])>;
+/// A private page has in the same place in which fork family it is, where it belongs in all of
+/// that (`home`, Linux `folio->index`), and the number of the first address space that left it
+/// to a child (`oldest`, 0 if that is not certain): whoever has it without an owner in the
+/// reverse map has none that is smaller. Fork writes that where it counts its reference. `word`
+/// is that of the frame, and `own` the number of the parent.
+pub(crate) struct lru::ForkNote { pub(crate) family: u64, pub(crate) home: u64, pub(crate) oldest: u64 }
+pub(crate) fn lru::note_fork(phys: PhysAddr, word: u32, family: u64, home: u64, alone: bool, own: u64);
+pub(crate) fn lru::fork_note(phys: PhysAddr) -> Option<ForkNote>;
+/// The page at `from` is in two frames from now on, and `to` is the other one.
+pub(crate) fn lru::copy_fork_note(from: PhysAddr, to: PhysAddr);
 /// Use of a page through a file (`folio_mark_accessed`): the first one marks it, the second
 /// one makes it active. A mapping of shared pages that ends, gets guard markers there, or lets
 /// go of them (`MADV_DONTNEED`), counts as one use of each that was used through it
@@ -1622,9 +1627,10 @@ impl UserPagePin {
 ///     holds it, and migrate::migrate_shared_private_page moves that to another
 ///     node for all of them. A frame with more references than holders, but for
 ///     that of the swap cache, stays (MigrateError::Raced; Pinned for one that
-///     the kernel keeps, as of the vDSO, or the zero page of KSM). It asks 2^15
-///     times at most whether an address space has the page at an address, and
-///     migrate_misplaced_shared_page, for the page fault of NUMA balancing, 2^10.
+///     the kernel keeps, as of the vDSO, or the zero page of KSM). However many
+///     address spaces may have the page, it is moved in the page fault of NUMA
+///     balancing too, and one whose other holders have just unmapped it moves
+///     like the rest.
 /// All of this holds on x86_64 and aarch64 alike.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
@@ -2525,6 +2531,8 @@ impl AddressSpace {
     /// Publish an ordinary private anonymous VMA. Compatible neighbours are
     /// coalesced best-effort while preserving each materialized page's virtual
     /// offset; padding needed before appending a resident prefix is fallible.
+    /// One that `mremap` moved with its pages is compatible with those whose
+    /// pages belong beside its own (`can_vma_merge_after`).
     /// COW is retained but ignored for compatibility because its authority is
     /// per backing page.
     /// Held to `vm.max_map_count` and to every limit in `limits`.
@@ -3639,6 +3647,18 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   separate. Merge preparation reserves by source block counts, and preserves
   every frame's page offset without allocating the gap. Reserve failure leaves
   the VMAs separate.
+  A private page belongs where it was first, in every address space that has it
+  since a fork. A backing remembers how far away from there it is
+  (`RegionBacking::home_offset`, Linux `vma_start_anon_pgoff`): 0 until `mremap` moves
+  the mapping with pages in it. A mapping that never had one belongs where it is
+  after a move too (`copy_vma`), as does what comes to the source of
+  `MREMAP_DONTUNMAP` afterwards (`dontunmap_complete`). Splits and forks keep the
+  distance, neighbours are joined only if they have the same one, and a stack
+  that was moved up does not grow to where a page would belong below address 0
+  (`expand_downwards`). The mappings with a distance are in a table of their own in the
+  address space (`moved_ranges`, for the interval tree of an `anon_vma`), by the logarithm of
+  their length and by where they belong. One that moved nothing has no such table,
+  only a null pointer. The memory cgroup is charged for a row with its mapping.
   File, shared, heap, stack, and special mappings never carry ordinary
   anonymous provenance. A region-wide COW marker is ignored only for
   compatibility and ORed into a complete-logical-prefix merge; virtual addresses, PTEs,
@@ -4402,41 +4422,41 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   in the fork. Whoever is charged for its address space is charged for the tables,
   past a limit if need be, and not the task that reclaims. They come from the
   reserve that reclaim may use, never by way of reclaim; without memory for one the
-  page stays. A pass builds as many as it frees such pages, 64, and a quarter of what
+  page stays. A pass builds as many (`Budget`) as it frees such pages, 64, and a quarter of what
   the node has above its `min` watermark, but not that for a cgroup. A page that
   needs more stays, so a program with many children cannot have reclaim take more
   memory than it gives.
 - **The holders of a private page are its owners in the reverse map and those of
   their fork family that have it without a leaf** (`fork_family`; Linux `anon_vma`
   and `rmap_walk_anon`). Fork makes no leaf and records no owner for a page of the
-  child, so a page
-  there has neither before its first access. It lies at the address
-  where the parent had it, since a move records an owner, or behind
-  `PROT_NONE`, where there is no leaf, the new address in the page itself
-  (`AddressSpace::found_at`). Address spaces
+  child, so a page there has neither before its first access, nor behind `PROT_NONE`
+  after a move. Address spaces
   that forked from one another are in one family from the first fork on until
   their last user ends; `execve` makes one in none. Rows are weak references under a
   leaf lock. Whoever needs all holders compares what the reverse map names with
-  the references of the frame, and only if there are more asks each member of the
-  family for its region's backing at the addresses known: those of the owners, and two
-  that the page itself tells, where the first and the last fork, or such a move, left it
-  (`lru::note_fork`, Linux `folio->mapping` and `index`). So a page that nobody maps is
-  found too, which stays on its list until it is freed. These questions,
-  taking the members from the list, and going through the addresses that ksmd knows
-  count against a limit of each pass (`Budget`, a part of its `scan_control`): 2^18, or
-  2^15 for a task that reclaims itself, and none for the last pass before the OOM killer.
-  The questions to those whom the reverse map names have none, as in Linux. A page that KSM
+  the references of the frame, and only if there are more asks the members of the
+  family for the page, until there are none missing. The page itself tells the family
+  and where it belongs (`lru::note_fork`, Linux `folio->mapping` and `index`), which is one
+  place for all of them, however often and whoever moved it. So each is asked once: for its
+  region's backing there, and at the same place in the mappings that it moved
+  (`moved_ranges`), of which any number may have come from there. Those who are older than
+  the first that left the page to a child are not asked, nor those whom the reverse map
+  names. A page that nobody maps is found too, which stays on its list until it is freed.
+  The search has no limit, as in Linux: a program that forks more often has the pass take
+  longer for a page, and does not have the page stay. The list of a family is read 64 rows at
+  a time and an address space goes through 64 moved mappings at a time, since these locks keep
+  interrupts off, and others get the CPU between the parts of a family (`cond_resched`).
+  Only those who have the page are kept, so what a search needs of memory goes by the holders of
+  the page and not by the size of the family. A page that KSM
   merged is at unrelated addresses in unrelated
   families, so each family is asked at those that the page has there. Where nobody of a
   family has a leaf, ksmd knows the address, from when it last came by (`ksm::places_of`,
   Linux `rmap_walk_ksm`), also once the address space that it met the page in has ended:
   its record goes with ksmd's next scan (`__ksm_exit`), which finds the page in the others.
-  The list is read 64 rows at a time, since its lock keeps
-  interrupts off. The answer is a hint: every holder is checked
+  `mremap` gives a merged page a copy, so it stays where ksmd met it. The answer is a hint:
+  every holder is checked
   again under its region lock, and the references decide. A holder that is not in
   the family yet, or came or went meanwhile, does not fit them, and the page stays.
-  A page that somebody has at an address which neither an owner, the page nor ksmd tells
-  stays too.
 - **A page that KSM merged goes the same way**, also with one mapping left, and
   is locked meanwhile, so that ksmd maps it nowhere else. The slot remembers that
   its entries can be of areas that have nothing to do with each other. What is read

@@ -12,14 +12,15 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{fork_family, swap_out_of_all, AddressSpace, Budget, SharedSwapOut, Spaces};
+use super::{swap_out_of_all, AddressSpace, Budget, SharedSwapOut, Spaces};
+use crate::address_space::fork_family::__count_members;
 use crate::address_space::late_put::__put_last_users_after;
-use crate::address_space::{AddressSpaceError, Region, RegionPerms, UserPagePin};
+use crate::address_space::{AddressSpaceError, MremapLimits, Region, RegionPerms, UserPagePin};
 use crate::frame::cow;
 use crate::leaf::{__set_accessed_for_test, missing_tables};
 use crate::migrate::{migrate_shared_private_page, MigrateError};
 use crate::paging::{flags_at, translate};
-use crate::reclaim::{AnonScan, ReclaimCtx, ReclaimFlags};
+use crate::reclaim::{AnonScan, ReclaimCtx};
 use crate::vmstat::{kind_of, PageKind};
 use crate::{PhysAddr, VirtAddr, ZramBackend};
 
@@ -149,15 +150,7 @@ fn swap_out(
 /// How many of the pages in `frames` one pass frees for all who have them, `wanted` at the
 /// most.
 pub(super) fn take(frames: &[u64], wanted: usize, scan: AnonScan) -> usize {
-    let ctx = ReclaimCtx {
-        flags: ReclaimFlags::DIRECT,
-        ..ReclaimCtx::global(wanted)
-    };
-    take_with(&mut Budget::of_pass(&ctx), frames, wanted, scan)
-}
-
-/// [`take`] with what is left of `budget`.
-fn take_with(budget: &mut Budget, frames: &[u64], wanted: usize, scan: AnonScan) -> usize {
+    let budget = &mut Budget::of_pass(&ReclaimCtx::global(wanted));
     let spaces = &mut Spaces::default();
     SharedSwapOut { spaces, budget }.swap_out_frames(frames, wanted, scan)
 }
@@ -372,8 +365,10 @@ fn run_family(body: impl FnOnce() -> Result<u64, TestResult>) -> TestResult {
     run(|| {
         let family = body()?;
         check(family != 0, "a fork made no family")?;
-        let left = fork_family::for_each_member(family, usize::MAX, |_| {});
-        check(left == 0, "an address space that ended is in its family")
+        check(
+            __count_members(family) == 0,
+            "an address space that ended is in its family",
+        )
     })
 }
 
@@ -450,63 +445,196 @@ fn smoke_swap_page_that_nobody_maps() -> TestResult {
 }
 kernel_test_in!("memory/swap", smoke_swap_page_that_nobody_maps);
 
-/// A page that a parent moved between two forks, and then again, is at three addresses. Two
-/// of them only the page itself tells, also after it went to another frame. It leaves all, and
-/// does so too once the parent has ended.
-fn smoke_swap_page_at_several_addresses() -> TestResult {
-    const PLACES: [u64; 3] = [
-        0x0000_0080_34d0_0000,
-        0x0000_0080_34e0_0000,
-        0x0000_0080_34f0_0000,
-    ];
+/// `mremap` of the page at `from`.
+fn relocate(space: &AddressSpace, from: VirtAddr, to: VirtAddr) -> Check {
+    // SAFETY: the fixture's live, inactive root.
+    unsafe { space.relocate_region(from, PAGE, to, PAGE) }.map_err(|_| TestResult::Fail("mremap"))
+}
+
+/// Move the page of `space` at `at`, for everybody who has it, to another frame on its node.
+fn migrate(space: &Process, at: VirtAddr) -> Result<PhysAddr, TestResult> {
+    let phys = frame(space, at);
+    // SAFETY: a live frame.
+    let node = unsafe { crate::frame::narf_phys_node(phys.raw()) };
+    let moved = migrate_shared_private_page(&space.0, at, phys, node)
+        .map_err(|_| TestResult::Fail("the page did not move"))?;
+    check(moved != phys, "the page is where it was")?;
+    Ok(moved)
+}
+
+/// A parent that moves a page before each fork leaves it to every child at another address. None
+/// of these touches it, and one leaves it to a child of its own after two more moves. It is
+/// found with all of them, also once the parent has ended and nobody maps it: it moves to
+/// another frame for all, and goes to swap for all.
+fn smoke_swap_page_at_many_addresses() -> TestResult {
+    const BASE: u64 = 0x0000_0080_34d0_0000;
+    const FORKS: u64 = 6;
     run_family(|| {
-        let [first, second, third] = PLACES.map(|base| page(base, 0));
-        let parent = Process::new(mapped(PLACES[0], &[0x7d])?);
-        let relocate = |from, to| {
-            // SAFETY: the fixture's live, inactive root.
-            unsafe { parent.relocate_region(from, PAGE, to, PAGE) }
-                .map_err(|_| TestResult::Fail("mremap"))
-        };
-        let one = parent.fork()?;
-        relocate(first, second)?;
-        let other = parent.fork()?;
-        relocate(second, third)?;
-        let phys = frame(&parent, third);
+        let place = |index: u64| page(BASE + index * 0x20_0000, index);
+        let parent = Process::new(mapped(BASE, &[0x7d])?);
+        let mut all = Vec::new();
+        for index in 0..FORKS {
+            all.push((parent.fork()?, place(index)));
+            relocate(&parent, place(index), place(index + 1))?;
+        }
+        // This one has it mapped after a move, and its child has not.
+        relocate(&all[2].0, all[2].1, place(20))?;
+        relocate(&all[2].0, place(20), place(21))?;
+        all[2].1 = place(21);
+        all.push((all[2].0.fork()?, place(21)));
+        let phys = frame(&parent, place(FORKS));
+        let holders = FORKS as usize + 2;
         check(
-            has(&one, first, phys) && has(&other, second, phys),
-            "the three do not share the page",
+            cow::count(phys) as usize == holders
+                && all.iter().all(|(space, at)| has(space, *at, phys)),
+            "they do not share the page",
         )?;
-        check(crate::rmap::owner_count(phys) == 1, "a child is an owner")?;
-        // SAFETY: a live frame.
-        let node = unsafe { crate::frame::narf_phys_node(phys.raw()) };
-        let moved = migrate_shared_private_page(&parent.0, third, phys, node)
-            .map_err(|_| TestResult::Fail("the page did not move"))?;
         check(
-            has(&parent, third, moved) && has(&one, first, moved) && has(&other, second, moved),
+            crate::rmap::owner_count(phys) == 2,
+            "a child that touched nothing is an owner",
+        )?;
+        let moved = migrate(&parent, place(FORKS))?;
+        check(
+            has(&parent, place(FORKS), moved)
+                && all.iter().all(|(space, at)| has(space, *at, moved)),
             "it moved for some of them",
         )?;
-        check(pass(&parent) == 1, "the page stayed")?;
-        for (space, at) in [(&parent, third), (&one, first), (&other, second)] {
-            check(space.is_page_swapping(at), "one of them kept the page")?;
-            check(reads(space, at, 0x7d), "the contents")?;
-        }
-        // It is back in another frame, and forks of the children tell where they left it.
         let family = parent.fork_family();
         drop(parent);
-        let (last, cousin) = (one.fork()?, other.fork()?);
-        drop((one, other));
-        let phys = frame(&last, first);
+        // The one that has it mapped goes too.
+        drop(all.remove(2));
         check(
-            has(&cousin, second, phys) && crate::rmap::owner_count(phys) == 0,
+            crate::rmap::owner_count(moved) == 0 && cow::count(moved) as usize == holders - 2,
+            "somebody maps the page, or has it beside the children",
+        )?;
+        let moved = migrate(&all[0].0, all[0].1)?;
+        check(
+            all.iter().all(|(space, at)| has(space, *at, moved)),
+            "it moved for some of the children",
+        )?;
+        check(pass(&all[0].0) == 1, "the page stayed")?;
+        for (space, at) in &all {
+            check(space.is_page_swapping(*at), "one of them kept the page")?;
+        }
+        check(crate::swap_stats().resident == 1, "not one slot for all")?;
+        for (space, at) in &all {
+            check(reads(space, *at, 0x7d), "the contents")?;
+        }
+        // It is back in another frame, and forks of the children tell where it belongs.
+        let last = all[4].0.fork()?;
+        let (cousin, at) = (all[0].0.fork()?, all[0].1);
+        let there = all[4].1;
+        drop(all);
+        let phys = frame(&last, there);
+        check(
+            has(&cousin, at, phys) && crate::rmap::owner_count(phys) == 0,
             "the two do not share a page that nobody maps",
         )?;
         check(pass(&last) == 1, "the page that nobody maps stayed")?;
-        check(reads(&last, first, 0x7d), "the last contents")?;
-        check(reads(&cousin, second, 0x7d), "the cousin's contents")?;
+        check(reads(&last, there, 0x7d), "the last contents")?;
+        check(reads(&cousin, at, 0x7d), "the contents of the cousin")?;
         Ok(family)
     })
 }
-kernel_test_in!("memory/swap", smoke_swap_page_at_several_addresses);
+kernel_test_in!("memory/swap", smoke_swap_page_at_many_addresses);
+
+/// Several pages of one program can have been at one address, one after the other. Each is found
+/// with a child that has touched none of them.
+fn smoke_swap_pages_that_were_at_one_address() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3540_0000;
+    const TIMES: u64 = 5;
+    run_family(|| {
+        let from = page(BASE, 0);
+        let place = |index: u64| page(BASE + 0x20_0000, 2 * index);
+        let parent = Process::new(mapped(BASE, &[0x40])?);
+        for index in 0..TIMES {
+            // The mapping stays where it is, and the page goes (`MREMAP_DONTUNMAP`).
+            parent
+                .with_vma_transaction(|| {
+                    // SAFETY: the transaction is held, and the root is the fixture's live one.
+                    unsafe {
+                        parent.dontunmap_region_locked_limited(
+                            from,
+                            PAGE,
+                            place(index),
+                            MremapLimits::UNLIMITED,
+                        )
+                    }
+                })
+                .map_err(|_| TestResult::Fail("mremap"))?;
+            check(reads(&parent, from, 0), "the new page is not empty")?;
+            let phys = frame(&parent, from);
+            // SAFETY: the page that the parent alone has, in the direct map.
+            unsafe {
+                core::ptr::write_bytes(
+                    phys.kernel_mut_ptr::<u8>(),
+                    0x41 + index as u8,
+                    PAGE as usize,
+                );
+            }
+        }
+        let child = parent.fork()?;
+        let pages = TIMES as usize + 1;
+        check(
+            child.region_count() == pages && parent.__test_resident_pages().len() == pages,
+            "not a page for each time",
+        )?;
+        for index in [0, TIMES - 1] {
+            let moved = migrate(&parent, place(index))?;
+            check(
+                has(&parent, place(index), moved) && has(&child, place(index), moved),
+                "a page moved for one of the two",
+            )?;
+        }
+        check(pass(&parent) == pages, "a page stayed")?;
+        for space in [&parent, &child] {
+            check(
+                reads(space, from, 0x40 + TIMES as u8),
+                "contents of the last page",
+            )?;
+            for index in 0..TIMES {
+                check(
+                    reads(space, place(index), 0x40 + index as u8),
+                    "contents of a page that moved",
+                )?;
+            }
+        }
+        Ok(parent.fork_family())
+    })
+}
+kernel_test_in!("memory/swap", smoke_swap_pages_that_were_at_one_address);
+
+/// Of many that forked from one another all but the first and the last have unmapped the page.
+/// These two are found, however many there are in between.
+fn smoke_swap_page_that_the_last_of_many_has() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3500_0000;
+    const MANY: usize = 150;
+    run_family(|| {
+        let parent = Process::new(mapped(BASE, &[0x7e])?);
+        let at = page(BASE, 0);
+        let mut others = Vec::new();
+        for _ in 0..MANY {
+            others.push(parent.fork()?);
+        }
+        let last = parent.fork()?;
+        for other in &others {
+            // The reference may wait in a batch still. A pass sees to that.
+            other
+                .unmap_region(at)
+                .map_err(|_| TestResult::Fail("munmap"))?;
+        }
+        check(
+            __count_members(parent.fork_family()) == MANY + 2,
+            "not everybody is in the family",
+        )?;
+        check(pass(&parent) == 1, "the page stayed")?;
+        check(last.is_page_swapping(at), "the last kept the page")?;
+        check(reads(&last, at, 0x7e), "the contents of the last")?;
+        check(reads(&parent, at, 0x7e), "the parent's contents")?;
+        Ok(parent.fork_family())
+    })
+}
+kernel_test_in!("memory/swap", smoke_swap_page_that_the_last_of_many_has);
 
 /// A child moves a page that it has not touched to where nobody may use it, so that it has
 /// neither a leaf nor an owner there. It moves to another frame for both, and goes to swap for
@@ -595,56 +723,6 @@ kernel_test_in!(
     "memory/migrate",
     smoke_migrate_page_that_one_keeps_is_on_a_list
 );
-
-/// A pass that has asked all that it may looks for nobody, and takes a page still whose
-/// mappings are all on record. One that has not finds the child, and has asked for that.
-fn smoke_swap_pass_asks_so_often_and_no_more() -> TestResult {
-    const BASE: u64 = 0x0000_0080_3500_0000;
-    run_family(|| {
-        let parent = Process::new(mapped(BASE, &[0x7e, 0x7f])?);
-        let child = parent.fork()?;
-        let (at, other) = (page(BASE, 0), page(BASE, 1));
-        check(reads(&child, other, 0x7f), "the child's contents")?;
-        let frames = [at, other].map(|at| frame(&parent, at).raw());
-        let budget = |flags| {
-            Budget::of_pass(&ReclaimCtx {
-                flags,
-                ..ReclaimCtx::global(2)
-            })
-        };
-        let mut spent = budget(ReclaimFlags::KSWAPD);
-        spent.asked(spent.asks());
-        check(
-            take_with(&mut spent, &frames, 2, ANY) == 1 && spent.asks() == 0,
-            "not just the page went that both have mapped",
-        )?;
-        check(
-            has(&parent, at, PhysAddr::new(frames[0])),
-            "a pass has no end",
-        )?;
-        let mut fresh = budget(ReclaimFlags::DIRECT);
-        let all = fresh.asks();
-        check(
-            take_with(&mut fresh, &frames[..1], 1, ANY) == 1 && fresh.asks() < all,
-            "the child was not looked for, or that does not count",
-        )?;
-        let last = budget(ReclaimFlags::DIRECT.union(ReclaimFlags::LAST_TRY));
-        check(
-            last.asks() == usize::MAX && budget(ReclaimFlags::KSWAPD).asks() > all,
-            "not the most for the last try, and more for kswapd than for a task",
-        )?;
-        for (space, at, byte) in [
-            (&parent, at, 0x7e),
-            (&child, at, 0x7e),
-            (&parent, other, 0x7f),
-            (&child, other, 0x7f),
-        ] {
-            check(reads(space, at, byte), "the contents")?;
-        }
-        Ok(parent.fork_family())
-    })
-}
-kernel_test_in!("memory/swap", smoke_swap_pass_asks_so_often_and_no_more);
 
 /// The page is found when one of them has moved it.
 fn smoke_swap_page_of_a_moved_mapping() -> TestResult {

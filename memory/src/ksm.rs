@@ -1003,22 +1003,21 @@ fn unmerge(aspace: &AddressSpace, lo: u64, hi: u64) -> Result<(), KsmError> {
 /// address of each `rmap_item`). That of an address space which is in no family is left out,
 /// for no other can have the page through it. Nothing if KSM did not merge the page.
 ///
-/// It goes through `most` mappings at the most, and returns how many it went through: with
-/// those that have ended since, there can be many more than the page has now. A caller that
-/// misses somebody leaves the page alone. No spinlock may be held.
-pub(crate) fn places_of(phys: PhysAddr, most: usize) -> (Vec<(u64, u64)>, usize) {
+/// With those that have ended since, there can be many more than the page has now. Without
+/// memory some are missing, and a caller that misses somebody leaves the page alone. No
+/// spinlock may be held.
+pub(crate) fn places_of(phys: PhysAddr) -> Vec<(u64, u64)> {
     /// Mappings under one hold of the lock, which keeps interrupts off.
     const BATCH: usize = 256;
 
     let mut places = Vec::new();
     let mut seen = 0;
     let Some(id) = ksm_pages::node_of(phys) else {
-        return (places, seen);
+        return places;
     };
-    while seen < most {
-        let wanted = BATCH.min(most - seen);
+    loop {
         // Not under the lock.
-        if places.try_reserve(wanted).is_err() {
+        if places.try_reserve(BATCH).is_err() {
             break;
         }
         let guard = STATE.lock();
@@ -1027,17 +1026,17 @@ pub(crate) fn places_of(phys: PhysAddr, most: usize) -> (Vec<(u64, u64)>, usize)
             break;
         };
         let rest = node.sharers.get(seen..).unwrap_or_default();
-        let part = &rest[..rest.len().min(wanted)];
+        let part = &rest[..rest.len().min(BATCH)];
         places.extend(part.iter().filter_map(|&(sid, va)| {
             let family = state.slots.get(&sid)?.family;
             (family != 0).then_some((family, va))
         }));
         seen += part.len();
-        if part.len() < wanted {
+        if part.len() < BATCH {
             break;
         }
     }
-    (places, seen)
+    places
 }
 
 /// Whether `aspace` has a KSM page in `[base, base + len)`. mremap asks before it moves
