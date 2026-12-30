@@ -82,6 +82,11 @@ Final handle cleanup rechecks object identity after reserving batch storage.
 DRM atomic commits reserve request lists ahead of the card and event locks.
 Each object can add its old and new CRTC to the event set. A single scanout
 pin fits inline. Preparation can return ENOMEM before changing display state.
+AMD scanout resolves distinct framebuffer IDs in first-use order into
+preallocated storage. At commit it rechecks DRM master and walks the same
+owned request against current plane state without allocating. A changed
+target or an ID reused for a different buffer returns EBUSY before the
+commit changes state or publishes events.
 Connector publication rechecks inventory bounds after unlocked allocation.
 
 `GemPlacement::gpu_run(offset)` supplies a device address and a contiguous

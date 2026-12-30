@@ -6137,9 +6137,7 @@ fn handle_atomic(
 const ATOMIC_REJECT_LOG_LIMIT: usize = 24;
 
 fn note_atomic_rejection(
-    mode_state: &narf_lib::tcb_arena::TcbArc<
-        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
-    >,
+    mode_state: &ModeState,
     flags: u32,
     error: &FsError,
     objects: &[u32],
@@ -6147,64 +6145,92 @@ fn note_atomic_rejection(
     props: &[u32],
     values: &[u64],
 ) {
-    static SEEN: narf_lib::sync::IrqSafeSpinLock<
-        narf_lib::tcb_arena::TcbVec<(u32, u64, narf_lib::tcb_arena::TcbVec<u32>)>,
-    > = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
-    let mut error_text = alloc::string::String::new();
-    let _ = write!(error_text, "{error:?}");
-    // The check that refused it is part of the key: two requests with the
-    // same properties refused by different rules are both worth a line.
+    use narf_lib::tcb_arena::TcbVec;
+    type Key = (u32, FsError, u32, &'static str);
+    type Seen = [Option<(Key, TcbVec<u32>)>; ATOMIC_REJECT_LOG_LIMIT];
+    static SEEN: narf_lib::sync::IrqSafeSpinLock<Seen> =
+        narf_lib::sync::IrqSafeSpinLock::new([const { None }; ATOMIC_REJECT_LOG_LIMIT]);
     let line_at = LAST_INVALID_LINE.load(core::sync::atomic::Ordering::Relaxed);
     let why = last_refusal().unwrap_or("");
-    let error_key = error_text
-        .bytes()
-        .chain(why.bytes())
-        .fold(u64::from(line_at), |h, b| {
-            h.wrapping_mul(31).wrapping_add(u64::from(b))
-        });
-    {
-        let mut seen = SEEN.lock();
-        if seen.len() >= ATOMIC_REJECT_LOG_LIMIT
+    let key = (flags, *error, line_at, why);
+    let known = |seen: &Seen| {
+        seen.last().is_some_and(Option::is_some)
             || seen
                 .iter()
-                .any(|(f, e, p)| *f == flags && *e == error_key && p.as_slice() == props)
-        {
+                .flatten()
+                .any(|(k, p)| *k == key && p.as_slice() == props)
+    };
+    if known(&SEEN.lock()) {
+        return;
+    }
+    let mut saved = TcbVec::new();
+    if saved.try_reserve_exact(props.len()).is_err() {
+        return;
+    }
+    saved.extend_from_slice(props);
+    {
+        let mut seen = SEEN.lock();
+        if known(&seen) {
             return;
         }
-        seen.push((flags, error_key, props.to_vec().into()));
+        let Some(slot) = seen.iter_mut().find(|slot| slot.is_none()) else {
+            return;
+        };
+        *slot = Some((key, saved));
     }
-    let mut line = alloc::string::String::new();
-    let _ = write!(
-        line,
-        "  drm: ATOMIC refused flags={flags:#x} err={error_text} at drm_ioctl_bridge.rs:{line_at} why=\"{why}\":"
+    // Stream into the console's existing formatter. Only take the card
+    // lock for a mode blob lookup, never for string growth or printing.
+    let details = RejectedProperties {
+        mode_state,
+        objects,
+        prop_counts,
+        props,
+        values,
+    };
+    let _ = writeln!(
+        narf_console::Writer,
+        "  drm: ATOMIC refused flags={flags:#x} err={error:?} at drm_ioctl_bridge.rs:{line_at} why=\"{why}\":{details}"
     );
-    let mut at = 0usize;
-    let card = mode_state.lock();
-    for (&object, &count) in objects.iter().zip(prop_counts) {
-        let _ = write!(line, " obj{object}{{");
-        let end = (at + count as usize).min(props.len());
-        for (i, &prop) in props.iter().enumerate().take(end).skip(at) {
-            let value = values.get(i).copied().unwrap_or(0);
-            let _ = write!(line, "{prop:#x}={value:#x}");
-            if prop == CRTC_MODE_ID_PROP_ID && value != 0 {
-                if let Some(mode) = card
-                    .property_blob(value as u32)
-                    .and_then(crate::drm::ioctl::DrmModeModeInfo::from_bytes)
-                {
-                    let _ = write!(
-                        line,
-                        "[{}x{} {}kHz h{} v{}]",
-                        mode.hdisplay, mode.vdisplay, mode.clock, mode.htotal, mode.vtotal
-                    );
+}
+
+struct RejectedProperties<'a> {
+    mode_state: &'a ModeState,
+    objects: &'a [u32],
+    prop_counts: &'a [u32],
+    props: &'a [u32],
+    values: &'a [u64],
+}
+
+impl core::fmt::Display for RejectedProperties<'_> {
+    fn fmt(&self, line: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut at = 0usize;
+        for (&object, &count) in self.objects.iter().zip(self.prop_counts) {
+            write!(line, " obj{object}{{")?;
+            let end = at.saturating_add(count as usize).min(self.props.len());
+            for (i, &prop) in self.props.iter().enumerate().take(end).skip(at) {
+                let value = self.values.get(i).copied().unwrap_or(0);
+                write!(line, "{prop:#x}={value:#x}")?;
+                if prop == CRTC_MODE_ID_PROP_ID && value != 0 {
+                    let timing = self
+                        .mode_state
+                        .lock()
+                        .property_blob(value as u32)
+                        .and_then(crate::drm::ioctl::DrmModeModeInfo::from_bytes);
+                    if let Some(mode) = timing {
+                        write!(
+                            line,
+                            "[{}x{} {}kHz h{} v{}]",
+                            mode.hdisplay, mode.vdisplay, mode.clock, mode.htotal, mode.vtotal
+                        )?;
+                    }
                 }
+                line.write_str(" ")?;
             }
-            line.push(' ');
+            line.write_str("}")?;
+            at = end;
         }
-        line.push('}');
-        at += count as usize;
+        Ok(())
     }
-    drop(card);
-    let _ = writeln!(narf_console::Writer, "{line}");
 }
 
 /// The DRM_MODE_OBJECT_* type and, for a plane, the DRM_PLANE_TYPE_* of
@@ -8519,11 +8545,12 @@ fn note_commit_milestones(
     const MODESET: u8 = 1;
     const PRIMARY: u8 = 2;
     const FULL: u8 = 4;
-    static SEEN: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u8)>> =
-        narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+    static SEEN: narf_lib::sync::IrqSafeSpinLock<[Option<(u64, u8)>; 32]> =
+        narf_lib::sync::IrqSafeSpinLock::new([None; 32]);
     let seen = SEEN
         .lock()
         .iter()
+        .flatten()
         .find(|(o, _)| *o == open)
         .map_or(0, |&(_, bits)| bits);
     if seen == MODESET | PRIMARY | FULL {
@@ -8594,15 +8621,12 @@ fn note_commit_milestones(
         return;
     }
     let mut table = SEEN.lock();
-    match table.iter_mut().find(|(o, _)| *o == open) {
-        Some(entry) => entry.1 |= now,
-        None => {
-            // A bounded table: the oldest open's milestones go first.
-            if table.len() >= 32 {
-                table.remove(0);
-            }
-            table.push((open, now));
-        }
+    if let Some(entry) = table.iter_mut().flatten().find(|(o, _)| *o == open) {
+        entry.1 |= now;
+    } else {
+        // Newest first, evicting the oldest when full.
+        table.rotate_right(1);
+        table[0] = Some((open, now));
     }
 }
 

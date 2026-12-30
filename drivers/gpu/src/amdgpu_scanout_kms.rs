@@ -115,12 +115,15 @@ fn copy_atomic(arg: usize) -> Result<OwnedAtomic, FsError> {
             )
         }
     };
-    let words = |b: Vec<u8>| {
-        b.chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .collect::<Vec<_>>()
+    let words = |b: Vec<u8>| -> Result<Vec<u32>, FsError> {
+        let mut out = commit_vec(b.len() / 4)?;
+        out.extend(
+            b.chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
+        );
+        Ok(out)
     };
-    let counts = words(counts);
+    let counts = words(counts)?;
     let total = counts
         .iter()
         .try_fold(0usize, |n, c| {
@@ -138,16 +141,19 @@ fn copy_atomic(arg: usize) -> Result<OwnedAtomic, FsError> {
             )
         }
     };
+    let mut decoded = commit_vec(total)?;
+    decoded.extend(
+        values
+            .chunks_exact(8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+    );
     Ok(OwnedAtomic {
         flags: req.flags,
         user_data: req.user_data,
-        objects: words(objects),
+        objects: words(objects)?,
         counts,
-        props: words(props),
-        values: values
-            .chunks_exact(8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-            .collect(),
+        props: words(props)?,
+        values: decoded,
     })
 }
 #[cfg(feature = "amdgpu")]
@@ -236,74 +242,89 @@ impl Request {
     fn test_only(&self) -> bool {
         matches!(self,Self::Atomic(a) if a.flags & 0x0100 != 0)
     }
-    fn framebuffer_ids(&self, card: &crate::drm::card::Card) -> Result<Vec<u32>, FsError> {
-        let ids = match self {
-            Self::SetCrtc(r, _) => vec![r.fb_id],
-            Self::PageFlip(r) => vec![r.fb_id],
-            Self::SetPlane(b) => vec![u32::from_le_bytes(b[8..12].try_into().unwrap())],
-            Self::Atomic(a) => atomic_fbs(card, a.request())?,
+    // One final framebuffer per decoded object, including repeated IDs.
+    // Allocate before taking the card lock, never during the second check.
+    fn reserve_targets(&self) -> Result<Targets, FsError> {
+        let count = match self {
+            Self::Atomic(a) => a.objects.len(),
+            Self::Cursor(r, _) if r.flags & 1 != 0 => 0,
+            _ => 1,
+        };
+        let cursor = match self {
+            Self::Cursor(_, bo) => bo.clone(),
+            _ => None,
+        };
+        Ok(Targets {
+            fbs: commit_vec(count)?,
+            cursor,
+        })
+    }
+
+    /// Both placement and final admission walk exactly the same inherited
+    /// FB/CRTC state. No intermediate ID list is needed under the card lock.
+    fn visit_fbs(
+        &self,
+        card: &crate::drm::card::Card,
+        mut visit: impl FnMut(u32) -> Result<(), FsError>,
+    ) -> Result<(), FsError> {
+        let mut emit = |id| if id == 0 { Ok(()) } else { visit(id) };
+        match self {
+            Self::SetCrtc(r, _) => emit(r.fb_id),
+            Self::PageFlip(r) => emit(r.fb_id),
+            Self::SetPlane(b) => emit(u32::from_le_bytes(b[8..12].try_into().unwrap())),
+            Self::Atomic(a) => atomic_fbs(card, a.request(), emit),
             Self::Property {
                 object,
                 kind,
                 prop,
                 value,
             } => {
-                let kind = set_property_object(card, *object, *kind)?;
-                if kind == DRM_MODE_OBJECT_PLANE {
-                    atomic_fbs(
-                        card,
-                        AtomicRequest {
-                            flags: 0x0400,
-                            user_data: 0,
-                            objects: &[*object],
-                            prop_counts: &[1],
-                            props: &[*prop],
-                            values: &[*value],
-                        },
-                    )?
-                } else {
-                    Vec::new()
+                if set_property_object(card, *object, *kind)? != DRM_MODE_OBJECT_PLANE {
+                    return Ok(());
                 }
+                atomic_fbs(
+                    card,
+                    AtomicRequest {
+                        flags: 0x0400,
+                        user_data: 0,
+                        objects: &[*object],
+                        prop_counts: &[1],
+                        props: &[*prop],
+                        values: &[*value],
+                    },
+                    emit,
+                )
             }
             Self::Cursor(r, _) if r.flags & 1 == 0 => {
-                // The cursor plane exists only on the native card.
-                #[cfg(feature = "amdgpu")]
+                if let Some(id) =
+                    crate::drm_native_planes::cursor_of(card, r.crtc_id).and_then(|p| p.fb_id)
                 {
-                    crate::drm_native_planes::cursor_of(card, r.crtc_id)
-                        .and_then(|p| p.fb_id)
-                        .into_iter()
-                        .collect()
+                    emit(id)?;
                 }
-                #[cfg(not(feature = "amdgpu"))]
-                {
-                    let _ = (card, r);
-                    Vec::new()
-                }
+                Ok(())
             }
-            Self::Cursor(_, _) => Vec::new(),
-        };
-        Ok(ids.into_iter().filter(|id| *id != 0).collect())
-    }
-    fn targets(&self, card: &crate::drm::card::Card) -> Result<Targets, FsError> {
-        let mut fbs = Vec::new();
-        for id in self.framebuffer_ids(card)? {
-            if fbs.iter().any(|(other, _)| *other == id) {
-                continue;
-            }
-            let fb = card.framebuffer(id).map_err(|_| FsError::NotFound)?;
-            #[cfg(feature = "amdgpu")]
-            fbs.push((id, fb.bo.as_ref().map(|bo| bo.object.clone())));
-            #[cfg(not(feature = "amdgpu"))]
-            fbs.push((id, {
-                let _ = fb;
-                None
-            }));
+            Self::Cursor(_, _) => Ok(()),
         }
-        let cursor = match self {
-            Self::Cursor(_, bo) => bo.clone(),
-            _ => None,
-        };
-        Ok(Targets { fbs, cursor })
+    }
+
+    fn targets(
+        &self,
+        mut targets: Targets,
+        card: &crate::drm::card::Card,
+    ) -> Result<Targets, FsError> {
+        self.visit_fbs(card, |id| {
+            if !targets.fbs.iter().any(|(other, _)| *other == id) {
+                let fb = card.framebuffer(id).map_err(|_| FsError::NotFound)?;
+                if targets.fbs.len() == targets.fbs.capacity() {
+                    return Err(FsError::OutOfMemory);
+                }
+                targets
+                    .fbs
+                    .push((id, fb.bo.as_ref().map(|bo| bo.object.clone())));
+            }
+            Ok(())
+        })?;
+        Ok(targets)
     }
     #[cfg(feature = "amdgpu")]
     fn commit(
@@ -540,8 +561,11 @@ impl Request {
 /// The same plane state inheritance atomic_commit uses. Only FB/CRTC ids
 /// affect prepare_fb's targets; the commit still checks every property.
 #[cfg(feature = "amdgpu")]
-fn atomic_fbs(card: &crate::drm::card::Card, req: AtomicRequest<'_>) -> Result<Vec<u32>, FsError> {
-    let mut out = Vec::new();
+fn atomic_fbs(
+    card: &crate::drm::card::Card,
+    req: AtomicRequest<'_>,
+    mut emit: impl FnMut(u32) -> Result<(), FsError>,
+) -> Result<(), FsError> {
     let mut at = 0usize;
     for (&object, &count) in req.objects.iter().zip(req.prop_counts) {
         let end = at
@@ -571,12 +595,12 @@ fn atomic_fbs(card: &crate::drm::card::Card, req: AtomicRequest<'_>) -> Result<V
                 }
             }
             if let (Some(fb), Some(_)) = (p.fb_id, p.crtc_id) {
-                out.push(fb)
+                emit(fb)?;
             }
         }
         at = end;
     }
-    Ok(out)
+    Ok(())
 }
 #[cfg(feature = "amdgpu")]
 struct Targets {
@@ -585,28 +609,50 @@ struct Targets {
 }
 #[cfg(feature = "amdgpu")]
 impl Targets {
-    fn objects(&self) -> Vec<narf_lib::tcb_arena::TcbArc<GemObject>> {
+    fn objects(&self) -> impl Iterator<Item = &narf_lib::tcb_arena::TcbArc<GemObject>> + Clone {
         self.fbs
             .iter()
-            .filter_map(|(_, o)| o.clone())
-            .chain(self.cursor.clone())
-            .collect()
+            .filter_map(|(_, bo)| bo.as_ref())
+            .chain(self.cursor.iter())
     }
-    fn same(&self, other: &Self) -> bool {
+
+    /// Compare the first occurrence of each ID in order, including dumb
+    /// framebuffers. The card lock keeps each verified ID stable for the
+    /// rest of the walk. Reuse of an ID for a different BO must still fail.
+    fn recheck(&self, request: &Request, card: &crate::drm::card::Card) -> Result<(), FsError> {
         let same =
-            |a: &Option<narf_lib::tcb_arena::TcbArc<GemObject>>,
-             b: &Option<narf_lib::tcb_arena::TcbArc<GemObject>>| match (a, b) {
+            |a: Option<&narf_lib::tcb_arena::TcbArc<GemObject>>,
+             b: Option<&narf_lib::tcb_arena::TcbArc<GemObject>>| match (a, b) {
                 (Some(a), Some(b)) => narf_lib::tcb_arena::TcbArc::ptr_eq(a, b),
                 (None, None) => true,
                 _ => false,
             };
-        self.fbs.len() == other.fbs.len()
-            && self
-                .fbs
-                .iter()
-                .zip(&other.fbs)
-                .all(|((a, x), (b, y))| a == b && same(x, y))
-            && same(&self.cursor, &other.cursor)
+        let cursor = match request {
+            Request::Cursor(_, bo) => bo.as_ref(),
+            _ => None,
+        };
+        if !same(self.cursor.as_ref(), cursor) {
+            return Err(FsError::Busy);
+        }
+        let mut matched = 0;
+        request
+            .visit_fbs(card, |id| {
+                if self.fbs[..matched].iter().any(|(seen, _)| *seen == id) {
+                    return Ok(());
+                }
+                let (expected, bo) = self.fbs.get(matched).ok_or(FsError::Busy)?;
+                let fb = card.framebuffer(id).map_err(|_| FsError::Busy)?;
+                if *expected != id || !same(bo.as_ref(), fb.bo.as_ref().map(|b| &b.object)) {
+                    return Err(FsError::Busy);
+                }
+                matched += 1;
+                Ok(())
+            })
+            .map_err(|_| FsError::Busy)?;
+        if matched != self.fbs.len() {
+            return Err(FsError::Busy);
+        }
+        Ok(())
     }
 }
 /// The targets of a commit, kept in VRAM until it has its own pins: by the
@@ -634,22 +680,25 @@ impl Request {
         let resolve = || -> Result<Targets, FsError> {
             self.validate(card, mode, open, events)
                 .map_err(|e| note_kms_step(nr, "validate", e))?;
-            let c = mode.lock();
-            if !c.is_master(open) {
-                return Err(note_kms_step(nr, "master", FsError::PermissionDenied));
-            }
-            self.targets(&c)
-                .map_err(|e| note_kms_step(nr, "targets", e))
+            let storage = self.reserve_targets()?;
+            let resolved = {
+                let c = mode.lock();
+                if !c.is_master(open) {
+                    return Err(FsError::PermissionDenied);
+                }
+                self.targets(storage, &c)
+            };
+            resolved.map_err(|e| note_kms_step(nr, "targets", e))
         };
         loop {
             if resetting(card) {
                 let targets = resolve()?;
-                let pins: Result<Vec<_>, FsError> = targets
-                    .objects()
-                    .iter()
-                    .map(GemObject::pin_scanout)
-                    .collect();
-                if let Ok(pins) = pins {
+                let mut pins = commit_vec(targets.objects().count())?;
+                let pinned = targets.objects().try_for_each(|object| {
+                    pins.push(GemObject::pin_scanout(object)?);
+                    Ok::<_, FsError>(())
+                });
+                if pinned.is_ok() {
                     return Ok(Placed {
                         targets,
                         _gate: None,
@@ -700,10 +749,7 @@ impl CommitAdmission<'_> {
         }
         #[cfg(feature = "amdgpu")]
         if let Some(targets) = self.targets {
-            let current = self.request.targets(card).map_err(|_| FsError::Busy)?;
-            if !targets.same(&current) {
-                return Err(FsError::Busy);
-            }
+            targets.recheck(self.request, card)?;
         }
         Ok(())
     }
@@ -779,29 +825,27 @@ pub(crate) async fn dispatch(
 /// [`invalid_at`] line. Returns the error unchanged.
 #[cfg(feature = "amdgpu")]
 fn note_kms_step(nr: u32, step: &'static str, error: FsError) -> FsError {
-    static SEEN: narf_lib::sync::IrqSafeSpinLock<
-        narf_lib::tcb_arena::TcbVec<(u32, &'static str, narf_lib::tcb_arena::TcbString)>,
-    > = narf_lib::sync::IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
-    let text = alloc::format!("{error:?} why=\"{}\"", last_refusal().unwrap_or(""));
+    // A refusal can itself mean allocation failed. Remember the key
+    // directly instead of allocating the formatted text under a lock.
+    type Key = (u32, &'static str, FsError, &'static str);
+    static SEEN: narf_lib::sync::IrqSafeSpinLock<[Option<Key>; 32]> =
+        narf_lib::sync::IrqSafeSpinLock::new([None; 32]);
+    let why = last_refusal().unwrap_or("");
+    let key = Some((nr, step, error, why));
     {
         let mut seen = SEEN.lock();
-        if seen.len() >= 32
-            || seen
-                .iter()
-                .any(|(n, s, t)| *n == nr && *s == step && t.as_str() == text.as_str())
-        {
+        if seen.contains(&key) {
             return error;
         }
-        seen.push((
-            nr,
-            step,
-            narf_lib::tcb_arena::TcbString::copy_from_str(&text),
-        ));
+        let Some(slot) = seen.iter_mut().find(|slot| slot.is_none()) else {
+            return error;
+        };
+        *slot = key;
     }
     use core::fmt::Write;
     let _ = writeln!(
         narf_console::Writer,
-        "  drm: amdgpu kms ioctl nr {nr:#x} refused at {step}: {text} (last bridge line {})",
+        "  drm: amdgpu kms ioctl nr {nr:#x} refused at {step}: {error:?} why=\"{why}\" (last bridge line {})",
         last_invalid_line(),
     );
     error

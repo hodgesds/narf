@@ -2447,29 +2447,23 @@ pub async fn prepare_scanout(
     objects: Vec<narf_lib::tcb_arena::TcbArc<GemObject>>,
 ) -> Result<ScanoutPreparation, FsError> {
     let gate = lock_placement_live(card).await?;
-    prepare_scanout_locked(gate, objects).await
+    prepare_scanout_locked(gate, objects.iter()).await
 }
 
 /// The caller resolves exact commit targets while holding this guard,
 /// outside a KMS spinlock. Errors occur before any KMS state/event change.
-pub(crate) async fn prepare_scanout_locked(
+pub(crate) async fn prepare_scanout_locked<'a>(
     gate: PlacementGuard,
-    mut objects: Vec<narf_lib::tcb_arena::TcbArc<GemObject>>,
+    objects: impl Iterator<Item = &'a narf_lib::tcb_arena::TcbArc<GemObject>> + Clone,
 ) -> Result<ScanoutPreparation, FsError> {
     let card = gate.card();
-    let mut unique: Vec<narf_lib::tcb_arena::TcbArc<GemObject>> = Vec::with_capacity(objects.len());
-    for object in objects.drain(..) {
-        if object.card() != Some(card) {
-            return Err(FsError::InvalidData);
-        }
-        if !unique
-            .iter()
-            .any(|other| narf_lib::tcb_arena::TcbArc::ptr_eq(other, &object))
-        {
-            unique.push(object);
-        }
+    if objects.clone().any(|object| object.card() != Some(card)) {
+        return Err(FsError::InvalidData);
     }
-    for object in &unique {
+    // Only a relocation needs an owned exclusion list. The caller keeps
+    // every target alive through placement and the final KMS check.
+    let mut unique = Vec::new();
+    for object in objects.clone() {
         // amdgpu_bo_pin's userptr refusal, and its refusal of an imported
         // buffer for a VRAM-only (dGPU) display domain.
         if object.is_userptr() {
@@ -2486,6 +2480,19 @@ pub(crate) async fn prepare_scanout_locked(
         // one created for GTT alone is still moved to VRAM (visible VRAM
         // unless NO_CPU_ACCESS) for scanout. The allowed domains keep
         // governing every other move, so they are widened for this move only.
+        if unique.is_empty() {
+            unique
+                .try_reserve_exact(objects.clone().count())
+                .map_err(|_| FsError::OutOfMemory)?;
+            for target in objects.clone() {
+                if !unique
+                    .iter()
+                    .any(|other| narf_lib::tcb_arena::TcbArc::ptr_eq(other, target))
+                {
+                    unique.push(target.clone());
+                }
+            }
+        }
         if let Err(error) = pin_relocate(&gate, object, &unique).await {
             // The commit is refused: let the card's other clients go on
             // before the report walks its buffers and writes the log.

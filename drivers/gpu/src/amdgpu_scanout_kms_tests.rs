@@ -167,10 +167,15 @@ fn one_target(
     card: &Card,
     object: &narf_lib::tcb_arena::TcbArc<GemObject>,
 ) -> bool {
-    request.targets(card).is_ok_and(|targets| {
-        let objects = targets.objects();
-        objects.len() == 1 && narf_lib::tcb_arena::TcbArc::ptr_eq(&objects[0], object)
-    })
+    request
+        .targets(request.reserve_targets().unwrap(), card)
+        .is_ok_and(|targets| {
+            let mut objects = targets.objects();
+            objects
+                .next()
+                .is_some_and(|bo| narf_lib::tcb_arena::TcbArc::ptr_eq(bo, object))
+                && objects.next().is_none()
+        })
 }
 
 fn kms_linear_primary_retains_gem_and_resolves_atomic_preparation() -> TestResult {
@@ -431,9 +436,10 @@ fn kms_prepare_exact_inherited_cross_open_and_cursor_targets() -> TestResult {
         )
         || !one_target(&move_cursor, &card, &c)
         || !one_target(&new_cursor, &card, &b)
-        || [disabled, removed, disable_cursor]
-            .iter()
-            .any(|r| r.targets(&card).map_or(true, |t| !t.objects().is_empty()))
+        || [disabled, removed, disable_cursor].iter().any(|r| {
+            r.targets(r.reserve_targets().unwrap(), &card)
+                .map_or(true, |t| t.objects().next().is_some())
+        })
     {
         return TestResult::Fail("prepare targets differ from final/inherited plane state");
     }
@@ -773,7 +779,9 @@ fn kms_prepare_commit_rechecks_target_identity_and_master() -> TestResult {
     };
     f.mode.lock().crtcs[0].primary_fb = Some(fa);
     let req = atomic(&[PRIMARY], &[1], &[PLANE_CRTC_X_PROP_ID], &[0]);
-    let targets = req.targets(&f.mode.lock()).unwrap();
+    let targets = req
+        .targets(req.reserve_targets().unwrap(), &f.mode.lock())
+        .unwrap();
     let admission = CommitAdmission {
         open: MASTER,
         request: &req,
@@ -837,7 +845,9 @@ fn kms_prepare_commit_rechecks_target_identity_and_master() -> TestResult {
         },
     ];
     for request in &requests {
-        let targets = request.targets(&f.mode.lock()).unwrap();
+        let targets = request
+            .targets(request.reserve_targets().unwrap(), &f.mode.lock())
+            .unwrap();
         let proof = CommitAdmission {
             open: MASTER,
             request,
