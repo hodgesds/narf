@@ -57,6 +57,8 @@ enum PageStep {
     BreakCow { prot_none: bool },
     /// The page is a file's, and its owner has to hear of the write first.
     NotifyWrite,
+    /// The page moves to another frame, and a write would miss it.
+    Moving,
     /// No VMA covers the page: try `expand_stack`.
     ExpandStack,
 }
@@ -311,6 +313,8 @@ impl AddressSpace {
                     let phys = region.backing_at(index);
                     if phys.raw() == 0 {
                         PageStep::FaultIn
+                    } else if access.write && regions.moving_at(page) {
+                        PageStep::Moving
                     } else if access.write && write_needs_private_copy(perms, phys) {
                         PageStep::BreakCow {
                             prot_none: perms.prot_only().0 == 0,
@@ -435,6 +439,11 @@ impl AddressSpace {
                         // in the one that the file has now.
                         Ok(()) | Err(AddressSpaceError::Unmapped) => {}
                         Err(_) => return false,
+                    }
+                }
+                PageStep::Moving => {
+                    if !self.wait_while_evicted(page) {
+                        return false;
                     }
                 }
                 PageStep::ExpandStack => {

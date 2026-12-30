@@ -35,6 +35,7 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::alloc::Allocator;
 use core::ops::Bound::{Excluded, Unbounded};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -1005,12 +1006,17 @@ fn unmerge(aspace: &AddressSpace, lo: u64, hi: u64) -> Result<(), KsmError> {
 ///
 /// It goes through `most` mappings at the most, and returns how many it went through: with
 /// those that have ended since, there can be many more than the page has now. A caller that
-/// misses somebody leaves the page alone. No spinlock may be held.
-pub(crate) fn places_of(phys: PhysAddr, most: usize) -> (Vec<(u64, u64)>, usize) {
+/// misses somebody leaves the page alone. No spinlock may be held. The list is in memory of
+/// `memory`.
+pub(crate) fn places_of<A: Allocator>(
+    phys: PhysAddr,
+    most: usize,
+    memory: A,
+) -> (Vec<(u64, u64), A>, usize) {
     /// Mappings under one hold of the lock, which keeps interrupts off.
     const BATCH: usize = 256;
 
-    let mut places = Vec::new();
+    let mut places = Vec::new_in(memory);
     let mut seen = 0;
     let Some(id) = ksm_pages::node_of(phys) else {
         return (places, seen);

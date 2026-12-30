@@ -376,12 +376,8 @@ mod tests {
                 rmap::add(from, owner, va);
                 rmap::set_locked(from, owner, va, true);
             }
-            // As `migrate_frame_multi` does it.
-            for owner in owners {
-                rmap::remove(from, owner, va);
-                rmap::add(to, owner, va);
-                rmap::set_locked(to, owner, va, true);
-            }
+            // As `move_shared` does it.
+            let gone = rmap::try_prepare_owner_slots(to, 1).is_ok() && rmap::move_all(from, to);
             transfer_frame_memcg(from, to);
             let moved = since(before);
             for owner in owners {
@@ -390,6 +386,9 @@ mod tests {
             let none = since(before);
             free_frame(frame);
             free_frame(new);
+            if !gone {
+                result = TestResult::Fail("the owners did not go along");
+            }
             if moved != [2, 2 * moves, 1, moves] {
                 result = TestResult::Fail("a locked page that moved does not count once");
             }

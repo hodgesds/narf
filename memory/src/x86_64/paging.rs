@@ -247,7 +247,22 @@ impl PageTableEntry {
     pub(crate) const fn is_written(self) -> bool {
         self.0 & PtFlags::DIRTY.0 != 0
     }
+
+    /// This leaf for the page once it lies at `phys` (`remove_migration_pte`). What it allows, and
+    /// what is known of its use, stays: one that several mappings have could not be written to
+    /// through this before either.
+    #[inline]
+    pub(crate) const fn moved_to(self, phys: PhysAddr) -> Self {
+        Self::new(phys, self.flags())
+    }
 }
+
+/// Nothing: the instruction caches of x86 see what was written to memory.
+///
+/// # Safety
+/// As on aarch64, though nothing is touched here.
+#[inline]
+pub(crate) unsafe fn before_user_leaf(_virt: VirtAddr, _leaf: PageTableEntry) {}
 
 /// A swap entry stands in a leaf that is not present, all of whose other bits the CPU
 /// ignores. `crate::swap::SwapPte` has the layout.

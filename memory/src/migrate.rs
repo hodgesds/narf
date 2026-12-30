@@ -17,15 +17,14 @@
 //! owning address space through this seam, and relocates via
 //! [`AddressSpace::relocate_page`](crate::address_space::AddressSpace::relocate_page).
 
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::address_space::fork_family::{self, ASK_DIRECT};
+use crate::address_space::move_shared::{move_page, Effort, To};
 use crate::address_space::{AddressSpace, RegionPerms};
-use crate::vmstat::{count_event, VmEvent};
+use crate::move_room::Room;
+use crate::vmstat::{count_event, kind_of, PageKind, VmEvent};
 use crate::{PhysAddr, VirtAddr};
 
 /// Resolve a page-table root (`pml4` phys) to its live address space. Implemented
@@ -45,8 +44,10 @@ static RESOLVER: IrqSafeSpinLock<Option<&'static dyn AddressSpaceResolver>> =
     IrqSafeSpinLock::new(None);
 
 /// Install the root→AddressSpace resolver. Intended to be called once at boot;
-/// last registration wins.
+/// last registration wins. Pages can move from then on, so compaction gets the
+/// memory for its lists here.
 pub fn register_address_space_resolver(resolver: &'static dyn AddressSpaceResolver) {
+    crate::move_room::reserve();
     *RESOLVER.lock() = Some(resolver);
 }
 
@@ -113,8 +114,6 @@ fn test_space(root: PhysAddr) -> Option<(Arc<AddressSpace>, u64)> {
 pub enum MigrateError {
     /// The frame has no recorded mapping (untracked, or already free).
     NotMapped,
-    /// Several mappings have the page, and compaction, which asks, moves only what one has.
-    MultiOwner,
     /// No live address space owns the frame's root (torn down, or no resolver
     /// installed).
     NoAddressSpace,
@@ -139,15 +138,31 @@ pub enum MigrateError {
 /// which re-checks under the region lock that `src` is still mapped where rmap
 /// named it → [`MigrateError::Raced`] rather than moving the wrong page). A
 /// COW-shared frame (more than one reference beside that of the swap cache, of which a
-/// fork child that has not touched the page yet has one without an rmap owner) is
-/// migrated by [`migrate_frame_multi`].
+/// fork child that has not touched the page yet has one without an rmap owner) moves for
+/// everybody who has it, or stays for everybody ([`crate::address_space::move_shared`]).
 pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
+    evacuate(src, To::Node(node_of(src)), Effort::CALL)
+}
+
+/// The node of the live frame `phys`.
+fn node_of(phys: PhysAddr) -> usize {
+    // SAFETY: the frame is live, and the hook only names its node.
+    unsafe { crate::frame::narf_phys_node(phys.raw()) }
+}
+
+/// Move the page in `src` to `to`, a frame of its node, whoever has it.
+fn evacuate(src: PhysAddr, to: To, effort: Effort<'_>) -> Result<PhysAddr, MigrateError> {
+    use crate::frame::cow;
     match crate::rmap::owner_count(src) {
-        0 => migrate_frame_cached(src),
-        1 if crate::frame::cow::count_beside_cache(src) <= 1 => migrate_frame_single(src),
-        _ => migrate_frame_multi(src, None, None, ASK_DIRECT)
-            .inspect_err(|error| count_failed(*error)),
+        0 if cow::count(src) <= 1 && crate::swap_cache::is_cached(src) => {
+            migrate_frame_cached(src, to)
+        }
+        // A child has the page of its parent without an owner until it touches it.
+        0 if kind_of(src) != Some(PageKind::Anon) => Err(MigrateError::NotMapped),
+        1 if cow::count_beside_cache(src) <= 1 => migrate_frame_single(src, to),
+        _ => move_page(src, to, None, effort),
     }
+    .inspect_err(|error| count_failed(*error))
 }
 
 /// The frame of the private page at `va` of `space`, if other mappings have the page too
@@ -174,7 +189,7 @@ pub fn migrate_shared_private_page(
     src: PhysAddr,
     node: usize,
 ) -> Result<PhysAddr, MigrateError> {
-    move_for_all(space, va, src, node, ASK_DIRECT)
+    move_for_all(space, va, src, node, Effort::CALL)
 }
 
 /// [`migrate_shared_private_page`] in a page fault (`migrate_misplaced_folio`), which does
@@ -189,7 +204,7 @@ pub fn migrate_misplaced_shared_page(
     if crate::frame::cow::count(src) as usize > ASK_IN_FAULT {
         return Err(MigrateError::Raced);
     }
-    move_for_all(space, va, src, node, ASK_IN_FAULT)
+    move_for_all(space, va, src, node, Effort::fault(ASK_IN_FAULT))
 }
 
 /// How often a page fault asks at most for the holders of a page.
@@ -200,14 +215,19 @@ fn move_for_all(
     va: VirtAddr,
     src: PhysAddr,
     node: usize,
-    most: usize,
+    mut effort: Effort<'_>,
 ) -> Result<PhysAddr, MigrateError> {
     if node >= crate::frame::MAX_NUMA_NODES {
         return Err(MigrateError::Failed);
     }
     let va = VirtAddr::new(va.as_u64() & !0xFFF);
-    let moved = migrate_frame_multi(src, Some((space, va)), Some(node), most);
-    if moved == Err(MigrateError::Raced) && space.maps_kernel_pages(va) {
+    let kernels = space.maps_kernel_pages(va);
+    if kernels {
+        // The kernel does not let go of its own, however often this is tried.
+        effort.tries = 1;
+    }
+    let moved = move_page(src, To::Node(node), Some((space, va)), effort);
+    if moved == Err(MigrateError::Raced) && kernels {
         return Err(MigrateError::Pinned);
     }
     moved.inspect_err(|error| count_failed(*error))
@@ -217,26 +237,27 @@ fn move_for_all(
 /// where its new frame takes over what is known of it
 /// ([`crate::frame::transfer_frame_memcg`]).
 fn count_failed(error: MigrateError) {
-    if !matches!(error, MigrateError::NotMapped | MigrateError::MultiOwner) {
+    if error != MigrateError::NotMapped {
         crate::vmstat::count_event(crate::vmstat::VmEvent::PgmigrateFail, 1);
     }
 }
 
 /// Migrate a page that only the swap cache has.
-fn migrate_frame_cached(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
-    if !crate::swap_cache::is_cached(src) {
-        return Err(MigrateError::NotMapped);
-    }
+fn migrate_frame_cached(src: PhysAddr, to: To) -> Result<PhysAddr, MigrateError> {
     // ksmd finds a page that it merged by its frame.
     let Some(_ksm) = crate::ksm_pages::try_lock(src) else {
         return Err(MigrateError::Raced);
     };
-    // SAFETY: `src` is a live frame naming its node.
-    let node = unsafe { crate::frame::narf_phys_node(src.raw()) };
-    let frame = crate::frame::alloc_user_frame_on_strict(node).map_err(|_| MigrateError::Failed)?;
-    let dst = frame.start_address();
+    let dst = match to {
+        To::Frame(dst) => dst,
+        To::Node(node) => crate::frame::alloc_user_frame_on_strict(node)
+            .map_err(|_| MigrateError::Failed)?
+            .start_address(),
+    };
     let Some(moving) = crate::swap_cache::start_move(src, dst, 0) else {
-        crate::frame::free_frame(frame);
+        if let To::Node(_) = to {
+            crate::frame::free_frame(crate::frame::PhysFrame::new(dst));
+        }
         return Err(MigrateError::Raced);
     };
     // SAFETY: the cache holds both frames, which are distinct 4 KiB direct-map ranges, and
@@ -251,268 +272,28 @@ fn migrate_frame_cached(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     crate::frame::transfer_frame_memcg(src, dst);
     moving.done();
     // Then the cache is the only one to have it, unless somebody found it there.
-    crate::frame::free_frame(frame);
+    crate::frame::free_frame(crate::frame::PhysFrame::new(dst));
     Ok(dst)
 }
 
-/// Migrate only a single-owner frame, without allocating an owner snapshot.
-///
-/// Direct compaction runs on the allocator-failure path and may call this with
-/// free frames from its candidate block held aside.  It must therefore reject
-/// a COW-shared frame instead of falling through to [`migrate_frame_multi`],
-/// whose ownership snapshot deliberately uses a `Vec` for the ordinary,
-/// non-compaction migration API.
-fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
-    match crate::rmap::owner_count(src) {
-        0 => return migrate_frame_cached(src),
-        1 => {}
-        _ => return Err(MigrateError::MultiOwner),
-    }
+/// Migrate a frame that one mapping has, which has its leaf, without a list of owners.
+fn migrate_frame_single(src: PhysAddr, to: To) -> Result<PhysAddr, MigrateError> {
     let owner = crate::rmap::sole_owner(src).ok_or(MigrateError::Raced)?;
     let aspace = resolve_address_space(owner.root).ok_or(MigrateError::NoAddressSpace)?;
-    // SAFETY: `aspace` is a live, Arc-pinned root; `relocate_frame_at`
-    // re-validates the page under the region lock and only moves it if it
-    // still maps `src`.
-    let moved = match unsafe { aspace.relocate_frame_at(owner.va, src) } {
-        Ok(new) => Ok(new),
-        Err(crate::address_space::AddressSpaceError::Unmapped) => Err(MigrateError::Raced),
-        Err(crate::address_space::AddressSpaceError::Pinned) => Err(MigrateError::Pinned),
-        Err(_) => Err(MigrateError::Failed),
+    // SAFETY: `aspace` is a live, Arc-pinned root; both re-validate the page under the
+    // region lock and only move it if it still maps `src`. A frame that is given is the
+    // caller's until then.
+    let moved = unsafe {
+        match to {
+            To::Node(_) => aspace.relocate_frame_at(owner.va, src),
+            To::Frame(dst) => aspace.relocate_frame_to(owner.va, src, dst).map(|()| dst),
+        }
     };
-    moved.inspect_err(|error| count_failed(*error))
-}
-
-/// The address spaces of the fork families that a page which moves is looked for in.
-struct Families {
-    /// By page-table root.
-    spaces: BTreeMap<u64, Arc<AddressSpace>>,
-    /// The roots of each family.
-    members: BTreeMap<u64, Vec<u64>>,
-    /// How many more may be listed.
-    left: usize,
-}
-
-impl Families {
-    /// Have those of `family`.
-    fn meet(&mut self, family: u64) {
-        if family != 0 && !self.members.contains_key(&family) {
-            let spaces = &mut self.spaces;
-            let mut roots = Vec::new();
-            self.left -= fork_family::for_each_member(family, self.left, |space| {
-                if let Some(space) = space.upgrade() {
-                    roots.push(space.root.as_u64());
-                    spaces.insert(space.root.as_u64(), space);
-                }
-            });
-            self.members.insert(family, roots);
-        }
-    }
-
-    /// Those of `family`, once it was met.
-    fn members(&self, family: u64) -> impl Iterator<Item = &AddressSpace> {
-        (self.members.get(&family).into_iter().flatten())
-            .filter_map(move |root| self.spaces.get(root).map(|space| &**space))
-    }
-
-    /// The address space with the page tables at `root`. One that is not in a family
-    /// here is looked for among all tasks.
-    fn space(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
-        let known = self.spaces.get(&root.as_u64()).cloned();
-        known.or_else(|| resolve_address_space(root))
-    }
-}
-
-/// Migrate a COW-shared frame to a fresh shared frame, on `node` or where it is.
-///
-/// Its holders are the rmap owners, `seen`, who is known to have it, and those that have
-/// it without a leaf, in their fork families and in those that ksmd knows of a merged page
-/// ([`crate::address_space::fork_family`]; Linux `rmap_walk`), of whom it asks `most`
-/// at the most. If they are fewer than the references of the frame, it stays
-/// (`folio_migrate_mapping`). So does the zero page, which KSM keeps.
-///
-/// Copies `src` into a new `dst`, pre-counts `dst`'s COW refcount to the holder
-/// count BEFORE any owner can reach it — so a write during migration faults into
-/// a proper COW split against `dst` rather than corrupting a co-owner — then
-/// repoints each owner atomically under its own region lock with a READ-ONLY
-/// leaf, or none where there was none ([`AddressSpace::repoint_shared_page`]). An
-/// owner that raced (COW-split / unmapped `src` first, or wrote to it as the only owner
-/// left) fails its
-/// repoint; its pre-counted `dst` reference is dropped and it keeps the frame it
-/// has, which is a page of its own then ([`crate::frame::keep_page_that_moved`]).
-/// `src`'s refcount is then released once per
-/// moved owner, and the physical frame is freed by whichever caller drops its
-/// last reference (the atomic `dec_ref` 1→0 transition, so never double-freed).
-///
-/// A pinned `src` is refused ([`MigrateError::Pinned`]): repointing its owners
-/// would leave a device writing through the pin into a frame no mapping
-/// shows. Linux refuses the same folio twice, in `try_to_migrate_one`
-/// (`folio_try_share_anon_rmap_pte` sees `folio_maybe_dma_pinned`) and in
-/// `folio_migrate_mapping`'s expected-refcount test. Here the frame-level
-/// test runs before any copy, and each owner rechecks under its own region
-/// lock, the lock its pins are taken under, before it is repointed.
-#[inline(never)]
-fn migrate_frame_multi(
-    src: PhysAddr,
-    seen: Option<(&AddressSpace, VirtAddr)>,
-    node: Option<usize>,
-    most: usize,
-) -> Result<PhysAddr, MigrateError> {
-    if crate::frame::cow::is_pinned(src) || crate::ksm::is_zero_page(src) {
-        return Err(MigrateError::Pinned);
-    }
-    // ksmd finds a page that it merged by its frame. While this has it locked ksmd maps it
-    // nowhere else, and a reference that ksmd has already counts below.
-    let Some(_ksm) = crate::ksm_pages::try_lock(src) else {
-        return Err(MigrateError::Raced);
-    };
-    let mut owners: Vec<crate::rmap::Owner> = Vec::new();
-    crate::rmap::for_each_owner(src, |o| owners.push(o));
-    let mut families = Families {
-        spaces: BTreeMap::new(),
-        members: BTreeMap::new(),
-        left: most,
-    };
-    if let Some((space, va)) = seen {
-        let seen = crate::rmap::Owner {
-            root: space.root,
-            va,
-        };
-        if !owners.contains(&seen) {
-            owners.push(seen);
-        }
-        // Mostly the owners are of its family, and are not looked for one by one.
-        families.meet(space.fork_family());
-    }
-
-    // Refuse to migrate a frame ANY owner maps SHARED (MAP_SHARED, SysV/native
-    // shmem, device buffers, the vvar page): those frames are owned by an external
-    // registry, not the COW refcount, so `free_frame(src)` below would dec_ref an
-    // unregistered frame straight to the buddy while the registry still owns it —
-    // a cross-owner double-free and use-after-free — and repointing a SHARED owner
-    // to a private copy silently breaks MAP_SHARED coherence. The single-owner
-    // path (`relocate_page_inner`) refuses SHARED for the same reason; the
-    // multi-owner path must too. Refuse the WHOLE migration (not per owner) so a
-    // mixed owner set never leaves a SHARED owner mapping a freed `src`. The
-    // compactor treats this as an unmovable block and moves on.
-    let mut known: Vec<(u64, VirtAddr)> = Vec::new();
-    for owner in &owners {
-        if let Some(aspace) = families.space(owner.root) {
-            if aspace
-                .perms_covering(owner.va, 1)
-                .is_some_and(|p| p.contains(RegionPerms::SHARED))
-            {
-                return Err(MigrateError::Failed);
-            }
-            families.meet(aspace.fork_family());
-            known.push((aspace.fork_family(), owner.va));
-        }
-    }
-
-    let references = crate::frame::cow::count_beside_cache(src) as usize;
-    if owners.len() < references && references - owners.len() <= most {
-        let (places, _) = fork_family::places(src, known.into_iter(), most);
-        for (family, _) in fork_family::by_family(&places) {
-            families.meet(family);
-        }
-        let members = |family| families.members(family);
-        fork_family::find_holders(src, &mut owners, references, &places, members, most);
-    }
-    let n = owners.len();
-    if n != references || n < 2 {
-        // Somebody has the page who is neither a holder that is known nor the swap cache
-        // (`folio_migrate_mapping`), or the count changed under us between the gate and
-        // the snapshot.
-        return Err(MigrateError::Raced);
-    }
-
-    // Allocate `dst` on `src`'s node, if no other is wanted, and copy the contents.
-    // SAFETY: `src` is a live frame naming its node.
-    let node = node.unwrap_or_else(|| unsafe { crate::frame::narf_phys_node(src.raw()) });
-    let dst_frame =
-        crate::frame::alloc_user_frame_on_strict(node).map_err(|_| MigrateError::Failed)?;
-    let dst = dst_frame.start_address();
-    // SAFETY: both frames are live, distinct 4 KiB direct-map ranges.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            src.kernel_ptr::<u8>(),
-            dst.kernel_mut_ptr::<u8>(),
-            crate::frame::PAGE_SIZE as usize,
-        );
-    }
-
-    // Pre-count `dst` BEFORE installing any leaf, so a write during the
-    // migration faults into cow_split against a shared `dst`: a reference for each
-    // owner, and one that keeps the frame until it has the charge of `src`.
-    for _ in 0..n {
-        crate::frame::cow::inc_ref(dst);
-    }
-
-    // The slot of a page of the swap cache goes with it, or, if it cannot, the page leaves.
-    let moving = crate::swap_cache::start_move(src, dst, n as u32);
-    if moving.is_none() {
-        crate::swap_cache::give_up(src);
-        if crate::frame::cow::count(src) as usize != n {
-            // Somebody found it in the cache just now, and is about to map it.
-            for _ in 0..n {
-                crate::frame::cow::dec_ref(dst);
-            }
-            crate::frame::free_frame(dst_frame);
-            return Err(MigrateError::Raced);
-        }
-    }
-
-    // Repoint each owner atomically under its region lock.
-    let mut moved = 0usize;
-    for owner in &owners {
-        let ok = match families.space(owner.root) {
-            // SAFETY: `dst` holds a copy of `src`; the AS is a live pinned root.
-            Some(aspace) => unsafe { aspace.repoint_shared_page(owner.va, src, dst) }.is_ok(),
-            None => false,
-        };
-        if ok {
-            moved += 1;
-        } else {
-            // This owner did not move (raced / AS gone) → drop its pre-counted
-            // `dst` reference.
-            crate::frame::cow::dec_ref(dst);
-        }
-    }
-
-    if moved == 0 {
-        // Nobody moved; `dst` has only our reference, and `src` keeps its charge.
-        if let Some(moving) = moving {
-            moving.failed();
-        }
-        crate::frame::free_frame(dst_frame);
-        return Err(if crate::frame::cow::is_pinned(src) {
-            MigrateError::Pinned
-        } else {
-            MigrateError::Raced
-        });
-    }
-
-    // `dst` takes over `src`'s memory-cgroup charge (Linux `mem_cgroup_migrate`), while
-    // the references of the owners that moved keep `src`. If all of them have let go of
-    // `dst` meanwhile, it goes here and uncharges.
-    crate::frame::transfer_frame_memcg(src, dst);
-    if let Some(moving) = moving {
-        moving.done();
-    }
-    // Beside those that moved, whose references are still there, somebody has `src`.
-    if moved != n && crate::frame::cow::count(src) as usize > moved {
-        crate::frame::keep_page_that_moved(src, dst);
-    }
-    crate::frame::free_frame(dst_frame);
-
-    // Release `src`: one `free_frame` per owner we moved off it (repoint did not
-    // touch the refcount). `free_frame` dec_refs and returns the physical frame
-    // only from the caller that wins the atomic 1→0 transition, so it composes
-    // with a racing owner's own COW-split/unmap `free_frame` — exactly one caller
-    // frees the physical frame, and it is never double-freed or leaked.
-    for _ in 0..moved {
-        crate::frame::free_frame(crate::frame::PhysFrame::new(src));
-    }
-    Ok(dst)
+    moved.map_err(|error| match error {
+        crate::address_space::AddressSpaceError::Unmapped => MigrateError::Raced,
+        crate::address_space::AddressSpaceError::Pinned => MigrateError::Pinned,
+        _ => MigrateError::Failed,
+    })
 }
 
 /// Why a compaction attempt on a physical block could not free it.
@@ -521,8 +302,8 @@ pub enum CompactError {
     /// The block holds an allocated frame that is not a migratable user page
     /// (kernel / slab / DMA — no rmap owner), so it can't be fully freed.
     Unmovable,
-    /// A movable page could not be migrated out (relocation failed, raced, or
-    /// COW-shared / multi-owner).
+    /// A movable page could not be migrated out (relocation failed or raced, or
+    /// somebody who has it cannot give it up).
     MigrateFailed,
     /// A frame was taken by a concurrent allocation before it could be reserved;
     /// the attempt is abandoned cleanly, leaving the block as found.
@@ -571,17 +352,20 @@ impl BlockFrameSet {
 /// whole block becomes free and the buddy coalesces it back to order `order`.
 /// Returns the number of pages migrated.
 ///
-/// [`crate::rmap`] is the movability oracle — a frame with an rmap owner is a
-/// migratable user page; an allocated frame WITHOUT one is unmovable
-/// (kernel/slab/DMA) → [`CompactError::Unmovable`]. Free frames in the block are
+/// [`may_move`] is the movability oracle: a frame with an rmap owner, or known to
+/// hold a private page, is a migratable user page, however many have it; any other
+/// allocated frame is unmovable (kernel/slab/DMA) →
+/// [`CompactError::Unmovable`]. Free frames in the block are
 /// reserved up front, and each migrated frame is re-reserved the moment it
 /// frees, so every migration destination lands OUTSIDE the block. On any failure
 /// the reservations are released, leaving the block as it was found; on success
 /// the whole run is released as one coalescing free.
 ///
-/// Allocation-free: bookkeeping is a fixed stack bitmap ([`BlockFrameSet`]).
-/// An order above the buddy's `MAX_ORDER` is not a block the buddy can
-/// coalesce, so it is refused as [`CompactError::Unmovable`].
+/// Its own memory is there from the beginning: a fixed stack bitmap
+/// ([`BlockFrameSet`]), and for those who share a page the room of the node
+/// ([`crate::move_room`]). Only a page that has more holders than fit there asks the
+/// heap, and stays if that refuses. An order above the buddy's `MAX_ORDER` is not a
+/// block the buddy can coalesce, so it is refused as [`CompactError::Unmovable`].
 pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError> {
     if order > crate::buddy::MAX_ORDER as usize {
         return Err(CompactError::Unmovable);
@@ -589,6 +373,8 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
     let count = 1usize << order;
     let node = crate::frame::node_for_phys(base.raw());
     let frame_at = |i: usize| PhysAddr::new(base.raw() + (i as u64) * 4096);
+    let room = Room::of(node);
+    let effort = Effort::compaction(room.as_ref());
 
     // Under a cache drain + bypass so the block's currently-free frames are
     // visible in the zone free lists (reservable), and every alloc/free below
@@ -597,7 +383,7 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
     // comes from the block.
     crate::frame::with_node_cache_bypassed(node, || {
         // Frames pulled out of the free lists (released at the end / on failure).
-        // Every frame NOT in this set after pass 1 is an rmap-owned movable page.
+        // Every frame NOT in this set after pass 1 has a movable page.
         let mut reserved = BlockFrameSet::new();
 
         // Pass 1: classify each frame; reserve the free ones.
@@ -605,13 +391,13 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
         for i in 0..count {
             let phys = frame_at(i);
             count_event(VmEvent::CompactMigrateScanned, 1);
-            if crate::rmap::owner_count(phys) >= 1 || crate::swap_cache::is_cached(phys) {
+            if may_move(phys) {
                 // Movable: evacuated in pass 2.
                 movable += 1;
             } else if crate::frame::reserve_frame_range(phys, 1) {
                 reserved.insert(i); // was free, now held
             } else {
-                // Allocated but not an rmap-owned user page → unmovable.
+                // Allocated but not a user page that moves → unmovable.
                 reserved.release(base, count);
                 return Err(CompactError::Unmovable);
             }
@@ -629,7 +415,7 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
                 continue;
             }
             let phys = frame_at(i);
-            match migrate_frame_single(phys) {
+            match evacuate(phys, To::Node(node), effort) {
                 Ok(_new) => {
                     if crate::frame::reserve_frame_range(phys, 1) {
                         reserved.insert(i);
@@ -659,6 +445,19 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
         reserved.release(base, count);
         Ok(migrated)
     })
+}
+
+/// Whether the page in `phys` is one that compaction takes (`isolate_migratepages_block`): a
+/// page of programs, shared or not. A private one need not have an owner in the reverse map,
+/// if all who have it came from a fork and have not touched it. One of a file or of shared memory
+/// has another owner, and stays if several map it. A frame whose page nobody has any more is
+/// found to have none later.
+fn may_move(phys: PhysAddr) -> bool {
+    match crate::rmap::owner_count(phys) {
+        0 => crate::swap_cache::is_cached(phys) || kind_of(phys) == Some(PageKind::Anon),
+        1 => true,
+        _ => !matches!(kind_of(phys), Some(PageKind::File | PageKind::Shmem)),
+    }
 }
 
 /// Proactive compaction driver: consolidate free memory by compacting up to
@@ -832,29 +631,12 @@ pub(crate) fn try_direct_compact(node: usize, order: usize) -> Option<usize> {
     Some(migrated)
 }
 
-/// Migrate the single-owner private frame `src` into the caller-reserved `dst`
-/// frame (no allocation) — the per-page step of the compaction dual-scanner,
-/// whose free-scanner supplies `dst`. Only single-owner pages are moved; a
-/// COW-shared frame is left in place ([`MigrateError::MultiOwner`]) and the
-/// scanner skips it. `dst` is consumed only on `Ok`; on any error the caller
-/// still owns `dst` and must release its reservation.
+/// Migrate the private page in `src` into the caller-reserved `dst` frame, for
+/// all who have it — the per-page step of the compaction dual-scanner,
+/// whose free-scanner supplies `dst`. `dst` is consumed only on `Ok`; on any
+/// error the caller still owns `dst` and must release its reservation.
 pub fn migrate_frame_to(src: PhysAddr, dst: PhysAddr) -> Result<(), MigrateError> {
-    match crate::rmap::owner_count(src) {
-        0 => return Err(MigrateError::NotMapped),
-        1 => {}
-        _ => return Err(MigrateError::MultiOwner),
-    }
-    let owner = crate::rmap::sole_owner(src).ok_or(MigrateError::Raced)?;
-    let aspace = resolve_address_space(owner.root).ok_or(MigrateError::NoAddressSpace)?;
-    // SAFETY: `aspace` is a live, Arc-pinned root; `relocate_frame_to` re-validates
-    // the page under the region lock and only moves it if it still maps `src`.
-    let moved = match unsafe { aspace.relocate_frame_to(owner.va, src, dst) } {
-        Ok(()) => Ok(()),
-        Err(crate::address_space::AddressSpaceError::Unmapped) => Err(MigrateError::Raced),
-        Err(crate::address_space::AddressSpaceError::Pinned) => Err(MigrateError::Pinned),
-        Err(_) => Err(MigrateError::Failed),
-    };
-    moved.inspect_err(|error| count_failed(*error))
+    evacuate(src, To::Frame(dst), Effort::compaction(None)).map(|_| ())
 }
 
 /// Number of NUMA nodes the compaction cursors are sized for.
@@ -879,7 +661,7 @@ static COMPACT_IN_PROGRESS: [core::sync::atomic::AtomicBool; COMPACT_NODES] =
 
 /// One bounded pass of Linux-style dual-scanner compaction on `node`.
 ///
-/// A migrate scanner sweeps UP from the node's low frame collecting single-owner
+/// A migrate scanner sweeps UP from the node's low frame collecting
 /// movable pages; a free scanner sweeps DOWN from the high frame reserving free
 /// frames; each movable source is migrated into a reserved destination
 /// ([`migrate_frame_to`]). Because every destination is above every source and
@@ -890,7 +672,7 @@ static COMPACT_IN_PROGRESS: [core::sync::atomic::AtomicBool; COMPACT_NODES] =
 /// a page. Returns the number of pages migrated.
 ///
 /// `budget` bounds migrations per call so a background caller (kswapd/kcompactd)
-/// consolidates gently. COW/multi-owner and unmovable frames are skipped.
+/// consolidates gently. Unmovable frames are skipped.
 pub fn compact_node_dualscan(node: usize, budget: usize) -> usize {
     use core::sync::atomic::Ordering;
     if node >= COMPACT_NODES || budget == 0 {
@@ -941,7 +723,7 @@ pub fn compact_node_dualscan(node: usize, budget: usize) -> usize {
 }
 
 /// Stateless core of the dual-scanner: sweep the frame span `[migrate_cur,
-/// free_cur)` once, migrating single-owner movable sources (climbing from
+/// free_cur)` once, migrating movable sources (climbing from
 /// `migrate_cur`) into reserved free destinations (descending from `free_cur`),
 /// up to `budget` migrations. `max_scan` bounds the total frames either scanner
 /// examines this call, so a single pass over a large, sparsely-movable node
@@ -962,17 +744,17 @@ fn compact_span(
     // Of `scanned`, what the free scanner looked at; and pages taken aside.
     let mut free_scanned = 0usize;
     let mut isolated = 0u64;
+    let room = Room::of(node);
+    let effort = Effort::compaction(room.as_ref());
     'sweep: while migrated < budget && migrate_cur < free_cur {
-        // Advance the migrate scanner to the next single-owner movable source.
+        // Advance the migrate scanner to the next movable source.
         loop {
             if migrate_cur >= free_cur || scanned >= max_scan {
                 break 'sweep;
             }
             scanned += 1;
             let phys = PhysAddr::new(migrate_cur << 12);
-            if crate::frame::node_for_phys(phys.raw()) == node
-                && crate::rmap::owner_count(phys) == 1
-            {
+            if crate::frame::node_for_phys(phys.raw()) == node && may_move(phys) {
                 break;
             }
             migrate_cur += 1;
@@ -1004,9 +786,9 @@ fn compact_span(
         };
 
         // Migrate the source into the reserved destination; release the
-        // reservation if the source raced / turned COW / failed.
-        match migrate_frame_to(src, dst) {
-            Ok(()) => migrated += 1,
+        // reservation if the source raced or failed.
+        match evacuate(src, To::Frame(dst), effort) {
+            Ok(_) => migrated += 1,
             Err(_) => crate::frame::free_movable_range(dst, 1),
         }
         migrate_cur += 1;
@@ -1236,13 +1018,13 @@ mod tests {
         register_address_space_resolver(&SINGLE_AS_RESOLVER);
 
         let result = (|| {
-            // owner_count == 2 → migrate_frame_multi, which must refuse a SHARED frame.
+            // owner_count == 2: moved for all, which must refuse a SHARED frame.
             if migrate_frame(p).is_ok() {
                 return TestResult::Fail(
                     "migrate_frame migrated a SHARED frame (double-free / UAF risk)",
                 );
             }
-            // Refused before any copy/repoint/free: both owners still map `p`.
+            // Refused before any copy or free: both owners still map `p`.
             if crate::rmap::owner_count(p) != 2 {
                 return TestResult::Fail("SHARED refusal must leave the frame's owners intact");
             }
@@ -1591,9 +1373,30 @@ mod tests {
     }
     kernel_test_in!("memory/migrate", smoke_migrate_merged_page_that_nobody_maps);
 
+    /// The resolver of `TEST_AS_LIST`, which pins the frame `PINS` on its first look-up.
+    struct PinningResolver;
+    static PINNING_RESOLVER: PinningResolver = PinningResolver;
+    static PINS: AtomicU64 = AtomicU64::new(0);
+    static PINNED: narf_lib::sync::IrqSafeSpinLock<Option<crate::address_space::UserPagePin>> =
+        narf_lib::sync::IrqSafeSpinLock::new(None);
+
+    impl AddressSpaceResolver for PinningResolver {
+        fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
+            let phys = PhysAddr::new(PINS.swap(0, Ordering::AcqRel));
+            if phys.raw() != 0 {
+                // SAFETY: the address spaces of the test map this allocator frame, which
+                // nothing releases meanwhile.
+                let pin = unsafe { crate::address_space::UserPagePin::retain_ram(phys) };
+                *PINNED.lock() = Some(pin);
+            }
+            LIST_AS_RESOLVER.resolve(root)
+        }
+    }
+
     /// A COW-shared frame pinned for device access is not migrated: the
     /// frame-level refusal leaves both owners, the refcount and the leaves
-    /// alone, and an owner's repoint refuses the pinned source on its own.
+    /// alone, and so does the look once all owners are held, which finds a pin
+    /// that came after the first one.
     /// The device's writes through the pin stay visible to the owners, and
     /// once the pin is gone the frame migrates with those bytes.
     fn smoke_migrate_frame_multi_refuses_pinned() -> TestResult {
@@ -1665,18 +1468,26 @@ mod tests {
             {
                 return TestResult::Fail("the refusal changed an owner");
             }
-            // The per-owner recheck, which covers a pin landing after the
-            // frame-level test: the owner keeps the pinned source.
-            let dst = match crate::alloc_frame() {
-                Ok(f) => f,
-                Err(_) => return TestResult::Skip("frame allocator drained"),
+            // The recheck, which covers a pin landing after the frame-level test.
+            drop(pin);
+            PINS.store(p.raw(), Ordering::Release);
+            register_address_space_resolver(&PINNING_RESOLVER);
+            let refused = migrate_frame(p) == Err(MigrateError::Pinned);
+            register_address_space_resolver(&LIST_AS_RESOLVER);
+            let Some(pin) = PINNED.lock().take() else {
+                return TestResult::Fail("setup: nothing pinned the frame meanwhile");
             };
-            // SAFETY: live child root; `dst` is a fresh frame the call would
-            // only map, and the refusal leaves it with this test.
-            let repointed = unsafe { child.repoint_shared_page(va, p, dst.start_address()) };
-            crate::frame::free_frame(dst);
-            if repointed.is_ok() || child.regions_snapshot()[0].phys[0] != p {
-                return TestResult::Fail("an owner was repointed off a pinned frame");
+            if !refused
+                || crate::rmap::owner_count(p) != 2
+                || cow::count(p) != 3
+                || parent.regions_snapshot()[0].phys[0] != p
+                || child.regions_snapshot()[0].phys[0] != p
+                // SAFETY: both roots are live test roots.
+                || unsafe { crate::paging::translate(parent.root, va) } != Some(p)
+                // SAFETY: as above.
+                || unsafe { crate::paging::translate(child.root, va) } != Some(p)
+            {
+                return TestResult::Fail("an owner went off a frame that was pinned meanwhile");
             }
             // SAFETY: the pin retains `p`; the device-side store.
             unsafe { *(pin.phys().kernel_mut_ptr::<u32>()) = 0xD5D5_D5D5 };
@@ -1733,8 +1544,8 @@ mod tests {
         }
     }
 
-    /// An owner that is left alone with the page while it migrates writes to it in
-    /// place, and what it wrote stays.
+    /// An owner that is left alone with the page while its owners are looked for writes to it in
+    /// place, and what it wrote moves with the page.
     fn smoke_migrate_frame_multi_keeps_last_write() -> TestResult {
         use super::migrate_frame;
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1778,8 +1589,8 @@ mod tests {
         }
         let parent = Arc::new(parent);
         *TEST_AS_LIST.lock() = alloc::vec![parent.clone(), Arc::new(child)];
-        // Two look-ups come before the contents are copied, one for each owner.
-        LOOKUPS_LEFT.store(3, Ordering::Release);
+        // One look-up for each owner comes before any of them is held.
+        LOOKUPS_LEFT.store(2, Ordering::Release);
         __reset_resolver_for_test();
         register_address_space_resolver(&WRITING_RESOLVER);
         let migrated = migrate_frame(p);
@@ -1803,8 +1614,9 @@ mod tests {
         if unsafe { crate::paging::translate(parent.root, va) } != Some(phys) {
             return TestResult::Fail("the page has no leaf, or that of another frame");
         }
-        if migrated.is_ok() || phys != p {
-            return TestResult::Fail("a page that changed since its copy was moved");
+        // The first try finds that one has gone, and the second has the other one alone.
+        if migrated != Ok(phys) || phys == p {
+            return TestResult::Fail("the page did not move for the one who has it");
         }
         TestResult::Pass
     }
@@ -1974,9 +1786,8 @@ mod tests {
 
         __reset_resolver_for_test();
         crate::rmap::__reset_for_test();
-        // An order-2 block: frame 0 is COW-shared by two tracked owners. Direct
-        // compaction must reject it without falling through to the ordinary
-        // multi-owner migration (which takes a Vec snapshot). Frames 1..=3 are
+        // An order-2 block: frame 0 has two tracked owners, whose address spaces
+        // nobody knows, so it stays. Frames 1..=3 are
         // free so pass 1 must reserve them.
         let blk = match crate::frame::alloc_pages_on(0, 2) {
             Ok(f) => {
@@ -2012,7 +1823,7 @@ mod tests {
             return TestResult::Fail("could not install/restore the counting heap");
         };
         if verdict != Err(CompactError::MigrateFailed) {
-            return TestResult::Fail("a COW-shared page must fail direct compaction");
+            return TestResult::Fail("a page of unknown owners must fail direct compaction");
         }
         if migrated != 0 {
             return TestResult::Fail("a scan with no resolver must migrate nothing");
@@ -2035,6 +1846,123 @@ mod tests {
         "memory/migrate",
         smoke_compaction_slow_path_is_allocation_free
     );
+
+    /// Address spaces that processes have as long as this is there.
+    struct Processes(alloc::vec::Vec<Arc<AddressSpace>>);
+
+    impl Processes {
+        fn new(spaces: &[&Arc<AddressSpace>]) -> Self {
+            for space in spaces {
+                super::__resolve_for_test(space);
+                space.scheduler_attach_user_task();
+            }
+            Self(spaces.iter().map(|space| (*space).clone()).collect())
+        }
+    }
+
+    impl Drop for Processes {
+        fn drop(&mut self) {
+            for space in &self.0 {
+                if space.scheduler_detach_user_task() {
+                    space.exit_mmap();
+                }
+            }
+        }
+    }
+
+    /// Compact the frame of the page that each of `holders` has at its address, without
+    /// anything from the heap, and look whether the page has one new frame for all of them, with
+    /// so many `owners` in the reverse map.
+    fn compacts(
+        holders: &[(&Arc<AddressSpace>, u64)],
+        owners: usize,
+    ) -> Result<PhysAddr, TestResult> {
+        use crate::ksm_tests::check;
+        let frame = |&(space, va): &(&Arc<AddressSpace>, u64)| {
+            let (_, phys) = space.page_backing(crate::VirtAddr::new(va))?;
+            Some(phys)
+        };
+        let old = (holders.first().and_then(frame)).ok_or(TestResult::Fail("no page"))?;
+        check(
+            holders.iter().all(|holder| frame(holder) == Some(old)),
+            "they do not share a page",
+        )?;
+        let (moved, allocs) = count_heap_allocs(|| super::compact_block(old, 0))
+            .ok_or(TestResult::Fail("could not install the counting heap"))?;
+        check(moved == Ok(1), "compaction leaves the page")?;
+        check(allocs == 0, "compaction asked the heap")?;
+        let new = (holders.first().and_then(frame)).ok_or(TestResult::Fail("the page is gone"))?;
+        check(new != old, "the page is where it was")?;
+        check(
+            holders.iter().all(|holder| frame(holder) == Some(new)),
+            "it did not move for all of them",
+        )?;
+        check(
+            crate::frame::cow::count(new).max(1) as usize == holders.len()
+                && crate::rmap::owner_count(new) == owners,
+            "the references or the owners did not go along",
+        )?;
+        Ok(new)
+    }
+
+    /// Compaction moves a private page whoever has it: a parent, a child that has it mapped
+    /// too and one that has not touched it, or that last one alone, once the others have ended
+    /// and nobody maps it. A pinned one stays.
+    fn smoke_compaction_moves_a_page_that_a_fork_shares() -> TestResult {
+        use super::{compact_block, CompactError};
+        use crate::ksm_tests::{check, fork_untouched, space_with, with_ksm};
+        use crate::VirtAddr;
+
+        const AT: u64 = 0x0000_0080_00D4_0000;
+        crate::move_room::reserve();
+        with_ksm(|| {
+            let parent = space_with(AT, &[0x91])?;
+            let (child, sibling) = (fork_untouched(&parent)?, fork_untouched(&parent)?);
+            // SAFETY: the fixture's live root; the ordinary fault path.
+            unsafe { child.demand_alloc_page(VirtAddr::new(AT)) }
+                .map_err(|_| TestResult::Fail("a fault failed"))?;
+            let _last = Processes::new(&[&sibling]);
+            let others = Processes::new(&[&parent, &child]);
+            let new = compacts(&[(&parent, AT), (&child, AT), (&sibling, AT)], 2)?;
+            // SAFETY: the address spaces keep the frame.
+            let pin = unsafe { crate::address_space::UserPagePin::retain_ram(new) };
+            check(
+                compact_block(new, 0) == Err(CompactError::MigrateFailed),
+                "a pinned page went",
+            )?;
+            drop(pin);
+            drop(others);
+            check(
+                crate::rmap::owner_count(new) == 0,
+                "somebody has the page mapped",
+            )?;
+            let new = compacts(&[(&sibling, AT)], 0)?;
+            // SAFETY: the address space keeps the frame, which the direct map shows.
+            check(unsafe { *new.kernel_ptr::<u8>() } == 0x91, "the contents")
+        })
+    }
+    kernel_test_in!(
+        "memory/migrate",
+        smoke_compaction_moves_a_page_that_a_fork_shares
+    );
+
+    /// Compaction moves a page that KSM merged, at an address of its own for each who has it.
+    fn smoke_compaction_moves_a_merged_page() -> TestResult {
+        use crate::ksm_tests::{check, merge, space_with, with_ksm};
+
+        const ONE: u64 = 0x0000_0080_00D8_0000;
+        const OTHER: u64 = 0x0000_0080_00DC_0000;
+        crate::move_room::reserve();
+        with_ksm(|| {
+            let one = space_with(ONE, &[0x92])?;
+            let other = space_with(OTHER, &[0x92])?;
+            merge(&[(&*one, ONE), (&*other, OTHER)])?;
+            let _processes = Processes::new(&[&one, &other]);
+            let new = compacts(&[(&one, ONE), (&other, OTHER)], 2)?;
+            check(crate::ksm::is_merged(new), "it is no merged page any more")
+        })
+    }
+    kernel_test_in!("memory/migrate", smoke_compaction_moves_a_merged_page);
 
     /// Linux `__compaction_suitable`: direct compaction only runs with enough
     /// free headroom (`min + compact_gap(order)`, plus `low - min` for costly

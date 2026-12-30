@@ -386,10 +386,14 @@ impl AddressSpace {
                 if phys.raw() == 0 {
                     continue;
                 }
-                // No leaf: a `PROT_NONE` page, which is present on Linux too,
-                // or one that comes back with the next touch.
+                // No leaf: a `PROT_NONE` page, which is present on Linux too, one that
+                // moves to another frame, or one that comes back with the next touch.
                 let leaf = self.leaf_state(va);
-                if leaf.is_none() && self.root.as_u64() != 0 && perms.prot_only().0 != 0 {
+                if leaf.is_none()
+                    && self.root.as_u64() != 0
+                    && perms.prot_only().0 != 0
+                    && !regions.moving_at(va)
+                {
                     continue;
                 }
                 view.frame = phys.raw() / PAGE;

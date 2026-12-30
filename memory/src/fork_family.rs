@@ -36,8 +36,10 @@
 #[path = "fork_family_tests.rs"]
 mod tests;
 
+use alloc::alloc::Global;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::alloc::Allocator;
 use core::sync::atomic::Ordering;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -61,7 +63,7 @@ fn shard(family: u64) -> &'static IrqSafeSpinLock<Members> {
 
 /// Address spaces taken from a list under one hold of its lock, which keeps interrupts
 /// off.
-const BATCH: usize = 64;
+const BATCH: usize = 16;
 
 /// How many address spaces, and addresses in them, are asked at most for the holders of a
 /// page that moves, or by a task that reclaims itself in one pass. The places that ksmd
@@ -141,23 +143,26 @@ pub(crate) fn for_each_member(
     most: usize,
     mut each: impl FnMut(&Weak<AddressSpace>),
 ) -> usize {
-    let mut batch: Vec<Weak<AddressSpace>> = Vec::with_capacity(BATCH);
+    // Not from the heap: compaction asks too.
+    let mut batch: [Option<Weak<AddressSpace>>; BATCH] = [const { None }; BATCH];
     let mut from = 0;
     let mut seen = 0;
     while seen < most {
+        let mut taken = 0;
         {
             let members = shard(family).lock();
             let rows = members.range((family, from)..=(family, u64::MAX));
             for (&(_, id), space) in rows.take(BATCH.min(most - seen)) {
-                batch.push(space.clone());
+                batch[taken] = Some(space.clone());
+                taken += 1;
                 from = id + 1;
             }
         }
-        if batch.is_empty() {
+        if taken == 0 {
             break;
         }
-        seen += batch.len();
-        for space in batch.drain(..) {
+        seen += taken;
+        for space in batch[..taken].iter_mut().filter_map(Option::take) {
             each(&space);
         }
     }
@@ -165,19 +170,29 @@ pub(crate) fn for_each_member(
 }
 
 /// Where a page may be: a family, and an address in those of it. In order, and each once.
-pub(crate) type Places = Vec<(u64, u64)>;
+pub(crate) type Places<A = Global> = Vec<(u64, u64), A>;
 
 /// Where to look for the page in `phys`: at the address where one of a family is `known` to
 /// have it, for all of that family, where forks left it, and where ksmd had it if KSM merged
 /// it. Goes through `most` of the places that ksmd knows at the most, and returns how many
 /// those were. Without memory some are missing.
-#[inline(never)]
 pub(crate) fn places(
     phys: PhysAddr,
     known: impl Iterator<Item = (u64, VirtAddr)>,
     most: usize,
 ) -> (Places, usize) {
-    let (mut places, asked) = crate::ksm::places_of(phys, most);
+    places_in(phys, known, most, Global)
+}
+
+/// [`places`] in memory of `memory`.
+#[inline(never)]
+pub(crate) fn places_in<A: Allocator>(
+    phys: PhysAddr,
+    known: impl Iterator<Item = (u64, VirtAddr)>,
+    most: usize,
+    memory: A,
+) -> (Places<A>, usize) {
+    let (mut places, asked) = crate::ksm::places_of(phys, most, memory);
     let forked = crate::lru::forked_at(phys);
     let left =
         (forked.into_iter()).flat_map(|(family, at)| at.map(|va| (family, VirtAddr::new(va))));
@@ -306,7 +321,7 @@ impl AddressSpace {
 
     /// Whether a private mapping here has the page in `phys` at `va`, with a leaf or
     /// without one.
-    fn has_private_page(&self, va: u64, phys: PhysAddr) -> bool {
+    pub(super) fn has_private_page(&self, va: u64, phys: PhysAddr) -> bool {
         self.regions.lock().containing(va).is_some_and(|region| {
             let index = ((va - region.base.as_u64()) >> 12) as usize;
             !region.perms.contains(RegionPerms::SHARED) && region.phys.get(index) == Some(&phys)

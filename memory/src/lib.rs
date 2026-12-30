@@ -81,6 +81,7 @@ pub mod memtype;
 pub mod migrate;
 pub mod mmu_notifier;
 pub mod module_text;
+mod move_room;
 pub mod numa_tier;
 pub mod oom;
 pub mod page_blocks;

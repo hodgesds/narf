@@ -5,6 +5,7 @@
 //! Pages that KSM merged go to swap for all who have them, and come back as pages of those
 //! who had them before the merge.
 
+use alloc::alloc::Global;
 use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -243,12 +244,12 @@ fn smoke_ksm_page_that_nobody_maps() -> TestResult {
             cow::count(phys) == 2 && crate::rmap::owner_count(phys) == 0,
             "somebody maps the page, or a child has it not",
         )?;
-        let (places, seen) = ksm::places_of(phys, usize::MAX);
+        let (places, seen) = ksm::places_of(phys, usize::MAX, Global);
         check(
             places.len() == 2 && seen == 2,
             "ksmd does not know the two places",
         )?;
-        let (places, seen) = ksm::places_of(phys, 1);
+        let (places, seen) = ksm::places_of(phys, 1, Global);
         check(places.len() == 1 && seen == 1, "went on too far")?;
         for space in [&child, &cousin] {
             space.scheduler_attach_user_task();

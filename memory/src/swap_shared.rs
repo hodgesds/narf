@@ -58,7 +58,10 @@ impl AddressSpace {
         if !Self::may_swap_out(region.perms) || region.phys.get(index) != Some(&phys) {
             return None;
         }
-        if table.swap_pages.contains_key(&va) || table.cow_pages.contains_key(&va) {
+        if table.swap_pages.contains_key(&va)
+            || table.cow_pages.contains_key(&va)
+            || table.moving_at(va)
+        {
             return None;
         }
         // SAFETY: the region lock keeps this live root's tables.
@@ -129,14 +132,17 @@ impl AddressSpace {
         true
     }
 
-    /// Wait until no swap-out has the page at `va`. `false`: one has it still, and the
-    /// caller, which cannot sleep, has waited for as long as it may.
+    /// Wait until no swap-out has the page at `va`, and it does not move to another frame.
+    /// `false`: it does still, and the caller, which cannot sleep, has waited for as long as
+    /// it may.
     pub(super) fn wait_while_evicted(&self, va: u64) -> bool {
+        let is_away = || {
+            let table = self.regions.lock();
+            let state = table.swap_pages.get(&va);
+            matches!(state, Some(SwapPageState::Evicting { .. })) || table.moving_at(va)
+        };
         let mut wait = vma_lock::SwapWait::new(&self.vma_transaction);
-        while matches!(
-            self.regions.lock().swap_pages.get(&va),
-            Some(SwapPageState::Evicting { .. })
-        ) {
+        while is_away() {
             if !wait.pause() && wait.gave_up() {
                 return false;
             }
