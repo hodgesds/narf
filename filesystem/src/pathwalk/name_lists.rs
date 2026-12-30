@@ -101,18 +101,20 @@ pub(super) fn remove(dentry: &Dentry) {
     let mut removed = None;
     let mut lists = LISTS.lock();
     let ticket = dentry.ticket.swap(0, Ordering::Relaxed);
-    while ticket != 0 {
-        let key = (id, node, superblock);
-        if let Some(list) = lists.by_place.get_mut(&key) {
-            removed = (list.names.remove(&ticket)).or_else(|| list.in_use.remove(&ticket));
-            if list.is_empty() {
-                lists.by_place.remove(&key);
+    if ticket != 0 {
+        loop {
+            let key = (id, node, superblock);
+            if let Some(list) = lists.by_place.get_mut(&key) {
+                removed = (list.names.remove(&ticket)).or_else(|| list.in_use.remove(&ticket));
+                if list.is_empty() {
+                    lists.by_place.remove(&key);
+                }
             }
+            if removed.is_some() || id == 0 {
+                break;
+            }
+            id = parent_of(id);
         }
-        if removed.is_some() || id == 0 {
-            break;
-        }
-        id = parent_of(id);
     }
     drop(lists);
     drop(removed);
