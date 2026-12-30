@@ -9131,6 +9131,40 @@ kernel_test_in!(
     smoke_responsive_spin_until_rechecks_after_the_deadline
 );
 
+/// A timer that is due during `responsive_spin_until` is served in time even if each look at
+/// the condition takes long: the timers go by time, not by the number of looks.
+fn smoke_responsive_spin_until_serves_timers_between_slow_looks() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use narf_time::device_timer::DeviceTimer;
+    use narf_time::{timer, Deadline};
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let alarm = DeviceTimer::new(
+        Arc::downgrade(&fired),
+        |fired: &AtomicBool| fired.store(true, Ordering::Release),
+        timer::TIMER_PINNED,
+    );
+    // The clock of a wheel that has not run lately lags, and what is armed then is late.
+    timer::run_timer_softirq();
+    alarm.arm(timer::jiffies() + 5);
+    let slow_look = || {
+        let until = Deadline::after_us(300);
+        while !until.expired() {
+            core::hint::spin_loop();
+        }
+        fired.load(Ordering::Acquire)
+    };
+    if !crate::responsive_spin_until(slow_look, Deadline::after_ms(600)) {
+        return TestResult::Fail("a timer that was due was not served");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/spin",
+    smoke_responsive_spin_until_serves_timers_between_slow_looks
+);
+
 // ── per-task capability tables (#1363 wiring) ───────────────────────
 
 fn smoke_scheduler_logical_domain_survives_suspension() -> TestResult {
