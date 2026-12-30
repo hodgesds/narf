@@ -4,8 +4,8 @@
 
 //! What a page costs when a program first uses it, on one CPU and on all at once.
 //!
-//! A diagnostic, not a test of speed: it fails only if a page cannot be had. It prints one
-//! line,
+//! A diagnostic, not a test of speed: it fails only if a page cannot be had, and says then
+//! which kind and why. It prints one line,
 //!
 //! ```text
 //! bench: page ns cpus=1 anon=<n> cache=<n> map=<n> touch=<n>; cpus=<c> anon=<n> ...
@@ -23,6 +23,8 @@
 //! The numbers of a virtual machine say something only beside others of the same machine,
 //! as those of the commit before and after a change.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -35,7 +37,9 @@ use crate::abi_filemap_tests::{map_shared, with_fixture, Fixture};
 use crate::abi_test_support::*;
 
 const PAGE: u64 = 4096;
-const BASE: u64 = 0x0000_0080_7100_0000;
+/// In the first GiB of its 512 GiB on x86_64: the kernel keeps device memory in the others,
+/// where no small page fits.
+const BASE: u64 = 0x0000_0080_1100_0000;
 /// Pages of anonymous memory, and pages read into the cache, for each CPU.
 const PAGES: u64 = 512;
 /// Pages of the mapped file, and how often each CPU maps it.
@@ -66,12 +70,20 @@ struct Took([u64; 4]);
 
 const NAMES: [&str; 4] = ["anon", "cache", "map", "touch"];
 const COUNTS: [u64; 4] = [PAGES, PAGES, FILE_PAGES * MAPPINGS, PAGES];
+/// What it means that a page of each kind could not be had.
+const MISSED: [&str; 4] = [
+    "a page of anonymous memory could not be had",
+    "a page could not come into the page cache",
+    "a page of the mapped file could not be had",
+    "a page that is there could not be read",
+];
 
 /// Where the CPUs wait for each other before each kind, and what they found.
 struct Meeting {
     cpus: usize,
     arrived: [AtomicUsize; 4],
     took: [AtomicU64; 4],
+    /// A bit for each kind of which somebody could not have a page.
     failed: AtomicUsize,
     /// The others that are still at it.
     left: AtomicUsize,
@@ -103,32 +115,51 @@ impl Meeting {
 
     /// Do the work of one CPU.
     fn take_part(&self, share: &Share) {
-        let steps: [fn(&Share) -> bool; 4] = [anon, cache, map, touch];
+        let steps: [Step; 4] = [anon, cache, map, touch];
         for (at, step) in steps.into_iter().enumerate() {
             self.meet(at);
             let since = now_ns();
             let done = step(share);
             self.took[at].fetch_add(now_ns().saturating_sub(since), Ordering::SeqCst);
-            if !done {
-                self.failed.fetch_add(1, Ordering::SeqCst);
+            if let Err((va, why)) = done {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "bench: {} at {va:#x} with {} CPUs: {why}",
+                    NAMES[at],
+                    self.cpus
+                );
+                self.failed.fetch_or(1 << at, Ordering::SeqCst);
             }
         }
     }
 }
 
-fn each_page(base: u64, pages: u64, mut f: impl FnMut(u64) -> bool) -> bool {
-    (0..pages).all(|page| f(base + page * PAGE))
-}
+/// The page that could not be had, and why.
+type Missed = (u64, String);
+/// The work of one CPU on one kind of page.
+type Step = fn(&Share) -> Result<(), Missed>;
 
-fn anon(share: &Share) -> bool {
-    each_page(BASE, PAGES, |va| {
-        // SAFETY: a live user root of the bench, which no CPU has loaded.
-        unsafe { share.own.demand_alloc_page(VirtAddr::new(va)) }.is_ok()
+fn each_page<E: core::fmt::Debug>(
+    base: u64,
+    pages: u64,
+    mut f: impl FnMut(u64) -> Result<(), E>,
+) -> Result<(), Missed> {
+    (0..pages).try_for_each(|page| {
+        let va = base + page * PAGE;
+        f(va).map_err(|why| (va, format!("{why:?}")))
     })
 }
 
-fn cache(share: &Share) -> bool {
-    (0..PAGES).all(|page_off| {
+fn anon(share: &Share) -> Result<(), Missed> {
+    each_page(BASE, PAGES, |va| {
+        // SAFETY: a live user root of the bench, which no CPU has loaded.
+        unsafe { share.own.demand_alloc_page(VirtAddr::new(va)) }
+    })
+}
+
+fn cache(share: &Share) -> Result<(), Missed> {
+    each_page(0, PAGES, |at| {
+        let page_off = at / PAGE;
         let key = PageKey {
             fs_id: 1,
             inode: share.inode,
@@ -137,23 +168,28 @@ fn cache(share: &Share) -> bool {
         let read = share
             .cache
             .get_or_fill(key, 0, |folio| async move { Ok(folio) });
-        matches!(
-            crate::handlers::poll_io_to_completion(read),
-            Some(Ok(filled)) if filled.published()
-        )
+        match crate::handlers::poll_io_to_completion(read) {
+            Some(Ok(filled)) if filled.published() => Ok(()),
+            Some(Ok(_)) => Err("it is not in the cache"),
+            Some(Err(error)) => {
+                let _ = writeln!(narf_console::Writer, "bench: filling a page: {error:?}");
+                Err("it could not be filled")
+            }
+            None => Err("the wait for it was given up"),
+        }
     })
 }
 
-fn map(share: &Share) -> bool {
-    share.maps.iter().all(|base| {
+fn map(share: &Share) -> Result<(), Missed> {
+    share.maps.iter().try_for_each(|base| {
         each_page(*base, FILE_PAGES, |va| {
             // SAFETY: as in `anon`; the file stays mapped until the bench ends.
-            unsafe { share.shared.demand_alloc_page(VirtAddr::new(va)) }.is_ok()
+            unsafe { share.shared.demand_alloc_page(VirtAddr::new(va)) }
         })
     })
 }
 
-fn touch(share: &Share) -> bool {
+fn touch(share: &Share) -> Result<(), Missed> {
     let access = RemoteAccess {
         write: false,
         force: false,
@@ -162,12 +198,12 @@ fn touch(share: &Share) -> bool {
     each_page(BASE, PAGES, |va| {
         let mut byte = [0u8];
         // SAFETY: as in `anon`.
-        unsafe {
+        let read = unsafe {
             share
                 .own
                 .access_remote(va, RemoteBuf::Read(&mut byte), access)
-                == 1
-        }
+        };
+        (read == 1).then_some(()).ok_or("it is not accessible")
     })
 }
 
@@ -196,7 +232,7 @@ fn peers() -> Vec<usize> {
 /// The nanoseconds for one page of each kind, with this CPU and `others` at work.
 fn round(fx: &Fixture, others: &[usize], first_inode: u64) -> Result<Took, &'static str> {
     let cpus = others.len() + 1;
-    let cache = Arc::new(PageCache::with_capacity(0));
+    let cache = Arc::new(PageCache::new());
     let mut shares = Vec::with_capacity(cpus);
     for cpu in 0..cpus {
         let mut maps = Vec::with_capacity(MAPPINGS as usize);
@@ -234,8 +270,9 @@ fn round(fx: &Fixture, others: &[usize], first_inode: u64) -> Result<Took, &'sta
         narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
-    if meeting.failed.load(Ordering::SeqCst) != 0 {
-        return Err("a page could not be had");
+    let failed = meeting.failed.load(Ordering::SeqCst);
+    if failed != 0 {
+        return Err(MISSED[failed.trailing_zeros() as usize]);
     }
     let mut took = Took::default();
     for (at, took) in took.0.iter_mut().enumerate() {
@@ -250,7 +287,7 @@ fn smoke_bench_page_costs() -> TestResult {
     with_fixture(&content, |fx| {
         // The pages of the file are in the cache from here on.
         round(fx, &[], 0x100)?;
-        let mut line = alloc::string::String::from("bench: page ns");
+        let mut line = String::from("bench: page ns");
         let mut add = |cpus: usize, took: Took, end: &str| {
             let _ = write!(line, " cpus={cpus}");
             for (name, ns) in NAMES.iter().zip(took.0) {

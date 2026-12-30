@@ -35,11 +35,11 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("pgalloc_dma32", events(VmEvent::PgallocDma32)),
         ("pgalloc_normal", events(VmEvent::PgallocNormal)),
         ("pgalloc_movable", 0),
-        ("allocstall_dma32", 0),
+        ("allocstall_dma32", events(VmEvent::AllocstallDma32)),
         ("allocstall_normal", events(VmEvent::AllocstallNormal)),
         ("allocstall_movable", events(VmEvent::AllocstallMovable)),
         ("pgskip_dma32", 0),
-        ("pgskip_normal", 0),
+        ("pgskip_normal", events(VmEvent::PgskipNormal)),
         ("pgskip_movable", 0),
         ("pgfree", events(VmEvent::Pgfree)),
         ("pgactivate", events(VmEvent::Pgactivate)),
@@ -67,7 +67,7 @@ fn event_items() -> Vec<(&'static str, u64)> {
             events(VmEvent::KswapdHighWmarkHitQuickly),
         ),
         ("pageoutrun", events(VmEvent::Pageoutrun)),
-        ("pgrotated", 0),
+        ("pgrotated", events(VmEvent::Pgrotated)),
         ("drop_pagecache", events(VmEvent::DropPagecache)),
         ("drop_slab", events(VmEvent::DropSlab)),
         ("oom_kill", events(VmEvent::OomKill)),
@@ -305,10 +305,11 @@ fn show_zone(s: &mut String, node: usize, zone: Option<Zone>, first: bool) {
     // No blocks are set aside for atomic allocations: they have pages below `min`.
     let _ = write!(
         s,
-        "\n  node_unreclaimable:  0\
+        "\n  node_unreclaimable:  {}\
          \n  start_pfn:           {}\
          \n  reserved_highatomic: 0\
          \n  free_highatomic:     0\n",
+        u8::from(reclaim::kswapd_is_hopeless(node)),
         span.start
     );
 }

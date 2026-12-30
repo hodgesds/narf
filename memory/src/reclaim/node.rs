@@ -36,8 +36,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::{
-    reclaim_anon_pages_ctx, shrink_all_ctx, swappiness, wake_flushers, watermark_low_node_zone,
-    ReclaimCtx, ReclaimFlags,
+    swappiness, try_to_free_ctx, wake_flushers, watermark_low_node_zone, ReclaimCtx, ReclaimFlags,
 };
 use crate::buddy::Zone;
 use crate::direct_reclaim::{run_in_place, InPlaceFor};
@@ -144,26 +143,6 @@ fn files_of(node: usize) -> NodeFiles {
     // SAFETY: only `set_node_files_hook` stores there, a `NodeFilesHook`.
     let hook: NodeFilesHook = unsafe { core::mem::transmute(hook) };
     hook(node)
-}
-
-type UnmapFilesHook = fn(&ReclaimCtx) -> usize;
-static UNMAP_FILES_HOOK: AtomicUsize = AtomicUsize::new(0);
-
-/// Install what unmaps clean pages of files for a pass of reclaim, and returns how many
-/// of them it freed. The others that nobody has mapped any more are for the shrinker of
-/// their cache. It is called with no lock held and may sleep.
-pub fn set_unmap_files_hook(hook: UnmapFilesHook) {
-    UNMAP_FILES_HOOK.store(hook as usize, Ordering::Release);
-}
-
-fn unmap_files(ctx: &ReclaimCtx) -> usize {
-    let hook = UNMAP_FILES_HOOK.load(Ordering::Acquire);
-    if hook == 0 {
-        return 0;
-    }
-    // SAFETY: only `set_unmap_files_hook` stores there, an `UnmapFilesHook`.
-    let hook: UnmapFilesHook = unsafe { core::mem::transmute(hook) };
-    hook(ctx)
 }
 
 /// `node_pagecache_reclaimable`: the pages of files on `node` that reclaim with `mode`
@@ -278,11 +257,6 @@ fn make_room(node: usize, pages: usize, mode: u32, reach: Reach, limits: Reclaim
     let cache = ReclaimFlags::DIRECT
         .union(ReclaimFlags::NO_SWAP)
         .union(limits);
-    let cache = if unmap {
-        cache
-    } else {
-        cache.union(ReclaimFlags::NO_UNMAP)
-    };
     let pass = |freed: usize, flags| ReclaimCtx {
         flags,
         ..ReclaimCtx::for_node(node, target.saturating_sub(freed))
@@ -290,30 +264,28 @@ fn make_room(node: usize, pages: usize, mode: u32, reach: Reach, limits: Reclaim
     let mut freed = 0;
     for _ in 0..=NODE_RECLAIM_PRIORITY {
         let before = freed;
-        freed += shrink_all_ctx(&pass(freed, cache));
-        // These are in swap already, and nobody has them mapped.
-        if swappiness() != 0 {
-            freed += crate::swap_cache::reclaim(&pass(freed, cache));
-        }
-        if unmap && freed < target {
-            let mut more = || {
-                freed += unmap_files(&pass(freed, cache));
-                freed += shrink_all_ctx(&pass(freed, cache));
+        let mut may_unmap = false;
+        if unmap {
+            let mut whole = || {
+                may_unmap = true;
                 // An anonymous page is written when it is swapped out, so without the
-                // value 2 only what programs gave up goes.
+                // value 2 only what programs gave up goes, and pages of files.
                 let swaps =
                     reach == Reach::Outside && mode & RECLAIM_WRITE != 0 && swappiness() != 0;
-                let anon = if swaps && crate::swap::has_free_slots() {
+                let flags = if swaps && crate::swap::has_free_slots() {
                     ReclaimFlags::DIRECT
                 } else {
                     cache
                 };
-                freed += reclaim_anon_pages_ctx(&pass(freed, anon));
+                freed += try_to_free_ctx(&pass(freed, flags));
             };
             match reach {
-                Reach::Inside => run_in_place(InPlaceFor::Unmapping, &mut more),
-                Reach::Outside | Reach::OutsideNoSwap => more(),
+                Reach::Inside => run_in_place(InPlaceFor::Unmapping, &mut whole),
+                Reach::Outside | Reach::OutsideNoSwap => whole(),
             }
+        }
+        if !may_unmap {
+            freed += try_to_free_ctx(&pass(freed, cache.union(ReclaimFlags::NO_UNMAP)));
         }
         if freed >= pages || freed == before {
             break;
@@ -590,8 +562,9 @@ mod tests {
     static PASSES: AtomicUsize = AtomicUsize::new(0);
     static FLAGS: AtomicU32 = AtomicU32::new(0);
 
+    /// The first pass asks for a batch of pages of that.
     fn count(_ctx: &ReclaimCtx) -> usize {
-        1 << 40
+        1 << 16
     }
 
     /// Says that it has freed something, but frees nothing.
@@ -685,7 +658,7 @@ mod tests {
             events(VmEvent::ZoneReclaimFailed) + events(VmEvent::ZoneReclaimSuccess),
             __test_drive_node_under_low_watermark(node),
         );
-        make_room_near(node, u64::MAX, None, 1, Reach::Inside);
+        make_room_near(node, u64::MAX, None, 1, Reach::OutsideNoSwap);
         __test_restore_watermark_lows(saved);
         let flags = ReclaimFlags(FLAGS.load(Ordering::Relaxed));
         if flags.contains(ReclaimFlags::NO_UNMAP) {
@@ -725,7 +698,6 @@ mod tests {
     /// With the value 4 whoever prepares pages for a program outside a page fault has
     /// room made for them first, by the policy of each page: `mlock`, and a system call
     /// that fills pages before they are mapped.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_node_reclaim_makes_room_outside_a_fault() -> TestResult {
         use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
@@ -796,7 +768,6 @@ mod tests {
         }
         TestResult::Pass
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!(
         "memory/reclaim",
         smoke_node_reclaim_makes_room_outside_a_fault

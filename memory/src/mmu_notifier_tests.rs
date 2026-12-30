@@ -775,7 +775,6 @@ kernel_test_in!(
 
 /// Migration never moves a pinned page, so a pinned consumer view is never
 /// invalidated by it; an unpinned move fires `Migrate` on its page.
-#[cfg(target_arch = "x86_64")]
 fn smoke_mmu_notifier_migration_refuses_pins_and_fires_on_move() -> TestResult {
     const BASE: u64 = 0x0000_0080_2ec0_0000;
     let baseline = registered_intervals();
@@ -825,7 +824,6 @@ fn smoke_mmu_notifier_migration_refuses_pins_and_fires_on_move() -> TestResult {
     }
     TestResult::Pass
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!(
     "memory",
     smoke_mmu_notifier_migration_refuses_pins_and_fires_on_move
@@ -833,7 +831,6 @@ kernel_test_in!(
 
 /// A clean `MADV_FREE` page discarded by reclaim leaves the translation:
 /// `Clear` fires on it before its frame is freed.
-#[cfg(target_arch = "x86_64")]
 fn smoke_mmu_notifier_lazyfree_discard_fires_clear() -> TestResult {
     const BASE: u64 = 0x0000_0080_2ee0_0000;
     let baseline = registered_intervals();
@@ -867,5 +864,4 @@ fn smoke_mmu_notifier_lazyfree_discard_fires_clear() -> TestResult {
     }
     TestResult::Pass
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_mmu_notifier_lazyfree_discard_fires_clear);

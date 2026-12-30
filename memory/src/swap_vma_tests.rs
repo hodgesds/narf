@@ -13,8 +13,7 @@
 //! The fixtures are inactive address spaces: a page is written through its
 //! frame's kernel alias, and read back through the swap fault path.
 
-#[cfg(target_arch = "x86_64")]
-mod x86_64 {
+mod spaces {
     use alloc::vec::Vec;
 
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -216,8 +215,8 @@ mod x86_64 {
             swap_out(&parent, BASE, 0, 2)?;
             check(reads(&parent, va(BASE, 1), 0x52), "contents after fork")?;
             // SAFETY: the fixture's live root.
-            let writable = unsafe { crate::x86_64::paging::flags_at(parent.root, va(BASE, 1)) }
-                .is_some_and(|flags| flags.contains(crate::x86_64::paging::PtFlags::WRITABLE));
+            let writable = unsafe { crate::paging::flags_at(parent.root, va(BASE, 1)) }
+                .is_some_and(|flags| flags.may_write());
             check(writable, "a solely owned page came back read-only")
         })
     }
@@ -238,7 +237,7 @@ mod x86_64 {
             unsafe { parent.cow_split_on_write(va(BASE, 0)) }
                 .map_err(|_| TestResult::Fail("COW split"))?;
             // SAFETY: the fixture's live root.
-            let leaf = unsafe { crate::x86_64::paging::translate(parent.root, va(BASE, 0)) };
+            let leaf = unsafe { crate::paging::translate(parent.root, va(BASE, 0)) };
             check(leaf.is_none(), "the split left a leaf to the shared frame")?;
             // SAFETY: the fixture's live root and private resident page.
             let done = unsafe { parent.swap_out_private_batch(va(BASE, 0), 1) };
@@ -321,7 +320,7 @@ mod x86_64 {
                     "the wrong pages were read back",
                 )?;
                 // SAFETY: the fixture's live root.
-                let leaf = unsafe { crate::x86_64::paging::translate(owner.root, va(HIDDEN, 0)) };
+                let leaf = unsafe { crate::paging::translate(owner.root, va(HIDDEN, 0)) };
                 check(leaf.is_none(), "a PROT_NONE page became accessible")?;
                 owner
                     .mprotect_range(va(HIDDEN, 0), PAGE, RegionPerms::READ)

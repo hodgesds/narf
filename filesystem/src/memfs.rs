@@ -2208,6 +2208,7 @@ impl MemFile {
             let file: TcbWeak<dyn ShmemFile> = TcbArc::<FilePages>::downgrade(&self.data);
             file
         });
+        self.data.info.place(&page.page, index);
         data.pages.insert(index, page);
     }
 

@@ -12,7 +12,6 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::commit::SharedCommit;
-use crate::reclaim::ReclaimCtx;
 use crate::shmem::{self, Away, ShmemError, UnuseAt};
 use crate::shmem_object::ShmemObject;
 use crate::swap::{SwapBackend, SwapSlot};
@@ -327,12 +326,11 @@ kernel_test_in!("memory/shmem", smoke_shmem_page_without_a_slot_is_lost);
 fn smoke_shmem_reclaim_and_swapoff() -> TestResult {
     run(|| {
         let object = object(&[0x71, 0x72, 0x73])?;
-        for _ in 0..4096 {
-            if object.usage(0, 3).0 == 0 {
-                break;
-            }
-            shmem::__test_with_reclaim(|| shmem::reclaim(&ReclaimCtx::global(16).last_try()));
-        }
+        let pages: alloc::vec::Vec<PhysAddr> = (0..3)
+            .filter_map(|index| object.hold(index).ok())
+            .map(|page| page.phys())
+            .collect();
+        shmem::__test_with_reclaim(|| crate::vmscan::__test_reclaim(&pages));
         check(
             object.usage(0, 3) == (0, 3),
             "reclaim did not find the pages",

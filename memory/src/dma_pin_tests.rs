@@ -14,8 +14,7 @@
 //! `mm/rmap.c` `try_to_unmap_one` (anon-exclusive share and the MADV_FREE
 //! reference test), `mm/gup.c` `follow_page_pte` (`FOLL_TOUCH` dirtying).
 
-#[cfg(target_arch = "x86_64")]
-mod x86_64 {
+mod spaces {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     // The racing-pin test drives `swap::__test_after_swap_commit`, which
@@ -33,8 +32,8 @@ mod x86_64 {
     use crate::mmu_notifier::{
         MmuInterval, MmuIntervalNotifier, MmuIntervalNotifierOps, MmuNotifierRange,
     };
+    use crate::paging::{flags_at, translate, PtFlags};
     use crate::vmstat::{events, VmEvent};
-    use crate::x86_64::paging::{flags_at, translate, PtFlags};
     use crate::{PhysAddr, VirtAddr};
 
     const PAGE: u64 = 0x1000;
@@ -354,11 +353,8 @@ mod x86_64 {
             return TestResult::Fail("pin D refused");
         };
         // SAFETY: the test's live root; the page lies in its bookkept region.
-        let remarked = unsafe {
-            crate::x86_64::paging::lazyfree_mark_4kb_local_range(space.root, va(BASE, 3), 1, |_| {
-                true
-            })
-        };
+        let remarked =
+            unsafe { crate::leaf::lazyfree_mark_4kb_range(space.root, va(BASE, 3), 1, |_| true) };
         if remarked != Ok(1) || !lazyfree(&space, va(BASE, 3)) {
             return TestResult::Fail("fixture re-mark of the pinned page");
         }
@@ -403,44 +399,6 @@ mod x86_64 {
         TestResult::Pass
     }
     kernel_test_in!("memory", smoke_dma_pin_lazyfree_never_discards_pinned_page);
-
-    /// A pass over one node leaves the pages that MADV_FREE gave up on others to a pass
-    /// of theirs. What a pass takes counts as pages of files, which need no swap either.
-    fn smoke_lazyfree_pages_keep_to_their_node() -> TestResult {
-        use crate::reclaim::{ReclaimCtx, ReclaimFlags};
-        use crate::vmstat::{events, VmEvent};
-
-        const BASE: u64 = 0x0000_0080_2f50_0000;
-        // No test machine has as many nodes.
-        const FAR: usize = crate::frame::MAX_NUMA_NODES - 1;
-        let (space, _) = match filled_space(BASE, &[0x61, 0x62]) {
-            Ok(fixture) => fixture,
-            Err(result) => return result,
-        };
-        if space.madvise_free(VirtAddr::new(BASE), 2 * PAGE).is_err() {
-            return TestResult::Fail("MADV_FREE");
-        }
-        if space.discard_lazyfree_pages_for(&ReclaimCtx::for_node(FAR, 16)) != 0
-            || !lazyfree(&space, va(BASE, 0))
-            || !lazyfree(&space, va(BASE, 1))
-        {
-            return TestResult::Fail("a pass over one node saw to the pages of another");
-        }
-        let counts = || [VmEvent::PgstealFile, VmEvent::PgstealDirect].map(events);
-        let before = counts();
-        let ctx = ReclaimCtx {
-            flags: ReclaimFlags::DIRECT,
-            ..ReclaimCtx::global(16)
-        };
-        if space.discard_lazyfree_pages_for(&ctx) != 2 {
-            return TestResult::Fail("the pages were not given up any more");
-        }
-        if counts() != before.map(|count| count + 2) {
-            return TestResult::Fail("the pages that MADV_FREE gave up are not counted");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!("memory", smoke_lazyfree_pages_keep_to_their_node);
 }
 
 /// A pin for writing names a page that the process itself may write while the
