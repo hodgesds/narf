@@ -1201,7 +1201,7 @@ mod allocation_failure_tests {
 
     use super::{alloc_or_request, IN_PLACE_ROUNDS};
     use crate::context::MemallocScope;
-    use crate::direct_reclaim::{set_in_place_hook, InPlaceFor};
+    use crate::direct_reclaim::{__set_in_place_pass_for_test, set_in_place_hook, InPlaceFor};
     use crate::heap_backend::HeapBackend;
     use crate::reclaim::{
         __register_shrinker_first_for_test, __unregister_shrinker_for_test, take_reclaim_request,
@@ -1240,9 +1240,8 @@ mod allocation_failure_tests {
     static NEVER: TestBackend = TestBackend(0);
     static SECOND: TestBackend = TestBackend(2);
 
-    /// More than all other caches have.
     fn count(_ctx: &ReclaimCtx) -> usize {
-        1 << 40
+        1 << 16
     }
 
     /// kswapd, which a failure wakes, is not meant.
@@ -1251,9 +1250,9 @@ mod allocation_failure_tests {
             .contains(ReclaimFlags::DIRECT.union(ReclaimFlags::NO_UNMAP))
     }
 
-    fn scan_files(ctx: &ReclaimCtx, pages: usize) -> usize {
+    fn take_files(ctx: &ReclaimCtx) -> usize {
         FILE_PASSES.fetch_add(usize::from(in_place(ctx)), Ordering::Relaxed);
-        pages
+        ctx.target_pages
     }
 
     fn scan_other(ctx: &ReclaimCtx, pages: usize) -> usize {
@@ -1286,26 +1285,17 @@ mod allocation_failure_tests {
 
     /// Run `test` with both caches, for a caller that may sleep and has stack enough.
     fn with_caches(test: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
-        const FILES: &str = "heap-files-test";
         const OTHER: &str = "heap-other-test";
         OTHER_PASSES.store(0, Ordering::Relaxed);
-        let caches = [
-            Shrinker {
-                name: FILES,
-                holds: Holds::File,
-                count,
-                scan: scan_files,
-            },
-            Shrinker {
-                name: OTHER,
-                holds: Holds::Heap,
-                count,
-                scan: scan_other,
-            },
-        ];
-        let registered = caches.map(__register_shrinker_first_for_test);
+        let registered = __register_shrinker_first_for_test(Shrinker {
+            name: OTHER,
+            holds: Holds::Heap,
+            count,
+            scan: scan_other,
+        });
+        __set_in_place_pass_for_test(Some(take_files));
         let before = set_in_place_hook(heap_may);
-        let result = if registered == [true; 2] {
+        let result = if registered {
             test()
         } else {
             Err("test shrinker registry was full")
@@ -1313,7 +1303,7 @@ mod allocation_failure_tests {
         if let Some(before) = before {
             set_in_place_hook(before);
         }
-        __unregister_shrinker_for_test(FILES);
+        __set_in_place_pass_for_test(None);
         __unregister_shrinker_for_test(OTHER);
         result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
     }

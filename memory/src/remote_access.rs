@@ -294,15 +294,15 @@ impl AddressSpace {
                         // frame stays allocated while this lock is held.
                         if access.write {
                             regions.refuse_swap_out(page);
-                            #[cfg(target_arch = "x86_64")]
-                            if self.tracks_soft_dirty() {
+                            // As for a pin: the store ends an MADV_FREE mark.
+                            if self.root.raw() != 0
+                                && (!perms.contains(RegionPerms::SHARED)
+                                    || self.tracks_soft_dirty())
+                            {
                                 // SAFETY: the region lock keeps this live
                                 // root's leaf tables in place.
                                 unsafe {
-                                    crate::x86_64::paging::lazyfree_cancel_4kb(
-                                        self.root,
-                                        VirtAddr::new(page),
-                                    )
+                                    crate::leaf::lazyfree_cancel_4kb(self.root, VirtAddr::new(page))
                                 };
                             }
                         }

@@ -51,11 +51,12 @@
 
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
+use crate::buddy::Zone;
 use crate::context::{self, AllocFlags, MemallocScope};
 use crate::direct_reclaim::{reclaim_for_kernel, Caller};
 use crate::frame::{AllocContext, FrameAllocError, PhysFrame};
 use crate::oom::{ReclaimRetries, Relief};
-use crate::reclaim::{could_reclaim_enough, request_reclaim_ticket, Constraint, ReclaimTicket};
+use crate::reclaim::{could_reclaim_enough, request_reclaim_ticket_in, Constraint, ReclaimTicket};
 
 /// The largest block that reclaim is repeated for (`PAGE_ALLOC_COSTLY_ORDER`).
 pub const COSTLY_ORDER: u8 = 3;
@@ -161,6 +162,19 @@ pub(crate) fn is_dying() -> bool {
     waiter().is_some_and(|waiter| (waiter.is_dying)())
 }
 
+/// Whether the one that reclaims was killed or exits. Unlike [`is_dying`] it may be asked
+/// inside of a pass.
+pub(crate) fn reclaimer_is_dying() -> bool {
+    // SAFETY: as in `install_waiter`.
+    unsafe { WAITER.load(Ordering::Acquire).as_ref() }.is_some_and(|waiter| (waiter.is_dying)())
+}
+
+/// Nanoseconds since boot, 0 before anybody can wait.
+pub(crate) fn now() -> u64 {
+    // SAFETY: as in `install_waiter`.
+    unsafe { WAITER.load(Ordering::Acquire).as_ref() }.map_or(0, |waiter| (waiter.now)())
+}
+
 /// Whether the caller may sleep, but is a task with a real-time or a deadline policy.
 pub(crate) fn is_realtime() -> bool {
     // SAFETY: as in `install_waiter`.
@@ -251,6 +265,7 @@ fn alloc_or_give_up(
 ) -> Answer {
     let Wanted { node, order, low } = wanted;
     let costly = order > COSTLY_ORDER;
+    let zone = if low { Zone::Dma32 } else { Zone::Normal };
     let may_kill = request.flags.may_enter_fs() && !low;
     let mut retries = ReclaimRetries::new();
     let mut without_a_block = 0;
@@ -264,7 +279,7 @@ fn alloc_or_give_up(
         let ticket = match attempt(AllocContext::KernelWaits) {
             Err(FrameAllocError::ReservePressure(ticket)) => Some(ticket),
             Err(FrameAllocError::Exhausted) => {
-                request_reclaim_ticket(node, 1 << order, may_kill && !costly)
+                request_reclaim_ticket_in(node, zone, 1 << order, may_kill && !costly)
             }
             answer => return answer,
         };
@@ -288,7 +303,7 @@ fn alloc_or_give_up(
                 kernel_thread: caller.kernel_thread || has_waited,
                 ..caller
             };
-            freed = reclaim_for_kernel(ticket, caller);
+            freed = reclaim_for_kernel(ticket, caller, zone);
         });
         if costly {
             return attempt(AllocContext::KernelWaits);
@@ -431,7 +446,6 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     use super::*;
-    use crate::buddy::Zone;
     use crate::reclaim::{__test_swap_watermark_min as swap_min, user_memory_is_short};
 
     static RECLAIMS: AtomicU32 = AtomicU32::new(0);

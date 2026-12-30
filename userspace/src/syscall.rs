@@ -2327,12 +2327,11 @@ pub enum Syscall {
     Quotactl,
 
     /// `swapon(path, flags)`: start swapping to a file or a block device.
-    /// Linux `swapon` (x86_64=167). aarch64 has no swap yet, so its number
-    /// (224) stays unassigned and answers -ENOSYS.
+    /// Linux `swapon` (x86_64=167, aarch64=224).
     Swapon,
 
     /// `swapoff(path)`: read an area's pages back and stop using it. Linux
-    /// `swapoff` (x86_64=168; aarch64's 225 stays unassigned).
+    /// `swapoff` (x86_64=168, aarch64=225).
     Swapoff,
 
     /// `splice(fd_in, off_in*, fd_out, off_out*, len, flags)` — move
@@ -3490,6 +3489,8 @@ const LINUX_TABLE: &[(Syscall, u32)] = &[
     (Syscall::Syncfs, 267),
     (Syscall::Personality, 92),
     (Syscall::Fadvise64, 223),
+    (Syscall::Swapon, 224),
+    (Syscall::Swapoff, 225),
     (Syscall::Mlock2, 284),
     (Syscall::SetRobustList, 99),
     (Syscall::GetRobustList, 100),

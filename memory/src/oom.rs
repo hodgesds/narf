@@ -266,8 +266,7 @@ pub fn is_armed() -> bool {
 }
 
 /// Test-only: clear the installed OOM policy so a test's mock killer never
-/// leaks into another test or the live kernel. Mirrors
-/// [`reclaim::__reset_anon_reclaimer_for_test`](crate::reclaim::__reset_anon_reclaimer_for_test).
+/// leaks into another test or the live kernel.
 #[doc(hidden)]
 pub fn __reset_oom_killer_for_test() {
     *OOM_KILLER.lock() = None;

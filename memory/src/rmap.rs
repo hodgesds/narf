@@ -10,7 +10,7 @@
 //! way to answer "who maps this frame?". That question is the prerequisite for
 //! page MIGRATION (compaction relocates a frame and must rewrite every
 //! referencing PTE), a per-cgroup reclaim LRU (frame → owning address space →
-//! cgroup), and swap-based anonymous reclaim beyond the CLOCK aging.
+//! cgroup).
 //!
 //! Storage mirrors the COW refcount shards: a phys-frame-keyed map, sharded
 //! 64-way by frame number so unrelated frames on other CPUs don't contend.
@@ -263,6 +263,7 @@ impl OwnerList {
         let culled = self.is_locked() && (self.culled || could_go());
         if culled != self.culled {
             self.culled = culled;
+            crate::lru::set_unevictable(PhysAddr::new(key), culled);
             count_event(
                 if culled {
                     VmEvent::UnevictablePgculled
@@ -1166,22 +1167,6 @@ pub fn sole_owner(phys: PhysAddr) -> Option<Owner> {
         Some(Owners::One(owner)) => Some(owner.plain()),
         Some(Owners::Many(owners)) if owners.len() == 1 => Some(owners[0].plain()),
         _ => None,
-    }
-}
-
-/// Whether `f` holds for an owner of `phys`. Allocates nothing; `f` runs under the
-/// shard lock and takes no lock itself.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(crate) fn any_owner(phys: PhysAddr, mut f: impl FnMut(&Owner) -> bool) -> bool {
-    let key = phys.raw();
-    if key == 0 {
-        return false;
-    }
-    let guard = RMAP[shard(key)].map.lock();
-    match guard.as_ref().and_then(|m| m.get(key)).map(|l| &l.owners) {
-        Some(Owners::One(owner)) => f(&owner.plain()),
-        Some(Owners::Many(owners)) => owners.iter().any(|owner| f(&owner.plain())),
-        _ => false,
     }
 }
 

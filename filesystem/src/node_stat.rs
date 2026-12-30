@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::lru::Lru;
 use narf_memory::vmstat::{
     kind_of, node_pages, shmem_stays, slab_reclaimable_pages, zone_pages, NodeItem, PageKind,
     VmEvent,
@@ -160,40 +161,8 @@ fn each_locked(spaces: &[Arc<AddressSpace>], mut visit: impl FnMut(PhysAddr, usi
     }
 }
 
-/// The bytes of anonymous and shared memory and of files that mlock(2) keeps in memory on
-/// each node, of what is charged to memory cgroup `id` and those below it. Shared memory that
-/// no reclaim takes, locked or not, is left out.
-#[cfg(feature = "cgroup-memory")]
-pub(crate) fn locked_in_memcg(id: u32) -> [[u64; 2]; FRAME_MAX_NUMA_NODES] {
-    // Mostly nobody has any.
-    if locked_pages(None, None).pages() == 0 {
-        return [[0; 2]; FRAME_MAX_NUMA_NODES];
-    }
-    count_locked_in_memcg(&narf_scheduler::all_address_spaces(), id)
-}
-
-/// [`locked_in_memcg`], as far as `spaces` have it.
-#[cfg(feature = "cgroup-memory")]
-pub(crate) fn count_locked_in_memcg(
-    spaces: &[Arc<AddressSpace>],
-    id: u32,
-) -> [[u64; 2]; FRAME_MAX_NUMA_NODES] {
-    let mut bytes = [[0; 2]; FRAME_MAX_NUMA_NODES];
-    each_locked(spaces, |frame, node| {
-        let list = match kind_of(frame) {
-            Some(PageKind::Anon) => 0,
-            Some(PageKind::Shmem) if !shmem_stays(frame) => 0,
-            Some(PageKind::File) => 1,
-            Some(PageKind::Shmem) | None => return,
-        };
-        if narf_memory::memcg::frame_within(frame, id) {
-            bytes[node.min(FRAME_MAX_NUMA_NODES - 1)][list] += narf_memory::PAGE_SIZE;
-        }
-    });
-    bytes
-}
-
-/// The pages that reclaim may take and those it may not (the lists of a `lruvec`).
+/// The pages that reclaim may take and those it may not (`narf_memory::lru`). A page that
+/// waits in the batch of a CPU for its list is in none of these, as on Linux.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Lists {
     /// `NR_INACTIVE_ANON`: what swap would take first, shared memory too.
@@ -223,27 +192,13 @@ impl Lists {
 
     /// Of a zone of `node` or of all of them together, or of all zones.
     fn of(node: Option<usize>, zone: Option<Zone>, locked: Locked) -> Self {
-        let pages = |item| zone_pages(node, zone, item);
-        let (anon, cache) = (pages(NodeItem::AnonPages), pages(NodeItem::File));
-        let shmem = pages(NodeItem::Shmem);
-        let staying = pages(NodeItem::ShmemStays).min(shmem);
-        // They may have been freed since they were counted.
-        let locked = Locked {
-            anon: locked.anon.min(anon),
-            file: locked.file.min(cache),
-            shmem: locked.shmem.min(shmem - staying),
-            staying: locked.staying.min(staying),
-        };
-        // Whether a locked page was active before does not count.
-        let unlocked = anon - locked.anon + (shmem - staying - locked.shmem);
-        let active_anon = pages(NodeItem::ActiveAnon).min(unlocked);
-        let active_file = pages(NodeItem::ActiveFile).min(cache - locked.file);
+        let pages = |lru: Lru| zone_pages(node, zone, lru.item());
         Self {
-            inactive_anon: unlocked - active_anon,
-            active_anon,
-            inactive_file: cache - locked.file - active_file,
-            active_file,
-            unevictable: staying + locked.anon + locked.shmem + locked.file,
+            inactive_anon: pages(Lru::InactiveAnon),
+            active_anon: pages(Lru::ActiveAnon),
+            inactive_file: pages(Lru::InactiveFile),
+            active_file: pages(Lru::ActiveFile),
+            unevictable: pages(Lru::Unevictable),
             mlocked: locked.pages(),
         }
     }
@@ -408,8 +363,14 @@ impl NodeUse {
             ("nr_unevictable", self.lists.unevictable),
             ("nr_slab_reclaimable", self.slab_reclaimable),
             ("nr_slab_unreclaimable", self.slab - self.slab_reclaimable),
-            ("nr_isolated_anon", 0),
-            ("nr_isolated_file", 0),
+            (
+                "nr_isolated_anon",
+                node_pages(self.node, NodeItem::IsolatedAnon)
+            ),
+            (
+                "nr_isolated_file",
+                node_pages(self.node, NodeItem::IsolatedFile)
+            ),
             // There is a table in place of the nodes of a tree.
             ("workingset_nodes", 0),
             (
@@ -455,7 +416,7 @@ impl NodeUse {
             ),
             ("nr_dirtied", files(NodeStat::Dirtied)),
             ("nr_written", files(NodeStat::Written)),
-            ("nr_throttled_written", 0),
+            ("nr_throttled_written", event(VmEvent::ThrottledWritten)),
             ("nr_kernel_misc_reclaimable", 0),
             ("nr_foll_pin_acquired", event(VmEvent::FollPinAcquired)),
             ("nr_foll_pin_released", event(VmEvent::FollPinReleased)),
@@ -489,8 +450,8 @@ impl NodeUse {
             ("pgscan_proactive", event(VmEvent::PgscanProactive)),
             ("pgscan_anon", event(VmEvent::PgscanAnon)),
             ("pgscan_file", event(VmEvent::PgscanFile)),
-            ("pgrotate_anon", 0),
-            ("pgrotate_file", 0),
+            ("pgrotate_anon", event(VmEvent::PgrotateAnon)),
+            ("pgrotate_file", event(VmEvent::PgrotateFile)),
             ("pgrefill", event(VmEvent::Pgrefill)),
             ("nr_hugetlb", self.hugetlb()),
             ("nr_balloon_pages", self.balloon),
@@ -745,17 +706,21 @@ mod tests {
                 return TestResult::Fail("each locked page counts, and once");
             }
         }
-        let free = NodeUse::with_locked(None, Locked::default());
         let used = NodeUse::with_locked(None, expected);
-        let staying = node_pages(None, NodeItem::ShmemStays);
-        if used.lists.mlocked != PAGES
-            || used.lists.unevictable != staying + PAGES
-            || used.lists.inactive_anon + used.lists.active_anon + PAGES
-                != used.anon + used.swap_cache_only + used.shmem - staying
-            || used.lists.inactive_file + used.lists.active_file != used.cache
-            || free.lists.unevictable != staying
-        {
+        if used.lists.mlocked != PAGES {
             return TestResult::Fail("locked pages are not told from the others");
+        }
+        narf_memory::lru::drain_all();
+        let kept = || node_pages(None, NodeItem::Unevictable);
+        let locked = kept();
+        for space in &spaces {
+            if (space.munlock_range(VirtAddr::new(BASE), PAGES * PAGE_SIZE)).is_err() {
+                return TestResult::Fail("munlock");
+            }
+        }
+        narf_memory::lru::drain_all();
+        if locked < PAGES || kept() + PAGES > locked {
+            return TestResult::Fail("locked pages are not on the list of the unevictable ones");
         }
         let node = node_meminfo(0);
         let meminfo = crate::procfs::gen_meminfo();

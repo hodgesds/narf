@@ -414,6 +414,59 @@ fn smoke_saved_root_is_restored_with_an_asid() -> TestResult {
 }
 kernel_test_in!("memory/asid", smoke_saved_root_is_restored_with_an_asid);
 
+/// A page that goes to swap is forgotten under every ASID, also under the one that a
+/// restored root got after a rollover, which its address space does not know. It comes back
+/// as a page of its address space.
+fn smoke_swapped_out_page_is_forgotten() -> TestResult {
+    if crate::swap_stats().resident != 0 {
+        return TestResult::Skip("another swap lifecycle is active");
+    }
+    let Some(spaces) = Spaces::new() else {
+        return TestResult::Skip("no address space");
+    };
+    crate::install_swap_backend(crate::ZramBackend::new());
+    spaces.run(|spaces, _| {
+        if !(runs(&spaces.second, 0x22) && runs(&spaces.first, 0x11)) {
+            return Err("a program does not reach its page");
+        }
+        // SAFETY: EL1 with interrupts off, and the test holds the spaces.
+        let saved = unsafe { context::save() };
+        // Twice, so that the ASID is not kept for this CPU. Then it is the next free one.
+        for _ in 0..2 {
+            context::roll_over_for_test();
+            if !runs(&spaces.second, 0x22) {
+                return Err("a program reached another one's page after a rollover");
+            }
+        }
+        let _ = spaces.empty.activate();
+        // SAFETY: as above.
+        unsafe { context::restore(saved) };
+        if reached(BASE) != Some(spaces.first.1) {
+            return Err("the root did not come back after a rollover");
+        }
+        let (space, at) = (&spaces.first.0, VirtAddr::new(BASE));
+        // SAFETY: the test owns the space, which has the page alone.
+        if unsafe { space.swap_out_private_batch(at, 1) } != Ok(1) {
+            return Err("the page was not swapped out");
+        }
+        if reached(BASE).is_some() {
+            return Err("a page was reached after it went to swap");
+        }
+        // SAFETY: as above; this is what the fault does.
+        if unsafe { space.demand_alloc_page(at) }.is_err()
+            || not_global(space.root, BASE) != Some(true)
+        {
+            return Err("the page did not come back, or is global");
+        }
+        let there = space.page_backing(at).map(|(_, phys)| phys);
+        if there.is_none() || reached(BASE) != there || loaded(BASE) != 0x11 {
+            return Err("a program does not reach the page that came back");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("memory/asid", smoke_swapped_out_page_is_forgotten);
+
 /// What this CPU loads has CnP if the system uses it and the root has an ASID of an
 /// address space, also when the root is loaded again or restored. Reads of the roots leave
 /// the bit out.

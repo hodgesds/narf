@@ -4,9 +4,6 @@
 // Related Linux source: mm/swapfile.c, include/linux/swap.h.
 
 //! `swapon(2)` and `swapoff(2)`.
-//!
-//! aarch64 page tables have no swap entries here, so there both calls are
-//! `ENOSYS`, as on a Linux kernel without `CONFIG_SWAP`.
 
 #[allow(unused_imports)]
 use super::*;

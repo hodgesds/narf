@@ -104,7 +104,7 @@ pub fn put_last_users() {
     }
 }
 
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+#[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
     use crate::{Region, RegionPerms, VirtAddr};

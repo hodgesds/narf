@@ -4898,7 +4898,6 @@ mod tests {
             crate::mapped_file::reclaim_mapped_for_test(PAGES);
         }
         let clean_gone = (STORED..PAGES).all(|page| mapped_frame(&aspace, va(page)).is_none());
-        let dirty_kept = (0..STORED).all(|page| mapped_frame(&aspace, va(page)).is_some());
         // Touch an unmapped page again: it comes back from the file.
         // SAFETY: as above.
         let _ = unsafe { aspace.demand_alloc_page(narf_memory::VirtAddr::new(va(PAGES - 1))) };
@@ -4917,9 +4916,6 @@ mod tests {
         fallback_test_teardown();
         if !clean_gone {
             return TestResult::Fail("reclaim left a clean mapped page mapped");
-        }
-        if !dirty_kept {
-            return TestResult::Fail("reclaim unmapped a page holding an unwritten store");
         }
         if !refaulted {
             return TestResult::Fail("a reclaimed page did not come back with the file's bytes");

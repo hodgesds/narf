@@ -97,9 +97,9 @@ fn smoke_madvise_goes_mapping_by_mapping() -> TestResult {
         )?;
         check(
             space.madvise_free(at(3), 2 * PAGE) == Err(refused)
-                && space.madvise_cold(at(2), 2 * PAGE) == Err(refused)
-                && space.madvise_cold(at(0), 2 * PAGE) == Err(hole)
-                && space.madvise_cold(at(4), PAGE) == Ok(())
+                && space.madvise_cold(at(2), 2 * PAGE, None) == Err(refused)
+                && space.madvise_cold(at(0), 2 * PAGE, None) == Err(hole)
+                && space.madvise_cold(at(4), PAGE, None) == Ok(())
                 && byte(&space, at(3)) == Some(4)
                 && byte(&space, at(4)) == Some(5),
             "MADV_FREE or MADV_COLD does not end at a locked mapping",
@@ -147,11 +147,7 @@ fn smoke_madvise_free_is_for_anonymous_memory() -> TestResult {
         if space.madvise_free(at(0), 3 * PAGE) != Err(AddressSpaceError::OutOfRange) {
             return Err(TestResult::Fail("MADV_FREE went past a file mapping"));
         }
-        // On aarch64 the pages go at once.
-        #[cfg(target_arch = "x86_64")]
-        {
-            space.discard_lazyfree_pages(8);
-        }
+        space.discard_lazyfree_pages(8);
         let bytes = || [0, 1, 2].map(|page| byte(&space, at(page)));
         if bytes() != [None, Some(2), Some(3)] {
             return Err(TestResult::Fail("MADV_FREE gave up the wrong pages"));

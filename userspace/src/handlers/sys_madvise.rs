@@ -5,12 +5,47 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// `MADV_COLD`, or with `page_out` `MADV_PAGEOUT`, on `[base, base + len)` of `space`, which is
+/// that of the caller.
+fn madvise_cold(
+    space: &narf_memory::AddressSpace,
+    base: VirtAddr,
+    len: u64,
+    page_out: bool,
+) -> Result<(), narf_memory::AddressSpaceError> {
+    let may_go = |va: VirtAddr| can_do_file_pageout(space, va);
+    space.madvise_cold(
+        base,
+        len,
+        page_out.then_some(&may_go as &dyn Fn(VirtAddr) -> bool),
+    )
+}
+
+/// `can_do_file_pageout` for the mapping at `va` of `space`: the caller owns its file, or could
+/// open it for writing. Shared memory without a file is open to all who have it mapped. It may
+/// have to ask the server of a filesystem, so no lock is held.
+fn can_do_file_pageout(space: &narf_memory::AddressSpace, va: VirtAddr) -> bool {
+    let Some(file) = crate::mapped_file::file_at(space.identity(), va.as_u64()) else {
+        return true;
+    };
+    let task = current_task_id();
+    let (uid, gid) = file.owners();
+    let write = narf_filesystem::AccessRequest {
+        read: false,
+        write: true,
+        exec: false,
+    };
+    inode_owner_or_capable(task, uid, gid) || open_file_permission(task, &*file, write).is_ok()
+}
+
 /// `madvise(addr, len, advice)` — Linux syscall 28. The kernel honours
 /// MADV_DONTNEED (4), and MADV_DONTNEED_LOCKED (24) for locked mappings
 /// too, as "release backing frames; next access reads zero"
 /// and MADV_FREE (8) as Linux's lazy variant: pages are marked discardable
 /// but stay mapped until memory pressure harvests the ones never rewritten
-/// (`AddressSpace::madvise_free` / `discard_lazyfree_pages`). MADV_WILLNEED
+/// (`AddressSpace::madvise_free`). MADV_COLD (20) makes the pages of the range
+/// that nobody else maps inactive, and MADV_PAGEOUT (21) has them go to swap or
+/// back to their file at once (`AddressSpace::madvise_cold`). MADV_WILLNEED
 /// (3) populates the page cache behind file-backed ranges (#731);
 /// MADV_POPULATE_READ (22) and MADV_POPULATE_WRITE (23) install the range
 /// itself through the bulk fault API, all-or-nothing (#741); the
@@ -243,10 +278,12 @@ pub(crate) fn do_madvise(start: u64, len_in: u64, advice: i32) -> SyscallReturn 
         // `VM_HUGEPAGE`, `VM_NOHUGEPAGE`), splitting the first and last
         // where it changes them. A driver's `vm_ops->may_split` can refuse
         // (`perf_mmap_may_split` always does): `madvise_walk_vmas` returns
-        // that EINVAL at once, ahead of any hole's ENOMEM. NARF acts on none
-        // of these flags; it keeps them only for such mappings, to know when
-        // a split would be refused.
+        // that EINVAL at once, ahead of any hole's ENOMEM. The first two go to
+        // the other mappings too, where reclaim looks at them. NARF does not act
+        // on the last two; it keeps them only for such mappings, to know when a
+        // split would be refused.
         MADV_NORMAL | MADV_SEQUENTIAL | MADV_RANDOM | MADV_HUGEPAGE | MADV_NOHUGEPAGE => {
+            use narf_memory::{AddressSpaceError, VmaAdvice};
             const VM_SEQ_READ: u8 = 1 << 0;
             const VM_RAND_READ: u8 = 1 << 1;
             const VM_HUGEPAGE: u8 = 1 << 2;
@@ -268,10 +305,22 @@ pub(crate) fn do_madvise(start: u64, len_in: u64, advice: i32) -> SyscallReturn 
             .is_err()
             {
                 errno_ret(EINVAL)
-            } else if as_ref.range_fully_mapped(base, len) {
-                SyscallReturn::ok(0)
             } else {
-                errno_ret(ENOMEM)
+                let kept = match advice {
+                    MADV_NORMAL => Some(VmaAdvice::Normal),
+                    MADV_SEQUENTIAL => Some(VmaAdvice::Sequential),
+                    MADV_RANDOM => Some(VmaAdvice::Random),
+                    _ => None,
+                };
+                let done = kept.map_or(Ok(()), |kept| {
+                    crate::mapped_file::madvise_vma_flag(&as_ref, start, start + len, kept)
+                });
+                match done {
+                    Ok(()) if as_ref.range_fully_mapped(base, len) => SyscallReturn::ok(0),
+                    Ok(()) => errno_ret(ENOMEM),
+                    Err(AddressSpaceError::AlignmentMismatch) => errno_ret(EINVAL),
+                    Err(_) => errno_ret(EAGAIN),
+                }
             }
         }
         // `madvise_vma_behavior`: set or clear `VM_DONTDUMP`, `VM_DONTCOPY` or
@@ -302,15 +351,13 @@ pub(crate) fn do_madvise(start: u64, len_in: u64, advice: i32) -> SyscallReturn 
             }
         }
         // MADV_FREE is LAZY: resident pages are marked discardable (clean +
-        // LAZYFREE leaf) but stay mapped and writable, so a freed-then-reused
-        // page re-dirties purely in hardware instead of paying the demand-
-        // fault + zero path per page. Reclaim discards still-clean marked
-        // pages first (see `discard_lazyfree_pages`), swap second — Linux's
-        // shape. MADV_DONTNEED keeps the eager release semantics ("next read
-        // observes zeroes") that its contract requires. Guard markers
+        // LAZYFREE leaf) but stay mapped, so a freed-then-reused page becomes
+        // dirty in hardware on x86_64, and by one short fault on aarch64, instead
+        // of paying the demand-fault + zero path per page. A marked page is among
+        // the inactive ones of files, and reclaim discards it there if it is still
+        // clean, as on Linux. MADV_DONTNEED keeps the eager release semantics
+        // ("next read observes zeroes") that its contract requires. Guard markers
         // (`madvise_guard_install` / `madvise_guard_remove`) replace the pages.
-        // MADV_COLD and MADV_PAGEOUT are performance hints only: NARF does not
-        // act on them.
         //
         // Each goes through the mappings as `madvise_walk_vmas` does: one that
         // the advice is not for is EINVAL with those before it done, a hole is
@@ -324,7 +371,7 @@ pub(crate) fn do_madvise(start: u64, len_in: u64, advice: i32) -> SyscallReturn 
                 MADV_DONTNEED_LOCKED => as_ref.madvise_dontneed_locked(base, len),
                 MADV_GUARD_INSTALL => as_ref.madvise_guard_install(base, len),
                 MADV_GUARD_REMOVE => as_ref.madvise_guard_remove(base, len),
-                _ => as_ref.madvise_cold(base, len),
+                _ => madvise_cold(&as_ref, base, len, advice == MADV_PAGEOUT),
             };
             match walked {
                 Ok(()) => SyscallReturn::ok(0),
