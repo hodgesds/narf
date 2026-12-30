@@ -82,6 +82,7 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::MmioRegion;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -681,7 +682,7 @@ fn probe_one(path: &str, variant: LpssVariant) -> Option<()> {
         spi: drv,
         acpi: Some(path.to_string()),
     };
-    narf_power::device_pm::register_device_pm_ops(path, narf_lib::sync::shared_arc(pm));
+    narf_power::device_pm::register_device_pm_ops(path, TcbArc::new(pm));
     let _ = writeln!(
         narf_console::Writer,
         "  intel-lpss-spi: {} registered mmio={:#x}+{:#x}",

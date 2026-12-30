@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{
     Bar, BarKind, BusAddr, BusDevice, BusDeviceCap, MatchKind, MmioRegion, PciMatch, SystemState,
@@ -521,7 +522,7 @@ struct Host {
     addr: BusAddr,
     /// The I/O ports of the registers, which AML can use as well.
     ports: Option<(u16, u16)>,
-    pm: Arc<I801Pm>,
+    pm: TcbArc<I801Pm>,
 }
 
 static HOSTS: SharedRegistryLock<Vec<Host>> = SharedRegistryLock::new(Vec::new());
@@ -625,7 +626,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let driver = Arc::new(smbus);
     let original_hstcfg = narf_bus::pci::read_config8(&cap, &device, SMBHSTCFG)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let pm = Arc::new(I801Pm::new(
+    let pm = TcbArc::new(I801Pm::new(
         driver.clone(),
         original_hstcfg,
         Box::new(move |value| {

@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A whole-device store in memory.
 struct MemDevice(IrqSafeSpinLock<Vec<u8>>);

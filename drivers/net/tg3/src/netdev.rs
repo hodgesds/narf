@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -232,6 +233,33 @@ fn spawn_tasks(port: &Arc<Port>, frames: Consumer<Frame, TX_RING_N>) {
 }
 
 /// `tg3_pm_ops`. The bus puts the function into D3 and arms its PME.
+/// Arena-backed PM/WoL handle; the port stays in the plain-`Arc` registry.
+struct PortPm(Arc<Port>);
+
+impl core::fmt::Debug for PortPm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PortPm").finish_non_exhaustive()
+    }
+}
+
+impl DevicePmOps for PortPm {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
+impl WakeOnLan for PortPm {
+    fn wol(&self) -> (u32, u32) {
+        WakeOnLan::wol(self.0.as_ref())
+    }
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        WakeOnLan::set_wol(self.0.as_ref(), wolopts)
+    }
+}
+
 impl DevicePmOps for Port {
     fn suspend(&self) -> Result<(), DevicePmError> {
         let _stopped = self.gate.stop();
@@ -362,9 +390,12 @@ pub fn probe(
     function.set(port.wol().1 != 0);
     let _ = iface::set_device_control(
         &name,
-        Arc::new(WolControl::new(port.clone(), Some(function))),
+        TcbArc::new(WolControl::new(
+            TcbArc::new(PortPm(port.clone())),
+            Some(function),
+        )),
     );
-    narf_power::device_pm::register_device_pm_ops(&name, port.clone());
+    narf_power::device_pm::register_device_pm_ops(&name, TcbArc::new(PortPm(port.clone())));
     iface::install_rx_drain(drain);
     if let Some(auth) = narf_net::trusted_net_authority().and_then(|a| a.derive().ok()) {
         let _ = narf_net::registry().register(&auth, Nic(port.clone()));

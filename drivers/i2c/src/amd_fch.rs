@@ -57,6 +57,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::resource::ResourceItem;
 use narf_lib::mutex::Mutex as AsyncMutex;
@@ -200,7 +201,7 @@ pub struct AmdFchI2c<R = MmioDwRegs> {
     /// Whether the system sleeps, which ends every transfer.
     sleep: AdapterSleep,
     /// The runtime power management, once the probe has set it up.
-    runtime: OnceLock<Arc<RuntimePmDevice>>,
+    runtime: OnceLock<TcbArc<RuntimePmDevice>>,
     /// Cached last target address so we skip the IC_TAR write when
     /// back-to-back transfers go to the same device — the DW core
     /// requires the controller to be disabled to update IC_TAR, so
@@ -458,7 +459,7 @@ impl<R: DwRegs> DwSleep for AmdFchI2c<R> {
     fn sleep(&self) -> &AdapterSleep {
         &self.sleep
     }
-    fn runtime(&self) -> &OnceLock<Arc<RuntimePmDevice>> {
+    fn runtime(&self) -> &OnceLock<TcbArc<RuntimePmDevice>> {
         &self.runtime
     }
     fn sharer(&self) -> Option<Sharer<'_>> {
@@ -923,10 +924,10 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
     claim.keep();
     let driver = Arc::new(driver);
-    let rpm = dw_pm::enable_runtime(path, &driver, &power, Arc::new(SchedulerEnv));
+    let rpm = dw_pm::enable_runtime(path, &driver, &power, TcbArc::new(SchedulerEnv));
     dw_pm::publish_runtime(driver.parent.as_deref(), &rpm);
     let registered = crate::registry::register_unique(driver.clone());
-    let pm = Arc::new(DwPm {
+    let pm = TcbArc::new(DwPm {
         controller: driver,
         power,
         smart_suspend: true,
@@ -934,7 +935,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
         noirq: false,
     });
     narf_power::device_pm::register_device_pm_ops(path, pm.clone());
-    pm.register_async(path);
+    DwPm::register_async(&pm, path);
     let _ = rpm.put();
     let _ = writeln!(
         narf_console::Writer,

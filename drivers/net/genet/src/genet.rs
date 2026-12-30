@@ -98,6 +98,7 @@ use narf_firmware_fdt as fdt;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::device_pm::DevicePmError;
 
 use crate::defs::*;
@@ -879,6 +880,25 @@ impl Drop for PhyClaim<'_> {
     }
 }
 
+/// Arena-backed `DevicePmOps` handle; the controller stays in the
+/// plain-`Arc` registry.
+struct GenetPm(Arc<Genet>);
+
+impl narf_power::device_pm::DevicePmOps for GenetPm {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn suspend_noirq(&self) -> Result<(), DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend_noirq(self.0.as_ref())
+    }
+    fn resume_noirq(&self) -> Result<(), DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume_noirq(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for Genet {
     fn suspend(&self) -> Result<(), DevicePmError> {
         self.sleep()
@@ -1201,7 +1221,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         },
     );
     dev.ifname.set(name);
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(GenetPm(dev.clone())));
     // Arm the DMA-done sources only when their line is bound,
     // while the GIC still masks it; the pump's first poll drains
     // anything already in the ring, and completion re-arms.

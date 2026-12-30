@@ -766,7 +766,7 @@ mod tests {
         use narf_net::iface::DeviceControl;
         use narf_net::nic::WolInfo;
         let filters = Filters(narf_lib::sync::IrqSafeSpinLock::new(WolFilters::default()));
-        let control = crate::wake::WolControl::new(alloc::sync::Arc::new(filters), None);
+        let control = crate::wake::WolControl::new(narf_lib::tcb_arena::TcbArc::new(filters), None);
         let Some(nic) = control.nic() else {
             return TestResult::Fail("the interface has no ethtool operations");
         };

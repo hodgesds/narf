@@ -10,7 +10,7 @@
 //! [`WolControl`] is the control surface of a driver whose only ethtool
 //! settings are those of Wake-on-LAN.
 
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -72,13 +72,13 @@ pub trait WakeOnLan: core::fmt::Debug + Send + Sync {
 /// settings.
 #[derive(Debug)]
 pub struct WolControl<T: WakeOnLan> {
-    nic: Arc<T>,
+    nic: TcbArc<T>,
     function: Option<WakeFunction>,
 }
 
 impl<T: WakeOnLan> WolControl<T> {
     /// `function` is `None` for a register model.
-    pub fn new(nic: Arc<T>, function: Option<WakeFunction>) -> Self {
+    pub fn new(nic: TcbArc<T>, function: Option<WakeFunction>) -> Self {
         Self { nic, function }
     }
 }

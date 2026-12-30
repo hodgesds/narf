@@ -49,6 +49,7 @@ use narf_input::{
 
 extern crate alloc;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::i8042_pm;
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
@@ -659,7 +660,7 @@ fn resume_decode_state() {
 /// registry. Called once from `register_i8042_initcalls` after
 /// keyboard init succeeds; idempotent on the name.
 pub fn register_device_pm() {
-    narf_power::device_pm::register_device_pm_ops("i8042", narf_lib::sync::shared_arc(I8042Pm));
+    narf_power::device_pm::register_device_pm_ops("i8042", TcbArc::new(I8042Pm));
 }
 
 /// Return the evdev `DeviceNode` for the i8042 keyboard if registered.

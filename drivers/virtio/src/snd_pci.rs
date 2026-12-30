@@ -27,6 +27,7 @@
 //! bounded device waits.
 
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1818,7 +1819,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Some(device.addr),
     );
     *CARD_INDEX.lock() = Some(card);
-    register_async_system_pm("virtio-snd", narf_lib::sync::shared_arc(Streams));
+    register_async_system_pm("virtio-snd", TcbArc::new(Streams));
     let sleep = Calls {
         freeze: || probed().map_or(Ok(()), |dev| dev.freeze()),
         restore: || probed().map_or(Ok(()), |dev| dev.restore()),

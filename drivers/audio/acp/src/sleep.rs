@@ -8,6 +8,7 @@
 //! with `SNDRV_PCM_IOCTL_RESUME`.
 
 use alloc::{boxed::Box, vec::Vec};
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::system_pm::{register_async_system_pm, AsyncSystemPm, SystemPmFuture};
 
 /// Sound core indices of the cards on one function.
@@ -36,5 +37,5 @@ impl AsyncSystemPm for Cards {
 
 /// Pause the streams of `cards` before each system sleep.
 pub(crate) fn pause_streams_for_sleep(name: &str, cards: Vec<u32>) {
-    register_async_system_pm(name, narf_lib::sync::shared_arc(Cards(cards)));
+    register_async_system_pm(name, TcbArc::new(Cards(cards)));
 }

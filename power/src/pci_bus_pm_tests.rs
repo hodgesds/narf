@@ -5,8 +5,8 @@
 //! What each kind of PCI function does in a sleep, against a model of its
 //! Command and PMCSR registers, and the order of the bus and the driver.
 
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::AtomicU32;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::pci::PciError;
 use narf_bus::pci_state::PortPower;

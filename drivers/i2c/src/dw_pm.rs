@@ -28,6 +28,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::sysfs::get_or_create_child;
 use narf_lib::mutex::{Mutex as AsyncMutex, MutexGuard};
@@ -132,7 +133,7 @@ pub(crate) trait DwSleep: Send + Sync {
     fn bus(&self) -> &AsyncMutex<()>;
     fn sleep(&self) -> &AdapterSleep;
     /// The runtime power management, once the probe has set it up.
-    fn runtime(&self) -> &OnceLock<Arc<RuntimePmDevice>>;
+    fn runtime(&self) -> &OnceLock<TcbArc<RuntimePmDevice>>;
     fn sharer(&self) -> Option<Sharer<'_>> {
         None
     }
@@ -278,11 +279,11 @@ impl Power {
     }
 
     /// `acpi_dev_pm_attach`: a wake signal of the ACPI device resumes `rpm`.
-    fn attach(&self, rpm: &Arc<RuntimePmDevice>) {
+    fn attach(&self, rpm: &TcbArc<RuntimePmDevice>) {
         let Some(acpi) = &self.acpi else {
             return;
         };
-        let rpm = Arc::downgrade(rpm);
+        let rpm = TcbArc::downgrade(rpm);
         acpi.attach(Some(Arc::new(move || {
             if let Some(rpm) = rpm.upgrade() {
                 let _ = rpm.request_resume();
@@ -328,8 +329,8 @@ impl<C: DwSleep + 'static> RuntimePmOps for RuntimeOps<C> {
 pub(crate) fn runtime_ops<C: DwSleep + 'static>(
     controller: &Arc<C>,
     power: Power,
-) -> Arc<dyn RuntimePmOps> {
-    Arc::new(RuntimeOps {
+) -> TcbArc<dyn RuntimePmOps> {
+    TcbArc::new(RuntimeOps {
         controller: Arc::downgrade(controller),
         power,
     })
@@ -337,7 +338,7 @@ pub(crate) fn runtime_ops<C: DwSleep + 'static>(
 
 /// `pm_runtime_use_autosuspend`, and the transfers of `controller` hold `rpm` from
 /// now on. For the probe, which holds a reference.
-pub(crate) fn use_autosuspend<C: DwSleep>(controller: &C, rpm: &Arc<RuntimePmDevice>) {
+pub(crate) fn use_autosuspend<C: DwSleep>(controller: &C, rpm: &TcbArc<RuntimePmDevice>) {
     rpm.set_autosuspend_delay_nowait(AUTOSUSPEND_DELAY_MS);
     block_on_spin(rpm.use_autosuspend(true));
     let _ = controller.runtime().set(rpm.clone());
@@ -349,8 +350,8 @@ pub(crate) fn enable_runtime<C: DwSleep + 'static>(
     name: &str,
     controller: &Arc<C>,
     power: &Power,
-    env: Arc<dyn RpmEnv>,
-) -> Arc<RuntimePmDevice> {
+    env: TcbArc<dyn RpmEnv>,
+) -> TcbArc<RuntimePmDevice> {
     let ops = runtime_ops(controller, power.clone());
     let rpm = RuntimePmDevice::new(name, Some(ops), None, env);
     rpm.get_noresume();
@@ -362,7 +363,7 @@ pub(crate) fn enable_runtime<C: DwSleep + 'static>(
 }
 
 /// `power/` of the platform device at `parent` below `/sys/devices`.
-pub(crate) fn publish_runtime(parent: Option<&str>, rpm: &Arc<RuntimePmDevice>) {
+pub(crate) fn publish_runtime(parent: Option<&str>, rpm: &TcbArc<RuntimePmDevice>) {
     // A PCI function has its own.
     let Some(node) = parent
         .filter(|path| !path.starts_with("pci"))
@@ -395,13 +396,13 @@ pub(crate) struct DwPm<C> {
 
 impl<C: DwSleep + 'static> DwPm<C> {
     /// Register the callbacks for the phase in which tasks still run.
-    pub(crate) fn register_async(self: &Arc<Self>, name: &str) {
-        register_async_system_pm(&format!("i2c-designware {name}"), self.clone());
+    pub(crate) fn register_async(this: &TcbArc<Self>, name: &str) {
+        register_async_system_pm(&format!("i2c-designware {name}"), this.clone());
     }
 }
 
 impl<C: DwSleep> DwPm<C> {
-    fn runtime(&self) -> Option<&Arc<RuntimePmDevice>> {
+    fn runtime(&self) -> Option<&TcbArc<RuntimePmDevice>> {
         self.controller.runtime().get()
     }
 
@@ -518,7 +519,7 @@ impl<C: DwSleep> DevicePmOps for DwPm<C> {
     }
     /// `acpi_lpss_suspend_noirq`.
     fn suspend_noirq(&self) -> Result<(), DevicePmError> {
-        let suspended = |rpm: &Arc<RuntimePmDevice>| rpm.status() == RpmStatus::Suspended;
+        let suspended = |rpm: &TcbArc<RuntimePmDevice>| rpm.status() == RpmStatus::Suspended;
         if !self.noirq || self.runtime().is_some_and(suspended) {
             return Ok(());
         }

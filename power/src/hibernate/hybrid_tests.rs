@@ -10,10 +10,10 @@ use crate::suspend::SuspendError;
 use crate::system_pm::{AsyncSystemPm, SystemPmFuture};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Step {

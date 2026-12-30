@@ -4,8 +4,8 @@
 
 //! Who sent a PME message, among models of functions.
 
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::pci::PciError;
 use narf_bus::{BusAddr, BusDeviceCap, DeviceId, PcieAddr};

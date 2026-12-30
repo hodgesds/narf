@@ -13,6 +13,7 @@ use crate::{I2cBus, I2cOp};
 use alloc::string::ToString;
 use core::sync::atomic::AtomicU32;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 use narf_memory::PhysAddr;
 use narf_power::iosf_mbi::Semaphore;
 use narf_power::runtime_pm::ManualEnv;
@@ -280,7 +281,7 @@ fn smoke_dw_bay_trail_sleeps_in_the_noirq_phase() -> TestResult {
 kernel_test_in!("drivers-i2c", smoke_dw_bay_trail_sleeps_in_the_noirq_phase);
 
 /// The model of a controller, its power management and the clock of that.
-type RuntimePm = (DwModel, DwPm<AmdFchI2c<DwModel>>, Arc<ManualEnv>);
+type RuntimePm = (DwModel, DwPm<AmdFchI2c<DwModel>>, TcbArc<ManualEnv>);
 
 /// A controller with runtime power management on a clock of its own, idle now.
 fn runtime_pm() -> Result<RuntimePm, &'static str> {

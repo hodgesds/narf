@@ -84,6 +84,7 @@
 use alloc::sync::Arc;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_driver_runtime::{
@@ -1487,6 +1488,34 @@ impl Vmxnet3Nic {
     }
 }
 
+/// Arena-backed PM/WoL handle; the controller stays in the plain-`Arc`
+/// registry.
+struct Vmxnet3Pm(Arc<Vmxnet3Nic>);
+
+impl core::fmt::Debug for Vmxnet3Pm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Vmxnet3Pm").finish_non_exhaustive()
+    }
+}
+
+impl narf_power::device_pm::DevicePmOps for Vmxnet3Pm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
+impl crate::wake::WakeOnLan for Vmxnet3Pm {
+    fn wol(&self) -> (u32, u32) {
+        crate::wake::WakeOnLan::wol(self.0.as_ref())
+    }
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        crate::wake::WakeOnLan::set_wol(self.0.as_ref(), wolopts)
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for Vmxnet3Nic {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         self.suspend();
@@ -1593,11 +1622,17 @@ pub fn probe(
     };
     narf_net::iface::set_driver_info(&name, "vmxnet3", None, bus_info);
     dev.ifname.set(name);
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(
+        dev.ifname(),
+        TcbArc::new(Vmxnet3Pm(dev.clone())),
+    );
     let function = crate::wake::WakeFunction::new(cap, device);
     let _ = narf_net::iface::set_device_control(
         dev.ifname(),
-        Arc::new(crate::wake::WolControl::new(dev.clone(), Some(function))),
+        TcbArc::new(crate::wake::WolControl::new(
+            TcbArc::new(Vmxnet3Pm(dev.clone())),
+            Some(function),
+        )),
     );
     narf_net::iface::install_rx_drain(rx_pump_step);
     // One RX queue, MTU-sized descriptors: software GRO is what

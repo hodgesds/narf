@@ -7,9 +7,9 @@
 
 use super::*;
 use crate::device_pm::{self, DevicePmError, DevicePmOps};
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 const fn time(year: u16, month: u8, day: u8, hour: u8, minute: u8) -> MagicTime {
     MagicTime {

@@ -939,10 +939,7 @@ pub fn init() -> Result<(), PmcError> {
         }
         let quirk = listed.map(|(_, quirk)| quirk);
         if disable_8042_wakeup(root.id.device, quirk) {
-            narf_power::device_pm::register_device_pm_ops(
-                "amd_pmc",
-                narf_lib::sync::shared_arc(Irq1Pm),
-            );
+            narf_power::device_pm::register_device_pm_ops("amd_pmc", TcbArc::new(Irq1Pm));
         }
         quirk.unwrap_or_default()
     };

@@ -37,6 +37,7 @@ use narf_io::DmaBuffer;
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_net::{Frame, RX_RING_N, TX_RING_N};
 
 use alloc::vec::Vec;
@@ -2166,6 +2167,19 @@ impl Mlx5Hca {
     }
 }
 
+/// Arena-backed `DevicePmOps` handle; the controller stays in the
+/// plain-`Arc` registry.
+struct Mlx5Pm(Arc<Mlx5Hca>);
+
+impl narf_power::device_pm::DevicePmOps for Mlx5Pm {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        narf_power::device_pm::DevicePmOps::resume(self.0.as_ref())
+    }
+}
+
 impl narf_power::device_pm::DevicePmOps for Mlx5Hca {
     /// A device that did not follow is unusable, which is no reason to keep
     /// the system awake.
@@ -2305,7 +2319,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     narf_net::iface::set_driver_info(&name, "mlx5", None, bus_info);
     dev.ifname.set(name.clone());
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(Mlx5Pm(dev.clone())));
     narf_net::iface::install_rx_drain(mlx5_rx_pump_step);
     // One RX queue, MTU-sized descriptors: software GRO is what
     // amortizes the shared stack work under burst, e1000's rationale.

@@ -93,6 +93,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{BusDevice, BusDeviceCap, MatchKind, MmioRegion, PciMatch, ProbeError};
 use narf_capabilities::{Cap, Write};
@@ -1378,7 +1379,7 @@ impl DevicePmOps for SpPm {
 
 /// Called in the probe, which names the function of the registration.
 fn register_pm(name: &str, dev: Option<Arc<CcpDevice>>) {
-    narf_power::device_pm::register_device_pm_ops(name, shared_arc(SpPm(dev)));
+    narf_power::device_pm::register_device_pm_ops(name, TcbArc::new(SpPm(dev)));
 }
 
 fn device_name(device: &BusDevice) -> String {

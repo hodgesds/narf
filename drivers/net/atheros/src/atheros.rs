@@ -1460,7 +1460,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     function.set(false);
     let _ = narf_net::iface::set_device_control(
         dev.ifname(),
-        Arc::new(crate::wake::WolControl::new(dev.clone(), Some(function))),
+        TcbArc::new(crate::wake::WolControl::new(dev.clone(), Some(function))),
     );
 
     // Stage-4 registry (cap-gated)

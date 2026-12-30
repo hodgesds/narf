@@ -25,6 +25,7 @@
 //! woke the machine ([`narf_acpi::wakeup`]).
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_acpi::gpe_wake;
 use narf_bus::wakeup::set_acpi_s2idle_wakeup;
@@ -117,7 +118,7 @@ pub(super) fn register() {
             Ok(())
         },
     );
-    device_pm::register_device_pm_ops("acpi-ec", narf_lib::sync::shared_arc(EcPm));
+    device_pm::register_device_pm_ops("acpi-ec", TcbArc::new(EcPm));
     narf_power::s2idle::s2idle_set_ops(narf_power::s2idle::S2idleOps {
         prepare,
         wake,

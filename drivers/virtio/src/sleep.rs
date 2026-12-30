@@ -16,6 +16,7 @@
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -86,7 +87,7 @@ pub(crate) fn register<S: VirtioSleep + 'static>(
         driver,
         kept: AtomicBool::new(false),
     };
-    register_device_pm_ops(name, narf_lib::sync::shared_arc(pm));
+    register_device_pm_ops(name, TcbArc::new(pm));
 }
 
 impl<S: VirtioSleep> DevicePmOps for VirtioPciPm<S> {

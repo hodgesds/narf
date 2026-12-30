@@ -65,6 +65,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::resource::ResourceItem;
 use narf_bus::{BusDevice, BusDeviceCap, MatchKind, PciMatch};
@@ -290,7 +291,7 @@ pub struct LpssI2c<R = MmioDwRegs> {
     /// Whether the system sleeps, which ends every transfer.
     sleep: AdapterSleep,
     /// The runtime power management, once the probe has set it up.
-    runtime: OnceLock<Arc<RuntimePmDevice>>,
+    runtime: OnceLock<TcbArc<RuntimePmDevice>>,
     wrapper: Wrapper,
     /// The P-Unit of a Bay Trail or Cherry Trail uses the bus too. Then the
     /// controller stays on (`shared_with_punit`).
@@ -665,7 +666,7 @@ impl<R: DwRegs> DwSleep for LpssI2c<R> {
     fn sleep(&self) -> &AdapterSleep {
         &self.sleep
     }
-    fn runtime(&self) -> &OnceLock<Arc<RuntimePmDevice>> {
+    fn runtime(&self) -> &OnceLock<TcbArc<RuntimePmDevice>> {
         &self.runtime
     }
     fn sharer(&self) -> Option<Sharer<'_>> {
@@ -1085,13 +1086,13 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
     claim.keep();
     let driver = Arc::new(driver);
-    let rpm = dw_pm::enable_runtime(path, &driver, &power, Arc::new(SchedulerEnv));
+    let rpm = dw_pm::enable_runtime(path, &driver, &power, TcbArc::new(SchedulerEnv));
     if driver.punit.is_some() {
         rpm.get_noresume();
     }
     dw_pm::publish_runtime(driver.parent.as_deref(), &rpm);
     let registered = crate::registry::register_unique(driver.clone());
-    let pm = Arc::new(DwPm {
+    let pm = TcbArc::new(DwPm {
         controller: driver,
         power,
         smart_suspend: !is_atom(hid),
@@ -1099,7 +1100,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
         noirq: is_atom(hid),
     });
     narf_power::device_pm::register_device_pm_ops(path, pm.clone());
-    pm.register_async(path);
+    DwPm::register_async(&pm, path);
     let _ = rpm.put();
     let _ = writeln!(
         narf_console::Writer,
@@ -1247,14 +1248,14 @@ pub fn probe_pci(
         device,
         dw_pm::runtime_ops(&driver, Power::default()),
         None,
-        Arc::new(SchedulerEnv),
+        TcbArc::new(SchedulerEnv),
     )
     .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     dw_pm::use_autosuspend(&*driver, &runtime.device);
     crate::registry::register_unique(driver.clone());
     let pci = narf_power::pci_pm::PciDevPm::new(cap, device);
     narf_power::runtime_pm_pci::link_pci_dev_pm(&runtime, Some(&pci));
-    let pm = Arc::new(DwPm {
+    let pm = TcbArc::new(DwPm {
         controller: driver,
         power: Power::default(),
         smart_suspend: direct_complete,
@@ -1262,7 +1263,7 @@ pub fn probe_pci(
         noirq: false,
     });
     narf_power::pci_pm::register_pci_driver_pm(&name, pci, pm.clone());
-    pm.register_async(&name);
+    DwPm::register_async(&pm, &name);
     // intel_lpss_pci_probe: pm_runtime_put and pm_runtime_allow.
     let _ = runtime.device.put();
     runtime.device.allow();

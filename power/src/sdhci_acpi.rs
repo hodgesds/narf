@@ -21,8 +21,8 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::Value;
 use narf_bus::iosf_mbi::{self, Mailbox, CR_READ, CR_WRITE};

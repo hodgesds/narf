@@ -5,13 +5,13 @@
 //! The power domain of an LPSS device against a model of its registers and of its
 //! ACPI methods.
 
-use narf_lib::tcb_arena::TcbArc;
 use super::*;
 use crate::acpi_device_pm::tests::{exec, Model, Obj};
 use crate::acpi_device_pm::AcpiPm;
 use crate::runtime_pm::{ManualEnv, RpmStatus};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 pub(crate) const DEV: &str = "\\_SB.URT1";
 const PS0: &str = "\\_SB.URT1._PS0";

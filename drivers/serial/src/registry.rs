@@ -24,10 +24,10 @@
 
 extern crate alloc;
 
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use narf_bus::MmioRegion;
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::uart_8250::{Uart8250, UartBase};
 

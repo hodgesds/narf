@@ -4,13 +4,13 @@
 
 use super::*;
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::task::Wake;
 use alloc::vec;
 use core::future::Future;
 use core::sync::atomic::AtomicUsize;
 use core::task::{Context, Poll};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Counts its wakes.
 struct Count(AtomicUsize);

@@ -17,6 +17,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::Value;
 use narf_bus::wakeup::{device_may_wakeup, pm_wakeup_event, WakeupDevice};
@@ -98,7 +99,10 @@ impl I2cHidAcpi {
             let _ = self.wakeup.set(wakeup);
         }
         DEVICES.lock().push(self.clone());
-        narf_power::device_pm::register_device_pm_ops(&self.name, self.clone());
+        narf_power::device_pm::register_device_pm_ops(
+            &self.name,
+            TcbArc::new(I2cHidPm(self.clone())),
+        );
     }
 
     /// `i2c_hid_core_remove` and `acpi_dev_pm_detach`: the device is powered off.
@@ -166,6 +170,37 @@ impl I2cHidAcpi {
 
 /// `i2c_hid_core_pm` in `acpi_general_pm_domain`. As i2c-hid has no early resume,
 /// the domain powers its device on in the normal phase.
+/// Arena-backed `DevicePmOps` handle; the device stays in the plain-`Arc`
+/// registry.
+struct I2cHidPm(Arc<I2cHidAcpi>);
+
+impl DevicePmOps for I2cHidPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        DevicePmOps::domain(self.0.as_ref())
+    }
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn suspend_late(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::suspend_late(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::resume(self.0.as_ref())
+    }
+    fn freeze_late(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::freeze_late(self.0.as_ref())
+    }
+    fn thaw(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::thaw(self.0.as_ref())
+    }
+    fn restore_early(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::restore_early(self.0.as_ref())
+    }
+    fn restore(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::restore(self.0.as_ref())
+    }
+}
+
 impl DevicePmOps for I2cHidAcpi {
     fn domain(&self) -> narf_lib::id::DomainId {
         narf_lib::id::DomainId::DRIVER_3

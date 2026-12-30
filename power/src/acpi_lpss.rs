@@ -24,9 +24,9 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::resource::ResourceItem;
 use narf_scheduler::{block_on_spin, responsive_spin_until};
@@ -364,7 +364,12 @@ impl<D> core::fmt::Debug for PlatformPm<D> {
 
 impl<D: PlatformDriver + 'static> PlatformPm<D> {
     /// For a device that runs. Nothing uses it yet.
-    pub fn new(name: &str, driver: TcbArc<D>, domain: PowerDomain, env: TcbArc<dyn RpmEnv>) -> Self {
+    pub fn new(
+        name: &str,
+        driver: TcbArc<D>,
+        domain: PowerDomain,
+        env: TcbArc<dyn RpmEnv>,
+    ) -> Self {
         let domain = TcbArc::new(domain);
         let ops = RuntimeOps {
             driver: driver.clone(),

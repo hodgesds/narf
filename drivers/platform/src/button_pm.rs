@@ -22,6 +22,7 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::acpi_scan;
 use narf_bus::wakeup::{self, WakeupDevice};
@@ -90,7 +91,7 @@ pub(crate) fn init() {
     }
     if !devices.is_empty() {
         *DEVICES.lock() = devices;
-        device_pm::register_device_pm_ops("acpi-button", narf_lib::sync::shared_arc(ButtonPm));
+        device_pm::register_device_pm_ops("acpi-button", TcbArc::new(ButtonPm));
     }
 }
 

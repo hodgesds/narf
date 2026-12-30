@@ -40,6 +40,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::resource::ResourceItem;
 use narf_aml::Value;
@@ -528,6 +529,31 @@ impl DevicePmOps for AmdFchGpio {
     }
 }
 
+/// Arena-backed `DevicePmOps` handle; the controller stays in the GPIO
+/// registry's plain `Arc`.
+struct AmdFchGpioPm(Arc<AmdFchGpio>);
+
+impl DevicePmOps for AmdFchGpioPm {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::suspend(self.0.as_ref())
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::resume(self.0.as_ref())
+    }
+    fn suspend_late(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::suspend_late(self.0.as_ref())
+    }
+    fn resume_early(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::resume_early(self.0.as_ref())
+    }
+    fn freeze_late(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::freeze_late(self.0.as_ref())
+    }
+    fn poweroff_late(&self) -> Result<(), DevicePmError> {
+        DevicePmOps::poweroff_late(self.0.as_ref())
+    }
+}
+
 /// `pinctrl_amd_s2idle_dev_ops`, with `pinctrl_dev`.
 struct Lps0Check;
 static LPS0_CHECK: Lps0Check = Lps0Check;
@@ -923,7 +949,7 @@ fn probe_one(path: &str) -> Option<()> {
     let pin_count = driver.pin_count;
     let driver = Arc::new(driver);
     let _ = crate::registry::register_unique(driver.clone());
-    narf_power::device_pm::register_device_pm_ops(path, driver.clone());
+    narf_power::device_pm::register_device_pm_ops(path, TcbArc::new(AmdFchGpioPm(driver.clone())));
     if CONTROLLER.lock().replace(driver).is_none() {
         narf_power::lps0::register(&LPS0_CHECK);
     }

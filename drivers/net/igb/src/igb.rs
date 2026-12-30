@@ -7130,7 +7130,7 @@ mod tests {
             sopass: [0; 6],
         };
         let ctl = super::IgbMtuControl {
-            controller: alloc::sync::Arc::new(igb),
+            controller: narf_lib::tcb_arena::TcbArc::new(igb),
             wake: None,
         };
         // A port that cannot wake says so, and takes no option.

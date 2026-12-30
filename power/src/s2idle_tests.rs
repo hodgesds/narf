@@ -9,11 +9,11 @@
 use super::*;
 use crate::device_pm::{self, DevicePmError, DevicePmOps};
 use crate::pm_debug::{self, PmTestLevel};
-use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering::SeqCst;
 use narf_bus::wakeup_count::{pm_system_wakeup, pm_wakeup_clear};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::tcb_arena::TcbArc;
 
 /// What ran, in order.
 static LOG: IrqSafeSpinLock<Vec<&'static str>> = IrqSafeSpinLock::new(Vec::new());
