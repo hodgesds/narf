@@ -143,7 +143,7 @@ struct Slot {
     /// The scan that was under way when it came. That one leaves it out, "to
     /// let the area settle down a little" (`__ksm_enter`).
     came_during: Option<u64>,
-    /// Its fork family, 0 for none ([`places_of`]). It is known here also once the
+    /// Its fork family, 0 for none ([`for_each_place`]). It is known here also once the
     /// address space has ended (`rmap_item->anon_vma`).
     family: u64,
 }
@@ -604,7 +604,7 @@ impl State {
 
     /// `__ksm_enter`, dropping the slots of address spaces that are gone. Those in which
     /// ksmd has seen pages are left to it (`__ksm_exit`): a fork may have the pages still,
-    /// and is found by them ([`places_of`]).
+    /// and is found by them ([`for_each_place`]).
     fn enter(&mut self, aspace: &Arc<AddressSpace>) {
         let dead: Vec<u64> = self
             .slots
@@ -1003,40 +1003,39 @@ fn unmerge(aspace: &AddressSpace, lo: u64, hi: u64) -> Result<(), KsmError> {
 /// address of each `rmap_item`). That of an address space which is in no family is left out,
 /// for no other can have the page through it. Nothing if KSM did not merge the page.
 ///
-/// With those that have ended since, there can be many more than the page has now. Without
-/// memory some are missing, and a caller that misses somebody leaves the page alone. No
-/// spinlock may be held.
-pub(crate) fn places_of(phys: PhysAddr) -> Vec<(u64, u64)> {
+/// With those that have ended since, there can be many more than the page has now. Nothing is
+/// allocated here, and `each` is called without a lock.
+pub(crate) fn for_each_place(phys: PhysAddr, mut each: impl FnMut(u64, u64)) {
     /// Mappings under one hold of the lock, which keeps interrupts off.
-    const BATCH: usize = 256;
+    const BATCH: usize = 32;
 
-    let mut places = Vec::new();
-    let mut seen = 0;
     let Some(id) = ksm_pages::node_of(phys) else {
-        return places;
+        return;
     };
+    let mut seen = 0;
     loop {
-        // Not under the lock.
-        if places.try_reserve(BATCH).is_err() {
-            break;
-        }
-        let guard = STATE.lock();
-        let node = guard.as_ref().and_then(|st| Some((st, st.nodes.get(&id)?)));
-        let Some((state, node)) = node else {
-            break;
+        let mut places = [(0u64, 0u64); BATCH];
+        let looked = {
+            let guard = STATE.lock();
+            let node = guard.as_ref().and_then(|st| Some((st, st.nodes.get(&id)?)));
+            let Some((state, node)) = node else {
+                return;
+            };
+            let rest = node.sharers.get(seen..).unwrap_or_default();
+            let part = &rest[..rest.len().min(BATCH)];
+            for (place, &(sid, va)) in places.iter_mut().zip(part) {
+                *place = (state.slots.get(&sid).map_or(0, |slot| slot.family), va);
+            }
+            part.len()
         };
-        let rest = node.sharers.get(seen..).unwrap_or_default();
-        let part = &rest[..rest.len().min(BATCH)];
-        places.extend(part.iter().filter_map(|&(sid, va)| {
-            let family = state.slots.get(&sid)?.family;
-            (family != 0).then_some((family, va))
-        }));
-        seen += part.len();
-        if part.len() < BATCH {
-            break;
+        for &(family, va) in places.iter().filter(|(family, _)| *family != 0) {
+            each(family, va);
+        }
+        seen += looked;
+        if looked < BATCH {
+            return;
         }
     }
-    places
 }
 
 /// Whether `aspace` has a KSM page in `[base, base + len)`. mremap asks before it moves

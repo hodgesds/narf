@@ -243,27 +243,47 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
             let zero = shared.is_some_and(narf_memory::ksm::is_zero_page);
             // Where it is not there already.
             let shared = shared.filter(|phys| numa_node_for_phys(phys.raw()) != target as u32);
+            // For all of them. `None`: `migrate_pages` failed.
+            let move_shared = |phys| {
+                let at = VirtAddr::new(va);
+                match migrate_shared_private_page(&as_ref, at, phys, target as usize) {
+                    Ok(_) => Some(target),
+                    Err(MigrateError::Pinned) => Some(-EBUSY as i32),
+                    Err(_) => None,
+                }
+            };
             if vm_flags.refuses_gup() || zero {
                 -EFAULT as i32
             } else if shared.is_some() && !all {
                 -EACCES as i32
             } else if let Some(phys) = shared {
-                let at = VirtAddr::new(va);
-                match migrate_shared_private_page(&as_ref, at, phys, target as usize) {
-                    Ok(_) => target,
-                    Err(MigrateError::Pinned) => -EBUSY as i32,
-                    Err(_) => {
-                        // `migrate_pages` failed: this page and the rest.
-                        (result, done) = (SyscallReturn::ok((count - i) as u64), i);
-                        break;
-                    }
-                }
+                let Some(status) = move_shared(phys) else {
+                    // This page and the rest.
+                    (result, done) = (SyscallReturn::ok((count - i) as u64), i);
+                    break;
+                };
+                status
             } else {
                 // SAFETY: the live current AS owns its root and backing list.
                 match unsafe { as_ref.migrate_page_to_node(VirtAddr::new(va), target as usize) } {
                     Ok(_) => target,
                     Err(narf_memory::AddressSpaceError::Unmapped) if mapped(va) => -ENOENT as i32,
                     Err(narf_memory::AddressSpaceError::Unmapped) => -EFAULT as i32,
+                    Err(narf_memory::AddressSpaceError::SharedMapping)
+                        if shared_private_page(&as_ref, VirtAddr::new(va)).is_some() =>
+                    {
+                        // A fork in another thread shares it since the look above.
+                        let phys = shared_private_page(&as_ref, VirtAddr::new(va)).filter(|_| all);
+                        match phys.map(move_shared) {
+                            None => -EACCES as i32,
+                            Some(Some(status)) => status,
+                            Some(None) => {
+                                // This page and the rest.
+                                (result, done) = (SyscallReturn::ok((count - i) as u64), i);
+                                break;
+                            }
+                        }
+                    }
                     Err(narf_memory::AddressSpaceError::SharedMapping) => {
                         // `__add_folio_for_migration`: where the page is comes
                         // first, then whether others map it (`-EACCES`).

@@ -39,8 +39,12 @@
 #[path = "fork_family_tests.rs"]
 mod tests;
 
+use alloc::alloc::Global;
+use alloc::alloc::Global;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::alloc::Allocator;
+use core::cell::RefCell;
 use core::ops::ControlFlow;
 use core::sync::atomic::Ordering;
 
@@ -70,14 +74,18 @@ fn shard(family: u64) -> &'static IrqSafeSpinLock<Members> {
     &MEMBERS[family as usize & (SHARDS - 1)]
 }
 
-/// Address spaces taken from a list, or mappings asked for a page, under one hold of a lock,
+/// Address spaces looked at in a list, or mappings asked for a page, under one hold of a lock,
 /// which keeps interrupts off.
 const BATCH: usize = 64;
+
+/// Those that are taken from the list then. They lie on the stack: compaction runs because an
+/// allocation failed, and asks too.
+const TAKEN: usize = 16;
 
 /// Call `each` for the address spaces of `family` whose number is not below `oldest`, and
 /// whose page-table root `wants` names, until it breaks off. It gets the root too. No lock is
 /// held then, but `wants` is asked with that of the list held. Whoever upgrades the reference
-/// may have the last one.
+/// may have the last one. Nothing is allocated.
 ///
 /// Others get the CPU in between (`cond_resched`), so the caller holds no spinlock.
 pub(crate) fn for_each_member(
@@ -86,20 +94,28 @@ pub(crate) fn for_each_member(
     wants: impl Fn(PhysAddr) -> bool,
     mut each: impl FnMut(PhysAddr, &Weak<AddressSpace>) -> ControlFlow<()>,
 ) {
-    let mut batch: Vec<Member> = Vec::with_capacity(BATCH);
+    let mut taken = [const { None::<Member> }; TAKEN];
     let mut next = (family != 0).then_some(oldest);
-    while let Some(from) = next {
+    while let Some(from) = next.take() {
+        let mut count = 0;
         {
             let members = shard(family).lock();
-            let mut rows = members.range((family, from)..=(family, u64::MAX));
-            let wanted = (rows.by_ref().take(BATCH)).filter(|(_, member)| wants(member.root));
-            batch.extend(wanted.map(|(_, member)| Member {
-                root: member.root,
-                space: member.space.clone(),
-            }));
-            next = rows.next().map(|(&(_, number), _)| number);
+            let rows = members.range((family, from)..=(family, u64::MAX));
+            for (seen, (&(_, number), member)) in rows.enumerate() {
+                if seen == BATCH || count == TAKEN {
+                    next = Some(number);
+                    break;
+                }
+                if wants(member.root) {
+                    taken[count] = Some(Member {
+                        root: member.root,
+                        space: member.space.clone(),
+                    });
+                    count += 1;
+                }
+            }
         }
-        for member in batch.drain(..) {
+        for member in taken[..count].iter_mut().filter_map(Option::take) {
             if each(member.root, &member.space).is_break() {
                 return;
             }
@@ -131,35 +147,35 @@ enum At {
     Address(u64),
 }
 
-/// Who may have a page: which families, and at which places.
+/// Who may have a page: which families, and at which places. The list is in memory of `A`.
 #[derive(Debug)]
-pub(crate) struct Places {
+pub(crate) struct Places<A: Allocator = Global> {
     /// By family, in order, and each once.
-    at: Vec<(u64, At)>,
+    at: Vec<(u64, At), A>,
     /// See [`crate::lru::ForkNote::oldest`].
     oldest: u64,
     /// KSM merged the page, so one address space can have it more than once.
     merged: bool,
 }
 
-impl Places {
-    /// For the page in `phys`, which `known` have at these addresses. Without memory some places
-    /// are missing.
+impl<A: Allocator> Places<A> {
+    /// For the page in `phys`, which `known` have at these addresses, in memory of `memory`.
+    /// Without memory some places are missing. No spinlock is held.
     #[inline(never)]
     pub(crate) fn of<'a>(
         phys: PhysAddr,
         known: impl Iterator<Item = (&'a AddressSpace, VirtAddr)>,
+        memory: A,
     ) -> Self {
         let merged = crate::ksm::is_merged(phys);
-        let mut at: Vec<(u64, At)> = Vec::new();
+        let mut at: Vec<(u64, At), A> = Vec::new_in(memory);
         let mut add = |family: u64, place: At| {
+            // Those of one family mostly come one after the other.
             if family != 0 && at.last() != Some(&(family, place)) && at.try_reserve(1).is_ok() {
                 at.push((family, place));
             }
         };
-        for (family, va) in crate::ksm::places_of(phys) {
-            add(family, At::Address(va));
-        }
+        crate::ksm::for_each_place(phys, |family, va| add(family, At::Address(va)));
         let note = crate::lru::fork_note(phys);
         if let Some(note) = note {
             add(note.family, At::Home(note.home));
@@ -187,37 +203,36 @@ impl Places {
 
     /// Add to `holders`, who are known to have the page in `phys`, everybody else who has it at
     /// one of these places, until there are as many as `references` says. It is asked again
-    /// for each, since somebody may have given the page back and kept it for a batch.
+    /// for each, since somebody may have given the page back and kept it for a batch. Those
+    /// that were known come first then, by page-table root and address.
     ///
     /// `ask` gets the page-table root of an address space, and what leads to it. It has the
     /// function that it gets too look at that address space, and keeps it if the answer is that
     /// it has the page.
-    pub(crate) fn find_others(
+    pub(crate) fn find_others<B: Allocator>(
         &self,
         phys: PhysAddr,
-        holders: &mut Vec<Owner>,
+        holders: &mut Vec<Owner, B>,
         references: impl Fn() -> usize,
         mut ask: impl FnMut(PhysAddr, &Weak<AddressSpace>, &mut dyn FnMut(&AddressSpace) -> bool),
     ) {
-        // A program decides how many there are, so there may be no memory for it.
-        let mut known: Vec<(u64, u64)> = Vec::new();
-        if known.try_reserve_exact(holders.len()).is_err() {
-            return;
-        }
-        known.extend((holders.iter()).map(|holder| (holder.root.as_u64(), holder.va.as_u64())));
-        known.sort_unstable();
-        let is_known = |root: PhysAddr| {
-            let root = root.as_u64();
-            known
-                .binary_search_by_key(&root, |&(known, _)| known)
-                .is_ok()
-        };
+        holders.sort_unstable_by_key(place_of);
+        let known = holders.len();
+        let holders = RefCell::new(holders);
         for part in self.at.chunk_by(|a, b| a.0 == b.0) {
-            if holders.len() >= references() {
+            if holders.borrow().len() >= references() {
                 break;
             }
-            let wants = |root: PhysAddr| self.merged || !is_known(root);
+            // Nobody is met twice, since an address space is in one family.
+            let wants = |root: PhysAddr| {
+                let root = root.as_u64();
+                self.merged
+                    || (holders.borrow()[..known])
+                        .binary_search_by_key(&root, |holder| holder.root.as_u64())
+                        .is_err()
+            };
             for_each_member(part[0].0, self.oldest, wants, |root, space| {
+                let mut holders = holders.borrow_mut();
                 ask(root, space, &mut |space| {
                     let before = holders.len();
                     for &(_, at) in part {
@@ -225,9 +240,12 @@ impl Places {
                             root: space.root,
                             va: VirtAddr::new(va),
                         });
+                        // A program decides how many there are, so there may be no memory
+                        // for it.
                         let new = holder.filter(|holder| {
-                            let row = (holder.root.as_u64(), holder.va.as_u64());
-                            known.binary_search(&row).is_err()
+                            (holders[..known])
+                                .binary_search_by_key(&place_of(holder), place_of)
+                                .is_err()
                                 && !holders[before..].contains(holder)
                                 && holders.try_reserve(1).is_ok()
                         });
@@ -243,6 +261,11 @@ impl Places {
             });
         }
     }
+}
+
+/// By what holders are in order.
+pub(super) fn place_of(holder: &Owner) -> (u64, u64) {
+    (holder.root.as_u64(), holder.va.as_u64())
 }
 
 impl AddressSpace {
@@ -339,7 +362,7 @@ impl AddressSpace {
 
 impl RegionTable {
     /// Whether a private mapping has the page in `phys` at `va`, with a leaf or without one.
-    fn has_private_page(&self, va: u64, phys: PhysAddr) -> bool {
+    pub(super) fn has_private_page(&self, va: u64, phys: PhysAddr) -> bool {
         self.containing(va).is_some_and(|region| {
             let index = ((va - region.base.as_u64()) >> 12) as usize;
             !region.perms.contains(RegionPerms::SHARED) && region.phys.get(index) == Some(&phys)

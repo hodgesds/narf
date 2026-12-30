@@ -293,6 +293,30 @@ impl PageTableEntry {
     pub(crate) const fn is_written(self) -> bool {
         PtFlags(self.0).may_write()
     }
+
+    /// This leaf for the page once it lies at `phys` (`remove_migration_pte`). What it allows, and
+    /// what is known of its use, stays: one that several mappings have could not be written to
+    /// through this before either.
+    #[inline]
+    pub(crate) const fn moved_to(self, phys: PhysAddr) -> Self {
+        Self((self.0 & !PTE_ADDR_MASK) | phys.raw())
+    }
+}
+
+/// `leaf` is about to map user page `virt`: see [`sync_user_exec`].
+///
+/// # Safety
+/// `leaf` names a live 4 KiB frame that the kernel's map of memory covers.
+pub(crate) unsafe fn before_user_leaf(virt: VirtAddr, leaf: PageTableEntry) {
+    // SAFETY: forwarded.
+    unsafe {
+        sync_user_exec(
+            virt,
+            leaf.addr(),
+            4096,
+            PtFlags(leaf.raw() & !PTE_ADDR_MASK),
+        )
+    };
 }
 
 /// What every 4 KiB leaf has: valid, a page, accessed and inner-shareable. The first use of a

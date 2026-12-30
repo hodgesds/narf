@@ -9,12 +9,13 @@
 //! Whoever is the last user then runs `exit_mmap`, which closes the files that were mapped.
 //! A task that reclaims in the middle of a system call can hold the very locks that this
 //! needs. So a [`LateUser`] that turns out to be the last one is handed to a worker, as
-//! `mmput_async` does. It has the memory for that from the beginning. The last reference to
-//! an address space without a user goes the same way.
+//! `mmput_async` does. It has the memory for that from the beginning, and compaction, which
+//! runs because there was none, has [`RESERVED`] of them ready. The last reference to an
+//! address space without a user goes the same way.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -26,8 +27,17 @@ struct Held {
     user: Option<MmUser>,
     /// One that has no user, of which this may be the last reference.
     unused: Option<Arc<AddressSpace>>,
+    /// It belongs to [`READY`].
+    reserved: bool,
     next: Option<Box<Held>>,
 }
+
+/// How many are ready for compaction, which wants one for each address space that has the page
+/// it moves. It asks the heap for more.
+const RESERVED: usize = 1024;
+
+/// Those that nobody uses.
+static READY: IrqSafeSpinLock<Option<Box<Held>>> = IrqSafeSpinLock::new(None);
 
 impl Held {
     /// With nothing in it, or `None` without memory.
@@ -36,10 +46,35 @@ impl Held {
             Box::try_new(Self {
                 user: None,
                 unused: None,
+                reserved: false,
                 next: None,
             })
         };
         narf_lib::sync::with_shared_alloc(make).ok()
+    }
+
+    /// One of [`READY`], or as [`Self::empty`] if all are in use.
+    fn ready() -> Option<Box<Self>> {
+        let first = {
+            let mut ready = READY.lock();
+            let mut first = ready.take();
+            if let Some(held) = &mut first {
+                *ready = held.next.take();
+            }
+            first
+        };
+        first.or_else(Self::empty)
+    }
+
+    /// Let go of what is in it, and of itself.
+    fn finish(mut self: Box<Self>) {
+        drop(self.user.take());
+        drop(self.unused.take());
+        if self.reserved {
+            let mut ready = READY.lock();
+            self.next = ready.take();
+            *ready = Some(self);
+        }
     }
 
     /// Have a worker let go of it.
@@ -47,6 +82,7 @@ impl Held {
         let hook = HOOK.load(Ordering::Acquire);
         if hook == 0 {
             // Nobody maps a file before there are workers.
+            self.finish();
             return;
         }
         {
@@ -77,6 +113,21 @@ pub fn set_last_user_hook(hook: fn()) {
 }
 
 impl LateUser {
+    /// Have [`RESERVED`] of them ready for [`Self::take_ready`], once and for all.
+    pub(crate) fn reserve() {
+        static RESERVES: AtomicBool = AtomicBool::new(false);
+        if RESERVES.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        for _ in 0..RESERVED {
+            let Some(mut held) = Held::empty() else {
+                break;
+            };
+            held.reserved = true;
+            held.finish();
+        }
+    }
+
     /// Take a user reference to `space`, unless its last user is gone. `None` too if there
     /// is no memory to keep track of it.
     pub fn of(space: &Arc<AddressSpace>) -> Option<Self> {
@@ -89,8 +140,19 @@ impl LateUser {
     /// address space without a user, as a fork has it that fails late, goes to the worker.
     /// `find` is asked once there is memory for that.
     pub(crate) fn take(find: impl FnOnce() -> Option<Arc<AddressSpace>>) -> Option<Self> {
-        let mut held = Held::empty()?;
-        let space = find()?;
+        Self::with(Held::empty()?, find)
+    }
+
+    /// [`Self::take`] for compaction, which has memory for some without the heap.
+    pub(super) fn take_ready(find: impl FnOnce() -> Option<Arc<AddressSpace>>) -> Option<Self> {
+        Self::with(Held::ready()?, find)
+    }
+
+    fn with(mut held: Box<Held>, find: impl FnOnce() -> Option<Arc<AddressSpace>>) -> Option<Self> {
+        let Some(space) = find() else {
+            held.finish();
+            return None;
+        };
         held.user = space.mmget_not_zero();
         if held.user.is_some() {
             return Some(Self(Some(held)));
@@ -117,6 +179,7 @@ impl Drop for LateUser {
             return;
         };
         if held.user.as_mut().is_none_or(MmUser::put_unless_last) {
+            held.finish();
             return;
         }
         held.hand_over();
@@ -129,8 +192,7 @@ pub fn put_last_users() {
     let mut next = LAST_USERS.lock().take();
     while let Some(mut held) = next {
         next = held.next.take();
-        drop(held.user.take());
-        drop(held.unused.take());
+        held.finish();
     }
 }
 
@@ -150,6 +212,53 @@ mod tests {
     use super::*;
     use crate::{Region, RegionPerms, VirtAddr};
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// Those that are ready for compaction go back when they are not used any more, and are
+    /// used again, whoever lets go of the last user.
+    fn smoke_memory_late_user_is_ready_for_compaction() -> TestResult {
+        // SAFETY: the kernel page tables and the direct map are up, and no CPU loads this
+        // address space.
+        let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("no memory for an address space");
+        };
+        let space = Arc::new(space);
+        LateUser::reserve();
+        let ready = || {
+            let first = READY.lock();
+            let first = first.as_deref();
+            first.map(|held| core::ptr::from_ref(held).addr())
+        };
+        let before = ready();
+        if before.is_none() {
+            return TestResult::Skip("all of them are in use");
+        }
+        if LateUser::take_ready(|| None).is_some() || ready() != before {
+            return TestResult::Fail("nobody was found, and that used one up");
+        }
+        space.scheduler_attach_user_task();
+        let Some(user) = LateUser::take_ready(|| Some(space.clone())) else {
+            return TestResult::Fail("a live address space got no user");
+        };
+        if ready() == before {
+            return TestResult::Fail("the heap was asked while some were ready");
+        }
+        let last = __put_last_users_after(|| {
+            let last = !space.scheduler_detach_user_task();
+            drop(user);
+            last
+        });
+        if !last || space.scheduler_user_tasks() != 0 {
+            return TestResult::Fail("the user was not the last one, or did not go");
+        }
+        if ready() != before {
+            return TestResult::Fail("what a worker is done with is not ready again");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/sparse-teardown",
+        smoke_memory_late_user_is_ready_for_compaction
+    );
 
     /// Letting go of the last user of an address space leaves its memory to the worker, and
     /// any other user just goes.

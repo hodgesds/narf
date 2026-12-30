@@ -15,6 +15,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::paging::{self, FlushRun, MapError, PageTable, PageTableEntry, PtFlags};
+use crate::swap::SwapPte;
 use crate::{PhysAddr, VirtAddr};
 
 /// The entry for `virt` in a table with `level` levels of tables below it.
@@ -304,6 +305,69 @@ unsafe fn user_leaf_slot<'a>(
     // SAFETY: as above, for the level-1 table.
     let leaves = unsafe { &mut *table.kernel_mut_ptr::<PageTable>() };
     Ok(&mut leaves.entries[index(virt, 0)])
+}
+
+/// What stands in the leaf of a page while it moves (`make_readable_migration_entry`). No swap
+/// area has its type ([`crate::swap::MAX_SWAP_AREAS`]).
+const MOVING: u64 = SwapPte {
+    swap_type: SwapPte::MAX_TYPE,
+    offset: 1,
+}
+.encode();
+
+/// Take away the present 4 KiB leaf that maps `virt` to `phys`, because the page moves, and
+/// return it (`try_to_migrate_one`). [`MOVING`] keeps its place, and its page table. `None` if
+/// there is no such leaf.
+///
+/// The caller MUST have every CPU forget the page before it is copied.
+///
+/// # Safety
+/// As [`with_leaf`].
+pub(crate) unsafe fn take_moving_leaf(
+    root: PhysAddr,
+    virt: VirtAddr,
+    phys: PhysAddr,
+) -> Option<PageTableEntry> {
+    // SAFETY: forwarded.
+    unsafe {
+        with_leaf(root, virt, |leaf| {
+            let now = PageTableEntry::from_raw(leaf.load(Ordering::Relaxed));
+            // Software changes a leaf under the lock alone, and the hardware its bits of use.
+            (now.addr() == phys)
+                .then(|| PageTableEntry::from_raw(leaf.swap(MOVING, Ordering::AcqRel)))
+        })
+    }
+    .flatten()
+}
+
+/// Put `leaf` where [`take_moving_leaf`] took one away (`remove_migration_pte`), or with `None`
+/// nothing. Whether its place was still kept.
+///
+/// # Safety
+/// As [`with_leaf`]. `leaf` names a live frame, which the mapping of `virt` has.
+pub(crate) unsafe fn put_moving_leaf(
+    root: PhysAddr,
+    virt: VirtAddr,
+    leaf: Option<PageTableEntry>,
+) -> bool {
+    if let Some(leaf) = leaf {
+        // SAFETY: forwarded.
+        unsafe { paging::before_user_leaf(virt, leaf) };
+    }
+    let raw = leaf.map_or(0, PageTableEntry::raw);
+    let kept = {
+        let _tables = paging::pt_lock_for(root).lock();
+        walk_to_leaf(root, virt).is_some_and(|slot| {
+            // SAFETY: a leaf is an aligned `u64` in a live table, which the lock keeps in place.
+            let slot = unsafe { &*(slot as *const AtomicU64) };
+            slot.compare_exchange(MOVING, raw, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        })
+    };
+    if kept && leaf.is_some() {
+        paging::settle_absent(1, core::iter::once(virt));
+    }
+    kept
 }
 
 /// `count_memcg_events` in `lru_lazyfree`, for so many pages of a memory cgroup, 0 being

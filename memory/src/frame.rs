@@ -3075,24 +3075,6 @@ pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
     crate::rmap::count_mapped(new);
 }
 
-/// Somebody keeps the page at `old` that [`transfer_frame_memcg`] has just moved to `new` for
-/// others. That is a page of its own from now on, as after a copy on write: the same cgroup is
-/// charged for it, unless that is full or gone, and it is on a list, where reclaim finds it
-/// (`folio_putback_lru`). The caller has a reference to both. The locks may be held that
-/// [`transfer_frame_memcg`] allows.
-pub(crate) fn keep_page_that_moved(old: PhysAddr, new: PhysAddr) {
-    let word = cow::frame_memcg_word(new);
-    let Some((id, PageKind::Anon)) = crate::vmstat::split_frame_word(word) else {
-        return;
-    };
-    #[cfg(feature = "cgroup")]
-    let id = crate::cgroup_charge::charge_memcg(id, PAGE_SIZE).unwrap_or(0);
-    record_user_block(old, id, PageKind::Anon, PAGE_SIZE);
-    // Who has it may have no leaf of it.
-    crate::lru::copy_fork_note(new, old);
-    crate::rmap::count_mapped(old);
-}
-
 /// A memory-cgroup charge taken for an allocation that has not happened yet: the
 /// charged cgroup, 0 for none, or `None` when the memory is not a program's.
 #[derive(Copy, Clone)]

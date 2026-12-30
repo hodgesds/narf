@@ -1616,21 +1616,21 @@ impl UserPagePin {
 ///     set DIRTY and pins carry no dirty mark, so a marked page is never
 ///     pinned under the region lock.
 ///   - migrate::migrate_frame returns MigrateError::Pinned for a pinned
-///     frame, single- or multi-owner, and repoint_shared_page refuses a
-///     pinned source under the owner's region lock. It also refuses a
-///     destination whose contents are not the source's any more: an owner that
-///     the others left has written to the page, and keeps it. If some move and
-///     another cannot, that one keeps the source as a page of its own, which its
-///     cgroup is charged for and which is on a list of reclaim (`folio_putback_lru`).
+///     frame, whoever has it. One that several mappings have moves for all of them
+///     or stays for all (`move_shared`, below), and the pin is looked for again once
+///     every holder is marked, when none can take one.
 ///     migrate::shared_private_page tells the frame of a private page that other
 ///     mappings have too, after a fork or because KSM merged it, whoever else
 ///     holds it, and migrate::migrate_shared_private_page moves that to another
 ///     node for all of them. A frame with more references than holders, but for
 ///     that of the swap cache, stays (MigrateError::Raced; Pinned for one that
-///     the kernel keeps, as of the vDSO, or the zero page of KSM). However many
-///     address spaces may have the page, it is moved in the page fault of NUMA
-///     balancing too, and one whose other holders have just unmapped it moves
-///     like the rest.
+///     the kernel keeps, as of the vDSO, or the zero page of KSM), and so does one
+///     with a holder whose address space is not known (NoAddressSpace), after ten
+///     tries (`NR_MAX_MIGRATE_PAGES_RETRY`). However many address spaces may have
+///     the page, all are asked. migrate_misplaced_shared_page, for the page fault of
+///     NUMA balancing, tries three times and does not wait in between.
+///     migrate_page_to_node moves only a page that one
+///     mapping has: SharedMapping for one that others have too.
 /// All of this holds on x86_64 and aarch64 alike.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
@@ -1685,7 +1685,7 @@ pub fn registered_intervals() -> usize;
 ///                 swap-out, lazy-free discard;
 ///   ProtectionVma mprotect_range* / change_perms_range removing READ or WRITE;
 ///   Migrate       relocate_leaf (compaction, NUMA migration), huge-page
-///                 migration, multi-owner repoint_shared_page;
+///                 migration, move_shared for each who has the page;
 ///   Release       reclaim_unshared_on_exit and AddressSpace::drop, once per
 ///                 interval, which is then removed and marked released.
 /// Fork, NUMA-hint protection, growth and new mappings do not fire: none
@@ -3049,7 +3049,8 @@ impl AddressSpace {
     ) -> Result<usize, AddressSpaceError>;
 
     /// Migrate one private base page or complete huge leaf to the nearest
-    /// strictly slower memory tier within the caller's allowed-node mask.
+    /// strictly slower memory tier within the caller's allowed-node mask. A base
+    /// page that others have too moves for all of them.
     pub unsafe fn demote_page(
         &self,
         va: VirtAddr,
@@ -3575,8 +3576,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   refuses it even if already dropped (the committed leaf comes back and no
   frame is freed),
   lazy-free at mark, pin and discard time (no pinned page carries an
-  unconsumed `LAZYFREE` mark), and multi-owner migration per owner before
-  its repoint. The frame itself was already safe (the pin holds a
+  unconsumed `LAZYFREE` mark), and migration of a page with several holders
+  once each of them is marked, from when on none can take a pin until the page
+  is in its new frame. The frame itself was already safe (the pin holds a
   reference); this invariant keeps the device's writes visible.
 - A private fork preserves each VMA's logical POSIX WRITE bit and marks it
   COW. Hardware leaves remain read-only while their backing-frame refcount is
@@ -4058,8 +4060,16 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   bounded stack chunks (the callback can stop the walk with
   `ControlFlow::Break`; the walk is a candidate hint that may skip or repeat a
   key across a concurrent resize), and single-owner migration reads its owner
-  with the allocation-free `rmap::sole_owner`. Compaction migrates only
-  single-owner frames; a COW-shared frame leaves its block uncompacted.
+  with the allocation-free `rmap::sole_owner`. A page that several mappings
+  have moves for all of them (`isolate_migratepages_block` takes it on Linux
+  too), after a fork, merged by KSM, or in a child that has not touched it and of
+  which no owner is on record. What that needs is there from the beginning: each
+  node has 64 KiB for the lists of one mover (`move_room`), enough for about a
+  thousand holders, and 1024 `LateUser` keep their address spaces from exiting.
+  `register_address_space_resolver` reserves both. Beyond that the heap is asked,
+  fallibly, and the page stays if it has nothing. A frame known to hold a private
+  page counts as movable without an owner. One of a file or of shared memory that
+  several mappings have does not.
 - **Panic reserve** (`panic_reserve::reserve(bytes) -> bool`). A panic hook
   that has to allocate sets memory aside when it is installed. While the kernel
   panics, `GlobalAlloc` on the panicking CPU serves requests from that memory
@@ -4460,6 +4470,26 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   it, every leaf is as it was, and the page is one of anonymous memory again
   (`folio_set_swapbacked`), which goes to swap. Without memory for the page table of such a
   leaf the holder wants the page. A page that KSM merged is never given up.
+- **A page that several mappings have moves to another frame for all of them or for
+  none** (`move_shared`; Linux `migrate_folio_unmap`, `__folio_migrate_mapping`,
+  `remove_migration_ptes`). The holders are found as for swap-out, and must be as many
+  as the references of the frame. Its frame is named in a table of 32 pages that move
+  at one time. Each address space registers with its `vma_lock` as a swap batch does, and
+  under its region lock marks all that it has of the page, in one word of the region
+  table (`RegionTable::moving`), so that nothing is allocated for that. While a page is
+  marked no mapping gets a reference to it or lets go of one: `claim_swap_in`,
+  `demand_page_in`, a COW break, `remap_page`, a pin and a write by `access_remote` wait
+  or report `InSwap`; fork, munmap, mremap, mprotect and mlock wait, and refuse the range
+  if they cannot; swap-out, KSM, ageing, the discard of `MADV_FREE` pages and another
+  move leave the page alone; the OOM reaper returns `Blocked`. If the references still
+  match, every leaf is exchanged for an entry of a type that no swap area has, all CPUs
+  forget it under the same region lock, and the page is copied once. Then the new frame
+  gets a reference for each holder, the list of owners as a whole (`rmap::move_all`, which
+  allocates nothing), the charge and the slot in the swap cache, which cannot fail; and
+  each holder gets the new frame and its leaf back, with its marks of use,
+  under its region lock. A failure before that puts the exact old leaves back. A truncate
+  zap runs under locks that spin and cannot wait: it takes a marked page out of the
+  mapping, entry included, and leaves the reference and the owner to the mover.
 - **The holders of a private page are its owners in the reverse map and those of
   their fork family that have it without a leaf** (`fork_family`; Linux `anon_vma`
   and `rmap_walk_anon`). Fork makes no leaf and records no owner for a page of the

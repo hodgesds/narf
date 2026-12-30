@@ -158,6 +158,7 @@ impl AddressSpace {
             if keeps.into_iter().any(|flag| perms.contains(flag))
                 || table.swap_pages.contains_key(&at)
                 || table.cow_pages.contains_key(&at)
+                || table.moving_at(at)
             {
                 return None;
             }
@@ -389,6 +390,7 @@ impl AddressSpace {
                 looked += 1;
                 let away = phys.raw() == 0
                     || table.swap_pages.contains_key(&va)
+                    || table.moving_at(va)
                     || crate::ksm::is_zero_page(phys);
                 if away || self.root.as_u64() == 0 {
                     continue;

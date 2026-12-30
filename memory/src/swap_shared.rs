@@ -40,6 +40,7 @@ mod ksm_tests;
 #[path = "swap_leafless_tests.rs"]
 mod leafless_tests;
 
+use alloc::alloc::Global;
 use alloc::vec::Vec;
 
 use super::fork_family::Places;
@@ -77,7 +78,10 @@ impl AddressSpace {
         if !Self::may_swap_out(region.perms) || region.phys.get(index) != Some(&phys) {
             return None;
         }
-        if table.swap_pages.contains_key(&va) || table.cow_pages.contains_key(&va) {
+        if table.swap_pages.contains_key(&va)
+            || table.cow_pages.contains_key(&va)
+            || table.moving_at(va)
+        {
             return None;
         }
         // SAFETY: the region lock keeps this live root's tables.
@@ -170,14 +174,17 @@ impl AddressSpace {
         is_here && unsafe { translate(self.root, va) }.is_none()
     }
 
-    /// Wait until no swap-out has the page at `va`. `false`: one has it still, and the
-    /// caller, which cannot sleep, has waited for as long as it may.
+    /// Wait until no swap-out has the page at `va`, and it does not move to another frame.
+    /// `false`: it does still, and the caller, which cannot sleep, has waited for as long as
+    /// it may.
     pub(super) fn wait_while_evicted(&self, va: u64) -> bool {
+        let is_away = || {
+            let table = self.regions.lock();
+            let state = table.swap_pages.get(&va);
+            matches!(state, Some(SwapPageState::Evicting { .. })) || table.moving_at(va)
+        };
         let mut wait = vma_lock::SwapWait::new(&self.vma_transaction);
-        while matches!(
-            self.regions.lock().swap_pages.get(&va),
-            Some(SwapPageState::Evicting { .. })
-        ) {
+        while is_away() {
             if !wait.pause() && wait.gave_up() {
                 return false;
             }
@@ -251,14 +258,15 @@ impl SharedSwapOut<'_> {
     fn holders(&mut self, phys: PhysAddr) -> Option<Vec<Owner>> {
         let spaces = &mut *self.spaces;
         let mut holders: Vec<Owner> = Vec::new();
-        holders.try_reserve(crate::rmap::owner_count(phys)).ok()?;
-        crate::rmap::for_each_owner(phys, |owner| holders.push(owner));
+        if !crate::rmap::owners_into(phys, &mut holders) {
+            return None;
+        }
         spaces.meet_all(holders.iter().copied());
         let references = || cow::count_beside_cache(phys).max(1) as usize;
         if holders.len() < references() {
             let known =
                 (holders.iter()).filter_map(|holder| Some((spaces.there(holder.root)?, holder.va)));
-            let places = Places::of(phys, known);
+            let places = Places::of(phys, known, Global);
             places.find_others(phys, &mut holders, references, |root, space, look| {
                 spaces.ask(root, space, look);
             });

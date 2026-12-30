@@ -25,6 +25,7 @@
 //! per-cgroup LRU, swap) come after.
 
 use alloc::vec::Vec;
+use core::alloc::Allocator;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
@@ -454,10 +455,8 @@ impl RmapTable {
 
     fn try_empty_slots(capacity: usize) -> Option<TcbVec<RmapSlot>> {
         debug_assert!(capacity.is_power_of_two());
-        // TcbVec reserve is infallible (panics on OOM); the Option
-        // shape is kept for the caller's failure-atomic contract.
         let mut slots = TcbVec::new();
-        slots.reserve(capacity);
+        slots.try_reserve_exact(capacity).ok()?;
         for _ in 0..capacity {
             slots.push(RmapSlot::Vacant);
         }
@@ -576,6 +575,32 @@ impl RmapTable {
         self.slots[index] = RmapSlot::Tombstone;
         self.len -= 1;
         self.tombstones += 1;
+    }
+
+    /// Take all owners of the frame `key`, `None` if there are none, and leave what the end of
+    /// the last one leaves. `Err` while somebody has slots reserved there: nothing changes.
+    fn take_owners(&mut self, key: u64) -> Result<Option<Owners>, ()> {
+        let Some(list) = self.get_mut(key) else {
+            return Ok(None);
+        };
+        if list.reserved != 0 {
+            return Err(());
+        }
+        if list.len() == 0 {
+            return Ok(None);
+        }
+        let locked = list.is_locked();
+        let owners = core::mem::replace(&mut list.owners, Owners::Empty);
+        if locked {
+            list.count_lock(key, locked);
+        }
+        list.count_mapped(key);
+        if self.retained_empty < RETAINED_EMPTY_KEYS_PER_SHARD {
+            self.retained_empty += 1;
+        } else {
+            self.remove(key);
+        }
+        Ok(Some(owners))
     }
 }
 
@@ -1110,6 +1135,51 @@ pub fn move_owner(phys: PhysAddr, root: PhysAddr, old_va: VirtAddr, new_va: Virt
     list.move_owner(old, new)
 }
 
+/// The page in the frame `old` lies in `new` from now on, for every mapping of it
+/// (`folio_remove_rmap_pte` and `folio_add_anon_rmap_pte` of each). A locked one stays locked.
+/// `false`, and nothing changes, if somebody is about to add a mapping of `old`.
+///
+/// Nobody maps `new` yet, and it has the one slot that [`try_prepare_owner_slots`] prepares,
+/// which this uses up, or leaves if it fails. Nothing is allocated, however many there are. The
+/// caller keeps the mappings of `old` from changing.
+pub(crate) fn move_all(old: PhysAddr, new: PhysAddr) -> bool {
+    let taken = {
+        let mut g = RMAP[shard(old.raw())].map.lock();
+        g.as_mut()
+            .map_or(Ok(None), |map| map.take_owners(old.raw()))
+    };
+    let owners = match taken {
+        Ok(Some(owners)) => owners,
+        Ok(None) => {
+            release_reserved_owner_slots(new, 1);
+            return true;
+        }
+        Err(()) => return false,
+    };
+    let key = new.raw();
+    let spare = {
+        let mut g = RMAP[shard(key)].map.lock();
+        let list = g
+            .as_mut()
+            .and_then(|map| map.get_mut(key))
+            .expect("the slot prepared for a page that moves disappeared");
+        assert!(
+            list.len() == 0 && list.reserved == 1,
+            "somebody maps the frame that a page moves to"
+        );
+        list.reserved = 0;
+        let spare = core::mem::replace(&mut list.owners, owners);
+        if list.is_locked() {
+            list.count_lock(key, false);
+        }
+        list.count_mapped(key);
+        spare
+    };
+    // An empty list may have memory. That goes back without the lock.
+    drop(spare);
+    true
+}
+
 /// `mlock_vma_folio` and `munlock_vma_folio`: whether the mapping of `phys` at `va` under
 /// `root` is locked in memory. Nothing if there is no such mapping. Its end unlocks it
 /// too. Allocation-free.
@@ -1189,6 +1259,31 @@ pub fn for_each_owner(phys: PhysAddr, mut f: impl FnMut(Owner)) {
         .unwrap_or_default();
     for o in owners {
         f(o);
+    }
+}
+
+/// Append every recorded owner of `phys` to `list`, in the memory that it has or gets. `false`
+/// if it gets too little.
+pub(crate) fn owners_into<A: Allocator>(phys: PhysAddr, list: &mut Vec<Owner, A>) -> bool {
+    let key = phys.raw();
+    loop {
+        // Not under the lock: memory may come from the heap.
+        if list.try_reserve_exact(owner_count(phys)).is_err() {
+            return false;
+        }
+        let g = RMAP[shard(key)].map.lock();
+        let Some(found) = g.as_ref().and_then(|map| map.get(key)) else {
+            return true;
+        };
+        if found.len() > list.capacity() - list.len() {
+            continue;
+        }
+        match &found.owners {
+            Owners::Empty => {}
+            Owners::One(owner) => list.push(owner.plain()),
+            Owners::Many(owners) => list.extend(owners.iter().map(|owner| owner.plain())),
+        }
+        return true;
     }
 }
 
@@ -1279,14 +1374,69 @@ pub fn __reset_for_test() {
 mod tests {
     use super::{
         __reset_for_test, add, add_multi, add_reserved, add_reserved_multi, for_each_owner,
-        for_each_tracked_frame, move_owner, owner_count, release_reserved_owner_slots, remove,
-        remove_batch, remove_without_shrink, shard, try_prepare_owner_slots,
+        for_each_tracked_frame, move_all, move_owner, owner_count, release_reserved_owner_slots,
+        remove, remove_batch, remove_without_shrink, shard, try_prepare_owner_slots,
         try_prepare_owner_slots_multi, try_reserve_owner_slots, Owner, OwnerList, Owners,
         RmapTable, RETAINED_EMPTY_KEYS_PER_SHARD, RMAP,
     };
     use crate::{PhysAddr, VirtAddr};
     use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// All owners of a frame go to another one at once, and nobody else has them. While somebody
+    /// is about to add one, none goes.
+    fn smoke_rmap_moves_all_owners() -> TestResult {
+        __reset_for_test();
+        let (old, new) = (PhysAddr::new(0x20_0000), PhysAddr::new(0x20_1000));
+        let owner = |index: u64| {
+            let root = PhysAddr::new(0x1000 * (index + 1));
+            (root, VirtAddr::new(0x4000_0000 + 0x1000 * index))
+        };
+        let owners = |phys| {
+            let mut found = Vec::new();
+            for_each_owner(phys, |owner| found.push((owner.root, owner.va)));
+            found
+        };
+        let result = (|| {
+            for count in [0, 1, 5] {
+                let all: Vec<_> = (0..count).map(owner).collect();
+                for &(root, va) in &all {
+                    add(old, root, va);
+                }
+                if try_prepare_owner_slots(new, 1).is_err() {
+                    return TestResult::Skip("no memory for an owner");
+                }
+                if count != 0 {
+                    if try_reserve_owner_slots(old, 1).is_err() {
+                        return TestResult::Skip("no memory for an owner");
+                    }
+                    if move_all(old, new) || owners(old) != all || owner_count(new) != 0 {
+                        return TestResult::Fail("they went from under a new owner");
+                    }
+                    release_reserved_owner_slots(old, 1);
+                }
+                if !move_all(old, new) || owners(new) != all || owner_count(old) != 0 {
+                    return TestResult::Fail("not all of them went");
+                }
+                // Both rows take others now.
+                let (root, va) = owner(9);
+                for phys in [old, new] {
+                    add(phys, root, va);
+                    remove(phys, root, va);
+                }
+                for &(root, va) in &all {
+                    remove(new, root, va);
+                }
+                if owner_count(new) != 0 || owner_count(old) != 0 {
+                    return TestResult::Fail("an owner was left");
+                }
+            }
+            TestResult::Pass
+        })();
+        __reset_for_test();
+        result
+    }
+    kernel_test_in!("memory/rmap", smoke_rmap_moves_all_owners);
 
     fn smoke_rmap_add_count_remove() -> TestResult {
         __reset_for_test();

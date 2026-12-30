@@ -13371,10 +13371,10 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
         && (targets >> local) & 1 != 0
         && before.is_some_and(|(_, node)| node != local);
     if misplaced {
-        use narf_memory::migrate::{migrate_shared_private_page, shared_private_page};
+        use narf_memory::migrate::{migrate_misplaced_shared_page, shared_private_page};
         if let Some(phys) = shared_private_page(&as_ref, page) {
             // Others have it too since it was sampled: it moves for all of them.
-            let _ = migrate_shared_private_page(&as_ref, page, phys, local);
+            let _ = migrate_misplaced_shared_page(&as_ref, page, phys, local);
         } else {
             // SAFETY: the sampled page belongs to the active address space and
             // remains resident/owned while its leaf is temporarily absent.
