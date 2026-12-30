@@ -413,6 +413,10 @@ struct ReadySample {
     listed: bool,
 }
 
+/// What an epoll with an event to deliver reports to those that watch it: Linux
+/// `__ep_eventpoll_poll`'s `EPOLLIN | EPOLLRDNORM`.
+const EPOLL_READABLE: u32 = narf_filesystem::POLL_IN | narf_filesystem::POLL_RDNORM;
+
 type ReadyCandidate = (Arc<EpollRegistration>, bool);
 
 // A callback may run while a collector polls the provider without `ready`
@@ -1202,11 +1206,11 @@ impl EpollInstance {
     /// itself empty does not hide the event from those that watch it.
     fn publish_level(&self, sample: ReadySample, readable: bool, event: bool) {
         let (add, clear) = if readable {
-            (narf_filesystem::POLL_IN, 0)
+            (EPOLL_READABLE, 0)
         } else {
-            (0, narf_filesystem::POLL_IN)
+            (0, EPOLL_READABLE)
         };
-        let event = if event { narf_filesystem::POLL_IN } else { 0 };
+        let event = if event { EPOLL_READABLE } else { 0 };
         self.self_readiness
             .publish_sample(sample.number, add, clear, event);
     }
@@ -1289,9 +1293,9 @@ impl EpollInstance {
         {
             self.self_readiness.publish_sample_chained(
                 sample.number,
-                narf_filesystem::POLL_IN,
+                EPOLL_READABLE,
                 0,
-                narf_filesystem::POLL_IN,
+                EPOLL_READABLE,
             );
         }
     }
@@ -2297,7 +2301,7 @@ impl FileOps for EpollInstance {
     }
 
     /// epoll-readiness for nested epoll / `poll(2)` over an epoll fd.
-    /// Returns POLL_IN iff `epoll_wait` would deliver at least one event
+    /// Returns [`EPOLL_READABLE`] iff `epoll_wait` would deliver at least one event
     /// — the filters MUST mirror `collect_ready`, or a `poll` that
     /// reports the epoll fd readable pairs with an `epoll_wait` that
     /// returns 0 events and the caller's event loop spins forever
@@ -2319,7 +2323,7 @@ impl FileOps for EpollInstance {
                 let sample = self.lock_ready().sample();
                 self.publish_level(sample, true, false);
             }
-            return narf_filesystem::POLL_IN;
+            return EPOLL_READABLE;
         }
         for registration in self.park_recheck().always_poll {
             let item = registration.snapshot();
@@ -2349,7 +2353,7 @@ impl FileOps for EpollInstance {
                 let sample = self.lock_ready().sample();
                 self.publish_level(sample, true, false);
             }
-            return narf_filesystem::POLL_IN;
+            return EPOLL_READABLE;
         }
         // Reconcile our OWN cell level, now that we have computed the
         // authoritative answer and it is "not readable".
@@ -2389,7 +2393,7 @@ impl FileOps for EpollInstance {
             let sample = self.lock_ready().sample();
             self.publish_level(sample, sample.listed, false);
             if sample.listed {
-                return narf_filesystem::POLL_IN;
+                return EPOLL_READABLE;
             }
         }
         0
@@ -4594,7 +4598,7 @@ mod tests {
     fn smoke_epoll_is_not_readable_for_an_event_that_is_gone() -> TestResult {
         let (ep, file) = one_fd(EPOLLIN, POLL_IN, 0, true, true);
         let registration = Arc::clone(&ep.inner.lock().interest[&FD].registration);
-        if ep.poll_readiness() != POLL_IN || ep.ready_list_empty() {
+        if ep.poll_readiness() != EPOLL_READABLE || ep.ready_list_empty() {
             return TestResult::Fail("a listed file with data must make the epoll readable");
         }
         file.mask.store(0, Ordering::Relaxed);
@@ -4603,7 +4607,7 @@ mod tests {
         }
         file.mask.store(POLL_IN, Ordering::Relaxed);
         ep.push_ready(&registration);
-        if ep.poll_readiness() != POLL_IN || ep.collect_ready(TASK, 1).len() != 1 {
+        if ep.poll_readiness() != EPOLL_READABLE || ep.collect_ready(TASK, 1).len() != 1 {
             return TestResult::Fail("the next event did not list the file again");
         }
 
