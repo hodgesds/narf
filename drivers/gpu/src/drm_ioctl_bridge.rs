@@ -6500,22 +6500,26 @@ fn atomic_commit(
     // request so a plane-only flip reserves no modeset/color buffers.
     let test_only = req.flags & TEST_ONLY != 0;
     let live = if test_only { 0 } else { objects.len() };
-    let count = |ids: &[u32]| props.iter().filter(|v| ids.contains(v)).count();
-    let modes = count(&[CRTC_MODE_ID_PROP_ID]);
-    let colors = count(&[
-        CRTC_CTM_PROP_ID,
-        CRTC_GAMMA_LUT_PROP_ID,
-        CRTC_DEGAMMA_LUT_PROP_ID,
-    ]);
-    let connector_count = count(&[
-        COLOR_FORMAT_PROP_ID,
-        COLORSPACE_PROP_ID,
-        HDR_OUTPUT_METADATA_PROP_ID,
-    ]);
-    let max_bpc = count(&[MAX_BPC_PROP_ID]);
-    let vrr = count(&[CRTC_VRR_ENABLED_PROP_ID]);
-    let protection = count(&[CONTENT_PROTECTION_PROP_ID, HDCP_CONTENT_TYPE_PROP_ID]);
-    let fences = count(&[CRTC_OUT_FENCE_PTR_PROP_ID]).min(live);
+    // Both validation and commit need these bounds. Count each property
+    // once per pass, including repeated writes to the same object.
+    let (mut modes, mut colors, mut connector_count, mut max_bpc) = (0, 0, 0, 0);
+    let (mut vrr, mut protection, mut fences, mut rgb) = (0, 0, 0, 0);
+    for &prop in props {
+        match prop {
+            CRTC_MODE_ID_PROP_ID => modes += 1,
+            CRTC_CTM_PROP_ID | CRTC_GAMMA_LUT_PROP_ID | CRTC_DEGAMMA_LUT_PROP_ID => colors += 1,
+            COLOR_FORMAT_PROP_ID | COLORSPACE_PROP_ID | HDR_OUTPUT_METADATA_PROP_ID => {
+                connector_count += 1
+            }
+            MAX_BPC_PROP_ID => max_bpc += 1,
+            CRTC_VRR_ENABLED_PROP_ID => vrr += 1,
+            CONTENT_PROTECTION_PROP_ID | HDCP_CONTENT_TYPE_PROP_ID => protection += 1,
+            CRTC_OUT_FENCE_PTR_PROP_ID => fences += 1,
+            BROADCAST_RGB_PROP_ID => rgb += 1,
+            _ => {}
+        }
+    }
+    let fences = fences.min(live);
     // Linux's atomic state grows implicitly while properties are decoded:
     // drm_atomic_get_plane_state() adds the plane's old CRTC and
     // drm_atomic_set_crtc_for_plane() adds its new CRTC.  Keep the same
@@ -6533,7 +6537,7 @@ fn atomic_commit(
         None
     };
     // Connector "Broadcast RGB" values, applied only with the commit.
-    let mut broadcast_rgb: Vec<(u32, u8)> = commit_vec(count(&[BROADCAST_RGB_PROP_ID]))?;
+    let mut broadcast_rgb: Vec<(u32, u8)> = commit_vec(rgb)?;
     // Connector "max bpc" values, likewise.
     let mut max_bpcs: Vec<(u32, u8)> = commit_vec(max_bpc)?;
     // CRTC "VRR_ENABLED" values, likewise.
@@ -6553,9 +6557,6 @@ fn atomic_commit(
     let mut presented = commit_vec(event_bound + fences)?;
     let mut flip_tickets = commit_vec(event_bound)?;
     let mut active_planes: Vec<(u32, u32)> = commit_vec(live)?;
-    let mut hardware_crtcs: Vec<u32> = commit_vec(live)?;
-    let mut cursor_only: Vec<u32> = commit_vec(live)?;
-    let mut dispatched_crtcs = commit_vec(2 * live)?;
     #[cfg(feature = "amdgpu")]
     let mut cursors = commit_vec(live)?;
     #[cfg(feature = "amdgpu")]
@@ -7447,39 +7448,28 @@ fn atomic_commit(
                 presented.push((crtc_id, at));
                 at
             }
-            // CRTCs whose plane's dumb buffer goes through a hardware flip:
-            // their events wait for that flip.
-            hardware_crtcs.extend(
-                active_planes
-                    .iter()
-                    .filter(|&&(crtc_id, _)| hardware_flips(card_index, crtc_id))
-                    .filter_map(|&(crtc_id, fb_id)| {
-                        let fb = card.framebuffer(fb_id).ok()?;
-                        let gem_handle = fb.gem_handle;
-                        (card.virtgpu_import(gem_handle).is_none()
-                            && (card.dumb_backing(gem_handle).is_some() || fb.bo.is_some()))
-                        .then_some(crtc_id)
-                    }),
-            );
-            // CRTCs this commit changes only the cursor plane of, with their
-            // primary lit (amdgpu_dm_commit_planes' cursor_update with
-            // active_planes): the event waits for the next vblank.
-            #[cfg(feature = "amdgpu")]
-            let cursor_crtcs = cursor_requests.iter().map(|r| r.crtc_id);
-            #[cfg(not(feature = "amdgpu"))]
-            let cursor_crtcs = core::iter::empty::<u32>();
-            cursor_only.extend(
-                cursor_crtcs
-                    .filter(|&c| !active_planes.iter().any(|&(a, _)| a == c))
-                    .filter(|&c| card.crtc(c).is_ok_and(|x| x.primary_fb.is_some())),
-            );
+            // Resolve only requested events. The active planes and cursor
+            // updates already identify their CRTCs under this card lock.
             if let (Some(queue), Some(crtc_ids)) = (event_queue.as_mut(), event_crtc_ids) {
                 for crtc_id in crtc_ids {
                     #[cfg(feature = "amdgpu")]
-                    let display = crate::amdgpu_native_kms::crtc_display(crtc_id);
+                    let hardware_display = if amdgpu {
+                        crate::amdgpu_native_kms::crtc_display(crtc_id).filter(|&display| {
+                            active_planes.iter().any(|&(id, fb_id)| {
+                                id == crtc_id
+                                    && card.framebuffer(fb_id).is_ok_and(|fb| {
+                                        card.virtgpu_import(fb.gem_handle).is_none()
+                                            && (fb.bo.is_some()
+                                                || card.dumb_backing(fb.gem_handle).is_some())
+                                    })
+                            }) && crate::amdgpu_native_kms::native_present_ready(display)
+                        })
+                    } else {
+                        None
+                    };
                     #[cfg(not(feature = "amdgpu"))]
-                    let display: Option<u8> = None;
-                    if let (true, Some(display)) = (hardware_crtcs.contains(&crtc_id), display) {
+                    let hardware_display: Option<u8> = None;
+                    if let Some(display) = hardware_display {
                         let ticket = crate::drm::card::flips(display).lock().reserve();
                         // An async flip's event is the ticket's as well:
                         // dm_pflip_high_irq sends it when the flip latches.
@@ -7491,7 +7481,10 @@ fn atomic_commit(
                     // amdgpu_dm_crtc_handle_vblank sends a cursor-only
                     // commit's event at the next vblank, with its time and
                     // count: never at once, never off the hardware clock.
-                    if cursor_only.contains(&crtc_id)
+                    #[cfg(feature = "amdgpu")]
+                    if cursor_requests.iter().any(|r| r.crtc_id == crtc_id)
+                        && !active_planes.iter().any(|&(id, _)| id == crtc_id)
+                        && card.crtc(crtc_id).is_ok_and(|c| c.primary_fb.is_some())
                         && card
                             .queue_cursor_flip_event(queue, req.user_data, crtc_id)
                             .map_err(|_| FsError::OutOfMemory)?
@@ -7660,17 +7653,18 @@ fn atomic_commit(
                 .is_some_and(|(p, n, _)| !p.is_empty() || !n.is_empty()),
         );
     }
-    let (presentation, native_presentation, flip_tickets) = match presentation {
-        Some((p, n, t)) => (Some(p), n, t),
-        None => (None, Vec::new(), Vec::new()),
+    let Some((presentation, native_presentation, mut flip_tickets)) = presentation else {
+        return Ok(0);
     };
+    // Each presentation already holds its ticket. Retain only those
+    // without a presenter to complete after the dispatch loop.
+    flip_tickets.retain(|(id, _)| {
+        !native_presentation.iter().any(|p| p.0 == *id) && !presentation.iter().any(|p| p.0 == *id)
+    });
     #[cfg(feature = "amdgpu")]
     for (crtc_id, primary, overlays, ticket) in native_presentation {
-        dispatched_crtcs.push(crtc_id);
         present_native_planes_as(card_index, crtc_id, primary, overlays, ticket, async_flip);
     }
-    #[cfg(not(feature = "amdgpu"))]
-    let _ = &native_presentation;
     for (
         crtc_id,
         resource,
@@ -7681,9 +7675,8 @@ fn atomic_commit(
         intel,
         flip_ticket,
         placement,
-    ) in presentation.into_iter().flatten()
+    ) in presentation
     {
-        dispatched_crtcs.push(crtc_id);
         if let Some(resource) = resource {
             present_virgl_frame(&resource, width, height)?;
         } else if let Some(frame) = gem_frame {
@@ -7710,14 +7703,15 @@ fn atomic_commit(
             crate::drm::card::complete_flip_ticket(display, flip_ticket);
         }
     }
-    for &(crtc_id, ticket) in &flip_tickets {
-        if !dispatched_crtcs.contains(&crtc_id) {
-            #[cfg(feature = "amdgpu")]
-            let display = crate::amdgpu_native_kms::crtc_display(crtc_id).unwrap_or(0);
-            #[cfg(not(feature = "amdgpu"))]
-            let display = 0;
-            crate::drm::card::complete_flip_ticket(display, Some(ticket));
-        }
+    for (crtc_id, ticket) in flip_tickets {
+        #[cfg(feature = "amdgpu")]
+        let display = crate::amdgpu_native_kms::crtc_display(crtc_id).unwrap_or(0);
+        #[cfg(not(feature = "amdgpu"))]
+        let display = {
+            let _ = crtc_id;
+            0
+        };
+        crate::drm::card::complete_flip_ticket(display, Some(ticket));
     }
     Ok(0)
 }

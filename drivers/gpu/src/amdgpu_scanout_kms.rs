@@ -80,10 +80,47 @@ pub(super) fn copy_page_flip(arg: usize) -> Result<DrmModePageFlipUapi, FsError>
 }
 #[cfg(feature = "amdgpu")]
 fn copy_atomic(arg: usize) -> Result<OwnedAtomic, FsError> {
-    // SAFETY: bounded guarded copy of one fixed integer/POD header.
-    let bytes = unsafe { copy_in(arg, core::mem::size_of::<DrmModeAtomicUapi>())? };
-    // SAFETY: exactly one initialized repr(C) UAPI, byte alignment allowed.
-    let req = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<DrmModeAtomicUapi>()) };
+    let mut req = DrmModeAtomicUapi::default();
+    let len = core::mem::size_of::<DrmModeAtomicUapi>();
+    if !access_ok(arg as u64, len) {
+        return Err(FsError::BadAddress);
+    }
+    // SAFETY: the whole user header passed access_ok. The destination
+    // is a live repr(C) object containing only integer fields.
+    unsafe { guarded_copy(core::ptr::addr_of_mut!(req).cast(), arg as *const u8, len)? };
+
+    // Copy directly into the owned arrays used by both TEST_ONLY and
+    // commit. A short user copy leaves the vector empty and is discarded.
+    //
+    // SAFETY: T must be a UAPI integer accepting every bit pattern.
+    unsafe fn words<T: Copy>(
+        ptr: u64,
+        count: usize,
+        from_le: impl Fn(T) -> T,
+    ) -> Result<Vec<T>, FsError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let len = count
+            .checked_mul(core::mem::size_of::<T>())
+            .filter(|&n| n <= IOCTL_MAX_BUF)
+            .ok_or(FsError::InvalidData)?;
+        if !access_ok(ptr, len) {
+            return Err(FsError::BadAddress);
+        }
+        let mut out = commit_vec::<T>(count)?;
+        // SAFETY: capacity covers len bytes. Only a complete guarded
+        // copy initializes all count integers, including unaligned input.
+        unsafe {
+            guarded_copy(out.as_mut_ptr().cast(), ptr as *const u8, len)?;
+            out.set_len(count);
+        }
+        for word in &mut out {
+            *word = from_le(*word);
+        }
+        Ok(out)
+    }
+
     const FLAGS: u32 = 0x0001 | 0x0002 | 0x0100 | 0x0200 | 0x0400;
     if req.reserved != 0
         || req.flags & !FLAGS != 0
@@ -104,56 +141,30 @@ fn copy_atomic(arg: usize) -> Result<OwnedAtomic, FsError> {
     {
         return Err(FsError::BadAddress);
     }
-    let (objects, counts) = if count == 0 {
-        (Vec::new(), Vec::new())
-    } else {
-        // SAFETY: count <= 256, pointer ranges checked by copy_in.
-        unsafe {
-            (
-                copy_in(req.objs_ptr as usize, count * 4)?,
-                copy_in(req.count_props_ptr as usize, count * 4)?,
-            )
-        }
-    };
-    let words = |b: Vec<u8>| -> Result<Vec<u32>, FsError> {
-        let mut out = commit_vec(b.len() / 4)?;
-        out.extend(
-            b.chunks_exact(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
-        );
-        Ok(out)
-    };
-    let counts = words(counts)?;
+    // SAFETY: object IDs and counts are u32 arrays, each bounded to 256.
+    let objects = unsafe { words(req.objs_ptr, count, u32::from_le)? };
+    // SAFETY: same length and integer layout as the object IDs.
+    let counts = unsafe { words(req.count_props_ptr, count, u32::from_le)? };
     let total = counts
         .iter()
         .try_fold(0usize, |n, c| {
             n.checked_add(*c as usize).filter(|n| *n <= 4096)
         })
         .ok_or(FsError::OutOfMemory)?;
-    let (props, values) = if total == 0 {
-        (Vec::new(), Vec::new())
-    } else {
-        // SAFETY: total <= 4096; each guarded copy validates the full range.
-        unsafe {
-            (
-                copy_in(req.props_ptr as usize, total * 4)?,
-                copy_in(req.prop_values_ptr as usize, total * 8)?,
-            )
-        }
+    // SAFETY: property IDs are u32, values are u64, both bounded to 4096.
+    let (props, values) = unsafe {
+        (
+            words(req.props_ptr, total, u32::from_le)?,
+            words(req.prop_values_ptr, total, u64::from_le)?,
+        )
     };
-    let mut decoded = commit_vec(total)?;
-    decoded.extend(
-        values
-            .chunks_exact(8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap())),
-    );
     Ok(OwnedAtomic {
         flags: req.flags,
         user_data: req.user_data,
-        objects: words(objects)?,
+        objects,
         counts,
-        props: words(props)?,
-        values: decoded,
+        props,
+        values,
     })
 }
 #[cfg(feature = "amdgpu")]
@@ -315,12 +326,13 @@ impl Request {
         self.visit_fbs(card, |id| {
             if !targets.fbs.iter().any(|(other, _)| *other == id) {
                 let fb = card.framebuffer(id).map_err(|_| FsError::NotFound)?;
+                let bo = fb.bo.as_ref().map(|bo| bo.object.clone());
+                // Keep the capacity check adjacent to push, after the
+                // atomic refcount update, so no growth path is emitted.
                 if targets.fbs.len() == targets.fbs.capacity() {
                     return Err(FsError::OutOfMemory);
                 }
-                targets
-                    .fbs
-                    .push((id, fb.bo.as_ref().map(|bo| bo.object.clone())));
+                targets.fbs.push((id, bo));
             }
             Ok(())
         })?;
