@@ -3683,6 +3683,10 @@ impl FileOps for OverlayFile {
         self.active().mmap_is_ram()
     }
 
+    fn mmap_is_bpf_ram(&self) -> bool {
+        self.active().mmap_is_bpf_ram()
+    }
+
     fn is_shmem(&self) -> bool {
         self.active().is_shmem()
     }

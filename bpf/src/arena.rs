@@ -587,6 +587,22 @@ impl narf_filesystem::FileOps for ArenaFile {
         true
     }
 
+    /// The pages are ordinary RAM, which has struct pages in Linux: `get_user_pages` works.
+    fn mmap_is_bpf_ram(&self) -> bool {
+        true
+    }
+
+    /// `arena_map_mmap`: "Set VM_DONTEXPAND to avoid potential change of user_vm_start.
+    /// Set VM_DONTCOPY to prevent arena VMA from being copied into the child process on
+    /// fork."
+    fn mmap_vm_flags(&self, _offset: u64) -> narf_filesystem::MmapVmFlags {
+        narf_filesystem::MmapVmFlags {
+            dont_copy: true,
+            dont_expand: true,
+            ..Default::default()
+        }
+    }
+
     /// `arena_get_unmapped_area`.
     fn chooses_mmap_address(&self) -> bool {
         true

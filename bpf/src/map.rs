@@ -1917,6 +1917,22 @@ impl narf_filesystem::FileOps for MapFile {
         true
     }
 
+    /// The pages of a ring buffer are ordinary RAM: `remap_vmalloc_range` puts them in with
+    /// `vm_insert_page`, so `get_user_pages` works.
+    fn mmap_is_bpf_ram(&self) -> bool {
+        self.map.ringbuf().is_some()
+    }
+
+    /// `remap_vmalloc_range_partial`: `VM_DONTEXPAND | VM_DONTDUMP`.
+    fn mmap_vm_flags(&self, _offset: u64) -> narf_filesystem::MmapVmFlags {
+        let ring = self.map.ringbuf().is_some();
+        narf_filesystem::MmapVmFlags {
+            dont_expand: ring,
+            dont_dump: ring,
+            ..Default::default()
+        }
+    }
+
     /// `mmap(2)` a ring buffer's shared pages — the zero-copy consumer surface.
     ///
     /// The frame list [`crate::ringbuf::RingBuf::mmap_frames`] returns is the

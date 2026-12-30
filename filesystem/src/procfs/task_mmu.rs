@@ -247,6 +247,7 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
     let shared = perms.contains(RegionPerms::SHARED);
     let device = perms.contains(RegionPerms::LOCK_EXEMPT)
         && !perms.contains(RegionPerms::PINNABLE_RAM)
+        && !perms.contains(RegionPerms::BPF_RAM)
         && !perms.contains(RegionPerms::SYSV_SHM);
     let vm_flags = smap.vma.vm_flags;
     let advised = |bit: u8| smap.vma.advice & (1 << bit) != 0;
@@ -291,6 +292,7 @@ fn show_vma_flags(out: &mut String, smap: &Smap<'_>) {
             cfg!(target_arch = "x86_64")
                 && (!perms.contains(RegionPerms::SOFT_CLEAN) || vm_flags.pfn_map),
         ),
+        ("mm", perms.contains(RegionPerms::BPF_RAM)),
         ("hg", advised(2)),
         ("nh", advised(3)),
         ("mg", perms.contains(RegionPerms::MERGEABLE)),

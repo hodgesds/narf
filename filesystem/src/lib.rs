@@ -3347,7 +3347,8 @@ pub trait FileOps: Send + Sync {
     /// `mmap`, and the mapping keeps the answer across moves. A private PFN
     /// mapping takes `dont_copy` from [`PrivatePfnMap::dont_copy`] and is
     /// always `VM_DONTEXPAND | VM_DONTDUMP`, as `remap_pfn_range` makes it.
-    /// The default sets nothing.
+    /// A file that gives out its pages with the faults ([`Self::supports_mmap_fault`])
+    /// and has no [`Self::mmap_object`] is asked too. The default sets nothing.
     fn mmap_vm_flags(&self, _offset: u64) -> MmapVmFlags {
         MmapVmFlags::default()
     }
@@ -3367,6 +3368,12 @@ pub trait FileOps: Send + Sync {
     /// retired via narf_memory::free_frame. Such backing supports independent
     /// user-page pins; device/PFN mappings must retain the false default.
     fn mmap_is_ram(&self) -> bool {
+        false
+    }
+
+    /// True only when mmap_frames/mmap_fault return ordinary allocator RAM that belongs to
+    /// the BPF domain: the mapping can be read for another process, but not pinned.
+    fn mmap_is_bpf_ram(&self) -> bool {
         false
     }
 
