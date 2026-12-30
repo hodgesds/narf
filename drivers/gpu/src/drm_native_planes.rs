@@ -46,7 +46,7 @@ use crate::amdgpu_dcn401_spl::{Rect, Rotation};
 use crate::amdgpu_navi48_boot::{DrmPlaneState, OverlayPlane, PlaneGeometry, PlaneSetup};
 use crate::drm::atomic::{AtomicState, PlaneState};
 use crate::drm::card::{Card, NativePlane, PlaneProps};
-use crate::drm_ioctl_bridge::refused;
+use crate::drm_ioctl_bridge::{refused, ObjectProperties};
 use alloc::vec::Vec;
 use narf_filesystem::FsError;
 
@@ -525,63 +525,53 @@ pub fn set_property(
 /// Plane `id`'s properties and values as OBJ_GETPROPERTIES lists them
 /// after the core plane properties.
 pub fn object_properties(card: &Card, id: u32) -> Option<(Vec<u32>, Vec<u64>)> {
-    let p = card.native_plane(id)?;
+    let mut out = ObjectProperties::default();
+    append_object_properties(card, card.native_plane(id)?, &mut out).ok()?;
+    let (ids, values) = out.slices();
+    Some((ids.to_vec(), values.to_vec()))
+}
+
+/// Append at most eight driver properties to the core plane snapshot.
+pub(crate) fn append_object_properties(
+    card: &Card,
+    p: &NativePlane,
+    out: &mut ObjectProperties,
+) -> Result<(), FsError> {
     let props = p.props;
-    let mut ids = Vec::new();
-    let mut values = Vec::new();
     if p.is_cursor() {
-        // amdgpu_dm_plane_init for DRM_PLANE_TYPE_CURSOR: the blend mode and
-        // immutable zpos only (no rotation, no color properties), then
-        // IN_FORMATS (and, as the other planes, IN_FORMATS_ASYNC) of
-        // ARGB8888 with LINEAR.
-        ids.extend([
-            CURSOR_BLEND_PROP_ID,
-            CURSOR_ZPOS_PROP_ID,
-            IN_FORMATS_PROP_ID,
-        ]);
-        values.extend([
-            u64::from(props.blend),
-            u64::from(CURSOR_ZPOS),
-            u64::from(in_formats_blob_id(id)),
-        ]);
-        if card.gfx12_modifiers {
-            ids.push(IN_FORMATS_ASYNC_PROP_ID);
-            values.push(u64::from(in_formats_async_blob_id(id)));
-        }
-        return Some((ids, values));
-    }
-    if p.primary_of.is_none() {
-        ids.push(ALPHA_PROP_ID);
-        values.push(u64::from(props.alpha));
-    }
-    ids.extend([BLEND_PROP_ID]);
-    values.push(u64::from(props.blend));
-    if p.primary_of.is_none() {
-        ids.push(ZPOS_PROP_ID);
-    } else if props.zpos == DCN30_PRIMARY_ZPOS {
-        ids.push(DCN30_PRIMARY_ZPOS_PROP_ID);
+        // amdgpu_dm_plane_init: cursors only have blend, immutable zpos
+        // and the format blobs (ARGB8888 with LINEAR).
+        out.push(CURSOR_BLEND_PROP_ID, u64::from(props.blend))?;
+        out.push(CURSOR_ZPOS_PROP_ID, u64::from(CURSOR_ZPOS))?;
     } else {
-        ids.push(PRIMARY_ZPOS_PROP_ID);
+        if p.primary_of.is_none() {
+            out.push(ALPHA_PROP_ID, u64::from(props.alpha))?;
+        }
+        out.push(BLEND_PROP_ID, u64::from(props.blend))?;
+        let zpos = if p.primary_of.is_none() {
+            ZPOS_PROP_ID
+        } else if props.zpos == DCN30_PRIMARY_ZPOS {
+            DCN30_PRIMARY_ZPOS_PROP_ID
+        } else {
+            PRIMARY_ZPOS_PROP_ID
+        };
+        out.push(zpos, u64::from(props.zpos))?;
+        if has_yuv(card, p.id) {
+            out.push(COLOR_ENCODING_PROP_ID, u64::from(props.color_encoding))?;
+            out.push(COLOR_RANGE_PROP_ID, u64::from(props.color_range))?;
+        }
+        out.push(ROTATION_PROP_ID, u64::from(props.rotation))?;
     }
-    values.push(u64::from(props.zpos));
-    if has_yuv(card, id) {
-        ids.extend([COLOR_ENCODING_PROP_ID, COLOR_RANGE_PROP_ID]);
-        values.extend([
-            u64::from(props.color_encoding),
-            u64::from(props.color_range),
-        ]);
-    }
-    ids.push(ROTATION_PROP_ID);
-    values.push(u64::from(props.rotation));
-    if formats_of(card, id).is_some() {
-        ids.push(IN_FORMATS_PROP_ID);
-        values.push(u64::from(in_formats_blob_id(id)));
+    if formats_of(card, p.id).is_some() {
+        out.push(IN_FORMATS_PROP_ID, u64::from(in_formats_blob_id(p.id)))?;
         if card.gfx12_modifiers {
-            ids.push(IN_FORMATS_ASYNC_PROP_ID);
-            values.push(u64::from(in_formats_async_blob_id(id)));
+            out.push(
+                IN_FORMATS_ASYNC_PROP_ID,
+                u64::from(in_formats_async_blob_id(p.id)),
+            )?;
         }
     }
-    Some((ids, values))
+    Ok(())
 }
 
 /// What a native plane property's GETPROPERTY reports: its name, flags

@@ -3010,15 +3010,17 @@ fn handle_getconnector(
     // Connector properties: immutable EDID plus atomic CRTC_ID. libdrm runs the same
     // two-pass count protocol as modes/encoders, so fill the id (u32) + value
     // (u64 blob id) arrays only once the caller has sized them.
-    let (props, values) = {
+    let mut properties = ObjectProperties::default();
+    {
         let card = mode_state.lock();
         let crtc_id = card
             .encoder(info.encoder_id)
             .ok()
             .and_then(|encoder| encoder.crtc_id)
             .unwrap_or(0);
-        connector_properties(&card, info.connector_id, crtc_id)
-    };
+        connector_properties(&card, info.connector_id, crtc_id, &mut properties)?;
+    }
+    let (props, values) = properties.slices();
     if props_ptr != 0 && prop_values_ptr != 0 && user_count_props as usize >= props.len() {
         let prop_ids: Vec<u8> = props.iter().flat_map(|p| p.to_le_bytes()).collect();
         let prop_values: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -4005,68 +4007,122 @@ fn handle_getproperty(arg: usize) -> Result<u64, FsError> {
     Ok(0)
 }
 
-/// A connector's properties and current values: the EDID blob, the atomic
-/// CRTC_ID, and "Broadcast RGB", "max bpc", "Colorspace",
-/// "HDR_OUTPUT_METADATA" and "vrr_capable" where the connector has them.
+/// One committed object, never an array sized from the caller's counts.
+/// The largest is a plane with 12 core properties, at most one Intel
+/// extension and at most eight amdgpu_dm extensions. Connectors have at
+/// most ten and CRTCs at most nine. Keep the snapshot on the stack while
+/// holding the card lock, including on every async flip and TEST_ONLY.
+/// Property layout from NARF (https://github.com/hodgesds/narf), this
+/// file and drm_native_planes.rs at 858647252c.
+const MAX_OBJECT_PROPERTIES: usize = 12 + 1 + 8;
+
+#[derive(Default)]
+pub(crate) struct ObjectProperties {
+    ids: [u32; MAX_OBJECT_PROPERTIES],
+    values: [u64; MAX_OBJECT_PROPERTIES],
+    len: usize,
+}
+
+impl ObjectProperties {
+    pub(crate) fn push(&mut self, id: u32, value: u64) -> Result<(), FsError> {
+        if self.len == MAX_OBJECT_PROPERTIES {
+            return Err(FsError::OutOfMemory);
+        }
+        self.ids[self.len] = id;
+        self.values[self.len] = value;
+        self.len += 1;
+        Ok(())
+    }
+
+    pub(crate) fn slices(&self) -> (&[u32], &[u64]) {
+        (&self.ids[..self.len], &self.values[..self.len])
+    }
+
+    fn value(&self, id: u32) -> Option<u64> {
+        self.ids[..self.len]
+            .iter()
+            .position(|&p| p == id)
+            .map(|i| self.values[i])
+    }
+
+    fn plane(
+        &mut self,
+        kind: u64,
+        fb: u32,
+        crtc: u32,
+        src: (u32, u32, u32, u32),
+        dst: (i32, i32, u32, u32),
+    ) -> Result<(), FsError> {
+        self.push(PLANE_TYPE_PROP_ID, kind)?;
+        self.push(PLANE_FB_ID_PROP_ID, u64::from(fb))?;
+        self.push(PLANE_CRTC_ID_PROP_ID, u64::from(crtc))?;
+        self.push(PLANE_SRC_X_PROP_ID, u64::from(src.0) << 16)?;
+        self.push(PLANE_SRC_Y_PROP_ID, u64::from(src.1) << 16)?;
+        self.push(PLANE_SRC_W_PROP_ID, u64::from(src.2) << 16)?;
+        self.push(PLANE_SRC_H_PROP_ID, u64::from(src.3) << 16)?;
+        // CRTC_X/Y are signed range properties.
+        self.push(PLANE_CRTC_X_PROP_ID, dst.0 as i64 as u64)?;
+        self.push(PLANE_CRTC_Y_PROP_ID, dst.1 as i64 as u64)?;
+        self.push(PLANE_CRTC_W_PROP_ID, u64::from(dst.2))?;
+        self.push(PLANE_CRTC_H_PROP_ID, u64::from(dst.3))?;
+        // IN_FENCE_FD reads back as -1, never a live descriptor.
+        self.push(PLANE_IN_FENCE_FD_PROP_ID, u64::MAX)
+    }
+}
+
+/// The connector properties shared by GETCONNECTOR and OBJ_GETPROPERTIES.
 fn connector_properties(
     card: &crate::drm::card::Card,
     connector_id: u32,
     crtc_id: u32,
-) -> (Vec<u32>, Vec<u64>) {
-    let mut props = alloc::vec![EDID_PROP_ID, CONNECTOR_CRTC_ID_PROP_ID];
+    props: &mut ObjectProperties,
+) -> Result<(), FsError> {
     // drm_connector_update_edid_property: the EDID blob exists only while
     // the connector has an EDID; the property reads 0 otherwise.
-    let edid = if connector_edid(card, connector_id).is_some() {
+    let edid = if card.connector_has_edid(connector_id) {
         edid_blob_id(connector_id)
     } else {
         0
     };
-    let mut values = alloc::vec![edid as u64, crtc_id as u64];
+    props.push(EDID_PROP_ID, u64::from(edid))?;
+    props.push(CONNECTOR_CRTC_ID_PROP_ID, u64::from(crtc_id))?;
     if let Some(value) = card
         .native_output(connector_id)
         .and_then(|n| n.broadcast_rgb)
     {
-        props.push(BROADCAST_RGB_PROP_ID);
-        values.push(u64::from(value));
+        props.push(BROADCAST_RGB_PROP_ID, u64::from(value))?;
     }
     // amdgpu_dm_connector_init_helper attaches "max bpc" after
     // Broadcast RGB, then Colorspace and HDR_OUTPUT_METADATA before
     // vrr_capable.
     if let Some(bpc) = card.native_output(connector_id).and_then(|n| n.max_bpc) {
-        props.push(MAX_BPC_PROP_ID);
-        values.push(u64::from(bpc));
+        props.push(MAX_BPC_PROP_ID, u64::from(bpc))?;
     }
     if let Some(value) = card.native_output(connector_id).and_then(|n| n.colorspace) {
-        props.push(COLORSPACE_PROP_ID);
-        values.push(u64::from(value));
+        props.push(COLORSPACE_PROP_ID, u64::from(value))?;
     }
     if let Some(blob) = card
         .native_output(connector_id)
         .and_then(|n| n.hdr_output_metadata)
     {
-        props.push(HDR_OUTPUT_METADATA_PROP_ID);
-        values.push(u64::from(blob));
+        props.push(HDR_OUTPUT_METADATA_PROP_ID, u64::from(blob))?;
     }
     if let Some(format) = card
         .native_output(connector_id)
         .and_then(|n| n.color_format)
     {
-        props.push(COLOR_FORMAT_PROP_ID);
-        values.push(format as u64);
+        props.push(COLOR_FORMAT_PROP_ID, format as u64)?;
     }
     if let Some(capable) = card.native_output(connector_id).and_then(|n| n.vrr_capable) {
-        props.push(VRR_CAPABLE_PROP_ID);
-        values.push(u64::from(capable));
+        props.push(VRR_CAPABLE_PROP_ID, u64::from(capable))?;
     }
     if let Some(cp) = card.content_protection(connector_id) {
-        props.push(CONTENT_PROTECTION_PROP_ID);
-        values.push(u64::from(cp.value));
+        props.push(CONTENT_PROTECTION_PROP_ID, u64::from(cp.value))?;
         if let Some(content_type) = cp.content_type {
-            props.push(HDCP_CONTENT_TYPE_PROP_ID);
-            values.push(u64::from(content_type));
+            props.push(HDCP_CONTENT_TYPE_PROP_ID, u64::from(content_type))?;
         }
     }
-    (props, values)
+    Ok(())
 }
 
 /// One connector's "Content Protection" / "HDCP Content Type" change.
@@ -4154,62 +4210,40 @@ fn blob_value(
     Ok(id)
 }
 
-/// Shared by GETOBJPROPERTIES and the native admission fixtures. Intel's
-/// fixed-mode color owner exposes its native 1024-entry LUT; AMD retains 4096.
-fn crtc_color_properties(card: &crate::drm::card::Card, crtc: u32) -> (Vec<u32>, Vec<u64>) {
+/// Intel CTM-only profiles have no LUT. Other Intel profiles publish
+/// their native sizes, and AMD publishes a degamma LUT only when present.
+fn append_crtc_color_properties(
+    card: &crate::drm::card::Card,
+    crtc: u32,
+    props: &mut ObjectProperties,
+) -> Result<(), FsError> {
     let Some(color) = card.crtc_color(crtc) else {
-        return (Vec::new(), Vec::new());
+        return Ok(());
     };
-    if card.intel_ctm_supported(crtc) && !card.intel_color(crtc) {
-        (vec![CRTC_CTM_PROP_ID], vec![u64::from(color.ctm)])
-    } else if card.intel_color(crtc) {
-        (
-            vec![
-                CRTC_CTM_PROP_ID,
-                CRTC_GAMMA_LUT_PROP_ID,
-                CRTC_GAMMA_LUT_SIZE_PROP_ID,
-                CRTC_DEGAMMA_LUT_PROP_ID,
-                CRTC_DEGAMMA_LUT_SIZE_PROP_ID,
-            ],
-            vec![
-                u64::from(color.ctm),
-                u64::from(color.gamma_lut),
-                card.intel_lut_sizes(crtc).expect("Intel color profile").0 as u64,
-                u64::from(color.degamma_lut),
-                card.intel_lut_sizes(crtc).expect("Intel color profile").1 as u64,
-            ],
-        )
-    } else if color.degamma_size > 0 {
-        (
-            vec![
-                CRTC_CTM_PROP_ID,
-                CRTC_GAMMA_LUT_PROP_ID,
-                CRTC_GAMMA_LUT_SIZE_PROP_ID,
-                CRTC_DEGAMMA_LUT_PROP_ID,
-                CRTC_DEGAMMA_LUT_SIZE_PROP_ID,
-            ],
-            vec![
-                u64::from(color.ctm),
-                u64::from(color.gamma_lut),
-                GAMMA_LUT_SIZE,
-                u64::from(color.degamma_lut),
-                u64::from(color.degamma_size),
-            ],
-        )
-    } else {
-        (
-            vec![
-                CRTC_CTM_PROP_ID,
-                CRTC_GAMMA_LUT_PROP_ID,
-                CRTC_GAMMA_LUT_SIZE_PROP_ID,
-            ],
-            vec![
-                u64::from(color.ctm),
-                u64::from(color.gamma_lut),
-                GAMMA_LUT_SIZE,
-            ],
-        )
+    props.push(CRTC_CTM_PROP_ID, u64::from(color.ctm))?;
+    let sizes = card.intel_lut_sizes(crtc);
+    if sizes.is_none() && card.intel_ctm_supported(crtc) {
+        return Ok(());
     }
+    let (gamma, degamma) = sizes.map_or(
+        (GAMMA_LUT_SIZE, u64::from(color.degamma_size)),
+        |(gamma, degamma)| (gamma as u64, degamma as u64),
+    );
+    props.push(CRTC_GAMMA_LUT_PROP_ID, u64::from(color.gamma_lut))?;
+    props.push(CRTC_GAMMA_LUT_SIZE_PROP_ID, gamma)?;
+    if sizes.is_some() || degamma > 0 {
+        props.push(CRTC_DEGAMMA_LUT_PROP_ID, u64::from(color.degamma_lut))?;
+        props.push(CRTC_DEGAMMA_LUT_SIZE_PROP_ID, degamma)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "intel", any(test, feature = "kernel-test")))]
+fn crtc_color_properties(card: &crate::drm::card::Card, crtc: u32) -> (Vec<u32>, Vec<u64>) {
+    let mut props = ObjectProperties::default();
+    append_crtc_color_properties(card, crtc, &mut props).unwrap();
+    let (ids, values) = props.slices();
+    (ids.to_vec(), values.to_vec())
 }
 
 /// A CRTC's color properties' new values from one request: each is
@@ -5512,7 +5546,8 @@ fn object_property_values(
     card: &mut crate::drm::card::Card,
     obj_id: u32,
     obj_type: u32,
-) -> Result<(Vec<u32>, Vec<u64>), FsError> {
+    props: &mut ObjectProperties,
+) -> Result<(), FsError> {
     // A native card's plane (primary or overlay): the core plane
     // properties from its state, then amdgpu_dm's.
     #[cfg(feature = "amdgpu")]
@@ -5521,59 +5556,30 @@ fn object_property_values(
         .flatten();
     #[cfg(not(feature = "amdgpu"))]
     let native: Option<crate::drm::atomic::PlaneState> = None;
-    let pair = if let Some(p) = native {
-        let plane_type = card
+    if let Some(p) = native {
+        let plane = card
             .native_plane(obj_id)
-            .map_or(DRM_PLANE_TYPE_PRIMARY, |n| {
-                if n.is_cursor() {
-                    DRM_PLANE_TYPE_CURSOR
-                } else if n.is_overlay() {
-                    DRM_PLANE_TYPE_OVERLAY
-                } else {
-                    DRM_PLANE_TYPE_PRIMARY
-                }
-            });
-        let props = vec![
-            PLANE_TYPE_PROP_ID,
-            PLANE_FB_ID_PROP_ID,
-            PLANE_CRTC_ID_PROP_ID,
-            PLANE_SRC_X_PROP_ID,
-            PLANE_SRC_Y_PROP_ID,
-            PLANE_SRC_W_PROP_ID,
-            PLANE_SRC_H_PROP_ID,
-            PLANE_CRTC_X_PROP_ID,
-            PLANE_CRTC_Y_PROP_ID,
-            PLANE_CRTC_W_PROP_ID,
-            PLANE_CRTC_H_PROP_ID,
-            PLANE_IN_FENCE_FD_PROP_ID,
-        ];
-        let values = vec![
+            .ok_or_else(|| invalid_at(line!()))?;
+        let plane_type = if plane.is_cursor() {
+            DRM_PLANE_TYPE_CURSOR
+        } else if plane.is_overlay() {
+            DRM_PLANE_TYPE_OVERLAY
+        } else {
+            DRM_PLANE_TYPE_PRIMARY
+        };
+        props.plane(
             plane_type,
-            u64::from(p.fb_id.unwrap_or(0)),
-            u64::from(p.crtc_id.unwrap_or(0)),
-            u64::from(p.src_x) << 16,
-            u64::from(p.src_y) << 16,
-            u64::from(p.src_w) << 16,
-            u64::from(p.src_h) << 16,
-            p.crtc_x as i64 as u64,
-            p.crtc_y as i64 as u64,
-            u64::from(p.crtc_w),
-            u64::from(p.crtc_h),
-            (-1i64) as u64,
-        ];
-        #[cfg(any(feature = "amdgpu", feature = "intel"))]
-        let (mut props, mut values) = (props, values);
+            p.fb_id.unwrap_or(0),
+            p.crtc_id.unwrap_or(0),
+            (p.src_x, p.src_y, p.src_w, p.src_h),
+            (p.crtc_x, p.crtc_y, p.crtc_w, p.crtc_h),
+        )?;
         #[cfg(feature = "intel")]
         if (card.intel_x_tiled || card.intel_tile4 || card.intel_xr30) && obj_id == PLANE_ID_BASE {
-            props.push(0x6e);
-            values.push(u64::from(INTEL_PRIMARY_FORMATS_BLOB));
+            props.push(0x6e, u64::from(INTEL_PRIMARY_FORMATS_BLOB))?;
         }
         #[cfg(feature = "amdgpu")]
-        if let Some((ids, vals)) = crate::drm_native_planes::object_properties(card, obj_id) {
-            props.extend(ids);
-            values.extend(vals);
-        }
-        (props, values)
+        crate::drm_native_planes::append_object_properties(card, plane, props)?;
     } else if obj_type == DRM_MODE_OBJECT_PLANE {
         let Some(crtc_idx) = primary_plane_index(card, obj_id) else {
             return Err(invalid_at(line!()));
@@ -5605,84 +5611,42 @@ fn object_property_values(
             Some(p) if !fixed_intel_view => (p.src, p.dst),
             _ => ((crtc.x, crtc.y, width, height), (0, 0, width, height)),
         };
-        let (props, values) = (
-            vec![
-                PLANE_TYPE_PROP_ID,
-                PLANE_FB_ID_PROP_ID,
-                PLANE_CRTC_ID_PROP_ID,
-                PLANE_SRC_X_PROP_ID,
-                PLANE_SRC_Y_PROP_ID,
-                PLANE_SRC_W_PROP_ID,
-                PLANE_SRC_H_PROP_ID,
-                PLANE_CRTC_X_PROP_ID,
-                PLANE_CRTC_Y_PROP_ID,
-                PLANE_CRTC_W_PROP_ID,
-                PLANE_CRTC_H_PROP_ID,
-                PLANE_IN_FENCE_FD_PROP_ID,
-            ],
-            vec![
-                DRM_PLANE_TYPE_PRIMARY,
-                crtc.primary_fb.unwrap_or(0) as u64,
-                if crtc.primary_fb.is_some() {
-                    crtc.id as u64
-                } else {
-                    0
-                },
-                (src.0 as u64) << 16,
-                (src.1 as u64) << 16,
-                (src.2 as u64) << 16,
-                (src.3 as u64) << 16,
-                // CRTC_X/Y are signed range properties.
-                dst.0 as i64 as u64,
-                dst.1 as i64 as u64,
-                dst.2 as u64,
-                dst.3 as u64,
-                // IN_FENCE_FD reads back as -1 (never a live fd),
-                // matching drm_atomic_plane_get_property.
-                (-1i64) as u64,
-            ],
-        );
-        #[cfg(any(feature = "amdgpu", feature = "intel"))]
-        let (mut props, mut values) = (props, values);
+        props.plane(
+            DRM_PLANE_TYPE_PRIMARY,
+            crtc.primary_fb.unwrap_or(0),
+            crtc.primary_fb.map_or(0, |_| crtc.id),
+            src,
+            dst,
+        )?;
         // skl_universal_plane_create: display 12+ planes carry
         // FB_DAMAGE_CLIPS. It reads back 0: the blob is per commit, and
         // this driver keeps no committed plane state holding it.
         #[cfg(feature = "intel")]
         if fixed_intel_view {
-            props.push(PLANE_FB_DAMAGE_CLIPS_PROP_ID);
-            values.push(0);
+            props.push(PLANE_FB_DAMAGE_CLIPS_PROP_ID, 0)?;
         }
         #[cfg(feature = "amdgpu")]
         if crate::amdgpu_native_kms::linear_gem_card(card) {
             // GBM must choose LINEAR explicitly for the DCN30 copy
             // presenter rather than infer an AMD tiled layout.
-            props.push(crate::drm_native_planes::IN_FORMATS_PROP_ID);
-            values.push(u64::from(crate::drm_native_planes::in_formats_blob_id(
-                obj_id,
-            )));
+            props.push(
+                crate::drm_native_planes::IN_FORMATS_PROP_ID,
+                u64::from(crate::drm_native_planes::in_formats_blob_id(obj_id)),
+            )?;
         }
-        (props, values)
     } else if obj_type == DRM_MODE_OBJECT_CRTC {
         // drm_atomic_crtc_get_property: MODE_ID reads back the state's
         // mode blob (0 without a mode).
         let mode_blob = card.mode_blob(obj_id);
         let crtc = card.crtc(obj_id).map_err(|_| invalid_at(line!()))?;
-        let mut props = vec![
-            CRTC_ACTIVE_PROP_ID,
-            CRTC_MODE_ID_PROP_ID,
-            CRTC_OUT_FENCE_PTR_PROP_ID,
-        ];
-        // OUT_FENCE_PTR reads back as 0 (write-only request),
-        // matching drm_atomic_crtc_get_property.
-        let mut values = vec![crtc.enabled as u64, u64::from(mode_blob), 0];
+        props.push(CRTC_ACTIVE_PROP_ID, u64::from(crtc.enabled))?;
+        props.push(CRTC_MODE_ID_PROP_ID, u64::from(mode_blob))?;
+        // OUT_FENCE_PTR is a write-only request.
+        props.push(CRTC_OUT_FENCE_PTR_PROP_ID, 0)?;
         if let Some(vrr) = crtc_vrr_enabled(card, obj_id) {
-            props.push(CRTC_VRR_ENABLED_PROP_ID);
-            values.push(u64::from(vrr));
+            props.push(CRTC_VRR_ENABLED_PROP_ID, u64::from(vrr))?;
         }
-        let (color_props, color_values) = crtc_color_properties(card, obj_id);
-        props.extend(color_props);
-        values.extend(color_values);
-        (props, values)
+        append_crtc_color_properties(card, obj_id, props)?;
     } else if obj_type == DRM_MODE_OBJECT_CONNECTOR {
         let connector = card.connector(obj_id).map_err(|_| invalid_at(line!()))?;
         let crtc_id = connector
@@ -5690,19 +5654,16 @@ fn object_property_values(
             .and_then(|id| card.encoder(id).ok())
             .and_then(|encoder| encoder.crtc_id)
             .unwrap_or(0);
-        connector_properties(card, obj_id, crtc_id)
+        connector_properties(card, obj_id, crtc_id, props)?;
     } else {
         return Err(invalid_at(line!()));
-    };
-    Ok(pair)
+    }
+    Ok(())
 }
 
 /// DRM_IOCTL_MODE_OBJ_GETPROPERTIES — `struct drm_mode_obj_get_properties`
 /// (28 bytes): props_ptr, prop_values_ptr, count_props@16, obj_id@20,
-/// obj_type@24. A synthesised plane carries exactly one property — the
-/// immutable "type" = PRIMARY that weston reads to pick a primary plane.
-/// Every other object exposes none (`count_props = 0`); returning ENOTTY
-/// made libdrm hand modetest a NULL property set it dereferenced (SIGSEGV).
+/// obj_type@24. Snapshot under the card lock, copy to userspace after it.
 ///
 /// Linux ref: `drivers/gpu/drm/drm_mode_object.c::drm_mode_obj_get_properties_ioctl`.
 fn handle_obj_getproperties(
@@ -5720,14 +5681,16 @@ fn handle_obj_getproperties(
     let obj_id = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
     let obj_type = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
 
-    let (props, values) = object_property_values(&mut mode_state.lock(), obj_id, obj_type)?;
+    let mut properties = ObjectProperties::default();
+    object_property_values(&mut mode_state.lock(), obj_id, obj_type, &mut properties)?;
+    let (props, values) = properties.slices();
     if props_ptr != 0 && values_ptr != 0 && user_count as usize >= props.len() {
         let mut prop_bytes = Vec::with_capacity(props.len() * 4);
         let mut value_bytes = Vec::with_capacity(values.len() * 8);
-        for prop in &props {
+        for prop in props {
             prop_bytes.extend_from_slice(&prop.to_le_bytes());
         }
-        for value in &values {
+        for value in values {
             value_bytes.extend_from_slice(&value.to_le_bytes());
         }
         // SAFETY: both arrays were advertised with at least `props.len()`
@@ -6274,7 +6237,10 @@ pub(crate) fn check_async_properties(
     props: &[u32],
     values: &[u64],
 ) -> Result<(), FsError> {
-    let mut set: Vec<(u32, u32, u64)> = Vec::new();
+    // No history is needed for repeated entries, even across objects.
+    // A forbidden change fails at its first occurrence, so its previously
+    // accepted values all equal the committed value. The three permitted
+    // changes on non-cursor planes are legal regardless of earlier values.
     let mut at = 0usize;
     for (&object, &count) in objects.iter().zip(prop_counts) {
         // A count past the arrays is the decode's EINVAL.
@@ -6291,20 +6257,12 @@ pub(crate) fn check_async_properties(
         };
         // The values OBJ_GETPROPERTIES reads back: a legacy mode's MODE_ID
         // gets its kernel blob here, as a read would give it.
-        let Ok((ids, committed)) = object_property_values(card, object, object_type) else {
-            continue;
-        };
+        let mut committed = ObjectProperties::default();
+        object_property_values(card, object, object_type, &mut committed)?;
         for (&prop, &value) in entries {
-            let old = set
-                .iter()
-                .rev()
-                .find(|&&(o, p, _)| o == object && p == prop)
-                .map(|&(_, _, v)| v)
-                .or_else(|| ids.iter().position(|&id| id == prop).map(|k| committed[k]));
-            let Some(old) = old else {
+            let Some(old) = committed.value(prop) else {
                 continue;
             };
-            set.push((object, prop, value));
             if value == old {
                 continue;
             }

@@ -12140,6 +12140,15 @@ Legacy PAGE_FLIP with DRM_MODE_PAGE_FLIP_ASYNC: EINVAL without async flips
 `page_flip` only); a framebuffer of another format (as before) or modifier
 is EINVAL.
 
+`check_async_properties` and OBJ_GETPROPERTIES read the same committed
+IDs and values into one stack snapshot under the card lock. The largest
+supported layout fits 12 core plane properties, one Intel extension and
+eight AMD extensions. The bound applies to the object's properties, never
+to the number of writes in the request. Changes allowed on a non-cursor
+plane stay legal across repeated writes. For every other property the
+first change fails, so every accepted write still equals the committed
+value. Neither the snapshot nor the comparison needs a heap vector.
+
 An accepted async commit's hardware flips are amdgpu_dm_commit_planes'
 flip_immediate: `drm_ioctl_bridge::present_native_planes_as` /
 `present_frame_as` → `amdgpu_native_kms::present_planes_as(display, ...,

@@ -2468,6 +2468,10 @@ impl Card {
     /// Register a small KMS property blob of the kernel's own and return its
     /// object id.
     pub(crate) fn create_property_blob(&mut self, data: Vec<u8>) -> Result<u32, CardError> {
+        self.create_kernel_blob(data)
+    }
+
+    fn create_kernel_blob(&mut self, data: impl IntoIterator<Item = u8>) -> Result<u32, CardError> {
         self.add_property_blob(
             narf_lib::tcb_arena::TcbArc::new(data.into_iter().collect()),
             narf_memory::KernelCharge::default(),
@@ -2610,9 +2614,9 @@ impl Card {
         {
             return blob;
         }
-        let Ok(blob) =
-            self.create_property_blob(crate::drm::ioctl::mode_info_bytes(&timing).to_vec())
-        else {
+        // Copy the legacy timing straight into shared blob storage. A
+        // temporary Vec here would draw on the atomic heap under the lock.
+        let Ok(blob) = self.create_kernel_blob(crate::drm::ioctl::mode_info_bytes(&timing)) else {
             return 0;
         };
         // A kernel blob: no file owns or can destroy it; the committed mode
