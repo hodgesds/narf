@@ -2095,7 +2095,7 @@ pub(crate) fn publish_current_punch(
 ///
 /// The memory zap reports which of its two shapes ran, because the owner
 /// mirror differs: [`ZapOutcome::Retained`] leaves every row as it is;
-/// [`ZapOutcome::RangeRemoved`] (the swap/huge fallback to the full punch)
+/// [`ZapOutcome::RangeRemoved`] (the fallback to the full punch for a huge leaf)
 /// retires rows exactly like [`publish_current_punch`]. The removal shape
 /// needs its split suffixes prepared before memory becomes destructive —
 /// the retention shape needs no allocation at all — so, like the punch,
@@ -5560,8 +5560,9 @@ pub(crate) fn flush_current_range(base: u64, len: u64) -> Result<(), FsError> {
 /// Linux `unmap_mapping_range` for a shrinking direct-mapped file. Zap the
 /// page-aligned suffix of every VMA whose file offsets are wholly beyond
 /// the new EOF — frames retired, VMAs kept, so a later grow lets the same
-/// mapping fault the range back in (#691). Windows the memory zap cannot
-/// retain (swap-backed, huge) fall back to full removal inside the zap
+/// mapping fault the range back in (#691). Private pages go too, those in swap as
+/// well (`even_cows`). Windows the memory zap cannot
+/// retain (huge) fall back to full removal inside the zap
 /// itself and are mirrored as punches in the owner rows. This runs before
 /// the filesystem removes cache folios, balancing their external mapping
 /// holds while the frames are still owned.
@@ -5602,7 +5603,7 @@ pub fn truncate_file_mappings(
             continue;
         };
         TRUNCATE_SPACE_VISITS.fetch_add(1, Ordering::Relaxed);
-        let result = address_space.with_vma_transaction(|| {
+        let zap_beyond = || {
             narf_memory::with_address_space_shared_mapping_transaction(id, || {
                 // Looked up only with both transactions held. Otherwise a
                 // concurrent unmap/remap could replace one of these virtual
@@ -5647,7 +5648,14 @@ pub fn truncate_file_mappings(
                 }
                 Ok::<(), AddressSpaceError>(())
             })
-        });
+        };
+        let mut result = address_space.with_vma_transaction(zap_beyond);
+        if result == Err(AddressSpaceError::InSwap) {
+            // A private page is on its way to swap or back. Nothing else is waited for
+            // here. What went already goes once more, which is nothing.
+            let _quiesced = address_space.quiesce_swap();
+            result = address_space.with_vma_transaction(zap_beyond);
+        }
         // The zap may have had to unmap a range whole.
         release_retired(id);
         result.map_err(|_| narf_filesystem::FsError::OutOfMemory)?;

@@ -231,9 +231,18 @@ fn smoke_memory_size_stats_split_shared_pages() -> TestResult {
         }
         // SAFETY: fork's contract; paging is up, and nobody runs in `parent`.
         let child = unsafe { parent.clone_for_fork() }.map_err(|_| "fork")?;
+        // Without a leaf they are there for the child too (`copy_present_ptes`).
+        let untouched = stats(&child);
+        let resident = child.residency_range(va(BASE, 0), 4 * PAGE);
         // SAFETY: `child` owns its fresh root.
         unsafe { child.materialize() }.map_err(|_| "materialize child")?;
         let result = (|| {
+            if untouched.resident != 2 * PAGE
+                || untouched.pss >> MemSizeStats::PSS_SHIFT != PAGE
+                || resident != Ok(alloc::vec![1, 1, 0, 0])
+            {
+                return Err("a child that touched nothing does not have the pages");
+            }
             for space in [parent, &child] {
                 let half = stats(space);
                 if half.resident != 2 * PAGE || half.pss >> MemSizeStats::PSS_SHIFT != PAGE {

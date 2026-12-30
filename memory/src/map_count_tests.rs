@@ -180,6 +180,43 @@ fn smoke_memory_map_count_joins_anonymous_neighbours() -> TestResult {
 }
 kernel_test_in!("memory", smoke_memory_map_count_joins_anonymous_neighbours);
 
+/// A mapping that `mremap` puts beside another is one with it if it never had a page. One with
+/// pages stays apart, since these belong where they were (`can_vma_merge_after`).
+fn smoke_memory_map_count_keeps_moved_pages_apart() -> TestResult {
+    verdict((|| {
+        let a = AddressSpace::empty();
+        let at = |page: u64| VirtAddr::new(BASE + page * PAGE);
+        // Frames below the memory that the allocator has.
+        let pages = [0, 0, 0x10_000, 0x11_000].map(PhysAddr::new);
+        for (index, phys) in (0u64..).zip(pages) {
+            a.map_private_anonymous_region_limited(
+                Region {
+                    base: at(10 * index),
+                    len: PAGE,
+                    perms: READ_WRITE,
+                    phys: alloc::vec![phys].into(),
+                },
+                false,
+                MremapLimits::UNLIMITED,
+            )
+            .map_err(|_| "setup: mmap failed")?;
+        }
+        for index in 1..4 {
+            // SAFETY: there is no live root, so this changes the table only.
+            unsafe { a.relocate_region(at(10 * index), PAGE, at(index), PAGE) }
+                .map_err(|_| "mremap failed")?;
+        }
+        let limit = MapCount::set(1);
+        let room = a.admit_more_mappings(0);
+        drop(limit);
+        if room != TOO_MANY || shape(&a) != [(0, 2), (2, 1), (3, 1)] {
+            return Err("the wrong neighbours were joined");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("memory", smoke_memory_map_count_keeps_moved_pages_apart);
+
 /// A new mapping counts for `RLIMIT_AS`, and private writable ones for
 /// `RLIMIT_DATA`; what it replaces is taken off first.
 fn smoke_memory_new_mapping_byte_limits() -> TestResult {

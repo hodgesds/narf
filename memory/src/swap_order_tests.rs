@@ -28,6 +28,7 @@ mod spaces {
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
+    use crate::address_space::move_shared::{move_page, Effort, To};
     use crate::address_space::{AddressSpace, Region, RegionPerms, RemoteAccess, RemoteBuf};
     use crate::mmu_notifier::{
         MmuInterval, MmuIntervalNotifier, MmuIntervalNotifierOps, MmuNotifierRange,
@@ -438,15 +439,9 @@ mod spaces {
         {
             hook_fail("materialize mapped a frame a swap batch still held");
         }
-        // SAFETY: the fixture's live root; the refusal must come first, so
-        // the destination is never installed.
-        if unsafe {
-            race.space
-                .repoint_shared_page(va(race.base, 1), race.frames[1], race.frames[0])
-        }
-        .is_ok()
-        {
-            hook_fail("a migration repointed a page a swap batch held");
+        let seen = Some((&*race.space, va(race.base, 1)));
+        if move_page(race.frames[1], To::Node(node), seen, Effort::FAULT).is_ok() {
+            hook_fail("a page that a swap batch held moved for all who have it");
         }
     }
 

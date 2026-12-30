@@ -255,7 +255,7 @@ impl AddressSpace {
             return false;
         }
         let mut g = self.regions.lock();
-        if g.swap_pages.contains_key(&va) || g.cow_pages.contains_key(&va) {
+        if g.swap_pages.contains_key(&va) || g.cow_pages.contains_key(&va) || g.moving_at(va) {
             return false;
         }
         let Some(r) = g.containing(va) else {
@@ -301,7 +301,7 @@ impl AddressSpace {
     /// contents can no longer change.
     pub(crate) unsafe fn ksm_replace(&self, va: u64, old: PhysAddr, kpage: PhysAddr) -> bool {
         let mut g = self.regions.lock();
-        if g.swap_pages.contains_key(&va) || g.cow_pages.contains_key(&va) {
+        if g.swap_pages.contains_key(&va) || g.cow_pages.contains_key(&va) || g.moving_at(va) {
             return false;
         }
         let Some(r) = g.containing(va) else {

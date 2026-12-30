@@ -2704,16 +2704,53 @@ impl PutBack {
     }
 }
 
-/// Swap out the page in frame `phys`, which each of `owners` (an address space
-/// and its translation tag, used on x86_64) maps, to one slot that all their swap entries name
-/// (Linux `try_to_unmap` over every mapping of the folio, with a
-/// `swap_duplicate` for each).
+/// One of those that share a page which [`swap_out_shared_owned`] swaps out.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct SharedVictim {
+    pub(crate) page: SwapVictim,
+    /// The translation tag of the address space, used on x86_64.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) tag: u16,
+    /// Whether the page has a leaf there. After a fork it has none before the child's
+    /// first access, and behind `PROT_NONE` it never has one.
+    pub(crate) mapped: bool,
+}
+
+/// `try_to_unmap_flush`: every CPU has forgotten those pages of `owners` that had a leaf, once
+/// this returns.
+pub(crate) fn forget_everywhere(owners: &[SharedVictim]) {
+    let mapped = || owners.iter().filter(|owner| owner.mapped);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::tlb_shootdown::{shootdown, ShootdownRequest};
+        /// With more address spaces than this one flush of everything is cheaper.
+        const FLUSH_EACH: usize = 8;
+
+        if mapped().count() <= FLUSH_EACH {
+            for owner in mapped() {
+                shootdown(ShootdownRequest::for_tag(owner.tag));
+            }
+        } else {
+            shootdown(ShootdownRequest::full());
+        }
+    }
+    // By address, as in `swap_out_batch_owned`.
+    #[cfg(target_arch = "aarch64")]
+    crate::paging::forget_unmapped(mapped().map(|owner| owner.page.virt));
+}
+
+/// Swap out the page in frame `phys`, which each of `owners` has, to one slot
+/// that all their swap entries name (Linux `try_to_unmap` over every mapping of
+/// the folio, with a `swap_duplicate` for each).
+///
+/// An owner without a leaf stays without one, and keeps the entry elsewhere. No CPU has a
+/// translation of it.
 ///
 /// The order is that of [`swap_out_batch_owned`]: every leaf becomes the swap
 /// entry, every translation is retired, and only then is the frame read for the
 /// backend. `ready` is asked after the write, before any owner lets go: if it
 /// says no, all leaves come back and nothing was swapped out, as after a failed
-/// write. Then `publish(index)` has one owner after the other let go of the
+/// write. Then `publish(index, entry)` has one owner after the other let go of the
 /// frame, or keep it, and one that keeps it gets its leaf back and names the
 /// slot no more. Only after the last one are the references of those that let
 /// go dropped. Returns how many did.
@@ -2725,13 +2762,28 @@ impl PutBack {
 /// changing its leaf, and one reference to `phys`, which `publish` hands over
 /// if it returns true.
 pub(crate) unsafe fn swap_out_shared_owned(
-    owners: &[(SwapVictim, u16)],
+    owners: &[SharedVictim],
     phys: PhysAddr,
     ready: impl FnOnce() -> bool,
-    mut publish: impl FnMut(usize) -> bool,
+    mut publish: impl FnMut(usize, SwapPte) -> bool,
 ) -> Result<usize, SwapError> {
+    /// Entries that are counted under one hold of the lock of all areas, which keeps
+    /// interrupts off.
+    const PART: usize = 512;
+
     if owners.is_empty() {
         return Ok(0);
+    }
+    // What is needed after the unmap is allocated here, as in `swap_out_batch_owned`.
+    // A program decides how many owners there are, so that can fail.
+    let mut entries: Vec<SwapPte> = Vec::new();
+    let mut scratch: Vec<SwapSlot> = Vec::new();
+    let mut commits: Vec<SwapOutCommit> = Vec::new();
+    if entries.try_reserve_exact(owners.len()).is_err()
+        || scratch.try_reserve_exact(owners.len().min(PART)).is_err()
+        || commits.try_reserve_exact(owners.len()).is_err()
+    {
+        return Err(SwapError::MapFailed);
     }
     flush_swap_discards();
     // One page of swap, however many entries name it. If the swap cache has the page, it is
@@ -2754,13 +2806,16 @@ pub(crate) unsafe fn swap_out_shared_owned(
     };
     let swap_type = entry.swap_type;
     let slot = [SwapSlot(entry.offset)];
-    // What is needed after the unmap is allocated here, as in `swap_out_batch_owned`.
-    let mut put_back = PutBack::new(alloc_crate::vec![entry; owners.len()], Put::Mapped);
+    entries.resize(owners.len(), entry);
+    scratch.resize(owners.len().min(PART), SwapSlot::NONE);
     // The slot came with the reference of the first owner.
     if backend.is_some() {
-        if let Err(error) = swap_duplicate_batch(&put_back.entries[1..]) {
-            release_slots(swap_type, &slot);
-            return Err(error);
+        for part in entries[1..].chunks(PART) {
+            if let Err(error) = swap_duplicate_batch(part) {
+                // Whatever references it has by now.
+                release_slots(swap_type, &slot);
+                return Err(error);
+            }
         }
     }
     // Nobody lets go of the page, so no entry is to name the slot.
@@ -2772,7 +2827,11 @@ pub(crate) unsafe fn swap_out_shared_owned(
             // Frees the slot whatever its references are.
             release_slots(swap_type, &slot);
         }
-        None => put_back.all(),
+        None => {
+            for part in entries.chunks_mut(PART) {
+                retire_slots(part, &mut scratch, Put::Mapped);
+            }
+        }
     };
     let merged = crate::ksm::is_merged(phys);
     if merged {
@@ -2783,31 +2842,29 @@ pub(crate) unsafe fn swap_out_shared_owned(
             return Err(SwapError::MapFailed);
         }
     }
-    let mut commits: Vec<SwapOutCommit> = owners
-        .iter()
-        .map(|(victim, _)| SwapOutCommit {
-            virt: victim.virt,
-            expected_phys: phys,
-            raw: entry.encode(),
-            previous: 0,
-        })
-        .collect();
+    commits.extend(owners.iter().map(|owner| SwapOutCommit {
+        virt: owner.page.virt,
+        expected_phys: phys,
+        raw: entry.encode(),
+        previous: 0,
+    }));
 
     let mut unmapped = 0;
-    for ((victim, _), commit) in owners.iter().zip(commits.iter_mut()) {
+    for (owner, commit) in owners.iter().zip(commits.iter_mut()) {
         let commit = core::slice::from_mut(commit);
         // SAFETY: the caller's live root and the leaf that its record holds.
-        if unsafe { commit_swap_out_batch(victim.pml4_phys, commit) }.is_err() {
+        if owner.mapped && unsafe { commit_swap_out_batch(owner.page.pml4_phys, commit) }.is_err() {
             break;
         }
         unmapped += 1;
     }
     let restore = |range: core::ops::Range<usize>| {
-        for ((victim, _), commit) in owners[range.clone()].iter().zip(&commits[range]) {
+        let owners = owners[range.clone()].iter().zip(&commits[range]);
+        for (owner, commit) in owners.filter(|(owner, _)| owner.mapped) {
             let commit = core::slice::from_ref(commit);
             // SAFETY: committed under this root above, and its owner still
             // holds the record.
-            unsafe { restore_swap_out_leaves(victim.pml4_phys, commit, &[true]) };
+            unsafe { restore_swap_out_leaves(owner.page.pml4_phys, commit, &[true]) };
         }
     };
     if unmapped != owners.len() {
@@ -2815,23 +2872,7 @@ pub(crate) unsafe fn swap_out_shared_owned(
         give_back(false);
         return Err(SwapError::MapFailed);
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        use crate::tlb_shootdown::{shootdown, ShootdownRequest};
-        /// With more address spaces than this one flush of everything is cheaper.
-        const FLUSH_EACH: usize = 8;
-
-        if owners.len() <= FLUSH_EACH {
-            for (_, tag) in owners {
-                shootdown(ShootdownRequest::for_tag(*tag));
-            }
-        } else {
-            shootdown(ShootdownRequest::full());
-        }
-    }
-    // By address, as in `swap_out_batch_owned`.
-    #[cfg(target_arch = "aarch64")]
-    crate::paging::forget_unmapped(owners.iter().map(|(victim, _)| victim.virt));
+    forget_everywhere(owners);
 
     #[cfg(feature = "kernel-test")]
     run_after_swap_commit();
@@ -2861,7 +2902,7 @@ pub(crate) unsafe fn swap_out_shared_owned(
     }
     let mut gone = 0;
     for index in 0..owners.len() {
-        if publish(index) {
+        if publish(index, entry) {
             gone += 1;
         } else {
             restore(index..index + 1);

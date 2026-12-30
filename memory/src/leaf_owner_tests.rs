@@ -596,6 +596,7 @@ kernel_test_in!("memory/leaf_owner", smoke_leaf_owner_relocated_frame);
 /// second CPU nor luck.
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
 mod invalidation {
+    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     use narf_lib::sync::IrqSafeSpinLock;
@@ -836,26 +837,29 @@ mod invalidation {
 
     /// A page that fork shares and that goes to another frame: no CPU reads the old
     /// one through it once the region lock is free.
-    fn smoke_leaf_owner_repointed_page_invalidated_under_lock() -> TestResult {
+    fn smoke_leaf_owner_moved_page_invalidated_under_lock() -> TestResult {
         const BASE: u64 = 0x0000_4083_7000_0000;
         run(|| {
-            let (parent, _child) = family(BASE, 1, rw())?;
+            let (parent, child) = family(BASE, 1, rw())?;
+            // The child has the page without a leaf.
+            let (parent, child) = (Arc::new(parent), Arc::new(child));
+            AddressSpace::join_fork_family(&parent, &child);
             let at = VirtAddr::new(BASE);
             let old = backing(&parent, at);
-            // Its contents are those of the page, the first of a family.
-            let new = frames(1)?[0];
+            let node = crate::frame::node_for_phys(old.raw());
             let result = gone_by_unlock(&parent, at, || {
-                // SAFETY: the test's own live root; `new` is a fresh frame with
-                // the contents of `old`.
-                unsafe { parent.repoint_shared_page(at, old, new) }.map_err(|()| "repoint failed")
+                crate::migrate::migrate_shared_private_page(&parent, at, old, node)
+                    .map(|_| ())
+                    .map_err(|_| "the page did not move")
             });
-            // The frame that the parent does not have is the test's to give back.
-            let moved = backing(&parent, at) == new;
-            free(&[if moved { old } else { new }]);
             result
                 .and_then(|()| {
+                    let new = backing(&parent, at);
+                    if new == old || backing(&child, at) != new {
+                        return Err("the page did not go to a new frame for both");
+                    }
                     if leaves(&parent, BASE, 1)? != 1 || leaf(&parent, at) != Some(new) {
-                        return Err("the page did not go to its new frame");
+                        return Err("the parent has no leaf for the new frame");
                     }
                     Ok(())
                 })
@@ -864,7 +868,7 @@ mod invalidation {
     }
     kernel_test_in!(
         "memory/leaf_owner",
-        smoke_leaf_owner_repointed_page_invalidated_under_lock
+        smoke_leaf_owner_moved_page_invalidated_under_lock
     );
 
     /// No CPU writes through a leaf that is read-only once the region lock is free:

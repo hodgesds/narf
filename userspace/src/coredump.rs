@@ -879,7 +879,7 @@ fn dump_len(space: &AddressSpace, r: &narf_memory::address_space::Region, filter
             || file && wanted(filter::MAPPED_PRIVATE)
     };
     if whole {
-        // Dump up to the highest backed page, bounded by r.len.
+        // Dump up to the highest page in memory or in swap, bounded by r.len.
         // Trimming unmaterialized tails avoids writing tens of megabytes of zeroes
         // for sparse thread arenas (e.g. 64 MB thread arenas with only a few pages resident)
         // and keeps the crash dump from exhausting RLIMIT_CORE before thread stacks are written.
@@ -890,7 +890,8 @@ fn dump_len(space: &AddressSpace, r: &narf_memory::address_space::Region, filter
             .map_or(0, |(idx, _)| {
                 ((idx as u64) + 1).saturating_mul(4096).min(r.len)
             })
-            .max(crate::mapped_file::dumped_shmem_len(space, r));
+            .max(crate::mapped_file::dumped_shmem_len(space, r))
+            .max(space.swapped_extent(r.base, r.len));
     }
     // "If this is the beginning of an executable file mapping, dump the first
     // page to aid in determining what was mapped here": it holds the build id.
