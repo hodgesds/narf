@@ -5403,7 +5403,10 @@ fn handle_closefb(
     let freed = mode_state
         .lock()
         .closefb(fb_id, open_id)
-        .map_err(|_| FsError::NotFound)?;
+        .map_err(|error| match error {
+            crate::drm::card::CardError::OutOfMemory => FsError::OutOfMemory,
+            _ => FsError::NotFound,
+        })?;
     if let Some((phys, order)) = freed {
         free_backing_pages(phys, order);
     }

@@ -465,12 +465,22 @@ impl Drop for DriCardState {
         // What this open has, a few at a time: it may be a lot, and the card is
         // locked meanwhile.
         #[cfg(feature = "amdgpu")]
-        let mut shown = alloc::vec::Vec::new();
+        // Navi22 and Navi48 use the same bounded display numbering.
+        // Phoenix has just display zero. Keep only the displays to unlight.
+        let mut shown = [false; crate::amdgpu_navi48_kms::MAX_OUTPUTS];
         if let Some(mode) = crate::drm_registry::mode_state(self.index) {
             const STEP: usize = 64;
             #[cfg(feature = "amdgpu")]
             {
-                shown = mode.lock().crtcs_showing_owner(self.open_id);
+                let card = mode.lock();
+                if card.driver_name == "amdgpu" {
+                    for display in card
+                        .showing_owner(self.open_id)
+                        .filter_map(crate::amdgpu_native_kms::crtc_display)
+                    {
+                        shown[usize::from(display)] = true;
+                    }
+                }
             }
             // drm_fb_release: every framebuffer on its fb list, each
             // removed as RMFB removes it (atomic_remove_fb: the CRTC
@@ -510,9 +520,9 @@ impl Drop for DriCardState {
                 // card0 open; unlighting display causes the monitor to lose HDMI clock
                 // and flash black before the user compositor takes over.
                 if live_opens <= 1 {
-                    for crtc in shown {
-                        if let Some(display) = crate::amdgpu_native_kms::crtc_display(crtc) {
-                            crate::amdgpu_native_kms::request_display_active(display, false);
+                    for (display, lit) in shown.into_iter().enumerate() {
+                        if lit {
+                            crate::amdgpu_native_kms::request_display_active(display as u8, false);
                         }
                     }
                 }

@@ -87,6 +87,8 @@ preallocated storage. At commit it rechecks DRM master and walks the same
 owned request against current plane state without allocating. A changed
 target or an ID reused for a different buffer returns EBUSY before the
 commit changes state or publishes events.
+Native AMD ADDFB2 checks the primary and overlay format lists in place.
+CLOSEFB can return ENOMEM before releasing a displayed framebuffer's owner.
 Connector publication rechecks inventory bounds after unlocked allocation.
 
 `GemPlacement::gpu_run(offset)` supplies a device address and a contiguous

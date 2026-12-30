@@ -3048,20 +3048,6 @@ impl Card {
             && matches!(format, 0x3432_5258 | 0x3432_5241 | 0x3631_4752)
     }
 
-    /// Every format any plane takes, primaries then overlays not already
-    /// listed (drm_any_plane_has_format, for the amdgpu framebuffer
-    /// checks).
-    #[cfg(feature = "amdgpu")]
-    fn all_plane_formats(&self) -> Vec<u32> {
-        let mut out: Vec<u32> = self.plane_formats.unwrap_or(&[]).to_vec();
-        for &format in self.overlay_formats.unwrap_or(&[]) {
-            if !out.contains(&format) {
-                out.push(format);
-            }
-        }
-        out
-    }
-
     /// ADDFB2 with the whole `drm_mode_fb_cmd2`: handles, pitches, offsets
     /// and modifiers. The native amdgpu card (`gfx12_modifiers`) runs
     /// drm_internal_framebuffer_create's and amdgpu's checks
@@ -3234,7 +3220,14 @@ impl Card {
         // Phoenix's inherited pitch/extent are checked at plane admission,
         // before any scanout pin or hardware write, not at ADDFB2.
         let dcc = object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_GFX12_DCC) != 0;
-        let formats = self.all_plane_formats();
+        // check_amdgpu_fb only asks whether the requested fourcc is
+        // advertised. Borrow a matching primary list or let it check the
+        // overlays. Building the union here can grow a Vec under mode.lock().
+        let formats = self
+            .plane_formats
+            .filter(|primary| primary.contains(&cmd.pixel_format))
+            .or(self.overlay_formats)
+            .unwrap_or(&[]);
         // The linear-primary card is GFX10.3 (Navi22): its BOs carry the
         // GFX9+ tiling-flag layout, not GFX12's.
         let layout = if linear {
@@ -3249,7 +3242,7 @@ impl Card {
         let modifier = m::check_amdgpu_fb(
             cmd,
             &info,
-            &formats,
+            formats,
             object.tiling_flags(),
             dcc,
             object.byte_len,
@@ -3259,7 +3252,7 @@ impl Card {
         // The linear-primary card is GFX10.3 (Navi22): only LINEAR without
         // DCC reaches it — its primary takes 8888, its overlays the wider
         // list (already enforced by `check_amdgpu_fb` above).
-        if linear && (modifier != 0 || dcc || !self.takes_format(cmd.pixel_format)) {
+        if linear && (modifier != 0 || dcc) {
             return Err(CardError::UnknownFormat);
         }
         let format = PixelFormat::from_fourcc(cmd.pixel_format).ok_or(CardError::UnknownFormat)?;
@@ -3537,15 +3530,19 @@ impl Card {
 
     /// CRTCs whose primary is a framebuffer open `owner` made.
     pub fn crtcs_showing_owner(&self, owner: u64) -> Vec<u32> {
+        self.showing_owner(owner).collect()
+    }
+
+    /// File teardown snapshots native displays without allocating under the card lock.
+    pub(crate) fn showing_owner(&self, owner: u64) -> impl Iterator<Item = u32> + '_ {
         self.crtcs
             .iter()
-            .filter(|c| {
+            .filter(move |c| {
                 c.primary_fb
                     .and_then(|id| self.framebuffer(id).ok())
                     .is_some_and(|fb| fb.owner() == Some(owner))
             })
             .map(|c| c.id)
-            .collect()
     }
     /// drm_fb_release for open `owner`: remove every framebuffer on its fb
     /// list, made from one of its GEM handles or through the generic ADDFB
@@ -3662,6 +3659,13 @@ impl Card {
         if !self.fb_shown(fb_id) {
             return self.rmfb(fb_id);
         }
+        if fb.bo.is_none() && fb.creator.is_none() {
+            return Ok(None);
+        }
+        // A failed CLOSEFB must leave ownership intact so the fd can retry.
+        self.closed_fbs
+            .try_reserve(1)
+            .map_err(|_| CardError::OutOfMemory)?;
         if let Some(fb) = self.framebuffers.get_mut(fb_id) {
             match fb.bo.as_mut() {
                 Some(bo) => bo.owner = CLOSED_FB_OWNER,

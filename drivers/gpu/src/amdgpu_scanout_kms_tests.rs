@@ -302,6 +302,17 @@ fn kms_linear_card_with_overlays_takes_gem_nv12() -> TestResult {
         ..Default::default()
     };
     let before = f.mode.lock().framebuffers.len();
+    {
+        let mut card = f.mode.lock();
+        let overlays = card.overlay_formats.take();
+        let result = card.addfb2_bo(&cmd, object.clone(), MASTER);
+        card.overlay_formats = overlays;
+        if result != Err(crate::drm::card::CardError::UnknownFormat)
+            || card.framebuffers.len() != before
+        {
+            return TestResult::Fail("NV12 accepted without a plane advertising it");
+        }
+    }
     let Ok(fb) = f.mode.lock().addfb2_bo(&cmd, object.clone(), MASTER) else {
         return TestResult::Fail("linear card with overlays refused GEM NV12");
     };
