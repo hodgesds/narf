@@ -58,16 +58,29 @@ pub(crate) fn configure(device: &BusDevice) -> Result<(), IoError> {
     }
 }
 
-pub(crate) fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
-    // Never hold the context lock across page-table allocation/invalidation.
+/// Only before controller publication and before any engine is started.
+pub(crate) fn discard_probe(device: &BusDevice) {
+    let failed = {
+        let mut slot = DEVICE.lock();
+        slot.take_if(|(addr, _)| *addr == device.addr)
+    };
+    drop(failed);
+}
+
+fn requester() -> Result<DmaDevice, IoError> {
     let dma = DEVICE.lock().as_ref().map(|(_, dma)| dma.clone());
-    match dma {
-        Some(dma) => dma.alloc_coherent(len, domain),
-        None => narf_io::DmaDevice::coherent().alloc_coherent(len, domain),
+    // Only register models with no PCI function use unscoped memory.
+    #[cfg(feature = "kernel-test")]
+    if dma.is_none() {
+        return Ok(DmaDevice::coherent());
     }
+    dma.ok_or(IoError::DomainMismatch)
+}
+
+pub(crate) fn alloc_coherent(len: usize, domain: DomainId) -> Result<DmaBuffer, IoError> {
+    requester()?.alloc_coherent(len, domain)
 }
 
 pub(crate) fn map_sg(pages: &mut narf_io::sg::PageList) -> Result<(), IoError> {
-    let dma = DEVICE.lock().as_ref().map(|(_, dma)| dma.clone());
-    dma.unwrap_or_else(DmaDevice::coherent).map_sg(pages)
+    requester()?.map_sg(pages)
 }
