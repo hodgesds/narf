@@ -5596,7 +5596,10 @@ fn register_pci_radios(
         );
         let m = caps.mac_addr;
         #[cfg(feature = "builtin")]
-        let name = super::iface::register_pci(shared.clone(), mac, m, slot);
+        let name = {
+            let (dev, tx_cons) = super::iface::new_pci(shared.clone(), mac, m, slot);
+            super::iface::register_pci(dev, tx_cons)
+        };
         #[cfg(feature = "module")]
         let name = super::iface_module::register_pci_module(shared.clone(), mac, m, slot);
         log(format_args!(

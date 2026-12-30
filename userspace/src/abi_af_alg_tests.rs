@@ -686,7 +686,7 @@ fn smoke_af_alg_hash_of_a_file() -> TestResult {
         };
         let fd = bound("hash", "sha256")?;
         let op = accept(fd)?;
-        let file = call_open(b"/hashed/f\0".as_ptr() as u64, crate::fd::O_RDWR.into())
+        let file = call_open(c"/hashed/f".as_ptr() as u64, crate::fd::O_RDWR.into())
             .filter(|&file| file >= 0)
             .ok_or("open failed")? as u64;
         let len = data.len() as u64;

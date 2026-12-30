@@ -8762,40 +8762,28 @@ fn smoke_net_loopback_dst_survives_fib_reset() -> TestResult {
 }
 kernel_test_in!("net", smoke_net_loopback_dst_survives_fib_reset);
 
-/// The loopback reentrancy guard must be RELEASED after each transmit, and
-/// must be per-CPU rather than global.
-///
-/// A guard that is claimed and never released leaves that CPU silently
-/// dropping every later loopback frame — the failure mode the "read the CPU
-/// index once" rule in `lo_send_fn` exists to prevent, since a task that
-/// migrates mid-delivery would otherwise clear a different CPU's flag and
-/// strand the one it set. Consecutive sends on the same CPU are what catch
-/// it: the second only runs if the first released. A nested one does not run,
-/// and its sender is not told (`loopback_xmit`).
-fn smoke_net_loopback_guard_is_released_between_sends() -> TestResult {
-    let mut outer = 0;
-    let mut nested = 0;
-    for _ in 0..4 {
-        crate::iface::loopback_guarded(|| {
-            outer += 1;
-            crate::iface::loopback_guarded(|| nested += 1);
-        });
-    }
-    if outer != 4 {
-        return TestResult::Fail("the reentrancy guard was not released");
-    }
-    if nested != 0 {
-        return TestResult::Fail("a delivery ran inside another one on the same CPU");
-    }
+/// `loopback_xmit`: what is sent on `lo` while this CPU receives a frame waits
+/// until that is done, and none of it is lost. The sender is not told either way.
+fn smoke_net_loopback_send_waits_for_the_round() -> TestResult {
     ensure_test_loopback();
-    // A minimal well-formed-enough Ethernet frame. rx_handler is free to
-    // ignore it.
-    if crate::iface::send_on("lo", &[0u8; 64]).is_err() {
+    // Too short for any protocol: it is counted and goes nowhere.
+    let send = || crate::iface::send_on("lo", &[0u8; 64]).is_ok();
+    let received = || crate::iface::lookup("lo").map_or(0, |lo| lo.stats.rx_packets);
+    let before = received();
+    let mut sent = send();
+    crate::softnet::poll_devices(|| {
+        sent &= send() && send();
+        true
+    });
+    if !sent {
         return TestResult::Fail("a loopback send reported an error");
+    }
+    if received() - before < 3 {
+        return TestResult::Fail("a frame that was sent on lo within a round was lost");
     }
     TestResult::Pass
 }
-kernel_test_in!("net", smoke_net_loopback_guard_is_released_between_sends);
+kernel_test_in!("net", smoke_net_loopback_send_waits_for_the_round);
 
 // ══════════════════════════════════════════════════════════════════════════
 // Configuring a gateway must install a default ROUTE, not just set a field.

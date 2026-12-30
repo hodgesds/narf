@@ -11,9 +11,10 @@
 //! offset of what the socket sends, and lets nothing in whose checksum is wrong. With the
 //! second a message begins with its own IPv6 header and is sent as it is.
 
-use narf_net::ipv6::raw::{send_whole, SendError};
+use narf_net::ipv6::raw::{send_whole, SendError, Whole};
 use narf_net::ipv6::route::Flow6;
 use narf_net::pkt_ipv6::pseudo_checksum;
+use narf_net::sock_tstamp::TxReq;
 
 use super::send_ctl::Ipc6;
 use super::sockopt::ifindex_name;
@@ -134,6 +135,10 @@ impl SocketFile {
         ipc: &Ipc6,
     ) -> SocketOpResult {
         let ns = self.net_ns_id();
+        let edt_ns = match self.take_send_txtime_edt() {
+            Ok(edt_ns) => edt_ns,
+            Err(error) => return SocketOpResult::Err(error),
+        };
         let mut options = self.options.lock().clone();
         ipc.apply(&mut options);
         let to = match dest.0 == [0; 16] {
@@ -152,7 +157,25 @@ impl SocketFile {
             proto: self.protocol as u8,
             ..Default::default()
         };
-        match send_whole(ns, packet, &to, out.as_deref(), &flow) {
+        let sockc = self.send_sockc();
+        let tstamp = TxReq::ip_append(&self.tstamp, &sockc);
+        let whole = Whole {
+            loops: options.ext.ipv6_mc_loop,
+            info: narf_net::iface::TxSkbInfo {
+                priority: self.send_priority(),
+                edt_ns,
+                ..Default::default()
+            },
+            tstamp: tstamp.clone(),
+        };
+        let recverr = options.ipv6_recverr;
+        let sent = send_whole(ns, packet, &to, out.as_deref(), &flow, whole);
+        // No key for what has no route, or a wrong length.
+        use SendError::{NoRoute, TooLong, TooShort};
+        if let (Err(NoRoute(_) | TooLong(_) | TooShort), Some(req)) = (&sent, tstamp) {
+            req.abort(&sockc);
+        }
+        match sent {
             Ok(()) => {
                 if ipc.way.confirm {
                     let _ = self.confirm6(ipc.way, &to, oif, &flow);
@@ -166,6 +189,8 @@ impl SocketFile {
                 SocketOpResult::Err(SockError::from_stack(errno))
             }
             Err(SendError::NotPermitted) => SocketOpResult::Err(SockError::PermDenied),
+            Err(SendError::NoRoom) if recverr => SocketOpResult::Err(SockError::NoBufs),
+            Err(SendError::NoRoom) => SocketOpResult::Ok(packet.len() as u64),
         }
     }
 }
