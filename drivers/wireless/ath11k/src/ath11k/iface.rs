@@ -5019,7 +5019,7 @@ fn register_pci_netdev(
 /// multi-vdev/multi-pdev work).
 pub fn register_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     shared: Arc<Shared<Io, Irq, Q>>,
-    mac: RtMac<Io, Irq, Q>,
+    mac: alloc::boxed::Box<RtMac<Io, Irq, Q>>,
     mac_addr: [u8; 6],
     vdev_id: u32,
 ) -> &'static str {
@@ -5028,7 +5028,7 @@ pub fn register_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
     let (dev, tx_cons) = Ath11kNetdev::new_arc_on_vdev_with_lifecycle(
         name,
         shared,
-        mac,
+        *mac,
         mac_addr,
         netdev_sinks(),
         vdev_id,
@@ -5084,7 +5084,7 @@ pub fn register_ahb<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
 /// lifecycle hooks while selecting vdevs one and two.
 pub fn register_pci(
     shared: Arc<Shared<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>>,
-    mac: RtMac<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>,
+    mac: alloc::boxed::Box<RtMac<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw>>,
     mac_addr: [u8; 6],
     vdev_id: u32,
 ) -> &'static str {
@@ -5096,17 +5096,16 @@ pub fn register_pci(
         finish_delete: pci_finish_virtual_delete,
         recover: pci_radio_recover,
     };
-    let (dev, tx_cons) = Ath11kNetdev::new_on_vdev_with_lifecycle(
+    let (dev, tx_cons) = Ath11kNetdev::new_arc_on_vdev_with_lifecycle(
         name,
         shared,
-        mac,
+        *mac,
         mac_addr,
         netdev_sinks(),
         vdev_id,
         2,
         Some(lifecycle),
     );
-    let dev = TcbArc::new(dev);
     let _ = register_pci_netdev(dev.clone(), tx_cons, true);
     // Bring-up aid: `ath11k.scan=1` / `ath11k.ssid=…` (autoconnect.rs).
     match super::autoconnect::parse(narf_boot::cmdline()) {

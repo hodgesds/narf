@@ -1958,7 +1958,7 @@ fn encode_register_wiphy(ifindex: u32, mac_addr: [u8; 6], m: &PciMac) -> Vec<u8>
 /// autoconnect. Returns the name used in logs.
 pub fn register_pci_module(
     shared: Arc<PciShared>,
-    mac: PciMac,
+    mac: alloc::boxed::Box<PciMac>,
     mac_addr: [u8; 6],
     vdev_id: u32,
 ) -> String {
@@ -2008,7 +2008,7 @@ pub fn register_pci_module(
         ifindex,
         session,
         shared,
-        mac: Mutex::new(mac),
+        mac: Mutex::new(*mac),
         bssid: AtomicU64::new(0),
         frequency: AtomicU32::new(0),
         up: AtomicBool::new(false),

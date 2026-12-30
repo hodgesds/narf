@@ -1998,6 +1998,21 @@ impl<P: WmiPort, D: DataPort> core::fmt::Debug for Mac<P, D> {
 }
 
 impl<P: WmiPort, D: DataPort> Mac<P, D> {
+    /// [`Self::new`] in its heap allocation: a `Mac` by value is
+    /// several KiB of stack in every frame that merely carries it
+    /// to registration (the frame gate's worst path ran through
+    /// two such frames).
+    #[inline(never)]
+    pub fn new_boxed(
+        wmi: P,
+        dp: D,
+        caps: DeviceCaps,
+        cfg: MacConfig,
+        initial_reg: Option<&RegInfo>,
+    ) -> Box<Self> {
+        Box::new(Self::new(wmi, dp, caps, cfg, initial_reg))
+    }
+
     /// `ath11k_mac_register`: build the wiphy from the firmware
     /// capabilities and apply the default regdomain built from the
     /// REG_CHAN_LIST_CC event the core received during start-up

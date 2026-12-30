@@ -8953,6 +8953,22 @@ impl AddressSpace {
         let _underway = ExitUnderway::begin();
         let pages = self.unmap_all_regions();
         #[cfg(target_arch = "x86_64")]
+        self.free_empty_tables();
+        // Passive holders keep this struct; what its mappings held must not
+        // stay with it. A region that is still here keeps its owner until Drop.
+        let empty = self.regions.lock().iter().next().is_none();
+        if empty && self.huge_regions.lock().is_empty() {
+            self.release_owners();
+        }
+        pages
+    }
+
+    /// Linux `free_pgtables` for [`Self::exit_mmap`], out of line:
+    /// its closures' state is KiB of a frame on the frame gate's
+    /// worst path, and it runs after the unmaps, not under them.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn free_empty_tables(&self) {
         if self.regions.lock().iter().next().is_none() && self.huge_regions.lock().is_empty() {
             // Linux free_pgtables: the empty tables the unmaps left (every
             // PDPT, and anything a partial path kept) go too. Quarantined
@@ -8984,13 +9000,6 @@ impl AddressSpace {
                 );
             }
         }
-        // Passive holders keep this struct; what its mappings held must not
-        // stay with it. A region that is still here keeps its owner until Drop.
-        let empty = self.regions.lock().iter().next().is_none();
-        if empty && self.huge_regions.lock().is_empty() {
-            self.release_owners();
-        }
-        pages
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

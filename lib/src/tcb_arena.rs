@@ -298,22 +298,24 @@ fn alloc(layout: Layout) -> (*mut u8, bool) {
     if layout.size() == 0 {
         return (NonNull::dangling().as_ptr(), false);
     }
-    let hook = ALLOC_HOOK.load(Ordering::Acquire);
-    if hook != 0 {
-        // SAFETY: installed by `install_tcb_arena` as a
-        // `TcbAllocFn`; layout contract forwarded.
-        let alloc_fn: TcbAllocFn = unsafe { core::mem::transmute(hook) };
-        // SAFETY: as above.
-        let ptr = unsafe { alloc_fn(layout) };
-        return (ptr, !ptr.is_null());
-    }
-    let ptr = early_alloc(layout);
-    if ptr.is_null() && ALLOC_HOOK.load(Ordering::Acquire) != 0 {
+    loop {
+        let hook = ALLOC_HOOK.load(Ordering::Acquire);
+        if hook != 0 {
+            // SAFETY: installed by `install_tcb_arena` as a
+            // `TcbAllocFn`; layout contract forwarded.
+            let alloc_fn: TcbAllocFn = unsafe { core::mem::transmute(hook) };
+            // SAFETY: as above.
+            let ptr = unsafe { alloc_fn(layout) };
+            return (ptr, !ptr.is_null());
+        }
+        let ptr = early_alloc(layout);
+        if !ptr.is_null() || ALLOC_HOOK.load(Ordering::Acquire) == 0 {
+            return (ptr, !ptr.is_null());
+        }
         // Lost the install race in `early_alloc`; serve from
-        // the provider instead of failing the allocation.
-        return alloc(layout);
+        // the provider instead of failing the allocation. The
+        // hook is installed now, so the next turn returns.
     }
-    (ptr, !ptr.is_null())
 }
 
 /// Free a pointer from [`alloc`] with its layout and arena

@@ -1738,11 +1738,18 @@ fn register_inner(
     // De-dup: a same-named iface is replaced, keeping its ifindex and the
     // configuration userspace gave it (admin state, addresses). A name
     // retired for rebind restores its retired entry the same way.
-    let old = v.iter().find(|i| i.name == name).cloned().or_else(|| {
-        let mut retired = RETIRED.lock();
-        let at = retired.iter().position(|entry| entry.name == name)?;
-        Some(retired.remove(at))
-    });
+    // Boxed: an entry by value is KiB of this frame, which is
+    // on the frame gate's worst path.
+    let old = v
+        .iter()
+        .find(|i| i.name == name)
+        .cloned()
+        .or_else(|| {
+            let mut retired = RETIRED.lock();
+            let at = retired.iter().position(|entry| entry.name == name)?;
+            Some(retired.remove(at))
+        })
+        .map(Box::new);
     let retired_native = old.as_ref().map(|entry| entry.native_lifetime.retire());
     let (ifindex, uid) = match old.as_ref() {
         Some(old) => (old.ifindex, old.uid),

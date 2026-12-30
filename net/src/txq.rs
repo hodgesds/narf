@@ -90,6 +90,7 @@
 //! [`TxQueue::is_stopped`] (`netif_tx_queue_stopped`). The qdisc bulks
 //! frames up to what BQL allows (`qdisc_avail_bulklimit`).
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbWeak;
@@ -1467,8 +1468,10 @@ impl TxQueue {
                 Some(s)
             }
             _ => {
-                looked_up = crate::iface::lookup_in(dev.net_ns_id, &dev.name);
-                looked_up.as_ref()
+                // Boxed: a snapshot by value is KiB of this
+                // frame, on the frame gate's worst path.
+                looked_up = crate::iface::lookup_in(dev.net_ns_id, &dev.name).map(Box::new);
+                looked_up.as_deref()
             }
         };
         let driver = snap.and_then(|s| s.tx_backpressure().cloned());
