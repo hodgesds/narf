@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Swap-out of the pages that several mappings share, after a fork or because KSM merged
-//! them.
+//! them, and of those that a mapping has without a leaf, as behind `PROT_NONE`.
 //!
 //! Such a page is free only once none of them has it, so it goes for all of
 //! them in one step or for none: the reverse map names those that have a leaf,
@@ -11,8 +11,13 @@
 //! page is marked `Evicting` as in `AddressSpace::swap_out_private_batch`, and
 //! [`crate::swap`] puts one swap entry, with a reference for each holder, into
 //! all their leaves (Linux `shrink_folio_list`: `folio_check_references` and
-//! `try_to_unmap`, each over every mapping, then `pageout`). A page that one of
+//! `try_to_unmap`, each over every mapping, then `pageout`). A holder without a leaf keeps
+//! the entry where it has the frame ([`super::swap_leafless`]), so nobody gets a page table
+//! for this, and how many holders there are does not matter for that. A page that one of
 //! them has locked, pinned or just used stays for all.
+//!
+//! A page that all of them gave up with `MADV_FREE` goes the same way, but not to swap
+//! ([`super::given_up`]).
 //!
 //! While every holder's page is marked, none of them can get another holder: fork,
 //! mremap and munmap wait for the marks (`vma_lock`), migration refuses the page,
@@ -31,26 +36,40 @@ mod tests;
 #[path = "ksm_swap_tests.rs"]
 mod ksm_tests;
 
+#[cfg(feature = "kernel-test")]
+#[path = "swap_leafless_tests.rs"]
+mod leafless_tests;
+
 use alloc::vec::Vec;
 
 use super::fork_family::{self, Budget};
 use super::{vma_lock, AddressSpace, SwapPageState};
 use crate::frame::cow;
-use crate::leaf::{missing_tables, test_and_clear_accessed_for_reclaim};
+use crate::leaf::test_and_clear_accessed_for_reclaim;
 use crate::paging::translate;
 use crate::reclaim::AnonScan;
 use crate::rmap::Owner;
-use crate::swap::{SharedVictim, SwapError, SwapVictim};
+use crate::swap::{SharedVictim, SwapError, SwapPte, SwapVictim};
 use crate::vmscan::Spaces;
 use crate::vmstat::{kind_of, PageKind, ReclaimTally};
 use crate::{PhysAddr, VirtAddr};
 
+/// Where the page of a holder is once the holder has let go of the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GoneTo {
+    /// In swap. The leaf has the entry.
+    Leaf,
+    /// In swap, and there is no leaf for the entry.
+    Kept(SwapPte),
+    /// Nowhere. The program gave it up.
+    Nowhere,
+}
+
 impl AddressSpace {
     /// Mark the page at `page` as on its way out, if it may go: it is a private,
     /// unlocked page that lies in `phys`, and nobody else is at work on it. Returns
-    /// whether it has a leaf, and how many page tables are missing for one, or `None`
-    /// if it is not marked.
-    fn begin_shared_eviction(&self, page: VirtAddr, phys: PhysAddr) -> Option<(bool, usize)> {
+    /// whether it has a leaf, or `None` if it is not marked.
+    fn begin_shared_eviction(&self, page: VirtAddr, phys: PhysAddr) -> Option<bool> {
         let va = page.as_u64();
         let mut table = self.regions.lock();
         let region = table.containing(va)?;
@@ -62,27 +81,31 @@ impl AddressSpace {
             return None;
         }
         // SAFETY: the region lock keeps this live root's tables.
-        let begun = match unsafe { translate(self.root, page) } {
-            Some(leaf) if leaf == phys => (true, 0),
-            // As fork leaves it. An owner without a leaf is about to have one, or
-            // waits for a NUMA hint fault.
-            None if !crate::rmap::contains_owner(phys, self.root, page) => {
-                // SAFETY: as above.
-                (false, unsafe { missing_tables(self.root, page) })
-            }
-            _ => return None,
-        };
+        let leaf = unsafe { translate(self.root, page) };
+        // Without one it is as fork leaves it, behind `PROT_NONE`, or waits for a NUMA hint
+        // fault or for the leaf of a new copy. Who took a leaf away had every CPU forget the
+        // page under this lock, and who is to put one there finds the mark, or the entry.
+        if leaf.is_some_and(|leaf| leaf != phys) {
+            return None;
+        }
         let marked = SwapPageState::Evicting {
             phys,
             refused: false,
         };
         table.swap_pages.insert(va, marked);
-        Some(begun)
+        Some(leaf.is_some())
     }
 
-    /// Take back the mark of [`Self::begin_shared_eviction`]: the page stays.
+    /// Take back the mark of [`Self::begin_shared_eviction`]: the page stays, and its leaf is
+    /// there again if it had one.
     fn end_shared_eviction(&self, va: u64) {
-        self.regions.lock().swap_pages.remove(&va);
+        let mut table = self.regions.lock();
+        let state = table.swap_pages.remove(&va);
+        if let Some(SwapPageState::Evicting { refused: true, .. }) = state {
+            // SAFETY: the region lock keeps this live root's tables. The pin or the write of
+            // the kernel may have found no leaf to tell of it.
+            unsafe { crate::leaf::lazyfree_cancel_4kb(self.root, VirtAddr::new(va)) };
+        }
     }
 
     /// Whether a pin or a write of the kernel has reached the marked page.
@@ -101,11 +124,11 @@ impl AddressSpace {
         unsafe { test_and_clear_accessed_for_reclaim(self.root, va) }
     }
 
-    /// The swap entry in the leaf of `va` owns the page from here on. False if a
+    /// The page at `va` is where `to` says from here on. False if a
     /// pin or a write of the kernel came first; then nothing changes.
     ///
     /// The reference that this address space has to `phys` passes to the caller.
-    fn publish_shared_eviction(&self, va: u64, phys: PhysAddr) -> bool {
+    pub(super) fn publish_shared_eviction(&self, va: u64, phys: PhysAddr, to: GoneTo) -> bool {
         let mut table = self.regions.lock();
         let marked = SwapPageState::Evicting {
             phys,
@@ -125,8 +148,26 @@ impl AddressSpace {
         table.acct.note_peak();
         table.acct.resident_pages = table.acct.resident_pages.saturating_sub(1);
         crate::rmap::remove(phys, self.root, VirtAddr::new(va));
-        table.swap_pages.insert(va, SwapPageState::Swapped);
+        if to == GoneTo::Leaf {
+            table.swap_pages.insert(va, SwapPageState::Swapped);
+        } else {
+            table.swap_pages.remove(&va);
+        }
+        if let GoneTo::Kept(entry) = to {
+            table.keep_entry(va, entry);
+        }
         true
+    }
+
+    /// Whether the page in `phys` is the private one at `va` here, and has no leaf.
+    pub(crate) fn lacks_leaf(&self, va: VirtAddr, phys: PhysAddr) -> bool {
+        let table = self.regions.lock();
+        let is_here = table.containing(va.as_u64()).is_some_and(|region| {
+            let index = ((va.as_u64() - region.base.as_u64()) >> 12) as usize;
+            Self::may_swap_out(region.perms) && region.phys.get(index) == Some(&phys)
+        });
+        // SAFETY: the region lock keeps this live root's tables.
+        is_here && unsafe { translate(self.root, va) }.is_none()
     }
 
     /// Wait until no swap-out has the page at `va`. `false`: one has it still, and the
@@ -150,7 +191,7 @@ impl AddressSpace {
 pub(crate) struct SharedSwapOut<'a> {
     /// The holders met so far, each kept from exiting.
     pub(crate) spaces: &'a mut Spaces,
-    /// What the pass may still do to find them and to build page tables for them.
+    /// What the pass may still do to find them.
     pub(crate) budget: &'a mut Budget,
 }
 
@@ -190,23 +231,19 @@ impl SharedSwapOut<'_> {
         let Some(_ksm) = crate::ksm_pages::try_lock(phys) else {
             return false;
         };
-        let Some(holders) = self.holders(phys) else {
-            return false;
-        };
-        let mut pages: Vec<(&AddressSpace, VirtAddr)> = Vec::new();
-        if pages.try_reserve_exact(holders.len()).is_err() {
-            return false;
-        }
+        self.places(phys)
+            .is_some_and(|pages| swap_out_of_all(&pages, phys, scan, tally) == Ok(true))
+    }
+
+    /// The address space and the address of [`Self::holders`].
+    pub(super) fn places(&mut self, phys: PhysAddr) -> Option<Vec<(&AddressSpace, VirtAddr)>> {
+        let holders = self.holders(phys)?;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(holders.len()).ok()?;
         for holder in &holders {
-            let Some(space) = self.spaces.there(holder.root) else {
-                return false;
-            };
-            pages.push((space, holder.va));
+            pages.push((self.spaces.there(holder.root)?, holder.va));
         }
-        let tables = self.budget.tables();
-        let gone = swap_out_of_all(&pages, phys, scan, tally, tables) == Ok(true);
-        *tables += usize::from(gone);
-        gone
+        Some(pages)
     }
 
     /// Everybody who has the page in `phys`: the owners in the reverse map, and those that
@@ -247,8 +284,7 @@ impl SharedSwapOut<'_> {
 /// Swap out the page in `phys`, which `pages`, address spaces and addresses, are
 /// all that have it, with a leaf or without. Whether that freed the frame. If it did
 /// not, the page is where it was for each of them, except that those that gave it up
-/// before somebody pinned it have it in swap. `tables` is how many page tables may be
-/// built for that; those that were are taken off it.
+/// before somebody pinned it have it in swap.
 ///
 /// The caller keeps every address space from exiting.
 fn swap_out_of_all(
@@ -256,57 +292,20 @@ fn swap_out_of_all(
     phys: PhysAddr,
     scan: &AnonScan,
     tally: &mut ReclaimTally,
-    tables: &mut usize,
 ) -> Result<bool, SwapError> {
-    // Held until no page is marked any more. None of these waits.
-    let mut transitions = Vec::new();
-    let mut victims: Vec<SharedVictim<'_>> = Vec::new();
-    let mut kept: Vec<bool> = Vec::new();
-    if transitions.try_reserve_exact(pages.len()).is_err()
-        || victims.try_reserve_exact(pages.len()).is_err()
-        || kept.try_reserve_exact(pages.len()).is_err()
-    {
-        return Ok(false);
-    }
-    kept.resize(pages.len(), true);
-    for (space, _) in pages {
-        let Some(transition) = space.vma_transaction.begin_swap_transition() else {
+    let swap_out = |victims: &[SharedVictim], kept: &mut [bool]| {
+        if !unused(pages, victims, phys, scan, tally) {
             return Ok(false);
-        };
-        transitions.push(transition);
-    }
-    let mut missing = 0;
-    for (space, va) in pages {
-        let Some((mapped, needs)) = space.begin_shared_eviction(*va, phys) else {
-            break;
-        };
-        missing += needs;
-        victims.push(SharedVictim {
-            page: SwapVictim {
-                pml4_phys: space.root,
-                virt: *va,
-            },
-            tag: space.translation_tag(),
-            mapped,
-            memory: &space._memory,
-        });
-    }
-    // With all of them marked the count is settled. More references than that
-    // are somebody's who was not found, or no mapping's, as a pipe's to a page.
-    let result = if victims.len() == pages.len()
-        && cow::count_beside_cache(phys).max(1) as usize == pages.len()
-        && !cow::is_pinned(phys)
-        && missing <= *tables
-        && unused(pages, &victims, phys, scan, tally)
-    {
-        *tables -= missing;
-        let ready = || {
-            !cow::is_pinned(phys)
-                && !(pages.iter()).any(|(space, va)| space.shared_eviction_refused(va.as_u64()))
-        };
-        let publish = |index: usize| {
+        }
+        let ready = || !is_refused(pages, phys);
+        let publish = |index: usize, entry: SwapPte| {
             let (space, va) = &pages[index];
-            let gone = space.publish_shared_eviction(va.as_u64(), phys);
+            let to = if victims[index].mapped {
+                GoneTo::Leaf
+            } else {
+                GoneTo::Kept(entry)
+            };
+            let gone = space.publish_shared_eviction(va.as_u64(), phys, to);
             kept[index] = !gone;
             if gone && index + 1 == pages.len() && !kept.contains(&true) {
                 tally.stolen(phys, 1);
@@ -315,12 +314,62 @@ fn swap_out_of_all(
         };
         // SAFETY: the callers' references keep the roots, the marks keep
         // everybody else from the leaves, and each mapping has the reference that
-        // the count above shows.
-        unsafe { crate::swap::swap_out_shared_owned(&victims, phys, ready, publish) }
+        // the count of `with_all_marked` shows.
+        unsafe { crate::swap::swap_out_shared_owned(victims, phys, ready, publish) }
             .map(|gone| gone == pages.len())
-    } else {
-        Ok(false)
     };
+    with_all_marked(pages, phys, swap_out).unwrap_or(Ok(false))
+}
+
+/// Whether a pin or a write of the kernel has reached the marked page in `phys`, for any of
+/// `pages`.
+pub(super) fn is_refused(pages: &[(&AddressSpace, VirtAddr)], phys: PhysAddr) -> bool {
+    let mut pages = pages.iter();
+    cow::is_pinned(phys) || pages.any(|(space, va)| space.shared_eviction_refused(va.as_u64()))
+}
+
+/// Mark the page in `phys` as on its way out for each of `pages`, address spaces and addresses,
+/// and call `act` once all are marked and nobody else has the page. `None` if it does not come
+/// to that. `act` gets what there is to know of each, and says in the other list, which says so
+/// of everybody at first, who keeps the page. The marks of those are taken back at the end.
+/// None of this waits.
+///
+/// The caller keeps every address space from exiting.
+pub(super) fn with_all_marked<R>(
+    pages: &[(&AddressSpace, VirtAddr)],
+    phys: PhysAddr,
+    act: impl FnOnce(&[SharedVictim], &mut [bool]) -> R,
+) -> Option<R> {
+    // Held until no page is marked any more.
+    let mut transitions = Vec::new();
+    let mut victims: Vec<SharedVictim> = Vec::new();
+    let mut kept: Vec<bool> = Vec::new();
+    transitions.try_reserve_exact(pages.len()).ok()?;
+    victims.try_reserve_exact(pages.len()).ok()?;
+    kept.try_reserve_exact(pages.len()).ok()?;
+    kept.resize(pages.len(), true);
+    for (space, _) in pages {
+        transitions.push(space.vma_transaction.begin_swap_transition()?);
+    }
+    for (space, va) in pages {
+        let Some(mapped) = space.begin_shared_eviction(*va, phys) else {
+            break;
+        };
+        victims.push(SharedVictim {
+            page: SwapVictim {
+                pml4_phys: space.root,
+                virt: *va,
+            },
+            tag: space.translation_tag(),
+            mapped,
+        });
+    }
+    // With all of them marked the count is settled. More references than that
+    // are somebody's who was not found, or no mapping's, as a pipe's to a page.
+    let settled = victims.len() == pages.len()
+        && cow::count_beside_cache(phys).max(1) as usize == pages.len()
+        && !cow::is_pinned(phys);
+    let result = settled.then(|| act(&victims, &mut kept));
     let marked = &pages[..victims.len()];
     for ((space, va), _) in (marked.iter().zip(&kept)).filter(|(_, kept)| **kept) {
         space.end_shared_eviction(va.as_u64());
@@ -334,7 +383,7 @@ fn swap_out_of_all(
 /// where `victims` has it without a leaf.
 fn unused(
     pages: &[(&AddressSpace, VirtAddr)],
-    victims: &[SharedVictim<'_>],
+    victims: &[SharedVictim],
     phys: PhysAddr,
     scan: &AnonScan,
     tally: &mut ReclaimTally,

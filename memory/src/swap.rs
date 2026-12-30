@@ -122,7 +122,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::frame::node_for_phys;
-use crate::leaf::{install_swap_leaf, walk_to_leaf};
+use crate::leaf::walk_to_leaf;
 use crate::paging::{SWP_MARKER, SWP_OFFSET_BITS, SWP_OFFSET_SHIFT, SWP_TYPE_SHIFT};
 use crate::region_backing::AnonPlace;
 use crate::swap_cache::Put;
@@ -2706,31 +2706,51 @@ impl PutBack {
 
 /// One of those that share a page which [`swap_out_shared_owned`] swaps out.
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct SharedVictim<'a> {
+pub(crate) struct SharedVictim {
     pub(crate) page: SwapVictim,
     /// The translation tag of the address space, used on x86_64.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) tag: u16,
     /// Whether the page has a leaf there. After a fork it has none before the child's
-    /// first access.
+    /// first access, and behind `PROT_NONE` it never has one.
     pub(crate) mapped: bool,
-    /// Who is charged for the address space, and so for page tables that it gets.
-    pub(crate) memory: &'a crate::KernelCharge,
+}
+
+/// `try_to_unmap_flush`: every CPU has forgotten those pages of `owners` that had a leaf, once
+/// this returns.
+pub(crate) fn forget_everywhere(owners: &[SharedVictim]) {
+    let mapped = || owners.iter().filter(|owner| owner.mapped);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::tlb_shootdown::{shootdown, ShootdownRequest};
+        /// With more address spaces than this one flush of everything is cheaper.
+        const FLUSH_EACH: usize = 8;
+
+        if mapped().count() <= FLUSH_EACH {
+            for owner in mapped() {
+                shootdown(ShootdownRequest::for_tag(owner.tag));
+            }
+        } else {
+            shootdown(ShootdownRequest::full());
+        }
+    }
+    // By address, as in `swap_out_batch_owned`.
+    #[cfg(target_arch = "aarch64")]
+    crate::paging::forget_unmapped(mapped().map(|owner| owner.page.virt));
 }
 
 /// Swap out the page in frame `phys`, which each of `owners` has, to one slot
 /// that all their swap entries name (Linux `try_to_unmap` over every mapping of
 /// the folio, with a `swap_duplicate` for each).
 ///
-/// An owner without a leaf gets the entry into an empty one, for which it may
-/// need page tables, and has an empty one again if the page stays. No CPU has a
+/// An owner without a leaf stays without one, and keeps the entry elsewhere. No CPU has a
 /// translation of it.
 ///
 /// The order is that of [`swap_out_batch_owned`]: every leaf becomes the swap
 /// entry, every translation is retired, and only then is the frame read for the
 /// backend. `ready` is asked after the write, before any owner lets go: if it
 /// says no, all leaves come back and nothing was swapped out, as after a failed
-/// write. Then `publish(index)` has one owner after the other let go of the
+/// write. Then `publish(index, entry)` has one owner after the other let go of the
 /// frame, or keep it, and one that keeps it gets its leaf back and names the
 /// slot no more. Only after the last one are the references of those that let
 /// go dropped. Returns how many did.
@@ -2742,10 +2762,10 @@ pub(crate) struct SharedVictim<'a> {
 /// changing its leaf, and one reference to `phys`, which `publish` hands over
 /// if it returns true.
 pub(crate) unsafe fn swap_out_shared_owned(
-    owners: &[SharedVictim<'_>],
+    owners: &[SharedVictim],
     phys: PhysAddr,
     ready: impl FnOnce() -> bool,
-    mut publish: impl FnMut(usize) -> bool,
+    mut publish: impl FnMut(usize, SwapPte) -> bool,
 ) -> Result<usize, SwapError> {
     /// Entries that are counted under one hold of the lock of all areas, which keeps
     /// interrupts off.
@@ -2831,22 +2851,16 @@ pub(crate) unsafe fn swap_out_shared_owned(
 
     let mut unmapped = 0;
     for (owner, commit) in owners.iter().zip(commits.iter_mut()) {
-        let root = owner.page.pml4_phys;
-        let committed = if owner.mapped {
-            // SAFETY: the caller's live root and the leaf that its record holds.
-            unsafe { commit_swap_out_batch(root, core::slice::from_mut(commit)) }.is_ok()
-        } else {
-            // SAFETY: the caller's live root, and its record keeps everybody else
-            // from the empty leaf. `previous` stays 0, the empty leaf.
-            unsafe { install_swap_leaf(root, commit.virt, commit.raw, owner.memory) }.is_ok()
-        };
-        if !committed {
+        let commit = core::slice::from_mut(commit);
+        // SAFETY: the caller's live root and the leaf that its record holds.
+        if owner.mapped && unsafe { commit_swap_out_batch(owner.page.pml4_phys, commit) }.is_err() {
             break;
         }
         unmapped += 1;
     }
     let restore = |range: core::ops::Range<usize>| {
-        for (owner, commit) in owners[range.clone()].iter().zip(&commits[range]) {
+        let owners = owners[range.clone()].iter().zip(&commits[range]);
+        for (owner, commit) in owners.filter(|(owner, _)| owner.mapped) {
             let commit = core::slice::from_ref(commit);
             // SAFETY: committed under this root above, and its owner still
             // holds the record.
@@ -2858,24 +2872,7 @@ pub(crate) unsafe fn swap_out_shared_owned(
         give_back(false);
         return Err(SwapError::MapFailed);
     }
-    let mapped = || owners.iter().filter(|owner| owner.mapped);
-    #[cfg(target_arch = "x86_64")]
-    {
-        use crate::tlb_shootdown::{shootdown, ShootdownRequest};
-        /// With more address spaces than this one flush of everything is cheaper.
-        const FLUSH_EACH: usize = 8;
-
-        if mapped().count() <= FLUSH_EACH {
-            for owner in mapped() {
-                shootdown(ShootdownRequest::for_tag(owner.tag));
-            }
-        } else {
-            shootdown(ShootdownRequest::full());
-        }
-    }
-    // By address, as in `swap_out_batch_owned`.
-    #[cfg(target_arch = "aarch64")]
-    crate::paging::forget_unmapped(mapped().map(|owner| owner.page.virt));
+    forget_everywhere(owners);
 
     #[cfg(feature = "kernel-test")]
     run_after_swap_commit();
@@ -2905,7 +2902,7 @@ pub(crate) unsafe fn swap_out_shared_owned(
     }
     let mut gone = 0;
     for index in 0..owners.len() {
-        if publish(index) {
+        if publish(index, entry) {
             gone += 1;
         } else {
             restore(index..index + 1);

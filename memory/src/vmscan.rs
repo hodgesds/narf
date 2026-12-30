@@ -41,7 +41,7 @@ use crate::vmstat::{
     count_event, mod_node, node_pages, split_frame_word, NodeItem, PageKind, Reclaimer, VmEvent,
     ACTIVE, LAZYFREE, RECLAIM, REFERENCED, SWAPCACHE_ONLY, UNEVICTABLE, WORKINGSET,
 };
-use crate::{PhysAddr, PAGE_SIZE};
+use crate::{PhysAddr, VirtAddr, PAGE_SIZE};
 
 /// `DEF_PRIORITY`.
 const DEF_PRIORITY: u32 = 12;
@@ -618,7 +618,7 @@ fn swap_out(
     budget: &mut Budget,
 ) {
     // Addresses by root, so that neighbours go together, and what several have, or somebody
-    // whom the reverse map does not name.
+    // whom the reverse map does not name, or who has no leaf for it.
     let mut alone: Vec<(u64, u64, PhysAddr)> = Vec::new();
     let mut shared: Vec<u64> = Vec::new();
     let mut of_files: Vec<Isolated> = Vec::new();
@@ -638,7 +638,7 @@ fn swap_out(
             continue;
         }
         if word & LAZYFREE != 0 {
-            *fate = discard(spaces, page.phys);
+            *fate = discard(spaces, budget, page.phys);
             shrunk.freed += u64::from(*fate == Fate::Gone);
             continue;
         }
@@ -665,18 +665,25 @@ fn swap_out(
         let mut candidates = Vec::new();
         user.collect_anon_reclaim_candidates_at(&mut candidates, &pages, scan);
         let plan = crate::reclaim::plan_reclaim_ranges(&candidates, pages.len(), pages.len());
-        if plan.ranges.is_empty() {
-            continue;
+        let mut swapped = 0;
+        if !plan.ranges.is_empty() {
+            // What it looks at and takes is counted with the list.
+            let ctx = ReclaimCtx {
+                flags: ReclaimFlags::empty(),
+                ..ReclaimCtx::global(pages.len())
+            };
+            // SAFETY: `spaces` keeps the address space, whose root is live, and the executor
+            // checks every range against it.
+            swapped = unsafe { user.swap_out_reclaim_plan(&plan, &ctx) }.swapped_pages;
+            shrunk.freed += swapped as u64;
         }
-        // What it looks at and takes is counted with the list.
-        let ctx = ReclaimCtx {
-            flags: ReclaimFlags::empty(),
-            ..ReclaimCtx::global(pages.len())
-        };
-        // SAFETY: `spaces` keeps the address space, whose root is live, and the executor
-        // checks every range against it.
-        let report = unsafe { user.swap_out_reclaim_plan(&plan, &ctx) };
-        shrunk.freed += report.swapped_pages as u64;
+        if swapped != pages.len() {
+            for &(va, phys) in &pages {
+                if user.lacks_leaf(VirtAddr::new(va), phys) {
+                    shared.push(phys.raw());
+                }
+            }
+        }
     }
     if !shared.is_empty() {
         let gone = SharedSwapOut { spaces, budget }.swap_out_frames(&shared, shared.len(), scan);
@@ -698,23 +705,26 @@ fn swap_out(
 }
 
 /// `shrink_folio_list` for a page that its program gave up with `MADV_FREE`: it goes, unless
-/// it was written to since. Then it is a page like any other again.
-fn discard(spaces: &mut Spaces, phys: PhysAddr) -> Fate {
-    let Some(owner) = crate::rmap::sole_owner(phys) else {
-        // Several have it, so it was written to before a fork, or nobody has it mapped any more.
-        take_back(phys);
-        return Fate::Activate;
+/// it was written to since, or somebody else has it who wants it. Then it is a page like any
+/// other again.
+fn discard(spaces: &mut Spaces, budget: &mut Budget, phys: PhysAddr) -> Fate {
+    let shares = crate::ksm::is_merged(phys) || cow::count_beside_cache(phys) > 1;
+    let owner = crate::rmap::sole_owner(phys).filter(|_| !shares);
+    let discarded = match owner {
+        Some(owner) => spaces
+            .get(owner.root)
+            .and_then(|space| space.discard_lazyfree_page(owner.va, phys)),
+        None => SharedSwapOut { spaces, budget }.discard_page(phys),
     };
-    let Some(space) = spaces.get(owner.root) else {
-        return Fate::Keep;
-    };
-    match space.discard_lazyfree_page(owner.va, phys) {
+    match discarded {
         Some(true) => Fate::Gone,
         Some(false) => {
             take_back(phys);
             Fate::Activate
         }
-        None => Fate::Keep,
+        None if owner.is_some() => Fate::Keep,
+        // Not everybody who has it was found. It stays given up.
+        None => Fate::Activate,
     }
 }
 

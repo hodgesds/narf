@@ -251,12 +251,12 @@ impl AddressSpace {
         }
     }
 
-    /// `folio_mark_lazyfree`: the program gave the page at `phys` up, and nobody else has it.
-    /// It is among the pages of files from then on, which go without swap.
+    /// `folio_mark_lazyfree`: the program gave the page at `phys` up. It is among the pages of
+    /// files from then on, which go without swap. Whether others want it reclaim finds out
+    /// ([`super::given_up`]). Those who have a page that KSM merged do not know of each other.
     pub(super) fn give_up_page(phys: PhysAddr) {
         let word = cow::frame_memcg_word(phys);
         if matches!(split_frame_word(word), Some((_, PageKind::Anon)))
-            && cow::count_beside_cache(phys) <= 1
             && !crate::ksm::is_merged(phys)
         {
             lru::queue(Move::LazyFree, phys);

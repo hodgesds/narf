@@ -244,7 +244,7 @@ impl AddressSpace {
             return false;
         }
         let phys = region.backing_at(((page - region.base.as_u64()) >> 12) as usize);
-        if phys.raw() == 0 && regions.swap_pages.contains_key(&page) {
+        if phys.raw() == 0 && regions.in_swap(page) {
             drop(regions);
             let access = RemoteAccess {
                 write: false,

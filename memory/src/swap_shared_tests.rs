@@ -16,7 +16,7 @@ use super::{fork_family, swap_out_of_all, AddressSpace, Budget, SharedSwapOut, S
 use crate::address_space::late_put::__put_last_users_after;
 use crate::address_space::{AddressSpaceError, Region, RegionPerms, UserPagePin};
 use crate::frame::cow;
-use crate::leaf::{__set_accessed_for_test, missing_tables};
+use crate::leaf::{__set_accessed_for_test, walk_to_leaf};
 use crate::migrate::{migrate_shared_private_page, MigrateError};
 use crate::paging::{flags_at, translate};
 use crate::reclaim::{AnonScan, ReclaimCtx, ReclaimFlags};
@@ -24,14 +24,14 @@ use crate::vmstat::{kind_of, PageKind};
 use crate::{PhysAddr, VirtAddr, ZramBackend};
 
 const PAGE: u64 = 0x1000;
-type Check = Result<(), TestResult>;
+pub(super) type Check = Result<(), TestResult>;
 
-fn check(ok: bool, why: &'static str) -> Check {
+pub(super) fn check(ok: bool, why: &'static str) -> Check {
     ok.then_some(()).ok_or(TestResult::Fail(why))
 }
 
 /// Run `body` with an empty swap area, which has to be empty again after it.
-fn run(body: impl FnOnce() -> Check) -> TestResult {
+pub(super) fn run(body: impl FnOnce() -> Check) -> TestResult {
     if crate::swap_stats().resident != 0 {
         return TestResult::Skip("another swap lifecycle is active");
     }
@@ -45,12 +45,21 @@ fn run(body: impl FnOnce() -> Check) -> TestResult {
     TestResult::Pass
 }
 
-fn page(base: u64, index: u64) -> VirtAddr {
+pub(super) fn page(base: u64, index: u64) -> VirtAddr {
     VirtAddr::new(base + index * PAGE)
 }
 
 /// An address space with a private page for each of `patterns` at `base`.
-fn mapped(base: u64, patterns: &[u8]) -> Result<AddressSpace, TestResult> {
+pub(super) fn mapped(base: u64, patterns: &[u8]) -> Result<AddressSpace, TestResult> {
+    mapped_as(base, patterns, RegionPerms::READ | RegionPerms::WRITE)
+}
+
+/// [`mapped`] with a mapping of `perms`.
+pub(super) fn mapped_as(
+    base: u64,
+    patterns: &[u8],
+    perms: RegionPerms,
+) -> Result<AddressSpace, TestResult> {
     // SAFETY: paging and the frame allocator are live in the kernel suite.
     let parent = unsafe { AddressSpace::new_for_user() }
         .map_err(|_| TestResult::Skip("new_for_user unavailable"))?;
@@ -67,7 +76,7 @@ fn mapped(base: u64, patterns: &[u8]) -> Result<AddressSpace, TestResult> {
         .map_region(Region {
             base: VirtAddr::new(base),
             len: frames.len() as u64 * PAGE,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
+            perms,
             phys: frames.into(),
         })
         .map_err(|_| TestResult::Fail("fixture mapping"))?;
@@ -89,14 +98,14 @@ fn family(
     Ok((Arc::new(parent), Arc::new(child)))
 }
 
-fn frame(space: &AddressSpace, at: VirtAddr) -> PhysAddr {
+pub(super) fn frame(space: &AddressSpace, at: VirtAddr) -> PhysAddr {
     space
         .page_backing(at)
         .map_or(PhysAddr::new(0), |(_, phys)| phys)
 }
 
 /// Whether the first byte of the page is `byte`, which faults it in.
-fn reads(space: &AddressSpace, at: VirtAddr, byte: u8) -> bool {
+pub(super) fn reads(space: &AddressSpace, at: VirtAddr, byte: u8) -> bool {
     let mut got = [0u8; 16];
     if space.copy_user_bytes_nofault(at, &mut got) != got.len() {
         // SAFETY: the fixture's live root; the ordinary fault path.
@@ -116,7 +125,7 @@ fn both_have(both: [&AddressSpace; 2], at: VirtAddr, phys: PhysAddr) -> bool {
         .all(|space| leaf(space, at) == Some(phys) && has(space, at, phys))
 }
 
-fn leaf(space: &AddressSpace, at: VirtAddr) -> Option<PhysAddr> {
+pub(super) fn leaf(space: &AddressSpace, at: VirtAddr) -> Option<PhysAddr> {
     // SAFETY: the fixture's live root.
     unsafe { translate(space.root, at) }
 }
@@ -142,7 +151,6 @@ fn swap_out(
         phys,
         &scan,
         &mut scan.tally(),
-        &mut 0,
     )
 }
 
@@ -319,10 +327,10 @@ fn smoke_swap_shared_pass_takes_unused_pages() -> TestResult {
 kernel_test_in!("memory/swap", smoke_swap_shared_pass_takes_unused_pages);
 
 /// An address space with a user, which ends like that of a process.
-struct Process(Arc<AddressSpace>);
+pub(super) struct Process(Arc<AddressSpace>);
 
 impl Process {
-    fn new(space: AddressSpace) -> Self {
+    pub(super) fn new(space: AddressSpace) -> Self {
         space.scheduler_attach_user_task();
         let space = Arc::new(space);
         crate::migrate::__resolve_for_test(&space);
@@ -330,7 +338,7 @@ impl Process {
     }
 
     /// A fork that touches nothing.
-    fn fork(&self) -> Result<Self, TestResult> {
+    pub(super) fn fork(&self) -> Result<Self, TestResult> {
         // SAFETY: a live, inactive address space.
         let child = unsafe { self.0.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
         let child = Self::new(child);
@@ -361,14 +369,14 @@ const ANY: AnonScan = AnonScan {
 };
 
 /// How many pages of `space` go that one pass takes off the lists, in use or not.
-fn pass(space: &AddressSpace) -> usize {
+pub(super) fn pass(space: &AddressSpace) -> usize {
     let pages = space.__test_resident_pages();
     let frames: Vec<PhysAddr> = pages.into_iter().map(|(_, phys)| phys).collect();
     crate::vmscan::__test_reclaim(&frames)
 }
 
 /// `run`, and nobody is left in the family that `body` returns.
-fn run_family(body: impl FnOnce() -> Result<u64, TestResult>) -> TestResult {
+pub(super) fn run_family(body: impl FnOnce() -> Result<u64, TestResult>) -> TestResult {
     run(|| {
         let family = body()?;
         check(family != 0, "a fork made no family")?;
@@ -510,7 +518,7 @@ kernel_test_in!("memory/swap", smoke_swap_page_at_several_addresses);
 
 /// A child moves a page that it has not touched to where nobody may use it, so that it has
 /// neither a leaf nor an owner there. It moves to another frame for both, and goes to swap for
-/// both once the child may use it.
+/// both.
 fn smoke_migrate_page_that_moved_behind_prot_none() -> TestResult {
     const BASE: u64 = 0x0000_0080_3510_0000;
     const TO: u64 = 0x0000_0080_3520_0000;
@@ -538,11 +546,11 @@ fn smoke_migrate_page_that_moved_behind_prot_none() -> TestResult {
             has(&parent, from, moved) && has(&child, to, moved),
             "it moved for one of them",
         )?;
-        check(pass(&parent) == 0, "went from where nobody may use it")?;
+        check(pass(&parent) == 1, "the page stayed")?;
+        check(child.is_page_swapping(to), "the child kept the page")?;
         child
             .mprotect_range(to, PAGE, RegionPerms::READ | RegionPerms::WRITE)
             .map_err(|_| TestResult::Fail("mprotect back"))?;
-        check(pass(&parent) == 1, "the page stayed")?;
         check(reads(&child, to, 0x6e), "the child's contents")?;
         check(reads(&parent, from, 0x6e), "the parent's contents")?;
         Ok(parent.fork_family())
@@ -811,55 +819,49 @@ kernel_test_in!(
     smoke_shared_page_with_an_unknown_holder_stays
 );
 
-/// A child that has touched nothing needs page tables for the swap entry. The page goes
-/// only if as many may be built.
-fn smoke_swap_page_needs_room_for_tables() -> TestResult {
+/// Children that have touched nothing have no page table for a swap entry, and get none. So
+/// it does not matter how many they are. Each finds what it had.
+fn smoke_swap_page_needs_no_page_table() -> TestResult {
     const BASE: u64 = 0x0000_0080_34c0_0000;
+    const CHILDREN: usize = 12;
     run_family(|| {
         let parent = Process::new(mapped(BASE, &[0x7b, 0x7c])?);
-        let child = parent.fork()?;
+        let mut children = Vec::new();
+        for _ in 0..CHILDREN {
+            children.push(parent.fork()?);
+        }
         let (at, other) = (page(BASE, 0), page(BASE, 1));
-        let phys = frame(&parent, at);
-        // Without a leaf below the root there are none.
-        let missing = |at| {
-            let _regions = child.regions.lock();
-            // SAFETY: the fixture's live root, under its region lock.
-            unsafe { missing_tables(child.root, at) }
-        };
-        let needed = missing(at);
-        check(needed != 0, "the fork built page tables")?;
-        let swap_out = |at, room: usize| {
-            let mut left = room;
-            let pages: [(&AddressSpace, VirtAddr); 2] = [(&parent, at), (&child, at)];
-            let gone = swap_out_of_all(
-                &pages,
-                frame(&parent, at),
-                &ANY,
-                &mut ANY.tally(),
-                &mut left,
-            );
-            (gone, left)
-        };
+        let has_table = |child: &Process| walk_to_leaf(child.root, at).is_some();
         check(
-            swap_out(at, needed - 1) == (Ok(false), needed - 1),
-            "went without room for the tables",
+            !children.iter().any(has_table),
+            "the fork built page tables",
+        )?;
+        check(pass(&parent) == 2, "a page stayed")?;
+        check(
+            crate::swap_stats().resident == 2,
+            "not one slot for each page",
         )?;
         check(
-            has(&parent, at, phys) && has(&child, at, phys) && missing(at) == needed,
-            "something changed",
+            !children.iter().any(has_table),
+            "a child got page tables for its swap entries",
         )?;
-        check(
-            swap_out(at, needed) == (Ok(true), 0),
-            "stayed with room for the tables",
-        )?;
-        // The page beside it has them now.
-        check(missing(other) == 0, "no table for the entry")?;
-        check(swap_out(other, 0) == (Ok(true), 0), "wants more tables")?;
-        for space in [&parent, &child] {
+        for child in &children {
+            check(
+                [at, other].iter().all(|at| child.is_page_swapping(*at))
+                    && child.memory_stats().swapped_pages == 2
+                    && child.memory_stats().resident_pages == 0,
+                "a child kept a page, or does not count it as swapped out",
+            )?;
+        }
+        for space in children.iter().chain([&parent]) {
             check(reads(space, at, 0x7b), "contents")?;
             check(reads(space, other, 0x7c), "contents of the page beside it")?;
+            check(
+                space.memory_stats().swapped_pages == 0,
+                "a page that is back counts as swapped out",
+            )?;
         }
         Ok(parent.fork_family())
     })
 }
-kernel_test_in!("memory/swap", smoke_swap_page_needs_room_for_tables);
+kernel_test_in!("memory/swap", smoke_swap_page_needs_no_page_table);

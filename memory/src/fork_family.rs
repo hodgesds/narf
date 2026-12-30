@@ -7,7 +7,8 @@
 //! private page are found.
 //!
 //! A fork gives the child the pages of its parent without a leaf and without an
-//! owner in the reverse map. Such a page lies in the child at the address that it had in
+//! owner in the reverse map, but for those that the parent gave up ([`super::given_up`]).
+//! Such a page lies in the child at the address that it had in
 //! the parent. A move records an owner, or behind `PROT_NONE`, where there is no leaf, says
 //! in the page itself where that is ([`AddressSpace::found_at`]).
 //! So whoever needs everybody who has a page asks the reverse map, and where that names
@@ -71,25 +72,12 @@ pub(crate) const ASK_DIRECT: usize = 1 << 15;
 /// task leaves the rest to kswapd, and that to its next pass.
 const ASK: usize = 1 << 18;
 
-/// Page tables that a pass may build before it has freed a page.
-///
-/// A holder that has touched nothing near a page has no table for the swap entry, and a
-/// program decides how many such holders there are. So a pass builds this many, a part of
-/// what lies above the reserve of the node, and one more for each page that it frees. A
-/// page that needs more stays for now. Mostly the first page of 2 MiB needs one for each
-/// holder, and the others none. Linux has built them all in the fork.
-const SPARE_TABLES: usize = 64;
-
 /// What one pass of reclaim may still do for those who have a page without a leaf (part of
 /// its `scan_control`).
 #[derive(Debug)]
 pub(crate) struct Budget {
     /// How often it may ask an address space for a page.
     asks: usize,
-    /// How many page tables it may build. `None` before the first page.
-    tables: Option<usize>,
-    /// The cgroup that it is for, 0 for none.
-    memcg: u64,
 }
 
 impl Budget {
@@ -102,11 +90,7 @@ impl Budget {
         } else {
             ASK
         };
-        Self {
-            asks,
-            tables: None,
-            memcg: ctx.memcg,
-        }
+        Self { asks }
     }
 
     pub(crate) fn asks(&self) -> usize {
@@ -116,20 +100,6 @@ impl Budget {
     /// It has asked so often.
     pub(crate) fn asked(&mut self, times: usize) {
         self.asks = self.asks.saturating_sub(times);
-    }
-
-    /// What is left of [`SPARE_TABLES`] and the rest. A cgroup at its limit is charged for
-    /// the tables, so memory that is free elsewhere is no help to it.
-    pub(crate) fn tables(&mut self) -> &mut usize {
-        let memcg = self.memcg;
-        self.tables.get_or_insert_with(|| {
-            if memcg != 0 {
-                return SPARE_TABLES;
-            }
-            let node = crate::frame::local_node();
-            let reserve = crate::reclaim::watermark_min_node(node) as usize;
-            SPARE_TABLES + crate::frame::node_free(node).saturating_sub(reserve) / 4
-        })
     }
 }
 
