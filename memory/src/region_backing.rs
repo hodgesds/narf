@@ -501,6 +501,25 @@ impl RegionBacking {
         found
     }
 
+    /// [`Self::take_given_up`] for those of the pages from `first` on that have a frame in
+    /// `slots`. The others get no leaf now.
+    pub(crate) fn take_given_up_in(&self, first: usize, slots: &[PhysAddr]) -> u64 {
+        let found = self.given_up(first, slots.len());
+        let mut left = found;
+        let mut taken = 0;
+        while left != 0 {
+            let page = left.trailing_zeros() as usize;
+            if slots[page].raw() != 0 {
+                taken |= 1 << page;
+            }
+            left &= left - 1;
+        }
+        if taken != 0 {
+            self.set_given_up(first, slots.len(), found & !taken);
+        }
+        taken
+    }
+
     /// None of the pages is given up, as far as this knows.
     pub(crate) fn forget_given_up(&self) {
         for block in &self.blocks {

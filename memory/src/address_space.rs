@@ -14912,7 +14912,7 @@ impl AddressSpace {
                     };
                     // A backing chunk has at most 64 pages.
                     let mut installed = 0u64;
-                    let given_up = r.phys.take_given_up(first, slots.len());
+                    let given_up = r.phys.take_given_up_in(first, slots);
                     // SAFETY: region ownership remains stable under the caller's
                     // region lock. The helper skips zero lazy sentinels, holds the
                     // page-table root lock once, and completes local invalidation.
@@ -15049,7 +15049,7 @@ impl AddressSpace {
                 };
                 // A backing chunk has at most 64 pages.
                 let (mut cleared, mut installed) = (0u64, 0u64);
-                let given_up = r.phys.take_given_up(first, slots.len());
+                let given_up = r.phys.take_given_up_in(first, slots);
                 // SAFETY: region ownership stays stable under the caller's region
                 // lock. The helper performs one complete break-before-make
                 // transaction and leaves zero backing sentinels unmapped. Its one
@@ -15665,7 +15665,7 @@ impl AddressSpace {
                     .perms
                     .contains(RegionPerms::COW)
                     .then(|| crate::frame::cow::sharers_batch(slice));
-                let given_up = r.phys.take_given_up(first, slice.len());
+                let given_up = r.phys.take_given_up_in(first, slice);
 
                 let window_base = crate::VirtAddr::new(r.base.as_u64() + ((first as u64) << 12));
                 // Batched PTE install: ONE root-lock acquisition + ONE 4-level walk
@@ -15839,7 +15839,7 @@ impl AddressSpace {
                     .perms
                     .contains(RegionPerms::COW)
                     .then(|| crate::frame::cow::sharers_batch(slice));
-                let given_up = r.phys.take_given_up(first, slice.len());
+                let given_up = r.phys.take_given_up_in(first, slice);
                 let window_base = crate::VirtAddr::new(r.base.as_u64() + ((first as u64) << 12));
                 // Batched PTE install: ONE root-lock + ONE table walk per 512-page
                 // group, versus per-page. Mirrors the x86_64 counterpart and the
@@ -15978,28 +15978,17 @@ impl AddressSpace {
         // munmap/MAP_FIXED overlap from a sibling thread free a frame and
         // then have the deferred rewrite re-install a PTE over it. See
         // `change_perms_range` for why the under-lock batched flush is
-        // deadlock-safe.
+        // deadlock-safe. It works on the rows themselves: what a leaf says from now on
+        // goes out of them (`given_up`).
         let g = self.regions.lock();
-        let snapshot = g.snapshot();
         // SAFETY: identity-map live; `root` valid from `new_for_user`.
         // `cow_readonly = true`: fork-COW WRITE-strip. Every private page was
         // inc_ref'd by clone_for_fork so all become read-only; skip the per-page
         // refcount lookup and leave non-COW (e.g. MAP_SHARED) regions untouched.
-        let total_pages = snapshot
-            .iter()
-            .map(|region| (region.len + 0xFFF) >> 12)
-            .sum();
-        // SAFETY: the held regions lock keeps `snapshot` backing stable, and
+        let total_pages = g.iter().map(|region| (region.len + 0xFFF) >> 12).sum();
+        // SAFETY: the held regions lock keeps the backing stable, and
         // the method's contract requires a live identity-reachable root.
-        unsafe {
-            self.rewrite_perms_pages(
-                snapshot.iter(),
-                total_pages,
-                &g.guard_pages,
-                true,
-                g.gave_up,
-            )
-        };
+        unsafe { self.rewrite_perms_pages(g.iter(), total_pages, &g.guard_pages, true, g.gave_up) };
         drop(g);
         Ok(())
     }
