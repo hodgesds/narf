@@ -2855,6 +2855,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // The kernel-stack slot exists now: move the BSP's hardirq
                 // stack off its unguarded .bss static.
                 crate::x86_64::percpu::guard_irq_stack();
+                crate::x86_64::percpu::install_softirq_stack();
                 crate::x86_64::gdt::guard_ist_stacks();
                 crate::x86_64::gdt::guard_rsp0_stack();
                 // Tag the IDT/GDT/TSS pages FRAME_TCB (#4011 S5)

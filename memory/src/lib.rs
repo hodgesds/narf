@@ -111,6 +111,7 @@ pub mod stack_highwater;
 pub mod slab;
 pub mod slowpath;
 pub mod sock_memcg;
+pub mod softirq_stack;
 pub mod spd5;
 pub mod swap;
 pub mod swap_block;
