@@ -4740,6 +4740,26 @@ impl Drop for Deregister {
     }
 }
 
+impl<B: BlockDevice + 'static> Ext2Volume<B> {
+    /// The writes of the last unmount. On the heap: the last reference can go
+    /// deep in somebody's stack.
+    fn put_super(&self, deregister: Deregister) -> narf_filesystem::FsFuture<'_, ()> {
+        alloc::boxed::Box::pin(async move {
+            // `generic_shutdown_super` runs under `s_umount`: no new mount
+            // of the device is built until this volume's final superblock
+            // write is on the device.
+            let _serial = match deregister.0 {
+                Some(_) => Some(super::registry::MOUNT_LOCK.lock().await),
+                None => None,
+            };
+            let _ = self.device.flush_result().await;
+            let marked = self.mark_clean().await;
+            drop(deregister);
+            marked
+        })
+    }
+}
+
 impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
     /// The last reference went away: `ext4_put_super` marks the
     /// filesystem clean after everything is on the device. The VFS
@@ -4786,21 +4806,7 @@ impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
             );
             return;
         }
-        let this: &Self = self;
-        let marked = narf_filesystem::wait_sync(async move {
-            // `generic_shutdown_super` runs under `s_umount`: no new mount
-            // of the device is built until this volume's final superblock
-            // write is on the device.
-            let _serial = match deregister.0 {
-                Some(_) => Some(super::registry::MOUNT_LOCK.lock().await),
-                None => None,
-            };
-            let _ = this.device.flush_result().await;
-            let marked = this.mark_clean().await;
-            drop(deregister);
-            marked
-        });
-        if marked.is_err() {
+        if narf_filesystem::wait_sync(self.put_super(deregister)).is_err() {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
