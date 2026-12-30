@@ -162,6 +162,31 @@ pub(crate) fn netif_rx_charged(
     true
 }
 
+/// Let `poll` receive what devices have, as a round of this CPU's backlog: for
+/// a caller that waits for a frame and looks for it itself. The frames that
+/// software devices hand back meanwhile are received before this returns. In
+/// Linux the softirq does this while the caller sleeps, on the same stack.
+pub(crate) fn poll_devices(poll: impl FnOnce() -> bool) -> bool {
+    // `local_bh_disable`
+    let _bh = narf_scheduler::preempt_disable();
+    let cpu = current_cpu().min(MAX_CPUS - 1);
+    let mut any = false;
+    if narf_memory::softirq_stack::in_use() {
+        // Within a round, which receives what is handed back.
+        // SAFETY: preemption is off until this returns, and a poll does not
+        // sleep.
+        unsafe { narf_memory::softirq_stack::run(|| any = poll()) };
+        return any;
+    }
+    // Set already, it is that of a task which goes on with the queue when it
+    // runs again, and finds it as this leaves it.
+    let waits = core::mem::replace(&mut BACKLOG[cpu].lock().draining, true);
+    if !process_backlog(cpu, || any = poll()) && !waits {
+        defer(cpu);
+    }
+    any
+}
+
 /// `process_backlog`: do `first`, then receive up to [`DEV_WEIGHT`] waiting
 /// frames, all on the stack that this CPU has for it. `true` when none is left
 /// and the queue is released.
@@ -559,6 +584,40 @@ mod kernel_smoke {
         result(run)
     }
     kernel_test_in!("net/softnet", smoke_netif_rx_receives_on_the_softirq_stack);
+
+    /// What a caller that polls receives, it receives on that stack too, and
+    /// after it what a software device handed back.
+    fn smoke_poll_devices_is_a_round_of_the_backlog() -> TestResult {
+        cleanup();
+        let run = (|| -> Result<(), &'static str> {
+            pair()?;
+            let dev = iface::lookup(VETH_A).ok_or("the veth is gone")?;
+            let before = received();
+            let (mut on_it, mut sent, mut early) = (false, false, false);
+            let any = poll_devices(|| {
+                on_it = narf_memory::softirq_stack::on_it();
+                sent = dev.xmit(&broadcast()).is_ok();
+                early = received() != before;
+                true
+            });
+            if !any || !sent {
+                return Err("veth transmit");
+            }
+            if !on_it {
+                return Err("the poll ran on the caller's stack");
+            }
+            if early {
+                return Err("a frame was received within the poll");
+            }
+            if received() != before + 1 {
+                return Err("the frame was not received when the poll was over");
+            }
+            Ok(())
+        })();
+        cleanup();
+        result(run)
+    }
+    kernel_test_in!("net/softnet", smoke_poll_devices_is_a_round_of_the_backlog);
 
     const LOOP: &str = "softnetloop";
     static ENTERED: AtomicU32 = AtomicU32::new(0);
