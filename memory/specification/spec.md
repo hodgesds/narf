@@ -2065,6 +2065,7 @@ impl AddressSpace {
     /// Install this address space's architecture root for the current CPU.
     pub fn activate(&self) -> Result<(), AddressSpaceError>;
     /// One ownership-integrated same-root page-out submission.
+    /// A page without a leaf stays for this; reclaim takes it as one that several have.
     pub unsafe fn swap_out_private_batch(
         &self,
         base: VirtAddr,
@@ -2101,9 +2102,9 @@ impl AddressSpace {
     /// Region backing; huge mappings are copied and installed eagerly. A mapping
     /// of shared memory (SHMEM or SYSV_SHM, with FILE_DEMAND) has no backing in
     /// the child: each page comes from the file with its first fault there. A page
-    /// that the parent gave up with `MADV_FREE` and has not written to since is not
-    /// in the child either, which finds zeroes there, so that it goes without swap
-    /// (Linux frees it for both, `ttu_anon_lazyfree_folio`).
+    /// that the parent gave up with `MADV_FREE` and has not written to since is there
+    /// for the child as it was, and the child has given it up too: it gets a leaf that
+    /// says so (`copy_present_ptes`).
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
     /// Enter such a child in the family of its parent, by which reclaim and migration
     /// find who has a page without a leaf (`fork_family`). O(log n) of the address
@@ -2237,7 +2238,8 @@ impl AddressSpace {
     /// one that a pin or a fork in progress holds stays as it is for them, and the
     /// mapping gets an empty page of the pool. Without one there it keeps its page, and
     /// the answer is `AllocationFailed` (ENOMEM) once the rest is done. `MADV_FREE`
-    /// gives resident pages up lazily and drops swapped ones.
+    /// gives resident pages up lazily, those that a fork shares too, and drops swapped
+    /// ones.
     pub fn madvise_dontneed(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
     pub fn madvise_dontneed_locked(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
@@ -2618,6 +2620,9 @@ impl AddressSpace {
     pub fn quiesce_swap(&self) -> SwapQuiesced<'_>;
     /// `va` is swapped out, or on its way to or from swap.
     pub fn is_page_swapping(&self, va: VirtAddr) -> bool;
+    /// Bytes of `[base, base + len)` up to the end of its last page that is in swap, or on
+    /// its way there or back; 0 without one. For a core dump.
+    pub fn swapped_extent(&self, base: VirtAddr, len: u64) -> u64;
     /// Serialize ordinary shared-alias publication and retirement for one
     /// address-space incarnation against cross-address-space migration.
     pub fn with_address_space_shared_mapping_transaction<R>(
@@ -2841,8 +2846,10 @@ impl AddressSpace {
     /// descriptor, guard markers, page tables — so a file that grows again
     /// faults the range back in place (Linux `unmap_mapping_range`). The
     /// outcome distinguishes retention from the fallback to full range
-    /// removal (windows intersecting swap-backed pages or a huge leaf),
-    /// so upper file-owner tables mirror exactly what memory did. The
+    /// removal (windows intersecting a huge leaf),
+    /// so upper file-owner tables mirror exactly what memory did. The private
+    /// pages of the window go too, those in swap as well; one on its way to swap
+    /// or back refuses the window with InSwap, for the caller to wait. The
     /// pass also cancels in-flight demand claims in the window (the
     /// removal paths' `retain_outside` discipline, applied to the
     /// retained window under the same lock hold), so a fault that
@@ -3877,7 +3884,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   no memory for a page table (aarch64). So whatever takes a page out of a
   region, moves it to another address or frame, or ends the address space
   takes its owner along by the region's backing, whether there is a leaf or
-  not. A page that fork left without a leaf has no owner either: `mprotect`
+  not. A page that fork left without a leaf has no owner either, and fork leaves all
+  without one but those given up with `MADV_FREE`: `mprotect`
   (`rewrite_perms_pages`), `remap_page` and private relocation
   (`MREMAP_DONTUNMAP` included) record one with the leaf that they install;
   KSM, migration and `refresh_shared_page` leave such a page without both. The
@@ -4379,7 +4387,10 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   maps the one page that is needed, and has pages around it read into the swap
   cache. Teardown atomically clears all stable swap leaves and discards their
   slots as one backend batch. Fork gives the child a reference to each slot.
-  Pages of files and locked pages stay resident.
+  Locked pages stay resident. The private pages of a mapping of a file go to swap
+  like those of anonymous memory, the ones too that nobody wrote to: each is a copy
+  of the mapping's own, where Linux maps the page of the file until the first
+  write, and drops that. Pages behind `PROT_NONE` go like others.
 - **A page of shared memory is in its file or in swap, never in both** (`shmem`; Linux
   `shmem_writeout`, `shmem_swapin_folio`). The file has one reference to the page's frame,
   and so has each mapping, from the fault that gets it to the unmap. To write a page out,
@@ -4410,27 +4421,50 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   them. With every holder's page marked the holders are settled: fork, mremap, munmap
   and mprotect wait, migration refuses the page, and a COW break of it or a first
   access to it is made again later.
-  Then `swap_out_shared_owned` puts the same swap entry, one slot with a
-  reference for each holder, into every leaf, retires all translations, writes
+  Then `swap_out_shared_owned` takes one slot with a
+  reference for each holder, puts the same swap entry into every leaf there is, retires
+  all translations, writes
   the frame once, and asks again whether a pin or a kernel write reached it: if
-  so, every leaf is as it was, empty ones too. Each holder then lets go under its
+  so, every leaf is as it was. Each holder then lets go under its
   region lock, and
   the references to the frame are dropped after the last one. The slot counts
-  once in the swap of the cgroup that the frame is charged to.
-- **Page tables that swap-out builds** (`install_swap_leaf`). A holder that has
-  touched nothing near the page has no table for the entry, where Linux built one
-  in the fork. Whoever is charged for its address space is charged for the tables,
-  past a limit if need be, and not the task that reclaims. They come from the
-  reserve that reclaim may use, never by way of reclaim; without memory for one the
-  page stays. A pass builds as many (`Budget`) as it frees such pages, 64, and a quarter of what
-  the node has above its `min` watermark, but not that for a cgroup. A page that
-  needs more stays, so a program with many children cannot have reclaim take more
-  memory than it gives.
+  once in the swap of the cgroup that the frame is charged to. A page goes this way too
+  if one has it alone and has no leaf for it: behind `PROT_NONE`, or while it waits for a
+  NUMA hint fault.
+- **A page in swap without a leaf has its swap entry where its region had the frame**
+  (`swap_leafless`, `RegionBacking::swap_entry`). A fork child that has touched nothing
+  has no page table for the entry, where Linux built one in the fork, and there is no leaf
+  behind `PROT_NONE`, where Linux has one. The slot of the frame is there in any case, as
+  the page table entry is on Linux. So swap-out allocates nothing for such a holder,
+  however many there are. The marker of an entry (`SWP_MARKER`) is a bit below the page
+  offset, which no frame has in its address. Every reader of the record takes such a slot
+  for an empty one, and a store into it is refused; only who asks for entries gets them:
+  swap faults, swapoff, `madvise(MADV_WILLNEED)` and readahead, fork, `pagemap`, `smaps`,
+  `VmSwap` and core dumps. The entry is copied, cut and moved with the record, so
+  `mremap`, `mprotect` and a split need nothing for it, and whoever drops a part of a
+  mapping drops the entries there first (`discard_swap_range`). A fork takes a reference to
+  each slot in batches of 64, and gives the child no page table. Whoever needs the page
+  puts the entry into the leaf first (`settle_entry`), under the region lock, with a
+  `Swapped` record beside it, and builds the page tables then, for which the address space
+  is charged. A page has such an entry or a record, never both.
+- **A page that `MADV_FREE` gave up goes once nobody who has it wants it** (`given_up`;
+  Linux `folio_mark_lazyfree` and `ttu_anon_lazyfree_folio`). The word of the frame says that
+  it was given up, and puts it among the pages of files. The leaf of each holder says
+  whether that one gave it up and has not written to it since. Fork makes a leaf for the
+  child for such a page alone, read-only, unused and with the same mark, and
+  `madvise(MADV_FREE)` makes one for a page that its program has not touched since a fork. So
+  a holder without a leaf wants the page. Reclaim marks the page `Evicting` for all
+  holders, as for swap. If the leaf of each says that it is not wanted, it takes them all
+  away, has every CPU forget them, asks again for a pin or a kernel write, and then each
+  holder lets go under its region lock and finds zeroes with its next access. If one wants
+  it, every leaf is as it was, and the page is one of anonymous memory again
+  (`folio_set_swapbacked`), which goes to swap. Without memory for the page table of such a
+  leaf the holder wants the page. A page that KSM merged is never given up.
 - **The holders of a private page are its owners in the reverse map and those of
   their fork family that have it without a leaf** (`fork_family`; Linux `anon_vma`
   and `rmap_walk_anon`). Fork makes no leaf and records no owner for a page of the
-  child, so a page there has neither before its first access, nor behind `PROT_NONE`
-  after a move. Address spaces
+  child that is not given up, so a page there has neither before its first access, nor
+  behind `PROT_NONE` after a move. Address spaces
   that forked from one another are in one family from the first fork on until
   their last user ends; `execve` makes one in none. Rows are weak references under a
   leaf lock. Whoever needs all holders compares what the reverse map names with

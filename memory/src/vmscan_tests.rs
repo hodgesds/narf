@@ -798,75 +798,199 @@ fn smoke_vmscan_given_up_pages_need_no_swap() -> TestResult {
 }
 kernel_test_in!("memory/vmscan", smoke_vmscan_given_up_pages_need_no_swap);
 
-/// A page that a program gave up before it forked goes without swap, though the child lives:
-/// that one has zeroes there. It has a page too that was given up and written to since.
-fn smoke_vmscan_given_up_page_goes_after_a_fork() -> TestResult {
-    const BASE: u64 = 0x0000_0080_3ae0_0000;
+/// The frame of page `index` of the mapping at `base`.
+fn frame_of(space: &AddressSpace, base: u64, index: u64) -> PhysAddr {
+    space
+        .page_backing(page(base, index))
+        .map_or(PhysAddr::new(0), |(_, phys)| phys)
+}
+
+/// Whether the page at `at` begins with `byte`, which faults it in.
+fn begins_with(space: &AddressSpace, at: VirtAddr, byte: u8) -> bool {
+    let mut got = [!byte; 1];
+    if space.copy_user_bytes_nofault(at, &mut got) != 1 {
+        // SAFETY: the fixture's live root; the ordinary fault path.
+        let faulted = unsafe { space.demand_alloc_page(at) };
+        if faulted.is_err() || space.copy_user_bytes_nofault(at, &mut got) != 1 {
+            return false;
+        }
+    }
+    got == [byte]
+}
+
+/// A pass for cgroup `id` that may not write to swap.
+fn take_without_swap(id: u32) -> usize {
+    let ctx = ReclaimCtx {
+        flags: ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP),
+        ..ReclaimCtx::for_memcg(id, 8)
+    };
+    shrink(&ctx, 60).freed
+}
+
+/// Run `body` with a program that has two pages in cgroup `id`, and with a fork of it that
+/// touches nothing, made once `before` is done with the parent.
+fn with_fork(
+    base: u64,
+    before: impl FnOnce(&AddressSpace) -> Check,
+    body: impl FnOnce(u32, &AddressSpace, &AddressSpace) -> Check,
+) -> TestResult {
     run(|| {
         let groups = Groups::new(&[None])?;
         let id = groups.id(0);
-        let parent = space_with(BASE, 2, id)?;
-        let frame = |space: &AddressSpace, index| {
-            space
-                .page_backing(page(BASE, index))
-                .map_or(PhysAddr::new(0), |(_, phys)| phys)
-        };
-        let frames = [0, 1].map(|index| frame(&parent, index));
-        let node = node_for_phys(frames[0].raw());
-        let given_up = parent.madvise_free(page(BASE, 0), 2 * PAGE_SIZE).is_ok();
-        // As a write of the kernel does.
-        // SAFETY: the fixture's live root.
-        let written = unsafe { crate::leaf::lazyfree_cancel_4kb(parent.root, page(BASE, 1)) };
-        let on_lists = on_list(id, node, Lru::InactiveFile).len();
-        let child = match fork_untouched(&parent) {
+        let parent = space_with(base, 2, id)?;
+        let child = match before(&parent).and_then(|()| fork_untouched(&parent)) {
             Ok(child) => child,
             Err(result) => {
                 leave(parent);
                 return Err(result);
             }
         };
-        let outcome = (|| {
-            check(
-                given_up && written && on_lists == 2,
-                "setup: two pages given up, one of them written to",
-            )?;
-            check(
-                [0, 1].map(|index| frame(&child, index)) == [PhysAddr::new(0), frames[1]],
-                "the child has the page given up, or not the one that was written to",
-            )?;
-            check(
-                cow::count(frames[0]) <= 1 && cow::count(frames[1]) == 2,
-                "the references of the two pages",
-            )?;
-            let ctx = ReclaimCtx {
-                flags: ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP),
-                ..ReclaimCtx::for_memcg(id, 8)
-            };
-            check(
-                shrink(&ctx, 60).freed == 1 && !is_here(&parent, page(BASE, 0)),
-                "the page that was given up stayed",
-            )?;
-            check(
-                [&parent, &child].map(|space| frame(space, 1)) == [frames[1]; 2],
-                "a page went that was written to",
-            )?;
-            // SAFETY: the fixture's live root; the ordinary fault path.
-            unsafe { child.demand_alloc_page(page(BASE, 0)) }
-                .map_err(|_| TestResult::Fail("the child gets no page"))?;
-            let mut byte = [0xffu8; 1];
-            check(
-                child.copy_user_bytes_nofault(page(BASE, 0), &mut byte) == 1 && byte == [0],
-                "the child does not begin with zeroes",
-            )
-        })();
+        crate::migrate::__resolve_for_test(&child);
+        let outcome = body(id, &parent, &child);
         leave(child);
         leave(parent);
         outcome
     })
 }
+
+/// A page that a program gave up before it forked is there for the child as it was, and goes
+/// without swap for both. One that was written to since stays.
+fn smoke_vmscan_given_up_page_goes_after_a_fork() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3ae0_0000;
+    let give_up = |parent: &AddressSpace| {
+        let given_up = parent.madvise_free(page(BASE, 0), 2 * PAGE_SIZE).is_ok();
+        // As a write of the kernel does.
+        // SAFETY: the fixture's live root.
+        let written = unsafe { crate::leaf::lazyfree_cancel_4kb(parent.root, page(BASE, 1)) };
+        check(
+            given_up && written,
+            "setup: two pages given up, one written to",
+        )
+    };
+    with_fork(BASE, give_up, |id, parent, child| {
+        let frames = [0, 1].map(|index| frame_of(parent, BASE, index));
+        check(
+            [0, 1].map(|index| frame_of(child, BASE, index)) == frames
+                && frames.iter().all(|phys| cow::count(*phys) == 2),
+            "the fork does not share a page that was given up",
+        )?;
+        check(
+            begins_with(child, page(BASE, 0), 0x40),
+            "the child does not find what the parent had",
+        )?;
+        let node = node_for_phys(frames[0].raw());
+        check(
+            on_list(id, node, Lru::InactiveFile).len() == 2,
+            "a page that was given up is not among those of files",
+        )?;
+        // It was read just now.
+        child.clear_refs(ClearRefs::All);
+        let gone = events(VmEvent::Pglazyfreed);
+        check(
+            take_without_swap(id) == 1 && events(VmEvent::Pglazyfreed) == gone + 1,
+            "not just the page that was given up went",
+        )?;
+        for space in [parent, child] {
+            check(
+                !is_here(space, page(BASE, 0)) && frame_of(space, BASE, 1) == frames[1],
+                "one of them kept the page, or lost the one that was written to",
+            )?;
+            check(
+                begins_with(space, page(BASE, 0), 0) && begins_with(space, page(BASE, 1), 0x41),
+                "not zeroes and the page that was written to",
+            )?;
+        }
+        check(
+            crate::swap_stats().resident == 0,
+            "a page that was given up went to swap",
+        )
+    })
+}
 kernel_test_in!(
     "memory/vmscan",
     smoke_vmscan_given_up_page_goes_after_a_fork
+);
+
+/// A page that a fork shares goes without swap once both gave it up, though the child never
+/// touched it. One that only the parent gave up is a page like any other again.
+fn smoke_vmscan_page_goes_that_all_gave_up() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3af0_0000;
+    with_fork(
+        BASE,
+        |_| Ok(()),
+        |id, parent, child| {
+            let kept = frame_of(parent, BASE, 1);
+            let node = node_for_phys(kept.raw());
+            check(
+                parent.madvise_free(page(BASE, 0), 2 * PAGE_SIZE).is_ok(),
+                "MADV_FREE of the parent",
+            )?;
+            crate::lru::drain_all();
+            // The page counts once, whoever else gives it up.
+            let given_up = events(VmEvent::Pglazyfree);
+            check(
+                child.madvise_free(page(BASE, 0), PAGE_SIZE).is_ok()
+                    && events(VmEvent::Pglazyfree) == given_up,
+                "MADV_FREE of the child",
+            )?;
+            check(
+                take_without_swap(id) == 1,
+                "not just the page went that both gave up",
+            )?;
+            for space in [parent, child] {
+                check(
+                    !is_here(space, page(BASE, 0)) && frame_of(space, BASE, 1) == kept,
+                    "one of them kept the page, or lost the one that the child wants",
+                )?;
+                check(
+                    begins_with(space, page(BASE, 0), 0) && begins_with(space, page(BASE, 1), 0x41),
+                    "not zeroes and the page that the child wants",
+                )?;
+            }
+            check(
+                !on_list(id, node, Lru::InactiveFile).contains(&kept)
+                    && !on_list(id, node, Lru::ActiveFile).contains(&kept),
+                "a page that somebody wants counts as given up",
+            )
+        },
+    )
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_page_goes_that_all_gave_up);
+
+/// The child writes to a page that the parent gave up before the fork. It has a copy then, which
+/// stays, and the page of the parent goes.
+fn smoke_vmscan_write_after_the_fork_keeps_the_copy() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3b00_0000;
+    let at = page(BASE, 0);
+    let give_up = |parent: &AddressSpace| {
+        (parent.madvise_free(at, PAGE_SIZE)).map_err(|_| TestResult::Fail("MADV_FREE"))
+    };
+    with_fork(BASE, give_up, |id, parent, child| {
+        // SAFETY: the fixture's live root; what a store does.
+        unsafe {
+            child
+                .cow_split_on_write(at)
+                .and_then(|()| child.remap_page(at))
+        }
+        .map_err(|_| TestResult::Fail("the copy of the child"))?;
+        let copy = frame_of(child, BASE, 0);
+        check(
+            copy != frame_of(parent, BASE, 0),
+            "the child wrote to the page of the parent",
+        )?;
+        check(
+            take_without_swap(id) == 1 && !is_here(parent, at),
+            "the page that the parent gave up stayed",
+        )?;
+        check(
+            frame_of(child, BASE, 0) == copy && begins_with(child, at, 0x40),
+            "the copy went, or is another one",
+        )
+    })
+}
+kernel_test_in!(
+    "memory/vmscan",
+    smoke_vmscan_write_after_the_fork_keeps_the_copy
 );
 
 /// A pass for a cgroup takes from the cgroups below it as well, and nothing from others; one

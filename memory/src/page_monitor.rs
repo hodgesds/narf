@@ -18,6 +18,7 @@
 use alloc::vec::Vec;
 
 use super::{AddressSpace, RegionMetadata, RegionPerms};
+use crate::region_backing::Slot;
 use crate::{PhysAddr, VirtAddr};
 
 /// Pages looked at with the region lock held: one leaf page table, Linux's
@@ -274,8 +275,8 @@ impl AddressSpace {
             let base = region.base.as_u64();
             let first = at.saturating_sub(base) / PAGE;
             let last = next.saturating_sub(base).div_ceil(PAGE);
-            for (index, phys) in region.phys.indexed_range(first as usize, last as usize) {
-                if phys.raw() != 0 || left == 0 {
+            for (index, slot) in region.phys.slots(first as usize, last as usize) {
+                if slot != Slot::Empty || left == 0 {
                     return (base + index as u64 * PAGE).clamp(at, next);
                 }
                 left -= 1;
@@ -373,14 +374,17 @@ impl AddressSpace {
                     view.flags |= PageView::GUARD;
                     continue;
                 }
-                if regions.swap_pages.contains_key(&va) {
+                let entry = if regions.swap_pages.contains_key(&va) {
                     // The region lock keeps this root's tables in place.
-                    if let Some(slot) = crate::swap::swap_entry_at(self.root, VirtAddr::new(va)) {
-                        view.frame = u64::from(slot.swap_type) | slot.offset << 5;
-                        view.sharers = crate::swap::entry_count(slot);
-                        view.flags |= PageView::SWAPPED | PageView::SOFT_DIRTY;
-                        continue;
-                    }
+                    crate::swap::swap_entry_at(self.root, VirtAddr::new(va))
+                } else {
+                    regions.kept_entry(va)
+                };
+                if let Some(entry) = entry {
+                    view.frame = u64::from(entry.swap_type) | entry.offset << 5;
+                    view.sharers = crate::swap::entry_count(entry);
+                    view.flags |= PageView::SWAPPED | PageView::SOFT_DIRTY;
+                    continue;
                 }
                 let phys = region.backing_at(((va - base) / PAGE) as usize);
                 if phys.raw() == 0 {

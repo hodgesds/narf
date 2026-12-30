@@ -32,8 +32,7 @@ use alloc::vec::Vec;
 use core::ops::ControlFlow;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::address_space::fork_family::{self, Budget};
-use crate::address_space::{AddressSpace, LateUser, PageUse, SharedSwapOut};
+use crate::address_space::{fork_family, AddressSpace, LateUser, PageUse, SharedSwapOut};
 use crate::frame::{cow, MAX_NUMA_NODES};
 use crate::lru::{self, Cluster, Counted, FileKey, Isolated, Lru, CLUSTER};
 use crate::reclaim::{AnonScan, ReclaimCtx, ReclaimFlags, SWAPPINESS_ANON_ONLY};
@@ -43,7 +42,7 @@ use crate::vmstat::{
     count_event, mod_node, node_pages, split_frame_word, NodeItem, PageKind, Reclaimer, VmEvent,
     ACTIVE, LAZYFREE, RECLAIM, REFERENCED, SWAPCACHE_ONLY, UNEVICTABLE, WORKINGSET,
 };
-use crate::{PhysAddr, PAGE_SIZE};
+use crate::{PhysAddr, VirtAddr, PAGE_SIZE};
 
 /// `DEF_PRIORITY`.
 const DEF_PRIORITY: u32 = 12;
@@ -451,7 +450,7 @@ struct Allowed {
 
 /// `shrink_folio_list`: free the pages of `taken` that may go, and put the others back.
 #[inline(never)]
-fn shrink_cluster(taken: &Cluster, allowed: Allowed, node: usize, budget: &mut Budget) -> Shrunk {
+fn shrink_cluster(taken: &Cluster, allowed: Allowed, node: usize) -> Shrunk {
     let mut shrunk = Shrunk::default();
     let mut fates = [Fate::Keep; CLUSTER];
     let mut spaces = Spaces::of_pass_for(allowed.by);
@@ -460,7 +459,7 @@ fn shrink_cluster(taken: &Cluster, allowed: Allowed, node: usize, budget: &mut B
         *fate = first_look(page, allowed, &mut spaces, &mut shrunk);
     }
     free_files(pages, &mut fates, node, &mut shrunk);
-    swap_out(pages, &mut fates, &mut spaces, &mut shrunk, budget);
+    swap_out(pages, &mut fates, &mut spaces, &mut shrunk);
     drop(spaces);
     let mut activated = 0;
     for (page, fate) in pages.iter().zip(&mut fates) {
@@ -634,10 +633,9 @@ fn swap_out(
     fates: &mut [Fate; CLUSTER],
     spaces: &mut Spaces,
     shrunk: &mut Shrunk,
-    budget: &mut Budget,
 ) {
     // Addresses by root, so that neighbours go together, and what several have, or somebody
-    // whom the reverse map does not name.
+    // whom the reverse map does not name, or who has no leaf for it.
     let mut alone: Vec<(u64, u64, PhysAddr)> = Vec::new();
     let mut shared: Vec<u64> = Vec::new();
     let mut of_files: Vec<Isolated> = Vec::new();
@@ -684,21 +682,28 @@ fn swap_out(
         let mut candidates = Vec::new();
         user.collect_anon_reclaim_candidates_at(&mut candidates, &pages, scan);
         let plan = crate::reclaim::plan_reclaim_ranges(&candidates, pages.len(), pages.len());
-        if plan.ranges.is_empty() {
-            continue;
+        let mut swapped = 0;
+        if !plan.ranges.is_empty() {
+            // What it looks at and takes is counted with the list.
+            let ctx = ReclaimCtx {
+                flags: ReclaimFlags::empty(),
+                ..ReclaimCtx::global(pages.len())
+            };
+            // SAFETY: `spaces` keeps the address space, whose root is live, and the executor
+            // checks every range against it.
+            swapped = unsafe { user.swap_out_reclaim_plan(&plan, &ctx) }.swapped_pages;
+            shrunk.freed += swapped as u64;
         }
-        // What it looks at and takes is counted with the list.
-        let ctx = ReclaimCtx {
-            flags: ReclaimFlags::empty(),
-            ..ReclaimCtx::global(pages.len())
-        };
-        // SAFETY: `spaces` keeps the address space, whose root is live, and the executor
-        // checks every range against it.
-        let report = unsafe { user.swap_out_reclaim_plan(&plan, &ctx) };
-        shrunk.freed += report.swapped_pages as u64;
+        if swapped != pages.len() {
+            for &(va, phys) in &pages {
+                if user.lacks_leaf(VirtAddr::new(va), phys) {
+                    shared.push(phys.raw());
+                }
+            }
+        }
     }
     if !shared.is_empty() {
-        let gone = SharedSwapOut { spaces, budget }.swap_out_frames(&shared, shared.len(), scan);
+        let gone = SharedSwapOut { spaces }.swap_out_frames(&shared, shared.len(), scan);
         shrunk.freed += gone as u64;
     }
     if !of_files.is_empty() {
@@ -717,23 +722,26 @@ fn swap_out(
 }
 
 /// `shrink_folio_list` for a page that its program gave up with `MADV_FREE`: it goes, unless
-/// it was written to since. Then it is a page like any other again.
+/// it was written to since, or somebody else has it who wants it. Then it is a page like any
+/// other again.
 fn discard(spaces: &mut Spaces, phys: PhysAddr) -> Fate {
-    let Some(owner) = crate::rmap::sole_owner(phys) else {
-        // Several have it, so it was written to before a fork, or nobody has it mapped any more.
-        take_back(phys);
-        return Fate::Activate;
+    let shares = crate::ksm::is_merged(phys) || cow::count_beside_cache(phys) > 1;
+    let owner = crate::rmap::sole_owner(phys).filter(|_| !shares);
+    let discarded = match owner {
+        Some(owner) => spaces
+            .get(owner.root)
+            .and_then(|space| space.discard_lazyfree_page(owner.va, phys)),
+        None => SharedSwapOut { spaces }.discard_page(phys),
     };
-    let Some(space) = spaces.get(owner.root) else {
-        return Fate::Keep;
-    };
-    match space.discard_lazyfree_page(owner.va, phys) {
+    match discarded {
         Some(true) => Fate::Gone,
         Some(false) => {
             take_back(phys);
             Fate::Activate
         }
-        None => Fate::Keep,
+        None if owner.is_some() => Fate::Keep,
+        // Not everybody who has it was found. It stays given up.
+        None => Fate::Activate,
     }
 }
 
@@ -757,7 +765,6 @@ pub(crate) fn reclaim_pages(pages: &[Isolated]) -> usize {
         by: 0,
         only_writeback: false,
     };
-    let mut budget = Budget::of_pass(&ReclaimCtx::global(pages.len()));
     let mut freed = 0;
     for part in pages.chunks(CLUSTER) {
         let mut taken = Cluster::new();
@@ -765,7 +772,7 @@ pub(crate) fn reclaim_pages(pages: &[Isolated]) -> usize {
             taken.push(*page);
         }
         let node = crate::frame::node_for_phys(part[0].phys.raw());
-        freed += shrink_cluster(&taken, allowed, node, &mut budget).freed as usize;
+        freed += shrink_cluster(&taken, allowed, node).freed as usize;
     }
     freed
 }
@@ -809,8 +816,6 @@ struct Pass<'a> {
     /// `nr`: what the pass over this node met, and of how many pages.
     met: Shrunk,
     taken: u64,
-    /// For those who have a page without a leaf.
-    budget: Budget,
     /// It may sleep: the caller holds no lock, and nobody waits for it.
     may_wait: bool,
     full_walk: bool,
@@ -882,7 +887,6 @@ impl<'a> Pass<'a> {
             scanned: 0,
             met: Shrunk::default(),
             taken: 0,
-            budget: Budget::of_pass(ctx),
             may_wait: !has(ReclaimFlags::NO_UNMAP)
                 && match Reclaimer::of(ctx) {
                     // For a cgroup it does what a task or a worker does on Linux.
@@ -1168,7 +1172,7 @@ impl<'a> Pass<'a> {
             only_writeback: self.kswapd && throttle::is_only_writeback(node),
             ..self.allowed
         };
-        let shrunk = shrink_cluster(&taken, allowed, node, &mut self.budget);
+        let shrunk = shrink_cluster(&taken, allowed, node);
         mod_node(node, isolated(file), -(count as i64));
         if let Some((_, steal)) = by {
             lru::count_state(id, node, steal, shrunk.freed);

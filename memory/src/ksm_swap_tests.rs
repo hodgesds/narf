@@ -19,7 +19,7 @@ use crate::ksm_tests::{
 };
 use crate::paging::flags_at;
 use crate::reclaim::AnonScan;
-use crate::swap::{swap_entry_at, SwapPte};
+use crate::swap::SwapPte;
 use crate::vmstat::{events, VmEvent};
 use crate::{MemSizeStats, PhysAddr, VirtAddr, ZramBackend};
 
@@ -49,8 +49,10 @@ fn frame(space: &AddressSpace, at: u64) -> PhysAddr {
         .map_or(PhysAddr::new(0), |(_, phys)| phys)
 }
 
+/// The swap entry of the page at `at`, in a leaf or not.
 fn entry(space: &AddressSpace, at: u64) -> Option<SwapPte> {
-    swap_entry_at(space.root, VirtAddr::new(at))
+    let table = space.regions.lock();
+    space.swap_entry(&table, at)
 }
 
 /// Whether the page at `at` is full of `byte`, which faults it in.

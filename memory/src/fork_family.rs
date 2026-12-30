@@ -8,7 +8,8 @@
 //! private page are found.
 //!
 //! A fork gives the child the pages of its parent without a leaf and without an
-//! owner in the reverse map. So whoever needs everybody who has a page asks the reverse map,
+//! owner in the reverse map, but for those that the parent gave up ([`super::given_up`]). So
+//! whoever needs everybody who has a page asks the reverse map,
 //! and where that names fewer than the page has references, the families of those
 //! ([`Places::find_others`]).
 //!
@@ -48,7 +49,6 @@ use narf_lib::tcb_map::TcbMap;
 
 use super::moved_ranges::{Cursor, Search};
 use super::{AddressSpace, RegionPerms, RegionTable};
-use crate::reclaim::ReclaimCtx;
 use crate::rmap::Owner;
 use crate::{PhysAddr, VirtAddr};
 
@@ -73,49 +73,6 @@ fn shard(family: u64) -> &'static IrqSafeSpinLock<Members> {
 /// Address spaces taken from a list, or mappings asked for a page, under one hold of a lock,
 /// which keeps interrupts off.
 const BATCH: usize = 64;
-
-/// Page tables that a pass may build before it has freed a page.
-///
-/// A holder that has touched nothing near a page has no table for the swap entry, and a
-/// program decides how many such holders there are. So a pass builds this many, a part of
-/// what lies above the reserve of the node, and one more for each page that it frees. A
-/// page that needs more stays for now. Mostly the first page of 2 MiB needs one for each
-/// holder, and the others none. Linux has built them all in the fork.
-const SPARE_TABLES: usize = 64;
-
-/// What one pass of reclaim may still do for those who have a page without a leaf (part of
-/// its `scan_control`).
-#[derive(Debug)]
-pub(crate) struct Budget {
-    /// How many page tables it may build. `None` before the first page.
-    tables: Option<usize>,
-    /// The cgroup that it is for, 0 for none.
-    memcg: u64,
-}
-
-impl Budget {
-    /// Of the pass of `ctx`.
-    pub(crate) fn of_pass(ctx: &ReclaimCtx) -> Self {
-        Self {
-            tables: None,
-            memcg: ctx.memcg,
-        }
-    }
-
-    /// What is left of [`SPARE_TABLES`] and the rest. A cgroup at its limit is charged for
-    /// the tables, so memory that is free elsewhere is no help to it.
-    pub(crate) fn tables(&mut self) -> &mut usize {
-        let memcg = self.memcg;
-        self.tables.get_or_insert_with(|| {
-            if memcg != 0 {
-                return SPARE_TABLES;
-            }
-            let node = crate::frame::local_node();
-            let reserve = crate::reclaim::watermark_min_node(node) as usize;
-            SPARE_TABLES + crate::frame::node_free(node).saturating_sub(reserve) / 4
-        })
-    }
-}
 
 /// Call `each` for the address spaces of `family` whose number is not below `oldest`, and
 /// whose page-table root `wants` names, until it breaks off. It gets the root too. No lock is

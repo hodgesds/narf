@@ -6,15 +6,99 @@
 //!
 //! The logical length records the prefix admitted by callers; absent blocks
 //! inside that prefix read as zero. It never determines storage allocation.
+//!
+//! The slot of a page that is in swap and has no leaf for its swap entry holds that
+//! entry, as the entry of the page table does on Linux. The marker of a swap entry is a bit
+//! that no frame has in its address. Such a slot reads as zero, and only
+//! [`RegionBacking::swap_entry`] and its like tell what is in it. It is copied and moved
+//! with the others.
 
 use alloc::vec::Vec;
 use core::ops::Index;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::swap::SwapPte;
 use crate::PhysAddr;
 
 const BLOCK_PAGES: usize = 64;
 static ZERO: PhysAddr = PhysAddr::new(0);
+
+const _: () = assert!(crate::paging::SWP_MARKER < crate::PAGE_SIZE);
+
+/// Whether `slot` holds a swap entry, and not a frame.
+#[inline]
+fn is_entry(slot: PhysAddr) -> bool {
+    SwapPte::is_swap_pte(slot.raw())
+}
+
+/// What the slot of a page holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    Empty,
+    Frame(PhysAddr),
+    /// The page is in swap.
+    Entry(SwapPte),
+}
+
+impl Slot {
+    fn of(slot: PhysAddr) -> Self {
+        match SwapPte::decode(slot.raw()) {
+            Some(entry) => Self::Entry(entry),
+            None if slot.raw() == 0 => Self::Empty,
+            None => Self::Frame(slot),
+        }
+    }
+}
+
+/// The runs of `slots` without a swap entry, `slots[0]` being that of page `first`.
+struct Frames<'a> {
+    first: usize,
+    slots: &'a [PhysAddr],
+    /// There is no swap entry to look for.
+    plain: bool,
+}
+
+/// How many of `slots` come before the next run without a swap entry, and how long that is.
+fn next_run<'a>(plain: bool, slots: impl ExactSizeIterator<Item = &'a PhysAddr>) -> [usize; 2] {
+    if plain {
+        return [0, slots.len()];
+    }
+    let mut before = 0;
+    let mut run = 0;
+    for slot in slots {
+        match (is_entry(*slot), run) {
+            (true, 0) => before += 1,
+            (true, _) => break,
+            (false, _) => run += 1,
+        }
+    }
+    [before, run]
+}
+
+impl<'a> Iterator for Frames<'a> {
+    type Item = (usize, &'a [PhysAddr]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let slots = self.slots;
+        let [before, run] = next_run(self.plain, slots.iter());
+        let first = self.first + before;
+        let (frames, rest) = slots[before..].split_at(run);
+        self.first = first + run;
+        self.slots = rest;
+        (run != 0).then_some((first, frames))
+    }
+}
+
+impl DoubleEndedIterator for Frames<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let slots = self.slots;
+        let [after, run] = next_run(self.plain, slots.iter().rev());
+        let end = slots.len() - after;
+        let (rest, frames) = slots[..end].split_at(end - run);
+        self.slots = rest;
+        (run != 0).then_some((self.first + rest.len(), frames))
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Block {
@@ -87,6 +171,8 @@ pub struct RegionBacking {
     area_page: u64,
     /// See [`Self::home_offset`].
     home_offset: u64,
+    /// How many slots hold a swap entry.
+    entries: usize,
     #[cfg(any(test, feature = "kernel-test"))]
     fail_next_reserve: bool,
 }
@@ -111,6 +197,7 @@ impl RegionBacking {
             area: AreaId(AtomicU64::new(0)),
             area_page: 0,
             home_offset: 0,
+            entries: 0,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         }
@@ -149,6 +236,7 @@ impl RegionBacking {
             area: AreaId::default(),
             area_page: 0,
             home_offset: 0,
+            entries: 0,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         })
@@ -229,8 +317,68 @@ impl RegionBacking {
             self.block_position(bucket)
                 .ok()
                 .and_then(|block| self.blocks[block].slots.get(slot))
+                .filter(|slot| !is_entry(**slot))
                 .unwrap_or(&ZERO),
         )
+    }
+
+    /// The swap entry that page `index` has in the place of a frame.
+    pub(crate) fn swap_entry(&self, index: usize) -> Option<SwapPte> {
+        if self.entries == 0 || index >= self.len {
+            return None;
+        }
+        let (bucket, slot) = self.place(index);
+        let block = &self.blocks[self.block_position(bucket).ok()?];
+        SwapPte::decode(block.slots.get(slot)?.raw())
+    }
+
+    /// Page `index`, whose frame was taken out of its slot just now, is in swap, and the slot
+    /// holds `entry` from here on.
+    pub(crate) fn keep_swap_entry(&mut self, index: usize, entry: SwapPte) {
+        let slot = (self.get_mut(index)).expect("a page that had a frame has a slot");
+        assert_eq!(slot.raw(), 0, "a swap entry in the place of a frame");
+        *slot = PhysAddr::new(entry.encode());
+        self.entries += 1;
+    }
+
+    /// Take the swap entry of page `index` out of its slot, which is empty then.
+    pub(crate) fn take_swap_entry(&mut self, index: usize) -> Option<SwapPte> {
+        let entry = self.swap_entry(index)?;
+        let (bucket, slot) = self.place(index);
+        let block = self.block_position(bucket).ok()?;
+        self.blocks[block].slots[slot] = ZERO;
+        self.entries -= 1;
+        Some(entry)
+    }
+
+    /// How many pages have their swap entry here.
+    pub(crate) fn swap_entry_count(&self) -> usize {
+        self.entries
+    }
+
+    /// Those of the pages `first..end` that have, in ascending order, and the entries.
+    pub(crate) fn swap_entries(
+        &self,
+        first: usize,
+        end: usize,
+    ) -> impl Iterator<Item = (usize, SwapPte)> + '_ {
+        let end = if self.entries == 0 { first } else { end };
+        self.raw_chunks(first, end).flat_map(|(first, slots)| {
+            (slots.iter().enumerate())
+                .filter_map(move |(i, slot)| Some((first + i, SwapPte::decode(slot.raw())?)))
+        })
+    }
+
+    /// Those of the pages `first..end` that have a slot, in ascending order, and what it
+    /// holds.
+    pub(crate) fn slots(
+        &self,
+        first: usize,
+        end: usize,
+    ) -> impl Iterator<Item = (usize, Slot)> + '_ {
+        self.raw_chunks(first, end).flat_map(|(first, slots)| {
+            (slots.iter().enumerate()).map(move |(i, slot)| (first + i, Slot::of(*slot)))
+        })
     }
 
     pub fn first(&self) -> Option<&PhysAddr> {
@@ -285,14 +433,15 @@ impl RegionBacking {
         Ok(())
     }
 
-    /// Mutate only an explicitly reserved block; never allocates.
+    /// Mutate only an explicitly reserved block; never allocates. `None` as well for a slot
+    /// that holds a swap entry, which no store may drop.
     pub fn get_mut(&mut self, index: usize) -> Option<&mut PhysAddr> {
         if index >= self.len {
             return None;
         }
         let (bucket, slot) = self.place(index);
         let at = self.block_position(bucket).ok()?;
-        self.blocks[at].slots.get_mut(slot)
+        (self.blocks[at].slots.get_mut(slot)).filter(|slot| !is_entry(**slot))
     }
 
     /// Allocated slots with their original virtual page indices. Missing
@@ -311,8 +460,24 @@ impl RegionBacking {
             .flat_map(|(first, slots)| slots.iter().enumerate().map(move |(i, p)| (first + i, p)))
     }
 
-    /// Bounded contiguous slices, paired with absolute region page offsets.
+    /// Bounded contiguous slices, paired with absolute region page offsets. A slot with a
+    /// swap entry is in none of them, like one that is not there.
     pub fn chunks(
+        &self,
+        first: usize,
+        end: usize,
+    ) -> impl DoubleEndedIterator<Item = (usize, &[PhysAddr])> + '_ {
+        let plain = self.entries == 0;
+        self.raw_chunks(first, end)
+            .flat_map(move |(first, slots)| Frames {
+                first,
+                slots,
+                plain,
+            })
+    }
+
+    /// [`Self::chunks`] with the slots that hold a swap entry.
+    fn raw_chunks(
         &self,
         first: usize,
         end: usize,
@@ -352,12 +517,16 @@ impl RegionBacking {
             let used = end.saturating_sub(b.first).min(b.slots.len());
             b.slots.truncate(used);
         }
+        if self.entries != 0 {
+            self.entries = self.swap_entries(0, len).count();
+        }
     }
 
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.len = 0;
         self.head = 0;
+        self.entries = 0;
     }
 
     /// Put `pages` pages without a frame before the first one: what was page `i` is
@@ -393,7 +562,7 @@ impl RegionBacking {
         // not retain twice the necessary metadata capacity.
         let mut count = 0usize;
         let mut previous = None;
-        for (start, slots) in self.chunks(first, end) {
+        for (start, slots) in self.raw_chunks(first, end) {
             let lo = (start - first) / BLOCK_PAGES;
             let hi = (start - first + slots.len() - 1) / BLOCK_PAGES;
             count += usize::from(previous != Some(lo)) + usize::from(hi != lo);
@@ -402,13 +571,14 @@ impl RegionBacking {
         copy.blocks
             .try_reserve_exact(count)
             .map_err(|_| BackingAllocError)?;
-        for (start, slots) in self.chunks(first, end) {
+        for (start, slots) in self.raw_chunks(first, end) {
             for (i, &p) in slots.iter().enumerate() {
                 // Preserve reserved zero slots as well: fault claims and swap
                 // slots can be in flight while metadata is split or cloned.
                 let index = start + i - first;
                 copy.reserve_slot(index)?;
                 *copy.get_mut(index).unwrap() = p;
+                copy.entries += usize::from(is_entry(p));
             }
         }
         Ok(copy)
@@ -437,6 +607,7 @@ impl RegionBacking {
             area: self.area.clone(),
             area_page: self.area_page,
             home_offset: self.home_offset,
+            entries: self.entries,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         })
@@ -516,12 +687,14 @@ impl RegionBacking {
         let end = first
             .checked_add(other.len)
             .expect("region backing length overflow");
-        for (i, &p) in other.indexed() {
-            let index = first + i;
-            self.reserve_slot(index)
-                .expect("region backing allocation failed");
-            *self.get_mut(index).unwrap() = p;
+        for (at, slots) in other.raw_chunks(0, other.len) {
+            for (index, &p) in (first + at..).zip(slots) {
+                self.reserve_slot(index)
+                    .expect("region backing allocation failed");
+                *self.get_mut(index).unwrap() = p;
+            }
         }
+        self.entries += other.entries;
         self.len = end;
         self.join_area(first, other);
         other.clear();
@@ -541,13 +714,16 @@ impl RegionBacking {
     pub fn try_append_at(&mut self, pages: usize, other: &Self) -> Result<(), BackingAllocError> {
         let before = self.len;
         debug_assert!(before <= pages);
-        for (i, &phys) in other.indexed() {
-            if self.reserve_slot(pages + i).is_err() {
-                self.truncate(before);
-                return Err(BackingAllocError);
+        for (at, slots) in other.raw_chunks(0, other.len) {
+            for (index, &phys) in (pages + at..).zip(slots) {
+                if self.reserve_slot(index).is_err() {
+                    self.truncate(before);
+                    return Err(BackingAllocError);
+                }
+                *self.get_mut(index).ok_or(BackingAllocError)? = phys;
             }
-            *self.get_mut(pages + i).ok_or(BackingAllocError)? = phys;
         }
+        self.entries += other.entries;
         if other.len != 0 {
             self.len = self.len.max(pages + other.len);
         }
@@ -555,6 +731,7 @@ impl RegionBacking {
         Ok(())
     }
 
+    /// [`Self::chunks`] to be changed.
     pub fn for_each_chunk_mut(
         &mut self,
         first: usize,
@@ -562,15 +739,25 @@ impl RegionBacking {
         mut f: impl FnMut(usize, &mut [PhysAddr]),
     ) {
         let head = self.head;
+        let plain = self.entries == 0;
         let (first, end) = (first.saturating_add(head), end.min(self.len) + head);
         for block in &mut self.blocks {
             let start = first.max(block.first);
             let last = end.min(block.first.saturating_add(block.slots.len()));
             if start < last {
-                f(
-                    start - head,
-                    &mut block.slots[start - block.first..last - block.first],
-                );
+                let slots = &mut block.slots[start - block.first..last - block.first];
+                let mut at = start - head;
+                if plain {
+                    f(at, slots);
+                    continue;
+                }
+                for run in slots.chunk_by_mut(|a, b| is_entry(*a) == is_entry(*b)) {
+                    let pages = run.len();
+                    if !is_entry(run[0]) {
+                        f(at, run);
+                    }
+                    at += pages;
+                }
             }
         }
     }
@@ -799,6 +986,84 @@ mod tests {
         Ok(())
     }
 
+    /// A swap entry stays with its page in every copy and piece, and no reader takes it for
+    /// a frame.
+    fn swap_entries_model() -> Result<(), &'static str> {
+        let entry = |n: usize| SwapPte {
+            swap_type: 3,
+            offset: n as u64,
+        };
+        let is_kept = |n: usize| n.is_multiple_of(3) || (70..90).contains(&n);
+        let page = |n: usize| PhysAddr::new((n as u64 + 1) << 12);
+        let mut backing: RegionBacking = (0..200).map(page).collect();
+        for n in (0..200).filter(|&n| is_kept(n)) {
+            *backing.get_mut(n).ok_or("a frame has no slot")? = ZERO;
+            backing.keep_swap_entry(n, entry(n));
+        }
+        // `backing` has the pages from `first` on at `at`, and nothing else.
+        let holds = |backing: &RegionBacking, at: usize, first: usize, pages: usize| {
+            let kept = (first..first + pages).filter(|&n| is_kept(n));
+            let frames = |n: &usize| !is_kept(*n);
+            let there = (first..first + pages).filter(frames);
+            backing.swap_entry_count() == kept.clone().count()
+                && (backing.swap_entries(0, backing.len()))
+                    .eq(kept.clone().map(|n| (at + n - first, entry(n))))
+                && kept.clone().all(|n| {
+                    let index = at + n - first;
+                    backing[index].raw() == 0 && backing.swap_entry(index) == Some(entry(n))
+                })
+                && (backing.indexed().filter(|(_, phys)| phys.raw() != 0))
+                    .map(|(index, phys)| (index, *phys))
+                    .eq(there.clone().map(|n| (at + n - first, page(n))))
+                && (backing.indexed().rev().filter(|(_, phys)| phys.raw() != 0))
+                    .map(|(index, _)| index)
+                    .eq(there.rev().map(|n| at + n - first))
+                && (backing.slots(at, at + pages)).all(|(_, slot)| slot != Slot::Empty)
+        };
+        if !holds(&backing, 0, 0, 200) {
+            return Err("an entry is lost, or taken for a frame");
+        }
+        if backing.get_mut(0).is_some() {
+            return Err("a store may drop an entry");
+        }
+        let copy = backing.try_clone().map_err(|_| "clone failed")?;
+        let mut head = backing.try_window(0, 75).map_err(|_| "split failed")?;
+        let mut tail = backing.try_window(75, 125).map_err(|_| "split failed")?;
+        if !holds(&copy, 0, 0, 200) || !holds(&head, 0, 0, 75) || !holds(&tail, 0, 75, 125) {
+            return Err("a piece has other entries");
+        }
+        let mut joined = head.try_clone().map_err(|_| "clone failed")?;
+        joined.try_append_at(75, &tail).map_err(|_| "join failed")?;
+        head.append(&mut tail);
+        if !holds(&joined, 0, 0, 200) || !holds(&head, 0, 0, 200) || tail.swap_entry_count() != 0 {
+            return Err("joined pieces have other entries");
+        }
+        head.prepend(7);
+        if !holds(&head, 7, 0, 200) {
+            return Err("pages before the first one moved the entries wrongly");
+        }
+        // Frames can be taken out between entries.
+        joined.for_each_chunk_mut(0, 200, |_, slots| slots.fill(ZERO));
+        if joined.indexed().any(|(_, phys)| phys.raw() != 0) || joined.swap_entry_count() == 0 {
+            return Err("a frame stayed, or an entry went with the frames");
+        }
+        for n in 0..200 {
+            if joined.take_swap_entry(n) != is_kept(n).then(|| entry(n)) {
+                return Err("another entry came out");
+            }
+        }
+        if joined.swap_entry_count() != 0
+            || joined.slots(0, 200).any(|(_, slot)| slot != Slot::Empty)
+        {
+            return Err("something is left");
+        }
+        backing.truncate(80);
+        if !holds(&backing, 0, 0, 80) {
+            return Err("the entries behind a new end are still counted");
+        }
+        Ok(())
+    }
+
     fn dense_model() -> Result<(), &'static str> {
         let mut seed = 41u64;
         let mut backing = RegionBacking::new();
@@ -847,6 +1112,10 @@ mod tests {
     fn sparse_backing_prepended_model() {
         prepended_model().unwrap();
     }
+    #[test]
+    fn sparse_backing_swap_entries() {
+        swap_entries_model().unwrap();
+    }
 
     #[cfg(feature = "kernel-test")]
     fn smoke_sparse_backing_distant_split() -> narf_kernel_test::TestResult {
@@ -875,4 +1144,13 @@ mod tests {
     }
     #[cfg(feature = "kernel-test")]
     narf_kernel_test::kernel_test_in!("memory", smoke_sparse_backing_prepended_model);
+    #[cfg(feature = "kernel-test")]
+    fn smoke_sparse_backing_swap_entries() -> narf_kernel_test::TestResult {
+        match swap_entries_model() {
+            Ok(()) => narf_kernel_test::TestResult::Pass,
+            Err(e) => narf_kernel_test::TestResult::Fail(e),
+        }
+    }
+    #[cfg(feature = "kernel-test")]
+    narf_kernel_test::kernel_test_in!("memory", smoke_sparse_backing_swap_entries);
 }
