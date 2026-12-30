@@ -6233,7 +6233,7 @@ fn smoke_frame_x86_64_run_narf_testbin() -> TestResult {
 
     // Stash the user AS so Mmap/Munmap handlers can find it via
     // the installed lookup.
-    *USER_AS.lock() = Some(proc.address_space.clone());
+    drop(USER_AS.replace(Some(proc.address_space.clone())));
 
     if proc.address_space.activate().is_err() {
         return TestResult::Fail("activate failed");
@@ -6491,7 +6491,7 @@ fn smoke_frame_x86_64_run_narf_libc_validate() -> TestResult {
         Err(_) => return TestResult::Fail("load_user_process_with failed on narf-libc-validate"),
     };
 
-    *USER_AS.lock() = Some(proc.address_space.clone());
+    drop(USER_AS.replace(Some(proc.address_space.clone())));
 
     if proc.address_space.activate().is_err() {
         return TestResult::Fail("activate failed");
