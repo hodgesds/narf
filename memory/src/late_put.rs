@@ -138,7 +138,21 @@ impl LateUser {
     /// is no memory to keep track of it.
     pub fn of(space: &Arc<AddressSpace>) -> Option<Self> {
         let mut held = Held::empty()?;
-        held.user = Some(space.mmget_not_zero()?);
+        let Some(user) = space.mmget_not_zero() else {
+            // Taken apart, so that this is not a way into `exit_mmap`: whoever
+            // reclaims memory comes by here, deep in its stack.
+            let Held {
+                user,
+                unused,
+                reserved: _,
+                next: _,
+            } = *held;
+            core::mem::forget(user);
+            core::mem::forget(unused);
+            return None;
+        };
+        // It replaces nothing, and the same goes for that.
+        core::mem::forget(held.user.replace(user));
         Some(Self(Some(held)))
     }
 

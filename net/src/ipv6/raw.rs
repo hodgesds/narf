@@ -10,15 +10,18 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::OnceLock;
 
-use super::addrs;
+use super::mib::{self, Ip6};
 use super::route::{self, Flow6, NextHop};
+use super::{addrs, mcast};
 use crate::pkt::{write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
-use crate::{iface, netfilter};
+use crate::sock_tstamp::{xmit_tstamped, TxReq};
+use crate::{iface, netfilter, softnet};
 
 /// `::1`.
 const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -69,6 +72,20 @@ pub enum SendError {
     NoRoute(Option<i32>),
     /// The netfilter hooks dropped it.
     NotPermitted,
+    /// The device has no room for it.
+    NoRoom,
+}
+
+/// What a socket says of a packet beside its bytes, for [`send_whole`].
+#[derive(Clone, Debug, Default)]
+pub struct Whole {
+    /// `IPV6_MULTICAST_LOOP`: this host gets a copy of a packet to a group that the device
+    /// is in.
+    pub loops: bool,
+    /// `sockc->priority`, `sockc->transmit_time`.
+    pub info: iface::TxSkbInfo,
+    /// `skb_setup_tx_timestamp`.
+    pub tstamp: Option<TxReq>,
 }
 
 /// `rawv6_send_hdrinc` (IPV6_HDRINCL): send `packet` as it is, header and all, to `to`, which
@@ -79,7 +96,9 @@ pub fn send_whole(
     to: &[u8; 16],
     out: Option<&str>,
     flow: &Flow6<'_>,
+    whole: Whole,
 ) -> Result<(), SendError> {
+    let _stack = crate::crossing::into_stack();
     let local = *to == LOOPBACK || addrs::is_local_in(net_ns_id, to);
     let (name, next_hop) = match local {
         true => (String::from("lo"), *to),
@@ -96,31 +115,77 @@ pub fn send_whole(
     if packet.len() < IPV6_HDR_LEN {
         return Err(SendError::TooShort);
     }
+    // `rt6i_idev`: the device that has the address, for a packet to this host.
+    let own = (local && *to != LOOPBACK)
+        .then(|| addrs::find_in(net_ns_id, to, None))
+        .flatten();
+    let idev = own.map_or_else(|| name.clone(), |ifa| ifa.addr.iface.as_str().into());
+    let counters = mib::of(net_ns_id, &idev);
+    counters.ip(Ip6::OutRequests, 1);
     if !netfilter::ipv6_passes(net_ns_id, &netfilter::HOOKS_OUT, "", &name, packet) {
+        counters.ip(Ip6::OutDiscards, 1);
         return Err(SendError::NotPermitted);
     }
+    // `ip6_finish_output2`, which goes by the header.
+    let (mut from, mut group) = ([0; 16], [0; 16]);
+    from.copy_from_slice(&packet[8..24]);
+    group.copy_from_slice(&packet[24..40]);
+    let to_group = group[0] == 0xff;
+    if to_group && name != "lo" {
+        if whole.loops && mcast::hears(net_ns_id, &name, &group, Some(&from)) {
+            // `dev_loopback_xmit`
+            softnet::netif_rx(&dev, packet.to_vec(), softnet::Entry::Ipv6);
+            if packet[7] == 0 {
+                counters.ip(Ip6::OutDiscards, 1);
+                return Ok(());
+            }
+        }
+        // One for this node alone stays here.
+        if group[1] & 0xf <= 1 {
+            counters.ip(Ip6::OutMcastPkts, 1);
+            counters.ip(Ip6::OutMcastOctets, packet.len());
+            return Ok(());
+        }
+    }
+    counters.sent(packet.len(), to_group, false);
     let mut frame = alloc::vec![0; ETH_HDR_LEN + packet.len()];
     let _ = write_eth_header(&mut frame, [0; 6], dev.mac, ETHERTYPE_IPV6);
     frame[ETH_HDR_LEN..].copy_from_slice(packet);
+    let xmit = move |frame: &[u8]| {
+        let meta = crate::TxMeta::plain();
+        xmit_tstamped(&dev, frame, meta, whole.info, whole.tstamp.as_ref())
+    };
+    let leave = |frame: &[u8]| {
+        xmit(frame).map_err(|()| {
+            counters.ip(Ip6::OutDiscards, 1);
+            SendError::NoRoom
+        })
+    };
     if local {
-        crate::tcp_stack::rx_handler_native_resolved(&dev, &mut frame, None);
-        return Ok(());
+        return leave(&frame);
     }
     if to[0] == 0xff {
         // RFC 2464 §7.
         let mac = [0x33, 0x33, to[12], to[13], to[14], to[15]];
         frame[..6].copy_from_slice(&mac);
-        let _ = iface::send_on(&name, &frame);
-        return Ok(());
+        return leave(&frame);
     }
     let source = addrs::pick_source_in(net_ns_id, &name, &next_hop).unwrap_or(flow.src);
-    let (egress, len) = (name.clone(), frame.len());
+    let len = frame.len();
+    // Set within the call if the address of the neighbour is known. If it is not,
+    // the sender has long been told that the packet is on its way.
+    let refused = Arc::new(AtomicBool::new(false));
+    let refuses = refused.clone();
     let cont: crate::arp_cache::NeighCont = Box::new(move |mac| {
         if let Some(mac) = mac {
             frame[..6].copy_from_slice(&mac);
-            let _ = iface::send_on(&egress, &frame);
+            refuses.store(xmit(&frame).is_err(), Ordering::Release);
         }
     });
     crate::ipv6_stack::neigh_output6(net_ns_id, &name, source, next_hop, len, cont);
+    if refused.load(Ordering::Acquire) {
+        counters.ip(Ip6::OutDiscards, 1);
+        return Err(SendError::NoRoom);
+    }
     Ok(())
 }

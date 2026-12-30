@@ -47,8 +47,7 @@ pub(crate) enum Entry {
     /// An Ethernet frame, counted on its device
     /// ([`iface::on_native_rx_frame`]).
     Frame,
-    /// An Ethernet frame on loopback
-    /// ([`crate::tcp_stack::rx_handler_native_resolved`]).
+    /// An Ethernet frame on loopback ([`crate::tcp_stack::rx_handler_meta`]).
     Loopback,
     /// The Ethernet frame a tunnel device built around an inner packet
     /// ([`crate::tcp_stack::rx_handler_meta`]).
@@ -333,7 +332,16 @@ fn defer(cpu: usize) {
 fn deliver(dev: &NetIfaceSnapshot, frame: &mut [u8], entry: Entry) {
     crate::xfrm::input::without_sec_path(|| match entry {
         Entry::Frame => iface::on_native_rx_frame(&dev.name, frame),
-        Entry::Loopback => crate::tcp_stack::rx_handler_native_resolved(dev, frame, None),
+        Entry::Loopback => crate::tcp_stack::rx_handler_meta(
+            Some(dev),
+            &dev.name,
+            frame,
+            &crate::RxMeta::default(),
+            None,
+            // The generic XDP program is that of the initial namespace's `lo`:
+            // programs go by the name of the device.
+            dev.net_ns_id != 0,
+        ),
         Entry::Tunnel => {
             crate::tcp_stack::rx_handler_meta(
                 Some(dev),

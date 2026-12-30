@@ -455,6 +455,59 @@ fn packets_within_the_host_are_counted() -> TestResult {
 }
 kernel_test_in!("net/ipv6_net", packets_within_the_host_are_counted);
 
+/// `rawv6_send_hdrinc`, `ip6_finish_output2`: a packet that a raw socket sends with a header
+/// of its own is counted, comes back from a group that the device is in, and does not leave
+/// for a group of this node alone.
+fn packets_with_their_own_header_are_sent_as_others() -> TestResult {
+    use crate::ipv6::raw::{send_whole, SendError, Whole};
+    const NAME: &str = "v6net-whole";
+    const THIS_NODE: [u8; 16] = [0xff, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    with_net(0x7636_0093, &[NAME], |net| {
+        let names = ["Ip6OutRequests", "Ip6OutDiscards", "Ip6InMcastPkts"];
+        let counters = || names.map(|name| counter(net, Some(NAME), name));
+        let send = |to, loops| {
+            let packet = packet(global(0, 1), to, 253, &[0; 8]);
+            let flow = crate::ipv6::route::Flow6::default();
+            let whole = Whole {
+                loops,
+                ..Whole::default()
+            };
+            let sent = send_whole(net, &packet, &to, Some(NAME), &flow, whole);
+            (sent, sent_to().len())
+        };
+        let [requests, discards, copies] = counters();
+        if send(global(0, 2), true) != (Ok(()), 1) {
+            return Err("a packet to a neighbour does not leave");
+        }
+        if send(addrs::ALL_NODES_MULTICAST, true) != (Ok(()), 1)
+            || counters() != [requests + 2, discards, copies + 1]
+        {
+            return Err("this host gets no copy of a packet to a group that it is in");
+        }
+        if send(addrs::ALL_NODES_MULTICAST, false) != (Ok(()), 1)
+            || counters() != [requests + 3, discards, copies + 1]
+        {
+            return Err("a copy comes back though the socket wants none");
+        }
+        if send(THIS_NODE, false) != (Ok(()), 0) {
+            return Err("a packet for this node alone leaves");
+        }
+        FULL.store(true, Ordering::Relaxed);
+        let one = send(global(0, 2), false).0;
+        let group = send(addrs::ALL_NODES_MULTICAST, false).0;
+        FULL.store(false, Ordering::Relaxed);
+        let refused = Err(SendError::NoRoom);
+        if (one, group) != (refused, refused) || counters()[1] != discards + 2 {
+            return Err("a packet that the device has no room for is not counted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv6_net",
+    packets_with_their_own_header_are_sent_as_others
+);
+
 /// `ip6_dst_lookup_tail`, `udp_v6_send_skb`: what has no route, and what the device has no
 /// room for, is counted, and is no datagram that was sent.
 fn datagrams_that_do_not_leave_are_counted() -> TestResult {

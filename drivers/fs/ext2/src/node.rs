@@ -2359,7 +2359,8 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         atime_ns: Option<narf_filesystem::WallNs>,
         mtime_ns: Option<narf_filesystem::WallNs>,
     ) -> Result<(), FsError> {
-        narf_filesystem::wait_sync(self.apply_times(atime_ns, mtime_ns))
+        // On the heap: what it does can be deep in the stack already.
+        narf_filesystem::wait_sync(self.set_times_async(atime_ns, mtime_ns))
     }
 
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {
