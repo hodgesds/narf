@@ -37,7 +37,9 @@ use crate::abi_filemap_tests::{map_shared, with_fixture, Fixture};
 use crate::abi_test_support::*;
 
 const PAGE: u64 = 4096;
-const BASE: u64 = 0x0000_0080_7100_0000;
+/// In the first GiB of its 512 GiB on x86_64: the kernel keeps device memory in the others,
+/// where no small page fits.
+const BASE: u64 = 0x0000_0080_1100_0000;
 /// Pages of anonymous memory, and pages read into the cache, for each CPU.
 const PAGES: u64 = 512;
 /// Pages of the mapped file, and how often each CPU maps it.
