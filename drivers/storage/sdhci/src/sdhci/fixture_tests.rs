@@ -3887,7 +3887,8 @@ fn fixture_emmc_sleeps_with_its_host() -> TestResult {
         None,
     );
     pm::__reset_for_test();
-    let power = Arc::new(CountedPower(core::sync::atomic::AtomicU32::new(1)));
+    let power =
+        narf_lib::tcb_arena::TcbArc::new(CountedPower(core::sync::atomic::AtomicU32::new(1)));
     let users = || power.0.load(core::sync::atomic::Ordering::Acquire);
     let read = |name: &str, lba: u64| {
         let mut block = [0u8; 512];

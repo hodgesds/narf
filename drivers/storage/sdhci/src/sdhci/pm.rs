@@ -88,6 +88,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 use narf_power::acpi_lpss::{PlatformDriver, PlatformPm};
 use narf_power::device_pm::{register_device_pm, DeviceSuspendError};
 
@@ -142,15 +143,15 @@ impl<D: PlatformDriver + 'static> HostPower for PlatformPm<D> {
 }
 
 /// `None` for a host whose power another part of the kernel has.
-static HOST_POWER: IrqSafeSpinLock<Option<Arc<dyn HostPower>>> = IrqSafeSpinLock::new(None);
+static HOST_POWER: IrqSafeSpinLock<Option<TcbArc<dyn HostPower>>> = IrqSafeSpinLock::new(None);
 
 /// The controller needs `power`, which it holds now. `power` also calls
 /// [`suspend_all`] and [`resume_all`], in place of [`register`].
-pub fn set_host_power(power: Arc<dyn HostPower>) {
+pub fn set_host_power(power: TcbArc<dyn HostPower>) {
     *HOST_POWER.lock() = Some(power);
 }
 
-fn host_power() -> Option<Arc<dyn HostPower>> {
+fn host_power() -> Option<TcbArc<dyn HostPower>> {
     HOST_POWER.lock().clone()
 }
 

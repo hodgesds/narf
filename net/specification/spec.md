@@ -1394,8 +1394,7 @@ one). It gives the new namespace its TCP sysctls (§3.7a) and a `lo` at `iface::
 rtnetlink in that namespace. `iface::namespace_loopback(ns) ->
 Option<NamespaceLoopback>` reports its `up` state, IPv4 addresses, MTU and
 counters; it returns `None` for the initial namespace. A frame sent on it is
-received on it, in that namespace only. Kernel IPv6 frames are dropped there
-until the IPv6 receive path takes its device rather than a name.
+received on it, in that namespace only.
 
 `iface::change_namespace_loopback(ns, LoopbackChange) -> Result<bool, i32>` is
 the only way to change a namespace's `lo`. `LoopbackChange` is one of `Link(up)`,
@@ -5166,7 +5165,7 @@ another one and is told apart by its IP addresses, as `drivers/net/ipvlan/`
   MTU, carrier and offloads follow the lower device, and the device goes with it.
 
 Software devices give received frames back to the stack through
-`softnet::netif_rx` (`netif_rx`, `gro_cells_receive`): a veth end, a VXLAN or
+`softnet::netif_rx` (`netif_rx`, `gro_cells_receive`): `lo`, a veth end, a VXLAN or
 WireGuard device's inner frame, a packet an SA hands to loopback or to an xfrm
 interface of another namespace. The first frame on a CPU is received inside
 the call; one that arrives while that runs waits in the CPU's backlog (at most
