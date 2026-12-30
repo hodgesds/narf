@@ -12,6 +12,9 @@
 //! that no frame has in its address. Such a slot reads as zero, and only
 //! [`RegionBacking::swap_entry`] and its like tell what is in it. It is copied and moved
 //! with the others.
+//!
+//! The same goes for a page in memory that has no leaf, but was given up with `MADV_FREE`:
+//! what its leaf would say of that is kept here ([`RegionBacking::given_up`]).
 
 use alloc::vec::Vec;
 use core::ops::Index;
@@ -108,6 +111,35 @@ struct Block {
     /// faulted only one or two pages (stress-ng's mlock object is three pages
     /// with only its middle page resident).
     slots: Vec<PhysAddr>,
+    given_up: Marks,
+}
+
+/// A bit for each slot of a block, the first one in the lowest: see
+/// [`RegionBacking::given_up`]. They change under the lock that keeps the mapping, also where
+/// the rest of it does not.
+#[derive(Debug, Default)]
+struct Marks(AtomicU64);
+
+impl Clone for Marks {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+impl Marks {
+    /// The bits of the `pages` slots from `first` on, which are in the block.
+    fn bits(first: usize, pages: usize) -> u64 {
+        debug_assert!(first + pages <= BLOCK_PAGES);
+        if pages == 0 {
+            0
+        } else {
+            (u64::MAX >> (BLOCK_PAGES - pages)) << first
+        }
+    }
+
+    fn forget(&mut self, first: usize, pages: usize) {
+        *self.0.get_mut() &= !Self::bits(first, pages);
+    }
 }
 
 /// Allocation failure while preparing region backing metadata.
@@ -226,6 +258,7 @@ impl RegionBacking {
             let block = Block {
                 first: index * BLOCK_PAGES,
                 slots: payload,
+                given_up: Marks::default(),
             };
             blocks.push(block);
         }
@@ -425,6 +458,7 @@ impl RegionBacking {
                     Block {
                         first: bucket,
                         slots,
+                        given_up: Marks::default(),
                     },
                 );
             }
@@ -433,15 +467,76 @@ impl RegionBacking {
         Ok(())
     }
 
+    /// The marks of the block with page `first`, and which of its slots is that of the page.
+    fn marks(&self, first: usize) -> Option<(&AtomicU64, usize)> {
+        let (bucket, slot) = self.place(first);
+        let block = &self.blocks[self.block_position(bucket).ok()?];
+        Some((&block.given_up.0, slot))
+    }
+
+    /// Those of the `pages` pages from `first` on, which lie in one chunk ([`Self::chunks`]),
+    /// that the program gave up with `MADV_FREE` and that have no leaf which says so, the first
+    /// one in the lowest bit. If a page has a leaf, that says it, and nothing counts here.
+    pub(crate) fn given_up(&self, first: usize, pages: usize) -> u64 {
+        self.marks(first).map_or(0, |(marks, slot)| {
+            (marks.load(Ordering::Relaxed) & Marks::bits(slot, pages)) >> slot
+        })
+    }
+
+    /// It is those that `which` names in the same way from now on, and none of the others.
+    pub(crate) fn set_given_up(&self, first: usize, pages: usize, which: u64) {
+        if let Some((marks, slot)) = self.marks(first) {
+            let all = Marks::bits(slot, pages);
+            let others = marks.load(Ordering::Relaxed) & !all;
+            marks.store(others | ((which << slot) & all), Ordering::Relaxed);
+        }
+    }
+
+    /// [`Self::given_up`] for pages that get a leaf, which says it from now on.
+    pub(crate) fn take_given_up(&self, first: usize, pages: usize) -> u64 {
+        let found = self.given_up(first, pages);
+        if found != 0 {
+            self.set_given_up(first, pages, 0);
+        }
+        found
+    }
+
+    /// None of the pages is given up, as far as this knows.
+    pub(crate) fn forget_given_up(&self) {
+        for block in &self.blocks {
+            block.given_up.0.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Page `index` is in the frame at `to` from now on. It is the same page.
+    pub(crate) fn move_frame(&mut self, index: usize, to: PhysAddr) {
+        let given_up = self.given_up(index, 1);
+        *(self.get_mut(index)).expect("a page that has a frame has a slot") = to;
+        self.set_given_up(index, 1, given_up);
+    }
+
+    /// The slots of the `pages` pages of `other` from `from` on, which lie in one chunk, were
+    /// copied to page `to` here. They take along what [`Self::given_up`] says.
+    fn copy_given_up(&self, other: &Self, from: usize, to: usize, pages: usize) {
+        let mut left = other.given_up(from, pages);
+        while left != 0 {
+            self.set_given_up(to + left.trailing_zeros() as usize, 1, 1);
+            left &= left - 1;
+        }
+    }
+
     /// Mutate only an explicitly reserved block; never allocates. `None` as well for a slot
-    /// that holds a swap entry, which no store may drop.
+    /// that holds a swap entry, which no store may drop. The slot may get another page, which
+    /// nobody gave up.
     pub fn get_mut(&mut self, index: usize) -> Option<&mut PhysAddr> {
         if index >= self.len {
             return None;
         }
         let (bucket, slot) = self.place(index);
         let at = self.block_position(bucket).ok()?;
-        (self.blocks[at].slots.get_mut(slot)).filter(|slot| !is_entry(**slot))
+        let block = &mut self.blocks[at];
+        block.given_up.forget(slot, 1);
+        (block.slots.get_mut(slot)).filter(|slot| !is_entry(**slot))
     }
 
     /// Allocated slots with their original virtual page indices. Missing
@@ -516,6 +611,7 @@ impl RegionBacking {
         if let Some(b) = self.blocks.last_mut() {
             let used = end.saturating_sub(b.first).min(b.slots.len());
             b.slots.truncate(used);
+            b.given_up.forget(used, BLOCK_PAGES - used);
         }
         if self.entries != 0 {
             self.entries = self.swap_entries(0, len).count();
@@ -580,6 +676,7 @@ impl RegionBacking {
                 *copy.get_mut(index).unwrap() = p;
                 copy.entries += usize::from(is_entry(p));
             }
+            copy.copy_given_up(self, start, start - first, slots.len());
         }
         Ok(copy)
     }
@@ -598,6 +695,7 @@ impl RegionBacking {
             blocks.push(Block {
                 first: block.first,
                 slots,
+                given_up: block.given_up.clone(),
             });
         }
         Ok(Self {
@@ -693,6 +791,7 @@ impl RegionBacking {
                     .expect("region backing allocation failed");
                 *self.get_mut(index).unwrap() = p;
             }
+            self.copy_given_up(other, at, first + at, slots.len());
         }
         self.entries += other.entries;
         self.len = end;
@@ -722,6 +821,7 @@ impl RegionBacking {
                 }
                 *self.get_mut(index).ok_or(BackingAllocError)? = phys;
             }
+            self.copy_given_up(other, at, pages + at, slots.len());
         }
         self.entries += other.entries;
         if other.len != 0 {
@@ -731,7 +831,8 @@ impl RegionBacking {
         Ok(())
     }
 
-    /// [`Self::chunks`] to be changed.
+    /// [`Self::chunks`] to be changed. As with [`Self::get_mut`], these can be other pages
+    /// after it.
     pub fn for_each_chunk_mut(
         &mut self,
         first: usize,
@@ -745,6 +846,7 @@ impl RegionBacking {
             let start = first.max(block.first);
             let last = end.min(block.first.saturating_add(block.slots.len()));
             if start < last {
+                block.given_up.forget(start - block.first, last - start);
                 let slots = &mut block.slots[start - block.first..last - block.first];
                 let mut at = start - head;
                 if plain {
@@ -1064,6 +1166,65 @@ mod tests {
         Ok(())
     }
 
+    /// What is known of pages without a leaf goes along with a copy and with a piece, however
+    /// that lies, and not to another page that comes to the slot.
+    fn given_up_model() -> Result<(), &'static str> {
+        const PAGES: usize = 200;
+        let gave_up = |n: usize| matches!(n % 7, 0 | 3) || (60..70).contains(&n);
+        let mut backing: RegionBacking = (1..=PAGES as u64)
+            .map(|n| PhysAddr::new(n * 4096))
+            .collect();
+        for n in (0..PAGES).filter(|&n| gave_up(n)) {
+            backing.set_given_up(n, 1, 1);
+        }
+        // Pages `first..first + pages` lie at `at`.
+        let holds = |backing: &RegionBacking, at: usize, first: usize, pages: usize| {
+            let right = |n: usize| (backing.given_up(at + n - first, 1) != 0) == gave_up(n);
+            let mut chunks = backing.chunks(at, at + pages);
+            (first..first + pages).all(right)
+                && chunks.all(|(chunk, slots)| {
+                    let marks = backing.given_up(chunk, slots.len());
+                    (0..slots.len())
+                        .all(|n| ((marks >> n) & 1 != 0) == (backing.given_up(chunk + n, 1) != 0))
+                })
+        };
+        let copy = backing.try_clone().map_err(|_| "clone failed")?;
+        let mut head = backing.try_window(0, 75).map_err(|_| "split failed")?;
+        let mut tail = backing.try_window(75, 125).map_err(|_| "split failed")?;
+        if !holds(&backing, 0, 0, PAGES)
+            || !holds(&copy, 0, 0, PAGES)
+            || !holds(&head, 0, 0, 75)
+            || !holds(&tail, 0, 75, 125)
+        {
+            return Err("a copy or a piece says something else");
+        }
+        let mut joined = head.try_clone().map_err(|_| "clone failed")?;
+        joined.try_append_at(75, &tail).map_err(|_| "join failed")?;
+        head.append(&mut tail);
+        head.prepend(7);
+        if !holds(&joined, 0, 0, PAGES) || !holds(&head, 7, 0, PAGES) {
+            return Err("joined pieces say something else");
+        }
+        // Page 63 is the last of its block, and page 64 the first of the next.
+        for n in [63, 64] {
+            if backing.take_given_up(n, 1) != 1 || backing.given_up(n, 1) != 0 {
+                return Err("a page that got a leaf still says it here");
+            }
+        }
+        if backing.given_up(65, 1) == 0 || backing.given_up(62, 1) == 0 {
+            return Err("its neighbours do not say it any more");
+        }
+        *backing.get_mut(3).ok_or("no slot")? = PhysAddr::new(0x70_0000);
+        joined.for_each_chunk_mut(60, 70, |_, slots| slots.fill(ZERO));
+        joined.truncate(80);
+        joined.resize(90, PhysAddr::new(0x70_0000));
+        if backing.given_up(3, 1) != 0 || (60..70).chain(80..90).any(|n| joined.given_up(n, 1) != 0)
+        {
+            return Err("another page is taken for one that was given up");
+        }
+        Ok(())
+    }
+
     fn dense_model() -> Result<(), &'static str> {
         let mut seed = 41u64;
         let mut backing = RegionBacking::new();
@@ -1116,6 +1277,10 @@ mod tests {
     fn sparse_backing_swap_entries() {
         swap_entries_model().unwrap();
     }
+    #[test]
+    fn sparse_backing_given_up() {
+        given_up_model().unwrap();
+    }
 
     #[cfg(feature = "kernel-test")]
     fn smoke_sparse_backing_distant_split() -> narf_kernel_test::TestResult {
@@ -1153,4 +1318,13 @@ mod tests {
     }
     #[cfg(feature = "kernel-test")]
     narf_kernel_test::kernel_test_in!("memory", smoke_sparse_backing_swap_entries);
+    #[cfg(feature = "kernel-test")]
+    fn smoke_sparse_backing_given_up() -> narf_kernel_test::TestResult {
+        match given_up_model() {
+            Ok(()) => narf_kernel_test::TestResult::Pass,
+            Err(e) => narf_kernel_test::TestResult::Fail(e),
+        }
+    }
+    #[cfg(feature = "kernel-test")]
+    narf_kernel_test::kernel_test_in!("memory", smoke_sparse_backing_given_up);
 }

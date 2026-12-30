@@ -440,7 +440,7 @@ mod spaces {
             hook_fail("materialize mapped a frame a swap batch still held");
         }
         let seen = Some((&*race.space, va(race.base, 1)));
-        if move_page(race.frames[1], To::Node(node), seen, Effort::fault(1)).is_ok() {
+        if move_page(race.frames[1], To::Node(node), seen, Effort::FAULT).is_ok() {
             hook_fail("a page that a swap batch held moved for all who have it");
         }
     }

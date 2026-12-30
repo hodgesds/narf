@@ -47,7 +47,7 @@ static RESOLVER: IrqSafeSpinLock<Option<&'static dyn AddressSpaceResolver>> =
 /// last registration wins. Pages can move from then on, so compaction gets the
 /// memory for its lists here.
 pub fn register_address_space_resolver(resolver: &'static dyn AddressSpaceResolver) {
-    crate::move_room::reserve();
+    crate::move_room::reserve(0);
     *RESOLVER.lock() = Some(resolver);
 }
 
@@ -458,7 +458,9 @@ fn may_move(phys: PhysAddr) -> bool {
 /// `max_blocks` order-`order` blocks that currently hold movable (user-mapped)
 /// pages, returning the number of pages migrated. Candidate blocks are the
 /// order-`order` blocks containing rmap-tracked frames, so the scan is directed
-/// at movable memory instead of walking all of RAM.
+/// at movable memory instead of walking all of RAM. Up to half of them come from
+/// a walk over the frames, a part of them each time: a private page that only
+/// children have which have not touched it is not in the reverse map.
 ///
 /// Bounded by `max_blocks` so a background caller (kswapd) does a little gentle
 /// consolidation per pass rather than a full sweep. This is a first-cut policy:
@@ -482,6 +484,66 @@ pub fn compact_scan_node(node: usize, order: usize, max_blocks: usize) -> usize 
 /// to this so the candidate list can live on the stack.
 const COMPACT_SCAN_MAX_BLOCKS: usize = 64;
 
+/// Frames that one scan looks at to find blocks with pages that the reverse map does not name.
+const COMPACT_SCAN_FRAMES: u64 = 1 << 15;
+
+/// Where that goes on in each node the next time, a frame number
+/// (`compact_cached_migrate_pfn`).
+static COMPACT_SCAN_CURSOR: [core::sync::atomic::AtomicU64; COMPACT_NODES] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; COMPACT_NODES];
+
+/// The blocks that a scan is to compact, each once.
+struct Candidates {
+    bases: [u64; COMPACT_SCAN_MAX_BLOCKS],
+    found: usize,
+    order: usize,
+}
+
+impl Candidates {
+    /// Add the block of `phys`, and return how many there are.
+    fn add(&mut self, phys: PhysAddr) -> usize {
+        let base = phys.raw() & !((4096 << self.order) - 1);
+        if !self.bases[..self.found].contains(&base) {
+            self.bases[self.found] = base;
+            self.found += 1;
+        }
+        self.found
+    }
+
+    /// Add blocks of `node` that have a private page without an owner in the reverse map, until
+    /// there are `most` or so many frames were looked at (`isolate_migratepages`). Such a page
+    /// belongs to children that have not touched it.
+    fn add_unowned(&mut self, node: usize, most: usize) {
+        use core::sync::atomic::Ordering;
+        let Some((lo, hi)) = crate::frame::node_frame_bounds(node) else {
+            return;
+        };
+        let mut frame = COMPACT_SCAN_CURSOR[node].load(Ordering::Relaxed);
+        let mut left = COMPACT_SCAN_FRAMES.min(hi - lo + 1);
+        while left != 0 && self.found < most {
+            if !(lo..=hi).contains(&frame) {
+                frame = lo;
+            }
+            let phys = PhysAddr::new(frame << 12);
+            let mut next = frame + 1;
+            if is_unowned(phys) && crate::frame::node_for_phys(phys.raw()) == node {
+                self.add(phys);
+                next = (frame | ((1 << self.order) - 1)) + 1;
+            }
+            left = left.saturating_sub(next - frame);
+            frame = next;
+        }
+        COMPACT_SCAN_CURSOR[node].store(frame, Ordering::Relaxed);
+    }
+}
+
+/// Whether `phys` is a private page that somebody has and that the reverse map does not name.
+fn is_unowned(phys: PhysAddr) -> bool {
+    kind_of(phys) == Some(PageKind::Anon)
+        && crate::rmap::owner_count(phys) == 0
+        && !(crate::frame::cow::count(phys) <= 1 && crate::swap_cache::is_cached(phys))
+}
+
 /// Shared candidate-collect + compact loop for [`compact_scan`] /
 /// [`compact_scan_node`]. `node_filter` restricts candidates to one node.
 ///
@@ -494,11 +556,17 @@ fn compact_scan_filtered(order: usize, max_blocks: usize, node_filter: Option<us
         return 0;
     }
     let max_blocks = max_blocks.min(COMPACT_SCAN_MAX_BLOCKS);
-    let block_bytes = (1u64 << order) << 12;
-    let block_mask = !(block_bytes - 1);
-    // Distinct order-`order` block bases covering the tracked (movable) frames.
-    let mut candidates = [0u64; COMPACT_SCAN_MAX_BLOCKS];
-    let mut n = 0usize;
+    // Distinct order-`order` block bases covering the movable frames.
+    let mut candidates = Candidates {
+        bases: [0; COMPACT_SCAN_MAX_BLOCKS],
+        found: 0,
+        order,
+    };
+    for node in 0..COMPACT_NODES {
+        if node_filter.is_none_or(|only| only == node) {
+            candidates.add_unowned(node, max_blocks.div_ceil(2));
+        }
+    }
     crate::rmap::try_for_each_tracked_frame(|phys| {
         use core::ops::ControlFlow;
         if let Some(node) = node_filter {
@@ -506,19 +574,14 @@ fn compact_scan_filtered(order: usize, max_blocks: usize, node_filter: Option<us
                 return ControlFlow::Continue(());
             }
         }
-        let base = phys.raw() & block_mask;
-        if !candidates[..n].contains(&base) {
-            candidates[n] = base;
-            n += 1;
-        }
-        if n >= max_blocks {
+        if candidates.found >= max_blocks || candidates.add(phys) >= max_blocks {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
         }
     });
     let mut migrated = 0usize;
-    for &base in &candidates[..n] {
+    for &base in &candidates.bases[..candidates.found] {
         if let Ok(k) = compact_block(PhysAddr::new(base), order) {
             migrated = migrated.saturating_add(k);
         }
@@ -1778,6 +1841,7 @@ mod tests {
         use super::{compact_block, compact_scan_node, CompactError};
         use crate::VirtAddr;
 
+        crate::move_room::reserve(0);
         __reset_resolver_for_test();
         crate::rmap::__reset_for_test();
         // An order-2 block: frame 0 has two tracked owners, whose address spaces
@@ -1908,7 +1972,7 @@ mod tests {
         use crate::VirtAddr;
 
         const AT: u64 = 0x0000_0080_00D4_0000;
-        crate::move_room::reserve();
+        crate::move_room::reserve(0);
         with_ksm(|| {
             let parent = space_with(AT, &[0x91])?;
             let (child, sibling) = (fork_untouched(&parent)?, fork_untouched(&parent)?);
@@ -1940,13 +2004,90 @@ mod tests {
         smoke_compaction_moves_a_page_that_a_fork_shares
     );
 
+    /// A page that only a child has, which has not touched it, is in no list of owners. A scan
+    /// takes its block all the same. That of a page which somebody has mapped comes from the
+    /// reverse map.
+    fn smoke_compaction_finds_a_page_that_nobody_maps() -> TestResult {
+        use super::{Candidates, COMPACT_SCAN_CURSOR, COMPACT_SCAN_MAX_BLOCKS};
+        use crate::ksm_tests::{check, fork_untouched, space_with, with_ksm};
+
+        const AT: u64 = 0x0000_0080_00E4_0000;
+        const ORDER: usize = 2;
+        with_ksm(|| {
+            let parent = space_with(AT, &[0x93])?;
+            let child = fork_untouched(&parent)?;
+            let _child = Processes::new(&[&child]);
+            let parent = Processes::new(&[&parent]);
+            let (_, page) = child
+                .page_backing(crate::VirtAddr::new(AT))
+                .ok_or(TestResult::Fail("no page"))?;
+            let node = crate::frame::node_for_phys(page.raw());
+            // From the page on.
+            let first = || {
+                COMPACT_SCAN_CURSOR[node].store(page.raw() >> 12, Ordering::Relaxed);
+                let mut found = Candidates {
+                    bases: [0; COMPACT_SCAN_MAX_BLOCKS],
+                    found: 0,
+                    order: ORDER,
+                };
+                found.add_unowned(node, 1);
+                (
+                    found.bases[0],
+                    COMPACT_SCAN_CURSOR[node].load(Ordering::Relaxed),
+                )
+            };
+            check(!super::is_unowned(page), "the parent has it mapped")?;
+            drop(parent);
+            check(super::is_unowned(page), "somebody has the page mapped")?;
+            let (base, next) = first();
+            check(
+                base == page.raw() & !((4096 << ORDER) - 1),
+                "its block is not found",
+            )?;
+            check(
+                next == (base >> 12) + (1 << ORDER),
+                "the next scan does not go on behind it",
+            )
+        })
+    }
+    kernel_test_in!(
+        "memory/migrate",
+        smoke_compaction_finds_a_page_that_nobody_maps
+    );
+
+    /// So many that neither the first block of a room nor what is ready at the start is enough
+    /// for them.
+    const VERY_MANY: usize = 1300;
+
+    /// Compaction needs nothing from the heap, however many forks share the page.
+    fn smoke_compaction_moves_a_page_of_very_many() -> TestResult {
+        use crate::ksm_tests::{check, fork_untouched, space_with, with_ksm};
+
+        const AT: u64 = 0x0000_0080_00E8_0000;
+        with_ksm(|| {
+            let parent = space_with(AT, &[0x94])?;
+            let mut spaces = alloc::vec![parent];
+            for _ in 1..VERY_MANY {
+                let child = fork_untouched(&spaces[0])?;
+                spaces.push(child);
+            }
+            let all: alloc::vec::Vec<_> = spaces.iter().collect();
+            let _processes = Processes::new(&all);
+            let holders: alloc::vec::Vec<_> = spaces.iter().map(|space| (space, AT)).collect();
+            let new = compacts(&holders, 1)?;
+            // SAFETY: the address spaces keep the frame, which the direct map shows.
+            check(unsafe { *new.kernel_ptr::<u8>() } == 0x94, "the contents")
+        })
+    }
+    kernel_test_in!("memory/migrate", smoke_compaction_moves_a_page_of_very_many);
+
     /// Compaction moves a page that KSM merged, at an address of its own for each who has it.
     fn smoke_compaction_moves_a_merged_page() -> TestResult {
         use crate::ksm_tests::{check, merge, space_with, with_ksm};
 
         const ONE: u64 = 0x0000_0080_00D8_0000;
         const OTHER: u64 = 0x0000_0080_00DC_0000;
-        crate::move_room::reserve();
+        crate::move_room::reserve(0);
         with_ksm(|| {
             let one = space_with(ONE, &[0x92])?;
             let other = space_with(OTHER, &[0x92])?;

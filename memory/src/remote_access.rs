@@ -335,11 +335,7 @@ impl AddressSpace {
                                 && (!perms.contains(RegionPerms::SHARED)
                                     || self.tracks_soft_dirty())
                             {
-                                // SAFETY: the region lock keeps this live
-                                // root's leaf tables in place.
-                                unsafe {
-                                    crate::leaf::lazyfree_cancel_4kb(self.root, VirtAddr::new(page))
-                                };
+                                self.want_page(&regions, page);
                             }
                         }
                         with_alias_rights(perms, || {

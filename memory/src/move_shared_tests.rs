@@ -13,7 +13,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{AddressSpace, __test_while_moving, move_page, Effort, To, MOVING};
 use crate::address_space::{
-    AddressSpaceError, HoldFor, PinRefusal, Region, RegionPerms, UserPagePin,
+    pagemap, AddressSpaceError, ClearRefs, HoldFor, MemSizeStats, PageView, PinRefusal, Region,
+    RegionPerms, UserPagePin,
 };
 use crate::frame::cow;
 use crate::leaf::{__set_accessed_for_test, test_and_clear_accessed, walk_to_leaf};
@@ -364,7 +365,7 @@ fn smoke_move_shared_page_keeps_others_away() -> TestResult {
             }
         }
         let seen = Some((&*spaces[0], at));
-        let again = move_page(old, To::Node(node_of(old)), seen, Effort::fault(64));
+        let again = move_page(old, To::Node(node_of(old)), seen, Effort::FAULT);
         if again != Err(MigrateError::Raced) {
             wrong("a page moves to two frames");
         }
@@ -466,6 +467,80 @@ fn smoke_move_shared_page_of_a_truncated_file() -> TestResult {
     })
 }
 kernel_test_in!("memory/migrate", smoke_move_shared_page_of_a_truncated_file);
+
+/// What `/proc/<pid>/pagemap` says of the page at `at`, but for its frame, and its frame.
+fn shown(space: &AddressSpace, at: VirtAddr) -> (u64, u64) {
+    let mut view = [PageView::default()];
+    space.page_views(at, &mut view);
+    let entry = pagemap::entry(&view[0], true);
+    (entry & !pagemap::PFRAME_MASK, entry & pagemap::PFRAME_MASK)
+}
+
+/// `/proc/<pid>/pagemap` and `smaps` show a page that moves as Linux does: as an entry of swap
+/// that names its frame, in memory nevertheless, and maybe shared. Whether it was written to
+/// stays known, and can be asked for anew just then.
+fn smoke_move_shared_page_shows_in_pagemap() -> TestResult {
+    /// Only there are writes tracked.
+    const TRACKED: u64 = if cfg!(target_arch = "x86_64") {
+        pagemap::SOFT_DIRTY
+    } else {
+        0
+    };
+
+    fn look() {
+        let Some((spaces, at)) = race() else {
+            return;
+        };
+        let wrong = |why| *WRONG.lock() = Some(why);
+        let number = pagemap::MIGRATION_READ | (frame(&spaces[0], at).raw() / PAGE) << 5;
+        if shown(&spaces[0], at) != (pagemap::SWAP, number)
+            || shown(&spaces[1], at) != (pagemap::SWAP | TRACKED, number)
+        {
+            wrong("it does not show as a page that moves");
+        }
+        if shown(&spaces[2], at).0 & (pagemap::SWAP | pagemap::PRESENT) != 0 {
+            wrong("one that has not touched it has something there");
+        }
+        for region in spaces[1].regions_metadata_snapshot() {
+            let stats = spaces[1].mem_size_stats(&region);
+            if stats.resident != PAGE
+                || stats.shared_dirty != PAGE
+                || stats.anonymous != PAGE
+                || stats.pss != PAGE << MemSizeStats::PSS_SHIFT
+                || stats.swap != 0
+            {
+                wrong("it does not count as in memory");
+            }
+        }
+        spaces[1].clear_refs(ClearRefs::SoftDirty);
+        if shown(&spaces[1], at) != (pagemap::SWAP, number) {
+            wrong("it counts as written to still");
+        }
+    }
+
+    run(|| {
+        let at = VirtAddr::new(0x0000_0080_3680_0000);
+        let spaces = family(at, 0x88)?;
+        spaces[0].clear_refs(ClearRefs::SoftDirty);
+        let old = frame(&spaces[0], at).raw() / PAGE;
+        check(
+            shown(&spaces[0], at) == (pagemap::PRESENT, old)
+                && shown(&spaces[1], at) == (pagemap::PRESENT | TRACKED, old),
+            "it does not show before it moves",
+        )?;
+        while_moving(&spaces, at, look);
+        let new = migrate(&spaces[0], at).map_err(|_| TestResult::Fail("it did not move"))?;
+        ran()?;
+        for space in &spaces[..2] {
+            check(
+                shown(space, at) == (pagemap::PRESENT, new.raw() / PAGE),
+                "it does not show in its new frame, or as written to",
+            )?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("memory/migrate", smoke_move_shared_page_shows_in_pagemap);
 
 /// A page of several goes to the very frame that the caller has for it, and that is the
 /// caller's still if the page stays.

@@ -106,9 +106,8 @@ impl AddressSpace {
         let mut table = self.regions.lock();
         let state = table.swap_pages.remove(&va);
         if let Some(SwapPageState::Evicting { refused: true, .. }) = state {
-            // SAFETY: the region lock keeps this live root's tables. The pin or the write of
-            // the kernel may have found no leaf to tell of it.
-            unsafe { crate::leaf::lazyfree_cancel_4kb(self.root, VirtAddr::new(va)) };
+            // The pin or the write of the kernel may have found no leaf to tell of it.
+            self.want_page(&table, va);
         }
     }
 

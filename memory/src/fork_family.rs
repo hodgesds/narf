@@ -8,8 +8,7 @@
 //! private page are found.
 //!
 //! A fork gives the child the pages of its parent without a leaf and without an
-//! owner in the reverse map, but for those that the parent gave up ([`super::given_up`]). So
-//! whoever needs everybody who has a page asks the reverse map,
+//! owner in the reverse map. So whoever needs everybody who has a page asks the reverse map,
 //! and where that names fewer than the page has references, the families of those
 //! ([`Places::find_others`]).
 //!
@@ -40,13 +39,12 @@
 mod tests;
 
 use alloc::alloc::Global;
-use alloc::alloc::Global;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::cell::RefCell;
 use core::ops::ControlFlow;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_map::TcbMap;
@@ -69,6 +67,9 @@ type Members = TcbMap<(u64, u64), Member>;
 const SHARDS: usize = 64;
 static MEMBERS: [IrqSafeSpinLock<Members>; SHARDS] =
     [const { IrqSafeSpinLock::new(TcbMap::new()) }; SHARDS];
+
+/// How many address spaces are in families.
+static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn shard(family: u64) -> &'static IrqSafeSpinLock<Members> {
     &MEMBERS[family as usize & (SHARDS - 1)]
@@ -270,7 +271,8 @@ pub(super) fn place_of(holder: &Owner) -> (u64, u64) {
 
 impl AddressSpace {
     /// Enter `child`, which [`Self::clone_for_fork`] made of `parent`, in the family of
-    /// its parent (`anon_vma_fork`). [`crate::ksm::fork`] comes after this.
+    /// its parent (`anon_vma_fork`). [`crate::ksm::fork`] comes after this. The caller may
+    /// sleep.
     ///
     /// Before that the pages that both have are found to have a holder more than are
     /// known, and stay where they are.
@@ -286,13 +288,21 @@ impl AddressSpace {
             Err(family) => family,
         };
         child.fork_family.store(family, Ordering::Release);
-        let mut members = shard(family).lock();
-        for space in [parent, child] {
-            members.get_or_insert_with((family, space.identity()), || Member {
-                root: space.root,
-                space: Arc::downgrade(space),
-            });
+        let mut new = 0;
+        {
+            let mut members = shard(family).lock();
+            for space in [parent, child] {
+                members.get_or_insert_with((family, space.identity()), || {
+                    new += 1;
+                    Member {
+                        root: space.root,
+                        space: Arc::downgrade(space),
+                    }
+                });
+            }
         }
+        // Compaction can meet a page that all of them have, and must not need memory then.
+        crate::move_room::reserve(COUNT.fetch_add(new, Ordering::Relaxed) + new);
     }
 
     /// The private page at `phys`, which had no owner here, has moved to `va` of a mapping with
@@ -311,6 +321,7 @@ impl AddressSpace {
         let family = self.fork_family.swap(0, Ordering::AcqRel);
         if family != 0 {
             let left = shard(family).lock().remove(&(family, self.identity()));
+            COUNT.fetch_sub(usize::from(left.is_some()), Ordering::Relaxed);
             // Not under the lock.
             drop(left);
         }

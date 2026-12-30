@@ -116,6 +116,12 @@ impl PtFlags {
         self.contains(Self::WRITABLE)
     }
 
+    /// The same for a page that `MADV_FREE` gave up: neither used nor written.
+    #[inline]
+    pub(crate) const fn given_up(self) -> Self {
+        Self(self.0 | Self::LAZYFREE.0).without(Self(Self::DIRTY.0 | Self::ACCESSED.0))
+    }
+
     /// Linux `protval_4k_2_large`: convert flags composed for a 4 KiB PTE
     /// into the encoding a 2 MiB / 1 GiB leaf needs, moving the PAT bit from
     /// 7 to 12 so that `map_2mb`/`map_1gb`'s own `HUGE_PAGE` (also bit 7)
@@ -234,12 +240,22 @@ impl PageTableEntry {
     /// This leaf once MADV_FREE gave the page up: neither used nor written.
     #[inline]
     pub(crate) const fn given_up(self) -> Self {
-        Self((self.0 | PtFlags::LAZYFREE.0) & !(PtFlags::DIRTY.0 | PtFlags::ACCESSED.0))
+        Self(PtFlags(self.0).given_up().0)
     }
 
     #[inline]
     pub(crate) const fn is_given_up(self) -> bool {
         self.0 & PtFlags::LAZYFREE.0 != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_soft_clean(self) -> bool {
+        self.0 & PtFlags::SOFT_CLEAN.0 != 0
+    }
+
+    /// As [`mark_soft_clean_4kb`] leaves it (`clear_soft_dirty`).
+    pub(crate) const fn soft_clean(self) -> Self {
+        Self((self.0 | PtFlags::SOFT_CLEAN.0) & !PtFlags::WRITABLE.0)
     }
 
     /// `pte_dirty`.
@@ -1814,15 +1830,15 @@ pub unsafe fn map_4kb_scatter_range(
     result
 }
 
-/// What a leaf that is rewritten for the frame it already maps carries over.
-/// An access bit the hardware sets between this look and the store is lost,
-/// which makes a page look idle or clean in `/proc/<pid>/smaps` once.
+/// What a leaf that is rewritten for the frame it already maps carries over. The caller stores
+/// the new leaf only if this one is still there, as the hardware may set an access bit
+/// meanwhile.
 #[inline]
 fn kept_by_rewrite(old: PageTableEntry, phys: PhysAddr) -> PtFlags {
     if !old.is_present() || old.addr() != phys {
         return PtFlags::EMPTY;
     }
-    let keep = PtFlags::ACCESSED | PtFlags::DIRTY | PtFlags::SOFT_CLEAN;
+    let keep = PtFlags::ACCESSED | PtFlags::DIRTY | PtFlags::SOFT_CLEAN | PtFlags::LAZYFREE;
     PtFlags::from_bits(old.flags().bits() & keep.bits())
 }
 
@@ -1831,7 +1847,7 @@ fn kept_by_rewrite(old: PageTableEntry, phys: PhysAddr) -> PtFlags {
 ///
 /// Existing leaves are replaced in place while the root mutation lock is held.
 /// A leaf that keeps its frame keeps what `pte_modify` keeps on Linux: the
-/// accessed and dirty bits and the soft-dirty state, and with
+/// accessed and dirty bits, the soft-dirty state and the mark of `MADV_FREE`, and with
 /// [`PtFlags::SOFT_CLEAN`] it stays read-only (`can_change_pte_writable`).
 /// The helper performs per-page INVLPG for runs up to 512 pages and one local
 /// non-global flush for larger runs. A caller whose address space can be active
@@ -1970,12 +1986,25 @@ pub unsafe fn rewrite_4kb_scatter_range(
             if !leaf.is_present() {
                 installed(index);
             }
-            let kept = kept_by_rewrite(*leaf, phys);
-            let mut flags = flags | PtFlags::PRESENT | kept;
-            if kept.contains(PtFlags::SOFT_CLEAN) {
-                flags = flags.without(PtFlags::WRITABLE);
-            }
-            *leaf = PageTableEntry::new(phys, flags);
+            let rewritten = |old: u64| {
+                let kept = kept_by_rewrite(PageTableEntry(old), phys);
+                let mut flags = flags | PtFlags::PRESENT | kept;
+                if kept.contains(PtFlags::SOFT_CLEAN) {
+                    flags = flags.without(PtFlags::WRITABLE);
+                }
+                Some(PageTableEntry::new(phys, flags).0)
+            };
+            // As good as `ptep_modify_prot_start`: a store that another CPU makes through the
+            // old leaf is in the bits that are kept, or finds the new one.
+            // SAFETY: a descriptor is an aligned `u64`, borrowed for as long as this takes.
+            let live = unsafe {
+                core::sync::atomic::AtomicU64::from_ptr(core::ptr::from_mut(leaf).cast::<u64>())
+            };
+            let _ = live.fetch_update(
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+                rewritten,
+            );
             debug_assert_eq!(leaf.addr(), phys);
         }
     }

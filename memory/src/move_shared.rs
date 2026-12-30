@@ -28,7 +28,7 @@
 //! What fails before step 4 puts the old leaves back, and the page is where it was for
 //! everybody, with the same references, owners and charge.
 //!
-//! The truncation of a file cannot wait. It takes a marked page out of its mapping, and leaves
+//! The truncation of a file does not wait. It takes a marked page out of its mapping, and leaves
 //! the reference and the owner to the mover, who drops them in step 5.
 //!
 //! Lock order: the lock of a merged page ([`crate::ksm_pages::try_lock`]), then one region lock
@@ -54,6 +54,13 @@ use crate::move_room::{Lists, Room};
 use crate::paging::{translate, PageTableEntry};
 use crate::rmap::{self, Owner};
 use crate::{PhysAddr, VirtAddr};
+
+/// Memory that a move needs for each address space that has the page: for its [`Owner`], its
+/// [`Keeper`], its transition and its leaf.
+pub(crate) const BYTES_PER_HOLDER: usize = size_of::<Owner>()
+    + size_of::<Keeper<'static>>()
+    + size_of::<vma_lock::SwapTransition<'static>>()
+    + size_of::<u64>();
 
 /// How many pages can move at the same time. One more has to be tried again.
 const MOVES: usize = u32::BITS as usize;
@@ -484,7 +491,7 @@ impl AddressSpace {
                     va + 4096,
                     crate::mmu_notifier::MmuNotifierEvent::Migrate,
                 );
-                region.store_backing(index, to);
+                region.phys.move_frame(index, to);
                 leaf = leaf.moved_to(to);
             }
             if taken != 0 {

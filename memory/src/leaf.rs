@@ -307,17 +307,91 @@ unsafe fn user_leaf_slot<'a>(
     Ok(&mut leaves.entries[index(virt, 0)])
 }
 
-/// What stands in the leaf of a page while it moves (`make_readable_migration_entry`). No swap
-/// area has its type ([`crate::swap::MAX_SWAP_AREAS`]).
-const MOVING: u64 = SwapPte {
-    swap_type: SwapPte::MAX_TYPE,
-    offset: 1,
+/// What stands in the leaf of a page while it moves (`make_readable_migration_entry`), with what
+/// the leaf said of its use. No swap area has its type ([`crate::swap::MAX_SWAP_AREAS`]), and the
+/// lowest bit of its offset tells it from [`crate::swap::POISONED`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MovingLeaf {
+    /// Nothing was written since `/proc/<pid>/clear_refs` (the opposite of
+    /// `pte_swp_soft_dirty`).
+    pub(crate) soft_clean: bool,
+    pub(crate) given_up: bool,
+    pub(crate) written: bool,
 }
-.encode();
+
+impl MovingLeaf {
+    fn of(leaf: PageTableEntry) -> Self {
+        Self {
+            soft_clean: leaf.is_soft_clean(),
+            given_up: leaf.is_given_up(),
+            written: leaf.is_written(),
+        }
+    }
+
+    const fn encode(self) -> u64 {
+        SwapPte {
+            swap_type: SwapPte::MAX_TYPE,
+            offset: 1
+                | (self.soft_clean as u64) << 1
+                | (self.given_up as u64) << 2
+                | (self.written as u64) << 3,
+        }
+        .encode()
+    }
+
+    const fn decode(raw: u64) -> Option<Self> {
+        match SwapPte::decode(raw) {
+            Some(SwapPte {
+                swap_type: SwapPte::MAX_TYPE,
+                offset,
+            }) if offset & 1 != 0 => Some(Self {
+                soft_clean: offset & 1 << 1 != 0,
+                given_up: offset & 1 << 2 != 0,
+                written: offset & 1 << 3 != 0,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// What [`take_moving_leaf`] left in the leaf of `virt`. `None` if the page has another leaf or
+/// none.
+///
+/// # Safety
+/// As [`with_leaf`].
+pub(crate) unsafe fn moving_leaf(root: PhysAddr, virt: VirtAddr) -> Option<MovingLeaf> {
+    let _tables = paging::pt_lock_for(root).lock();
+    // SAFETY: a leaf is an aligned `u64` in a live table, which the lock keeps in place.
+    let slot = unsafe { &*(walk_to_leaf(root, virt)? as *const AtomicU64) };
+    MovingLeaf::decode(slot.load(Ordering::Relaxed))
+}
+
+/// The page at `virt`, which moves, counts as not written from now on, also with the leaf that
+/// it gets (`pte_swp_clear_soft_dirty`).
+///
+/// # Safety
+/// As [`with_leaf`].
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn mark_moving_soft_clean(root: PhysAddr, virt: VirtAddr) {
+    let _tables = paging::pt_lock_for(root).lock();
+    let Some(slot) = walk_to_leaf(root, virt) else {
+        return;
+    };
+    // SAFETY: a leaf is an aligned `u64` in a live table, which the lock keeps in place.
+    let slot = unsafe { &*(slot as *const AtomicU64) };
+    if let Some(leaf) = MovingLeaf::decode(slot.load(Ordering::Relaxed)) {
+        let clean = MovingLeaf {
+            soft_clean: true,
+            ..leaf
+        };
+        // The hardware does not write to a leaf that is not present.
+        slot.store(clean.encode(), Ordering::Release);
+    }
+}
 
 /// Take away the present 4 KiB leaf that maps `virt` to `phys`, because the page moves, and
-/// return it (`try_to_migrate_one`). [`MOVING`] keeps its place, and its page table. `None` if
-/// there is no such leaf.
+/// return it (`try_to_migrate_one`). A [`MovingLeaf`] keeps its place, and its page table. `None`
+/// if there is no such leaf.
 ///
 /// The caller MUST have every CPU forget the page before it is copied.
 ///
@@ -331,10 +405,12 @@ pub(crate) unsafe fn take_moving_leaf(
     // SAFETY: forwarded.
     unsafe {
         with_leaf(root, virt, |leaf| {
-            let now = PageTableEntry::from_raw(leaf.load(Ordering::Relaxed));
             // Software changes a leaf under the lock alone, and the hardware its bits of use.
-            (now.addr() == phys)
-                .then(|| PageTableEntry::from_raw(leaf.swap(MOVING, Ordering::AcqRel)))
+            let taken = leaf.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |now| {
+                let now = PageTableEntry::from_raw(now);
+                (now.addr() == phys).then(|| MovingLeaf::of(now).encode())
+            });
+            taken.ok().map(PageTableEntry::from_raw)
         })
     }
     .flatten()
@@ -354,13 +430,20 @@ pub(crate) unsafe fn put_moving_leaf(
         // SAFETY: forwarded.
         unsafe { paging::before_user_leaf(virt, leaf) };
     }
-    let raw = leaf.map_or(0, PageTableEntry::raw);
+    let put = |raw| {
+        let moving = MovingLeaf::decode(raw)?;
+        Some(match leaf {
+            Some(leaf) if moving.soft_clean => leaf.soft_clean().raw(),
+            Some(leaf) => leaf.raw(),
+            None => 0,
+        })
+    };
     let kept = {
         let _tables = paging::pt_lock_for(root).lock();
         walk_to_leaf(root, virt).is_some_and(|slot| {
             // SAFETY: a leaf is an aligned `u64` in a live table, which the lock keeps in place.
             let slot = unsafe { &*(slot as *const AtomicU64) };
-            slot.compare_exchange(MOVING, raw, Ordering::AcqRel, Ordering::Relaxed)
+            slot.fetch_update(Ordering::AcqRel, Ordering::Relaxed, put)
                 .is_ok()
         })
     };
@@ -368,6 +451,15 @@ pub(crate) unsafe fn put_moving_leaf(
         paging::settle_absent(1, core::iter::once(virt));
     }
     kept
+}
+
+/// `folio_mark_lazyfree` for the page in `phys`, of which its program has no leaf: it counts, if
+/// nobody gave it up before.
+pub(crate) fn count_given_up(phys: PhysAddr) {
+    if !crate::lru::is_given_up(crate::frame::cow::frame_memcg_word(phys)) {
+        crate::vmstat::count_event(crate::vmstat::VmEvent::Pglazyfree, 1);
+        count_lazyfree((crate::memcg::of_frame(phys), 1));
+    }
 }
 
 /// `count_memcg_events` in `lru_lazyfree`, for so many pages of a memory cgroup, 0 being
@@ -507,46 +599,53 @@ pub(crate) unsafe fn given_up_pages(root: PhysAddr, base: VirtAddr, pages: usize
     unsafe { pages_where(root, base, pages, is_unwanted) }
 }
 
-/// Mark those of the pages from `base` on that `pages` names in the same way as given up. Their
-/// leaves are new, and no CPU has used one of them.
-///
-/// # Safety
-/// As [`with_leaf`].
-pub(crate) unsafe fn mark_given_up(root: PhysAddr, base: VirtAddr, pages: u64) {
-    let mark = |page: u64, _: VirtAddr, leaf: &AtomicU64| {
-        if (pages >> page) & 1 != 0 {
-            let new = PageTableEntry::from_raw(leaf.load(Ordering::Relaxed)).given_up();
-            leaf.store(new.raw(), Ordering::Release);
-        }
-    };
-    if pages != 0 {
-        let count = u64::from(u64::BITS - pages.leading_zeros());
-        // SAFETY: forwarded.
-        let _ = unsafe { for_each_leaf(root, base, count, mark) };
+/// Take `leaf`, a present one, away if [`is_unwanted`] says so, and return what it was. See
+/// [`lazyfree_take_clean_4kb_range`] for a store that comes at the same time. The lock of the
+/// tables is held.
+fn take_unwanted(leaf: &AtomicU64) -> Option<u64> {
+    if !is_unwanted(PageTableEntry::from_raw(leaf.load(Ordering::Acquire))) {
+        return None;
     }
+    let old = leaf.swap(0, Ordering::AcqRel);
+    if is_unwanted(PageTableEntry::from_raw(old)) {
+        return Some(old);
+    }
+    leaf.store(old, Ordering::Release);
+    None
 }
 
 /// Take the leaf of `virt` away if MADV_FREE gave the page up and nothing was written to it
 /// through the leaf since. Returns what the leaf was, for [`put_back`]. `None` if it is not so,
-/// and then it stays as it is. See [`lazyfree_take_clean_4kb_range`] for a store that comes at
-/// the same time. The caller has every CPU forget the page.
+/// and then it stays as it is. The caller has every CPU forget the page.
 ///
 /// # Safety
 /// As [`with_leaf`].
 pub(crate) unsafe fn take_given_up(root: PhysAddr, virt: VirtAddr) -> Option<u64> {
-    let take = |leaf: &AtomicU64| {
-        if !is_unwanted(PageTableEntry::from_raw(leaf.load(Ordering::Acquire))) {
-            return None;
-        }
-        let old = leaf.swap(0, Ordering::AcqRel);
-        if is_unwanted(PageTableEntry::from_raw(old)) {
-            return Some(old);
-        }
-        leaf.store(old, Ordering::Release);
-        None
-    };
     // SAFETY: forwarded.
-    unsafe { with_leaf(root, virt, take) }.flatten()
+    unsafe { with_leaf(root, virt, take_unwanted) }.flatten()
+}
+
+/// [`take_given_up`] for the pages that [`given_up_pages`] names. Returns which leaves went.
+/// Whoever takes them keeps what they said somewhere else.
+///
+/// As for [`lazyfree_mark_4kb_range`], the caller has the other CPUs forget the run.
+///
+/// # Safety
+/// As [`with_leaf`].
+pub(crate) unsafe fn take_given_up_pages(root: PhysAddr, base: VirtAddr, pages: usize) -> u64 {
+    let pages = pages.min(USED_PAGES) as u64;
+    let mut taken = 0;
+    let mut flush = FlushRun::new(pages);
+    let take = |page: u64, virt: VirtAddr, leaf: &AtomicU64| {
+        if take_unwanted(leaf).is_some() {
+            taken |= 1 << page;
+            flush.page(virt);
+        }
+    };
+    // SAFETY: forwarded. An error comes before the first page.
+    let _ = unsafe { for_each_leaf(root, base, pages, take) };
+    flush.finish();
+    taken
 }
 
 /// Put `leaf`, which [`take_given_up`] took from `virt`, back. The page is where it was, and

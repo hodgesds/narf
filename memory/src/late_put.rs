@@ -10,12 +10,13 @@
 //! A task that reclaims in the middle of a system call can hold the very locks that this
 //! needs. So a [`LateUser`] that turns out to be the last one is handed to a worker, as
 //! `mmput_async` does. It has the memory for that from the beginning, and compaction, which
-//! runs because there was none, has [`RESERVED`] of them ready. The last reference to an
-//! address space without a user goes the same way.
+//! runs because there was none, has [`RESERVED`] of them ready, and as many as there are
+//! address spaces that can share a page. The last reference to an address space without a user
+//! goes the same way.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -32,8 +33,8 @@ struct Held {
     next: Option<Box<Held>>,
 }
 
-/// How many are ready for compaction, which wants one for each address space that has the page
-/// it moves. It asks the heap for more.
+/// How many are ready for compaction at least, which wants one for each address space that has
+/// the page it moves. It asks the heap for more.
 const RESERVED: usize = 1024;
 
 /// Those that nobody uses.
@@ -113,14 +114,16 @@ pub fn set_last_user_hook(hook: fn()) {
 }
 
 impl LateUser {
-    /// Have [`RESERVED`] of them ready for [`Self::take_ready`], once and for all.
-    pub(crate) fn reserve() {
-        static RESERVES: AtomicBool = AtomicBool::new(false);
-        if RESERVES.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        for _ in 0..RESERVED {
+    /// Have [`RESERVED`] of them ready for [`Self::take_ready`], and `holders` if that is more.
+    /// They stay. If there is no memory now, the next call makes them.
+    pub(crate) fn reserve(holders: usize) {
+        /// How many there are, in [`READY`] or in use.
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let wanted = holders.max(RESERVED);
+        let one_more = |made: usize| (made < wanted).then_some(made + 1);
+        while (MADE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, one_more)).is_ok() {
             let Some(mut held) = Held::empty() else {
+                MADE.fetch_sub(1, Ordering::Relaxed);
                 break;
             };
             held.reserved = true;
@@ -222,7 +225,7 @@ mod tests {
             return TestResult::Skip("no memory for an address space");
         };
         let space = Arc::new(space);
-        LateUser::reserve();
+        LateUser::reserve(0);
         let ready = || {
             let first = READY.lock();
             let first = first.as_deref();

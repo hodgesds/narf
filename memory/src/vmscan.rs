@@ -726,7 +726,11 @@ fn swap_out(
 /// other again.
 fn discard(spaces: &mut Spaces, phys: PhysAddr) -> Fate {
     let shares = crate::ksm::is_merged(phys) || cow::count_beside_cache(phys) > 1;
-    let owner = crate::rmap::sole_owner(phys).filter(|_| !shares);
+    // Behind `PROT_NONE` it goes the way of those that several have.
+    let owner = crate::rmap::sole_owner(phys).filter(|owner| {
+        let has_leaf = |space: &AddressSpace| !space.lacks_leaf(owner.va, phys);
+        !shares && spaces.get(owner.root).is_none_or(has_leaf)
+    });
     let discarded = match owner {
         Some(owner) => spaces
             .get(owner.root)

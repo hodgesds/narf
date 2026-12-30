@@ -59,6 +59,9 @@ impl PageView {
     pub const LAZY_FREE: u16 = 1 << 8;
     /// Part of a hugetlb page.
     pub const HUGETLB: u16 = 1 << 9;
+    /// With [`Self::PRESENT`]: the page moves to another frame just now, and this mapping cannot
+    /// reach it meanwhile (`softleaf_is_migration`).
+    pub const MOVING: u16 = 1 << 10;
 
     #[inline]
     pub fn is(&self, flag: u16) -> bool {
@@ -149,7 +152,8 @@ impl MemSizeStats {
         if !page.is(PageView::PRESENT) || page.is(PageView::SPECIAL) {
             return;
         }
-        let shared = page.sharers > 1;
+        // "maybe shared, but not sure how often" is what Linux says of one that moves.
+        let shared = page.sharers > 1 || page.is(PageView::MOVING);
         if page.is(PageView::HUGETLB) {
             // smaps_hugetlb_range: counted nowhere else, not even in Rss.
             if shared {
@@ -240,6 +244,21 @@ impl AddressSpace {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     fn leaf_state(&self, _page: u64) -> Option<Leaf> {
         None
+    }
+
+    /// What was known of the leaf of `page` when it was taken out, because the page moves.
+    fn moving_state(&self, page: u64) -> Option<Leaf> {
+        if self.root.as_u64() == 0 {
+            return None;
+        }
+        // SAFETY: as in [`Self::leaf_state`].
+        let leaf = unsafe { crate::leaf::moving_leaf(self.root, VirtAddr::new(page)) }?;
+        Some(Leaf {
+            young: false,
+            dirty: leaf.written,
+            soft_clean: leaf.soft_clean,
+            lazy_free: leaf.given_up,
+        })
     }
 
     /// Describe the pages from `start` on, one after the other, in `out`. A
@@ -386,22 +405,26 @@ impl AddressSpace {
                     view.flags |= PageView::SWAPPED | PageView::SOFT_DIRTY;
                     continue;
                 }
-                let phys = region.backing_at(((va - base) / PAGE) as usize);
+                let slot = ((va - base) / PAGE) as usize;
+                let phys = region.backing_at(slot);
                 if phys.raw() == 0 {
                     continue;
                 }
                 // No leaf: a `PROT_NONE` page, which is present on Linux too, one that
                 // moves to another frame, or one that comes back with the next touch.
-                let leaf = self.leaf_state(va);
-                if leaf.is_none()
-                    && self.root.as_u64() != 0
-                    && perms.prot_only().0 != 0
-                    && !regions.moving_at(va)
-                {
+                let mut leaf = self.leaf_state(va);
+                let moving = leaf.is_none() && regions.moving_at(va);
+                if moving {
+                    leaf = self.moving_state(va);
+                }
+                if leaf.is_none() && self.root.as_u64() != 0 && perms.prot_only().0 != 0 {
                     continue;
                 }
                 view.frame = phys.raw() / PAGE;
                 view.flags |= PageView::PRESENT;
+                if moving {
+                    view.flags |= PageView::MOVING;
+                }
                 if perms.contains(RegionPerms::LOCK_EXEMPT) && !crate::frame::is_system_ram(phys) {
                     view.flags |= PageView::SPECIAL;
                     continue;
@@ -413,10 +436,22 @@ impl AddressSpace {
                     crate::frame::cow::count_beside_cache(phys)
                 }
                 .max(1);
-                let (young, dirty, soft_clean, lazy_free) = leaf
-                    .map_or((false, false, false, false), |leaf| {
-                        (leaf.young, leaf.dirty, leaf.soft_clean, leaf.lazy_free)
-                    });
+                if moving {
+                    // `smaps_account` counts it in full, since who has it is not settled.
+                    view.sharers = 1;
+                }
+                let hidden = || Leaf {
+                    young: false,
+                    dirty: false,
+                    soft_clean: false,
+                    lazy_free: region.phys.given_up(slot, 1) != 0,
+                };
+                let Leaf {
+                    young,
+                    dirty,
+                    soft_clean,
+                    lazy_free,
+                } = leaf.unwrap_or_else(hidden);
                 // A private mapping of a file has the file's page until it is
                 // written. NARF reads the page into a frame of the mapping.
                 let file = perms.contains(RegionPerms::SHARED)
@@ -527,15 +562,20 @@ impl AddressSpace {
         // A mapping that went away since the snapshot has no leaves, and one
         // that came has lost nothing but a hint or the right to write without a
         // fault.
-        let _regions = self.regions.lock();
+        let regions = self.regions.lock();
         #[cfg(target_arch = "x86_64")]
         if soft_dirty {
             let mut protected = false;
+            let moving = regions.moving_in(base, base + pages * PAGE);
             for page in 0..pages {
                 let va = VirtAddr::new(base + page * PAGE);
                 // SAFETY: `self` keeps its root alive; a missing or huge leaf is
                 // left alone.
                 protected |= unsafe { crate::x86_64::paging::mark_soft_clean_4kb(self.root, va) };
+                if moving {
+                    // SAFETY: as above.
+                    unsafe { crate::leaf::mark_moving_soft_clean(self.root, va) };
+                }
             }
             // `clear_soft_dirty` took write access away, so every CPU has to forget
             // these translations (`flush_tlb_mm`), and before the region lock goes:
@@ -557,6 +597,7 @@ impl AddressSpace {
             // SAFETY: `self` keeps its root alive.
             unsafe { crate::leaf::test_and_clear_accessed(self.root, va) };
         }
+        drop(regions);
     }
 }
 
@@ -572,17 +613,28 @@ pub mod pagemap {
     pub const SWAP: u64 = 1 << 62;
     pub const PRESENT: u64 = 1 << 63;
 
+    /// `SWP_MIGRATION_READ`: the type of the swap entry that a page has while it moves. The
+    /// offset is its frame. Linux gives out the last types of all for such things, and which
+    /// that are depends on how it was configured.
+    pub const MIGRATION_READ: u64 = 28;
+
     /// `pte_to_pagemap_entry`. `show_pfn`: the reader may know where in memory
     /// the page is.
     pub fn entry(page: &PageView, show_pfn: bool) -> u64 {
         let mut entry = 0;
+        let mut frame = page.frame;
         if page.is(PageView::PRESENT) {
-            entry |= PRESENT;
             if page.is(PageView::FILE) {
                 entry |= FILE;
             }
-            if !page.is(PageView::SPECIAL) && page.sharers <= 1 {
-                entry |= MMAP_EXCLUSIVE;
+            if page.is(PageView::MOVING) {
+                entry |= SWAP;
+                frame = MIGRATION_READ | page.frame << 5;
+            } else {
+                entry |= PRESENT;
+                if !page.is(PageView::SPECIAL) && page.sharers <= 1 {
+                    entry |= MMAP_EXCLUSIVE;
+                }
             }
         }
         if page.is(PageView::SWAPPED) {
@@ -595,7 +647,7 @@ pub mod pagemap {
             entry |= SOFT_DIRTY;
         }
         if show_pfn {
-            entry |= page.frame & PFRAME_MASK;
+            entry |= frame & PFRAME_MASK;
         }
         entry
     }

@@ -205,6 +205,12 @@ impl PtFlags {
     pub const fn may_write(self) -> bool {
         self.0 & Self::ACCESS.0 == Self::AP_RW_EL0.0
     }
+
+    /// The same for a page that `MADV_FREE` gave up: neither used nor written.
+    #[inline]
+    pub(crate) const fn given_up(self) -> Self {
+        Self(self.0 | Self::LAZYFREE.0 | Self::READ_ONLY.0).without(Self::AF)
+    }
 }
 
 impl core::ops::BitOr for PtFlags {
@@ -280,12 +286,24 @@ impl PageTableEntry {
     /// This leaf once MADV_FREE gave the page up: neither used nor written.
     #[inline]
     pub(crate) const fn given_up(self) -> Self {
-        Self((self.0 | PtFlags::LAZYFREE.0 | PtFlags::READ_ONLY.0) & !PtFlags::AF.0)
+        Self(PtFlags(self.0).given_up().0)
     }
 
     #[inline]
     pub(crate) const fn is_given_up(self) -> bool {
         self.0 & PtFlags::LAZYFREE.0 != 0
+    }
+
+    /// Never: Linux has no soft-dirty bit on this architecture (`HAVE_ARCH_SOFT_DIRTY`).
+    #[inline]
+    pub(crate) const fn is_soft_clean(self) -> bool {
+        false
+    }
+
+    /// Itself: see [`Self::is_soft_clean`].
+    #[inline]
+    pub(crate) const fn soft_clean(self) -> Self {
+        self
     }
 
     /// `pte_dirty`: a page counts as written once it can be.
@@ -1393,7 +1411,8 @@ pub unsafe fn map_4kb_scatter_range(
 /// descriptor is installed. Non-zero backing entries are subsequently mapped
 /// under the same root lock and published with one descriptor barrier. Zero
 /// entries remain lazy holes. A page that stays where it is and was not used yet still counts
-/// as unused.
+/// as unused, and one that `MADV_FREE` gave up and nobody has written to since still as given
+/// up.
 ///
 /// This is the batched permission-rewrite primitive used by `mprotect` and the
 /// parent-side COW write-protect pass after `fork`. On failure, descriptors
@@ -1446,15 +1465,20 @@ pub unsafe fn rewrite_4kb_scatter_range(
     }
 
     let _guard = pt_lock_for(root).lock();
-    // `pte_modify`: a leaf that keeps its frame keeps its access flag. A block of a
-    // mapping's backing, which is what callers pass, is 64 pages.
+    // `pte_modify`: a leaf that keeps its frame keeps its access flag, and the mark of
+    // `MADV_FREE`, with which it is read-only. A block of a mapping's backing, which is what
+    // callers pass, is 64 pages.
     let mut unused = [0u64; 8];
+    let mut given_up = [0u64; 8];
     let note = |page: u64, leaf: PageTableEntry| {
-        if leaf.raw() & PtFlags::AF.bits() == 0 && backing[page as usize] == leaf.addr() {
-            if let Some(word) = unused.get_mut((page / 64) as usize) {
-                *word |= 1 << (page % 64);
+        let same = backing[page as usize] == leaf.addr();
+        let add = |pages: &mut [u64; 8], says: bool| {
+            if let Some(word) = pages.get_mut((page / 64) as usize) {
+                *word |= u64::from(same && says) << (page % 64);
             }
-        }
+        };
+        add(&mut unused, leaf.raw() & PtFlags::AF.bits() == 0);
+        add(&mut given_up, leaf.is_given_up() && !leaf.is_written());
         cleared(page as usize);
     };
     // SAFETY: complete range validation and the held root lock are above.
@@ -1467,11 +1491,18 @@ pub unsafe fn rewrite_4kb_scatter_range(
     clear_result?;
 
     let mut flags_for = |index: usize, phys| {
-        let flags = flags_for(index, phys);
-        match unused.get(index / 64) {
-            Some(word) if *word & (1 << (index % 64)) != 0 => flags | PtFlags::OLD,
-            _ => flags,
+        let is_in = |pages: &[u64; 8]| {
+            let word = pages.get(index / 64);
+            word.is_some_and(|word| (word >> (index % 64)) & 1 != 0)
+        };
+        let mut flags = flags_for(index, phys);
+        if is_in(&given_up) {
+            flags = flags.given_up();
         }
+        if is_in(&unused) {
+            flags = flags | PtFlags::OLD;
+        }
+        flags
     };
     // SAFETY: validated backing stays live and the root lock is held.
     let (attempted, result) = unsafe {

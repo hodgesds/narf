@@ -798,6 +798,65 @@ fn smoke_vmscan_given_up_pages_need_no_swap() -> TestResult {
 }
 kernel_test_in!("memory/vmscan", smoke_vmscan_given_up_pages_need_no_swap);
 
+/// What a program gave up goes without swap too while it is behind `PROT_NONE`, or once the
+/// program can use it again. What it wrote to since stays.
+fn smoke_vmscan_given_up_page_goes_behind_prot_none() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3b10_0000;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let space = space_with(BASE, 3, id)?;
+        let outcome = (|| {
+            check(
+                space.madvise_free(page(BASE, 0), 3 * PAGE_SIZE).is_ok(),
+                "MADV_FREE",
+            )?;
+            // As a write of the kernel does.
+            // SAFETY: the fixture's live root.
+            let written = unsafe { crate::leaf::lazyfree_cancel_4kb(space.root, page(BASE, 1)) };
+            check(written, "the page was not given up")?;
+            let write = RegionPerms::READ | RegionPerms::WRITE;
+            let protect = |index: u64, perms: RegionPerms| {
+                let done = space.mprotect_range(page(BASE, index), 2 * PAGE_SIZE, perms);
+                check(done.is_ok(), "mprotect")
+            };
+            // The last one stays usable all the time.
+            protect(0, RegionPerms(0))?;
+            let gone = events(VmEvent::Pglazyfreed);
+            check(
+                take_without_swap(id) == 2 && events(VmEvent::Pglazyfreed) == gone + 2,
+                "not just the pages went that were given up",
+            )?;
+            protect(0, write)?;
+            check(
+                begins_with(&space, page(BASE, 0), 0) && begins_with(&space, page(BASE, 1), 0x41),
+                "not zeroes and the page that was written to",
+            )?;
+            // Given up behind it, and there again when its turn comes.
+            protect(0, RegionPerms(0))?;
+            check(
+                space.madvise_free(page(BASE, 1), PAGE_SIZE).is_ok(),
+                "MADV_FREE of a hidden page",
+            )?;
+            protect(0, write)?;
+            check(
+                take_without_swap(id) == 1 && begins_with(&space, page(BASE, 1), 0),
+                "a page stayed that was given up while hidden",
+            )?;
+            check(
+                crate::swap_stats().resident == 0,
+                "a page that was given up went to swap",
+            )
+        })();
+        leave(space);
+        outcome
+    })
+}
+kernel_test_in!(
+    "memory/vmscan",
+    smoke_vmscan_given_up_page_goes_behind_prot_none
+);
+
 /// The frame of page `index` of the mapping at `base`.
 fn frame_of(space: &AddressSpace, base: u64, index: u64) -> PhysAddr {
     space

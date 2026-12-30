@@ -2497,6 +2497,7 @@ pub unsafe fn online_memory_range(
         drop(retired_normal);
         crate::reclaim::recompute_watermarks_after_hotplug();
         crate::commit::memory_changed(true);
+        crate::move_room::node_added();
         crate::reclaim::run_kswapd(node);
         notify_memory_hotplug();
         return Ok(());
@@ -11370,10 +11371,14 @@ fn plugged_node_in(ranges: &[HotplugRange], addr: u64) -> Option<usize> {
 /// Callers step frame-by-frame and re-check [`node_for_phys`] (and free /
 /// movable state), so an over-approximate span only costs a few skipped frames.
 pub fn node_frame_bounds(node: usize) -> Option<(u64, u64)> {
-    // Snapshot the range registries first: `phys_to_node` locks `HOTPLUG_RANGES`,
-    // so we must not hold it (or `BOOT_MEMORY_RANGES`) across the sample.
-    let boot = BOOT_MEMORY_RANGES.lock().clone();
-    let hotplug = HOTPLUG_RANGES.lock().clone();
+    // One range at a time: `phys_to_node` locks `HOTPLUG_RANGES`, so we must not hold it (or
+    // `BOOT_MEMORY_RANGES`) across the sample, and compaction, which asks, must not allocate.
+    let boot = |index: usize| BOOT_MEMORY_RANGES.lock().get(index).copied();
+    let hotplug = |index: usize| {
+        let ranges = HOTPLUG_RANGES.lock();
+        let range = ranges.get(index)?;
+        Some((range.start, if range.online { range.len } else { 0 }))
+    };
 
     let mut lo = u64::MAX;
     let mut hi = 0u64;
@@ -11398,13 +11403,8 @@ pub fn node_frame_bounds(node: usize) -> Option<(u64, u64)> {
         seen = true;
     };
 
-    for (start, len) in &boot {
-        consider(*start, *len);
-    }
-    for range in &hotplug {
-        if range.online {
-            consider(range.start, range.len);
-        }
+    for (start, len) in (0..).map_while(boot).chain((0..).map_while(hotplug)) {
+        consider(start, len);
     }
     seen.then_some((lo, hi))
 }
