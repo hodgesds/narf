@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_output.c (tcp_cwnd_validate, tcp_cwnd_restart,
-// tcp_tso_autosize, tcp_tso_should_defer), net/ipv4/tcp_input.c
-// (tcp_update_pacing_rate, tcp_update_rtt_min), net/ipv4/tcp.c (tcp_should_autocork)
-// of v7.4.
+// tcp_tso_autosize, tcp_tso_should_defer, tcp_nagle_test, tcp_minshall_update,
+// tcp_mss_split_point), net/ipv4/tcp_input.c (tcp_update_pacing_rate,
+// tcp_update_rtt_min), net/ipv4/tcp.c (tcp_should_autocork) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! How fast a connection sends, and how much at a time: what its congestion window is
@@ -12,6 +12,7 @@
 
 use narf_scheduler::narf_time::{monotonic_ns, now_cycles, ns_to_cycles};
 
+use super::congestion::{seq_gt, seq_lt};
 use super::core::{send_mss, tso_max, Tcb};
 use super::dst;
 use super::mib::{self, Mib};
@@ -34,6 +35,8 @@ pub struct Usage {
     full_ns: u64,
     /// `lsndtime`: when data was sent last. 0 is never.
     sent_ns: u64,
+    /// `snd_sml`: the end of the last segment that was shorter than an MSS.
+    short_end: Option<u32>,
 }
 
 impl Usage {
@@ -229,6 +232,35 @@ fn waits_for_ack(t: &Tcb, room: u32, piece: u32, mss: u32) -> bool {
     }
     // "If this packet won't get more data, do not wait."
     room <= unsent || !t.fin_sent
+}
+
+/// `tcp_minshall_update`: `len` bytes that end at SND.NXT go out in segments of `mss`.
+pub(super) fn note_short(t: &mut Tcb, len: u32, mss: u32) {
+    if len % mss != 0 {
+        t.usage.short_end = Some(t.snd_nxt);
+    }
+}
+
+/// `tcp_nagle_test`, `tcp_nagle_check`: whether the end of the data waits for an ACK if it
+/// fills no segment, so that more may join it. That is while a short segment is on its way,
+/// but not if the FIN or urgent data goes with it. With `TCP_CORK` it waits for any segment.
+pub(super) fn nagle_holds(t: &Tcb) -> bool {
+    let urgent = t.urg_send_seq.is_some_and(|urg| !seq_lt(urg, t.snd_una));
+    if t.snd_nxt == t.snd_una || t.fin_sent || urgent || t.loss.nagle_off {
+        return false;
+    }
+    // `tcp_minshall_check`.
+    let short_out = |end| seq_gt(end, t.snd_una) && !seq_gt(end, t.snd_nxt);
+    t.cork_enabled || (t.nagle_enabled && t.usage.short_end.is_some_and(short_out))
+}
+
+/// `tcp_mss_split_point` where the short end of `len` bytes waits: the whole segments of
+/// `mss` before it, or all if there is none.
+pub(super) fn whole_segments(len: u32, mss: u32) -> u32 {
+    match len % mss {
+        end if end < len => len - end,
+        _ => len,
+    }
 }
 
 /// What `tcp_write_xmit` sends next of the data that is queued: `room` bytes at most, in

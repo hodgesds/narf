@@ -1465,7 +1465,8 @@ kernel_test_in!("net/tcp/timer", smoke_time_wait_2msl_expiry);
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // Linux ACKs immediately once more than one full segment (`rcv_mss`) has
-// arrived since the last advertised window; smaller arrivals wait for the
+// arrived since the last advertised window, if the window moves on with it (else
+// the read that makes room sends the ACK); smaller arrivals wait for the
 // delayed-ACK timer. Counting SEGMENTS instead made a GRO-merged burst — one
 // segment carrying many wire segments — wait out the timer, and ACKed two
 // tiny segments at once where Linux would not.
@@ -1479,7 +1480,14 @@ fn acked_immediately(port_base: u16, payloads: &[&[u8]]) -> Result<bool, &'stati
     let client_iss = 0x5800_0000u32;
     let (listen_id, child_id, server_iss) =
         establish_server_side(LOCAL_IP, port_base, port_base + 100, client_iss)?;
-    __with_tcb_mut(child_id, crate::tcp::delack::__in_use).ok_or("child TCB vanished")?;
+    __with_tcb_mut(child_id, |t| {
+        crate::tcp::delack::__in_use(t);
+        // It has offered less than it has room for, so the window moves on.
+        t.rcv_wnd = 32_768;
+        t.rcv_adv = t.rcv_nxt.wrapping_add(t.rcv_wnd);
+        t.rcv_ssthresh = t.rcv_wnd;
+    })
+    .ok_or("child TCB vanished")?;
     let _ = timer_drain_captured();
     let mut seq = client_iss.wrapping_add(1);
     for payload in payloads {

@@ -1732,11 +1732,14 @@ fn tcp_e2e_zero_window() -> Result<(), &'static str> {
     // the limit.
     let held = || __with_tcb(c.server, |t| t.recv_buf.queued()).ok_or("server gone");
     let before = held()?;
+    let log = wire_log();
+    let windows = log.iter().filter(|s| s.dir() == Dir::ToClient).count();
+    let most = limit + (windows << wscale);
     for _ in 0..4 {
         advance_clock();
         while deliver_one() {}
     }
-    if held()? != before || before > limit + limit / 8 {
+    if held()? != before || before > most {
         return Err("receiver accepted data beyond its window");
     }
 
@@ -2340,6 +2343,8 @@ fn tcp_e2e_errno_icmp_soft_established() -> Result<(), &'static str> {
         return Err("SO_ERROR must report the soft ICMP error exactly once");
     }
     transfer(c.client, c.server, b"still-alive", BUDGET_SMALL)?;
+    // An ACK that is on its way yet would clear the next one.
+    settle();
 
     // Soft error, then the path goes dark until the retransmit give-up.
     let una = __with_tcb(c.client, |t| t.snd_una).ok_or("client gone")?;

@@ -20,8 +20,10 @@ struct Waiting {
 }
 
 /// Connect to a new listener with `TCP_DEFER_ACCEPT` at `secs`, and deliver all
-/// that the two send.
+/// that the two send. No time passes from then on but by [`time_out`]: the SYN-ACK
+/// timer of a connection that waits is always the next one.
 fn wait_for(secs: i32) -> Result<Waiting, &'static str> {
+    FFWD.store(false, Ordering::Release);
     let listener = listen(SERVER_IP, SERVER_PORT, 16).map_err(|_| "listen failed")?;
     setsockopt_int(listener, TCP_DEFER_ACCEPT, secs).map_err(|_| "set defer accept failed")?;
     let client = connect(SERVER_IP, SERVER_PORT).map_err(|_| "connect failed")?;

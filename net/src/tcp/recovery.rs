@@ -151,6 +151,9 @@ pub struct LossState {
     pub lost: u32,
     /// Some record of the retransmit queue is marked lost or resent.
     marked: bool,
+    /// `tcp_write_wakeup`: with nothing in flight the next segment goes out by itself, cut to
+    /// the peer's window.
+    pub wakeup: bool,
     /// `TCP_NAGLE_OFF`: send small segments too.
     pub nagle_off: bool,
 }
@@ -187,6 +190,7 @@ impl LossState {
             probes_since: None,
             lost: 0,
             marked: false,
+            wakeup: false,
             nagle_off: false,
         }
     }

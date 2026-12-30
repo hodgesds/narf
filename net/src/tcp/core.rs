@@ -3158,6 +3158,16 @@ pub fn __reset_for_test() {
         m.clear();
     }
     for shard in TCB_TABLE.iter() {
+        // Their timers end too: the ids are given out again, and what a connection does by
+        // its id is for the one that has it then.
+        for arc in connections_of(shard) {
+            let timer = {
+                let mut t = arc.lock();
+                t.removed = true;
+                t.timer
+            };
+            timer.shutdown();
+        }
         let mut g = shard.lock();
         if let Some(m) = g.as_mut() {
             m.clear();
@@ -7018,8 +7028,11 @@ fn tick_persist(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         // while, and the interval backs off.
         let iface = iface_for_tcb(&arc.lock());
         let congested = iface.is_some_and(|iface| iface.tx_backpressure().is_some());
+        arc.lock().loss.wakeup = true;
         pump_send(arc);
-        recovery::probe_sent(&mut arc.lock(), congested);
+        let mut t = arc.lock();
+        t.loss.wakeup = false;
+        recovery::probe_sent(&mut t, congested);
         return;
     }
     // Counted before it is sent: the answer may be processed before the connection is
@@ -7091,10 +7104,13 @@ fn tick_memory_wait(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
 
 /// What may be sent now: the lesser window, or for a tail loss probe one
 /// segment that only the peer's window bounds (`tcp_write_xmit`: "Force out
-/// a loss probe pkt.").
-fn usable_window(t: &Tcb, probe: bool, mss: u32) -> u32 {
-    match probe {
-        true => recovery::receiver_room(t, t.snd_nxt).min(mss),
+/// a loss probe pkt."). 0 where the next segment does not fit the peer's window
+/// (`tcp_snd_wnd_test`): only a `wakeup` is cut to that.
+fn usable_window(t: &Tcb, probe: bool, wakeup: bool, mss: u32) -> u32 {
+    let room = recovery::receiver_room(t, t.snd_nxt);
+    match probe || wakeup {
+        true => room.min(mss),
+        false if room < recovery::send_head(t) => 0,
         false => t.usable_send_window(),
     }
 }
@@ -7133,7 +7149,8 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             let mut t = arc.lock();
             let mss = send_mss(&t);
             let probe = core::mem::take(&mut t.loss.tlp_new_data);
-            let usable = usable_window(&t, probe, mss);
+            let wakeup = core::mem::take(&mut t.loss.wakeup);
+            let usable = usable_window(&t, probe, wakeup, mss);
             // TSO: if the memoized egress can segment, build one super-frame of
             // up to `max_tso_bytes` (less header headroom) per emit and let the
             // NIC cut it into MSS segments; otherwise emit MSS segments as
@@ -7151,15 +7168,12 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 break;
             }
             let unsent = t.send_buf.unsent_len() as u32;
-            // Nagle/cork: hold partial segments while data outstanding.
-            let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
-            let small = unsent < mss;
             // A probe does not wait for more data (`TCP_NAGLE_OFF`).
-            let hold = !probe && !t.loss.nagle_off;
-            if (t.nagle_enabled || t.cork_enabled) && small && in_flight > 0 && hold {
+            let holds = !probe && !wakeup && rate::nagle_holds(&t);
+            if holds && unsent < mss {
                 break;
             }
-            let Some(cut) = rate::next_cut(&mut t, usable, tso_max, mss, probe) else {
+            let Some(cut) = rate::next_cut(&mut t, usable, tso_max, mss, probe || wakeup) else {
                 break;
             };
             let tso_arg = (tso_max > 0 && !cut.probes).then_some(mss as u16);
@@ -7180,6 +7194,10 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 // the lock is not held for a whole window of small ones.
                 let most = cut.piece.saturating_mul(MAX_OUTSTANDING as u32);
                 let mut remaining = unsent.min(cut.room).min(most);
+                // `tcp_mss_split_point`.
+                if (holds || remaining < unsent) && !cut.probes {
+                    remaining = rate::whole_segments(remaining, mss);
+                }
                 // Pre-reserved to the segment count: the pushes
                 // below run under the TCB lock and must not grow
                 // the vec there.
@@ -7214,6 +7232,7 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                     mtu_probe::sent(&mut t, starting_seq, total);
                 }
                 t.snd_nxt = t.snd_nxt.wrapping_add(total);
+                rate::note_short(&mut t, total, mss);
                 let drained = t.send_buf.unsent_len() == 0;
                 let attach_fin = drained && t.fin_sent && t.snd_nxt == t.fin_seq;
                 if attach_fin {
@@ -7372,7 +7391,8 @@ fn pump_send_queued_once(
             let mut t = arc.lock();
             let mss = send_mss(&t);
             let probe = core::mem::take(&mut t.loss.tlp_new_data);
-            let usable = usable_window(&t, probe, mss);
+            let wakeup = core::mem::take(&mut t.loss.wakeup);
+            let usable = usable_window(&t, probe, wakeup, mss);
             let tso_max = tso_max(&egress.dev, t.is_ipv6);
             if usable == 0 {
                 // Same rule as the batch sender: persist only for a closed
@@ -7381,20 +7401,23 @@ fn pump_send_queued_once(
                 return;
             }
             let unsent = t.send_buf.unsent_len() as u32;
-            let in_flight = t.snd_nxt.wrapping_sub(t.snd_una);
             // A probe does not wait for more data (`TCP_NAGLE_OFF`).
-            let hold = !probe && !t.loss.nagle_off;
-            if (t.nagle_enabled || t.cork_enabled) && unsent < mss && in_flight > 0 && hold {
+            let holds = !probe && !wakeup && rate::nagle_holds(&t);
+            if holds && unsent < mss {
                 return;
             }
-            let Some(cut) = rate::next_cut(&mut t, usable, tso_max, mss, probe) else {
+            let Some(cut) = rate::next_cut(&mut t, usable, tso_max, mss, probe || wakeup) else {
                 return;
             };
             let fin_only = unsent == 0;
             if fin_only && !(t.fin_sent && t.snd_nxt == t.fin_seq) {
                 return;
             }
-            let take = unsent.min(cut.room).min(cut.piece);
+            let mut take = unsent.min(cut.room).min(cut.piece);
+            // `tcp_mss_split_point`.
+            if (holds || take < unsent) && !cut.probes {
+                take = rate::whole_segments(take, mss);
+            }
             if !fin_only {
                 let throttled = t.tx_bind.as_ref().is_some_and(|bind| {
                     let limit = crate::txq::tsq_limit(
@@ -7458,6 +7481,7 @@ fn pump_send_queued_once(
             };
             let len = payload.len() as u32;
             t.snd_nxt = t.snd_nxt.wrapping_add(len);
+            rate::note_short(&mut t, len, mss);
             let fin =
                 fin_only || (t.send_buf.unsent_len() == 0 && t.fin_sent && t.snd_nxt == t.fin_seq);
             if fin {
@@ -10322,6 +10346,10 @@ pub fn __install_test_tcb_in(
     tcb.snd_nxt = iss;
     tcb.rcv_nxt = 0x20000;
     tcb.rcv_adv = tcb.rcv_nxt.wrapping_add(tcb.rcv_wnd);
+    if !matches!(state, TcpState::SynSent | TcpState::Listen) {
+        // Its handshake has agreed on no option.
+        tcb.opts.our_wscale = 0;
+    }
     tcb.snd_wnd = 65535;
     tcb.send_buf.unacked_head_seq = iss;
     let (id, _arc) = install_tcb(tcb);

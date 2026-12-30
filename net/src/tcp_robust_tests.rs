@@ -5010,6 +5010,38 @@ fn smoke_loss_probe_prefers_new_data() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_loss_probe_prefers_new_data);
 
+/// `tcp_nagle_test`: the end of the data that fills no segment waits while a short one is
+/// on its way (Minshall), not for full ones, and the FIN takes it along at once.
+fn smoke_short_end_of_the_data_waits_for_a_short_segment() -> TestResult {
+    use crate::tcp::state_machine::Shutdown;
+    let (id, _, mss) = sack_conn("tcpnagle", [10, 127, 0, 1], 40_280);
+    let _ = __with_tcb_mut(id, |t| t.nagle_enabled = true);
+    let _ = drain();
+    let mut lengths = Vec::new();
+    for len in [2 * mss, 10, mss + 20] {
+        let _ = send(id, &pattern(len));
+        lengths.extend(data_sent().into_iter().map(|(_, len)| len));
+    }
+    if lengths != [mss, mss, 10, mss] {
+        return TestResult::Fail("Nagle holds back what Linux sends, or sends what it holds");
+    }
+    let _ = tcp_core::shutdown(id, Shutdown::Write);
+    let frames = drain();
+    let last: Vec<_> = tcp_frames(&frames)
+        .iter()
+        .map(|f| (frame_flags(f) & FLAG_FIN, frame_payload_len(f)))
+        .collect();
+    tcp_core::remove_tcb(id);
+    if last != [(FLAG_FIN, 20)] {
+        return TestResult::Fail("the FIN waited for an ACK");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_short_end_of_the_data_waits_for_a_short_segment
+);
+
 /// `tcp_process_tlp_ack`: an ACK past the probed data means the probe
 /// repaired a loss, which costs window as any loss does. A D-SACK for the
 /// probe means the original had arrived.
@@ -5947,8 +5979,9 @@ fn smoke_shared_record_is_no_round_trip() -> TestResult {
     let shared = __with_tcb_mut(id, |t| {
         age(t, RECORDS - 1, RTT_NS / 1_000_000);
         t.rtt.srtt_ns = RTT_NS;
+        // The shorter one of the setup is out of the window.
         let now = narf_scheduler::narf_time::monotonic_ns();
-        t.rtt.update_min(RTT_NS, u64::MAX, now);
+        t.rtt.update_min(RTT_NS, 0, now);
         // It has seen reordering: three SACKed segments are no proof.
         t.rack.reord_seen = 1;
         let records = t.retx_queue.len();
@@ -6616,27 +6649,22 @@ fn smoke_tcp_receive_stops_at_tcp_mem() -> TestResult {
                 && __with_tcb(id, |t| t.sack_book.is_empty()) == Some(true),
             "out-of-order data did not make room, or is still acknowledged",
         )?;
-        // The storage of the queue may have room for a little more.
-        let mut at = LEN;
-        for _ in 0..8 {
-            let next = arrive(at).0;
-            if next == at {
-                break;
-            }
-            at = next;
-        }
+        let window = || __with_tcb(id, |t| t.rcv_wnd);
         check(
-            __with_tcb(id, |t| t.rcv_wnd) == Some(0),
+            window() == Some(0),
             "the ACK of a segment without memory left the window open",
         )?;
-        let refused = mib::get(0, Mib::BeyondWindow);
+        // The peer had been offered more before (`tcp_max_receive_window`). The answer
+        // has the window that the buffer calls for.
+        let mut after = (0, 0);
+        let grown = counted([Mib::ZeroWindowDrop], || after = arrive(LEN));
         check(
-            arrive(at) == (at, at as usize) && at < 8 * LEN,
-            "segments were queued past tcp_mem[2]",
+            grown == [1] && after == (LEN, LEN as usize) && window() > Some(0),
+            "the closed window let a segment in, or stayed closed",
         )?;
         check(
-            mib::get(0, Mib::BeyondWindow) == refused + 1,
-            "the closed window let a segment in while there was data to read",
+            arrive(LEN) == (LEN, LEN as usize) && window() == Some(0),
+            "a segment was queued past tcp_mem[2], or left the window open",
         )?;
         let after = crate::sk_mem::mib_in(0);
         check(
@@ -6647,12 +6675,12 @@ fn smoke_tcp_receive_stops_at_tcp_mem() -> TestResult {
         )?;
         let mut buf = vec![0u8; 16 * LEN as usize];
         check(
-            recv_errno(id, &mut buf) == Ok(at as usize)
+            recv_errno(id, &mut buf) == Ok(LEN as usize)
                 && __with_tcb(id, |t| t.mem.pages()) == Some(0),
             "a connection holds memory for what was read",
         )?;
         check(
-            __with_tcb(id, |t| t.rcv_wnd > 0) == Some(true) && arrive(at).0 == at + LEN,
+            window() > Some(0) && arrive(LEN).0 == 2 * LEN,
             "a drained connection does not go on",
         )
     });

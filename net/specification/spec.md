@@ -4484,6 +4484,13 @@ sent, and never bytes that were not sent before. One probe is outstanding at
 a time; an ACK past the probed data without a D-SACK for it shows that the
 probe repaired a loss, and reduces the window (`tcp_process_tlp_ack`).
 
+The end of the data that fills no segment waits while a segment below the MSS
+is in flight, so that more may join it, but never with a FIN or urgent data
+(`tcp_nagle_test`, `rate::nagle_holds`); with `TCP_CORK` it waits while anything
+is in flight. A segment that does not fit the peer's window waits as a whole
+(`tcp_snd_wnd_test`). Only the timer that asks for a window, with nothing in
+flight, sends what fits (`tcp_write_wakeup`).
+
 Congestion states are Linux's (`recovery::CaState`, reported as
 `tcpi_ca_state`: Open, Disorder, CWR, Recovery, Loss) and
 `tcp_fastretrans_alert` moves between them. The sender remembers every range
