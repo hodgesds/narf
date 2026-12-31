@@ -3765,14 +3765,22 @@ mod tests {
                 false,
             )
         };
-        // narf-lib is a host-suite package and the changed crate.
+        // narf-lib is a hub crate: the plan is full, and an empty
+        // selection with run_host_tests set means the whole suite.
         let lib = plan_for(&["lib/src/lib.rs"]);
-        assert!(lib.run_host_tests);
-        assert_eq!(lib.host_test_packages, strings(&["cargo-narf", "narf-lib"]));
+        assert!(lib.full && lib.run_host_tests);
+        assert!(lib.host_test_packages.is_empty());
         // A crate no host suite depends on still runs cargo-narf: its
         // source guards scan the whole tree.
         let net = plan_for(&["drivers/net/src/lib.rs"]);
         assert_eq!(net.host_test_packages, strings(&["cargo-narf"]));
+        // The isolated login-core workspace is outside the crate
+        // graph, so its path selects it directly, plus cargo-narf.
+        let login = plan_for(&["userspace/login-core/src/lib.rs"]);
+        assert_eq!(
+            login.host_test_packages,
+            strings(&["cargo-narf", "narf-login-core"])
+        );
         // Docs select nothing.
         let docs = plan_for(&["README.md"]);
         assert!(!docs.run_host_tests && docs.host_test_packages.is_empty());
