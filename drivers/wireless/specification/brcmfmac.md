@@ -697,6 +697,17 @@ base 0x200000 with every firmware-published TCM pointer relocated) boots
 BCM4366 (BCA id 0x43c3) through `brcmf_chip_ca7_*` and joins/tears down
 VHT80 like the BCM4356 CR4 run.
 
+Round-3 depth (#5690): `bcm4389::StartMachine` wraps the guard as a
+state machine — guard exactly once, backplane steps in fixed order
+(srpwr domains, FLR, TCM window, firmware, NVRAM+seed, CLM), a failed
+step latching `Incomplete` (the hang-guard state the next boot's facts
+must report), refusal latched until explicit operator reset, sleep
+unload only from guarded/ready, never mid-sequence.
+`bcm4389::audit_extraction_names` is the names-only extraction seam:
+the staged registry names must be exactly the board-suffixed plan —
+generic/other-board/duplicate/foreign names refuse the whole audit,
+missing roles are named; it never sees asset bytes.
+
 Smokes: `drivers/wireless/brcmfmac/chips`
 `smoke_brcmf_chip_profile_random_seed_footer_below_nvram`,
 `..._otp_parse_and_board_types`, `..._chipcommon_otp_read`,
@@ -763,7 +774,8 @@ the other CLM chips above.
 
 Smokes: `drivers/wireless/brcmfmac/chips`
 `smoke_brcmf_bcm4389_profile_extraction_and_mac`,
-`..._guarded_start_refusals`, `..._sysmem_banks`. No physical chip,
+`..._guarded_start_refusals`, `..._sysmem_banks`,
+`..._extraction_names_audit`, `..._start_machine`. No physical chip,
 firmware or board qualification is claimed.
 
 ### PCIe mailbox interrupt service
