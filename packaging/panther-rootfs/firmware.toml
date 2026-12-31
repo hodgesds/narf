@@ -55,10 +55,23 @@ required = false
 # Mali-G710 CSF firmware is the one exception to per-device extraction:
 # it ships in linux-firmware under a redistributable licence. It is still
 # not committed here; the D3 Mesa/Panthor lane decides how it is fetched
-# and pinned. Listed so the D3 lane inherits the name, marked external.
+# and pinned. Listed so the D3 lane inherits the names, marked external.
+# CORRECTION (#5737): arch10.8 is the G610 generation, not G710. G710
+# arch is 10.10 or 10.12 -- which one panther reports is unread GPU_ID
+# fact, so both candidates are installed and the Panthor probe selects
+# by the reported arch, refusing any other minor fail-closed. Do not
+# add an arch10.8 entry for this GPU.
 [[firmware]]
-name = "mali-g710-csf"
-dest = "lib/firmware/arm/mali/arch10.8/mali_csffw.bin"
+name = "mali-g710-csf-arch10.10"
+dest = "lib/firmware/arm/mali/arch10.10/mali_csffw.bin"
+candidates = ["mali_csffw.bin"]
+tier = "D3"
+required = false
+external = "linux-firmware"
+
+[[firmware]]
+name = "mali-g710-csf-arch10.12"
+dest = "lib/firmware/arm/mali/arch10.12/mali_csffw.bin"
 candidates = ["mali_csffw.bin"]
 tier = "D3"
 required = false
