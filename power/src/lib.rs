@@ -60,6 +60,7 @@ pub mod freq_invariance;
 pub mod hibernate;
 pub mod laptop_state;
 pub mod lps0;
+pub mod max77759;
 pub mod mem_sleep;
 pub mod monitor;
 pub mod nonboot_cpu;
