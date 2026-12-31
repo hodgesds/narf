@@ -121,7 +121,7 @@ fn classify(transcript: &str) -> Verdict {
 /// offset 56, Linux `Documentation/arch/arm64/booting.rst`) so a
 /// kernel built without the Image header fails here rather than
 /// branching into ELF bytes on the board.
-fn flatten_image(elf: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn flatten_image(elf: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         elf.len() >= 64 && &elf[..7] == b"\x7fELF\x02\x01\x01",
         "kernel must be an ELF64 little-endian version 1 file"

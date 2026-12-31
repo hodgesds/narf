@@ -30,6 +30,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 mod aarch64_initrd;
 mod affected;
+/// Android boot image v4 packer for Pixel 7 (`panther`) bring-up (#5675).
+mod android_boot;
 /// `verification/specification/spec.md` §8's statistics, split out because
 /// they are the only part of cargo narf with unit tests — a wrong t-distribution
 /// tail invalidates every number that passes through it, silently.
@@ -154,6 +156,12 @@ pub(crate) enum BuildCmd {
     /// the host loader at `kexec -c -l` time, never embedded.
     #[command(name = "bzimage")]
     BzImage(bzimage_image::Args),
+    /// Pack the Pixel 7 (`panther`) Android boot image (header v4,
+    /// LZ4-legacy kernel, self-signed AVB hash footer) for the
+    /// unlocked `fastboot boot` path. Builds `--board panther`
+    /// unless `--kernel-image` names an already-flattened Image.
+    #[command(name = "android-boot-image")]
+    AndroidBootImage(android_boot::Args),
     /// Produce a bootable image.
     Image(BuildArgs),
     /// Produce a GRUB bundle. BIOS boots the generated Multiboot2 ELF
@@ -329,6 +337,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
             BuildCmd::AttachModuleSignature(a) => Cmd::AttachModuleSignature(a),
             BuildCmd::EfiImage(a) => Cmd::EfiImage(a),
             BuildCmd::BzImage(a) => Cmd::BzImage(a),
+            BuildCmd::AndroidBootImage(a) => Cmd::AndroidBootImage(a),
             BuildCmd::Image(a) => Cmd::Image(a),
             BuildCmd::GrubImage(a) => Cmd::GrubImage(a),
             BuildCmd::IsoBoot(a) => Cmd::IsoBoot(a),
@@ -483,6 +492,8 @@ enum Cmd {
     EfiImage(efi_image::Args),
     /// Emit a kexec-loadable bzImage (x86_64) from the kernel ELF.
     BzImage(bzimage_image::Args),
+    /// Pack the Pixel 7 (`panther`) Android boot image.
+    AndroidBootImage(android_boot::Args),
     /// Cross-compile and boot under QEMU.
     Run(BuildArgs),
     /// Cross-compile and run kernel tests under QEMU.
@@ -1556,7 +1567,12 @@ pub(crate) struct BuildArgs {
     /// `-machine raspi4b` with an external DTB (see
     /// `raspi4b::boot_smoke`); every other command still boots on
     /// the generic `virt` machine, so the `-lse` baseline can be
-    /// exercised there too.
+    /// exercised there too. `panther` is the Pixel 7 (GS201,
+    /// Cortex-X1/A78/A55, ARMv8.2+): same target and `+lse`
+    /// baseline, but linked for DRAM at 0x8000_0000
+    /// (`KERNEL_LOAD_BASE` 0x8008_0000, physical relocation off)
+    /// and built into its own target directory. Requires
+    /// `--arch=aarch64`; conflicts with `--native`/`--kasan`.
     #[arg(long, value_enum, default_value_t = Board::Generic)]
     board: Board,
 
@@ -1884,7 +1900,10 @@ enum Arch {
 /// `aarch64-unknown-none` target, linker script, and boot path as
 /// generic aarch64 — only the CPU feature baseline differs.
 /// Daniel's call (2026-12-13, tracker #3565): drop `+lse` for the
-/// Pi target; every other aarch64 target is unchanged.
+/// Pi target; every other aarch64 target is unchanged. `panther`
+/// (Pixel 7, #5675) keeps the generic baseline and instead moves
+/// the link/load address to its DRAM window; see
+/// `kernel_rustflags`.
 #[derive(Clone, Copy, ValueEnum, Default, Debug, PartialEq, Eq)]
 enum Board {
     /// Standing per-arch baseline (aarch64: ARMv8.1 `+lse`).
@@ -1894,6 +1913,10 @@ enum Board {
     /// Raspberry Pi 4 (BCM2711, Cortex-A72, ARMv8.0): no LSE.
     #[value(name = "raspi4b")]
     Raspi4b,
+    /// Pixel 7 (GS201, Cortex-X1/A78/A55, ARMv8.2+): `+lse`,
+    /// DRAM at 0x8000_0000, linked at 0x8008_0000.
+    #[value(name = "panther")]
+    Panther,
 }
 
 impl Board {
@@ -1905,7 +1928,7 @@ impl Board {
     /// LL/SC fallbacks).
     fn aarch64_lse_feature(self) -> &'static str {
         match self {
-            Board::Generic => "target-feature=+lse",
+            Board::Generic | Board::Panther => "target-feature=+lse",
             Board::Raspi4b => "target-feature=-lse",
         }
     }
@@ -1924,6 +1947,17 @@ fn validate_board(arch: Arch, board: Board, native: bool, kasan: bool) -> Result
     }
     if board == Board::Raspi4b && kasan {
         bail!("--board raspi4b conflicts with --kasan (x86_64-only)");
+    }
+    if board == Board::Panther && arch != Arch::Aarch64 {
+        bail!("--board panther is the Pixel 7 (GS201) and requires --arch=aarch64");
+    }
+    if board == Board::Panther && native {
+        bail!(
+            "--board panther conflicts with --native: target-cpu=native describes the build host, not the GS201"
+        );
+    }
+    if board == Board::Panther && kasan {
+        bail!("--board panther conflicts with --kasan (x86_64-only)");
     }
     Ok(())
 }
@@ -1957,6 +1991,7 @@ fn variant_target_dir(root: &Path, board: Board, kasan: bool) -> PathBuf {
         match board {
             Board::Generic => root.join("target"),
             Board::Raspi4b => root.join("target").join("board-raspi4b"),
+            Board::Panther => root.join("target").join("board-panther"),
         }
     }
 }
@@ -7247,6 +7282,30 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
             "link-arg=--build-id=sha1".into(),
         ]),
     }
+    if arch == Arch::Aarch64 && board == Board::Panther {
+        // Pixel 7 (#5675): DRAM starts at 0x8000_0000 and the
+        // first reserved carveout is at 0x9000_0000, so the image
+        // links at 0x8008_0000 (the generic text_offset above the
+        // DRAM base) and must not physically relocate — the
+        // generic DTB picker's fallback probes and target window
+        // assume QEMU/Pi RAM. KIMAGE_VOFFSET shifts down by the
+        // same 0x4000_0000 the load base moved up, so the image
+        // VA, slide window, and module window are bit-identical
+        // to generic; `kaslr::KERNEL_LINK_BASE` follows via the
+        // cfg. The cfg also moves the linear-map end and image
+        // window base in narf-memory. Generic/raspi4b flags are
+        // untouched.
+        f.extend([
+            "--cfg".into(),
+            "narf_board_panther".into(),
+            "-C".into(),
+            "link-arg=--defsym=NARF_KERNEL_LOAD_BASE=0x80080000".into(),
+            "-C".into(),
+            "link-arg=--defsym=NARF_KIMAGE_VOFFSET=0xffffff7f40000000".into(),
+            "-C".into(),
+            "link-arg=--defsym=NARF_KASLR_PHYS_ENABLE=0".into(),
+        ]);
+    }
     f
 }
 
@@ -7411,6 +7470,29 @@ mod board_profile_tests {
     }
 
     #[test]
+    fn panther_moves_load_base_and_keeps_lse() {
+        let generic = flags(Arch::Aarch64, Board::Generic);
+        let panther = flags(Arch::Aarch64, Board::Panther);
+        // Generic flags are a strict prefix: panther only appends.
+        assert_eq!(&panther[..generic.len()], &generic[..]);
+        let joined = panther.join(" ");
+        assert!(joined.contains("target-feature=+lse"), "{joined}");
+        assert!(joined.contains("narf_board_panther"), "{joined}");
+        assert!(
+            joined.contains("--defsym=NARF_KERNEL_LOAD_BASE=0x80080000"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--defsym=NARF_KIMAGE_VOFFSET=0xffffff7f40000000"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--defsym=NARF_KASLR_PHYS_ENABLE=0"),
+            "{joined}"
+        );
+    }
+
+    #[test]
     fn x86_64_flags_ignore_board() {
         // Validation rejects raspi4b+x86_64 before any build; the
         // flag set itself must not grow an aarch64 feature token.
@@ -7446,6 +7528,11 @@ mod board_profile_tests {
         assert!(validate_board(Arch::X86_64, Board::Raspi4b, false, false).is_err());
         assert!(validate_board(Arch::Aarch64, Board::Raspi4b, true, false).is_err());
         assert!(validate_board(Arch::Aarch64, Board::Raspi4b, false, true).is_err());
+        // Panther is aarch64-only and never native/kasan either.
+        assert!(validate_board(Arch::Aarch64, Board::Panther, false, false).is_ok());
+        assert!(validate_board(Arch::X86_64, Board::Panther, false, false).is_err());
+        assert!(validate_board(Arch::Aarch64, Board::Panther, true, false).is_err());
+        assert!(validate_board(Arch::Aarch64, Board::Panther, false, true).is_err());
     }
 
     #[test]
@@ -7469,6 +7556,10 @@ mod board_profile_tests {
             variant_target_dir(root, Board::Generic, true),
             Path::new("/narf/target/kasan")
         );
+        assert_eq!(
+            variant_target_dir(root, Board::Panther, false),
+            Path::new("/narf/target/board-panther")
+        );
     }
 
     #[test]
@@ -7477,6 +7568,8 @@ mod board_profile_tests {
         assert_eq!(plain.board, Board::Generic);
         let pi = BuildArgs::parse_from(["cargo-narf", "--arch=aarch64", "--board=raspi4b"]);
         assert_eq!(pi.board, Board::Raspi4b);
+        let panther = BuildArgs::parse_from(["cargo-narf", "--arch=aarch64", "--board=panther"]);
+        assert_eq!(panther.board, Board::Panther);
     }
 }
 
@@ -7850,6 +7943,77 @@ mod config_module_tests {
             Some(root.join("drivers/net/e1000/Cargo.toml").as_path())
         );
     }
+}
+
+/// `cargo narf build android-boot-image`: pack the panther kernel
+/// into an Android boot image v4 with a self-signed AVB hash
+/// footer (see `android_boot`). Without `--kernel-image` this
+/// builds `--arch=aarch64 --board=panther` (the caller's other
+/// build flags stand) and flattens the ELF exactly as the Pi
+/// smoke does; with it, the named raw arm64 Image is packed
+/// as-is (repacking a stock or synthetic kernel). The packed
+/// image is verified against its own footer before it is
+/// written, and both sizes are reported against the 64 MiB boot
+/// partition. Host-side only: nothing here touches a device.
+fn android_boot_image(args: &android_boot::Args) -> Result<()> {
+    let root = workspace_root()?;
+    let image = match &args.kernel_image {
+        Some(path) => std::fs::read(path)
+            .with_context(|| format!("reading kernel Image {}", path.display()))?,
+        None => {
+            let mut build = args.build.clone();
+            build.arch = Arch::Aarch64;
+            build.board = Board::Panther;
+            // The full driver set does not fit the 64 MiB boot
+            // partition (measured: 211 MiB Image, 92 MiB
+            // LZ4-legacy). Default to the embedded DT-board
+            // preset; an explicit --config still wins.
+            if build.config.is_none() {
+                build.config = Some("embedded".to_string());
+            }
+            // cargo_build returns the profile output directory.
+            let elf_path = cargo_build(&build, &root)?.join(&build.package);
+            let elf = std::fs::read(&elf_path)
+                .with_context(|| format!("reading kernel ELF {}", elf_path.display()))?;
+            raspi4b::flatten_image(&elf)?
+        }
+    };
+    anyhow::ensure!(
+        image.len() > 64 && &image[56..60] == b"ARM\x64",
+        "kernel is not an arm64 Image (no ARM\\x64 magic at offset 56)"
+    );
+    let key = android_boot::load_or_generate_key(args.key.as_ref())?;
+    let params = android_boot::PackParams {
+        cmdline: &args.cmdline,
+        rollback_index: args.rollback_index,
+        fingerprint: &args.fingerprint,
+        security_patch: &args.security_patch,
+        os_version: &args.os_version,
+        partition_size: args.partition_size,
+        salt: android_boot::random_salt(),
+    };
+    let boot = android_boot::pack_boot_image(&image, &key, &params)?;
+    android_boot::verify_boot_image(&boot).context("packed boot image failed self-verification")?;
+    let kernel_size = u32::from_le_bytes(boot[8..12].try_into().unwrap()) as usize;
+    anyhow::ensure!(
+        android_boot::lz4_legacy_decompress(&boot[4096..4096 + kernel_size])? == image,
+        "packed kernel does not round-trip through LZ4-legacy decompression"
+    );
+    if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
+    }
+    std::fs::write(&args.output, &boot)
+        .with_context(|| format!("writing {}", args.output.display()))?;
+    println!(
+        "cargo narf build android-boot-image: Image {} bytes, LZ4-legacy kernel {} bytes, \
+         boot.img {} bytes (partition {} bytes) -> {}",
+        image.len(),
+        kernel_size,
+        boot.len(),
+        args.partition_size,
+        args.output.display()
+    );
+    Ok(())
 }
 
 fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
@@ -20035,6 +20199,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
         }
         Cmd::EfiImage(args) => efi_image::run(&args),
         Cmd::BzImage(args) => bzimage_image::run(&args),
+        Cmd::AndroidBootImage(args) => android_boot_image(&args),
         Cmd::BuildModule(args) => {
             if !ci_build_module_selected(
                 &args.package,

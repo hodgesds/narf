@@ -267,6 +267,8 @@ repository   = "https://github.com/hodgesds/narf"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
+# Board cfg set by `cargo narf --board panther` (kernel_rustflags).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(narf_board_panther)'] }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
