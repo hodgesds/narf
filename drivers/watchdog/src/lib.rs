@@ -16,6 +16,9 @@
 //!   PCI watchdog.
 //! - The Intel TCO driver ([`itco`]): WDDT-driven probe, timer
 //!   programming, pet, halt, and status over the TCO register block.
+//! - The Google GS201 cluster watchdogs ([`gs201`], Pixel 7):
+//!   DT discovery, read-only armed-state probe, pet/IRQ, and
+//!   disable/timeout/PMU paths gated behind explicit opt-ins.
 //!
 //! ## References
 //!
@@ -55,6 +58,7 @@ pub mod class;
 #[cfg(target_arch = "x86_64")]
 mod creator;
 pub mod dev;
+pub mod gs201;
 pub mod i6300esb;
 pub mod itco;
 #[cfg(target_arch = "x86_64")]
@@ -91,6 +95,13 @@ pub fn register_initcalls() {
         });
         narf_init::register(Stage::Subsys, "watchdog-i6300esb", || {
             i6300esb::register_pci_driver();
+            InitResult::Ok
+        });
+        // GS201 cluster watchdogs (Pixel 7): read-only probe,
+        // production policy refuses disable and timeout
+        // programming without a clock rate (#5681/#5677).
+        narf_init::register(Stage::Subsys, "watchdog-gs201", || {
+            gs201::register_dt_driver();
             InitResult::Ok
         });
     }
