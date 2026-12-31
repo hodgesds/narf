@@ -4747,6 +4747,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 narf_init::InitResult::Ok
             });
 
+            // Google GS201 PCIe host (Pixel 7 panther, #5689):
+            // register the DT match so the Stage::Device DT walk
+            // parses and records each `samsung,exynos-pcie-rc`
+            // node. The probe deliberately stops at NotDriven —
+            // clock/PD/PHY/SysMMU seams and register semantics
+            // are unproven, so link and DMA stay fail-closed and
+            // no MMIO is touched. On non-GS201 trees this is a
+            // no-op.
+            narf_init::register(narf_init::Stage::Device, "gs201-pcie", || {
+                narf_bus::gs201_pcie::register_dt_driver();
+                narf_init::InitResult::Ok
+            });
+
             // PCIe port services (#3828): register the `pcieport`
             // class match (AER + native hot-plug MSI wiring for
             // root/downstream ports) and install the hot-plug
