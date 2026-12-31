@@ -289,7 +289,7 @@ pub enum Discovery {
 /// is checked first so it can never fall through to plain H4,
 /// even if a future DT adds a `-bt`-shaped compatible.
 pub fn classify(compatibles: &[&str], max_speed: Option<u32>) -> Discovery {
-    if compatibles.iter().any(|c| *c == COMPATIBLE) {
+    if compatibles.contains(&COMPATIBLE) {
         return Discovery::NeedsSequencing;
     }
     match crate::h4_transport::discovery_bind_baud(compatibles, max_speed) {
