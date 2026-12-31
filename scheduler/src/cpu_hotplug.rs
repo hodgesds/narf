@@ -142,28 +142,35 @@ fn hooks_for(cpu: CpuId) -> Result<PhysicalHooks, HotPlugError> {
 /// where it may not stay. `change` has to leave alone what it changed before.
 /// Takes one lock at a time.
 #[inline(never)]
-fn change_affinities(change: impl Fn(&mut TaskAffinityEntry) -> bool) {
-    for (shard, tasks) in TASK_AFFINITY.iter().enumerate() {
-        loop {
-            let changed = {
-                let mut entries = tasks.lock();
-                let entry = entries.iter_mut().find_map(|(_, entry)| {
-                    let changed = change(entry);
-                    changed.then_some((entry.id, entry.affinity))
-                });
-                entry.map(|(id, affinity)| {
-                    let generation = TASK_AFFINITY_GENERATION[shard]
-                        .fetch_add(1, Ordering::Release)
-                        .wrapping_add(1);
-                    (id, affinity, generation)
-                })
-            };
-            let Some((id, affinity, generation)) = changed else {
-                break;
-            };
+fn change_affinities(mut change: impl Fn(&mut TaskAffinityEntry) -> bool) {
+    for shard in 0..TASK_AFFINITY.len() {
+        while let Some((id, affinity, generation)) = next_affinity_change(shard, &mut change) {
             crate::publish_task_affinity(id, affinity, generation, false);
         }
     }
+}
+
+/// One changed entry from `shard`, under its lock, with the
+/// generation that publishes it. Out of line: the scan's lock
+/// guard and iterator temporaries are finished before
+/// `publish_task_affinity` runs, so their frame must not sit
+/// under it on the frame gate's worst path.
+#[inline(never)]
+fn next_affinity_change(
+    shard: usize,
+    change: &mut impl Fn(&mut TaskAffinityEntry) -> bool,
+) -> Option<(crate::TaskId, Affinity, u64)> {
+    let mut entries = TASK_AFFINITY[shard].lock();
+    let entry = entries.iter_mut().find_map(|(_, entry)| {
+        let changed = change(entry);
+        changed.then_some((entry.id, entry.affinity))
+    });
+    entry.map(|(id, affinity)| {
+        let generation = TASK_AFFINITY_GENERATION[shard]
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        (id, affinity, generation)
+    })
 }
 
 /// `select_fallback_rq`, for a task that may only run on `cpu`: first what its

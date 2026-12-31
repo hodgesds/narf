@@ -311,7 +311,11 @@ static READY: [ReadyQueueCell; narf_lib::percpu::MAX_CPUS] =
 /// wake transition activates it. The remembered reason is delivered to an
 /// observing policy only when the task re-enters the selectable runnable set.
 struct ParkedSlot {
-    slot: TaskSlot,
+    /// Boxed: a `TaskSlot` is over a kilobyte, and carrying it
+    /// inline made every `ParkedEntry` (and every frame that
+    /// moves one: insert, take, `install_spares`' drop of the
+    /// spare buffers) that large on the frame gate's worst path.
+    slot: TcbBox<TaskSlot>,
     reason: policy::TaskEnqueueReason,
 }
 
@@ -2636,7 +2640,7 @@ fn try_bring_wakee(home: u32, current: usize, cell: *const WakeCell) -> bool {
             return None;
         }
         let id = entry.slot.id;
-        let slot = slots.take(index, id)?.slot;
+        let slot = slots.take(index, id)?.slot.into_inner();
         unlink_parked_wake(source, &slot.awake);
         Some(slot)
     });
@@ -7175,11 +7179,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
     if let AffinitySlot::Moved(target, slot) =
         take_affinity_slot(id, affinity, affinity_generation, spread)
     {
-        enqueue_on(
-            target,
-            slot.into_inner(),
-            policy::TaskEnqueueReason::Migrated,
-        );
+        enqueue_on_boxed(target, slot, policy::TaskEnqueueReason::Migrated);
     }
 }
 
@@ -7263,7 +7263,7 @@ fn take_affinity_slot(
             // the CPU it is leaving; take the node along.
             unlink_parked_wake(cpu, &entry.slot.awake);
             let target = requeue_cpu_for_affinity(affinity, cpu);
-            return AffinitySlot::Moved(target, TcbBox::new(entry.slot));
+            return AffinitySlot::Moved(target, entry.slot);
         }
     }
 
@@ -7531,7 +7531,7 @@ pub(crate) fn drain_cpu_queue(cpu: CpuId) -> bool {
             let entry = parked
                 .remove(&id)
                 .expect("validated parked task disappeared under queue lock");
-            moved.push((target, entry.slot));
+            moved.push((target, entry.slot.into_inner()));
         }
         true
     });
@@ -7791,6 +7791,15 @@ fn push_ready_no_grow(queue: &mut ArenaDeque<TaskSlot>, slot: TaskSlot) {
         queue.capacity()
     );
     queue.push_back(slot);
+}
+
+/// [`push_ready_no_grow`] for a slot that arrives boxed (parked
+/// storage). Out of line, so unboxing it -- a `TaskSlot` by
+/// value -- is a leaf frame under the caller, not part of the
+/// caller's frame on the frame gate's worst path.
+#[inline(never)]
+fn push_ready_boxed_no_grow(queue: &mut ArenaDeque<TaskSlot>, slot: TcbBox<TaskSlot>) {
+    push_ready_no_grow(queue, slot.into_inner());
 }
 
 /// Head-of-queue form of [`push_ready_no_grow`] (donation placement).
@@ -8123,7 +8132,7 @@ fn try_activate_parked_local(cell: &WakeCell) -> bool {
         publish_class_fifo_shape(cpu, &mut entry.slot);
         note_runnable_peer(cpu as u32, entry.slot.id.raw());
         blocking::note_queued(cpu, &entry.slot.awake);
-        push_ready_no_grow(queue, entry.slot);
+        push_ready_boxed_no_grow(queue, entry.slot);
         true
     })
     .unwrap_or(false)
@@ -8436,7 +8445,7 @@ fn activate_drained_wake(cpu: usize, cell: &WakeCell) -> usize {
     // may have linked this cell on the public list again. One load when it
     // did not.
     unlink_parked_wake(cpu, &parked.slot.awake);
-    enqueue_on(cpu, parked.slot, parked.reason);
+    enqueue_on_boxed(cpu, parked.slot, parked.reason);
     1
 }
 
@@ -8499,9 +8508,9 @@ pub fn __test_take_wake_cpu(waker: &Waker) -> Option<u32> {
 /// Publish parked ownership, then recheck the wake after the SeqCst token
 /// store. Paired with the waker's SeqCst flag swap and token load, this closes
 /// the store/load race where both sides would otherwise miss one another.
-fn park_slot(
+fn park_slot_boxed(
     cpu: usize,
-    mut slot: TaskSlot,
+    mut slot: TcbBox<TaskSlot>,
     reason: policy::TaskEnqueueReason,
 ) -> Option<ParkedSlot> {
     let id = slot.id;
@@ -8513,9 +8522,11 @@ fn park_slot(
     // (see `ParkedTasks`). The claim is what makes this safe for
     // the donation caller, which parks with the READY lock held:
     // room claimed here cannot be taken by another parker, so the
-    // insert below never allocates under either lock. The only
-    // allocation a READY-holding caller can still make is a spare
-    // pair here, outside PARKED, when the buffers are exactly full.
+    // insert below never allocates under either lock. The slot's
+    // box is allocated by the caller before this runs, likewise
+    // outside PARKED; the only other allocation a READY-holding
+    // caller can still make is a spare pair here, outside PARKED,
+    // when the buffers are exactly full.
     let capped_task = slot.spec.budget_cap.is_some();
     loop {
         let targets = {
@@ -8690,13 +8701,15 @@ fn enqueue_place(cpu: usize, slot: &mut TaskSlot, reason: policy::TaskEnqueueRea
 }
 
 /// Park a sleeping slot, requeueing it at once when a wake
-/// raced the park. Out of line: the parked slot it may lift
-/// back out is over a kilobyte and must not sit in the frame
-/// of `enqueue_on`.
+/// raced the park. Boxed throughout: the slot is over a
+/// kilobyte by value, and carrying it (and the parked slot a
+/// racing wake lifts back out) inline put several kilobytes
+/// on the frame gate's worst path through here. Out of line
+/// so it does not sit in the frame of `enqueue_on` either.
 #[inline(never)]
-fn park_or_requeue(cpu: usize, slot: TaskSlot, reason: policy::TaskEnqueueReason) {
-    if let Some(parked) = park_slot(cpu, slot, reason) {
-        enqueue_on(cpu, parked.slot, parked.reason);
+fn park_or_requeue_boxed(cpu: usize, slot: TcbBox<TaskSlot>, reason: policy::TaskEnqueueReason) {
+    if let Some(parked) = park_slot_boxed(cpu, slot, reason) {
+        enqueue_on_boxed(cpu, parked.slot, parked.reason);
     }
 }
 
@@ -8853,11 +8866,51 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     }
     let previous_home = enqueue_place(cpu, &mut slot, reason);
     if !slot.awake.executor_runnable() {
-        park_or_requeue(cpu, slot, reason);
+        // Parked storage is boxed; allocate the box here, before
+        // any PARKED lock, as `park_slot_boxed` requires.
+        park_or_requeue_boxed(cpu, TcbBox::new(slot), reason);
         return;
     }
     enqueue_publish(cpu, &mut slot, reason, previous_home);
     enqueue_finish(cpu, slot, reason);
+}
+
+/// [`enqueue_on`] for a slot that arrives boxed (affinity
+/// migration, parked wake activation, a stolen parked task):
+/// the same stages, but no frame on this path carries the
+/// kilobyte-plus slot by value. Only the final storage stage
+/// unboxes it, in its own leaf frame.
+#[inline(never)]
+fn enqueue_on_boxed(cpu: usize, mut slot: TcbBox<TaskSlot>, mut reason: policy::TaskEnqueueReason) {
+    let explicit_wake_cpu = slot.awake.wake_cpu.load(Ordering::Relaxed) != NO_WAKE_CPU;
+    let cpu = if explicit_wake_cpu {
+        take_wake_cpu(&slot, cpu, &mut reason)
+    } else {
+        cpu
+    };
+    user_policy::refresh(&mut slot, cpu);
+    refresh_slot_cgroup(&mut slot);
+    if let Some((target, cell)) = enqueue_retarget(cpu, &mut slot, reason, explicit_wake_cpu) {
+        enqueue_on_boxed(target, slot, policy::TaskEnqueueReason::Migrated);
+        if let Some(cell) = cell {
+            user_policy::note_rt_wake(&cell, target as u32);
+        }
+        return;
+    }
+    let previous_home = enqueue_place(cpu, &mut slot, reason);
+    if !slot.awake.executor_runnable() {
+        park_or_requeue_boxed(cpu, slot, reason);
+        return;
+    }
+    enqueue_publish(cpu, &mut slot, reason, previous_home);
+    enqueue_finish_boxed(cpu, slot, reason);
+}
+
+/// [`enqueue_finish`] for a boxed slot: unboxing is this
+/// leaf's frame, under the small boxed stages above it.
+#[inline(never)]
+fn enqueue_finish_boxed(cpu: usize, slot: TcbBox<TaskSlot>, reason: policy::TaskEnqueueReason) {
+    enqueue_finish(cpu, slot.into_inner(), reason);
 }
 
 #[inline]
@@ -9854,7 +9907,7 @@ pub fn all_address_spaces() -> alloc::vec::Vec<Arc<AddressSpace>> {
     for q in PARKED.iter() {
         let g = lock_parked_with_room(q, &mut out);
         if let Some(ref parked) = *g {
-            let slots = parked.values().map(|entry| &entry.slot);
+            let slots = parked.values().map(|entry| &*entry.slot);
             out.extend(slots.filter_map(queued_address_space));
         }
     }
@@ -10189,7 +10242,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                 // The only entry into this queue on this path: the moves
                 // below take the slot out and put it back under one lock.
                 blocking::note_queued(cpu, &entry.slot.awake);
-                push_ready_no_grow(ready, entry.slot);
+                push_ready_boxed_no_grow(ready, entry.slot);
                 ready.len() - 1
             };
             // Build a donor-meta snapshot. If the donor is on the
@@ -10293,11 +10346,12 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                         .remove(pos)
                         .expect("donation target disappeared under queue lock");
                     let activated = if slot.awake.executor_runnable() {
-                        Some(ParkedSlot { slot, reason })
+                        Some((slot, reason))
                     } else {
-                        park_slot(cpu, slot, reason)
+                        park_slot_boxed(cpu, TcbBox::new(slot), reason)
+                            .map(|parked| (parked.slot.into_inner(), parked.reason))
                     };
-                    if let Some(ParkedSlot { mut slot, reason }) = activated {
+                    if let Some((mut slot, reason)) = activated {
                         publish_possible_class(cpu, slot.spec.class.rank());
                         publish_class_fifo_shape(cpu, &mut slot);
                         note_runnable_peer(cpu as u32, slot.id.raw());
@@ -10750,7 +10804,7 @@ fn try_migrate_wakee_to(home: u32, target: u32, cell: *const WakeCell) -> bool {
             return None;
         }
         let id = entry.slot.id;
-        let slot = slots.take(index, id)?.slot;
+        let slot = slots.take(index, id)?.slot.into_inner();
         unlink_parked_wake(source, &slot.awake);
         Some(slot)
     });
@@ -14627,7 +14681,7 @@ fn try_steal_staged(
         );
         if let Some(slot) = taken {
             note_staged_pull();
-            enqueue_on(cpu, slot, policy::TaskEnqueueReason::Migrated);
+            enqueue_on_boxed(cpu, slot, policy::TaskEnqueueReason::Migrated);
             return true;
         }
     }
