@@ -83,3 +83,29 @@ python3 packaging/qemu-wasm/smoke.py target/qemu-wasm
   the particular NARF, QEMU, ROMs and BusyBox binaries you ship. Keep
   generated artifacts outside git. A release job should build and test
   a matched bundle before promoting it to the demo URL.
+
+## iPhone / iPad (iOS Safari)
+
+Not yet verified on a physical iPhone. Known constraints, handled as
+follows:
+
+* Every iOS browser is WebKit. SharedArrayBuffer needs cross-origin
+  isolation (Safari 15.2+): real `Cross-Origin-Opener-Policy: same-origin`
+  and `Cross-Origin-Embedder-Policy: require-corp` response headers from
+  the host are preferred; the service-worker fallback does not take
+  effect in every iOS context (in-app web views, some private-browsing
+  modes). Example host headers (Caddy):
+
+  ```
+  header Cross-Origin-Opener-Policy "same-origin"
+  header Cross-Origin-Embedder-Policy "require-corp"
+  header Cross-Origin-Resource-Policy "same-origin"
+  ```
+
+* WebKit kills iPhone tabs at roughly 1 GB total memory, with no
+  catchable error. A 1 GiB guest therefore cannot work: on iOS/iPadOS
+  the page boots a 256 MiB guest with a smaller TCG cache and terminal
+  scrollback. If the tab still reloads repeatedly, close other tabs and
+  retry; after a memory kill WebKit may allow the page even less.
+* `DecompressionStream` needs iOS 16.4+; older Safari must be served
+  `kernel.gz` with `Content-Encoding: gzip` so the browser decompresses.

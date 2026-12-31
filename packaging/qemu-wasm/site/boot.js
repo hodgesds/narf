@@ -5,6 +5,13 @@
 // (0208c86ea452), Emscripten FS and xterm-pty.
 
 const status = document.querySelector("#status");
+// iPhone/iPad WebKit kills tabs around ~1 GB total; a 1 GiB guest alone
+// busts that before QEMU's heap and pthread overhead. Use a small guest.
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const guestMB = isIOS ? 256 : 1024;
+const ramLabel = document.querySelector("#ram");
+if (ramLabel) ramLabel.textContent = guestMB >= 1024 ? "1 GiB RAM" : guestMB + " MiB RAM";
 const container = document.querySelector("#terminal");
 document.querySelector("#restart").onclick = () => location.reload();
 
@@ -20,7 +27,11 @@ async function isolate() {
         throw Error("Open this page on localhost or HTTPS in a browser with service workers.");
     }
     if (navigator.serviceWorker.controller) {
-        throw Error("Shared memory unavailable. Open the console in its own tab with cross-origin isolation.");
+        throw Error("Shared memory unavailable: this page is not cross-origin isolated. " +
+            "Serve it with Cross-Origin-Opener-Policy: same-origin and " +
+            "Cross-Origin-Embedder-Policy: require-corp response headers " +
+            "(the service-worker fallback does not take effect in every browser, " +
+            "including some iOS Safari contexts).");
     }
     await navigator.serviceWorker.register("./isolation.js");
     await navigator.serviceWorker.ready;
@@ -43,17 +54,31 @@ async function guestFile(name) {
     if (!response.ok) throw Error(name + " failed to load (HTTP " + response.status + ")");
     let body = response.body;
     if (name === "kernel.gz" && !response.headers.has("Content-Encoding")) {
+        if (typeof DecompressionStream === "undefined") {
+            throw Error("This browser lacks DecompressionStream (iOS Safari < 16.4); " +
+                "serve kernel.gz with Content-Encoding: gzip or use a newer browser.");
+        }
         body = body.pipeThrough(new DecompressionStream("gzip"));
     }
     return new Uint8Array(await new Response(body).arrayBuffer());
 }
 
 async function boot() {
+    if (typeof SharedArrayBuffer === "undefined" && !crossOriginIsolated && isIOS &&
+        !navigator.serviceWorker) {
+        throw Error("This iOS browser cannot provide shared memory here. " +
+            "Open the page over HTTPS in Safari (not an in-app web view) " +
+            "with cross-origin isolation headers served by the host.");
+    }
     if (!await isolate()) return;
+    if (typeof SharedArrayBuffer === "undefined" || typeof Atomics === "undefined") {
+        throw Error("SharedArrayBuffer/Atomics unavailable despite isolation; " +
+            "QEMU Wasm threads cannot start in this browser.");
+    }
     status.textContent = "Loading kernel and emulator…";
     await Promise.all(["./xterm.js", "./pty.js", "./load-rom.js"].map(load));
     const term = new Terminal({
-        cursorBlink: true, scrollback: 6000, fontSize: 14, lineHeight: 1.22,
+        cursorBlink: true, scrollback: isIOS ? 1000 : 6000, fontSize: 14, lineHeight: 1.22,
         theme: {background: "#080f13", foreground: "#cedbe0", cursor: "#7ff0bd"}
     });
     term.open(container);
@@ -84,7 +109,7 @@ async function boot() {
         // 512 times faster. Ctrl+C goes to the guest and does not end QEMU.
         "-chardev", "stdio,id=tty,signal=off",
         "-device", "isa-serial,chardev=tty,baudbase=" + 115200 * 512,
-        "-m", "1024M", "-cpu", "max", "-accel", "tcg,tb-size=128",
+        "-m", guestMB + "M", "-cpu", "max", "-accel", "tcg,tb-size=" + (isIOS ? 32 : 128),
         "-L", "/", "-L", "/pack-rom", "-nic", "none",
         "-kernel", "/kernel", "-initrd", "/initramfs.cpio",
         "-append", "console=ttyS0 init=/bin/busybox -- sh /init.sh"
