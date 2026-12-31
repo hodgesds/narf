@@ -1,0 +1,65 @@
+# Firmware the panther rootfs expects at runtime — names only, never blobs.
+#
+# Every entry is extracted by extract-firmware.sh from Daniel's own vendor
+# image / vendor partition dump into a staging directory outside the repo,
+# hash-recorded there, and merged into the rootfs at image-build time.
+# Nothing in this file is, or may become, a committed binary (repo
+# AGENTS.md: "Do not commit firmware or other externally published binary
+# data"). The validator scans this directory and fails if a blob-shaped
+# file (.bin/.hcd/.fw/.clm_blob/...) appears in the tree.
+#
+# `dest` is the path inside the rootfs (what the NARF driver requests via
+# the firmware loader). `candidates` are basenames to search for in the
+# vendor dump; extraction requires exactly one match per required entry
+# so a wrong-revision file cannot be picked silently. `tier` is the
+# programme tier that first needs the file; entries for later tiers are
+# optional at D1/D2 image-build time.
+
+schema = 1
+
+[[firmware]]
+name = "bcm4389-wifi"
+dest = "lib/firmware/brcm/brcmfmac4389c1-pcie.bin"
+candidates = ["brcmfmac4389c1-pcie.bin", "fw_bcm4389c1_ag.bin"]
+tier = "D2"
+required = false
+
+[[firmware]]
+name = "bcm4389-wifi-nvram"
+dest = "lib/firmware/brcm/brcmfmac4389c1-pcie.txt"
+candidates = ["brcmfmac4389c1-pcie.txt", "nvram_bcm4389c1.txt"]
+tier = "D2"
+required = false
+
+[[firmware]]
+name = "bcm4389-wifi-clm"
+dest = "lib/firmware/brcm/brcmfmac4389c1-pcie.clm_blob"
+candidates = ["brcmfmac4389c1-pcie.clm_blob", "clm_bcm4389c1.blob"]
+tier = "D2"
+required = false
+
+[[firmware]]
+name = "bcm4389-bluetooth-patchram"
+dest = "lib/firmware/brcm/BCM4389C1.hcd"
+candidates = ["BCM4389C1.hcd"]
+tier = "D4"
+required = false
+
+[[firmware]]
+name = "aoc"
+dest = "lib/firmware/aoc.bin"
+candidates = ["aoc.bin"]
+tier = "D4"
+required = false
+
+# Mali-G710 CSF firmware is the one exception to per-device extraction:
+# it ships in linux-firmware under a redistributable licence. It is still
+# not committed here; the D3 Mesa/Panthor lane decides how it is fetched
+# and pinned. Listed so the D3 lane inherits the name, marked external.
+[[firmware]]
+name = "mali-g710-csf"
+dest = "lib/firmware/arm/mali/arch10.8/mali_csffw.bin"
+candidates = ["mali_csffw.bin"]
+tier = "D3"
+required = false
+external = "linux-firmware"

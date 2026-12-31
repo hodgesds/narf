@@ -1,0 +1,120 @@
+# NARF panther (Pixel 7) rootfs manifest — issue #5688, tracker #5676.
+#
+# This file is the single source of truth for the host-side rootfs build.
+# build-rootfs.sh refuses to build anything validate_manifest.py rejects,
+# and the fixture tests pin the invariants below. Bump `snapshot` and
+# `source_date_epoch` together (the validator checks they agree); that is
+# the entire update mechanism for the base system.
+#
+# Scope guard (Daniel's no-userspace-fleet rule): this is host-side
+# packaging tooling and configuration for a stock Debian userland. No
+# NARF userspace code lives here, and no firmware blobs ever do — see
+# firmware.toml and extract-firmware.sh.
+
+schema = 1
+board = "panther"
+arch = "arm64"
+
+[base]
+# Debian-class over Arch ARM: snapshot.debian.org gives a pinned,
+# bit-reproducible archive; Arch ARM is rolling with no equivalent pin.
+# Components stay `main`-only so no non-free firmware can sneak in.
+suite = "trixie"
+snapshot = "20251201T000000Z"
+source_date_epoch = 1764547200
+components = ["main"]
+variant = "minbase"
+
+[image]
+format = "ext4"
+size_mib = 4096
+fs_label = "narf-rootfs"
+# Fixed UUID: root=UUID= stays stable across rebuilds and the ext4
+# metadata is as reproducible as e2fsprogs allows.
+fs_uuid = "6e617266-7061-6e74-6865-722d726f6f74"
+# Designated UFS partition the image is written to. This is a label the
+# operator creates deliberately (see README "Partition layout"); it is
+# never `userdata` until Daniel explicitly decides that (programme §4).
+partition_label = "narf-rootfs"
+
+[boot]
+# Canonical NARF PID 1. No sysvinit shim, no alternative init.
+init = "/usr/lib/systemd/systemd"
+default_target = "graphical.target"
+# Kernel command-line fragment the boot packer appends. root= is by
+# filesystem UUID so it survives partition renumbering; PARTLABEL is the
+# human cross-check in the README, not the boot reference.
+cmdline = "root=UUID=6e617266-7061-6e74-6865-722d726f6f74 rootfstype=ext4 rootwait rw init=/usr/lib/systemd/systemd console=tty0"
+
+[session]
+# D1 software desktop: cage (wlroots kiosk) on the pixman renderer over
+# simpledrm, foot as the single fullscreen client. No GPU, no GBM, no
+# Mesa dependency until the D3 Panthor lane. labwc/sway + squeekboard is
+# the D2 multi-window step; see README "Daniel calls".
+compositor = "cage"
+renderer = "pixman"
+client = "foot"
+user = "narf"
+uid = 1000
+# On-screen keyboard is packaged now, autostarted only once a
+# multi-window compositor lands (cage shows exactly one client).
+osk = "squeekboard"
+
+[packages]
+# Explicit include list on top of minbase. The validator forbids
+# linux-image-* (the kernel is NARF) and any firmware-* package (blobs
+# are extracted per-device, never redistributed).
+include = [
+  "systemd",
+  "systemd-resolved",
+  "dbus",
+  "polkitd",
+  "udev",
+  "seatd",
+  "cage",
+  "foot",
+  "squeekboard",
+  "openssh-server",
+  "sudo",
+  "network-manager",
+  "wpasupplicant",
+  "iproute2",
+  "iputils-ping",
+  "fonts-dejavu-core",
+  "xkb-data",
+  "libinput-bin",
+  "locales",
+  "tzdata",
+  "ca-certificates",
+  "e2fsprogs",
+  "util-linux",
+  "procps",
+  "less",
+  "vim-tiny",
+]
+
+[services]
+# Enabled by symlink from the overlay hook (systemctl --root semantics,
+# no chroot execution, so the build stays cross-arch clean).
+enable = [
+  "ssh.service",
+  "seatd.service",
+  "NetworkManager.service",
+  "systemd-resolved.service",
+  "narf-cage.service",
+  "getty@tty2.service",
+]
+
+[partition_policy]
+# Programme §5 never-write list. The validator asserts the designated
+# rootfs partition is disjoint from this set, so a manifest edit cannot
+# quietly point the image at a bootloader or persist partition.
+never_write = [
+  "bl1", "bl2", "bl31", "abl", "tzsw", "gsa", "pvmfw", "modem",
+  "efs", "persist", "vbmeta", "vbmeta_system", "vbmeta_vendor",
+  "dtbo", "vendor", "vendor_boot", "product", "system", "system_ext",
+  "odm", "super", "metadata", "misc", "rpmb", "userdata",
+]
+# Writes this programme allows, for contrast: inactive-slot boot images
+# (kernel lane, not this one), the designated rootfs partition, ramoops.
+allowed_write = ["boot", "init_boot", "narf-rootfs", "ramoops"]
