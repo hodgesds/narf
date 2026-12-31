@@ -1,0 +1,1297 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md#linux-kernel-credits.
+
+//! Panthor-class Mali CSF GPU driver model (panther Mali-G710, #5692).
+//!
+//! Wave D / D3 of the Pixel 7 desktop programme (tracker #5676).
+//! Linux reference is the Panthor DRM driver for CSF-based Mali
+//! GPUs (10th-gen Valhall and later: G310/G510/G610/G710): the
+//! Command Stream Frontend replaces the old Job Manager, a
+//! microcontroller (MCU) runs Arm-supplied CSF firmware
+//! (`mali_csffw.bin`), and the kernel driver owns memory
+//! management (GEM BOs, per-context GPU VMs), scheduling groups
+//! and queues, submission, synchronisation and devfreq, while
+//! the firmware consumes command-stream ring buffers and
+//! arbitrates the GPU execution resources. Mesa Panfrost/PanVK
+//! is the userspace side (packaging is #5693 / PR #5716, not
+//! this module).
+//!
+//! ## What this slice is, and is not
+//!
+//! This is the host/fixture driver model: identity and firmware
+//! selection, probe admission, the BO/VM/group/queue/job object
+//! model with Panthor-shaped validation, an abstract scheduler
+//! over firmware-supplied slot counts, and the devfreq gate.
+//! It performs **no MMIO, no firmware load, no DMA and no
+//! device interaction** — the phone is not unlocked and no
+//! register offset, doorbell layout, MCU mailbox format, MMU
+//! page-table entry format or GS201 clock/power sequence is
+//! asserted anywhere below. Every hardware fact the model
+//! needs arrives as a supplied fact (see [`ProbeFacts`],
+//! [`GpuIdentity`], [`FirmwareSlots`]); anything not supplied
+//! is refused, never defaulted. Silicon bring-up is the
+//! remainder named in the PR body, gated on #5677 (clocks),
+//! #5679 (regulators/power domains), #5680 (SysMMU policy —
+//! the Mali GPU has its own MMU, so GPU VA translation is this
+//! driver's job) and #5691 (thermal readout for devfreq).
+//!
+//! ## Firmware path: arch comes from the GPU, not from a guess
+//!
+//! Linux declares CSF firmware as
+//! `arm/mali/arch<major>.<minor>/mali_csffw.bin`, with
+//! `arch10.8` (the G610/RK3588 generation) joined by
+//! `arch10.10` and `arch10.12` when G710/G510/G310 support was
+//! added upstream (2025). Which arch minor a given G710
+//! reports is a GPU_ID fact this lane has not read off
+//! silicon, so [`firmware_path`] takes the arch from the
+//! supplied identity and refuses arch versions Linux does not
+//! declare firmware for. In particular the programme doc's
+//! `arch10.8` line is **not** assumed to be the G710 path.
+//! The blob itself is redistributable linux-firmware, loaded
+//! from the rootfs by a later lane and never committed.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Model mapping granularity for BO sizes and VM binds.
+///
+/// This is the model's page granularity, not an assertion
+/// about Mali MMU page sizes: large-page support and the
+/// page-table entry format are unresolved hardware facts for
+/// the silicon lane.
+pub const MODEL_PAGE_SIZE: u64 = 4096;
+
+/// GPU identity as decoded from GPU_ID by a future hardware
+/// lane. No bit layout is asserted here; the fields are the
+/// already-decoded arch/product major/minor values Linux's
+/// Panthor model-name table keys on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuIdentity {
+    pub arch_major: u16,
+    pub arch_minor: u16,
+    pub product_major: u16,
+    pub product_minor: u16,
+}
+
+/// CSF Mali models Linux Panthor names by product id
+/// (`GPU_PROD_ID_MAKE(10, n)`): G710 = (10, 2),
+/// G510 = (10, 3), G310 = (10, 4), G610 = (10, 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaliModel {
+    G310,
+    G510,
+    G610,
+    G710,
+    /// A product id Panthor does not name: refuse, do not guess.
+    Unknown,
+}
+
+impl GpuIdentity {
+    pub const fn model(self) -> MaliModel {
+        match (self.product_major, self.product_minor) {
+            (10, 2) => MaliModel::G710,
+            (10, 3) => MaliModel::G510,
+            (10, 4) => MaliModel::G310,
+            (10, 7) => MaliModel::G610,
+            _ => MaliModel::Unknown,
+        }
+    }
+
+    /// CSF firmware exists only for 10th-gen-and-later Valhall;
+    /// older Job-Manager GPUs are Panfrost's, not Panthor's.
+    pub const fn is_csf_generation(self) -> bool {
+        self.arch_major >= 10
+    }
+}
+
+/// Arch minors Linux Panthor declares `mali_csffw.bin` for
+/// under arch major 10 (`MODULE_FIRMWARE` declarations).
+const DECLARED_FW_ARCH_MINORS: [u16; 3] = [8, 10, 12];
+
+/// Firmware path for an identity, or `None` when Linux
+/// declares no CSF firmware for that arch. The caller must
+/// supply the arch the GPU actually reports; this function
+/// deliberately does not map model -> arch minor, because
+/// that mapping is exactly the unverified fact.
+pub fn firmware_path(identity: GpuIdentity) -> Option<String> {
+    if identity.arch_major != 10 || !DECLARED_FW_ARCH_MINORS.contains(&identity.arch_minor) {
+        return None;
+    }
+    Some(format!(
+        "arm/mali/arch{}.{}/mali_csffw.bin",
+        identity.arch_major, identity.arch_minor
+    ))
+}
+
+/// Panthor uAPI operations, by name. Numeric ioctl ids and
+/// struct layouts are **unresolved** in this slice: they must
+/// be grounded against `include/uapi/drm/panthor_drm.h`
+/// before any userspace ABI is exposed, so no discriminant
+/// values are assigned here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanthorIoctl {
+    DevQuery,
+    VmCreate,
+    VmDestroy,
+    VmBind,
+    VmGetState,
+    BoCreate,
+    BoMmapOffset,
+    GroupCreate,
+    GroupDestroy,
+    GroupSubmit,
+    GroupGetState,
+    TilerHeapCreate,
+}
+
+/// Facts a probe must establish before this driver may claim
+/// the GPU. Each field is owned by another lane; a missing
+/// fact refuses the probe instead of being assumed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbeFacts {
+    /// A DT/platform node describing the GPU was found.
+    /// (Compatible strings and reg/irq/clock lists are the
+    /// platform lane's grounding, not asserted here.)
+    pub platform_node_present: bool,
+    /// GS201 clocks for the GPU are owned by the clock
+    /// driver (#5677); never gate or enable unknown clocks.
+    pub clocks_owned: bool,
+    /// GPU power domain / rails are owned (#5679); ACPM owns
+    /// DVFS rails on GS201 per that design.
+    pub power_domain_owned: bool,
+    /// Identity read from the GPU (silicon lane). `None`
+    /// until then — host fixtures supply it explicitly.
+    pub identity: Option<GpuIdentity>,
+    /// CSF firmware blob present in the rootfs at
+    /// [`firmware_path`]. Presence only; loading it into the
+    /// MCU is the silicon lane.
+    pub firmware_present: bool,
+}
+
+/// Why a probe was refused. Ordered by dependency: the first
+/// missing prerequisite is the one reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeRefusal {
+    NoPlatformNode,
+    ClocksNotOwned,
+    PowerDomainNotOwned,
+    IdentityUnread,
+    NotCsfGeneration,
+    UnknownModel,
+    FirmwarePathUndeclared,
+    FirmwareAbsent,
+}
+
+/// Admit a probe only when every prerequisite fact is
+/// supplied and the identity is a named CSF model with a
+/// declared firmware path. Fail-closed throughout.
+pub fn probe_verdict(facts: ProbeFacts) -> Result<MaliModel, ProbeRefusal> {
+    if !facts.platform_node_present {
+        return Err(ProbeRefusal::NoPlatformNode);
+    }
+    if !facts.clocks_owned {
+        return Err(ProbeRefusal::ClocksNotOwned);
+    }
+    if !facts.power_domain_owned {
+        return Err(ProbeRefusal::PowerDomainNotOwned);
+    }
+    let identity = facts.identity.ok_or(ProbeRefusal::IdentityUnread)?;
+    if !identity.is_csf_generation() {
+        return Err(ProbeRefusal::NotCsfGeneration);
+    }
+    let model = identity.model();
+    if model == MaliModel::Unknown {
+        return Err(ProbeRefusal::UnknownModel);
+    }
+    if firmware_path(identity).is_none() {
+        return Err(ProbeRefusal::FirmwarePathUndeclared);
+    }
+    if !facts.firmware_present {
+        return Err(ProbeRefusal::FirmwareAbsent);
+    }
+    Ok(model)
+}
+
+/// Device lifecycle. Transitions are guarded by
+/// [`PanthorDevice::advance`]; there is no path to `Running`
+/// that skips firmware, and a fault is terminal until reset
+/// by a lane that owns the hardware sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceState {
+    Unprobed,
+    Identified,
+    FirmwareLoaded,
+    Running,
+    Faulted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanthorError {
+    InvalidArgument,
+    NotFound,
+    AlreadyExists,
+    WrongState,
+    /// The operation needs a hardware path (MMIO, MCU
+    /// mailbox, doorbell, page-table programming) that this
+    /// slice deliberately does not implement.
+    HardwarePathUnresolved,
+    /// A prerequisite fact owned by another lane is missing.
+    PrerequisiteMissing,
+}
+
+fn align_up(value: u64, align: u64) -> Option<u64> {
+    value.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    a_start < b_start.saturating_add(b_len) && b_start < a_start.saturating_add(a_len)
+}
+
+/// Buffer-object creation request (Panthor `BO_CREATE` shape).
+/// `exclusive_vm` mirrors the uAPI bit for BOs only ever
+/// mapped into one VM, which lets submission skip
+/// re-reservation; the model records it and enforces it on
+/// bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoCreate {
+    pub size: u64,
+    pub exclusive_vm: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferObject {
+    pub handle: u32,
+    /// Size rounded up to [`MODEL_PAGE_SIZE`].
+    pub size: u64,
+    pub exclusive_vm: Option<u32>,
+}
+
+/// Mapping protections for a VM bind. Numeric uAPI flag
+/// values are unresolved (see [`PanthorIoctl`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MapProt {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+}
+
+/// One VM mapping of (part of) a BO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmMapping {
+    pub va: u64,
+    pub size: u64,
+    pub bo: u32,
+    pub bo_offset: u64,
+    pub prot: MapProt,
+}
+
+/// VM bind operations (Panthor `VM_BIND` shape, including the
+/// sync-only operation that is purely a synchronisation
+/// point on the VM queue).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmBindOp {
+    Map(VmMapping),
+    Unmap { va: u64, size: u64 },
+    SyncOnly,
+}
+
+/// A GPU virtual address space. Mappings are kept sorted by
+/// VA and non-overlapping; unmap may trim or split a mapping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuVm {
+    pub id: u32,
+    pub va_size: u64,
+    mappings: Vec<VmMapping>,
+}
+
+impl GpuVm {
+    fn new(id: u32, va_size: u64) -> Result<Self, PanthorError> {
+        if va_size == 0 || va_size % MODEL_PAGE_SIZE != 0 {
+            return Err(PanthorError::InvalidArgument);
+        }
+        Ok(Self {
+            id,
+            va_size,
+            mappings: Vec::new(),
+        })
+    }
+
+    pub fn mappings(&self) -> &[VmMapping] {
+        &self.mappings
+    }
+
+    /// Mapping covering `[va, va + size)`, if any single
+    /// mapping covers the whole range.
+    pub fn covering(&self, va: u64, size: u64) -> Option<&VmMapping> {
+        self.mappings
+            .iter()
+            .find(|m| va >= m.va && va.saturating_add(size) <= m.va.saturating_add(m.size))
+    }
+
+    fn bind_map(&mut self, mapping: VmMapping, bo: &BufferObject) -> Result<(), PanthorError> {
+        if mapping.size == 0
+            || mapping.va % MODEL_PAGE_SIZE != 0
+            || mapping.size % MODEL_PAGE_SIZE != 0
+            || mapping.bo_offset % MODEL_PAGE_SIZE != 0
+            || !mapping.prot.read && !mapping.prot.write && !mapping.prot.exec
+        {
+            return Err(PanthorError::InvalidArgument);
+        }
+        if mapping
+            .va
+            .checked_add(mapping.size)
+            .is_none_or(|end| end > self.va_size)
+            || mapping
+                .bo_offset
+                .checked_add(mapping.size)
+                .is_none_or(|end| end > bo.size)
+        {
+            return Err(PanthorError::InvalidArgument);
+        }
+        if let Some(owner) = bo.exclusive_vm {
+            if owner != self.id {
+                return Err(PanthorError::InvalidArgument);
+            }
+        }
+        if self
+            .mappings
+            .iter()
+            .any(|m| ranges_overlap(mapping.va, mapping.size, m.va, m.size))
+        {
+            return Err(PanthorError::AlreadyExists);
+        }
+        let pos = self
+            .mappings
+            .iter()
+            .position(|m| m.va > mapping.va)
+            .unwrap_or(self.mappings.len());
+        self.mappings.insert(pos, mapping);
+        Ok(())
+    }
+
+    fn bind_unmap(&mut self, va: u64, size: u64) -> Result<(), PanthorError> {
+        if size == 0
+            || va % MODEL_PAGE_SIZE != 0
+            || size % MODEL_PAGE_SIZE != 0
+            || va.checked_add(size).is_none_or(|end| end > self.va_size)
+        {
+            return Err(PanthorError::InvalidArgument);
+        }
+        // Unmapping a range with no mapping is an error, not
+        // a no-op: silently succeeding would hide a userspace
+        // accounting bug and desync the page tables later.
+        if !self
+            .mappings
+            .iter()
+            .any(|m| ranges_overlap(va, size, m.va, m.size))
+        {
+            return Err(PanthorError::NotFound);
+        }
+        let end = va + size;
+        let mut kept = Vec::new();
+        for m in self.mappings.drain(..) {
+            let m_end = m.va + m.size;
+            if !ranges_overlap(va, size, m.va, m.size) {
+                kept.push(m);
+                continue;
+            }
+            if m.va < va {
+                kept.push(VmMapping {
+                    size: va - m.va,
+                    ..m
+                });
+            }
+            if m_end > end {
+                kept.push(VmMapping {
+                    va: end,
+                    size: m_end - end,
+                    bo_offset: m.bo_offset + (end - m.va),
+                    ..m
+                });
+            }
+        }
+        self.mappings = kept;
+        Ok(())
+    }
+}
+
+/// Scheduling-group priority. Model ordering only; numeric
+/// uAPI values are unresolved (see [`PanthorIoctl`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GroupPriority {
+    Low,
+    Medium,
+    High,
+    Realtime,
+}
+
+/// One command-stream queue within a group. The ring buffer
+/// is where userspace writes command streams for the CSF
+/// firmware to consume; its size must be a power of two so
+/// producer/consumer indices wrap by masking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueCreate {
+    pub priority: GroupPriority,
+    pub ring_size: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Queue {
+    pub priority: GroupPriority,
+    pub ring_size: u64,
+    /// Jobs submitted and not yet retired (model accounting;
+    /// retirement arrives via firmware completion later).
+    pub pending_jobs: u64,
+}
+
+/// A scheduling group: the execution context Panthor backs a
+/// Vulkan queue with. Bound to exactly one VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub id: u32,
+    pub vm_id: u32,
+    pub priority: GroupPriority,
+    pub queues: Vec<Queue>,
+}
+
+/// One submitted job: a command stream in the group's VM.
+/// `stream_va`/`stream_size` must be covered by a readable
+/// mapping — the firmware will fetch from there, so an
+/// unmapped stream is refused at submit, not faulted later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub queue_index: u32,
+    pub stream_va: u64,
+    pub stream_size: u64,
+}
+
+/// Slot counts the CSF firmware exposes (command-stream
+/// group slots and per-group queue slots). These are
+/// firmware-interface facts: `None` until the firmware lane
+/// grounds them, and scheduling refuses without them rather
+/// than inventing a count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FirmwareSlots {
+    pub max_groups: Option<u32>,
+    pub max_queues_per_group: Option<u32>,
+}
+
+/// Abstract scheduling decision: which group/queue pairs may
+/// occupy firmware slots now, highest priority first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulePlan {
+    pub runnable: Vec<(u32, u32)>,
+}
+
+/// Tiler heap creation request (Panthor `TILER_HEAP_CREATE`
+/// shape): a heap BO the tiler allocates from, bound in a VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TilerHeapCreate {
+    pub vm_id: u32,
+    pub size: u64,
+}
+
+/// Devfreq request. Operating points are platform/ACPM facts
+/// supplied by the caller; this model invents no frequency
+/// or voltage and refuses without trusted thermal readout
+/// (#5691) and an ACPM transport (#5679).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevfreqRequest {
+    pub target_hz: u64,
+    pub thermal_readout_trusted: bool,
+    pub acpm_transport_present: bool,
+}
+
+/// The driver model: object tables plus lifecycle state.
+/// Handles are monotonically assigned and never reused, so a
+/// stale handle can never alias a new object.
+#[derive(Clone, Debug)]
+pub struct PanthorDevice {
+    state: DeviceState,
+    model: Option<MaliModel>,
+    next_handle: u32,
+    bos: Vec<BufferObject>,
+    vms: Vec<GpuVm>,
+    groups: Vec<Group>,
+    tiler_heaps: Vec<(u32, TilerHeapCreate)>,
+}
+
+impl Default for PanthorDevice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PanthorDevice {
+    pub const fn new() -> Self {
+        Self {
+            state: DeviceState::Unprobed,
+            model: None,
+            next_handle: 1,
+            bos: Vec::new(),
+            vms: Vec::new(),
+            groups: Vec::new(),
+            tiler_heaps: Vec::new(),
+        }
+    }
+
+    pub const fn state(&self) -> DeviceState {
+        self.state
+    }
+
+    pub const fn model(&self) -> Option<MaliModel> {
+        self.model
+    }
+
+    fn alloc_handle(&mut self) -> u32 {
+        let handle = self.next_handle;
+        self.next_handle = self.next_handle.saturating_add(1);
+        handle
+    }
+
+    /// Probe admission: records the model, moves to
+    /// `Identified`. Does not touch hardware.
+    pub fn probe(&mut self, facts: ProbeFacts) -> Result<MaliModel, ProbeRefusal> {
+        let model = probe_verdict(facts)?;
+        self.model = Some(model);
+        self.state = DeviceState::Identified;
+        Ok(model)
+    }
+
+    /// Guarded lifecycle transitions. `FirmwareLoaded` and
+    /// `Running` additionally require the caller to assert
+    /// the hardware sequence happened (`hardware_done`);
+    /// this model cannot perform or verify it, so without
+    /// that assertion the transition is refused as
+    /// unresolved rather than faked.
+    pub fn advance(&mut self, to: DeviceState, hardware_done: bool) -> Result<(), PanthorError> {
+        let legal = matches!(
+            (self.state, to),
+            (DeviceState::Identified, DeviceState::FirmwareLoaded)
+                | (DeviceState::FirmwareLoaded, DeviceState::Running)
+                | (_, DeviceState::Faulted)
+        );
+        if !legal {
+            return Err(PanthorError::WrongState);
+        }
+        if to != DeviceState::Faulted && !hardware_done {
+            return Err(PanthorError::HardwarePathUnresolved);
+        }
+        self.state = to;
+        Ok(())
+    }
+
+    fn require_identified(&self) -> Result<(), PanthorError> {
+        match self.state {
+            DeviceState::Unprobed | DeviceState::Faulted => Err(PanthorError::WrongState),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn bo_create(&mut self, req: BoCreate) -> Result<u32, PanthorError> {
+        self.require_identified()?;
+        if req.size == 0 {
+            return Err(PanthorError::InvalidArgument);
+        }
+        if let Some(vm) = req.exclusive_vm {
+            if !self.vms.iter().any(|v| v.id == vm) {
+                return Err(PanthorError::NotFound);
+            }
+        }
+        let size = align_up(req.size, MODEL_PAGE_SIZE).ok_or(PanthorError::InvalidArgument)?;
+        let handle = self.alloc_handle();
+        self.bos.push(BufferObject {
+            handle,
+            size,
+            exclusive_vm: req.exclusive_vm,
+        });
+        Ok(handle)
+    }
+
+    pub fn bo(&self, handle: u32) -> Option<&BufferObject> {
+        self.bos.iter().find(|b| b.handle == handle)
+    }
+
+    pub fn vm_create(&mut self, va_size: u64) -> Result<u32, PanthorError> {
+        self.require_identified()?;
+        let id = self.alloc_handle();
+        self.vms.push(GpuVm::new(id, va_size)?);
+        Ok(id)
+    }
+
+    pub fn vm(&self, id: u32) -> Option<&GpuVm> {
+        self.vms.iter().find(|v| v.id == id)
+    }
+
+    pub fn vm_destroy(&mut self, id: u32) -> Result<(), PanthorError> {
+        // A VM with live groups cannot be destroyed under
+        // them; groups must go first, as in Panthor.
+        if self.groups.iter().any(|g| g.vm_id == id) {
+            return Err(PanthorError::WrongState);
+        }
+        let pos = self
+            .vms
+            .iter()
+            .position(|v| v.id == id)
+            .ok_or(PanthorError::NotFound)?;
+        self.vms.remove(pos);
+        Ok(())
+    }
+
+    pub fn vm_bind(&mut self, vm_id: u32, op: VmBindOp) -> Result<(), PanthorError> {
+        self.require_identified()?;
+        match op {
+            VmBindOp::SyncOnly => {
+                if self.vm(vm_id).is_none() {
+                    return Err(PanthorError::NotFound);
+                }
+                Ok(())
+            }
+            VmBindOp::Map(mapping) => {
+                let bo = *self.bo(mapping.bo).ok_or(PanthorError::NotFound)?;
+                let vm = self
+                    .vms
+                    .iter_mut()
+                    .find(|v| v.id == vm_id)
+                    .ok_or(PanthorError::NotFound)?;
+                vm.bind_map(mapping, &bo)
+            }
+            VmBindOp::Unmap { va, size } => {
+                let vm = self
+                    .vms
+                    .iter_mut()
+                    .find(|v| v.id == vm_id)
+                    .ok_or(PanthorError::NotFound)?;
+                vm.bind_unmap(va, size)
+            }
+        }
+    }
+
+    pub fn group_create(
+        &mut self,
+        vm_id: u32,
+        priority: GroupPriority,
+        queues: &[QueueCreate],
+    ) -> Result<u32, PanthorError> {
+        self.require_identified()?;
+        if self.vm(vm_id).is_none() {
+            return Err(PanthorError::NotFound);
+        }
+        if queues.is_empty() {
+            return Err(PanthorError::InvalidArgument);
+        }
+        for q in queues {
+            if q.ring_size < MODEL_PAGE_SIZE || !q.ring_size.is_power_of_two() {
+                return Err(PanthorError::InvalidArgument);
+            }
+        }
+        let id = self.alloc_handle();
+        self.groups.push(Group {
+            id,
+            vm_id,
+            priority,
+            queues: queues
+                .iter()
+                .map(|q| Queue {
+                    priority: q.priority,
+                    ring_size: q.ring_size,
+                    pending_jobs: 0,
+                })
+                .collect(),
+        });
+        Ok(id)
+    }
+
+    pub fn group(&self, id: u32) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn group_destroy(&mut self, id: u32) -> Result<(), PanthorError> {
+        let pos = self
+            .groups
+            .iter()
+            .position(|g| g.id == id)
+            .ok_or(PanthorError::NotFound)?;
+        if self.groups[pos].queues.iter().any(|q| q.pending_jobs > 0) {
+            return Err(PanthorError::WrongState);
+        }
+        self.groups.remove(pos);
+        Ok(())
+    }
+
+    /// Validate and account a job submission. Accounting is
+    /// model-only: actually ringing a doorbell needs the
+    /// firmware running on hardware, so a device that is not
+    /// `Running` refuses with
+    /// [`PanthorError::HardwarePathUnresolved`] after
+    /// validation, and pending counts are only bumped for a
+    /// running device.
+    pub fn group_submit(&mut self, group_id: u32, jobs: &[Job]) -> Result<(), PanthorError> {
+        self.require_identified()?;
+        if jobs.is_empty() {
+            return Err(PanthorError::InvalidArgument);
+        }
+        let group = self.group(group_id).ok_or(PanthorError::NotFound)?;
+        let vm = self.vm(group.vm_id).ok_or(PanthorError::NotFound)?;
+        for job in jobs {
+            if job.queue_index as usize >= group.queues.len() || job.stream_size == 0 {
+                return Err(PanthorError::InvalidArgument);
+            }
+            match vm.covering(job.stream_va, job.stream_size) {
+                Some(m) if m.prot.read => {}
+                _ => return Err(PanthorError::InvalidArgument),
+            }
+        }
+        if self.state != DeviceState::Running {
+            return Err(PanthorError::HardwarePathUnresolved);
+        }
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+            .ok_or(PanthorError::NotFound)?;
+        for job in jobs {
+            let queue = &mut group.queues[job.queue_index as usize];
+            queue.pending_jobs = queue.pending_jobs.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Model job retirement (firmware completion in the real
+    /// path). Retiring more than pending is an error.
+    pub fn queue_retire(
+        &mut self,
+        group_id: u32,
+        queue_index: u32,
+        count: u64,
+    ) -> Result<(), PanthorError> {
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+            .ok_or(PanthorError::NotFound)?;
+        let queue = group
+            .queues
+            .get_mut(queue_index as usize)
+            .ok_or(PanthorError::InvalidArgument)?;
+        if count > queue.pending_jobs {
+            return Err(PanthorError::InvalidArgument);
+        }
+        queue.pending_jobs -= count;
+        Ok(())
+    }
+
+    /// Pick which group/queue pairs occupy firmware slots.
+    /// Refuses until the firmware lane supplies slot counts;
+    /// groups with no pending work are not runnable.
+    pub fn schedule(&self, slots: FirmwareSlots) -> Result<SchedulePlan, PanthorError> {
+        let max_groups = slots.max_groups.ok_or(PanthorError::PrerequisiteMissing)?;
+        let max_queues = slots
+            .max_queues_per_group
+            .ok_or(PanthorError::PrerequisiteMissing)?;
+        let mut runnable: Vec<&Group> = self
+            .groups
+            .iter()
+            .filter(|g| g.queues.iter().any(|q| q.pending_jobs > 0))
+            .collect();
+        // Highest priority first; creation order breaks ties
+        // so the plan is deterministic for fixtures.
+        runnable.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.id.cmp(&b.id)));
+        let mut plan = Vec::new();
+        for group in runnable.into_iter().take(max_groups as usize) {
+            let mut taken = 0u32;
+            for (index, queue) in group.queues.iter().enumerate() {
+                if queue.pending_jobs == 0 || taken >= max_queues {
+                    continue;
+                }
+                plan.push((group.id, index as u32));
+                taken += 1;
+            }
+        }
+        Ok(SchedulePlan { runnable: plan })
+    }
+
+    pub fn tiler_heap_create(&mut self, req: TilerHeapCreate) -> Result<u32, PanthorError> {
+        self.require_identified()?;
+        if self.vm(req.vm_id).is_none() {
+            return Err(PanthorError::NotFound);
+        }
+        if req.size == 0 || req.size % MODEL_PAGE_SIZE != 0 {
+            return Err(PanthorError::InvalidArgument);
+        }
+        let id = self.alloc_handle();
+        self.tiler_heaps.push((id, req));
+        Ok(id)
+    }
+
+    /// Devfreq gate: no trusted thermal readout or no ACPM
+    /// transport, no frequency change. Even with both, the
+    /// actual rail/clock programming is ACPM's and this
+    /// model only admits the request.
+    pub fn devfreq_admit(&self, req: DevfreqRequest) -> Result<(), PanthorError> {
+        self.require_identified()?;
+        if req.target_hz == 0 {
+            return Err(PanthorError::InvalidArgument);
+        }
+        if !req.thermal_readout_trusted || !req.acpm_transport_present {
+            return Err(PanthorError::PrerequisiteMissing);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn g710(arch_minor: u16) -> GpuIdentity {
+        GpuIdentity {
+            arch_major: 10,
+            arch_minor,
+            product_major: 10,
+            product_minor: 2,
+        }
+    }
+
+    fn admitted() -> PanthorDevice {
+        let mut dev = PanthorDevice::new();
+        dev.probe(ProbeFacts {
+            platform_node_present: true,
+            clocks_owned: true,
+            power_domain_owned: true,
+            identity: Some(g710(12)),
+            firmware_present: true,
+        })
+        .unwrap();
+        dev
+    }
+
+    #[test]
+    fn model_names_match_panthor_product_ids() {
+        assert_eq!(g710(12).model(), MaliModel::G710);
+        let g610 = GpuIdentity {
+            product_minor: 7,
+            ..g710(8)
+        };
+        assert_eq!(g610.model(), MaliModel::G610);
+        let unknown = GpuIdentity {
+            product_minor: 99,
+            ..g710(12)
+        };
+        assert_eq!(unknown.model(), MaliModel::Unknown);
+    }
+
+    #[test]
+    fn firmware_path_uses_supplied_arch_only() {
+        assert_eq!(
+            firmware_path(g710(12)).as_deref(),
+            Some("arm/mali/arch10.12/mali_csffw.bin")
+        );
+        assert_eq!(
+            firmware_path(g710(8)).as_deref(),
+            Some("arm/mali/arch10.8/mali_csffw.bin")
+        );
+        // Undeclared arch minor: refuse rather than guess.
+        assert_eq!(firmware_path(g710(9)), None);
+        let old = GpuIdentity {
+            arch_major: 9,
+            ..g710(8)
+        };
+        assert_eq!(firmware_path(old), None);
+    }
+
+    #[test]
+    fn probe_refuses_each_missing_prerequisite() {
+        let full = ProbeFacts {
+            platform_node_present: true,
+            clocks_owned: true,
+            power_domain_owned: true,
+            identity: Some(g710(12)),
+            firmware_present: true,
+        };
+        assert_eq!(probe_verdict(full), Ok(MaliModel::G710));
+        assert_eq!(
+            probe_verdict(ProbeFacts {
+                platform_node_present: false,
+                ..full
+            }),
+            Err(ProbeRefusal::NoPlatformNode)
+        );
+        assert_eq!(
+            probe_verdict(ProbeFacts {
+                clocks_owned: false,
+                ..full
+            }),
+            Err(ProbeRefusal::ClocksNotOwned)
+        );
+        assert_eq!(
+            probe_verdict(ProbeFacts {
+                power_domain_owned: false,
+                ..full
+            }),
+            Err(ProbeRefusal::PowerDomainNotOwned)
+        );
+        assert_eq!(
+            probe_verdict(ProbeFacts {
+                identity: None,
+                ..full
+            }),
+            Err(ProbeRefusal::IdentityUnread)
+        );
+        assert_eq!(
+            probe_verdict(ProbeFacts {
+                firmware_present: false,
+                ..full
+            }),
+            Err(ProbeRefusal::FirmwareAbsent)
+        );
+        assert_eq!(
+            probe_verdict(ProbeFacts::default()),
+            Err(ProbeRefusal::NoPlatformNode)
+        );
+    }
+
+    #[test]
+    fn lifecycle_cannot_skip_firmware_or_fake_hardware() {
+        let mut dev = admitted();
+        assert_eq!(dev.state(), DeviceState::Identified);
+        assert_eq!(
+            dev.advance(DeviceState::Running, true),
+            Err(PanthorError::WrongState)
+        );
+        assert_eq!(
+            dev.advance(DeviceState::FirmwareLoaded, false),
+            Err(PanthorError::HardwarePathUnresolved)
+        );
+        dev.advance(DeviceState::FirmwareLoaded, true).unwrap();
+        dev.advance(DeviceState::Running, true).unwrap();
+        dev.advance(DeviceState::Faulted, false).unwrap();
+        assert_eq!(
+            dev.bo_create(BoCreate {
+                size: MODEL_PAGE_SIZE,
+                exclusive_vm: None,
+            }),
+            Err(PanthorError::WrongState)
+        );
+    }
+
+    #[test]
+    fn bo_create_rounds_up_and_rejects_zero_and_overflow() {
+        let mut dev = admitted();
+        let bo = dev
+            .bo_create(BoCreate {
+                size: MODEL_PAGE_SIZE + 1,
+                exclusive_vm: None,
+            })
+            .unwrap();
+        assert_eq!(dev.bo(bo).unwrap().size, 2 * MODEL_PAGE_SIZE);
+        assert_eq!(
+            dev.bo_create(BoCreate {
+                size: 0,
+                exclusive_vm: None,
+            }),
+            Err(PanthorError::InvalidArgument)
+        );
+        assert_eq!(
+            dev.bo_create(BoCreate {
+                size: u64::MAX,
+                exclusive_vm: None,
+            }),
+            Err(PanthorError::InvalidArgument)
+        );
+    }
+
+    fn vm_with_bo(dev: &mut PanthorDevice) -> (u32, u32) {
+        let vm = dev.vm_create(1 << 32).unwrap();
+        let bo = dev
+            .bo_create(BoCreate {
+                size: 4 * MODEL_PAGE_SIZE,
+                exclusive_vm: None,
+            })
+            .unwrap();
+        (vm, bo)
+    }
+
+    fn mapping(bo: u32, va: u64, size: u64) -> VmBindOp {
+        VmBindOp::Map(VmMapping {
+            va,
+            size,
+            bo,
+            bo_offset: 0,
+            prot: MapProt {
+                read: true,
+                write: true,
+                exec: false,
+            },
+        })
+    }
+
+    #[test]
+    fn vm_bind_map_unmap_split_and_overlap() {
+        let mut dev = admitted();
+        let (vm, bo) = vm_with_bo(&mut dev);
+        dev.vm_bind(vm, mapping(bo, 0x1_0000, 4 * MODEL_PAGE_SIZE))
+            .unwrap();
+        // Overlap refused.
+        assert_eq!(
+            dev.vm_bind(vm, mapping(bo, 0x1_1000, MODEL_PAGE_SIZE)),
+            Err(PanthorError::AlreadyExists)
+        );
+        // Unmap the middle: mapping splits, offsets adjust.
+        dev.vm_bind(
+            vm,
+            VmBindOp::Unmap {
+                va: 0x1_1000,
+                size: 2 * MODEL_PAGE_SIZE,
+            },
+        )
+        .unwrap();
+        let maps = dev.vm(vm).unwrap().mappings();
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps[0].size, MODEL_PAGE_SIZE);
+        assert_eq!(maps[1].va, 0x1_3000);
+        assert_eq!(maps[1].bo_offset, 3 * MODEL_PAGE_SIZE);
+        // Unmapping nothing is an error; sync-only is fine.
+        assert_eq!(
+            dev.vm_bind(
+                vm,
+                VmBindOp::Unmap {
+                    va: 0x2_0000,
+                    size: MODEL_PAGE_SIZE,
+                },
+            ),
+            Err(PanthorError::NotFound)
+        );
+        dev.vm_bind(vm, VmBindOp::SyncOnly).unwrap();
+    }
+
+    #[test]
+    fn vm_bind_rejects_out_of_range_and_exclusive_mismatch() {
+        let mut dev = admitted();
+        let (vm, bo) = vm_with_bo(&mut dev);
+        // Beyond VA size.
+        assert_eq!(
+            dev.vm_bind(
+                vm,
+                mapping(bo, (1 << 32) - MODEL_PAGE_SIZE, 2 * MODEL_PAGE_SIZE)
+            ),
+            Err(PanthorError::InvalidArgument)
+        );
+        // Beyond BO size.
+        assert_eq!(
+            dev.vm_bind(vm, mapping(bo, 0, 5 * MODEL_PAGE_SIZE)),
+            Err(PanthorError::InvalidArgument)
+        );
+        // Unaligned VA.
+        assert_eq!(
+            dev.vm_bind(vm, mapping(bo, 0x800, MODEL_PAGE_SIZE)),
+            Err(PanthorError::InvalidArgument)
+        );
+        // Exclusive-VM BO bound into another VM.
+        let other = dev.vm_create(1 << 32).unwrap();
+        let excl = dev
+            .bo_create(BoCreate {
+                size: MODEL_PAGE_SIZE,
+                exclusive_vm: Some(vm),
+            })
+            .unwrap();
+        assert_eq!(
+            dev.vm_bind(other, mapping(excl, 0, MODEL_PAGE_SIZE)),
+            Err(PanthorError::InvalidArgument)
+        );
+        dev.vm_bind(vm, mapping(excl, 0, MODEL_PAGE_SIZE)).unwrap();
+    }
+
+    #[test]
+    fn group_submit_validates_stream_and_needs_running() {
+        let mut dev = admitted();
+        let (vm, bo) = vm_with_bo(&mut dev);
+        dev.vm_bind(vm, mapping(bo, 0x1_0000, 4 * MODEL_PAGE_SIZE))
+            .unwrap();
+        let group = dev
+            .group_create(
+                vm,
+                GroupPriority::Medium,
+                &[QueueCreate {
+                    priority: GroupPriority::Medium,
+                    ring_size: MODEL_PAGE_SIZE,
+                }],
+            )
+            .unwrap();
+        let job = Job {
+            queue_index: 0,
+            stream_va: 0x1_0000,
+            stream_size: MODEL_PAGE_SIZE,
+        };
+        // Valid job, but firmware is not running: refuse
+        // rather than pretend submission happened.
+        assert_eq!(
+            dev.group_submit(group, &[job]),
+            Err(PanthorError::HardwarePathUnresolved)
+        );
+        assert_eq!(dev.group(group).unwrap().queues[0].pending_jobs, 0);
+        // Unmapped stream refused even before state check.
+        let bad = Job {
+            stream_va: 0x9_0000,
+            ..job
+        };
+        assert_eq!(
+            dev.group_submit(group, &[bad]),
+            Err(PanthorError::InvalidArgument)
+        );
+        dev.advance(DeviceState::FirmwareLoaded, true).unwrap();
+        dev.advance(DeviceState::Running, true).unwrap();
+        dev.group_submit(group, &[job, job]).unwrap();
+        assert_eq!(dev.group(group).unwrap().queues[0].pending_jobs, 2);
+        // Group with pending work cannot be destroyed, and
+        // its VM cannot be destroyed under it.
+        assert_eq!(dev.group_destroy(group), Err(PanthorError::WrongState));
+        assert_eq!(dev.vm_destroy(vm), Err(PanthorError::WrongState));
+        dev.queue_retire(group, 0, 2).unwrap();
+        assert_eq!(
+            dev.queue_retire(group, 0, 1),
+            Err(PanthorError::InvalidArgument)
+        );
+        dev.group_destroy(group).unwrap();
+        dev.vm_destroy(vm).unwrap();
+    }
+
+    #[test]
+    fn group_create_rejects_bad_queues() {
+        let mut dev = admitted();
+        let (vm, _bo) = vm_with_bo(&mut dev);
+        assert_eq!(
+            dev.group_create(vm, GroupPriority::Low, &[]),
+            Err(PanthorError::InvalidArgument)
+        );
+        assert_eq!(
+            dev.group_create(
+                vm,
+                GroupPriority::Low,
+                &[QueueCreate {
+                    priority: GroupPriority::Low,
+                    ring_size: MODEL_PAGE_SIZE + MODEL_PAGE_SIZE / 2,
+                }],
+            ),
+            Err(PanthorError::InvalidArgument)
+        );
+        assert_eq!(
+            dev.group_create(
+                9999,
+                GroupPriority::Low,
+                &[QueueCreate {
+                    priority: GroupPriority::Low,
+                    ring_size: MODEL_PAGE_SIZE,
+                }],
+            ),
+            Err(PanthorError::NotFound)
+        );
+    }
+
+    #[test]
+    fn schedule_refuses_without_firmware_slots_and_orders_by_priority() {
+        let mut dev = admitted();
+        let (vm, bo) = vm_with_bo(&mut dev);
+        dev.vm_bind(vm, mapping(bo, 0x1_0000, 4 * MODEL_PAGE_SIZE))
+            .unwrap();
+        let low = dev
+            .group_create(
+                vm,
+                GroupPriority::Low,
+                &[QueueCreate {
+                    priority: GroupPriority::Low,
+                    ring_size: MODEL_PAGE_SIZE,
+                }],
+            )
+            .unwrap();
+        let high = dev
+            .group_create(
+                vm,
+                GroupPriority::High,
+                &[QueueCreate {
+                    priority: GroupPriority::High,
+                    ring_size: MODEL_PAGE_SIZE,
+                }],
+            )
+            .unwrap();
+        dev.advance(DeviceState::FirmwareLoaded, true).unwrap();
+        dev.advance(DeviceState::Running, true).unwrap();
+        let job = Job {
+            queue_index: 0,
+            stream_va: 0x1_0000,
+            stream_size: MODEL_PAGE_SIZE,
+        };
+        dev.group_submit(low, &[job]).unwrap();
+        dev.group_submit(high, &[job]).unwrap();
+        assert_eq!(
+            dev.schedule(FirmwareSlots::default()),
+            Err(PanthorError::PrerequisiteMissing)
+        );
+        let plan = dev
+            .schedule(FirmwareSlots {
+                max_groups: Some(1),
+                max_queues_per_group: Some(1),
+            })
+            .unwrap();
+        assert_eq!(plan.runnable, alloc::vec![(high, 0)]);
+        let plan = dev
+            .schedule(FirmwareSlots {
+                max_groups: Some(2),
+                max_queues_per_group: Some(1),
+            })
+            .unwrap();
+        assert_eq!(plan.runnable, alloc::vec![(high, 0), (low, 0)]);
+    }
+
+    #[test]
+    fn tiler_heap_and_devfreq_gates() {
+        let mut dev = admitted();
+        let (vm, _bo) = vm_with_bo(&mut dev);
+        dev.tiler_heap_create(TilerHeapCreate {
+            vm_id: vm,
+            size: MODEL_PAGE_SIZE,
+        })
+        .unwrap();
+        assert_eq!(
+            dev.tiler_heap_create(TilerHeapCreate {
+                vm_id: vm,
+                size: MODEL_PAGE_SIZE + 1,
+            }),
+            Err(PanthorError::InvalidArgument)
+        );
+        let req = DevfreqRequest {
+            target_hz: 1,
+            thermal_readout_trusted: false,
+            acpm_transport_present: true,
+        };
+        assert_eq!(
+            dev.devfreq_admit(req),
+            Err(PanthorError::PrerequisiteMissing)
+        );
+        assert_eq!(
+            dev.devfreq_admit(DevfreqRequest {
+                thermal_readout_trusted: true,
+                acpm_transport_present: false,
+                ..req
+            }),
+            Err(PanthorError::PrerequisiteMissing)
+        );
+        dev.devfreq_admit(DevfreqRequest {
+            thermal_readout_trusted: true,
+            ..req
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn handles_are_never_reused() {
+        let mut dev = admitted();
+        let a = dev.vm_create(MODEL_PAGE_SIZE).unwrap();
+        dev.vm_destroy(a).unwrap();
+        let b = dev.vm_create(MODEL_PAGE_SIZE).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(dev.vm(a), None);
+    }
+}
