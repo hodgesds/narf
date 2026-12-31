@@ -431,3 +431,98 @@ fn smoke_io_dma_pool_allocates_for_its_device() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("io/ncdma", smoke_io_dma_pool_allocates_for_its_device);
+
+/// Restricted-pool grant (#5680/#5682): no sunset, no grant; a granted
+/// device allocates only from its pool, `can_access_buffer` accepts
+/// exactly its own pool buffers, and streaming maps refuse foreign
+/// pages in every mode.
+fn smoke_io_restricted_pool_grant_is_pool_only() -> TestResult {
+    use crate::RestrictedPoolGrant;
+    if RestrictedPoolGrant::new("").is_some() || RestrictedPoolGrant::new("  ").is_some() {
+        return TestResult::Fail("grant without a sunset was constructed");
+    }
+    let Some(grant) = RestrictedPoolGrant::new("test sunset gate") else {
+        return TestResult::Fail("named sunset refused");
+    };
+    if grant.sunset() != "test sunset gate" {
+        return TestResult::Fail("sunset not recorded");
+    }
+    let (Some((pool, frame)), Some((other, other_frame))) = (model_pool(2), model_pool(1)) else {
+        return TestResult::Skip("frame allocator unavailable");
+    };
+    let dev = DmaDevice::restricted_pool(pool.clone(), grant);
+    let result = (|| {
+        if dev.restricted_pool_grant() != Some(grant)
+            || dev.coherence() != DmaCoherence::NonCoherent
+        {
+            return Err("grant device shape");
+        }
+        let buf = dev
+            .alloc_coherent(64, DomainId::DRIVER_0)
+            .map_err(|_| "grant alloc")?;
+        if !buf.is_pool_backed()
+            || !pool.contains(buf.phys_addr().raw(), buf.len() as u64)
+            || !dev.can_access_buffer(&buf)
+        {
+            return Err("grant buffer not pool-contained/accessible");
+        }
+        // Containment edges: empty, straddling and foreign ranges refuse.
+        let base = pool.phys().raw();
+        let size = (pool.pages() * PAGE) as u64;
+        if pool.contains(base, 0)
+            || !pool.contains(base, size)
+            || pool.contains(base, size + 1)
+            || pool.contains(base - 1, 1)
+            || pool.contains(other.phys().raw(), PAGE as u64)
+        {
+            return Err("pool containment edges");
+        }
+        // A foreign pool's buffer is not accessible and not mappable.
+        let foreign_dev = DmaDevice::new(DmaCoherence::NonCoherent, Some(other.clone()), None);
+        // In PerDomain/Blocked the ungranted foreign device fails
+        // closed while the granted one allocated above: that contrast
+        // is the point; use the other pool's base as the foreign page.
+        let foreign = match foreign_dev.alloc_coherent(64, DomainId::DRIVER_0) {
+            Ok(buf) => buf,
+            Err(_) => {
+                let frames = alloc::vec![other.phys()];
+                let list = crate::sg::PageList::new(frames, PAGE, DomainId::DRIVER_0)
+                    .map_err(|_| "foreign list")?;
+                if dev.map_pages(alloc::sync::Arc::new(list)).is_ok() {
+                    return Err("foreign page mapped under grant");
+                }
+                let frames = alloc::vec![buf.phys_addr()];
+                let list = crate::sg::PageList::new(frames, PAGE, DomainId::DRIVER_0)
+                    .map_err(|_| "own list")?;
+                dev.map_pages(alloc::sync::Arc::new(list))
+                    .map_err(|_| "own pool page refused")?;
+                return Ok(());
+            }
+        };
+        if dev.can_access_buffer(&foreign) {
+            return Err("foreign buffer accessible under grant");
+        }
+        let frames = alloc::vec![foreign.phys_addr()];
+        let list = crate::sg::PageList::new(frames, PAGE, DomainId::DRIVER_0)
+            .map_err(|_| "foreign list")?;
+        if dev.map_pages(alloc::sync::Arc::new(list)).is_ok() {
+            return Err("foreign page mapped under grant");
+        }
+        // Its own pool page maps.
+        let frames = alloc::vec![buf.phys_addr()];
+        let list =
+            crate::sg::PageList::new(frames, PAGE, DomainId::DRIVER_0).map_err(|_| "own list")?;
+        dev.map_pages(alloc::sync::Arc::new(list))
+            .map_err(|_| "own pool page refused")?;
+        Ok(())
+    })();
+    drop(dev);
+    drop((pool, other));
+    free_pages(frame, 2);
+    free_pages(other_frame, 1);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("io/ncdma", smoke_io_restricted_pool_grant_is_pool_only);
