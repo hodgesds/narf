@@ -559,11 +559,11 @@ impl BigUint {
     fn sub(&self, other: &Self) -> Self {
         let mut out = vec![0u64; self.0.len()];
         let mut borrow = 0u64;
-        for i in 0..self.0.len() {
+        for (i, (slot, &a)) in out.iter_mut().zip(self.0.iter()).enumerate() {
             let b = other.0.get(i).copied().unwrap_or(0);
-            let (r, br) = self.0[i].overflowing_sub(b);
+            let (r, br) = a.overflowing_sub(b);
             let (r, br2) = r.overflowing_sub(borrow);
-            out[i] = r;
+            *slot = r;
             borrow = u64::from(br || br2);
         }
         let mut v = BigUint(out);
@@ -574,11 +574,11 @@ impl BigUint {
         let n = self.0.len().max(other.0.len()) + 1;
         let mut out = vec![0u64; n];
         let mut carry = 0u128;
-        for i in 0..n {
+        for (i, slot) in out.iter_mut().enumerate() {
             let a = u128::from(self.0.get(i).copied().unwrap_or(0));
             let b = u128::from(other.0.get(i).copied().unwrap_or(0));
             let s = a + b + carry;
-            out[i] = s as u64;
+            *slot = s as u64;
             carry = s >> 64;
         }
         let mut v = BigUint(out);
@@ -616,9 +616,9 @@ impl BigUint {
     fn shl1(&self) -> Self {
         let mut out = vec![0u64; self.0.len() + 1];
         let mut carry = 0u64;
-        for i in 0..self.0.len() {
-            out[i] = (self.0[i] << 1) | carry;
-            carry = self.0[i] >> 63;
+        for (slot, &limb) in out.iter_mut().zip(self.0.iter()) {
+            *slot = (limb << 1) | carry;
+            carry = limb >> 63;
         }
         out[self.0.len()] = carry;
         let mut v = BigUint(out);
@@ -666,7 +666,7 @@ impl BigUint {
                 base = mont.mul(&base, &base);
             }
         }
-        mont.from_mont(&result)
+        mont.leave_mont(&result)
     }
 }
 
@@ -700,7 +700,7 @@ impl Montgomery {
     fn to_mont(&self, x: &BigUint) -> BigUint {
         self.mul(x, &self.r2)
     }
-    fn from_mont(&self, x: &BigUint) -> BigUint {
+    fn leave_mont(&self, x: &BigUint) -> BigUint {
         self.mul(x, &BigUint(vec![1]))
     }
     /// (a * b) / R mod n, for a, b < n.

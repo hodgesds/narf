@@ -244,8 +244,8 @@ const MAX_DT_RANGES: usize = 64;
 /// RAM before the reservations are cut out: the EFI memory map's usable
 /// ranges, or the devicetree's `/memory`. Static, as it is too large for
 /// the boot path's stack frames.
-static mut RAM_RANGES: [Reservation; MAX_EFI_RAM_RANGES] =
-    [Reservation { addr: 0, size: 0 }; MAX_EFI_RAM_RANGES];
+static mut RAM_RANGES: [Reservation; MAX_DT_RANGES] =
+    [Reservation { addr: 0, size: 0 }; MAX_DT_RANGES];
 
 static mut MEMORY_MAP: [MemRegion; MAX_MEM_REGIONS] = [MemRegion {
     start: PhysAddr::new(0),
@@ -830,7 +830,7 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
                 let soft_reserve = bootargs
                     .as_ref()
                     .is_none_or(|args| efi_soft_reserve(args.as_bytes()));
-                efi_ram_ranges(map, soft_reserve, memory)
+                efi_ram_ranges(map, soft_reserve, &mut memory[..MAX_EFI_RAM_RANGES])
             }
             None => narf_firmware_fdt::copy_memory_ranges(blob, &mut memory[..MAX_DT_RANGES]),
         };
