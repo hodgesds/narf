@@ -589,6 +589,14 @@ pub fn capture() {
 // `usb-lan95xx` in `drivers/usb/src/lib.rs`.
 // DELTA (2026-12-25, hid-apple): Subsys gains `hid-apple-params` (before
 // `goodix-berlin-dt`, their order in `drivers/input/src/lib.rs`).
+// DELTA (2026-12-30, main CI 52852392234): Subsys gains
+// `hwmon-gs201-thermal` (after `hwmon-bcm-thermal`, its registration
+// order in `drivers/hwmon/src/lib.rs`, merged in #5695) and Late gains
+// `virtio-iommu-event-pump` (before `virtio-mem-config-pump`, its
+// registration order in `drivers/virtio/src/lib.rs`). Both register
+// unconditionally; the run's census-mismatch lines (subsys 222 -> 223
+// at the watchdog divergence, late 108 -> 109 at the mem-pump
+// divergence) are exactly these two insertions and nothing else.
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179`, `usb-lan95xx` and `usb-asix` each register twice at
@@ -798,6 +806,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "hwmon-sht3x",
         "hwmon-vendor-laptop",
         "hwmon-bcm-thermal",
+        "hwmon-gs201-thermal",
         "watchdog-bcm2835",
         "watchdog-i6300esb",
         "rng200-bcm2711",
@@ -852,7 +861,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 228
+    ], // subsys: 229
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -929,6 +938,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "bpf-leds/worker",
         "nvme-aer-supervisor",
         "virtio-input-pump",
+        "virtio-iommu-event-pump",
         "virtio-mem-config-pump",
         "acpi-gpio-events",
         "typec-usb-role-class",
@@ -1035,7 +1045,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 109
+    ], // late: 110
 ];
 
 /// The recorded baseline for the running arch, if one has been
