@@ -55,6 +55,22 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// DMA authorisation gate (#5680/#5735): GPU jobs may DMA only
+/// through the GPU's own MMU domain, attached and translating.
+/// A Samsung SysMMU domain is not a substitute, and there is no
+/// identity path: absent/blocked/faulted domains refuse.
+pub fn authorize_gpu_dma(
+    domain: Option<&narf_io::sysmmu::Domain>,
+) -> Result<narf_io::sysmmu::Authorization, narf_io::sysmmu::Error> {
+    narf_io::sysmmu::authorize_consumer(
+        narf_io::sysmmu::Consumer::Gpu,
+        narf_io::sysmmu::Tier::D3,
+        narf_io::sysmmu::DmaPolicy::Translated,
+        domain,
+        None,
+    )
+}
+
 /// Model mapping granularity for BO sizes and VM binds.
 ///
 /// This is the model's page granularity, not an assertion
@@ -1293,5 +1309,13 @@ mod tests {
         let b = dev.vm_create(MODEL_PAGE_SIZE).unwrap();
         assert_ne!(a, b);
         assert_eq!(dev.vm(a), None);
+    }
+
+    #[test]
+    fn gpu_dma_requires_gpu_mmu_domain() {
+        assert!(authorize_gpu_dma(None).is_err());
+        let sysmmu = narf_io::sysmmu::Domain::for_group(narf_io::sysmmu::GroupId::Dpu, 40)
+            .expect("dpu domain");
+        assert!(authorize_gpu_dma(Some(&sysmmu)).is_err());
     }
 }

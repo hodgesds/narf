@@ -317,11 +317,28 @@ impl BringUp {
         self.sysmmu
     }
 
-    /// Record a translation path attaching for this master (#5680).
-    /// The only transition that authorizes DMA; there is no
-    /// detach-to-bypass.
-    pub fn sysmmu_attached(&mut self) {
+    /// Record a translation path attaching for this master
+    /// (#5680/#5735). The only transition that authorizes DMA;
+    /// there is no detach-to-bypass and no bare setter: the caller
+    /// must present an attached translating domain plus cited
+    /// evidence that the secure-side path translates for the AP
+    /// ([`narf_io::sysmmu::authorize_consumer`]). Without evidence
+    /// this refuses and DMA stays unauthorized, read and write.
+    pub fn sysmmu_attached(
+        &mut self,
+        domain: &narf_io::sysmmu::Domain,
+        evidence: Option<narf_io::sysmmu::UfsTranslationEvidence>,
+    ) -> Result<(), GlueError> {
+        narf_io::sysmmu::authorize_consumer(
+            narf_io::sysmmu::Consumer::Ufs { write: true },
+            narf_io::sysmmu::Tier::D2,
+            narf_io::sysmmu::DmaPolicy::Translated,
+            Some(domain),
+            evidence,
+        )
+        .map_err(|_| GlueError::SysMmuNotAttached)?;
         self.sysmmu = SysMmu::Attached;
+        Ok(())
     }
 
     /// Phase 1: power domain on, rails left, clocks enabled in DT
