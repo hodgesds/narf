@@ -269,7 +269,7 @@ impl<B: Bus> Cr4<B> {
                 let sysmem = chip
                     .core(chip_profile::CORE_SYS_MEM)
                     .ok_or(Error::Unsupported)?;
-                sysmem_ramsize(bus, sysmem)?
+                sysmem_ramsize(bus, chip.id, sysmem)?
             }
         };
         let ram = Ram {
@@ -513,7 +513,7 @@ fn cr4_ramsize(bus: &mut impl Bus, arm: Core) -> Result<u32, Error> {
 /// `chip.c::brcmf_chip_sysmem_ramsize`: bring SYS_MEM up when it is not
 /// (`brcmf_chip_ai_iscoreup`: ioctl CLK without FGC, reset released), then
 /// sum `SRCI_SRNB` RAM banks through `bankidx` (0x10) / `bankinfo` (0x40).
-fn sysmem_ramsize(bus: &mut impl Bus, sysmem: Core) -> Result<u32, Error> {
+fn sysmem_ramsize(bus: &mut impl Bus, chip: u16, sysmem: Core) -> Result<u32, Error> {
     let ioctl = bus.read32(sysmem.wrapper + 0x408).map_err(Error::Chip)?;
     let reset = bus.read32(sysmem.wrapper + 0x800).map_err(Error::Chip)?;
     if ioctl == u32::MAX || reset == u32::MAX {
@@ -526,12 +526,14 @@ fn sysmem_ramsize(bus: &mut impl Bus, sysmem: Core) -> Result<u32, Error> {
     if coreinfo == u32::MAX {
         return Err(Error::Gone);
     }
-    let banks = (coreinfo & 0xf0) >> 4;
+    // BCM4389's SYSMEM layout puts ROM banks first in the index space;
+    // `bcm4389::sysmem_banks` is the one decode for both layouts.
+    let (rom_banks, banks) = super::bcm4389::sysmem_banks(chip, sysmem.revision, coreinfo);
     if banks == 0 {
         return Err(Error::Unsupported);
     }
     let mut size = 0u32;
-    for bank in 0..banks {
+    for bank in rom_banks..rom_banks + banks {
         // SOCRAM_MEMTYPE_RAM << SOCRAM_BANKIDX_MEMTYPE_SHIFT is zero.
         bus.write32(sysmem.base + 0x10, bank).map_err(Error::Chip)?;
         let info = bus.read32(sysmem.base + 0x40).map_err(Error::Chip)?;

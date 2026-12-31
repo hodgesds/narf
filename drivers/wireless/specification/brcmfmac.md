@@ -717,6 +717,55 @@ facts, VHT80 join/teardown, BCM43602 unchanged) and
 `smoke_brcm_signed_manifest_fullmac_family_linux_chip_tables`. No physical
 chip, firmware or board qualification is claimed.
 
+### BCM4389 panther guarded profile (#5690)
+
+BCM4389 (Pixel 7 `panther`, GS201 PCIe Gen2 x1) has no upstream Linux
+row; its facts come from the Omamobile mainline-based kernel running
+it on panther/cheetah silicon: ChipCommon id 0x4389, PCI 14e4:4441
+WCC with the random-seed footer, RAM base 0x200000 (~2.6 MiB, crossing
+the 4 MiB BAR), firmware base `brcmfmac4389c1-pcie` with external CLM
+(`BRCMF_FW_CLM_DEF`), SYSMEM coreinfo with ROM banks first in the bank
+index space (RAM bits 4:0 / ROM bits 9:5, moved up at core rev 12;
+`bcm4389::sysmem_banks`, used by the retained loader's SYS_MEM sizing
+for every chip). The rows live in `chip_profile`/`pcie_ids`, but the
+chip is not covered and 0x4441 is not in `ALL_DEV_IDS`: generic PCI
+matching must not discover or power the function before the guarded
+start passes, and the retained loader has none of the multi-backplane
+start sequence yet (srpwr power domains, FLR, TCM window switching).
+The GS201 PCIe host (#5689) supplies enumeration/link generically;
+this driver binds only the generic PCI identity.
+
+`bcm4389::guarded_start` is the fail-closed gate, in order: a previous
+incomplete bring-up attempt (hang guard; explicit operator retry
+only), chip id, PCI vendor/device/class with an implemented vendor
+row, extracted firmware/NVRAM/CLM present, station MAC from the
+bootloader's `/chosen/config/wlan_mac1` (ASCII colon form, unicast +
+globally administered only; no random substitute), a Samsung SysMMU
+domain for the function (identity DMA and the interim restricted
+`wifi-dma-pool` are both refused under the mandatory-IOMMU posture;
+#5680 owns the policy), PCIe host ready, and the backplane sequence
+ready. The device unloads around sleep by default; WoWL/D3 retention
+is not claimed. A passing guard is a plan, not a started radio:
+association/DHCP on silicon is unrun.
+
+Firmware is extracted per device from the owner's vendor image and
+never committed: `vendor/firmware/fw_bcmdhd.bin` ->
+`brcm/brcmfmac4389c1-pcie.google,gs201-panther.bin`,
+`vendor/firmware/bcmdhd.cal` -> the same base `.txt` (NVRAM), and
+`vendor/firmware/bcmdhd_clm.blob` -> `.clm_blob`
+(`bcm4389::extraction_plan`; board-suffixed keys only, no generic
+fallback; host catalog profile `brcm4389c1-pcie-panther`).
+`bcm4389::load_assets` loads the three through the signed registry
+(`provision::load_extracted`): NVRAM and CLM must carry a verified
+signer, all three receipts pinned as proof. External CLM download
+over msgbuf (`clmload`) is still the station-path remainder, as for
+the other CLM chips above.
+
+Smokes: `drivers/wireless/brcmfmac/chips`
+`smoke_brcmf_bcm4389_profile_extraction_and_mac`,
+`..._guarded_start_refusals`, `..._sysmem_banks`. No physical chip,
+firmware or board qualification is claimed.
+
 ### PCIe mailbox interrupt service
 
 The retained msgbuf owner services the PCIe2 mailbox the way Linux v7.2
