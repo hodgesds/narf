@@ -2154,7 +2154,7 @@ fn smoke_scheduler_parked_wake_notifies_each_destination_once() -> TestResult {
                 .as_mut()
                 .and_then(|slots| slots.remove(&crate::TaskId(TASK.load(Ordering::Relaxed))))
                 .expect("test wake owner missing");
-            crate::enqueue_on(2, entry.slot, crate::policy::TaskEnqueueReason::Migrated);
+            crate::enqueue_on_boxed(2, entry.slot, crate::policy::TaskEnqueueReason::Migrated);
         }
     }
 
@@ -2224,6 +2224,7 @@ fn smoke_scheduler_parked_wake_notifies_each_destination_once() -> TestResult {
                         .and_then(|slots| slots.remove(&task))
                         .expect("parked wake owner missing")
                         .slot
+                        .into_inner()
                 };
                 crate::enqueue_on(local, slot, crate::policy::TaskEnqueueReason::Migrated);
                 crate::drain_parked_wakes(1);
@@ -8069,7 +8070,11 @@ fn smoke_scheduler_wake_before_park_publication() -> TestResult {
     // before it published a token. There is no inbox item to rescue this wake.
     crate::make_waker(cell.clone()).wake_by_ref();
     let staged = crate::PARKED_WAKE_INBOX[cpu].len.load(Ordering::Acquire);
-    let raced = crate::park_slot(cpu, slot, crate::policy::TaskEnqueueReason::Requeued);
+    let raced = crate::park_slot_boxed(
+        cpu,
+        narf_lib::tcb_arena::TcbBox::new(slot),
+        crate::policy::TaskEnqueueReason::Requeued,
+    );
     let recovered = raced.is_some_and(|entry| {
         entry.slot.id == task
             && entry.slot.awake.executor_runnable()
@@ -8204,7 +8209,7 @@ fn smoke_scheduler_coalesced_wake_follows_reparked_task() -> TestResult {
         crate::policy::TaskEnqueueReason::Requeued,
     );
     cell.flag.store(false, Ordering::SeqCst);
-    crate::enqueue_on(cpu, entry.slot, entry.reason);
+    crate::enqueue_on_boxed(cpu, entry.slot, entry.reason);
     let token_changed = cell.parked_location.load(Ordering::Acquire) != original_token;
     {
         let _ready = crate::READY[cpu].lock();

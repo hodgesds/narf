@@ -206,7 +206,7 @@ fn park_probe_on(
         entry.slot.spec.affinity = effective;
         entry.slot.affinity_generation = generation;
     }
-    crate::enqueue_on(home, entry.slot, TaskEnqueueReason::Migrated);
+    crate::enqueue_on_boxed(home, entry.slot, TaskEnqueueReason::Migrated);
     parked_on(home, id).then_some((id, cell))
 }
 
@@ -1671,7 +1671,7 @@ fn smoke_scheduler_staged_pull_window_moves_past_ineligible_entries() -> TestRes
             entry.slot.spec.affinity = effective;
             entry.slot.affinity_generation = generation;
         }
-        crate::enqueue_on(stuck.0, entry.slot, TaskEnqueueReason::Migrated);
+        crate::enqueue_on_boxed(stuck.0, entry.slot, TaskEnqueueReason::Migrated);
     }
     let_cool();
     for waker in CROWD_WAKER.iter() {
@@ -3105,7 +3105,7 @@ fn smoke_scheduler_deadline_wake_leaves_a_small_cpu() -> TestResult {
         return TestResult::Fail("the probe is not where it was parked");
     };
     entry.slot.spec.class = crate::SchedClass::Deadline;
-    crate::enqueue_on(stuck.0, entry.slot, TaskEnqueueReason::Migrated);
+    crate::enqueue_on_boxed(stuck.0, entry.slot, TaskEnqueueReason::Migrated);
     // This CPU is smaller than the others too, so that the task does not come
     // here. The capacity of one that never came up makes no difference.
     resize(&[(me, 512), (stuck.0, 446)]);
