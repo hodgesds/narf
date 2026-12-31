@@ -321,6 +321,31 @@ pub(super) fn trusted_assets_using(
     })
 }
 #[cfg(feature = "builtin")]
+/// Per-device extracted asset set (BCM4389, #5690): exact registry
+/// keys, no fallback. Mirrors the NBSP asset rules — the executable
+/// follows the registry's own signing decision, NVRAM and CLM must
+/// carry a verified signer — and pins all three receipts as proof.
+pub(crate) fn load_extracted(firmware: &str, nvram: &str, clm: &str) -> Result<Assets, Error> {
+    let authority = authority()?;
+    let (firmware, fw) = read_using(&authority, firmware, None, false)?;
+    executable_shape(Family::PcieFullmac, firmware.len())?;
+    let (nvram, nv) = read_using(&authority, nvram, None, true)?;
+    if nvram.len() > super::firmware::NVRAM_MAX_SIZE {
+        return Err(Error::Invalid);
+    }
+    let (clm, cl) = read_using(&authority, clm, None, true)?;
+    let proof = Arc::new(Proof {
+        receipts: alloc::vec![fw, nv, cl],
+    });
+    proof.validate()?;
+    Ok(Assets {
+        firmware,
+        nvram,
+        clm,
+        proof,
+    })
+}
+#[cfg(feature = "builtin")]
 pub fn select(
     family: Family,
     host: HostIdentity,

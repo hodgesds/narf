@@ -47,6 +47,11 @@ pub const BRCM_PCIE_43752_DEVICE_ID: u16 = 0x449D;
 pub const BRCM_PCIE_4377_DEVICE_ID: u16 = 0x4488;
 pub const BRCM_PCIE_4378_DEVICE_ID: u16 = 0x4425;
 pub const BRCM_PCIE_4387_DEVICE_ID: u16 = 0x4433;
+/// BCM4389 (Pixel 7/7 Pro). Deliberately absent from `ALL_DEV_IDS`:
+/// generic PCI matching must not discover/power this function before
+/// the `bcm4389` guarded start passes (firmware, SysMMU domain, MAC);
+/// the GS201 PCIe host lane (#5689) supplies enumeration generically.
+pub const BRCM_PCIE_4389_DEVICE_ID: u16 = 0x4441;
 
 /// All PCI device ids in the match table. Order matches the Linux
 /// `brcmf_pcie_devices` array in `pcie.c` (~L2724..L2754) and is purely
@@ -115,6 +120,7 @@ pub const fn name_for(did: u16) -> &'static str {
         BRCM_PCIE_4377_DEVICE_ID => "brcmfmac-4377",
         BRCM_PCIE_4378_DEVICE_ID => "brcmfmac-4378",
         BRCM_PCIE_4387_DEVICE_ID => "brcmfmac-4387",
+        BRCM_PCIE_4389_DEVICE_ID => "brcmfmac-4389",
         _ => "brcmfmac",
     }
 }
@@ -142,6 +148,10 @@ pub const fn firmware_filename(did: u16) -> Option<&'static str> {
         BRCM_PCIE_4378_DEVICE_ID => Some("/firmware/brcm/brcmfmac4378b1-pcie.bin"),
         BRCM_PCIE_4377_DEVICE_ID => Some("/firmware/brcm/brcmfmac4377b3-pcie.bin"),
         BRCM_PCIE_4387_DEVICE_ID => Some("/firmware/brcm/brcmfmac4387c2-pcie.bin"),
+        // Board-suffixed registry keys only; see `bcm4389::extraction_plan`.
+        BRCM_PCIE_4389_DEVICE_ID => {
+            Some("/firmware/brcm/brcmfmac4389c1-pcie.google,gs201-panther.bin")
+        }
         _ => None,
     }
 }
