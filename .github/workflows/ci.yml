@@ -346,10 +346,16 @@ jobs:
       - name: cargo fmt --all --check
         run: cargo fmt --all -- --check
 
+  # Cheap independent jobs (host-tests, packaging, uefi-loader,
+  # feature-matrix) run beside lint instead of behind it: each is
+  # minutes, clippy is ~7-10m/arch, so serialising them only adds
+  # wall-clock and delays their own failures. Expensive QEMU/module
+  # jobs stay behind lint-gate (a lint failure skips ~350-450
+  # runner-minutes there). No gate is removed; main still runs all.
   host-tests:
     name: host unit tests
-    needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.module_only != 'true' }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.module_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -395,8 +401,8 @@ jobs:
 
   packaging:
     name: native package and UEFI layout tests
-    needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_packaging == 'true' }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.run_packaging == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -789,8 +795,8 @@ jobs:
 
   uefi-loader:
     name: UEFI loader unit tests and aarch64 lint
-    needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_uefi == 'true' }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.run_uefi == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -2330,8 +2336,8 @@ jobs:
 
   feature-matrix:
     name: feature-check / ${{ matrix.features }}
-    needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_feature_matrix == 'true' }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.run_feature_matrix == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
