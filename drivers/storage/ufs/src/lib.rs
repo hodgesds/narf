@@ -23,6 +23,10 @@
 //!   `userdata` plaintext unavailable by design.
 //! - [`enumerate`] — read-only enumeration model: GPT entries in,
 //!   classified table out, malformed tables refused whole.
+//! - [`queue`] — transfer-descriptor queue model (round 3):
+//!   submission only under attached translation + partition
+//!   policy, PRDT consistency, bounded slots with backpressure,
+//!   completion read-back validation with quarantine on tamper.
 //!
 //! Silicon is unrun and no device interaction happens in this slice:
 //! the DT probe decodes and records the node, touches no MMIO, and
@@ -40,6 +44,7 @@ pub mod crypto_boundary;
 pub mod enumerate;
 pub mod glue;
 pub mod policy;
+pub mod queue;
 
 mod fixture_tests;
 
