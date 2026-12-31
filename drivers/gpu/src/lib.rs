@@ -352,6 +352,8 @@ pub mod amdgpu_dpm_level;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dsc;
 #[cfg(feature = "amdgpu")]
+mod amdgpu_edp;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_mst_dsc;
 #[path = "amdgpu_fence_navi22.rs"]
 #[cfg(feature = "amdgpu")]
@@ -775,7 +777,11 @@ pub(crate) mod amdgpu_phoenix_client;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_phoenix_firmware;
 #[cfg(feature = "amdgpu")]
+mod amdgpu_phoenix_gating;
+#[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_phoenix_kms;
+#[cfg(feature = "amdgpu")]
+mod amdgpu_phoenix_panel;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_raphael_boot;
 #[cfg(feature = "amdgpu")]

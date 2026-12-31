@@ -9,7 +9,7 @@
 #   * `builtin` (default): an rlib the `narf-drivers-platform` facade
 #     registers from a `Stage::Subsys` initcall next to the existing
 #     `acpi-lid` / `acpi-buttons` drivers. Those keep owning the
-#     power-service subscribers and the s2idle wake latch; this leaf
+#     power-service subscribers and the wakeup events; this leaf
 #     adds the Linux-shaped input surface on top (SW_LID switch,
 #     KEY_POWER / KEY_SLEEP press+release) by subscribing to the
 #     same ACPI notifies. The builtin backend reports into

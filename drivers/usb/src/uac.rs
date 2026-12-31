@@ -59,6 +59,7 @@
 //!     + sampling-frequency table
 
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 // ── Class triple ───────────────────────────────────────────────────
 
@@ -2608,21 +2609,8 @@ pub async fn try_bind_audio_already_addressed(
     ids: (u16, u16),
     cfg: &[u8],
 ) -> Result<usize, UacError> {
-    let mut topo = UacTopology::parse(cfg)?;
-    topo.apply_rate_control_quirk(ids.0, ids.1);
+    let (topo, choices, plan) = plan_for(ids, cfg)?;
     let ac_iface = topo.ac_iface;
-    let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
-
-    let mut choices: Vec<StreamChoice> = Vec::new();
-    for stream in &topo.streams {
-        if let Some(c) = choose_stream_default(stream, topo.version) {
-            choices.push(c);
-        }
-    }
-    // Playback streams first, matching the plan's documented order.
-    choices.sort_by_key(|c| c.capture);
-
-    let plan = build_bind_plan(&topo, cfg_value, &choices);
     let outcome = execute_bind_plan(xhci_dev, slot_id, &plan).await?;
 
     // Find iso endpoints in any AudioStreaming alt setting. May be
@@ -2671,6 +2659,56 @@ pub async fn try_bind_audio_already_addressed(
     Ok(idx)
 }
 
+/// The topology of the device `ids` with the configuration `cfg`, the streams to
+/// use of it, and the conversation of its bind.
+fn plan_for(
+    ids: (u16, u16),
+    cfg: &[u8],
+) -> Result<(UacTopology, Vec<StreamChoice>, Vec<ControlStep>), UacError> {
+    let mut topo = UacTopology::parse(cfg)?;
+    topo.apply_rate_control_quirk(ids.0, ids.1);
+    let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
+
+    let mut choices: Vec<StreamChoice> = Vec::new();
+    for stream in &topo.streams {
+        if let Some(c) = choose_stream_default(stream, topo.version) {
+            choices.push(c);
+        }
+    }
+    // Playback streams first, matching the plan's documented order.
+    choices.sort_by_key(|c| c.capture);
+
+    let plan = build_bind_plan(&topo, cfg_value, &choices);
+    Ok((topo, choices, plan))
+}
+
+/// The steps of a bind that a device needs again after a reset: its clock
+/// selectors are at their defaults. The next `prepare` of a stream selects the
+/// interface and the rate, and [`resume_uac_devices`] sets the mixer.
+pub(crate) fn reset_steps(mut plan: Vec<ControlStep>) -> Vec<ControlStep> {
+    plan.retain(|step| {
+        step.set_selector_pin_if_differs.is_some()
+            || matches!(step.slot, ResponseSlot::ClockSelectorCur { .. })
+    });
+    plan
+}
+
+/// `usb_audio_resume` as `reset_resume`: the device in `slot_id` was reset.
+/// Its open streams were stopped before the sleep.
+pub(crate) async fn reset_resume(
+    xhci_dev: &crate::xhci::Xhci,
+    slot_id: u8,
+    ids: (u16, u16),
+    cfg: &[u8],
+) -> Result<(), UacError> {
+    let (_, _, plan) = plan_for(ids, cfg)?;
+    execute_bind_plan(xhci_dev, slot_id, &reset_steps(plan)).await?;
+    for card in cards_of(xhci_dev.id(), slot_id) {
+        card.was_reset();
+    }
+    Ok(())
+}
+
 /// Unbind every UAC device on `slot_id` of `controller`: unregister its sound
 /// card (outstanding leases keep the hardware alive until they
 /// stop, per the sound layer's contract) and drop the registry
@@ -2709,6 +2747,37 @@ pub fn is_bound(controller: u8, slot_id: u8) -> bool {
         .lock()
         .iter()
         .any(|d| d.controller == controller && d.slot_id == slot_id)
+}
+
+/// The cards of the device in `slot_id`.
+fn cards_of(controller: u8, slot_id: u8) -> Vec<alloc::sync::Arc<crate::uac_card::UacCardState>> {
+    let devices = UAC_DEVICES.lock();
+    let here = devices
+        .iter()
+        .filter(|d| (d.controller, d.slot_id) == (controller, slot_id));
+    here.filter_map(|d| d.card.clone()).collect()
+}
+
+/// Whether somebody uses the device in `slot_id`, so that it must stay awake
+/// (`chip->active`).
+pub(crate) fn is_used(controller: u8, slot_id: u8) -> bool {
+    cards_of(controller, slot_id)
+        .iter()
+        .any(|card| card.is_used())
+}
+
+/// `usb_audio_suspend` in an autosuspend. No stream is open then.
+pub(crate) fn autosuspended(controller: u8, slot_id: u8) {
+    for card in cards_of(controller, slot_id) {
+        card.need_setup();
+    }
+}
+
+/// `usb_audio_resume` after an autosuspend.
+pub(crate) async fn autoresumed(controller: u8, slot_id: u8) {
+    for card in cards_of(controller, slot_id) {
+        card.resume().await;
+    }
 }
 
 /// Class-registry unbind hook for "snd-usb-audio": adapts infallible
@@ -3144,44 +3213,47 @@ pub fn register_initcalls() {
     // System power management (#779): one registry entry; the
     // handlers read live state at call time, so registration at
     // init time covers every device bound later.
-    narf_power::device_pm::register_device_pm(
-        "snd-usb-audio",
-        suspend_uac_devices,
-        resume_uac_devices,
-    );
+    narf_power::system_pm::register_async_system_pm("snd-usb-audio", TcbArc::new(UacSystemPm));
 }
 
-/// System-PM suspend for USB audio (#779): refuse (Busy) while
-/// any bound UAC device has a live stream lease, so S3 never
-/// strands an open stream. Otherwise there is nothing
-/// device-side to power down: USB bus power is the xHCI
-/// controller's domain (it registers its own device_pm entry),
-/// and a UAC stream is just isochronous transfers on that bus.
-/// Note the busy signal is the live lease, not `active_alt`:
-/// `from_bind` seeds `active_alt` with the default streaming alt,
-/// so a never-opened card already reads non-zero there.
-pub(crate) fn suspend_uac_devices() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    use narf_power::device_pm::DeviceSuspendError as E;
-    let busy = UAC_DEVICES.lock().iter().any(|dev| {
-        dev.card.as_ref().is_some_and(|state| {
-            state
-                .playback
-                .as_ref()
-                .is_some_and(|s| s.live.lock().is_some())
-                || state
-                    .capture
-                    .as_ref()
-                    .is_some_and(|s| s.live.lock().is_some())
-        })
-    });
-    if busy {
-        return Err(E::Busy);
+/// `usb_audio_suspend` and `usb_audio_resume` for every bound card, before the
+/// bus goes down and once it is back. An open stream does not prevent the
+/// sleep.
+struct UacSystemPm;
+
+fn bound_cards() -> Vec<alloc::sync::Arc<crate::uac_card::UacCardState>> {
+    let devices = UAC_DEVICES.lock();
+    devices.iter().filter_map(|dev| dev.card.clone()).collect()
+}
+
+pub(crate) async fn suspend_uac_devices() {
+    for card in bound_cards() {
+        card.suspend().await;
     }
-    Ok(())
 }
 
-/// System-PM resume for USB audio (#779): no-op. Streams re-open
-/// through the normal path; nothing was powered down device-side.
-pub(crate) fn resume_uac_devices() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
-    Ok(())
+pub(crate) async fn resume_uac_devices() {
+    for card in bound_cards() {
+        card.resume().await;
+    }
+}
+
+impl narf_power::system_pm::AsyncSystemPm for UacSystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
+    fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(async {
+            suspend_uac_devices().await;
+            Ok(())
+        })
+    }
+
+    fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        alloc::boxed::Box::pin(async {
+            resume_uac_devices().await;
+            Ok(())
+        })
+    }
 }

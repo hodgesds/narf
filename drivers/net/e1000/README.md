@@ -12,7 +12,10 @@ built-in; `e1000-module-only` suppresses that claim).
 Unlike its sibling crates, the module build here is not
 registration-only: `module_probe.rs` proves a `.ko` can drive real
 hardware through the device datapath C-ABI, installing copy-mode DMA
-rings and driving RX/TX from task-context IRQ/poller callbacks.
+rings and driving RX/TX from task-context IRQ/poller callbacks. It sleeps
+and wakes on LAN with the code of the built-in driver (`e1000_wol.rs`,
+which makes the `.ko` GPL-2.0-only); its host tests are in
+`module_tests.rs`.
 
 - Spec: [drivers/net specification](../specification/spec.md)
 - Research: [drivers/net research](../research/README.md)

@@ -430,6 +430,118 @@ fn smoke_bus_wakeup_platform_device() -> TestResult {
 }
 kernel_test_in!("bus/wakeup", smoke_bus_wakeup_platform_device);
 
+/// The wake line of an I2C client is armed only while the client may wake the
+/// system, turned on after that, and disarmed once, also if the device has gone
+/// meanwhile.
+fn smoke_bus_wakeup_wake_line() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    /// Arms count 1, enables 0x100 and disarms 0x10000.
+    struct Line(AtomicU32);
+    impl wakeup::WakeLine for Line {
+        fn set_wake(&self, on: bool) -> bool {
+            let step = if on { 1 } else { 0x10000 };
+            self.0.fetch_add(step, Ordering::AcqRel);
+            true
+        }
+        fn enable(&self) {
+            self.0.fetch_add(0x100, Ordering::AcqRel);
+        }
+    }
+    let saved_hook = wakeup::__test_swap_class_hook(None);
+    let device = wakeup::i2c_wakeup_device("i2c-narf-test:00");
+    let line = alloc::sync::Arc::new(Line(AtomicU32::new(0)));
+    let calls = || line.0.swap(0, Ordering::AcqRel);
+    let r = (|| {
+        wakeup::dev_pm_set_wake_line(device, line.clone()).map_err(|_| "set wake line")?;
+        if wakeup::dev_pm_set_wake_line(device, line.clone()) != Err(WakeupError::Exists) {
+            return Err("a second wake line is not EEXIST");
+        }
+        wakeup::device_wakeup_arm_wake_irqs();
+        wakeup::device_wakeup_enable_wake_irqs();
+        wakeup::device_wakeup_disarm_wake_irqs();
+        if calls() != 0 {
+            return Err("a client that may not wake the system has its line armed");
+        }
+        wakeup::i2c_device_init_wakeup(device, true);
+        if wakeup::wakeup_show(device) != "enabled\n" {
+            return Err("the client is no wakeup device");
+        }
+        wakeup::device_wakeup_arm_wake_irqs();
+        // A second suspend after one with no resume.
+        wakeup::device_wakeup_arm_wake_irqs();
+        wakeup::device_wakeup_enable_wake_irqs();
+        if calls() != 0x101 {
+            return Err("the line was not armed once and turned on");
+        }
+        wakeup::dev_pm_clear_wake_line(device);
+        wakeup::i2c_device_init_wakeup(device, false);
+        wakeup::device_wakeup_disarm_wake_irqs();
+        wakeup::device_wakeup_disarm_wake_irqs();
+        if calls() != 0x10000 {
+            return Err("the line was not disarmed once");
+        }
+        Ok(())
+    })();
+    wakeup::dev_pm_clear_wake_line(device);
+    wakeup::i2c_device_init_wakeup(device, false);
+    wakeup::__test_swap_class_hook(saved_hook);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bus/wakeup", smoke_bus_wakeup_wake_line);
+
+/// A USB device is known by its place. It wakes only if it can, and only once
+/// its driver or its file enables it. The next device at its place starts
+/// anew.
+fn smoke_bus_wakeup_usb_device() -> TestResult {
+    let name = wakeup::UsbName::new(250, [12, 1, 23]);
+    if alloc::format!("{name}") != "250-12.1.23"
+        || alloc::format!("{}", wakeup::UsbName::new(250, [12])) != "250-12"
+        || alloc::format!("{}", wakeup::UsbName::new(250, [])) != "usb250"
+    {
+        return TestResult::Fail("the name is not the device's dev_name");
+    }
+    let saved_hook = wakeup::__test_swap_class_hook(None);
+    let r = (|| {
+        let device = wakeup::usb_device_init_wakeup(name, false, true);
+        if wakeup::device_may_wakeup(device) || wakeup::wakeup_store(device, b"enabled").is_ok() {
+            return Err("a device without remote wakeup was enabled");
+        }
+        let device = wakeup::usb_device_init_wakeup(name, true, false);
+        if wakeup::device_may_wakeup(device) || wakeup::wakeup_show(device) != "disabled\n" {
+            return Err("a device may wake the system by default");
+        }
+        if wakeup::wakeup_store(device, b"enabled\n").is_err() || !wakeup::device_may_wakeup(device)
+        {
+            return Err("power/wakeup did not enable the device");
+        }
+        wakeup::pm_wakeup_event(device, 0);
+        if wakeup::wakeup_stats(device).is_none_or(|s| s.event_count != 1) {
+            return Err("the event was not counted");
+        }
+        let device = wakeup::usb_device_init_wakeup(name, true, true);
+        if !wakeup::device_may_wakeup(device)
+            || wakeup::wakeup_stats(device).is_none_or(|s| s.event_count != 0)
+        {
+            return Err("the next device kept the wakeup source of the last");
+        }
+        wakeup::usb_device_remove_wakeup(name);
+        if wakeup::wakeup_show(device) != "\n" {
+            return Err("a removed device can still wake the system");
+        }
+        Ok(())
+    })();
+    wakeup::usb_device_remove_wakeup(name);
+    wakeup::__test_swap_class_hook(saved_hook);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bus/wakeup", smoke_bus_wakeup_usb_device);
+
 /// `pm_wakeup_hard_event` ends the suspend in progress whether or not anyone
 /// saved the event count, until the next one begins. A device without a source
 /// has no events.
@@ -476,3 +588,44 @@ fn smoke_bus_wakeup_hard_event() -> TestResult {
     }
 }
 kernel_test_in!("bus/wakeup", smoke_bus_wakeup_hard_event);
+
+/// `acpi_pm_wakeup_event` wakes the system only while suspend-to-idle handles
+/// ACPI events (`acpi_s2idle_wakeup`), and `pm_system_cancel_wakeup` takes back
+/// one wakeup, not two.
+fn smoke_bus_acpi_wakeup_event_in_s2idle() -> TestResult {
+    use crate::wakeup_count::{
+        pm_system_cancel_wakeup, pm_system_wakeup, pm_wakeup_clear, pm_wakeup_pending,
+    };
+    const NAME: &str = "NARFTEST:01";
+    let armed = wakeup::events_check_enabled();
+    let saved_hook = wakeup::__test_swap_class_hook(None);
+    wakeup::set_events_check_enabled(false);
+    pm_wakeup_clear();
+    let _ = wakeup::acpi_device_init_wakeup(NAME, true);
+    wakeup::acpi_pm_wakeup_event(NAME);
+    let awake = pm_wakeup_pending();
+    wakeup::set_acpi_s2idle_wakeup(true);
+    wakeup::acpi_pm_wakeup_event(NAME);
+    let asleep = pm_wakeup_pending();
+    wakeup::set_acpi_s2idle_wakeup(false);
+    pm_system_wakeup();
+    pm_system_cancel_wakeup();
+    let one_left = pm_wakeup_pending();
+    pm_system_cancel_wakeup();
+    pm_system_cancel_wakeup();
+    let none_left = !pm_wakeup_pending();
+    pm_system_wakeup();
+    let counts_from_zero = pm_wakeup_pending();
+    pm_wakeup_clear();
+    let _ = wakeup::acpi_device_init_wakeup(NAME, false);
+    wakeup::__test_swap_class_hook(saved_hook);
+    wakeup::set_events_check_enabled(armed);
+    if awake || !asleep {
+        return TestResult::Fail("an ACPI wakeup event must be hard only in suspend-to-idle");
+    }
+    if !one_left || !none_left || !counts_from_zero {
+        return TestResult::Fail("a cancel must take back exactly one wakeup");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/wakeup", smoke_bus_acpi_wakeup_event_in_s2idle);

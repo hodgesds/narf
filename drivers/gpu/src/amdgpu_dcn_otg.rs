@@ -485,6 +485,10 @@ impl<I: Io> Engine<I> {
             0xf << self.segment_shift(),
             (self.instance as u32) << self.segment_shift(),
         )?;
+        self.run()
+    }
+    /// Start the vertical timing generator and the master.
+    fn run(&mut self) -> Result<(), Error> {
         // linux-lit: 31=VTG0_CONTROL__VTG0_ENABLE__SHIFT
         self.update(self.otg_vtg(), 1 << 31, 1 << 31)?;
         let disable_point = if self.profile.is_dcn30() || self.profile == Profile::Dcn21 {
@@ -628,6 +632,11 @@ impl Otg {
     }
     pub fn enable(&mut self) -> Result<(), Error> {
         self.0.enable()
+    }
+    /// [`Self::enable`] for a timing and its sources that the caller wrote back
+    /// register by register.
+    pub(crate) fn enable_kept(&mut self) -> Result<(), Error> {
+        self.0.run()
     }
     pub async fn disable(&mut self) -> Result<(), Error> {
         self.0.disable().await

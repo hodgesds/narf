@@ -45,8 +45,10 @@ fn notify(path: &str, value: u64) {
         cpu.revision
     };
     let path = alloc::string::String::from(path);
-    // On its own stack: `_CST` is AML, which sleeps.
-    narf_scheduler::spawn_stackful(async move {
+    // `_CST` is AML, which sleeps. The charger changes the table on many
+    // laptops, also while the system is suspended to idle: the suspend path
+    // reads it then, before the CPU goes back to sleep.
+    crate::acpi_work::acpi_os_execute(move || {
         let states = read_states(&path).unwrap_or_default();
         let processors = PROCESSORS.lock();
         if let Some(cpu) = processors

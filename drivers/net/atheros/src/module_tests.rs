@@ -29,6 +29,7 @@ const MDIO_EXTN: u64 = 0x1448;
 const MAC_CTRL: u64 = 0x1480;
 const STA_ADDR: u64 = 0x1488;
 const MTU: u64 = 0x149c;
+const WOL_CTRL: u64 = 0x14a0;
 const LOAD_PTR: u64 = 0x1534;
 const RX_BASE_HI: u64 = 0x1540;
 const TX_BASE_HI: u64 = 0x1544;
@@ -538,6 +539,102 @@ fn module_datapath_matches_atl1c() {
         assert_eq!((mac >> 20) & 3, 1, "10/100 speed mode");
         assert_eq!(mac & 0x23, 0x23, "TX/RX on, full duplex");
         assert_eq!(m.reg(BAR, RXQ_CTRL), LINUX_RXQ_RUNNING);
+    }
+
+    // A system sleep with no wake-up source: MAC reset, PHY without power.
+    // The registers are gone afterwards and get the same program again.
+    assert_eq!(hw::wol(), (0x21, 0), "atl1c_get_wol");
+    assert_eq!(hw::MODEL.lock().unwrap().wakeup, Some(false));
+    assert_eq!(hw::suspend(), 0);
+    assert_eq!(hw::transmit(1, &frame(64, 1)), -100);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.reg(BAR, IMR), 0);
+        assert_eq!(m.reg(BAR, MAC_CTRL) & 3, 0, "MAC left running");
+        let gphy = m.reg(BAR, GPHY_CTRL);
+        assert_eq!(gphy & 0x4081, 0x4080, "PHY not powered down");
+        assert_eq!(m.reg(BAR, WOL_CTRL), 0);
+        assert!(!m.carrier && !m.intx_released);
+        for reg in [
+            STA_ADDR,
+            STA_ADDR + 4,
+            TPD0_LO,
+            RFD0_LO,
+            RRD0_LO,
+            DMA_CTRL,
+            RXQ_CTRL,
+            TXQ_CTRL,
+            RFD_PROD,
+        ] {
+            m.regs.insert((BAR, reg), 0);
+        }
+    }
+    // The line may belong to another function that did not sleep yet.
+    assert_eq!(hw::intx(1), 0);
+    assert_eq!(hw::resume(), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(base(&m, TX_BASE_HI, TPD0_LO), rings);
+        assert_eq!(m.reg(BAR, STA_ADDR), 0x2233_4455);
+        assert_eq!(m.reg(BAR, DMA_CTRL), LINUX_DMA_CTRL);
+        assert_eq!(m.reg(BAR, TXQ_CTRL), LINUX_TXQ_RUNNING);
+        assert_eq!(m.reg(BAR, RXQ_CTRL), LINUX_RXQ_RUNNING);
+        assert_eq!(m.reg(BAR, IMR), LINUX_INTR_MASK);
+        assert_eq!(m.reg(BAR, GPHY_CTRL) & 0x4081, 1);
+    }
+    hw::MODEL.lock().unwrap().rx.clear();
+    let woken = frame(80, 7);
+    inject(&woken, 0);
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::transmit(1, &woken), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert!(m.carrier);
+        assert_eq!(m.rx.last(), Some(&woken));
+        assert_eq!(m.sent.last(), Some(&woken));
+    }
+
+    // atl1c_set_wol, then a sleep with the magic packet and the link change
+    // armed: the PHY takes the slowest mode of the partner, the receiver
+    // stays on.
+    assert_eq!(hw::set_wol(0x02), -95);
+    assert_eq!(hw::set_wol(0x21), 0);
+    assert_eq!(hw::wol(), (0x21, 0x21));
+    assert_eq!(hw::MODEL.lock().unwrap().wakeup, Some(true));
+    {
+        let mut d = DEV.lock().unwrap();
+        // The partner has every 10 and 100 Mb/s mode; 10 full is the slowest.
+        d.phy[5] = 0x01e0;
+        d.phy[0x11] = 0x2800;
+        d.phy_writes.clear();
+    }
+    assert_eq!(hw::suspend(), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        let d = DEV.lock().unwrap();
+        let writes = [(0x04, 0x0c40), (0x09, 0), (0x00, 0x9200), (0x12, 0x0400)];
+        assert_eq!(d.phy_writes, writes);
+        let mac = m.reg(BAR, MAC_CTRL);
+        assert_eq!(
+            mac & 0x0430_0023,
+            0x0410_0022,
+            "receive, broadcast, 10 full"
+        );
+        assert_eq!(m.reg(BAR, WOL_CTRL), 0x3c);
+        assert_eq!(m.reg(BAR, GPHY_CTRL) & 0x4081, 1, "PHY without power");
+        assert_eq!(m.reg(BAR, IMR), 0);
+    }
+    DEV.lock().unwrap().phy_writes.clear();
+    assert_eq!(hw::resume(), 0);
+    assert_eq!(hw::poll(1), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.reg(BAR, WOL_CTRL), 0);
+        assert!(m.carrier);
+        assert_eq!((m.speed, m.duplex), (10, 2));
+        let d = DEV.lock().unwrap();
+        assert!(d.phy_writes.contains(&(0x04, 0x0de0)), "slow mode kept");
+        assert!(d.phy_writes.contains(&(0x09, 0x0300)));
     }
 
     // Unload: interrupts off, MAC reset, address restored, PHY powered

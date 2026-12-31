@@ -1229,11 +1229,13 @@ fn smoke_ixgbe_wol_board_cap() -> TestResult {
     if WolBoardCap::default().allows() {
         return TestResult::Fail("default board record must permit nothing");
     }
-    // Generation split: X540/X550/X550EM_x are X540-or-newer;
+    // Generation split: X540, X550, X550EM and E610 are X540-or-newer;
     // 82599EB is not, and unknown parts are neither.
     if !is_x540_or_newer(super::IXGBE_DEV_X540)
         || !is_x540_or_newer(super::IXGBE_DEV_X550)
         || !is_x540_or_newer(super::IXGBE_DEV_X550EM_X)
+        || !is_x540_or_newer(super::IXGBE_DEV_X550EM_A_1G_T)
+        || !is_x540_or_newer(super::IXGBE_DEV_E610_SFP)
         || is_x540_or_newer(super::IXGBE_DEV_82599EB)
         || is_x540_or_newer(0xFFFF)
     {
@@ -1385,7 +1387,7 @@ kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_wol_ipav);
 // ── PM fixtures (commit 5) ───────────────────────────────────────
 
 fn smoke_ixgbe_pm_plans() -> TestResult {
-    use super::pm::{detach_plan, resume_rebuild_plan, suspend_plan};
+    use super::pm::{detach_plan, resume_rebuild_plan, set_wake};
     use super::queues::{rx_queue_regs, tx_queue_regs, QueueConfig, RegBank};
     use super::wol::WolConfig;
     use super::{RXDCTL_ENABLE, TXDCTL_ENABLE};
@@ -1402,18 +1404,21 @@ fn smoke_ixgbe_pm_plans() -> TestResult {
     bank.set_bits(rx.rxdctl, RXDCTL_ENABLE);
     bank.set_bits(0x03000, 1);
     bank.set_bits(0x00018, 1 << 28);
-    suspend_plan(&mut bank, None);
+    detach_plan(&mut bank);
     if bank.read32(0x00888) != 0xFFFF_FFFF {
-        return TestResult::Fail("suspend did not mask interrupts");
+        return TestResult::Fail("detach did not mask interrupts");
     }
     if bank.read32(0x03000) & 1 != 0 {
-        return TestResult::Fail("suspend did not clear RXEN");
+        return TestResult::Fail("detach did not clear RXEN");
     }
     if bank.read32(tx.txdctl) & TXDCTL_ENABLE != 0 || bank.read32(rx.rxdctl) & RXDCTL_ENABLE != 0 {
-        return TestResult::Fail("suspend did not disable queues");
+        return TestResult::Fail("detach did not disable queues");
     }
     if bank.read32(0x05808) != 0 {
-        return TestResult::Fail("suspend without WoL left filters armed");
+        return TestResult::Fail("detach left filters armed");
+    }
+    if bank.read32(0x00018) & (1 << 28) != 0 {
+        return TestResult::Fail("detach did not clear DRV_LOAD");
     }
     if resume_rebuild_plan(
         &mut bank,
@@ -1433,14 +1438,17 @@ fn smoke_ixgbe_pm_plans() -> TestResult {
     {
         return TestResult::Fail("resume did not re-enable datapath");
     }
-    // Suspend with WoL, then detach extras.
-    suspend_plan(&mut bank, Some(WolConfig::magic_only()));
+    set_wake(&mut bank, Some(WolConfig::magic_only()));
     if bank.read32(0x05808) != 0x2 || bank.read32(0x05800) & (1 << 1) == 0 {
         return TestResult::Fail("suspend with WoL did not arm");
     }
-    detach_plan(&mut bank);
-    if bank.read32(0x00018) & (1 << 28) != 0 {
-        return TestResult::Fail("detach did not clear DRV_LOAD");
+    // BAM, DPF, PMCF and MPE.
+    if bank.read32(0) & 0x4 == 0 || bank.read32(super::REG_FCTRL) != 0x3500 {
+        return TestResult::Fail("suspend with WoL: no GIO_DIS, or a wrong filter");
+    }
+    set_wake(&mut bank, None);
+    if bank.read32(0x05808) != 0 || bank.read32(0x05800) & (1 << 1) != 0 {
+        return TestResult::Fail("suspend without WoL left filters armed");
     }
     TestResult::Pass
 }
@@ -3089,6 +3097,76 @@ fn smoke_ixgbe_eee_configure_e610() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_eee_configure_e610);
+
+/// `ixgbe_enter_lplu_e610` and `ixgbe_set_phy_power_e610` around a sleep.
+fn smoke_ixgbe_e610_phy_in_a_sleep() -> TestResult {
+    use super::aci::{self, ACI_LINK_UP, ACI_MEDIA_AVAILABLE};
+    use super::e610::{set_phy_power, suspend_phy};
+    const T_10G: u64 = 1 << 12;
+    const T_1G: u64 = 1 << 2;
+    const SR_10G: u64 = 1 << 14;
+    // The firmware's answers: caps of the PHY, its types, the link.
+    let firmware = |caps: u8, types: u64, link: u8, link_type: u64, eee: u32| {
+        let bank = FwFakeBank::new(FwMode::Normal);
+        bank.poke(aci::REG_PF_HICR, aci::PF_HICR_EN);
+        let state = bank.state_mut();
+        state.aci_caps_list = eee_caps_list_bytes(&[(aci::ACI_CAPS_EEE, eee)]);
+        state.aci_caps_count = 1;
+        state.aci_phy_caps = eee_phy_caps_bytes();
+        state.aci_phy_caps[..8].copy_from_slice(&types.to_le_bytes());
+        state.aci_phy_caps[8..16].fill(0);
+        state.aci_phy_caps[16] = caps;
+        state.aci_link_status = alloc::vec![0u8; aci::LINK_STATUS_DATA_LEN];
+        state.aci_link_status[2] = link;
+        state.aci_link_status[16..24].copy_from_slice(&link_type.to_le_bytes());
+        bank
+    };
+    let configs = |bank: &FwFakeBank| {
+        let seen = bank.state().aci_opcodes_seen.iter();
+        seen.filter(|op| **op == aci::ACI_OPC_SET_PHY_CFG).count()
+    };
+    let up = ACI_LINK_UP | ACI_MEDIA_AVAILABLE;
+    // A port that wakes negotiates at low power, and its PHY stays on.
+    let mut bank = firmware(0x09, T_10G, up, T_10G, 1);
+    let done = suspend_phy(&mut bank, 0, true);
+    let sent = &bank.state().last_aci_rd_buf;
+    if done.is_err() || configs(&bank) != 1 || sent[16..18] != [0x09, 0x03] {
+        return TestResult::Fail("E610 LPLU configuration wrong");
+    }
+    // One that does not wake turns its copper PHY off, with the link or, when
+    // that is down, by what the PHY can do.
+    for (link, link_type) in [(up, T_10G), (ACI_MEDIA_AVAILABLE, 0)] {
+        let mut bank = firmware(0x09, T_10G | T_1G, link, link_type, 1);
+        let done = suspend_phy(&mut bank, 0, false);
+        let state = bank.state();
+        if done.is_err()
+            || configs(&bank) != 2
+            || state.last_aci_rd_len != 26
+            || state.last_aci_rd_buf[16] != 0x2D
+            || state.last_aci_rd_buf[18..20] != 0x1804u16.to_le_bytes()
+        {
+            return TestResult::Fail("E610 copper PHY not turned off");
+        }
+    }
+    let mut bank = firmware(0x09, SR_10G, up, SR_10G, 1);
+    if suspend_phy(&mut bank, 0, false).is_err() || configs(&bank) != 1 {
+        return TestResult::Fail("E610 fiber port configured as copper");
+    }
+    // Power up, for a firmware without EEE; nothing to do when it is on.
+    let mut bank = firmware(0x0D, T_10G, up, T_10G, 0);
+    if set_phy_power(&mut bank, 0, true).is_err()
+        || bank.state().last_aci_rd_len != 24
+        || bank.state().last_aci_rd_buf[16] != 0x29
+    {
+        return TestResult::Fail("E610 PHY not turned on");
+    }
+    let mut bank = firmware(0x09, T_10G, up, T_10G, 0);
+    if set_phy_power(&mut bank, 0, true).is_err() || configs(&bank) != 0 {
+        return TestResult::Fail("E610 PHY that is on configured again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_e610_phy_in_a_sleep);
 
 fn smoke_ixgbe_eee_status_e610() -> TestResult {
     use super::eee::{
@@ -5945,6 +6023,7 @@ impl SriovFixture {
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
             atr_sample_rate: core::sync::atomic::AtomicU32::new(super::fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
+            wol: IrqSafeSpinLock::new(super::wol::WolConfig::default()),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
             quiesced: IrqSafeSpinLock::new(false),
@@ -6016,6 +6095,7 @@ fn smoke_ixgbe_phc_clock() -> TestResult {
     }
     let control = super::IxgbeMtuControl {
         controller: device.clone(),
+        wake: None,
     };
     if control.clock_index() != -1 || control.timestamp_info() != (0x47, 3, 3) {
         return TestResult::Fail("ixgbe ts_info/clock_index wrong before registration");
@@ -6876,6 +6956,7 @@ impl TxTimeoutFixture {
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
             atr_sample_rate: core::sync::atomic::AtomicU32::new(super::fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
+            wol: IrqSafeSpinLock::new(super::wol::WolConfig::default()),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
             quiesced: IrqSafeSpinLock::new(false),
@@ -7197,6 +7278,190 @@ fn smoke_ixgbe_recover_restores_vlan_strip() -> TestResult {
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_recover_restores_vlan_strip);
 
+/// A sleep in D3 returns the registers to their defaults: `resume` brings back
+/// the station address, the MTU, the ring bases and VLAN stripping, which
+/// nothing but the driver knows.
+fn smoke_ixgbe_resume_from_d3() -> TestResult {
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    // Manageability uses the port: the suspend asks no EEPROM, which would not
+    // answer here.
+    // SAFETY: fixture-owned fake MMIO.
+    unsafe {
+        device
+            .mmio
+            .write32(super::link::REG_FWSM, super::link::FWSM_FW_MODE_PT);
+    }
+    let rxq = super::queues::rx_queue_regs(0).expect("queue 0 registers resolve");
+    let program = mtu::mtu_transition(9000).expect("MTU 9000 is in range");
+    *device.mtu.lock() = 9000;
+    if device.set_vlan_strip(0, true).is_err() || device.suspend(None).is_err() {
+        return TestResult::Fail("ixgbe suspend failed on the fake device");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    unsafe {
+        for reg in [super::REG_RAL0, super::REG_RAH0, rxq.rdbal, rxq.rxdctl] {
+            device.mmio.write32(reg, 0);
+        }
+        device.mmio.write32(super::vmdq::REG_MAXFRS, 1518 << 16);
+    }
+    if device.resume().is_err() || *device.quiesced.lock() {
+        return TestResult::Fail("ixgbe resume failed on the fake device");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    let (ral, rdbal, rxdctl, maxfrs) = unsafe {
+        (
+            device.mmio.read32(super::REG_RAL0),
+            device.mmio.read32(rxq.rdbal),
+            device.mmio.read32(rxq.rxdctl),
+            device.mmio.read32(super::vmdq::REG_MAXFRS),
+        )
+    };
+    if ral.to_le_bytes() != device.mac[..4] {
+        return TestResult::Fail("ixgbe resume dropped the station address");
+    }
+    if rdbal != device.rx_queues[0].rx_ring.dma_addr().raw() as u32 {
+        return TestResult::Fail("ixgbe resume left the RX ring unprogrammed");
+    }
+    if rxdctl & super::vlan::RXDCTL_VME == 0 || maxfrs != program.maxfrs {
+        return TestResult::Fail("ixgbe resume dropped VLAN stripping or the MTU");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_resume_from_d3);
+
+/// The VFs stop for a sleep. The resume programs VT mode again and has each
+/// VF start with RESET, which gives it the address the PF set.
+fn smoke_ixgbe_vfs_come_back_after_a_sleep() -> TestResult {
+    use super::vmdq;
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    // SAFETY: fixture-owned fake MMIO.
+    let read = |at: u64| unsafe { device.mmio.read32(at) };
+    // SAFETY: fixture-owned fake MMIO.
+    let write = |at: u64, value: u32| unsafe { device.mmio.write32(at, value) };
+    let start_vf0 = || {
+        write(vmdq::pfmbmem(0), vmdq::VF_RESET);
+        write(vmdq::mbvficr(0), vmdq::MBVFICR_VFREQ_VF1);
+        device.vt_mailbox_pump_step().msgs == 1
+    };
+    if device
+        .sriov_enable_with(2, vmdq::VmdqConfig::standard(), || {
+            Ok(fake_sriov_enabled(2))
+        })
+        .is_err()
+    {
+        return TestResult::Fail("SR-IOV refused on the fixture");
+    }
+    {
+        let mut table = device.vf_table.lock();
+        table.vfs[0].mac = [0x02, 0, 0, 0, 0, 0x22];
+        table.vfs[0].mac_set = true;
+        table.vfs[0].pf_set_mac = true;
+    }
+    if !start_vf0() || read(vmdq::vfre(0)) & 1 == 0 {
+        return TestResult::Fail("VF 0 did not start");
+    }
+    let vt_mode = || (read(vmdq::REG_VT_CTL), read(vmdq::REG_MTQC));
+    let before = vt_mode();
+    // As above: no EEPROM answers.
+    write(super::link::REG_FWSM, super::link::FWSM_FW_MODE_PT);
+    if device.suspend(None).is_err() {
+        return TestResult::Fail("suspend with VFs");
+    }
+    if read(vmdq::vfre(0)) & 1 != 0
+        || read(vmdq::vfte(0)) & 1 != 0
+        || read(vmdq::pfmbmem(0)) != vmdq::PF_CONTROL_MSG
+    {
+        return TestResult::Fail("the VFs must hear of the sleep and stop");
+    }
+    for at in [
+        vmdq::REG_VT_CTL,
+        vmdq::REG_MTQC,
+        vmdq::vmolr(0),
+        vmdq::vmolr(1),
+        vmdq::pfmbmem(0),
+        super::REG_CTRL_EXT,
+    ] {
+        write(at, 0);
+    }
+    if device.resume().is_err() {
+        return TestResult::Fail("resume with VFs");
+    }
+    if before == (0, 0)
+        || vt_mode() != before
+        || read(vmdq::vmolr(0)) & vmdq::VMOLR_AUPE == 0
+        || read(vmdq::vmolr(1)) & vmdq::VMOLR_AUPE == 0
+    {
+        return TestResult::Fail("VT mode or the VFs' pools not programmed again");
+    }
+    if read(super::REG_CTRL_EXT) & super::CTRL_EXT_PFRSTD == 0
+        || read(vmdq::pfmbmem(0)) != vmdq::PF_CONTROL_MSG
+        || device.vf_table.lock().vfs[0].clear_to_send
+    {
+        return TestResult::Fail("the VFs must hear that the reset is over");
+    }
+    if !start_vf0()
+        || read(vmdq::vfre(0)) & 1 == 0
+        || read(vmdq::pfmbmem(0)) != vmdq::VF_RESET | vmdq::VT_MSGTYPE_ACK
+        || read(vmdq::pfmbmem(0) + 8) != 0x2200
+    {
+        return TestResult::Fail("VF 0 did not start again with its address");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_vfs_come_back_after_a_sleep);
+
+/// What ethtool sets is what a system sleep arms, on a board that can wake.
+fn smoke_ixgbe_sleep_arms_what_ethtool_set() -> TestResult {
+    use super::wol::{REG_WUC, REG_WUFC, SUBDEV_82599_SFP};
+    use crate::wake::{WAKE_MAGIC, WAKE_MCAST, WAKE_PHY, WAKE_UCAST};
+    use narf_power::device_pm::DevicePmOps;
+    let mut fixture = TxTimeoutFixture::new();
+    fixture.device.did = super::IXGBE_DEV_82599EB;
+    fixture.device.subsystem_id = 0;
+    if fixture.device.set_wol(WAKE_MAGIC) != Err(95) || fixture.device.set_wol(0) != Ok(false) {
+        return TestResult::Fail("a board without Wake-on-LAN took a filter");
+    }
+    fixture.device.subsystem_id = SUBDEV_82599_SFP;
+    let device = &fixture.device;
+    if device.set_wol(WAKE_PHY) != Err(95) {
+        return TestResult::Fail("ixgbe took a wake by link change");
+    }
+    let modes = WAKE_MAGIC | WAKE_UCAST | WAKE_MCAST;
+    if device.set_wol(modes) != Ok(true) || device.wol.lock().wolopts() != modes {
+        return TestResult::Fail("ixgbe did not keep the filters");
+    }
+    if DevicePmOps::suspend(device).is_err() {
+        return TestResult::Fail("ixgbe suspend failed on the fake device");
+    }
+    // SAFETY: fixture-owned fake MMIO.
+    let read = |reg| unsafe { device.mmio.read32(reg) };
+    // `ixgbe_down` reset the MAC, so the link has to be set up again, and the
+    // DMA engine does not run.
+    if !device.relink.load(core::sync::atomic::Ordering::Relaxed)
+        || read(super::link::REG_DMATXCTL) & super::link::DMATXCTL_TE != 0
+        || read(super::REG_FCTRL) != 0x3500
+    {
+        return TestResult::Fail("the sleep did not reset the MAC");
+    }
+    // WUFC: MAG, EX and MC; WUC: PME_EN.
+    if (read(REG_WUFC), read(REG_WUC) & 2) != (0xE, 2) {
+        return TestResult::Fail("the sleep did not arm the filters of ethtool");
+    }
+    if DevicePmOps::resume(device).is_err() || read(REG_WUFC) != 0 {
+        return TestResult::Fail("ixgbe did not come back from the sleep");
+    }
+    if device.set_wol(0) != Ok(false) || DevicePmOps::suspend(device).is_err() {
+        return TestResult::Fail("ixgbe did not turn Wake-on-LAN off");
+    }
+    if (read(REG_WUFC), read(REG_WUC) & 2) != (0, 0) {
+        return TestResult::Fail("the sleep armed a filter that is off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_sleep_arms_what_ethtool_set);
+
 /// Recovery after CTRL.RST must restore MAXFRS for the stored MTU,
 /// as `resume` does: the reset returns MFS to its 1518-byte default,
 /// so a jumbo-MTU interface would drop every jumbo frame after a
@@ -7515,6 +7780,7 @@ impl AtrFixture {
             fdir_state: IrqSafeSpinLock::new(super::fdir::FdirState::default()),
             atr_sample_rate: core::sync::atomic::AtomicU32::new(super::fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
+            wol: IrqSafeSpinLock::new(super::wol::WolConfig::default()),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
             quiesced: IrqSafeSpinLock::new(false),

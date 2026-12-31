@@ -24,10 +24,15 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iommu_pci::events::{EventQueue, Fault};
 use crate::iommu_pci::requests::{probe_area, RequestQueue, POOL_LEN, STATUS_IOERR, STATUS_OK};
+use crate::pci::{
+    VirtioRegion, CC_DEVICE_FEATURE, CC_DEVICE_STATUS, CC_MSIX_CONFIG, CC_QUEUE_DESC,
+    CC_QUEUE_ENABLE, CC_QUEUE_MSIX_VECTOR, CC_QUEUE_SIZE,
+};
 use crate::queue::{
     settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
 };
 use crate::rng_pci::EntropyQueue;
+use crate::sleep::{park, unpark, QueueSlot, Users};
 
 const CAPACITY: u16 = 8;
 
@@ -436,6 +441,187 @@ kernel_test_in!(
     "drivers/virtio/rng-pci",
     smoke_virtio_rng_request_outlives_its_reader
 );
+
+/// Registers in memory that take what is written. Each half of the features
+/// reads as 1, which is `VIRTIO_F_VERSION_1` in the high one.
+fn make_registers() -> Option<(DmaBuffer, VirtioRegion)> {
+    let page = alloc_coherent(4096, DomainId::HOST).ok()?;
+    let virt = page.cpu_ptr::<u8>() as u64;
+    let region = VirtioRegion {
+        region: narf_bus::MmioRegion {
+            phys: page.phys_addr(),
+            virt,
+            len: 4096,
+            kind: narf_bus::BarKind::Mmio32 {
+                prefetchable: false,
+            },
+        },
+        virt,
+        offset: 0,
+        length: 4096,
+    };
+    // SAFETY: registers inside the page, which nobody else uses.
+    unsafe {
+        region.write32(CC_DEVICE_FEATURE, 1);
+        region.write16(CC_QUEUE_SIZE, CAPACITY);
+        region.write16(CC_QUEUE_MSIX_VECTOR, 3);
+        region.write16(CC_MSIX_CONFIG, 2);
+        region.write8(CC_DEVICE_STATUS, 0xf);
+    }
+    Some((page, region))
+}
+
+/// `virtio_device_freeze` and `virtio_device_restore`: the device is reset and
+/// the driver has no queue, then the device gets the same queue, empty, with the
+/// same vectors.
+fn smoke_virtio_sleep_parks_the_queues() -> TestResult {
+    let (Some((ring, mut queue)), Some((_page, common))) = (make_queue(), make_registers()) else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    if queue.add_buffer(&[desc(), desc()]).is_none() {
+        return TestResult::Fail("add_buffer failed");
+    }
+    let slot = QueueSlot::new(Some(queue));
+    let missing = QueueSlot::new(None);
+    let slots = [(0, &slot), (1, &missing)];
+    // SAFETY: registers in memory of this test.
+    let Ok(parked) = (unsafe { park(&common, &slots) }) else {
+        return TestResult::Fail("park failed");
+    };
+    // SAFETY: as above.
+    if unsafe { common.read8(CC_DEVICE_STATUS) } != 0 || slot.lock().is_some() {
+        return TestResult::Fail("the device still has its queue");
+    }
+    // SAFETY: as above; the reset of a device clears these.
+    unsafe {
+        common.write16(CC_QUEUE_MSIX_VECTOR, 0xffff);
+        common.write16(CC_MSIX_CONFIG, 0xffff);
+        common.write16(CC_QUEUE_ENABLE, 0);
+    }
+    // SAFETY: as above; `ring` holds the queue.
+    if unsafe { unpark(&common, 1 << crate::VIRTIO_F_VERSION_1, parked, &slots) }.is_err() {
+        return TestResult::Fail("unpark failed");
+    }
+    // SAFETY: as above.
+    let programmed = unsafe {
+        common.read8(CC_DEVICE_STATUS) == 0xf
+            && common.read16(CC_MSIX_CONFIG) == 2
+            && common.read16(CC_QUEUE_MSIX_VECTOR) == 3
+            && common.read16(CC_QUEUE_ENABLE) == 1
+            && common.read32(CC_QUEUE_DESC) == ring.dma_addr().raw() as u32
+    };
+    if !programmed {
+        return TestResult::Fail("the device is not as it was");
+    }
+    if missing.lock().is_some() {
+        return TestResult::Fail("a queue from nowhere");
+    }
+    // Room for as many descriptors as in a new queue.
+    let mut slot = slot.lock();
+    let Some(queue) = slot.as_mut() else {
+        return TestResult::Fail("the driver has no queue");
+    };
+    if queue.add_buffer(&[desc(); CAPACITY as usize]).is_none() {
+        return TestResult::Fail("the queue still holds the old request");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/virtio/sleep", smoke_virtio_sleep_parks_the_queues);
+
+/// A device that comes back without a feature that it had is not used again.
+fn smoke_virtio_sleep_refuses_lost_features() -> TestResult {
+    let (Some((_ring, queue)), Some((_page, common))) = (make_queue(), make_registers()) else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let slot = QueueSlot::new(Some(queue));
+    let slots = [(0, &slot)];
+    let features = (1 << crate::VIRTIO_F_VERSION_1) | (1 << 5);
+    // SAFETY: registers in memory of this test.
+    let refused = unsafe {
+        park(&common, &slots).is_ok_and(|parked| unpark(&common, features, parked, &slots).is_err())
+    };
+    if !refused || slot.lock().is_some() {
+        return TestResult::Fail("a device without its features is in use");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/sleep",
+    smoke_virtio_sleep_refuses_lost_features
+);
+
+/// A sleep waits for the requests in progress, and lets none begin.
+fn smoke_virtio_sleep_waits_for_users() -> TestResult {
+    let users = Users::new();
+    let Some(user) = users.enter() else {
+        return TestResult::Fail("a request was refused");
+    };
+    if users.close(2) {
+        return TestResult::Fail("closed with a request in progress");
+    }
+    if users.enter().is_none() {
+        return TestResult::Fail("still closed after a failed sleep");
+    }
+    drop(user);
+    if !users.close(2) || users.enter().is_some() {
+        return TestResult::Fail("a request began in the sleep");
+    }
+    if users.enter_by(narf_time::Deadline::after_ms(2)).is_some() {
+        return TestResult::Fail("a request did not wait for the sleep to end");
+    }
+    users.open();
+    if users.enter_by(narf_time::Deadline::after_ms(2)).is_none() {
+        return TestResult::Fail("still closed after the sleep");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/virtio/sleep", smoke_virtio_sleep_waits_for_users);
+
+/// QEMU's devices answer again after a sleep.
+fn smoke_virtio_sleep_live_devices() -> TestResult {
+    let mut seen = false;
+    if crate::rng_pci::is_probed() {
+        seen = true;
+        let slept =
+            crate::rng_pci::with_controller(|rng| rng.freeze().is_ok() && rng.restore().is_ok());
+        let mut bytes = [0u8; 16];
+        let answered = narf_scheduler::responsive_spin_until(
+            || {
+                crate::rng_pci::with_controller(|rng| rng.data_ready())
+                    .is_some_and(|ready| matches!(ready, Ok(true)))
+            },
+            narf_time::Deadline::after_ms(1_000),
+        );
+        if slept != Some(true) || !answered {
+            return TestResult::Fail("virtio-rng after a sleep");
+        }
+        let read = crate::rng_pci::with_controller(|rng| rng.read_bytes(&mut bytes));
+        if !matches!(read, Some(Ok(n)) if n > 0) {
+            return TestResult::Fail("virtio-rng gave no bytes after a sleep");
+        }
+    }
+    if crate::blk_pci::is_probed() {
+        seen = true;
+        let ok = crate::blk_pci::with_controller(|blk| {
+            let mut before = [0u8; 512];
+            let mut after = [0u8; 512];
+            blk.read_sector(0, &mut before).is_ok()
+                && blk.freeze().is_ok()
+                && blk.restore().is_ok()
+                && blk.read_sector(0, &mut after).is_ok()
+                && before == after
+        });
+        if ok != Some(true) {
+            return TestResult::Fail("virtio-blk after a sleep");
+        }
+    }
+    if seen {
+        TestResult::Pass
+    } else {
+        TestResult::Skip("no virtio device")
+    }
+}
+kernel_test_in!("drivers/virtio/sleep", smoke_virtio_sleep_live_devices);
 
 /// A request that timed out is still the device's: its descriptors and its
 /// buffer may not be reused before the device returns the chain, and the late

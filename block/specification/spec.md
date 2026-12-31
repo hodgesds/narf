@@ -690,6 +690,12 @@ so this crate needs no module-specific code: the disk-write policy guard,
   (#841).
 - Module errnos map to `BlockIoError`: `-ENODEV` → `DeviceRemoved`,
   `-EROFS` → `ReadOnly`, anything else → `DriverError`.
+- Over a system sleep the disks of a device whose driver registered a PM
+  callback hold new requests back (`held_back()`), from before the driver
+  suspends until after it resumed, and the suspend waits up to 30 s for a
+  running one. A request from the task that runs the suspend fails at once, and
+  one whose caller cannot leave its CPU after 2 s. Hibernation holds nothing,
+  because its image may go to the disk.
 - Unload unregisters the disk (`unregister_block_device`) before module
   text is unmapped, and so does retirement of the device's PCI or USB
   context (unplug); a holder of the old `Arc` then sees `DeviceRemoved`.

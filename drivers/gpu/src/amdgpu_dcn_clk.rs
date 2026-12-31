@@ -46,8 +46,16 @@ const MSG_SET_MIN_DEEP_SLEEP_DCFCLK: u32 = 0x08; // linux: n/a (DCN 3.1.4 path)
 const MSG_SET_DRAM_ADDR_HIGH: u32 = 0x0e; // linux: n/a (DCN 3.1.4 path)
 const MSG_SET_DRAM_ADDR_LOW: u32 = 0x0f; // linux: n/a (DCN 3.1.4 path)
 const MSG_TRANSFER_TABLE_SMU2DRAM: u32 = 0x10; // linux: n/a (DCN 3.1.4 path)
+const MSG_TRANSFER_TABLE_DRAM2SMU: u32 = 0x11; // linux: n/a (DCN 3.1.4 path)
 const MSG_SET_IDLE_OPTIMIZATIONS: u32 = 0x12; // linux: n/a (DCN 3.1.4 path)
+const MSG_ALLOW_ZSTATES: u32 = 0x15; // linux: n/a (DCN 3.1.4 path)
 const MSG_SET_DTBCLK: u32 = 0x17; // linux: n/a (DCN 3.1.4 path)
+
+/// `DCN_ZSTATE_SUPPORT_ALLOW`: Z8, Z9 and Z10.
+const ZSTATES_ALL: u32 = 1 << 8 | 1 << 9 | 1 << 10; // linux: n/a (DCN 3.1.4 path)
+/// `display_idle_optimization_u` with no display lit: `df_request_disabled`,
+/// `phy_ref_clk_off` and `s0i2_rdy`.
+const IDLE_NO_DISPLAY: u32 = 7; // linux: n/a (DCN 3.1.4 path)
 
 // DCN 3.1.5. Linux addresses C2PMSG_37/38 through a hard-coded MP1 base of
 // 0x16000 (`MP0_BASE` segment 0 in dcn315_smu.c, `_BASE_IDX 0` in
@@ -77,7 +85,13 @@ const MIN_DISPCLK_KHZ: u32 = 100_000; // linux: n/a (DCN 3.1.4/3.1.5 debug_defau
 const STATUS_BUSY: u32 = 0x00; // linux: n/a (DCN 3.1.4 path)
 const STATUS_OK: u32 = 0x01; // linux: n/a (DCN 3.1.4 path)
 
+const TABLE_WATERMARKS: u32 = 1; // linux: n/a (DCN 3.1.4 path)
 const TABLE_DPMCLOCKS: u32 = 4; // linux: n/a (DCN 3.1.4 path)
+/// `struct dcn314_watermarks`: four rows of three words for SOCCLK, four for
+/// DCFCLK, and seven words that PMFW uses itself.
+const WATERMARK_WORDS: usize = 31; // linux: n/a (DCN 3.1.4 path)
+/// `NUM_WM_RANGES`, and as many watermark sets in the arbiter.
+const WATERMARK_ROWS: usize = 4; // linux: n/a (DCN 3.1.4 path)
 /// Rembrandt `DpmClocks_t` and Phoenix `DpmClocks314_t` have the same ABI:
 /// six 8-entry clock arrays, voltages, four DF p-states,
 /// the enabled-level counts and the GFX clock range.
@@ -373,6 +387,8 @@ struct Engine<I: Io> {
     dprefclk_khz: u32,
     /// `new_clocks->p_state_change_support` for the next request.
     pstate_supported: bool,
+    /// Which watermark set PMFW takes at which DCFCLK. DCN 3.1.4 only.
+    watermarks: Option<[u32; WATERMARK_WORDS]>,
 }
 impl<I: Io> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> T) -> Result<T, Error> {
@@ -476,10 +492,39 @@ impl<I: Io> Engine<I> {
             }
             words
         })?;
-        match self.mailbox {
+        let levels = match self.mailbox {
             Mailbox::Dcn314 => parse(&words),
             Mailbox::Dcn315 => parse_315(&words),
+        }?;
+        if self.watermarks.is_some() {
+            self.watermarks = Some(watermark_ranges(&words, &levels));
         }
+        Ok(levels)
+    }
+    /// `dcn314_notify_wm_ranges`: tell PMFW which watermark set belongs to
+    /// which DCFCLK. A PMFW that refuses the table is no error in Linux either.
+    async fn notify_watermarks(&mut self) -> Result<(), Error> {
+        let Some(ranges) = self.watermarks else {
+            return Ok(());
+        };
+        let address = self.table.address();
+        self.table.publish();
+        self.access(|io| {
+            for (index, word) in ranges.into_iter().enumerate() {
+                io.write_table(index as u64 * 4, word);
+            }
+        })?;
+        for (message, param) in [
+            (MSG_SET_DRAM_ADDR_HIGH, (address >> 32) as u32),
+            (MSG_SET_DRAM_ADDR_LOW, address as u32),
+            (MSG_TRANSFER_TABLE_DRAM2SMU, TABLE_WATERMARKS),
+        ] {
+            match self.send(message, param).await {
+                Ok(_) | Err(Error::Rejected(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
     async fn apply(
         &mut self,
@@ -573,6 +618,49 @@ impl<I: Io> Engine<I> {
         consumers.notify(self.clocks).await?;
         Ok(self.clocks)
     }
+    /// `dcn314_update_clocks` with `safe_to_lower` and no display left. PMFW may
+    /// then power DCN off, which S0i3 needs. The two permissions come first, the
+    /// lower clocks after them, as there.
+    /// What it returns is what DMCUB is told.
+    async fn enter_low_power(&mut self) -> Result<Clocks, Error> {
+        if self.mailbox != Mailbox::Dcn314 {
+            return Err(Error::Unsupported);
+        }
+        self.send(MSG_ALLOW_ZSTATES, ZSTATES_ALL).await?;
+        // A tunnelled stream that has gone may have left DTBCLK on.
+        self.send(MSG_SET_DTBCLK, 0).await?;
+        self.send(MSG_SET_IDLE_OPTIMIZATIONS, IDLE_NO_DISPLAY)
+            .await?;
+        for message in [MSG_SET_HARD_MIN_DCFCLK, MSG_SET_MIN_DEEP_SLEEP_DCFCLK] {
+            // As in `apply`: a BIOS without DCFCLK DPM rejects these.
+            match self.send(message, 0).await {
+                Ok(_) | Err(Error::Rejected(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.send(MSG_SET_DISPCLK, mhz_ceil(MIN_DISPCLK_KHZ))
+            .await?;
+        self.send(MSG_SET_DPPCLK, mhz_ceil(DPPCLK_FLOOR_KHZ))
+            .await?;
+        self.clocks = Clocks::default();
+        Ok(Clocks {
+            dppclk_khz: DPPCLK_FLOOR_KHZ,
+            ..self.clocks
+        })
+    }
+    /// The start of `dcn314_update_clocks` for a display that comes back:
+    /// neither permission holds any more. The clocks count as unknown, so the
+    /// next [`Self::apply`] sets each of them. PMFW then gets the watermark
+    /// table again, as `dcn31_init_hw` sends it on every resume.
+    async fn leave_low_power(&mut self) -> Result<(), Error> {
+        if self.mailbox != Mailbox::Dcn314 {
+            return Err(Error::Unsupported);
+        }
+        self.clocks = Clocks::default();
+        self.send(MSG_ALLOW_ZSTATES, 0).await?;
+        self.send(MSG_SET_IDLE_OPTIMIZATIONS, 0).await?;
+        self.notify_watermarks().await
+    }
 }
 fn parse(words: &[u32; (TABLE_SIZE / 4) as usize]) -> Result<Levels, Error> {
     let array = |start: usize| {
@@ -609,6 +697,62 @@ fn parse(words: &[u32; (TABLE_SIZE / 4) as usize]) -> Result<Levels, Error> {
         return Err(Error::Unsupported);
     }
     checked(levels, LEVELS)
+}
+/// `dcn314_build_watermark_ranges` on the clock table that
+/// `dcn314_clk_mgr_helper_populate_bw_params` makes from PMFW's: a row for each
+/// DCFCLK level, and one at the highest DCFCLK if no level reaches the highest
+/// DF p-state. Each of the first four rows has a watermark set of its own.
+fn watermark_ranges(
+    words: &[u32; (TABLE_SIZE / 4) as usize],
+    levels: &Levels,
+) -> [u32; WATERMARK_WORDS] {
+    // linux-lit: 48=DpmClocks314_t.SocVoltage, 58=DpmClocks314_t.DfPstateTable[0].Voltage
+    let soc_voltage = &words[48..48 + LEVELS];
+    let voltage = |pstate: usize| words[58 + pstate * 4];
+    let pstates = usize::from(levels.df_pstates);
+    let (mut lowest, mut highest) = (0, 0);
+    for pstate in 1..pstates {
+        if levels.fclk[pstate] > levels.fclk[highest] {
+            highest = pstate;
+        }
+    }
+    let mut dcfclk = [0; LEVELS];
+    let mut count = usize::from(levels.dcfclk_levels);
+    dcfclk[..count].copy_from_slice(&levels.dcfclk[..count]);
+    for soc in &soc_voltage[..count] {
+        let mut fclk = levels.fclk[0];
+        for pstate in 1..pstates {
+            if levels.fclk[pstate] < fclk && voltage(pstate) <= *soc {
+                fclk = levels.fclk[pstate];
+                lowest = pstate;
+            }
+        }
+    }
+    if highest != lowest {
+        let last = count.min(LEVELS - 1);
+        dcfclk[last] = ceiling(&levels.dcfclk, LEVELS as u8);
+        count = last + 1;
+    }
+    let rows = count.min(WATERMARK_ROWS);
+    let any = 0xffff << 16;
+    let mut table = [0; WATERMARK_WORDS];
+    // The SOCCLK row is for writeback, which Linux fills in as well.
+    table[..3].copy_from_slice(&[any, any, 0]);
+    for row in 0..rows {
+        let at = (WATERMARK_ROWS + row) * 3;
+        let min = match row {
+            0 => 0,
+            _ => (dcfclk[row - 1] + 1) & 0xffff,
+        };
+        let max = if row + 1 == rows {
+            0xffff
+        } else {
+            dcfclk[row] & 0xffff
+        };
+        // The type byte stays 0, `WM_PSTATE_CHG`.
+        table[at..at + 3].copy_from_slice(&[any, min | max << 16, row as u32]);
+    }
+    table
 }
 /// `DpmClocks_315_t`: DcfClocks, DispClocks, DppClocks, SocClocks, VClocks,
 /// DClocks and SocVoltage at four words each, then four `DfPstateTable_t`
@@ -699,7 +843,8 @@ impl ClockManager {
         // Select the family from the verified DCN identity first, then require
         // its MP1 version and register segment. In particular a Phoenix must
         // never fall back to Rembrandt's base-index-zero window.
-        let (mailbox, mp1, nbio) = match Profile::resolve(gpu)? {
+        let profile = Profile::resolve(gpu)?;
+        let (mailbox, mp1, nbio) = match profile {
             Profile::Dcn315 => {
                 let mp1 = bank(
                     gpu,
@@ -764,6 +909,7 @@ impl ClockManager {
                 Mailbox::Dcn315 => 0,
             },
             pstate_supported: true,
+            watermarks: (profile == Profile::Dcn314).then_some([0; WATERMARK_WORDS]),
         }))
     }
     /// Verify the mailbox answers and latch the firmware's DPM levels. Until
@@ -783,7 +929,19 @@ impl ClockManager {
         }
         let levels = self.0.read_levels().await?;
         self.0.levels = Some(levels);
+        // dcn31_init_clocks: after a sleep PMFW runs at clocks of its own, so
+        // none counts as set.
+        self.0.clocks = Clocks::default();
+        self.0.notify_watermarks().await?;
         Ok(levels)
+    }
+    /// Let PMFW power DCN off, with every pipe and link off. DCN 3.1.4 only.
+    pub(crate) async fn enter_low_power(&mut self) -> Result<Clocks, Error> {
+        self.0.enter_low_power().await
+    }
+    /// Take that back before the first register access of a mode set.
+    pub(crate) async fn leave_low_power(&mut self) -> Result<(), Error> {
+        self.0.leave_low_power().await
     }
     pub fn levels(&self) -> Option<Levels> {
         self.0.levels

@@ -189,6 +189,7 @@
 //!   exchange bounds its wait as a poll count
 //!   (`MAX_RESPONSE_POLLS`), not in milliseconds.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -2134,6 +2135,8 @@ pub async fn try_bind_rndis_already_addressed(
 ) -> Result<usize, RndisError> {
     let (comm_iface, variant) = find_rndis_comm_interface_full(cfg).ok_or(RndisError::NotRndis)?;
     let comm_class = variant.triple().0;
+    let device =
+        crate::usbnet::device_in(xhci_dev.id(), slot_id).ok_or(RndisError::NoController)?;
     let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
     if xhci_dev
         .control_out(
@@ -2221,21 +2224,7 @@ pub async fn try_bind_rndis_already_addressed(
         g[idx].notif_running = notif_dci != 0;
         g[idx].keepalive_running = true;
     }
-    // Pre-arm the notification endpoint so the controller starts
-    // polling the device for link events. Failure only disables
-    // link-state updates; the datapath is unaffected.
-    if notif_dci != 0 {
-        let max_packet = notif_ep.map(|ep| ep.max_packet).unwrap_or(16);
-        if xhci_dev
-            .arm_interrupt_in(slot_id, notif_dci, max_packet.min(64) as u32)
-            .is_err()
-        {
-            let mut g = RNDIS_DEVICES.lock();
-            if let Some(dev) = g.get_mut(idx) {
-                dev.notif_running = false;
-            }
-        }
-    }
+    crate::usbnet::attach(device, Box::new(RndisChip));
     spawn_pump(idx, rndis_rx_pump(idx));
     if notif_dci != 0 {
         spawn_pump(idx, rndis_notif_pump(idx));
@@ -2255,47 +2244,41 @@ pub async fn try_bind_rndis_already_addressed(
 /// the same pipes; it stops only when the record vanishes,
 /// is detached, or recovery is unavailable / exhausted.
 async fn rndis_rx_pump(idx: usize) {
-    let (slot_id, bulk_in_dci, name, buf_len) = {
+    let (bulk_in_dci, name, buf_len) = {
         let g = RNDIS_DEVICES.lock();
         let Some(dev) = g.get(idx).filter(|d| !d.detached) else {
             return;
         };
         (
-            dev.slot_id,
             dev.bulk_in_dci,
             dev.iface_name.clone(),
             rndis_rx_buf_len(dev.max_transfer_size),
         )
     };
-    let Some(c) = controller_of(idx) else {
+    let Some(adapter) = adapter_of(idx) else {
         let mut g = RNDIS_DEVICES.lock();
         if let Some(dev) = g.get_mut(idx) {
             dev.pump_running = false;
         }
         return;
     };
-    let mut buf = alloc::vec![0u8; buf_len];
+    let action = || pump_action(idx);
+    let mut receiver =
+        crate::usbnet::Receiver::new(&adapter, crate::bulk::in_address(bulk_in_dci), buf_len);
     let mut errors = 0u32;
-    loop {
-        {
-            let g = RNDIS_DEVICES.lock();
-            if g.get(idx).map(|d| d.detached).unwrap_or(true) {
-                break;
-            }
-        }
-        match c.bulk_in(slot_id, bulk_in_dci, &mut buf).await {
-            Ok(n) => {
+    while let Some(turn) = adapter.turn(action).await {
+        match receiver.receive(&turn, action).await {
+            Ok(Some(n)) => {
                 errors = 0;
                 let mut frames: Vec<&[u8]> = Vec::new();
-                if parse_multipacket(&buf[..n], &mut frames) {
+                if parse_multipacket(receiver.data(n), &mut frames) {
                     for frame in frames {
                         let mut owned = frame.to_vec();
                         narf_net::iface::on_rx_frame_from(&name, &mut owned);
                     }
-                } else {
-                    narf_scheduler::yield_now().await;
                 }
             }
+            Ok(None) => {}
             Err(_) => {
                 errors += 1;
                 if errors >= MAX_CONSECUTIVE_RX_ERRORS {
@@ -2348,64 +2331,80 @@ async fn rndis_rx_pump(idx: usize) {
 /// record vanishes, is detached, or after a bounded run of
 /// errors.
 async fn rndis_notif_pump(idx: usize) {
-    let (slot_id, notif_dci) = {
+    let notif_dci = {
         let g = RNDIS_DEVICES.lock();
         let Some(dev) = g.get(idx).filter(|d| !d.detached) else {
             return;
         };
-        (dev.slot_id, dev.notif_dci)
+        dev.notif_dci
     };
     if notif_dci == 0 {
         return;
     }
-    let Some(c) = controller_of(idx) else {
-        let mut g = RNDIS_DEVICES.lock();
-        if let Some(dev) = g.get_mut(idx) {
-            dev.notif_running = false;
-        }
-        return;
-    };
-    let mut buf = [0u8; 64];
-    let mut errors = 0u32;
-    loop {
-        {
-            let g = RNDIS_DEVICES.lock();
-            if g.get(idx).map(|d| d.detached).unwrap_or(true) {
-                break;
-            }
-        }
-        match c.poll_interrupt_in(slot_id, notif_dci, &mut buf) {
-            Ok(Some(n)) => {
-                errors = 0;
-                if let Ok(notif) = RndisNotification::decode(&buf[..n.min(buf.len())]) {
-                    let mut g = RNDIS_DEVICES.lock();
-                    if let Some(dev) = g.get_mut(idx) {
-                        match notif {
-                            RndisNotification::NetworkConnection { up } => {
-                                dev.link_up = up;
-                                dev.media_connected = Some(up);
-                            }
-                            RndisNotification::ConnectionSpeedChange { .. }
-                            | RndisNotification::ResponseAvailable
-                            | RndisNotification::Unknown { .. } => {}
-                        }
-                    }
+    if let Some(adapter) = adapter_of(idx) {
+        let address = crate::bulk::in_address(notif_dci);
+        let action = || pump_action(idx);
+        crate::usbnet::pump(&adapter, address, NOTIF_LEN, action, |data| {
+            let Ok(notif) = RndisNotification::decode(data) else {
+                return;
+            };
+            let mut g = RNDIS_DEVICES.lock();
+            let Some(dev) = g.get_mut(idx) else {
+                return;
+            };
+            match notif {
+                RndisNotification::NetworkConnection { up } => {
+                    dev.link_up = up;
+                    dev.media_connected = Some(up);
                 }
+                RndisNotification::ConnectionSpeedChange { .. }
+                | RndisNotification::ResponseAvailable
+                | RndisNotification::Unknown { .. } => {}
             }
-            Ok(None) => narf_scheduler::yield_now().await,
-            Err(_) => {
-                errors += 1;
-                if errors >= 16 {
-                    break;
-                }
-                narf_scheduler::yield_now().await;
-            }
-        }
+        })
+        .await;
     }
     let mut g = RNDIS_DEVICES.lock();
     if let Some(dev) = g.get_mut(idx) {
         dev.notif_running = false;
     }
+}
+
+/// The part of the sleep that is the driver's own: none. As in Linux, a device
+/// that was reset is bound anew, since it has to be initialized again.
+#[derive(Debug)]
+struct RndisChip;
+
+#[async_trait::async_trait]
+impl crate::usbnet::Chip for RndisChip {
+    fn has_reset_resume(&self) -> bool {
+        false
+    }
+
+    async fn restart(&self, _device: &crate::device::USBDevice, _config: &[u8]) -> bool {
+        false
+    }
+}
+
+/// The longest notification that is received.
+const NOTIF_LEN: usize = 16;
+
+/// What the tasks of a device share with the system sleep.
+fn adapter_of(idx: usize) -> Option<alloc::sync::Arc<crate::usbnet::Adapter>> {
+    let (controller, slot) = {
+        let g = RNDIS_DEVICES.lock();
+        let dev = g.get(idx).filter(|d| !d.detached)?;
+        (dev.controller, dev.slot_id)
+    };
+    crate::usbnet::of(controller, slot)
+}
+
+fn pump_action(idx: usize) -> crate::attach::NicPumpAction {
+    let detached = {
+        let g = RNDIS_DEVICES.lock();
+        g.get(idx).is_none_or(|d| d.detached)
+    };
+    crate::attach::nic_pump_action(detached, false, true)
 }
 
 /// Keepalive pump for one bound RNDIS device: the host side
@@ -2435,7 +2434,16 @@ async fn rndis_keepalive_pump(idx: usize) {
                 break;
             }
         }
-        match send_keepalive_async(idx).await {
+        // None while the system sleeps, and none to one that is gone.
+        let Some(adapter) = adapter_of(idx) else {
+            break;
+        };
+        let Some(turn) = adapter.turn(|| pump_action(idx)).await else {
+            break;
+        };
+        let answered = send_keepalive_async(idx).await;
+        drop(turn);
+        match answered {
             Ok(()) => {}
             Err(_) => match try_begin_recovery(idx) {
                 RecoveryClaim::Claimed => {
@@ -2500,26 +2508,23 @@ pub fn rndis_tx_frame(eth_frame: &[u8], max_frame_size: u32) -> Result<Vec<u8>, 
 /// Send `eth_frame` via the bound RNDIS device. The frame goes
 /// on bulk-OUT wrapped in a single `PACKET_MSG`.
 pub fn send_frame(idx: usize, eth_frame: &[u8]) -> Result<usize, RndisError> {
-    let (slot_id, bulk_out_dci, max_frame_size) = {
+    let (controller, slot_id, bulk_out_dci, max_frame_size) = {
         let g = RNDIS_DEVICES.lock();
         let dev = g
             .get(idx)
             .filter(|d| !d.detached)
             .ok_or(RndisError::NotBound)?;
-        (dev.slot_id, dev.bulk_out_dci, dev.max_frame_size)
+        (
+            dev.controller,
+            dev.slot_id,
+            dev.bulk_out_dci,
+            dev.max_frame_size,
+        )
     };
     let frame = rndis_tx_frame(eth_frame, max_frame_size)?;
-    // The net stack's `SendFn` is sync — bridge to the async
-    // bulk_out. The caller may be a task's poll.
-    let c = controller_of(idx).ok_or(RndisError::NoController)?;
-    let outcome =
-        narf_scheduler::block_on_any(
-            async move { c.bulk_out(slot_id, bulk_out_dci, &frame).await },
-        );
-    match outcome {
-        Ok(n) => Ok(n),
-        Err(_) => Err(RndisError::Transfer),
-    }
+    // The net stack's `SendFn` is sync, and `usbnet::send` waits for the
+    // transfer. The caller may be a task's poll.
+    crate::usbnet::send(controller, slot_id, bulk_out_dci, &frame).map_err(|_| RndisError::Transfer)
 }
 
 /// Send several Ethernet frames via the bound RNDIS device in
@@ -2534,13 +2539,14 @@ pub fn send_frame(idx: usize, eth_frame: &[u8]) -> Result<usize, RndisError> {
 /// never implicitly queued, so no caller can have a frame
 /// delayed by a batching window.
 pub fn send_frames_batched(idx: usize, frames: &[&[u8]]) -> Result<usize, RndisError> {
-    let (slot_id, bulk_out_dci, alignment_factor, max_packets, max_transfer, max_frame) = {
+    let (controller, slot_id, bulk_out_dci, alignment_factor, max_packets, max_transfer, max_frame) = {
         let g = RNDIS_DEVICES.lock();
         let dev = g
             .get(idx)
             .filter(|d| !d.detached)
             .ok_or(RndisError::NotBound)?;
         (
+            dev.controller,
             dev.slot_id,
             dev.bulk_out_dci,
             dev.packet_alignment_factor,
@@ -2556,15 +2562,7 @@ pub fn send_frames_batched(idx: usize, frames: &[&[u8]]) -> Result<usize, RndisE
         max_transfer,
         max_frame,
     )?;
-    let c = controller_of(idx).ok_or(RndisError::NoController)?;
-    let outcome =
-        narf_scheduler::block_on_any(
-            async move { c.bulk_out(slot_id, bulk_out_dci, &batch).await },
-        );
-    match outcome {
-        Ok(n) => Ok(n),
-        Err(_) => Err(RndisError::Transfer),
-    }
+    crate::usbnet::send(controller, slot_id, bulk_out_dci, &batch).map_err(|_| RndisError::Transfer)
 }
 
 /// Pull Ethernet frames off the bound RNDIS device's bulk-IN
@@ -2692,6 +2690,7 @@ pub fn send_keepalive(idx: usize) -> Result<(), RndisError> {
 /// contract with an unconditional `Ok(())` (#893: a hook
 /// reports failure with `Err(())`, never by panicking).
 pub fn detach_rndis_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
+    crate::usbnet::detach(controller, slot_id);
     let ifaces: Vec<String> = {
         let mut g = RNDIS_DEVICES.lock();
         let mut names = Vec::new();
@@ -2722,24 +2721,15 @@ pub fn detach_rndis_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
 /// [`detach_rndis_slot`], and the same #789 mirror verdict (no
 /// clear call owed).
 pub fn detach_all_rndis(controller: u8) {
-    let ifaces: Vec<String> = {
-        let mut g = RNDIS_DEVICES.lock();
-        let mut names = Vec::new();
-        for dev in g
-            .iter_mut()
-            .filter(|d| d.controller == controller && !d.detached)
-        {
-            dev.detached = true;
-            dev.pump_running = false;
-            dev.notif_running = false;
-            dev.keepalive_running = false;
-            dev.recovering = false;
-            names.push(dev.iface_name.clone());
-        }
-        names
+    let slots: Vec<u8> = {
+        let g = RNDIS_DEVICES.lock();
+        let live = g
+            .iter()
+            .filter(|d| d.controller == controller && !d.detached);
+        live.map(|d| d.slot_id).collect()
     };
-    for name in ifaces {
-        let _ = narf_net::iface::unregister(&name);
+    for slot_id in slots {
+        let _ = detach_rndis_slot(controller, slot_id);
     }
 }
 

@@ -1479,6 +1479,10 @@ impl Igc {
         self.reset_and_start()
     }
     fn reset_and_start(&self) -> Result<(), IgcError> {
+        self.restart(|| ())
+    }
+    /// [`Self::reset_and_start`] with `after_reset` between the two.
+    fn restart(&self, after_reset: impl FnOnce()) -> Result<(), IgcError> {
         self.cancel_timestamps(125);
         let result = pci_current(&self.hw.cap, || {
             narf_bus::pci::prepare_memory_probe(&self.hw.cap, &self.device)
@@ -1522,6 +1526,7 @@ impl Igc {
                 narf_net::bypass::classifier::release_native(self.name(), q as u32);
             }
             self.stats.lock().resets += 1;
+            after_reset();
             self.start()
         })
         .and_then(|result| result);
@@ -1850,8 +1855,7 @@ impl Igc {
                     .map_err(|_| IgcError::BarMapFailed)?;
             }
         }
-        self.hw.write(0x5800, 0);
-        self.hw.write(0x5808, 0); // WoL disabled
+        hardware::disarm_wake(&self.hw);
         Ok(())
     }
 }
@@ -2045,22 +2049,33 @@ impl narf_power::device_pm::DevicePmOps for Igc {
             return Err(narf_power::device_pm::DevicePmError::DriverError);
         }
         self.state.store(SUSPENDED, Ordering::Release);
-        self.hw.write(0x18, self.hw.read(0x18) & !0x10000000);
+        hardware::release_control(&self.hw);
         Ok(())
     }
     fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
-        let _control = self
+        let control = self
             .control()
             .map_err(|_| narf_power::device_pm::DevicePmError::Busy)?;
         self.state
             .compare_exchange(SUSPENDED, CHANGING, Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| narf_power::device_pm::DevicePmError::Busy)?;
-        self.reset_and_start()
-            .map_err(|_| narf_power::device_pm::DevicePmError::DriverError)?;
+        // The start clears the wake status, and the stack may answer the
+        // packet at once: read it before, deliver it after.
+        let mut woke = None;
+        self.restart(|| {
+            let mut memory = [core::mem::MaybeUninit::uninit(); hardware::WUPM_BYTES];
+            woke = hardware::wake_packet(&self.hw, &mut memory).map(|packet| packet.to_vec());
+        })
+        .map_err(|_| narf_power::device_pm::DevicePmError::DriverError)?;
         if !self.admin_up.load(Ordering::Acquire) {
             self.stop()
                 .map_err(|_| narf_power::device_pm::DevicePmError::DriverError)?;
             self.state.store(ADMIN_DOWN, Ordering::Release);
+            return Ok(());
+        }
+        drop(control);
+        if let Some(mut packet) = woke {
+            crate::publish::deliver_rx(self.name(), &mut packet);
         }
         Ok(())
     }
@@ -2215,6 +2230,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         // list. Make the initial all-multicast policy explicit in IFF_ALLMULTI;
         // an administrator can subsequently install a selective group list.
         let _ = narf_net::iface::dev_set_allmulti(iface.net_ns_id, iface.ifindex, 1);
+    }
+    // `igc_probe`: a function that can wake starts with the magic packet on.
+    let _ = narf_bus::wakeup::device_set_wakeup_enable(&cap, &device, true);
+    if narf_bus::wakeup::device_may_wakeup(&device) {
+        controller.settings.lock().wake = crate::wake::WAKE_MAGIC;
     }
     narf_power::device_pm::register_device_pm_ops(
         controller.name(),

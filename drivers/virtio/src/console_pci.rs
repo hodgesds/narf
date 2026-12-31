@@ -44,6 +44,7 @@ use crate::pci::{
 use crate::queue::{
     keepable, settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE,
 };
+use crate::sleep::{park, unpark, Calls, Parked, QueueSlot};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -230,6 +231,7 @@ pub struct VirtioConsolePci {
     rx_slots: IrqSafeSpinLock<Vec<u64>>,
     cfg: ConsoleConfig,
     pub negotiated: u64,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     device_cfg: Option<VirtioRegion>,
     extra_ports: Vec<ConsolePort>,
     ctrl_rx: Option<IrqSafeSpinLock<Option<Virtqueue>>>,
@@ -477,6 +479,7 @@ impl VirtioConsolePci {
             rx_slots: IrqSafeSpinLock::new(rx_slots),
             cfg,
             negotiated,
+            parked: IrqSafeSpinLock::new(None),
             device_cfg,
             extra_ports,
             ctrl_rx,
@@ -505,46 +508,74 @@ impl VirtioConsolePci {
         // Post control-rx buffers and per-port rx buffers, then
         // tell the device we are ready (DEVICE_READY + PORT_READY
         // per port, §5.3.6.5).
-        if let (Some(lock), Some(pool)) = (&self.ctrl_rx, &self.ctrl_pool) {
-            let phys = pool.dma_addr().raw();
-            let mut g = lock.lock();
-            if let Some(q) = g.as_mut() {
-                for i in 0..8u64 {
-                    let descs = [VirtqDesc {
-                        addr: phys + i * 64,
-                        len: 64,
-                        flags: VIRTQ_DESC_F_WRITE,
-                        next: 0,
-                    }];
-                    let _ = q.add_buffer(&descs);
-                }
-            }
-            drop(g);
-            self.kick(self.ctrl_rx_notify_off, QIDX_CTRL_RX);
-        }
-        for port in &self.extra_ports {
-            let phys = port.rx_pool.dma_addr().raw();
-            let mut g = port.rx_queue.lock();
-            if let Some(q) = g.as_mut() {
-                for i in 0..RX_PREPOST as u64 {
-                    let descs = [VirtqDesc {
-                        addr: phys + i * RX_BUF_LEN as u64,
-                        len: RX_BUF_LEN,
-                        flags: VIRTQ_DESC_F_WRITE,
-                        next: 0,
-                    }];
-                    let _ = q.add_buffer(&descs);
-                }
-            }
-            drop(g);
-            self.kick(port.rx_notify_off, port_queue_indices(port.port).0);
-        }
+        self.fill_control();
+        self.fill_extra_ports();
         if self.ctrl_tx.is_some() {
             let _ = self.send_control(0, ControlEvent::DeviceReady, 1);
             for port in 0..self.port_count() as u32 {
                 let _ = self.send_control(port, ControlEvent::PortReady, 1);
             }
         }
+    }
+
+    fn fill_control(&self) {
+        if let (Some(lock), Some(pool)) = (&self.ctrl_rx, &self.ctrl_pool) {
+            if let Some(q) = lock.lock().as_mut() {
+                q.post_receive(pool.dma_addr().raw(), 8, 64);
+            }
+            self.kick(self.ctrl_rx_notify_off, QIDX_CTRL_RX);
+        }
+    }
+
+    fn fill_extra_ports(&self) {
+        for port in &self.extra_ports {
+            if let Some(q) = port.rx_queue.lock().as_mut() {
+                q.post_receive(port.rx_pool.dma_addr().raw(), RX_PREPOST, RX_BUF_LEN);
+            }
+            self.kick(port.rx_notify_off, port_queue_indices(port.port).0);
+        }
+    }
+
+    /// Every queue with its index.
+    fn queues(&self) -> Vec<(u16, &QueueSlot)> {
+        let mut queues = alloc::vec![(QIDX_RX, &self.rx_queue), (QIDX_TX, &self.tx_queue)];
+        queues.extend(self.ctrl_rx.iter().map(|q| (QIDX_CTRL_RX, q)));
+        queues.extend(self.ctrl_tx.iter().map(|q| (QIDX_CTRL_TX, q)));
+        for port in &self.extra_ports {
+            let (rx, tx) = port_queue_indices(port.port);
+            queues.extend([(rx, &port.rx_queue), (tx, &port.tx_queue)]);
+        }
+        queues
+    }
+
+    /// `virtcons_freeze`. A reader or writer gets `NoQueues` until the restore.
+    pub(crate) fn freeze(&self) -> Result<(), VirtioPciError> {
+        // SAFETY: the driver owns the device, and its users wait for the
+        // controller lock.
+        let parked = unsafe { park(&self.common, &self.queues()) }?;
+        *self.parked.lock() = Some(parked);
+        Ok(())
+    }
+
+    /// `virtcons_restore`. The control receive queue comes last, as in Linux.
+    pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
+        let Some(parked) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        // SAFETY: the driver owns the device and the queue memory.
+        unsafe { unpark(&self.common, self.negotiated, parked, &self.queues()) }?;
+        if let Some(q) = self.rx_queue.lock().as_mut() {
+            q.post_receive(self.rx_pool.dma_addr().raw(), RX_PREPOST, RX_BUF_LEN);
+        }
+        self.kick(self.rx_notify_off, QIDX_RX);
+        self.fill_extra_ports();
+        if self.ctrl_tx.is_some() {
+            for port in 0..self.port_count() as u32 {
+                self.send_control(port, ControlEvent::PortReady, 1)?;
+            }
+        }
+        self.fill_control();
+        Ok(())
     }
 
     fn kick(&self, notify_off: u16, idx: u16) {
@@ -1030,6 +1061,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // SAFETY: same.
     let _ = unsafe { dev.enable_msix(&cap, &device) }; // best-effort
     *CONTROLLER.lock() = Some(dev);
+    let sleep = Calls {
+        freeze: || with_controller(VirtioConsolePci::freeze).unwrap_or(Ok(())),
+        restore: || with_controller(VirtioConsolePci::restore).unwrap_or(Ok(())),
+    };
+    crate::sleep::register("vcon0", cap, device, sleep);
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("vcon0"),
         kind: narf_drivers::BoundKind::Other,

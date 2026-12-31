@@ -189,7 +189,7 @@ fn s5_sleep_types() -> Option<(u8, u8)> {
         (None, None) => {
             let _ = writeln!(
                 narf_console::Writer,
-                "power: source=acpi-s5 REFUSED: no \\_S5 package and not a QEMU guest; not guessing SLP_TYP, halting instead of powering off"
+                "power: source=acpi-s5 REFUSED: no \\_S5 package and not a QEMU guest; not guessing SLP_TYP"
             );
         }
     }
@@ -225,8 +225,9 @@ pub fn reboot() -> ! {
 /// for the SLP_TYPa / SLP_TYPb pair and uses that pair verbatim: SLP_TYP is
 /// a platform-specific encoding, and zero is valid for S5 on QEMU q35.
 /// Falls back to the legacy values only in a QEMU guest when `_S5` is
-/// unavailable; on real hardware without `_S5` it halts rather than
-/// guessing an encoding. Never returns on success.
+/// unavailable; on real hardware without `_S5` it does not guess an
+/// encoding. A Bay Trail or Cherry Trail that is still on then enters S5 by its
+/// PMC ([`crate::pmc_atom`]). Never returns.
 #[cfg(target_arch = "x86_64")]
 pub fn power_off() -> ! {
     begin_transition("power-off");
@@ -241,19 +242,20 @@ pub fn power_off() -> ! {
 /// may raise an SMI, which some machines survive on CPU 0 only.
 #[cfg(target_arch = "x86_64")]
 fn machine_power_off() -> ! {
-    let Some((slp_typ_a, slp_typ_b)) = s5_sleep_types() else {
-        narf_arch::halt_forever();
-    };
-    // SAFETY: enters S5 — the platform powers off; acpi_power_off_prepare
-    // ran in `power_off`.
-    unsafe {
-        crate::acpi_device_pm::acpi_power_off(slp_typ_a, slp_typ_b);
+    if let Some((slp_typ_a, slp_typ_b)) = s5_sleep_types() {
+        // SAFETY: enters S5 — the platform powers off; acpi_power_off_prepare
+        // ran before.
+        unsafe {
+            crate::acpi_device_pm::acpi_power_off(slp_typ_a, slp_typ_b);
+        }
+        // Some firmware needs PMx_CNT writes mirrored after a brief
+        // pause; spin briefly before the next way.
+        for _ in 0..10_000_000 {
+            core::hint::spin_loop();
+        }
     }
-    // Some firmware needs PMx_CNT writes mirrored after a brief
-    // pause; spin briefly then halt if power didn't drop.
-    for _ in 0..10_000_000 {
-        core::hint::spin_loop();
-    }
+    // `legacy_pm_power_off`, which Linux runs after ACPI.
+    crate::pmc_atom::power_off();
     narf_arch::halt_forever();
 }
 
@@ -411,12 +413,7 @@ pub fn hibernation_power_down(mode: HibernationMode) -> ! {
                 // power_down's fallthrough to HIBERNATION_SHUTDOWN. The
                 // transition is already claimed, so S5 is entered directly.
                 acpi.acpi_power_off_prepare();
-                let Some((s5_a, s5_b)) = s5_sleep_types() else {
-                    narf_arch::halt_forever();
-                };
-                // SAFETY: as above; S5 does not return either.
-                unsafe { crate::acpi_device_pm::acpi_power_off(s5_a, s5_b) };
-                narf_arch::halt_forever();
+                machine_power_off();
             }
             power_off()
         }

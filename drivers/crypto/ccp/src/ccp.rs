@@ -93,6 +93,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::{BusDevice, BusDeviceCap, MatchKind, MmioRegion, PciMatch, ProbeError};
 use narf_capabilities::{Cap, Write};
@@ -100,6 +101,7 @@ use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::SharedRegistryLock;
 use narf_lib::tcb_map::TcbQueue;
+use narf_power::device_pm::{DevicePmError, DevicePmOps};
 
 use crate::amd_ccp::{
     passthru_function, queue_reg, CcpError, CcpMmio, Desc, COMMANDS_PER_QUEUE, DESC_SIZE_BYTES,
@@ -186,6 +188,10 @@ struct Hw {
     rr: usize,
     max_qlen: usize,
     stopped: bool,
+    /// No request gets a queue until the resume (`ccp->suspending`).
+    suspended: bool,
+    /// What bring-up wrote to the public LSB mask registers.
+    lsb_mask: (u32, u32),
     commands: u64,
     errors: u64,
     backlogged: u64,
@@ -245,9 +251,66 @@ pub(crate) fn alloc_dma(dma: &narf_io::DmaDevice, len: usize) -> Result<DmaBuffe
         .map_err(|_| InitError::NoMemory)
 }
 
+/// `vdata->setup` (`ccp5_config`, `ccp5other_config`).
+fn configure(mmio: &mut dyn CcpMmio, variant: Variant) {
+    if variant == Variant::V5b {
+        mmio.write(CMD5_TRNG_CTL, 0x0001_2D57);
+        mmio.write(CMD5_CONFIG_0, 0x0000_0003);
+        for _ in 0..12 {
+            let rnd = mmio.read(TRNG_OUT_REG);
+            mmio.write(CMD5_AES_MASK, rnd);
+        }
+        mmio.write(CMD5_QUEUE_MASK, 0x0000_001F);
+        mmio.write(CMD5_QUEUE_PRIO, 0x0000_5B6D);
+        mmio.write(CMD5_CMD_TIMEOUT, 0);
+        mmio.write(LSB_PRIVATE_MASK_LO, 0x3FFF_FFFF);
+        mmio.write(LSB_PRIVATE_MASK_HI, 0x0000_03FF);
+        mmio.write(CMD5_CLK_GATE_CTL, 0x0010_8823);
+    }
+    // ccp5_config.
+    mmio.write(CMD5_REQID_CONFIG, 0);
+}
+
+/// Turn the queue off, interrupts masked and acknowledged
+/// (ccp5_disable_queue_interrupts + the reset loop in ccp5_init).
+fn stop_queue(mmio: &mut dyn CcpMmio, id: u32) {
+    mmio.write(queue_reg(id, Q_INT_ENABLE), 0);
+    mmio.write(queue_reg(id, Q_CONTROL), 0);
+    let _ = mmio.read(queue_reg(id, Q_INT_STATUS2));
+    let _ = mmio.read(queue_reg(id, Q_STATUS));
+    mmio.write(queue_reg(id, Q_INT_STATUS), SUPPORTED_INTERRUPTS);
+}
+
+/// Ring base and size (ccp5_init's "configure size of each virtual queue"),
+/// then ccp5_enable_queue_interrupts: completion and error.
+fn start_queue(mmio: &mut dyn CcpMmio, id: u32, ring: u64, qcontrol: u32) {
+    mmio.write(queue_reg(id, Q_TAIL_LO), ring as u32);
+    mmio.write(queue_reg(id, Q_HEAD_LO), ring as u32);
+    mmio.write(queue_reg(id, Q_CONTROL), qcontrol);
+    mmio.write(queue_reg(id, Q_INT_ENABLE), SUPPORTED_INTERRUPTS);
+}
+
 impl Hw {
+    /// Program everything bring-up did, for D3 may have reset it. No command
+    /// is in flight.
+    fn restart(&mut self, variant: Variant) {
+        configure(&mut *self.mmio, variant);
+        for qs in &self.q {
+            stop_queue(&mut *self.mmio, qs.info.id);
+        }
+        self.mmio.write(LSB_PUBLIC_MASK_LO, self.lsb_mask.0);
+        self.mmio.write(LSB_PUBLIC_MASK_HI, self.lsb_mask.1);
+        for qs in &mut self.q {
+            qs.qidx = 0;
+            start_queue(&mut *self.mmio, qs.info.id, qs.info.ring, qs.qcontrol);
+        }
+    }
+
     /// Next idle queue, round-robin.
     fn pick_idle(&mut self) -> Option<usize> {
+        if self.suspended {
+            return None;
+        }
         let n = self.q.len();
         let q = (0..n)
             .map(|i| (self.rr + i) % n)
@@ -261,7 +324,7 @@ impl Hw {
     /// (`ccp_dequeue_cmd`, which also moves one backlogged request
     /// onto the command list).
     fn release(&mut self, q: usize) -> Option<Waker> {
-        if !self.stopped {
+        if !self.stopped && !self.suspended {
             if let Some(w) = self.cmd.pop_front() {
                 self.granted.push((w.ticket, q));
                 if let Some(b) = self.backlog.pop_front() {
@@ -371,22 +434,7 @@ impl CcpDevice {
         name: String,
     ) -> Result<Arc<Self>, InitError> {
         // ccp_dev_init: vdata->setup before perform->init.
-        if variant == Variant::V5b {
-            mmio.write(CMD5_TRNG_CTL, 0x0001_2D57);
-            mmio.write(CMD5_CONFIG_0, 0x0000_0003);
-            for _ in 0..12 {
-                let rnd = mmio.read(TRNG_OUT_REG);
-                mmio.write(CMD5_AES_MASK, rnd);
-            }
-            mmio.write(CMD5_QUEUE_MASK, 0x0000_001F);
-            mmio.write(CMD5_QUEUE_PRIO, 0x0000_5B6D);
-            mmio.write(CMD5_CMD_TIMEOUT, 0);
-            mmio.write(LSB_PRIVATE_MASK_LO, 0x3FFF_FFFF);
-            mmio.write(LSB_PRIVATE_MASK_HI, 0x0000_03FF);
-            mmio.write(CMD5_CLK_GATE_CTL, 0x0010_8823);
-        }
-        // ccp5_config.
-        mmio.write(CMD5_REQID_CONFIG, 0);
+        configure(&mut *mmio, variant);
 
         let qmr = mmio.read(Q_MASK_REG);
         if qmr == 0xffff_ffff {
@@ -397,15 +445,8 @@ impl CcpDevice {
             return Err(InitError::NoQueues);
         }
 
-        // Turn every exposed queue off, interrupts masked and
-        // acknowledged (ccp5_disable_queue_interrupts + the reset
-        // loop in ccp5_init).
         for q in (0..MAX_HW_QUEUES).filter(|q| available & (1 << q) != 0) {
-            mmio.write(queue_reg(q, Q_INT_ENABLE), 0);
-            mmio.write(queue_reg(q, Q_CONTROL), 0);
-            let _ = mmio.read(queue_reg(q, Q_INT_STATUS2));
-            let _ = mmio.read(queue_reg(q, Q_STATUS));
-            mmio.write(queue_reg(q, Q_INT_STATUS), SUPPORTED_INTERRUPTS);
+            stop_queue(&mut *mmio, q);
         }
 
         // Copy the private LSB mask to the public registers.
@@ -444,15 +485,9 @@ impl CcpDevice {
                 .alloc_coherent(STAGE_BYTES, DomainId::DRIVER_4)
                 .map_err(|_| InitError::NoMemory)?;
             let ring_bus = ring.dma_addr().raw();
-            // Ring base and size (ccp5_init's "configure size of each
-            // virtual queue").
             let qcontrol =
                 (QUEUE_SIZE_VAL << Q_SIZE_SHIFT) | ((((ring_bus >> 32) & 0xffff) as u32) << 16);
-            mmio.write(queue_reg(id, Q_TAIL_LO), ring_bus as u32);
-            mmio.write(queue_reg(id, Q_HEAD_LO), ring_bus as u32);
-            mmio.write(queue_reg(id, Q_CONTROL), qcontrol);
-            // ccp5_enable_queue_interrupts: completion and error.
-            mmio.write(queue_reg(id, Q_INT_ENABLE), SUPPORTED_INTERRUPTS);
+            start_queue(&mut *mmio, id, ring_bus, qcontrol);
             let base = lsb * LSB_ITEMS_PER_BANK as u32;
             let info = QueueInfo {
                 id,
@@ -493,6 +528,8 @@ impl CcpDevice {
                 rr: 0,
                 max_qlen: MAX_CMD_QLEN,
                 stopped: false,
+                suspended: false,
+                lsb_mask: (lo, hi),
                 commands: 0,
                 errors: 0,
                 backlogged: 0,
@@ -594,7 +631,61 @@ impl CcpDevice {
         if hw.stopped {
             return None;
         }
+        if hw.suspended {
+            // In D3 the register reads as all ones, which is not random.
+            return Some(0);
+        }
         Some(hw.mmio.read(TRNG_OUT_REG))
+    }
+
+    /// `ccp_dev_suspend`: let the requests that hold a queue finish and give
+    /// no other one a queue; new requests wait for [`Self::resume`]. `false`
+    /// when they do not finish within a second: nothing is suspended then.
+    pub fn suspend(&self) -> bool {
+        self.hw.lock().suspended = true;
+        let idle = narf_scheduler::responsive_spin_until(
+            || self.hw.lock().q.iter().all(|q| !q.busy),
+            narf_time::Deadline::after_ms(1000),
+        );
+        if !idle {
+            self.let_requests_run();
+        }
+        idle
+    }
+
+    /// `ccp_dev_resume`, with the registers programmed again. A device that
+    /// does not sleep is left alone.
+    pub fn resume(&self) {
+        {
+            let mut hw = self.hw.lock();
+            if !hw.suspended {
+                return;
+            }
+            hw.restart(self.variant);
+        }
+        self.let_requests_run();
+    }
+
+    /// End the pause of [`Self::suspend`]: every idle queue takes a request
+    /// that came in it.
+    fn let_requests_run(&self) {
+        let mut wakers: [Option<Waker>; MAX_HW_QUEUES as usize] = Default::default();
+        {
+            let mut hw = self.hw.lock();
+            hw.suspended = false;
+            for waker in &mut wakers {
+                if hw.cmd.is_empty() {
+                    break;
+                }
+                let Some(q) = hw.pick_idle() else {
+                    break;
+                };
+                *waker = hw.release(q);
+            }
+        }
+        for w in wakers.into_iter().flatten() {
+            w.wake();
+        }
     }
 
     /// Refuse new requests and fail the ones still waiting for a
@@ -704,6 +795,10 @@ impl CcpDevice {
         len: u32,
         byteswap: u8,
     ) -> Result<(), CcpError> {
+        // This caller spins, and no queue comes free in a system sleep.
+        if self.hw.lock().suspended {
+            return Err(CcpError::Stopped);
+        }
         let dev = self.clone();
         Self::block(async move {
             let mut g = dev.acquire(true)?.await?;
@@ -1263,6 +1358,46 @@ struct Bound {
     _irq: Option<IrqRoute>,
 }
 
+/// `sp_pci_pm_ops`: `sp_suspend` and `sp_resume` have work for a CCP only.
+/// The registration is what makes the bus put the function into D3.
+struct SpPm(Option<Arc<CcpDevice>>);
+
+impl DevicePmOps for SpPm {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        match &self.0 {
+            Some(dev) if !dev.suspend() => Err(DevicePmError::Busy),
+            _ => Ok(()),
+        }
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        if let Some(dev) = &self.0 {
+            dev.resume();
+        }
+        Ok(())
+    }
+}
+
+/// Called in the probe, which names the function of the registration.
+fn register_pm(name: &str, dev: Option<Arc<CcpDevice>>) {
+    narf_power::device_pm::register_device_pm_ops(name, TcbArc::new(SpPm(dev)));
+}
+
+fn device_name(device: &BusDevice) -> String {
+    match device.kind {
+        narf_bus::BusKind::Pcie { addr, .. } => {
+            format!("ccp-{:02x}:{:02x}.{}", addr.bus, addr.device, addr.function)
+        }
+        _ => String::from("ccp"),
+    }
+}
+
+/// PCI probe of a function with a PSP and no CCP. NARF has no use for the PSP
+/// yet, but the function has to sleep with the system.
+pub fn probe_psp(device: BusDevice, _cap: Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
+    register_pm(&device_name(&device), None);
+    Ok(())
+}
+
 static PROBED: SharedRegistryLock<Vec<Bound>> = SharedRegistryLock::new(Vec::new());
 
 /// CCPs bound so far.
@@ -1299,12 +1434,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     if bar.len < CCP_REG_SPAN {
         return Err(ProbeError::BadDevice);
     }
-    let name = match device.kind {
-        narf_bus::BusKind::Pcie { addr, .. } => {
-            format!("ccp-{:02x}:{:02x}.{}", addr.bus, addr.device, addr.function)
-        }
-        _ => String::from("ccp"),
-    };
+    let name = device_name(&device);
+    // `sp_init` keeps the function when the CCP is not for the host.
+    register_pm(&name, None);
     let dev = match CcpDevice::init_for(dma, Box::new(BarMmio(bar)), variant, name.clone()) {
         Ok(d) => d,
         Err(InitError::NoAccess) => {
@@ -1326,6 +1458,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     let irq = setup_irq(&dev, &device, &cap);
     let irq_kind = irq.as_ref().map_or(IrqKind::Polled, |r| r.kind);
     dev.set_irq_driven(irq.is_some());
+    register_pm(&name, Some(dev.clone()));
     let first = {
         let mut p = PROBED.lock();
         p.push(Bound {
@@ -1386,13 +1519,19 @@ pub fn memcpy_selftest(dev: &Arc<CcpDevice>) -> bool {
     ok
 }
 
-/// Register the PCI match entries for every v5 CCP.
+/// Register the PCI match entries for every v5 CCP, and for the functions with
+/// a PSP alone.
 pub fn register_pci_driver() {
-    for &(vendor, device) in crate::amd_ccp::CCP_PCI_TABLE {
-        narf_bus::register_pci_driver(PciMatch {
-            name: "ccp",
-            kind: MatchKind::VendorDevice { vendor, device },
-            probe,
-        });
+    use crate::amd_ccp::{CCP_PCI_TABLE, PSP_PCI_TABLE};
+    let tables: [(&[(u16, u16)], narf_bus::driver_match::PciProbeFn); 2] =
+        [(CCP_PCI_TABLE, probe), (PSP_PCI_TABLE, probe_psp)];
+    for (table, probe) in tables {
+        for &(vendor, device) in table {
+            narf_bus::register_pci_driver(PciMatch {
+                name: "ccp",
+                kind: MatchKind::VendorDevice { vendor, device },
+                probe,
+            });
+        }
     }
 }

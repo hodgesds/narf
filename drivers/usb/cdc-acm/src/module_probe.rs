@@ -35,6 +35,9 @@ const NAME: &[u8] = b"cdc_acm-module";
 const MATCH_INT_CLASS: u16 = 1 << 1;
 const MATCH_INT_SUBCLASS: u16 = 1 << 2;
 const MATCH_INT_PROTOCOL: u16 = 1 << 3;
+/// The flag of `narf_register_usb_driver` for a driver whose device alone may
+/// move its link into U1 or U2 (`disable_hub_initiated_lpm`).
+const DRIVER_DISABLE_HUB_INITIATED_LPM: u16 = 1 << 6;
 /// `narf_usb_serial_register` family code for ttyACM.
 const FAMILY_CDC_ACM: u32 = 4;
 const MAX_DEVICES: usize = 4;
@@ -720,7 +723,10 @@ pub fn register() {
             narf_register_usb_driver(
                 NAME.as_ptr(),
                 NAME.len(),
-                MATCH_INT_CLASS | MATCH_INT_SUBCLASS | MATCH_INT_PROTOCOL,
+                MATCH_INT_CLASS
+                    | MATCH_INT_SUBCLASS
+                    | MATCH_INT_PROTOCOL
+                    | DRIVER_DISABLE_HUB_INITIATED_LPM,
                 0,
                 0,
                 codec::USB_CLASS_CDC_COMM,

@@ -31,6 +31,7 @@ fn binding(slot_id: u8, status: bool, walk_pending: bool) -> HubBinding {
                 poweron_time_2ms: 50,
                 device_removable: 0,
                 controller_current: 0,
+                wakeup_delay_ns: 0,
             },
             speed: PortSpeed::High,
             device_protocol: 1,

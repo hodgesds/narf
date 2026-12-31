@@ -27,6 +27,7 @@
 //! bounded device waits.
 
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -35,6 +36,8 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::device_pm::DeviceSuspendError;
+use narf_power::system_pm::{register_async_system_pm, AsyncSystemPm, SystemPmFuture};
 use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
@@ -43,6 +46,7 @@ use crate::pci::{
     CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::sleep::{park, unpark, Calls, Parked, QueueSlot};
 
 mod sound_card;
 use crate::{
@@ -441,6 +445,8 @@ pub struct VirtioSoundPci {
     /// devices, where no CTL request is ever issued and the
     /// `controls` config field is never read.
     ctls: bool,
+    negotiated: u64,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     /// Parsed control elements (empty when CTLS was not negotiated
     /// or the device reports none). Order is device order.
     ctl_infos: Vec<CtlInfo>,
@@ -694,6 +700,8 @@ impl VirtioSoundPci {
             capture_info: None,
             capture_stream_id: None,
             ctls,
+            negotiated,
+            parked: IrqSafeSpinLock::new(None),
             ctl_infos: Vec::new(),
             jack_connected: IrqSafeSpinLock::new(Vec::new()),
             req_gate: DeviceGate::new(()),
@@ -809,6 +817,62 @@ impl VirtioSoundPci {
             q.free_chain(head as u32);
         }
         Ok(status)
+    }
+
+    fn queues(&self) -> [(u16, &QueueSlot); 4] {
+        [
+            (0, &self.control_q),
+            (1, &self.event_q),
+            (2, &self.tx_q),
+            (3, &self.rx_q),
+        ]
+    }
+
+    /// `virtsnd_freeze`. The sound core has stopped the streams: a stream that
+    /// still runs has its messages with the device, and refuses the sleep. A
+    /// device that failed was reset already.
+    fn freeze(&self) -> Result<(), VirtioPciError> {
+        let _gate = self.req_gate.lock();
+        if self.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let streams = [&self.playback, &self.capture];
+        if streams.iter().any(|s| s.started.load(Ordering::Acquire)) {
+            return Err(VirtioPciError::NoQueues);
+        }
+        // SAFETY: the driver owns the device, and the gate keeps requests out.
+        let parked = unsafe { park(&self.common, &self.queues()) }?;
+        *self.parked.lock() = Some(parked);
+        *self.event_slot_head.lock() = [None; 4];
+        for stream in streams {
+            stream.prepared.store(false, Ordering::Release);
+            *stream.params.lock() = None;
+        }
+        Ok(())
+    }
+
+    /// `virtsnd_restore`.
+    fn restore(&self) -> Result<(), VirtioPciError> {
+        let _gate = self.req_gate.lock();
+        let Some(parked) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        // SAFETY: the driver owns the device and the queue memory.
+        unsafe { unpark(&self.common, self.negotiated, parked, &self.queues()) }?;
+        // virtsnd_enable_event_vq
+        if let Some(q) = self.event_q.lock().as_mut() {
+            let mut heads = self.event_slot_head.lock();
+            for (slot, head) in heads.iter_mut().enumerate() {
+                *head = q.add_buffer(&[VirtqDesc {
+                    addr: self._event_buf.dma_addr().raw() + slot as u64 * 8,
+                    len: 8,
+                    flags: VIRTQ_DESC_F_WRITE,
+                    next: 0,
+                }]);
+            }
+        }
+        self.kick_event();
+        Ok(())
     }
 
     /// Notify the device that the tx queue has new buffers.
@@ -1649,6 +1713,32 @@ fn probed() -> Option<Arc<VirtioSoundPci>> {
     CONTROLLER.lock().clone()
 }
 
+/// The streams of the card, which stop before the device sleeps and go on when
+/// a program resumes them.
+struct Streams;
+
+impl AsyncSystemPm for Streams {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
+    fn prepare_suspend(&self) -> SystemPmFuture<'_> {
+        alloc::boxed::Box::pin(async {
+            let card = *CARD_INDEX.lock();
+            if let Some(card) = card {
+                narf_drivers_sound::suspend_hardware_card(card)
+                    .await
+                    .map_err(|_| DeviceSuspendError::Busy)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn resume_from_suspend(&self) -> SystemPmFuture<'_> {
+        alloc::boxed::Box::pin(async { Ok(()) })
+    }
+}
+
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLER.lock().is_some() {
         return Ok(());
@@ -1729,6 +1819,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Some(device.addr),
     );
     *CARD_INDEX.lock() = Some(card);
+    register_async_system_pm("virtio-snd", TcbArc::new(Streams));
+    let sleep = Calls {
+        freeze: || probed().map_or(Ok(()), |dev| dev.freeze()),
+        restore: || probed().map_or(Ok(()), |dev| dev.restore()),
+    };
+    crate::sleep::register("virtio-snd", cap, device, sleep);
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("vsnd0"),
         kind: narf_drivers::BoundKind::Audio,

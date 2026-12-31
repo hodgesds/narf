@@ -187,8 +187,13 @@ fn acpi_gpe_references_wake_mask_and_block_rewrites() -> TestResult {
     }
     // GPE 70 may wake, GPE 65 runs: disable_all clears both enables and
     // the status; the wake set brings back 70 only, the runtime set 65.
-    if acpi_set_gpe_wake_mask(70, true).is_err() || !in_wake_mask(70) {
-        return TestResult::Fail("wake mask not recorded");
+    if acpi_set_gpe_wake_mask(70, true) != Err(WakeGpeError::NotWake)
+        || acpi_mark_gpe_for_wake(70).is_err()
+        || in_wake_mask(70)
+        || acpi_set_gpe_wake_mask(70, true).is_err()
+        || !in_wake_mask(70)
+    {
+        return TestResult::Fail("only a GPE marked for wake enters the wake mask");
     }
     super::super::enable_gpe(65);
     if registers.byte(2) != 0x02 {
@@ -448,3 +453,49 @@ kernel_test_in!(
     "acpi/gpe_wake",
     polled_gpe_stays_off_until_its_handler_is_done
 );
+
+/// While only the wake GPEs are on (`acpi_enable_all_wakeup_gpes`): the EC's
+/// GPE is left out of the check for others, a GPE that is off counts for
+/// nothing, and one that was being served comes back on only if it wakes.
+#[cfg(target_arch = "x86_64")]
+fn wake_only_gpes_are_checked_and_served() -> TestResult {
+    let block = GpeBlockInfo {
+        address: 0x700,
+        byte_count: 4,
+        base_gsi: 64,
+        address_space: 1,
+        bit_offset: 0,
+        access_size: 1,
+    };
+    let mut bytes = [0, 0, 0, 0];
+    // SAFETY: serialized smoke owning the scoped register model.
+    let mut registers = match unsafe { __test_registers(block, &mut bytes) } {
+        Ok(model) => model,
+        Err(_) => return TestResult::Fail("GPE byte model registration failed"),
+    };
+    // GPE 66 is the EC's and wakes; 73 only runs.
+    super::super::enable_gpe(66);
+    super::super::enable_gpe(73);
+    let marked = acpi_mark_gpe_for_wake(66).is_ok() && acpi_set_gpe_wake_mask(66, true).is_ok();
+    registers.set_byte(1, 0x02);
+    let running = any_gpe_status_set(Some(66)) && !any_gpe_status_set(Some(73));
+    let begun = begin_dispatch_irq(block, 73, GpeDispatch::Edge);
+    enable_all_wakeup_gpes();
+    let served = !finish_dispatch(73, true) && registers.byte(2) == 0x04 && registers.byte(3) == 0;
+    registers.set_byte(1, 0x02);
+    let off = !any_gpe_status_set(Some(66));
+    registers.set_byte(0, 0x04);
+    let ec = !any_gpe_status_set(Some(66)) && any_gpe_status_set(None);
+    enable_all_runtime_gpes();
+    let back = registers.byte(2) == 0x04 && registers.byte(3) == 0x02;
+    drop(registers);
+    if !marked || !running || !off || !ec {
+        return TestResult::Fail("acpi_any_gpe_status_set differs from ACPICA");
+    }
+    if !begun || !served || !back {
+        return TestResult::Fail("a run-time GPE must stay off among the wake GPEs");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("acpi/gpe_wake", wake_only_gpes_are_checked_and_served);

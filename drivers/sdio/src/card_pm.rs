@@ -279,14 +279,20 @@ impl<R: Registers> Card<R> {
     /// so its CCCR function enables are the receipt that it kept power.
     fn resume_powered(&mut self, state: Suspended) -> Result<(), SdioError> {
         let io = self.controller.registers();
-        io.write8(SOFTWARE_RESET, RESET_CMD | RESET_DATA);
+        // `sdhci_init` with `soft` only for a host that kept its registers.
+        let reset = if io.host_off_card_on() {
+            RESET_ALL
+        } else {
+            RESET_CMD | RESET_DATA
+        };
+        io.write8(SOFTWARE_RESET, reset);
         self.controller
             .wait(Deadline::after_us(100_000), |io| {
                 let value = io.read8(SOFTWARE_RESET);
                 if value == u8::MAX {
                     Err(HostError::Gone)
                 } else {
-                    Ok(value & (RESET_CMD | RESET_DATA) == 0)
+                    Ok(value & reset == 0)
                 }
             })
             .map_err(|_| SdioError::HostError)?;

@@ -15,8 +15,15 @@
 //! A module build links ONLY these KSYMTAB imports — no kernel crates — so the
 //! `.ko`'s undefined-symbol set stays within the exported ABI (cargo narf's `nm -u`
 //! gate enforces it).
+//!
+//! A system sleep stops the port as the built-in driver does and arms the wake
+//! filters that ethtool chose; resume resets the controller and programs the
+//! same rings again (`__igc_shutdown`, `__igc_resume`).
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use crate::sleep;
+use crate::wake::{self, WakeOnLan};
 
 /// Intel.
 const IGC_VENDOR: u16 = 0x8086;
@@ -35,6 +42,9 @@ const CTRL_SLU: u32 = 1 << 6;
 const RXD_STAT_DD: u8 = 1 << 0;
 const RXD_STAT_EOP: u8 = 1 << 1;
 const TXD_STAT_DD: u8 = 1 << 0;
+/// What `igc_ethtool_get_wol` offers.
+const WAKE_MODES: u32 =
+    wake::WAKE_PHY | wake::WAKE_UCAST | wake::WAKE_MCAST | wake::WAKE_BCAST | wake::WAKE_MAGIC;
 const IMS_DEFAULT: u32 = (1 << 7) | (1 << 6) | (1 << 4) | (1 << 2) | (1 << 0);
 
 const TX_RING_LEN: usize = 64;
@@ -60,6 +70,14 @@ struct DeviceState {
     /// are separate executor tasks that can run on two CPUs at once.
     rx_busy: AtomicBool,
     ready: AtomicBool,
+    /// The board has no 2.5 Gb/s link.
+    gigabit: AtomicBool,
+    /// The queue and the other causes come through an MSI-X vector.
+    msix: AtomicBool,
+    /// Between the suspend and the resume of a system sleep.
+    asleep: AtomicBool,
+    /// The `WAKE_*` options that are armed.
+    wolopts: AtomicU32,
     tx_bufs: [AtomicU64; TX_RING_LEN],
     tx_addrs: [AtomicU64; TX_RING_LEN],
     rx_bufs: [AtomicU64; RX_RING_LEN],
@@ -79,6 +97,11 @@ impl DeviceState {
             tx_busy: AtomicBool::new(false),
             rx_busy: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            gigabit: AtomicBool::new(false),
+            msix: AtomicBool::new(false),
+            asleep: AtomicBool::new(false),
+            // `igc_probe`: the magic packet from the start.
+            wolopts: AtomicU32::new(wake::WAKE_MAGIC),
             tx_bufs: [const { AtomicU64::new(0) }; TX_RING_LEN],
             tx_addrs: [const { AtomicU64::new(0) }; TX_RING_LEN],
             rx_bufs: [const { AtomicU64::new(0) }; RX_RING_LEN],
@@ -219,6 +242,32 @@ fn tx_descriptor(address: u64, len: usize) -> [u8; DESC_LEN] {
     desc
 }
 
+/// Write one descriptor. `slot` is inside the ring, a 4-KiB allocation.
+fn write_descriptor(dev: u64, ring: u64, slot: usize, desc: &[u8; DESC_LEN]) -> Result<(), i32> {
+    let offset = (slot * DESC_LEN) as u64;
+    // SAFETY: the descriptor is readable, and the KABI checks the range.
+    if unsafe { narf_dma_write(dev, ring, offset, desc.as_ptr(), DESC_LEN) } == 0 {
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
+/// Hand the queue and the other causes to the vector, and unmask them.
+fn arm_interrupts(dev: u64, bar: u64) -> Result<(), i32> {
+    for (reg, value) in [
+        (0x1514, 0xc0000011),
+        (0x1700, 0x8080),
+        (0x1740, 0x8000),
+        (0x1680, 0x80000288),
+        (0x1524, 1),
+        (IGC_IMS, IMS_DEFAULT),
+    ] {
+        mmio_write(dev, bar, reg, value).map_err(|_| -5)?;
+    }
+    Ok(())
+}
+
 fn init_dma_rings(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
     // igc requires TDLEN/RDLEN to be 128-byte multiples. A page-sized
     // allocation keeps both rings naturally aligned and leaves growth room.
@@ -229,8 +278,6 @@ fn init_dma_rings(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
     if tx_ring == 0 || rx_ring == 0 {
         return Err(-12);
     }
-    let tx_ring_addr = dma_address(dev, tx_ring)?;
-    let rx_ring_addr = dma_address(dev, rx_ring)?;
 
     for slot in 0..TX_RING_LEN {
         // SAFETY: one persistent buffer per descriptor slot.
@@ -250,20 +297,6 @@ fn init_dma_rings(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
             return Err(-12);
         }
         let address = dma_address(dev, buffer)?;
-        let desc = rx_descriptor(address);
-        // SAFETY: the descriptor range lies inside the 4-KiB ring allocation.
-        if unsafe {
-            narf_dma_write(
-                dev,
-                rx_ring,
-                (slot * DESC_LEN) as u64,
-                desc.as_ptr(),
-                desc.len(),
-            )
-        } != 0
-        {
-            return Err(-5);
-        }
         state.rx_bufs[slot].store(buffer, Ordering::Relaxed);
         state.rx_addrs[slot].store(address, Ordering::Relaxed);
     }
@@ -272,16 +305,35 @@ fn init_dma_rings(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
     if unsafe { narf_dma_retain_on_teardown(dev, 1) } != 0 {
         return Err(-5);
     }
-    let regs = ModuleRegisters { dev, bar };
-    let mac = super::hardware::read_mac(&regs).map_err(|_| -5)?;
-    super::hardware::configure_tables(&regs, mac, 1500, &[0x6d; 40], &[0; 128]);
+    state.tx_ring.store(tx_ring, Ordering::Relaxed);
+    state.rx_ring.store(rx_ring, Ordering::Relaxed);
+    program_rings(state, &ModuleRegisters { dev, bar })
+}
+
+/// Program a controller that was just reset, with empty rings and every
+/// receive buffer posted, and start both units (`igc_configure`).
+fn program_rings(state: &DeviceState, regs: &ModuleRegisters) -> Result<(), i32> {
+    let dev = regs.dev;
+    let tx_ring = state.tx_ring.load(Ordering::Relaxed);
+    let rx_ring = state.rx_ring.load(Ordering::Relaxed);
+    let tx_ring_addr = dma_address(dev, tx_ring)?;
+    let rx_ring_addr = dma_address(dev, rx_ring)?;
+    for slot in 0..TX_RING_LEN {
+        write_descriptor(dev, tx_ring, slot, &[0; DESC_LEN])?;
+    }
+    for (slot, address) in state.rx_addrs.iter().enumerate() {
+        let desc = rx_descriptor(address.load(Ordering::Relaxed));
+        write_descriptor(dev, rx_ring, slot, &desc)?;
+    }
+    let mac = super::hardware::read_mac(regs).map_err(|_| -5)?;
+    super::hardware::configure_tables(regs, mac, 1500, &[0x6d; 40], &[0; 128]);
     // This copy datapath delivers the buffer as received and never reads the
     // descriptor's VLAN field, and the interface it registers advertises no
     // RX VLAN offload. Keep tags in the frame (Linux `igc_vlan_mode` without
     // `NETIF_F_HW_VLAN_CTAG_RX`) instead of letting CTRL.VME drop them.
-    super::hardware::vlan_mode(&regs, false);
+    super::hardware::vlan_mode(regs, false);
     super::hardware::queue_sized(
-        &regs,
+        regs,
         0,
         tx_ring_addr,
         rx_ring_addr,
@@ -289,7 +341,7 @@ fn init_dma_rings(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
         RX_RING_LEN,
     )
     .map_err(|_| -5)?;
-    super::hardware::activate_queues(&regs, &[RX_RING_LEN], || {
+    super::hardware::activate_queues(regs, &[RX_RING_LEN], || {
         // SAFETY: all programmed rings and buffers belong to this retained
         // context. The ABI verifies the Command readback before activation.
         if unsafe { narf_pci_enable(dev, PCI_CMD_BUS_MASTER) } != 0 {
@@ -298,8 +350,6 @@ fn init_dma_rings(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
         Ok(())
     })
     .map_err(|_| -5)?;
-    state.tx_ring.store(tx_ring, Ordering::Relaxed);
-    state.rx_ring.store(rx_ring, Ordering::Relaxed);
     state.tx_tail.store(0, Ordering::Relaxed);
     state.rx_head.store(0, Ordering::Relaxed);
     Ok(())
@@ -316,7 +366,11 @@ fn transmit_frame(state: &DeviceState, frame: &[u8]) -> i32 {
     {
         return -11; // -EAGAIN
     }
-    let rc = transmit_frame_locked(state, frame);
+    let rc = if state.asleep.load(Ordering::Acquire) {
+        -100 // -ENETDOWN
+    } else {
+        transmit_frame_locked(state, frame)
+    };
     state.tx_busy.store(false, Ordering::Release);
     rc
 }
@@ -498,11 +552,16 @@ extern "C" fn datapath_poll(dev_token: u64) -> i32 {
     {
         return 0;
     }
-    let bar = state.bar0.load(Ordering::Acquire);
-    // ICR is read-to-clear. IRQ delivery and periodic fallback share this
-    // callback, so acknowledging here is safe for both modes.
-    let _ = mmio_read(dev_token, bar, IGC_ICR);
-    let rc = poll_receive(state, dev_token, bar);
+    let rc = if state.asleep.load(Ordering::Acquire) {
+        // The poller stays for after the sleep. The registers stay alone.
+        0
+    } else {
+        let bar = state.bar0.load(Ordering::Acquire);
+        // ICR is read-to-clear. IRQ delivery and periodic fallback share this
+        // callback, so acknowledging here is safe for both modes.
+        let _ = mmio_read(dev_token, bar, IGC_ICR);
+        poll_receive(state, dev_token, bar)
+    };
     state.rx_busy.store(false, Ordering::Release);
     rc
 }
@@ -520,6 +579,7 @@ fn probe_device(dev_token: u64, gigabit: bool) -> i32 {
         Ok(state) => state,
         Err(errno) => return errno,
     };
+    state.gigabit.store(gigabit, Ordering::Relaxed);
     // SAFETY: C-ABI kernel export; `dev_token` is the call-gated handle this
     // probe was invoked with.
     if unsafe { narf_pci_prepare_probe(dev_token) } != 0 {
@@ -680,20 +740,10 @@ fn probe_device(dev_token: u64, gigabit: bool) -> i32 {
         {
             return -5;
         }
-        for (reg, value) in [
-            (0x1514, 0xc0000011),
-            (0x1700, 0x8080),
-            (0x1740, 0x8000),
-            (0x1680, 0x80000288),
-            (0x1524, 1),
-        ] {
-            if mmio_write(dev_token, bar0, reg, value).is_err() {
-                return -5;
-            }
+        if let Err(errno) = arm_interrupts(dev_token, bar0) {
+            return errno;
         }
-        if mmio_write(dev_token, bar0, IGC_IMS, IMS_DEFAULT).is_err() {
-            return -5;
-        }
+        state.msix.store(true, Ordering::Release);
     } else if msix != -95 {
         return msix;
     }
@@ -705,8 +755,151 @@ fn probe_device(dev_token: u64, gigabit: bool) -> i32 {
         return -5;
     }
 
+    if let Err(errno) = sleep::register(dev_token, system_sleep) {
+        return errno;
+    }
+    if wake::offer(dev_token, ifindex, state, ethtool).is_err() {
+        log("igc(.ko): no ethtool operations; wake on LAN keeps its default\n");
+    }
+
     log("igc(.ko): DMA rings + copy-mode netif live in selected frame\n");
     0
+}
+
+/// `igc_ethtool_get_wol` and `igc_ethtool_set_wol`.
+impl WakeOnLan for DeviceState {
+    fn wol(&self) -> (u32, u32) {
+        (WAKE_MODES, self.wolopts.load(Ordering::Acquire))
+    }
+
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        if wolopts & !WAKE_MODES != 0 {
+            return Err(-95);
+        }
+        self.wolopts.store(wolopts, Ordering::Release);
+        Ok(wolopts != 0)
+    }
+}
+
+extern "C" fn ethtool(
+    token: u64,
+    op: u32,
+    request: *const u8,
+    request_len: usize,
+    reply: *mut u8,
+    reply_cap: usize,
+    reply_len: *mut usize,
+) -> i32 {
+    let Some(state) = device_state(token) else {
+        return -19;
+    };
+    if state.asleep.load(Ordering::Acquire) {
+        return -16;
+    }
+    let call = wake::Call {
+        op,
+        request,
+        request_len,
+        reply,
+        reply_cap,
+        reply_len,
+    };
+    // SAFETY: the arguments of this very callback.
+    unsafe { wake::answer(token, state, &call) }
+}
+
+/// The callback of a system sleep.
+extern "C" fn system_sleep(token: u64, event: u32, _arg: u32) -> i32 {
+    let Some(state) = device_state(token) else {
+        return -19;
+    };
+    let regs = ModuleRegisters {
+        dev: token,
+        bar: state.bar0.load(Ordering::Acquire),
+    };
+    match event {
+        sleep::SUSPEND => suspend(state, &regs),
+        sleep::RESUME => resume(state, &regs),
+        _ => 0,
+    }
+}
+
+/// `__igc_shutdown`: stop the port, arm the wake filters or power the PHY
+/// down, and give the function back to the firmware.
+fn suspend(state: &DeviceState, regs: &ModuleRegisters) -> i32 {
+    if !state.ready.load(Ordering::Acquire) {
+        // A port that did not come up has nothing to stop.
+        return 0;
+    }
+    // No pass starts from here on; wait for those that run.
+    state.asleep.store(true, Ordering::Release);
+    let (Some(_tx), Some(_rx)) = (sleep::claim(&state.tx_busy), sleep::claim(&state.rx_busy))
+    else {
+        return sleep::AGAIN;
+    };
+    let wolopts = state.wolopts.load(Ordering::Acquire);
+    let stopped =
+        super::hardware::quiesce(regs, 1).and_then(|()| super::hardware::wake(regs, wolopts));
+    if stopped.is_err() {
+        // As the built-in driver: no sleep, and the port runs on.
+        log("igc(.ko): the port did not stop for a sleep\n");
+        let _ = wake_up(state, regs);
+        return -5;
+    }
+    super::hardware::release_control(regs);
+    0
+}
+
+/// `__igc_resume`.
+fn resume(state: &DeviceState, regs: &ModuleRegisters) -> i32 {
+    if !state.asleep.load(Ordering::Acquire) {
+        return 0;
+    }
+    match wake_up(state, regs) {
+        Ok(()) => 0,
+        Err(errno) => errno,
+    }
+}
+
+/// Start the port again and let the passes run. A port that does not start
+/// stays down.
+fn wake_up(state: &DeviceState, regs: &ModuleRegisters) -> Result<(), i32> {
+    let mut memory = [core::mem::MaybeUninit::uninit(); super::hardware::WUPM_BYTES];
+    let started = restart(state, regs, &mut memory);
+    if started.is_err() {
+        log("igc(.ko): no restart after a sleep; interface down\n");
+        let _ = super::hardware::quiesce(regs, 1);
+        state.ready.store(false, Ordering::Release);
+    }
+    state.asleep.store(false, Ordering::Release);
+    if let Some(packet) = started? {
+        let ifindex = state.ifindex.load(Ordering::Acquire);
+        // SAFETY: the packet stays writable for this synchronous delivery, and
+        // `ifindex` is the interface registered on `dev`.
+        let _ = unsafe { narf_netif_rx(regs.dev, ifindex, packet.as_mut_ptr(), packet.len()) };
+    }
+    Ok(())
+}
+
+/// Reset the controller and run the program of the probe with empty rings.
+/// Returns the packet that woke the system, read into `memory`.
+fn restart<'a>(
+    state: &DeviceState,
+    regs: &ModuleRegisters,
+    memory: &'a mut [core::mem::MaybeUninit<u8>; super::hardware::WUPM_BYTES],
+) -> Result<Option<&'a mut [u8]>, i32> {
+    super::hardware::reset(regs, 1).map_err(|_| -5)?;
+    // Before the status goes.
+    let woke = super::hardware::wake_packet(regs, memory);
+    super::hardware::disarm_wake(regs);
+    super::hardware::setup_phy(regs, state.gigabit.load(Ordering::Relaxed)).map_err(|_| -5)?;
+    program_rings(state, regs)?;
+    let ctrl = mmio_read(regs.dev, regs.bar, IGC_CTRL)?;
+    mmio_write(regs.dev, regs.bar, IGC_CTRL, ctrl | CTRL_SLU)?;
+    if state.msix.load(Ordering::Acquire) {
+        arm_interrupts(regs.dev, regs.bar)?;
+    }
+    Ok(woke)
 }
 
 /// Register igc's primary match through the kernel ABI.
@@ -786,3 +979,7 @@ pub fn exit() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "module_tests.rs"]
+mod tests;

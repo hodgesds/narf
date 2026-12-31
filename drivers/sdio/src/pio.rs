@@ -73,6 +73,11 @@ pub trait Registers {
     fn pm_caps(&mut self) -> crate::sdio::function::PmFlags {
         crate::sdio::function::PmFlags::NONE
     }
+    /// `SDHCI_QUIRK2_HOST_OFF_CARD_ON`: in a sleep the host loses its power
+    /// also when the card keeps it.
+    fn host_off_card_on(&self) -> bool {
+        false
+    }
     /// Grant host DMA: Linux `sdhci_pci_enable_dma` -> `pci_set_master`.
     /// The platform owner enables and reads back bus mastering and returns
     /// the `narf_io` DMA facts of the host function (coherence, pool,

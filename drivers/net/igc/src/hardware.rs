@@ -7,6 +7,7 @@
 //! Register access and deadlines are injected so tests run the real protocol.
 
 use super::protocol::IgcError;
+use core::mem::MaybeUninit;
 
 #[cfg(feature = "builtin")]
 pub(crate) fn wait_until(us: u64, ready: impl FnMut() -> bool) -> bool {
@@ -1018,7 +1019,6 @@ pub(crate) fn set_rss_fields(r: &impl Registers, udp4: bool, udp6: bool) {
 
 /// Linux wake flags differ from WUFC. Engines remain DMA-disabled while
 /// the always-on wake comparator and PHY stay powered in D3.
-#[cfg(feature = "builtin")]
 pub(crate) fn wake(r: &impl Registers, flags: u32) -> Result<bool, IgcError> {
     if flags & !0x2f != 0 {
         return Err(IgcError::Other("unsupported wake flags"));
@@ -1028,10 +1028,14 @@ pub(crate) fn wake(r: &impl Registers, flags: u32) -> Result<bool, IgcError> {
         filter &= !1;
     }
     if filter != 0 {
-        r.write(0, r.read(0) | 0x00100000);
+        // igc_setup_rctl: the receive unit runs, its queues do not.
+        let mut rctl = r.read(0x100) & !(0x3000 | 0xc0 | 0x30000 | 4);
+        rctl |= 2 | 0x20 | 0x8000 | 0x0400_0000; // EN, LPE, BAM, SECRC
         if flags & 4 != 0 {
-            r.write(0x100, r.read(0x100) | 0x10);
+            rctl |= 0x10; // MPE
         }
+        r.write(0x100, rctl);
+        r.write(0, r.read(0) | 0x00100000);
         phy_transaction(r, || {
             let v = mdio(r, 0, None)?;
             mdio(r, 0, Some(v & !0x800))?;
@@ -1046,6 +1050,50 @@ pub(crate) fn wake(r: &impl Registers, flags: u32) -> Result<bool, IgcError> {
     }
     r.flush();
     Ok(filter != 0)
+}
+
+/// Clear the wake filters and, as `__igc_resume` does, the wake status (W1C).
+pub(crate) fn disarm_wake(r: &impl Registers) {
+    r.write(0x5800, 0);
+    r.write(0x5808, 0);
+    r.write(0x5810, u32::MAX);
+}
+
+/// What the wake packet memory holds of a packet (`IGC_WUPM_BYTES`).
+pub(crate) const WUPM_BYTES: usize = 128;
+/// The filters that keep their packet (`WAKE_PKT_WUS`): directed exact, ARP,
+/// IPv4, IPv6 and neighbor solicitation.
+const WAKE_PKT_WUS: u32 = 0x4 | 0x20 | 0x40 | 0x80 | 0x400;
+
+/// The packet that woke the system (`igc_deliver_wake_packet`), read into
+/// `memory` before [`disarm_wake`] clears the status. `None` when no packet
+/// did, or when the controller did not keep all of it.
+pub(crate) fn wake_packet<'a>(
+    r: &impl Registers,
+    memory: &'a mut [MaybeUninit<u8>; WUPM_BYTES],
+) -> Option<&'a mut [u8]> {
+    const ETH_HLEN: usize = 14;
+    if r.read(0x5810) & WAKE_PKT_WUS == 0 {
+        return None;
+    }
+    let len = (r.read(0x5900) & 0xfff) as usize; // WUPL
+    if !(ETH_HLEN..=WUPM_BYTES).contains(&len) {
+        return None;
+    }
+    for (i, word) in memory[..len.next_multiple_of(4)].chunks_mut(4).enumerate() {
+        let bytes = r.read(0x5a00 + i as u64 * 4).to_le_bytes(); // WUPM
+        for (slot, byte) in word.iter_mut().zip(bytes) {
+            slot.write(byte);
+        }
+    }
+    // SAFETY: the loop wrote the first `len` bytes, and `memory` stays lent
+    // for as long as the slice lives.
+    Some(unsafe { core::slice::from_raw_parts_mut(memory.as_mut_ptr().cast::<u8>(), len) })
+}
+
+/// `igc_release_hw_control`: the firmware may take the function over.
+pub(crate) fn release_control(r: &impl Registers) {
+    r.write(0x18, r.read(0x18) & !0x1000_0000);
 }
 
 #[cfg(feature = "builtin")]

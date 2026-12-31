@@ -23,6 +23,7 @@ path = "src/lib.rs"
 [dependencies]
 narf-drivers-storage-core = { path = "../core" }
 narf-bus                  = { path = "../../../bus" }
+narf-io                   = { path = "../../../io" }
 narf-firmware-fdt         = { path = "../../../firmware/fdt" }
 narf-lib                  = { path = "../../../lib" }
 narf-kernel-test          = { path = "../../../verification/kernel-test" }

@@ -249,7 +249,7 @@ fn smoke_rtc_cmos_event_ends_a_suspend() -> TestResult {
     pm_wakeup_clear();
     let before = pm_wakeup_pending();
     rtc_handler();
-    let ended = pm_wakeup_pending() && s2idle::last_wake_source() == Some(WakeSource::RtcAlarm);
+    let ended = pm_wakeup_pending();
     pm_wakeup_clear();
     let off = wakeup::wakeup_store(device, b"disabled").is_ok();
     rtc_handler();

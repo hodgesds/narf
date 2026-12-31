@@ -203,6 +203,13 @@ layout), mask, then Multi-Message Enable and Enable last; it reads the whole
 capability back and fails unless it equals the snapshot. Drivers use it after
 a D3hot->D0 transition that kept the function owner (e.g. rtw89 WoW).
 
+The vectors of a multi-message function share one Mask Bits register. The bus
+layer keeps what each register holds (Linux `msi_desc::pci.msi_mask`) and
+changes it under one lock (`dev->msi_lock`): masking or unmasking a vector
+writes that value and never reads the register back. `restore_msi` writes it
+too, in place of the snapshot's mask, for a function whose vectors
+`activate_msi` set up. The vectors start unmasked.
+
 The bus layer keeps every mapped MSI-X table reachable (Linux
 `dev->msix_base` + the MSI descriptors): the first `MsixTable` access that
 maps the table BAR registers it by bus address; dropping the table forgets
@@ -369,8 +376,9 @@ semaphore (10-second deadline), issue reset, wait one second without device
 access, wait up to two seconds for vendor ID, restore PCIe Device/Link
 Control and the type-0 header with Command last. Callers must own a fresh,
 parked D0 function without live DMA/IRQ resources. The module entry
-`driver_match::module_mlx4_reset(owner, token)` enforces the fresh-resource
-condition and exact owner/token lookup; `narf_mlx4_reset` exposes it through
+`driver_match::module_mlx4_reset(owner, token, resuming)` enforces the
+fresh-resource condition, except for a device whose RESUME callback runs, and
+exact owner/token lookup; `narf_mlx4_reset` exposes it through
 the KABI. Saved configuration remains kernel-owned, and no arbitrary PCI
 header writes become available to modules. Waits hold no context spinlock
 and block nested executor polling. Successful ownership is retained for
@@ -449,7 +457,8 @@ every registered table and calls the first hit's probe with the full node
 path. A node binds once (recorded by path); a probe error leaves it unbound
 for a later walk. A bus core whose devices are not platform devices (SPI,
 serdev) registers a retry for its own deferred probes, which every
-`probe_all_dt` runs after the walk, also with no Devicetree; its devices
+`probe_all_dt` runs after the walk, also with no Devicetree. A PCI walk that
+bound a device runs them too (`driver_deferred_probe_trigger`). Its devices
 each hold a `probe_slot::ProbeSlot`, which loses no driver or provider that
 registers during a probe (`attach`, `retry`, `trigger`). Walks are
 idempotent, so each DT driver's
@@ -657,7 +666,7 @@ As implemented today, hot-plug events flow as `HotplugEvent` via
 `probe_all` on attach and routes detach to the bound driver's
 remove hook (§9.6). The bridge-ISR event source is
 `pcie_port` (Linux `pcieport`): a class-06:04 match that wires
-one MSI vector per root/downstream port to
+the interrupt of a root/downstream port to
 `pcie_aer::service_root_ports`, `hotplug::hotplug_isr` and the DPC
 service, enables AER root-error reporting on root ports and Slot
 Control `HPIE|PDC` on hot-plug-capable slots. The interrupt handler
@@ -669,7 +678,36 @@ drivers, so a driver is never probed or removed in the middle of a
 recovery. When a port had several errors at once, the functions
 below it with an error on record are all recovered (Linux
 `find_source_device`).
-The PME port service and INTx fallback remain unwired.
+For a system sleep, `pcie_port::suspend_services(addr)` turns the AER and DPC
+interrupts off, and the PME one unless it may wake the system, and notes the serial number of the card in a hot-plug slot,
+`resume_noirq_services(addr)` drops the slot events of the resume and returns
+`false` when another card is in the slot, and `resume_services(addr)` turns the
+services on again and brings a slot up or down that was filled, emptied or
+changed in the sleep.
+A port gets its interrupt as `pcie_init_service_irqs` chooses it: one MSI, else
+the MSI-X entries that its services name (`pcie_message_numbers`), else INTx.
+`pcie_pme=nomsi` puts a port with PME on INTx. `set_intx_request(request)` gives
+the bus the function that routes a port's pin and installs the handler, which
+`narf_power::pci_intx::serve_ports` sets before the ports are probed. The handler
+of a shared line looks at the sources of its own port, clears each one that is
+raised, queues the same work and answers `IrqStatus::None` if none was. It takes
+the slot events out of Slot Status and keeps them for the work, and clears the
+interrupt of DPC but not its trigger. A port that gets no interrupt has no
+services and keeps its link setup.
+
+`pcie_pme` is the native PME service (Linux v7.4 `drivers/pci/pcie/pme.c`) of a
+root port or Root Complex Event Collector whose firmware granted PME through
+`_OSC`. The probe turns the PME interrupt off, clears Root Status, marks the port
+and the functions whose PME comes through it (those below it, or the integrated
+endpoints of the collector, `rcec.c`) as able to wake the system, and turns the
+interrupt on. The interrupt handler turns it off and starts a task. The task takes
+one message after the other out of Root Status, hands its requester ID to
+`set_request_handler`'s handler (`power/`), and turns the interrupt on again. It
+waits a second at most for a message that the port calls pending, where Linux has
+no limit. In a sleep the interrupt wakes the system (`enable_irq_wake`) if the
+port or a function below it may do that, or if the driver of one armed its PME
+itself (`pci::pme::armed_by_driver`). It is off otherwise.
+
 Error recovery is `pcie_recovery::do_recovery` (Linux
 `pcie_do_recovery` voting: `error_detected` → `mmio_enabled` /
 slot-reset → `resume`); `do_recovery_with_flr` backs its reset arm
@@ -959,6 +997,13 @@ the demux re-dispatches each recorded child vector through
 spurious. Legacy MSI collapses onto one entry, as the remap
 ignores message data — MSI's only per-vector signal.
 
+System sleep: `narf_power::vmd_pm` gives the bridge of the built-in driver and of
+the module its callbacks. In the suspend the bridge vectors lose their demux
+(`vmd_suspend`); in the resume `enable_msi_remapping` clears `MSI_RMP_DIS` again
+and the demux comes back (`vmd_resume`). The children keep their entries. The
+bridge is the parent of the functions on the root bus of its domain
+(`device_link::pci_parent_in`), so they suspend before it and resume after it.
+
 ### 3.12 Loadable wireless host services
 
 `module_wireless::register(&'static Host)` installs a permanent family host,
@@ -1003,8 +1048,13 @@ pub mod module_usb {
     pub const MATCH_INT_CLASS: u16 = 1 << 1;
     pub const MATCH_INT_SUBCLASS: u16 = 1 << 2;
     pub const MATCH_INT_PROTOCOL: u16 = 1 << 3;
+    pub const DRIVER_RESET_RESUME: u16 = 1 << 4;  // no match: Linux usb_driver.reset_resume
+    pub const DRIVER_SUPPORTS_AUTOSUSPEND: u16 = 1 << 5; // no match: usb_driver.supports_autosuspend
+    pub const DRIVER_DISABLE_HUB_INITIATED_LPM: u16 = 1 << 6; // no match: the field of the same name
     pub struct ModuleUsbMatch { pub vendor_id: u16, pub product_id: u16,
-        pub class: Option<u8>, pub subclass: Option<u8>, pub protocol: Option<u8> }
+        pub class: Option<u8>, pub subclass: Option<u8>, pub protocol: Option<u8>,
+        pub reset_resume: bool, pub supports_autosuspend: bool,
+        pub disable_hub_initiated_lpm: bool }
     impl ModuleUsbMatch {
         pub fn from_flags(flags: u16, vendor: u16, product: u16,
             class: u8, subclass: u8, protocol: u8) -> Result<Self, i32>;
@@ -1022,7 +1072,7 @@ pub mod module_usb {
 }
 ```
 
-`from_flags` rejects no/unknown flags and a vendor/product match on the
+`from_flags` rejects no match flag, unknown flags and a vendor/product match on the
 reserved VID 0. A module USB probe only ever runs through
 `call_module_usb_probe`, i.e. the same module probe call gate as PCI
 (§3.6): no gate installed means `-ENODEV`, never a direct call into module
@@ -1041,7 +1091,8 @@ pub mod module_usb {
     pub struct Datapath {                         // all fields are fn pointers
         pub config_descriptor, pub configure, pub control, pub transfer,
         pub poll, pub cancel, pub serial_register, pub serial_tx, pub serial_rx,
-        pub wait, pub context_live,
+        pub wait, pub context_live, pub take_reset, pub rebind,
+        pub autopm_get, pub autopm_get_now, pub autopm_put, pub needs_remote_wakeup,
     }
     pub fn register_datapath(d: &'static Datapath) -> Result<(), i32>; // other = -EBUSY
     pub fn config_descriptor(owner: u64, token: u64, out: &mut [u8]) -> (i32, usize);
@@ -1058,6 +1109,17 @@ pub mod module_usb {
     /// (0; collect with `poll`) or `timeout_ns` (1 ns..=1 s) passes.
     pub fn wait(owner: u64, token: u64, urb: u64, timeout_ns: u64) -> i32;
     pub fn context_live(owner: u64, token: u64) -> bool;
+    /// Whether the device was reset and set up again since the last call.
+    pub fn take_reset(owner: u64, token: u64) -> bool;
+    /// Unbind the device from its driver and probe it again.
+    pub fn rebind(owner: u64, token: u64);
+    /// `usb_autopm_get_interface`: ends once the device is awake, with length 1
+    /// if it was reset for that.
+    pub fn autopm_get(owner: u64, token: u64, done: Completion) -> Result<u64, i32>;
+    /// The same for a caller that cannot await: 1 after a reset, 0 or an errno.
+    pub fn autopm_get_now(owner: u64, token: u64) -> i32;
+    pub fn autopm_put(owner: u64, token: u64) -> i32;
+    pub fn needs_remote_wakeup(owner: u64, token: u64, on: bool) -> i32;
     pub fn call_module_usb_callback(owner: u64, cb: ModuleCallbackFn, cookie: u64) -> i32;
 }
 ```
@@ -1159,13 +1221,22 @@ pub fn wakeup::device_set_wakeup_enable(cap: &Cap<BusDeviceCap, Write>, device: 
                                         enable: bool) -> Result<(), WakeupError>;
 pub fn wakeup::device_init_wakeup(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice,
                                   enable: bool) -> Result<(), WakeupError>;
-pub fn wakeup::device_can_wakeup(device: &BusDevice) -> bool;
+pub fn wakeup::device_can_wakeup(device: impl Into<WakeupDevice>) -> bool;
 pub fn wakeup::device_may_wakeup(device: impl Into<WakeupDevice>) -> bool;
 // wakeup sources and the power/wakeup* sysfs group:
 pub struct wakeup::WakeupStats { event_count, active_count, relax_count, expire_count,
     wakeup_count, active, total_time_ns, max_time_ns, last_time_ns, timer_expires_ns }
-pub enum wakeup::WakeupDevice { Bus(BusAddr), Platform(&'static str /* dev_name */) } // From<&BusDevice>
+pub enum wakeup::WakeupDevice { Bus(BusAddr), Platform(&'static str /* dev_name */),
+    Acpi(&'static str /* dev_name */), Usb(UsbName), I2c(&'static str /* dev_name */) } // From<&BusDevice>
 pub fn wakeup::platform_device_init_wakeup(name: &'static str) -> Result<WakeupDevice, WakeupError>;
+pub fn wakeup::platform_device_set_wakeup_capable(name: &'static str) -> WakeupDevice; // no source yet
+// a USB device, by its place: bus, root port, route string. Displays as its dev_name (`1-2.3`).
+pub fn wakeup::UsbName::new(bus: u8, root_port: u8, route: u32) -> UsbName;
+// starts anew at each new device; `enable` counts only for a capable one
+pub fn wakeup::usb_device_init_wakeup(name: UsbName, capable: bool, enable: bool) -> WakeupDevice;
+pub fn wakeup::usb_device_remove_wakeup(name: UsbName);
+pub fn wakeup::i2c_wakeup_device(name: &str) -> WakeupDevice;                          // keeps the name for good
+pub fn wakeup::i2c_device_init_wakeup(device: WakeupDevice, enable: bool);
 pub fn wakeup::pm_wakeup_event(device: impl Into<WakeupDevice>, msec: u32);
 pub fn wakeup::pm_wakeup_hard_event(device: impl Into<WakeupDevice>);
 pub fn wakeup::wakeup_stats(device: impl Into<WakeupDevice>) -> Option<WakeupStats>;
@@ -1186,7 +1257,12 @@ pub fn wakeup::dev_pm_set_wake_irq(cap, device, vector: u8) -> Result<(), Wakeup
 pub fn wakeup::dev_pm_clear_wake_irq(cap, device) -> Result<(), WakeupError>;
 pub fn wakeup::device_wake_irq(device: &BusDevice) -> Option<u8>;
 pub fn wakeup::device_wakeup_arm_wake_irqs();      // dpm_suspend_noirq
+pub fn wakeup::device_wakeup_enable_wake_irqs();   // dpm_suspend_noirq, after suspend_device_irqs
 pub fn wakeup::device_wakeup_disarm_wake_irqs();   // dpm_resume_noirq
+// a wake IRQ that is no vector of its own, such as a GPIO pin:
+pub trait wakeup::WakeLine { fn set_wake(&self, on: bool) -> bool; fn enable(&self); }
+pub fn wakeup::dev_pm_set_wake_line(device: WakeupDevice, line: Arc<dyn WakeLine>) -> Result<(), WakeupError>; // -EEXIST
+pub fn wakeup::dev_pm_clear_wake_line(device: WakeupDevice);
 // device PM QoS flags (drivers/base/power/qos.c):
 pub const pm_qos::PM_QOS_FLAG_NO_POWER_OFF: u32;
 pub enum pm_qos::PmQosFlagsStatus { Undefined, None, Some, All }
@@ -1209,8 +1285,11 @@ device capability's epoch; queries need none.
 A platform device (`WakeupDevice::Platform`) is on no bus, so the registry has
 no capability for it. The code that creates it calls
 `platform_device_init_wakeup`, which is `device_init_wakeup(dev, true)`, and
-after that only its `power/wakeup` file changes it. There are two:
-`alarmtimer.0.auto` (`power/` §3.3) and `rtc_cmos` (`drivers/` §3.13).
+after that only its `power/wakeup` file changes it.
+`platform_device_set_wakeup_capable` leaves it `disabled` until the file, or the
+driver, enables it. These are `alarmtimer.0.auto` (`power/` §3.3), `rtc_cmos`
+(`drivers/` §3.13), the ACPI buttons and lids (`drivers/` §3.16) and the PS/2
+ports `serio0` and `serio1` (`drivers/input/`).
 
 An attached source carries `struct wakeup_source`'s statistics, reset with
 the source. `pm_wakeup_event(dev, msec)` is `pm_wakeup_ws_event`: the event
@@ -1227,7 +1306,12 @@ Such an event ends a suspend only if userspace saved the event count before
 (`wakeup_count::pm_system_wakeup`): it counts in `pm_abort_suspend`, which
 `pm_wakeup_pending()` reads and `pm_wakeup_clear()` resets when a suspend begins,
 and calls the hook of `set_s2idle_wake`, which wakes the CPU that waits in
-suspend-to-idle.
+suspend-to-idle. An interrupt of a wake-armed line does the same
+(`pm_system_irq_wakeup`; `pm_wakeup_clear()` installs the hook in
+`narf_interrupts::wake`). `pm_system_cancel_wakeup()` takes one wakeup back.
+`acpi_pm_wakeup_event(name)` is a hard event only while `acpi_s2idle_wakeup()`
+is set, that is, while suspend-to-idle handles ACPI events
+(`set_acpi_s2idle_wakeup`).
 
 `wakeup_show` / `wakeup_store` are `power/wakeup`
 (`enabled` / `disabled`, an empty line or `-EINVAL` without the
@@ -1252,7 +1336,12 @@ by `device_wakeup_arm_wake_irqs` when the device may wake, which the
 `device_pm` fan-out (`power/` §3.5) runs before the noirq suspend phase;
 `device_wakeup_disarm_wake_irqs` after the noirq resume undoes exactly the
 vectors that were armed (Linux re-evaluates `device_may_wakeup`; NARF's
-resume side also runs after suspends that never armed). `pm_qos` keeps
+resume side also runs after suspends that never armed). The pin of a GPIO
+controller is a `WakeLine` instead (`dev_pm_set_wake_line`), armed and disarmed
+at the same places. Its driver has it off in the sleep, so
+`device_wakeup_enable_wake_irqs` turns the armed ones on, once the vectors wake
+the system (`IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND` in `suspend_device_irq`). A level
+that came meanwhile then wakes it at once. `pm_qos` keeps
 `DEV_PM_QOS_FLAGS` requests per device; `dev_pm_qos_flags` is
 `__dev_pm_qos_flags` (undefined without a request, else NONE / SOME / ALL of
 the union against the mask). ACPI device PM caps the D-state at D2 and the
@@ -1404,10 +1493,43 @@ pub fn pcie_aer_stats::{has_aer, is_rootport, dev_correctable, dev_fatal, dev_no
 pub fn iommu_group::{groups_active, group_id, groups, type_show, type_store, reserved_regions}(..);
 pub fn vgaarb::{is_vga, default_device, boot_vga, set_firmware_framebuffer, set_integrated_gpu_hook}(..);
 pub fn pci_slot::slots() -> Vec<PciSlot>;                      // address / max / cur bus speed
+pub fn pci_state::save_state(&Cap<BusDeviceCap, Write>, &BusDevice) -> Result<SavedPciState, PciError>;
+pub fn pci_state::restore_state(&Cap<BusDeviceCap, Write>, &BusDevice, &SavedPciState) -> Result<(), PciError>;
+pub fn pci_state::{suspend_ptm, resume_ptm, clear_root_pme_status, disable_enabled_device,
+    reenable_device, port_power, is_port_function}(..);
+pub fn pci_osc::ports_disabled() -> bool;                      // pcie_ports=compat
 pub fn pci_firmware::set_acpi_name_hook(fn(&BusDevice) -> Option<AcpiName>);
+pub enum pci_fixup::Pass { Header, Final, ResumeEarly, Resume }   // enum pci_fixup_pass
+pub fn pci_fixup::run(Pass, &BusDevice);                         // pci_fixup_device
+pub fn pci_ready::wait_for_secondary_bus(&Cap<BusDeviceCap, Write>, bridge: &BusDevice, delay_ms: u64) -> bool;
+pub fn pci_ready::answers(&BusDevice) -> bool;                   // the test of pci_dev_wait
+pub fn pci_ready::retrain_link_above(&Cap<BusDeviceCap, Write>, &BusDevice) -> bool;  // pcie_failed_link_retrain
+pub fn amd_smn::{read(PhysAddr, u32) -> Option<u32>, write(PhysAddr, u32, u32) -> bool};
+pub fn iosf_mbi::find() -> Option<Mailbox>;   // the units inside a Bay Trail or Cherry Trail
+impl iosf_mbi::Mailbox {                      // iosf_mbi_read, _write, _modify
+    pub fn read(&self, port: u8, op: u8, offset: u32) -> Option<u32>;
+    pub fn write(&self, port: u8, op: u8, offset: u32, value: u32) -> Option<()>;
+    pub fn modify(&self, port: u8, op: u8, offset: u32, value: u32, mask: u32) -> Option<()>;
+}
 ```
 
-This is the state Linux keeps in `struct pci_dev` for its sysfs files;
+`pci_fixup` holds the fixups of drivers/pci/quirks.c and arch/x86/pci/fixup.c
+that write registers which the firmware programs again when the system leaves a
+sleep: the mode of AMD and JMicron SATA controllers, Ricoh's MMC function, the
+HD-audio function of NVIDIA GPUs, the MSI mapping of HyperTransport, boot
+interrupts, the enhanced atomics of Phoenix and Strix, and others. `Header` runs
+in the enumeration, before the class of the function is read, `Final` before a
+driver binds, and the other two in the resume. `pci_ready` waits for the
+functions below a bridge that got its power back. A link that stays down is
+trained at 2.5 GT/s and then at full speed, once.
+
+`pci_state` is `pci_save_state` and `pci_restore_state`: the 64-byte header of
+an endpoint or a bridge and the control registers of PCI Express, LTR, L1
+substates (with the port above), PCI-X, DPC, AER, PTM, ACS, ATS, virtual
+channels, resizable BARs, SR-IOV, MSI and MSI-X, written back in Linux's order.
+A state with bus mastering on is refused while DMA is closed to the function.
+
+The rest is the state Linux keeps in `struct pci_dev` for its sysfs files;
 `filesystem/` §3.9 formats it. `enable_cnt` counts a driver's decode
 enable (`pci::set_command`), sysfs `enable` writes and one reference per
 enabled function below a bridge. `driver_override` alone decides a match
@@ -1527,6 +1649,9 @@ pub fn gs201_pcie::assess_start<S: Seams>(host: &Host, unit: &SysMmuUnit,
 pub fn gs201_pcie::authorize_dma<S: Seams>(host: &Host, unit: &SysMmuUnit,
     seams: &S, iommu_mode: IommuMode, pool: Option<&RestrictedPool>)
     -> Result<DmaAuthorization, Error>;
+pub fn gs201_pcie::enumerate_endpoint(host: &Host, link: &LinkMachine,
+    config: &[u32], bar_masks: [u32; 6], window: &mut BarWindow)
+    -> Result<EndpointPlan, Error>;
 pub fn gs201_pcie::register_dt_driver();
 ```
 
@@ -1550,7 +1675,15 @@ identity-DMA path. Register semantics are not established by
 evidence, so the model never dereferences MMIO: config access
 goes through a bounds-checked seam whose default refuses, and
 the DT probe records the host and returns `NotDriven`
-fail-closed. Every refusal carries a `FailureClass`.
+fail-closed. Every refusal carries a `FailureClass`. Round-3 depth:
+`enumerate_endpoint` is the pure function-0 decode/allocation half —
+link-up gated, absent/non-type-0 header refused, BAR sizing masks
+decoded (32/64-bit, I/O BARs refused) and allocated from the outbound
+window with rollback on refusal, bounded standard-capability walk
+(loop/escape refused), INTx pin routed through the host map. Bus
+mastering starts off and `enable_bus_master` requires a live link
+plus a channel-matched `DmaAuthorization`, so enumeration alone never
+grants DMA.
 
 ## 4. Invariants & safety properties
 

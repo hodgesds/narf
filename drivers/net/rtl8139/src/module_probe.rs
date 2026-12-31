@@ -195,6 +195,7 @@ const RESET_TIMEOUT_MS: u64 = 10;
 const RUNNING: u8 = 0;
 const FAILED: u8 = 1;
 const STOPPED: u8 = 2;
+const SUSPENDED: u8 = 3;
 
 const fn hw_revid(b30: u32, b29: u32, b28: u32, b27: u32, b26: u32, b23: u32, b22: u32) -> u32 {
     (b30 << 30) | (b29 << 29) | (b28 << 28) | (b27 << 27) | (b26 << 26) | (b23 << 23) | (b22 << 22)
@@ -711,6 +712,11 @@ impl Rtl8139 {
     /// Linux `rtl8139_interrupt`, run in task context by the bound INTx
     /// line; the RX part is the NAPI pass Linux schedules from it.
     fn interrupt(&self) -> i32 {
+        if self.state() == SUSPENDED {
+            // Of another function on the line: this one's are masked.
+            // SAFETY: this module bound the device's INTx line in probe.
+            return i32::from(unsafe { ffi::narf_pci_intx_unmask(self.device.token) } != 0);
+        }
         if !self.running() {
             return 1;
         }
@@ -993,7 +999,36 @@ impl network::Nic for Rtl8139 {
     }
 
     fn failed(&self) -> bool {
-        !self.running() || self.mmio.failed()
+        !matches!(self.state(), RUNNING | SUSPENDED) || self.mmio.failed()
+    }
+
+    fn sleeps(&self) -> bool {
+        true
+    }
+
+    /// `rtl8139_suspend`.
+    fn suspend(&self) {
+        // Both cursors held: no post or ring read is mid-flight.
+        let _rx = self.rx.lock();
+        let _tx = self.tx.lock();
+        self.state.store(SUSPENDED, Ordering::Release);
+        self.stop_chip();
+        // SAFETY: RxMissed is a 32-bit register of this BAR.
+        unsafe { self.mmio.write32(REG_RX_MISSED, 0) };
+    }
+
+    /// `rtl8139_resume`: empty rings and the whole chip programmed again.
+    fn resume(&self) -> Result<(), i32> {
+        let mut rx = self.rx.lock();
+        let mut tx = self.tx.lock();
+        let started = self.hw_start(&mut rx, &mut tx);
+        let state = if started.is_ok() { RUNNING } else { FAILED };
+        self.state.store(state, Ordering::Release);
+        if started.is_err() {
+            self.stop_chip();
+            narf_module_rt::printkln!("rtl8139: no restart after a sleep; interface down");
+        }
+        started
     }
 }
 

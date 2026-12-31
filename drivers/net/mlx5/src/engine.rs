@@ -51,6 +51,8 @@ const CMD_TIMEOUT_MS: u64 = 60_000;
 const BRINGUP_BUDGET_MS: u64 = 300_000;
 /// Carrier is sampled at most once per second.
 const LINK_POLL_MS: u64 = 1_000;
+/// `MLX5_TO_RECLAIM_PAGES_MS` (lib/tout.c).
+const RECLAIM_PAGES_TIMEOUT_MS: u64 = 5_000;
 /// MANAGE_PAGES entries per command: 16 inline bytes plus eight 512-byte
 /// mailbox blocks of `pas[]`.
 pub const MAX_PAGES_PER_CMD: usize = 512;
@@ -242,6 +244,8 @@ struct Pages {
     _chunks: Vec<Dma>,
     free: Vec<u64>,
     given: BTreeSet<u64>,
+    /// The function QUERY_PAGES named for the startup pages.
+    function: u16,
 }
 
 struct EventQueue {
@@ -303,7 +307,7 @@ struct Datapath {
     tx_bufs: Dma,
     tx_cq: CompletionQueue,
     /// Pinned RQ ring (its WQEs are written once and reused in place).
-    _rq: Dma,
+    rq: Dma,
     rqn: u32,
     rq_pc: u16,
     rx_bufs: Dma,
@@ -352,6 +356,8 @@ pub struct Mlx5 {
     failed: AtomicBool,
     bringup_deadline: Lock<Option<Deadline>>,
     pages: Lock<Pages>,
+    /// The command that undoes each step of the bring-up, last step last.
+    undo: Lock<Vec<Vec<u8>>>,
     eq: Lock<Option<EventQueue>>,
     uar: AtomicU32,
     datapath: Lock<Option<Datapath>>,
@@ -486,6 +492,7 @@ impl Mlx5 {
             failed: AtomicBool::new(false),
             bringup_deadline: Lock::new(Some(Deadline::after_ms(BRINGUP_BUDGET_MS))),
             pages: Lock::new(Pages::default()),
+            undo: Lock::new(Vec::new()),
             eq: Lock::new(None),
             uar: AtomicU32::new(0),
             datapath: Lock::new(None),
@@ -548,6 +555,11 @@ impl Mlx5 {
         u64::from(self.uar.load(Ordering::Acquire)) * 4096
     }
 
+    /// Remember the command that takes the last step back.
+    fn undo_with(&self, input: Vec<u8>) {
+        self.undo.lock().push(input);
+    }
+
     fn remaining_budget(&self, ms: u64) -> Deadline {
         let deadline = Deadline::after_ms(ms);
         let bringup_deadline = *self.bringup_deadline.lock();
@@ -574,6 +586,7 @@ impl Mlx5 {
         let driver_version = self.set_hca_cap()?;
         self.satisfy_startup_pages(ifc::PAGES_INIT)?;
         self.required("INIT_HCA", &ifc::init_hca(), 0x10)?;
+        self.undo_with(ifc::teardown_hca());
         if driver_version {
             self.set_driver_version()?;
         }
@@ -597,6 +610,7 @@ impl Mlx5 {
         // mlx5_load: UAR and the async EQ.
         let uar =
             ifc::out_object(&self.required("ALLOC_UAR", &ifc::alloc(ifc::OP_ALLOC_UAR), 0x10)?);
+        self.undo_with(ifc::destroy(ifc::OP_DEALLOC_UAR, uar));
         if (u64::from(uar) + 1) * 4096 > self.bar_len {
             return Err(Mlx5Error::BarTooSmall);
         }
@@ -605,14 +619,19 @@ impl Mlx5 {
         // mlx5e_create_mdev_resources
         let pd =
             ifc::out_object(&self.required("ALLOC_PD", &ifc::alloc(ifc::OP_ALLOC_PD), 0x10)?);
+        self.undo_with(ifc::destroy(ifc::OP_DEALLOC_PD, pd));
         let td = ifc::out_object(&self.required(
             "ALLOC_TRANSPORT_DOMAIN",
             &ifc::alloc(ifc::OP_ALLOC_TRANSPORT_DOMAIN),
             0x10,
         )?);
+        self.undo_with(ifc::destroy(ifc::OP_DEALLOC_TRANSPORT_DOMAIN, td));
         let mkey_in = ifc::create_mkey_pa(pd);
         let lkey = ifc::mkey_from(&mkey_in, &self.required("CREATE_MKEY", &mkey_in, 0x10)?);
+        // mlx5_mkey_to_idx
+        self.undo_with(ifc::destroy(ifc::OP_DESTROY_MKEY, lkey >> 8));
         let tisn = ifc::out_object(&self.required("CREATE_TIS", &ifc::create_tis(td), 0x10)?);
+        self.undo_with(ifc::destroy(ifc::OP_DESTROY_TIS, tisn));
         // mlx5e_nic_enable: the port is marked administratively down
         // (mlx5e_modify_admin_state, result ignored) before its MTU is set.
         let (reg, outlen) = ifc::access_reg(ifc::REG_PAOS, true, &ifc::paos_reg(ifc::PORT_DOWN));
@@ -660,6 +679,114 @@ impl Mlx5 {
             self.datapath.lock().as_ref().map_or(0, |dp| dp.sqn),
         );
         Ok(())
+    }
+
+    // ── System sleep ─────────────────────────────────────────────────
+
+    /// `mlx5_suspend` → `mlx5_unload_one`: close the port, destroy what the
+    /// bring-up made, tear the HCA down, take the firmware's pages back and
+    /// disable the function. The caller keeps every other path out. A
+    /// firmware that does not follow leaves the controller failed, with its
+    /// memory pinned.
+    pub fn suspend(&self) -> Result<(), Mlx5Error> {
+        let result = self.unload();
+        if let Err(error) = result {
+            self.report_failure("suspend", error);
+            self.fail("the HCA did not shut down");
+        }
+        *self.link.lock() = LinkState::default();
+        result
+    }
+
+    fn unload(&self) -> Result<(), Mlx5Error> {
+        if self.access_failed() {
+            return Err(Mlx5Error::ControllerFailed);
+        }
+        // mlx5e_nic_disable: mlx5e_close.
+        let (reg, outlen) = ifc::access_reg(ifc::REG_PAOS, true, &ifc::paos_reg(ifc::PORT_DOWN));
+        self.optional("ACCESS_REG(PAOS down)", &reg, outlen)?;
+        let datapath = self.datapath.lock().take();
+        let mut eq = None;
+        loop {
+            let Some(input) = self.undo.lock().pop() else {
+                break;
+            };
+            let opcode = ifc::opcode_of(&input);
+            if opcode == ifc::OP_DESTROY_EQ {
+                // mlx5_pagealloc_stop: no more events from here.
+                eq = self.eq.lock().take();
+            }
+            if opcode == ifc::OP_TEARDOWN_HCA {
+                // Without it the device may still use its memory.
+                self.required("TEARDOWN_HCA", &input, 0x10)?;
+            } else {
+                self.optional("a destroy command", &input, 0x10)?;
+            }
+        }
+        // mlx5_function_disable.
+        self.reclaim_startup_pages()?;
+        self.required("DISABLE_HCA", &ifc::disable_hca(), 0x10)?;
+        // The device holds no address any more (mlx5_cmd_disable).
+        let command_page = self.cmd.lock().take().map(|slot| slot.page);
+        drop(self.page_cmd.lock().take());
+        if let Some(page) = command_page.and_then(|page| Arc::try_unwrap(page).ok()) {
+            page.free_completed();
+        }
+        if let Some(eq) = eq {
+            eq.buf.free_completed();
+        }
+        if let Some(dp) = datapath {
+            for dma in [
+                dp.db,
+                dp.sq,
+                dp.tx_bufs,
+                dp.tx_cq.buf,
+                dp.rq,
+                dp.rx_bufs,
+                dp.rx_cq.buf,
+            ] {
+                dma.free_completed();
+            }
+        }
+        Ok(())
+    }
+
+    /// `mlx5_reclaim_startup_pages`: ask until the firmware holds none. It
+    /// has the time limit again after each answer with a page. A page that it
+    /// keeps stays pinned and is never handed out again.
+    fn reclaim_startup_pages(&self) -> Result<(), Mlx5Error> {
+        let mut deadline = Deadline::after_ms(RECLAIM_PAGES_TIMEOUT_MS);
+        loop {
+            let (function, held) = {
+                let pages = self.pages.lock();
+                (pages.function, pages.given.len())
+            };
+            if held == 0 {
+                return Ok(());
+            }
+            self.reclaim_pages(function, held.min(MAX_PAGES_PER_CMD))?;
+            if self.firmware_pages() < held {
+                deadline = Deadline::after_ms(RECLAIM_PAGES_TIMEOUT_MS);
+            } else if deadline.expired() {
+                log!("mlx5: firmware did not return {held} pages");
+                self.pages.lock().given.clear();
+                return Ok(());
+            }
+        }
+    }
+
+    /// `mlx5_resume` → `mlx5_load_one`: the whole bring-up again.
+    pub fn resume(&self) -> Result<(), Mlx5Error> {
+        if self.access_failed() {
+            return Err(Mlx5Error::ControllerFailed);
+        }
+        *self.bringup_deadline.lock() = Some(Deadline::after_ms(BRINGUP_BUDGET_MS));
+        let result = self.run_bringup();
+        *self.bringup_deadline.lock() = None;
+        if result.is_err() {
+            self.fail("resume failed");
+        }
+        result
     }
 
     /// `wait_fw_init`: poll `initializing` bit 31 within `ms` and the budget.
@@ -979,6 +1106,7 @@ impl Mlx5 {
         if npages < 0 {
             return Err(Mlx5Error::BadOutput);
         }
+        self.pages.lock().function = function;
         self.give_pages(function, npages as usize, false)
     }
 
@@ -1167,11 +1295,9 @@ impl Mlx5 {
         let pages = entries * ifc::EQE_SIZE / 4096;
         let input = ifc::create_eq(uar, LOG_EQ_SIZE, buf.bus(), pages, ifc::EVENT_MASK);
         let out = self.required("CREATE_EQ", &input, 0x10)?;
-        *self.eq.lock() = Some(EventQueue {
-            buf,
-            eqn: ifc::eq_number(&out),
-            cc: 0,
-        });
+        let eqn = ifc::eq_number(&out);
+        self.undo_with(ifc::destroy_eq(eqn));
+        *self.eq.lock() = Some(EventQueue { buf, eqn, cc: 0 });
         Ok(())
     }
 
@@ -1189,6 +1315,7 @@ impl Mlx5 {
         let pages = CQ_SIZE * ifc::CQE_SIZE / 4096;
         let input = ifc::create_cq(LOG_CQ_SIZE, uar, eqn, db.bus_at(db_off), buf.bus(), pages);
         let cqn = ifc::out_object(&self.required("CREATE_CQ", &input, 0x10)?);
+        self.undo_with(ifc::destroy(ifc::OP_DESTROY_CQ, cqn));
         Ok(CompletionQueue {
             buf,
             cqn,
@@ -1228,6 +1355,7 @@ impl Mlx5 {
                 .then_some(inline_mode),
         });
         let sqn = ifc::out_object(&self.required("CREATE_SQ", &sq_in, 0x10)?);
+        self.undo_with(ifc::destroy(ifc::OP_DESTROY_SQ, sqn));
         self.required(
             "MODIFY_SQ(RST->RDY)",
             &ifc::modify_sq(sqn, ifc::STATE_RST, ifc::STATE_RDY),
@@ -1253,6 +1381,7 @@ impl Mlx5 {
             pages: RQ_SIZE * 16 / 4096,
         });
         let rqn = ifc::out_object(&self.required("CREATE_RQ", &rq_in, 0x10)?);
+        self.undo_with(ifc::destroy(ifc::OP_DESTROY_RQ, rqn));
         self.required(
             "MODIFY_RQ(RST->RDY)",
             &ifc::modify_rq(rqn, ifc::STATE_RST, ifc::STATE_RDY),
@@ -1274,7 +1403,7 @@ impl Mlx5 {
             wqe_info: vec![WqeInfo::default(); SQ_SIZE],
             tx_bufs,
             tx_cq,
-            _rq: rq,
+            rq,
             rqn,
             rq_pc,
             rx_bufs,
@@ -1294,21 +1423,27 @@ impl Mlx5 {
             &ifc::create_tir_direct(td, rqn),
             0x10,
         )?);
+        self.undo_with(ifc::destroy(ifc::OP_DESTROY_TIR, tirn));
         let table = ifc::out_object(&self.required(
             "CREATE_FLOW_TABLE",
             &ifc::create_flow_table(2),
             0x10,
         )?);
+        // mlx5_destroy_flow_table: the root goes first, after every group.
+        self.undo_with(ifc::destroy_flow_table(table));
+        self.undo_with(ifc::disconnect_flow_table_root());
         let full = ifc::out_object(&self.required(
             "CREATE_FLOW_GROUP(dmac)",
             &ifc::create_flow_group(table, 0, 1, [0xff; 6]),
             0x10,
         )?);
+        self.undo_with(ifc::destroy_flow_group(table, full));
         let multicast = ifc::out_object(&self.required(
             "CREATE_FLOW_GROUP(multicast)",
             &ifc::create_flow_group(table, 2, 2, [1, 0, 0, 0, 0, 0]),
             0x10,
         )?);
+        self.undo_with(ifc::destroy_flow_group(table, multicast));
         for (index, group, dmac) in [
             (0, full, mac),
             (1, full, [0xff; 6]),
@@ -1319,6 +1454,7 @@ impl Mlx5 {
                 &ifc::set_fte_to_tir(table, group, index, dmac, tirn),
                 0x10,
             )?;
+            self.undo_with(ifc::delete_fte(table, index));
         }
         self.required(
             "SET_FLOW_TABLE_ROOT",

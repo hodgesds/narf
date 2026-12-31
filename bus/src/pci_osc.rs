@@ -11,8 +11,8 @@
 //! the root's segment and bus-number range, before the `pcieport` driver
 //! probes. [`crate::pcie_port`], the AER and hot-plug interrupt walks
 //! and the ASPM/LTR setup then follow the root's grant, the way Linux
-//! reads `native_aer`, `native_pcie_hotplug`, `native_ltr` and
-//! `no_aspm`.
+//! reads `native_aer`, `native_pcie_hotplug`, `native_pme`, `native_ltr`
+//! and `no_aspm`.
 //!
 //! - No negotiation ran (a DT boot, or no ACPI namespace): every feature
 //!   is native, as before, the same as Linux on non-ACPI hosts.
@@ -122,6 +122,11 @@ static STATE: IrqSafeSpinLock<OscState> = IrqSafeSpinLock::new(OscState {
 /// Apply the `pcie_ports=` boot option.
 pub fn set_override(over: PortsOverride) {
     STATE.lock().over = over;
+}
+
+/// `pcie_ports_disabled`: no function has the port driver.
+pub fn ports_disabled() -> bool {
+    STATE.lock().over.compat
 }
 
 /// Read `pcie_ports=` from the kernel command line and apply it. Called

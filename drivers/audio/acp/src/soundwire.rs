@@ -244,6 +244,9 @@ pub struct StreamConfig {
 pub struct Bus<T: Transport> {
     transport: T,
     peripherals: Vec<Peripheral>,
+    /// How often the bus was enumerated: each time, the codecs come from
+    /// their reset and have no port prepared.
+    enumerations: u32,
 }
 
 impl<T: Transport> Bus<T> {
@@ -253,6 +256,7 @@ impl<T: Transport> Bus<T> {
         Self {
             transport,
             peripherals: Vec::new(),
+            enumerations: 0,
         }
     }
 
@@ -301,6 +305,7 @@ impl<T: Transport> Bus<T> {
     /// reported as a clean result.
     pub fn enumerate(&mut self) -> Result<&[Peripheral], SdwError> {
         self.peripherals.clear();
+        self.enumerations = self.enumerations.wrapping_add(1);
         for next in 1..=MAX_DEV_NUM {
             let mut bytes = [0u8; 6];
             for (i, byte) in bytes.iter_mut().enumerate() {
@@ -632,6 +637,9 @@ pub trait PayloadEngine: Send + Sync + core::fmt::Debug {
     /// Re-mark a stopped stream prepared without reprogramming, for
     /// pause/resume: queued samples and position are retained.
     fn mark_prepared(&mut self) -> Result<(), SoundError>;
+    /// Program a stopped stream's channel again, after a sleep took its
+    /// registers. Queued samples and position are retained.
+    fn restore(&mut self) -> Result<(), SoundError>;
     /// Current hardware position in frames.
     fn pointer(&mut self) -> u64;
     /// Queue playback samples into free ring slots.
@@ -870,6 +878,7 @@ impl<T: Transport + 'static> PcmDevice for CodecCard<T> {
             params: None,
             prepared: false,
             enabled: false,
+            prepared_in: 0,
             engine: self
                 .payload_factory
                 .as_ref()
@@ -895,6 +904,8 @@ struct SdwPcm<T: Transport> {
     params: Option<HwParams>,
     prepared: bool,
     enabled: bool,
+    /// The bus enumeration that the prepare belongs to.
+    prepared_in: u32,
     engine: Option<Arc<IrqSafeSpinLock<Box<dyn PayloadEngine>>>>,
 }
 
@@ -908,6 +919,45 @@ impl<T: Transport> SdwPcm<T> {
     fn bus_op(&self, op: impl FnOnce(&Bus<T>) -> Result<(), SdwError>) -> Result<(), SoundError> {
         let bus = self.card.bus.lock();
         op(&bus).map_err(sdw_to_sound)
+    }
+    /// Prepare the codec's clock and port for the stream.
+    fn prepare_port(&mut self) -> Result<(), SoundError> {
+        let config = self.card.stream;
+        let mask = self.ch_mask();
+        // RT711 clock select (#1606): program the bus-clock
+        // divider registers from the manager data rate before
+        // the port prepare, as `rt711_clock_config` runs in
+        // stream setup. Skipped when the binding did not report
+        // a data rate (0) — never guess a clock.
+        if self.card.profile == RT711_CODEC_PROFILE && config.dr_freq_hz != 0 {
+            self.bus_op(|bus| {
+                crate::soundwire_rt711::clock_config(bus, self.card.dev_num, config.dr_freq_hz)
+            })?;
+        }
+        let result =
+            self.bus_op(|bus| bus.port_prepare(self.card.dev_num, self.port, mask, config));
+        if result.is_err() {
+            // `Bus::port_prepare`'s contract: a failed prepare leaves
+            // the port unprepared-or-unknown and it must be deprepared
+            // before reuse. Do that here so an in-lease retry starts
+            // from a known state.
+            let _ = self.bus_op(|bus| bus.port_deprepare(self.card.dev_num, self.port));
+            self.prepared = false;
+            return result;
+        }
+        self.prepared_in = self.card.bus.lock().enumerations;
+        Ok(())
+    }
+    /// A sleep since the prepare took the codec's port and the DMA channel's
+    /// registers (Linux `acp63_restore_sdw_dma_config`). Set both up again.
+    fn restore_after_sleep(&mut self) -> Result<(), SoundError> {
+        if self.prepared_in == self.card.bus.lock().enumerations {
+            return Ok(());
+        }
+        if let Some(engine) = &self.engine {
+            engine.lock().restore()?;
+        }
+        self.prepare_port()
     }
 }
 
@@ -952,29 +1002,7 @@ impl<T: Transport> PcmHardware for SdwPcm<T> {
             self.bus_op(|bus| bus.port_disable(self.card.dev_num, self.port))?;
             self.enabled = false;
         }
-        let config = self.card.stream;
-        let mask = self.ch_mask();
-        // RT711 clock select (#1606): program the bus-clock
-        // divider registers from the manager data rate before
-        // the port prepare, as `rt711_clock_config` runs in
-        // stream setup. Skipped when the binding did not report
-        // a data rate (0) — never guess a clock.
-        if self.card.profile == RT711_CODEC_PROFILE && config.dr_freq_hz != 0 {
-            self.bus_op(|bus| {
-                crate::soundwire_rt711::clock_config(bus, self.card.dev_num, config.dr_freq_hz)
-            })?;
-        }
-        let result =
-            self.bus_op(|bus| bus.port_prepare(self.card.dev_num, self.port, mask, config));
-        if result.is_err() {
-            // `Bus::port_prepare`'s contract: a failed prepare leaves
-            // the port unprepared-or-unknown and it must be deprepared
-            // before reuse. Do that here so an in-lease retry starts
-            // from a known state.
-            let _ = self.bus_op(|bus| bus.port_deprepare(self.card.dev_num, self.port));
-            self.prepared = false;
-            return result;
-        }
+        self.prepare_port()?;
         if let Some(engine) = &self.engine {
             let prepared = engine.lock().prepare();
             if let Err(e) = prepared {
@@ -993,6 +1021,7 @@ impl<T: Transport> PcmHardware for SdwPcm<T> {
         if self.params.is_none() || !self.prepared || self.enabled {
             return Err(SoundError::BadState);
         }
+        self.restore_after_sleep()?;
         let mask = self.ch_mask();
         self.bus_op(|bus| bus.port_enable(self.card.dev_num, self.port, mask))?;
         if let Some(engine) = &self.engine {
@@ -1256,8 +1285,9 @@ mod tests {
             Ok(Some(peripheral.regs.get(&addr).copied().unwrap_or(0)))
         }
         fn bus_reset(&self) -> Result<(), SdwError> {
-            let mut assigned = self.assigned.lock();
+            // In the order of the enumeration.
             let mut pending = self.pending.lock();
+            let mut assigned = self.assigned.lock();
             for (_, peripheral) in assigned.iter() {
                 pending.push(ModelPeripheral::new(peripheral.id));
             }
@@ -1776,6 +1806,72 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("audio/soundwire", sdw_pcm_moves_samples_through_dma_engine);
+
+    /// A capture that was paused for a sleep: the resume enumerates the bus
+    /// again, and the DMA channel comes from its reset.
+    fn sdw_pcm_goes_on_after_a_sleep() -> TestResult {
+        use crate::acp63_sdw_dma::{FakeDmaFactory, FakeRegs};
+
+        let mut bus = Bus::new(ModelTransport::new(&[RT711]));
+        if bus.enumerate().map(|found| found.len()) != Ok(1) {
+            return TestResult::Fail("enumeration failed");
+        }
+        let bus = Arc::new(IrqSafeSpinLock::new(bus));
+        let regs = FakeRegs::new();
+        let stream = StreamConfig {
+            word_length: 16,
+            sample_interval: 100,
+            dr_freq_hz: 0,
+        };
+        let mut card = CodecCard::new(bus.clone(), 1, GENERIC_CODEC_PROFILE, stream);
+        card.set_payload_engine(Arc::new(FakeDmaFactory::new(regs.clone(), 0)));
+        let Ok(mut pcm) = card.open(true, 0) else {
+            return TestResult::Fail("capture open failed");
+        };
+        if pcm.configure(card.default_params(true)) != Ok(())
+            || pcm.prepare() != Ok(())
+            || pcm.start() != Ok(())
+        {
+            return TestResult::Fail("capture start failed");
+        }
+        regs.set_counter(3, 4096);
+        if pcm.pointer() != 1024 || pcm.pause(true) != Ok(()) {
+            return TestResult::Fail("pause for the sleep");
+        }
+        let programmed = regs.layout();
+        regs.clear();
+        let again = {
+            let mut bus = bus.lock();
+            bus.transport().bus_reset().and_then(|()| {
+                bus.enumerate()?;
+                Ok(bus.transport().log().len())
+            })
+        };
+        let Ok(before) = again else {
+            return TestResult::Fail("enumeration after the sleep");
+        };
+        if pcm.pause(false) != Ok(()) {
+            return TestResult::Fail("capture must go on without a prepare");
+        }
+        let port = GENERIC_CODEC_PROFILE.source.map_or(0, |source| source.port);
+        let prepared = bus.lock().transport().log()[before..].iter().any(|x| {
+            x.dev == 1
+                && x.addr == regs::dpn_base(port) + regs::DPN_PREPARE
+                && x.write == Some(0b11)
+        });
+        if !prepared {
+            return TestResult::Fail("the codec's port must be prepared again");
+        }
+        if programmed.is_empty() || regs.layout() != programmed {
+            return TestResult::Fail("the DMA channel must be programmed again");
+        }
+        regs.set_counter(3, 4096);
+        if pcm.pointer() != 2048 {
+            return TestResult::Fail("capture lost its position");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("audio/soundwire", sdw_pcm_goes_on_after_a_sleep);
 
     fn sdw_pcm_without_engine_reports_bad_state() -> TestResult {
         // A card with no payload engine keeps the historical

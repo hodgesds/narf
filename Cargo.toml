@@ -336,6 +336,22 @@ debug           = 0
 overflow-checks = false
 incremental     = false
 
+# ─── Panther profile ────────────────────────────────────────────────
+# Pixel 7 (`panther`, GS201) size profile, selected by
+# `cargo narf --board panther` for non-debug builds (#5675).
+# The Android boot partition is 64 MiB and holds the kernel
+# LZ4-legacy compressed; at release opt-level 3 the packed
+# image measured 79,511,648 bytes and the packer refused it.
+# opt-level "z" (Linux CONFIG_CC_OPTIMIZE_FOR_SIZE's shape)
+# trades inlining/unrolling for code size across the whole
+# graph, build-std included. Everything else inherits release:
+# LTO stays off for the reasons above, codegen-units stays 16
+# so the serialized build keeps its parallelism/memory shape.
+# Generic/raspi4b/x86_64 builds never select this profile.
+[profile.panther]
+inherits        = "release"
+opt-level       = "z"
+
 [profile.dev]
 opt-level       = 1             # -O1 — unoptimised kernel code won't boot under QEMU in reasonable time
 lto             = false

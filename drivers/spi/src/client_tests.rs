@@ -21,7 +21,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
 use crate::amd_fch::{AmdFchSpi, AmdSpiVersion};
-use crate::intel_lpss::{IntelLpssSpi, LpssVariant};
+use crate::intel_lpss::{IntelLpssSpi, LpssSpiPm, LpssVariant};
 use narf_bus::MmioRegion;
 
 type Check = Result<(), &'static str>;
@@ -540,6 +540,57 @@ fn smoke_intel_lpss_chip_select() -> TestResult {
     }
 }
 kernel_test_in!("drivers/spi", smoke_intel_lpss_chip_select);
+
+/// `pxa2xx_spi_suspend` and `acpi_lpss_suspend`, and their resumes: the port is
+/// off and takes no message in the sleep, and gets back the registers it lost.
+fn smoke_intel_lpss_sleep() -> TestResult {
+    use narf_power::device_pm::DevicePmOps;
+    let r = (|| {
+        let mmio = Mmio::new();
+        let name = String::from("smoke-lpss-sleep");
+        let spi = Arc::new(IntelLpssSpi::new(name, mmio.region(), LpssVariant::Lpt));
+        let pm = LpssSpiPm {
+            spi: spi.clone(),
+            acpi: None,
+        };
+        spi.init().map_err(|_| "init")?;
+        spi.set_mode(SpiMode::Mode3).map_err(|_| "set_mode")?;
+        spi.set_freq(25_000_000).map_err(|_| "set_freq")?;
+        let (cr0, cr1) = (mmio.get(0), mmio.get(4));
+        check(cr0 == 0x387 && cr1 == 0x18, "the port was not set up")?;
+        mmio.set(0x814, 0x1234);
+
+        pm.suspend().map_err(|_| "suspend")?;
+        check(mmio.get(0) == 0x307, "the port stayed on")?;
+        mmio.set(0x08, (1 << 2) | (1 << 3));
+        check(
+            spi.transfer(&[1], &mut []) == Err(SpiError::Suspended) && mmio.get(0x818) == 0b11,
+            "a message went to a suspended port",
+        )?;
+        pm.suspend_late().map_err(|_| "suspend_late")?;
+
+        // The power went away.
+        for off in [0, 4, 0x814, 0x818, 0x838] {
+            mmio.set(off, 0);
+        }
+        pm.resume_early().map_err(|_| "resume_early")?;
+        check(
+            mmio.get(0x814) == 0x1234 && mmio.get(0x818) == 0b11,
+            "a private register was lost",
+        )?;
+        pm.resume().map_err(|_| "resume")?;
+        check(
+            mmio.get(0) == cr0 && mmio.get(4) == cr1 && mmio.get(0x838) == 3,
+            "the port came back with other settings",
+        )?;
+        check(spi.transfer(&[1], &mut []).is_ok(), "no message after")
+    })();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("drivers/spi", smoke_intel_lpss_sleep);
 
 /// `amd_spi_fifo_xfer`: opcode register, counts, and the response behind
 /// the bytes sent.

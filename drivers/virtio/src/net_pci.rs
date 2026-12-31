@@ -153,6 +153,7 @@ use narf_lib::cpumask::CpuMask;
 use narf_lib::id::DomainId;
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::TcbArc;
+use narf_power::device_pm::DevicePmError;
 use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
@@ -162,6 +163,7 @@ use crate::pci::{
     CC_QUEUE_SIZE,
 };
 use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::sleep::{park, pm_error, unpark, Parked, QueueSlot, VirtioSleep};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -579,12 +581,12 @@ struct QueuePair {
     tx_qsize: u16,
     rx_notify_off: u16,
     tx_notify_off: u16,
-    /// Set while a merged-buffer RX take owns this pair's used ring
-    /// (Linux: NAPI's single poller per receive queue). A merged frame
-    /// spans several used entries polled one lock hold at a time, so a
-    /// second taker (the async pump vs. the `connect_wait` drain) must
-    /// not consume entries in between.
-    rx_merge_busy: AtomicBool,
+    /// Set while an RX take owns this pair's used ring (Linux: NAPI's
+    /// single poller per receive queue). A merged frame spans several used
+    /// entries polled one lock hold at a time, so a second taker (the async
+    /// pump vs. the `connect_wait` drain) must not consume entries in
+    /// between. A system sleep waits for the taker, too.
+    rx_busy: AtomicBool,
 }
 
 impl QueuePair {
@@ -620,6 +622,25 @@ const TX_POOL_CAP: usize = 32;
 /// killed an ~880-in-200k (>128µs) `alloc_frame` lock-contention tail.
 /// Overflow drops (frees) the buffer.
 const RX_POOL_CAP: usize = 256;
+
+/// What a system sleep needs to start the device again.
+struct SleepState {
+    /// The features that the device had.
+    negotiated: u64,
+    /// The RSS or hash command of the bring-up, with its payload.
+    steering: Option<(u8, Vec<u8>)>,
+    parked: IrqSafeSpinLock<Option<Parked>>,
+}
+
+impl SleepState {
+    const fn new(negotiated: u64) -> Self {
+        Self {
+            negotiated,
+            steering: None,
+            parked: IrqSafeSpinLock::new(None),
+        }
+    }
+}
 
 pub struct VirtioNetPci {
     dma: DmaDevice,
@@ -695,6 +716,7 @@ pub struct VirtioNetPci {
     /// rather than a rebuild — see the suspend doc comment for why
     /// no device reset happens here (detach owns the reset).
     suspended: AtomicBool,
+    sleep: SleepState,
     /// Interface name this controller registered as (`eth%d`), stashed
     /// at registration time so the detach path can publish link DOWN,
     /// clear the RX-mirror note, and unregister both registries
@@ -818,7 +840,8 @@ struct CtrlQueue {
     /// keeping interrupts off while the device works (Linux `cvq_lock`, a
     /// mutex).
     gate: DeviceGate,
-    q: IrqSafeSpinLock<Option<Virtqueue>>,
+    /// `None` in a system sleep.
+    q: QueueSlot,
     /// 4 KiB scratch page. The same page backs every submitted
     /// command (single-flight serialised by `gate`); the
     /// device sees an [hdr|payload|ack] layout at offsets
@@ -1772,7 +1795,7 @@ impl VirtioNetPci {
                 tx_qsize,
                 rx_notify_off,
                 tx_notify_off,
-                rx_merge_busy: AtomicBool::new(false),
+                rx_busy: AtomicBool::new(false),
             });
         }
 
@@ -1893,6 +1916,7 @@ impl VirtioNetPci {
             ready: true,
             detached: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
+            sleep: SleepState::new(negotiated),
             ifname: IrqSafeSpinLock::new(None),
             mac: IrqSafeSpinLock::new(mac),
             has_ctrl_mac_addr: want_ctrl_mac_addr,
@@ -1987,6 +2011,7 @@ impl VirtioNetPci {
                     this.submit_control(VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_RSS_CONFIG, &payload)
                 {
                     this.rss_configured = true;
+                    this.sleep.steering = Some((VIRTIO_NET_CTRL_MQ_RSS_CONFIG, payload));
                 }
             }
         } else if want_hash_report {
@@ -1997,6 +2022,7 @@ impl VirtioNetPci {
                     &payload,
                 ) {
                     this.rss_configured = true;
+                    this.sleep.steering = Some((VIRTIO_NET_CTRL_MQ_HASH_CONFIG, payload));
                 }
             }
         }
@@ -2693,7 +2719,7 @@ impl VirtioNetPci {
     // section) + the net spec §3 detach obligation (issue #789),
     // adapted to virtio: there is no per-queue DMA-stop register
     // (queue reset needs F_RING_RESET, which this driver does not
-    // negotiate), so the two operations split by what they must
+    // negotiate), so the operations split by what they must
     // guarantee:
     //
     // - suspend() is LIGHT: gate the datapath, mask MSI-X at the
@@ -2706,6 +2732,9 @@ impl VirtioNetPci {
     //   republish), not a rebuild. This is the virtio analog of
     //   igb's RCTL/TCTL suspend words: stop what the driver
     //   controls, keep what the device already owns valid.
+    // - freeze() is the system sleep: suspend(), then a device reset with
+    //   the queues taken out and every buffer back in its pool. restore()
+    //   gives the device the queues again and ends with resume().
     // - detach_device() is FULL: gate, mask MSI-X, DEVICE RESET
     //   (status 0 clears DRIVER_OK and resets every queue
     //   device-side — the real DMA stop, complete once the status
@@ -2737,8 +2766,8 @@ impl VirtioNetPci {
     /// Current gate state (for the fixture + diagnostics).
     fn datapath_gated(&self) -> bool {
         !Self::datapath_allowed(
-            self.detached.load(Ordering::Acquire),
-            self.suspended.load(Ordering::Acquire),
+            self.detached.load(Ordering::SeqCst),
+            self.suspended.load(Ordering::SeqCst),
         )
     }
 
@@ -2757,7 +2786,7 @@ impl VirtioNetPci {
         if self.detached.load(Ordering::Acquire) {
             return Err(VirtioPciError::NoQueues);
         }
-        if self.suspended.swap(true, Ordering::AcqRel) {
+        if self.suspended.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
         if let Some(table) = self.msix.lock().as_mut() {
@@ -2799,6 +2828,116 @@ impl VirtioNetPci {
             narf_net::iface::set_link_metadata(name, link, None, None);
         }
         Ok(())
+    }
+
+    /// `virtnet_freeze`: [`suspend`](Self::suspend) the datapath, reset the
+    /// device, and take back the buffers that it had. On an error the device
+    /// goes on.
+    pub(crate) fn freeze(&self) -> Result<(), VirtioPciError> {
+        if self.detached.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.suspend()?;
+        // The receive takes in progress. A sender holds its queue's lock.
+        let quiet = narf_scheduler::responsive_spin_until(
+            || self.pairs.iter().all(|p| !p.rx_busy.load(Ordering::SeqCst)),
+            narf_time::Deadline::after_ms(100),
+        );
+        let parked = if quiet {
+            // SAFETY: the driver owns the device, and the datapath is off.
+            self.with_queues(|queues| unsafe { park(&self.common, queues) })
+        } else {
+            Err(VirtioPciError::CompletionTimeout)
+        };
+        match parked {
+            Ok(parked) => *self.sleep.parked.lock() = Some(parked),
+            Err(error) => {
+                let _ = self.resume();
+                return Err(error);
+            }
+        }
+        // free_unused_bufs
+        for pair in &self.pairs {
+            for buf in pair.rx_buffers.lock().iter_mut().filter_map(Option::take) {
+                pair.rx_pool.release(buf);
+            }
+            for buf in pair.tx_buffers.lock().iter_mut().filter_map(Option::take) {
+                pair.tx_pool.release(buf);
+            }
+        }
+        Ok(())
+    }
+
+    /// `virtnet_restore`: the queues with new receive buffers, then the
+    /// datapath, then what the control queue had set. On an error the datapath
+    /// stays off.
+    pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
+        let Some(parked) = self.sleep.parked.lock().take() else {
+            return Ok(());
+        };
+        self.with_queues(|queues| {
+            // SAFETY: the driver owns the device and the queue memory.
+            unsafe { unpark(&self.common, self.sleep.negotiated, parked, queues) }
+        })?;
+        for pair in &self.pairs {
+            self.rx_fill(pair);
+        }
+        self.resume()?;
+        for pair in 0..self.pairs.len() {
+            self.rx_notify(pair);
+        }
+        // virtnet_set_queues. A device that refuses uses the first pair.
+        if self.pairs.len() > 1 {
+            let _ = self.submit_control(
+                VIRTIO_NET_CTRL_MQ,
+                VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET,
+                &(self.pairs.len() as u16).to_le_bytes(),
+            );
+        }
+        if let Some((command, payload)) = &self.sleep.steering {
+            let _ = self.submit_control(VIRTIO_NET_CTRL_MQ, *command, payload);
+        }
+        if self.xdp_prog.get().is_some() {
+            // The negotiation has turned them on again.
+            let _ = self.clear_guest_offloads();
+        }
+        Ok(())
+    }
+
+    /// Give `f` every queue with its index, after the control command in
+    /// progress.
+    fn with_queues<R>(&self, f: impl FnOnce(&[(u16, &QueueSlot)]) -> R) -> R {
+        let _gate = self.ctrl.as_ref().map(|ctrl| ctrl.gate.lock());
+        let mut queues: Vec<(u16, &QueueSlot)> = Vec::new();
+        for pair in &self.pairs {
+            queues.push((pair.rx_qidx, &pair.rx_queue));
+            queues.push((pair.tx_qidx, &pair.tx_queue));
+        }
+        if let Some(ctrl) = &self.ctrl {
+            queues.push((self.ctrl_qidx, &ctrl.q));
+        }
+        f(&queues)
+    }
+
+    /// `try_fill_recv` of an empty receive queue. The device is still to be told.
+    fn rx_fill(&self, pair: &QueuePair) {
+        for _ in 0..RX_POOL_LEN.min(usize::from(pair.rx_qsize)) {
+            let Some(buf) = pair.rx_pool.acquire() else {
+                break;
+            };
+            let descs = [VirtqDesc {
+                addr: buf.dma_addr().raw(),
+                len: (self.rx_hdr_len + MAX_RX_FRAME_PAYLOAD) as u32,
+                flags: VIRTQ_DESC_F_WRITE,
+                next: 0,
+            }];
+            let mut queue = pair.rx_queue.lock();
+            let Some(head) = queue.as_mut().and_then(|q| q.add_buffer(&descs)) else {
+                pair.rx_pool.release(buf);
+                break;
+            };
+            pair.rx_buffers.lock()[usize::from(head)] = Some(buf);
+        }
     }
 
     /// Device half of detach (the registry half lives in
@@ -3108,28 +3247,29 @@ impl VirtioNetPci {
     /// `try_fill_recv`), so an allocation failure costs a frame, not a
     /// ring slot.
     pub fn rx_take_on(&self, pair_idx: usize) -> Option<(DmaBuffer, u32)> {
-        if self.datapath_gated() {
+        // One taker per pair (Linux `virtnet_poll` runs only
+        // under NAPI ownership of the receive queue). The async RX
+        // pump and the synchronous `vnet0_drain_fn` can both reach
+        // here for the same pair; interleaved, one would take the
+        // other's continuation entry as a frame head and both
+        // frames would be misparsed. A taker that finds the pair
+        // busy reports no frame, like a NAPI poll that is already
+        // scheduled elsewhere; the owner drains the ring.
+        let pair = self.pairs.get(pair_idx)?;
+        if pair.rx_busy.swap(true, Ordering::SeqCst) {
             return None;
         }
-        if self.mrg_rxbuf {
-            // One merged taker per pair (Linux `virtnet_poll` runs only
-            // under NAPI ownership of the receive queue). The async RX
-            // pump and the synchronous `vnet0_drain_fn` can both reach
-            // here for the same pair; interleaved, one would take the
-            // other's continuation entry as a frame head and both
-            // frames would be misparsed. A taker that finds the pair
-            // busy reports no frame, like a NAPI poll that is already
-            // scheduled elsewhere; the owner drains the ring.
-            let pair = self.pairs.get(pair_idx)?;
-            if pair.rx_merge_busy.swap(true, Ordering::Acquire) {
-                return None;
-            }
-            let taken = self.rx_take_merged_on(pair_idx);
-            pair.rx_merge_busy.store(false, Ordering::Release);
-            taken
+        // The gate comes after the mark: `freeze` closes it and then waits for
+        // the marks.
+        let taken = if self.datapath_gated() {
+            None
+        } else if self.mrg_rxbuf {
+            self.rx_take_merged_on(pair_idx)
         } else {
             self.rx_take_single_on(pair_idx)
-        }
+        };
+        pair.rx_busy.store(false, Ordering::Release);
+        taken
     }
 
     /// Legacy single-buffer take (MRG_RXBUF not negotiated). The
@@ -3929,7 +4069,24 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         narf_bus::BusAddr::Mmio(_) => alloc::string::String::from("virtio"),
     };
     register_net_interface(idx, bus_info);
+    crate::sleep::register(&alloc::format!("vnet{}", idx), cap, device, Sleep(idx));
     Ok(())
+}
+
+/// The controller of an index in a system sleep. One that is detached has none.
+struct Sleep(usize);
+
+impl VirtioSleep for Sleep {
+    fn freeze(&self) -> Result<(), DevicePmError> {
+        with_at(self.0, VirtioNetPci::freeze)
+            .unwrap_or(Ok(()))
+            .map_err(pm_error)
+    }
+    fn restore(&self) -> Result<(), DevicePmError> {
+        with_at(self.0, VirtioNetPci::restore)
+            .unwrap_or(Ok(()))
+            .map_err(pm_error)
+    }
 }
 
 /// Stack MTU/MAC admin (`try_set_mtu` / `try_set_mac` /
@@ -5499,7 +5656,7 @@ mod tx_tests {
                     tx_qsize: QSIZE,
                     rx_notify_off: 2 * n,
                     tx_notify_off: 2 * n + 1,
-                    rx_merge_busy: AtomicBool::new(false),
+                    rx_busy: AtomicBool::new(false),
                 });
                 layouts.push(layout);
             }
@@ -5519,6 +5676,7 @@ mod tx_tests {
                 ready: true,
                 detached: AtomicBool::new(false),
                 suspended: AtomicBool::new(false),
+                sleep: SleepState::new(1 << 32),
                 ifname: IrqSafeSpinLock::new(None),
                 mac: IrqSafeSpinLock::new([0; 6]),
                 has_ctrl_mac_addr: false,
@@ -5870,6 +6028,67 @@ mod tx_tests {
     kernel_test_in!(
         "drivers/virtio/net-pci",
         smoke_virtio_net_suspend_resume_gates
+    );
+
+    /// A freeze resets the device and takes back every buffer; a restore gives
+    /// it the queues again with receive buffers.
+    fn smoke_virtio_net_sleep_rebuilds_the_queues() -> TestResult {
+        let run = || -> Result<(), &'static str> {
+            let mut fixture = TxFixture::new()?;
+            {
+                let pair = &mut fixture.dev.pairs[0];
+                let layout = VirtqueueLayout::new(QSIZE, &pair._rx_q_buf).ok_or("RX layout")?;
+                // SAFETY: the pair owns the page, which holds this layout.
+                *pair.rx_queue.lock() = Some(unsafe { Virtqueue::new(layout) });
+                *pair.rx_buffers.lock() = (0..QSIZE).map(|_| None).collect();
+                pair.rx_qsize = QSIZE;
+            }
+            let dev = &fixture.dev;
+            // SAFETY: RAM-backed fixture registers. Each half of the features
+            // reads as 1, which is VERSION_1 in the high one.
+            unsafe {
+                dev.common.write32(crate::pci::CC_DEVICE_FEATURE, 1);
+                dev.common.write16(CC_QUEUE_SIZE, QSIZE);
+                dev.common.write8(CC_DEVICE_STATUS, 0xf);
+            }
+            let buf = dev.tx_buf_acquire_on(0).ok_or("pool empty")?;
+            dev.pairs[0].tx_buffers.lock()[0] = Some(buf);
+
+            dev.freeze().map_err(|_| "freeze failed")?;
+            // SAFETY: as above.
+            if unsafe { dev.common.read8(CC_DEVICE_STATUS) } != 0 {
+                return Err("the device was not reset");
+            }
+            if dev.link_up() || dev.pairs[0].tx_queue.lock().is_some() {
+                return Err("the datapath is still on");
+            }
+            if dev.pairs[0].tx_pool.available() != TX_POOL_CAP {
+                return Err("a frame in flight is lost");
+            }
+
+            dev.restore().map_err(|_| "restore failed")?;
+            // SAFETY: as above.
+            if unsafe { dev.common.read8(CC_DEVICE_STATUS) } != 0xf {
+                return Err("the device was not started");
+            }
+            let posted = dev.pairs[0].rx_buffers.lock().iter().flatten().count();
+            if posted != RX_POOL_LEN.min(usize::from(QSIZE)) {
+                return Err("the receive queue is not full");
+            }
+            if !dev.link_up() || dev.pairs[1].tx_queue.lock().is_none() {
+                return Err("the datapath is still off");
+            }
+            // A second restore has nothing to do.
+            dev.restore().map_err(|_| "second restore failed")
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_sleep_rebuilds_the_queues
     );
 
     fn smoke_virtio_net_detach_device_teardown() -> TestResult {
@@ -6262,23 +6481,19 @@ mod tx_tests {
                 buf.as_mut_slice()[10..12].copy_from_slice(&1u16.to_le_bytes());
                 head
             };
-            fixture.dev.pairs[0]
-                .rx_merge_busy
-                .store(true, Ordering::Release);
+            fixture.dev.pairs[0].rx_busy.store(true, Ordering::Release);
             if fixture.dev.rx_take().is_some() {
                 return Err("merged take ran while another take owned the pair");
             }
             if fixture.dev.pairs[0].rx_buffers.lock()[head].is_none() {
                 return Err("blocked merged take consumed the used entry");
             }
-            fixture.dev.pairs[0]
-                .rx_merge_busy
-                .store(false, Ordering::Release);
+            fixture.dev.pairs[0].rx_busy.store(false, Ordering::Release);
             let (_, total) = fixture.dev.rx_take().ok_or("merged take failed")?;
             if total != 12 + 54 {
                 return Err("merged take returned the wrong length");
             }
-            if fixture.dev.pairs[0].rx_merge_busy.load(Ordering::Acquire) {
+            if fixture.dev.pairs[0].rx_busy.load(Ordering::Acquire) {
                 return Err("merged take left the pair marked busy");
             }
             Ok(())
@@ -6699,7 +6914,7 @@ mod tx_tests {
                 tx_qsize: 0,
                 rx_notify_off: 0,
                 tx_notify_off: 1,
-                rx_merge_busy: AtomicBool::new(false),
+                rx_busy: AtomicBool::new(false),
             };
             let pairs = alloc::vec![pair];
             let dev = VirtioNetPci {
@@ -6718,6 +6933,7 @@ mod tx_tests {
                 ready: true,
                 detached: AtomicBool::new(false),
                 suspended: AtomicBool::new(false),
+                sleep: SleepState::new(1 << 32),
                 ifname: IrqSafeSpinLock::new(None),
                 mac: IrqSafeSpinLock::new([0; 6]),
                 has_ctrl_mac_addr: false,

@@ -34,7 +34,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_aml::serial_bus::{self, SerialBusKind};
-use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
+use narf_bus::wakeup::{self, WakeupDevice};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::registry::AdapterUser;
 use crate::smbus::{I2cFunc, SmbusOp};
@@ -59,6 +60,8 @@ pub struct I2cClient {
     acpi_handle: Option<String>,
     /// The interrupt the companion's `_CRS` names.
     acpi_irq: Option<AcpiIrq>,
+    /// The client as a wakeup device, once it was one.
+    wakeup: IrqSafeSpinLock<Option<WakeupDevice>>,
     /// The client's hold on its parent device: `del_adapter` waits until the
     /// last reference to the client is gone. `None` if the adapter was not
     /// registered yet.
@@ -126,6 +129,26 @@ impl I2cClient {
     /// The interrupt the ACPI companion's `_CRS` names.
     pub fn acpi_irq(&self) -> Option<&AcpiIrq> {
         self.acpi_irq.as_ref()
+    }
+
+    /// `device_init_wakeup(&client->dev, enable)`, which the probe of a driver
+    /// does for a client whose interrupt can wake the system, and undoes at the
+    /// remove (`i2c_device_probe`, `i2c_device_remove`). The client has a
+    /// `power/wakeup` file in between.
+    pub fn init_wakeup(self: &Arc<Self>, enable: bool) -> WakeupDevice {
+        let known = *self.wakeup.lock();
+        let device =
+            known.unwrap_or_else(|| wakeup::i2c_wakeup_device(&crate::i2c_dev::dev_name_of(self)));
+        *self.wakeup.lock() = Some(device);
+        wakeup::i2c_device_init_wakeup(device, enable);
+        crate::i2c_dev::client_wakeup_changed(self, device, enable);
+        device
+    }
+
+    /// The client as a wakeup device, while it can wake the system.
+    pub(crate) fn wakeup_device(&self) -> Option<WakeupDevice> {
+        let device = *self.wakeup.lock();
+        device.filter(|device| wakeup::device_can_wakeup(*device))
     }
 }
 
@@ -249,6 +272,7 @@ fn instantiate_with(
             acpi_handle: acpi_handle.clone(),
             acpi_irq: acpi_irq.clone(),
             parent,
+            wakeup: IrqSafeSpinLock::new(None),
         })
     });
     {

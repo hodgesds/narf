@@ -55,6 +55,7 @@ const MAX_TRANSFER: usize = 4096;
 const EINVAL: i32 = 22;
 const EFAULT: i32 = 14;
 const EIO: i32 = 5;
+const ESHUTDOWN: i32 = 108;
 const EOPNOTSUPP: i32 = 95;
 
 /// Install the devfs provider. Idempotent; called from the SPI
@@ -191,6 +192,7 @@ struct SpidevFile {
 fn spi_errno(e: SpiError) -> i32 {
     match e {
         SpiError::InvalidCs | SpiError::FrequencyOutOfRange | SpiError::BufferTooLarge => EINVAL,
+        SpiError::Suspended => ESHUTDOWN,
         _ => EIO,
     }
 }

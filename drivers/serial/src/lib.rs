@@ -52,10 +52,6 @@ pub fn register_initcalls() {
         uart_8250::register_legacy_uarts();
         InitResult::Ok
     });
-    narf_init::register(Stage::Subsys, "serial-lpss", || {
-        intel_lpss::probe_all();
-        InitResult::Ok
-    });
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "serial-pci", || {
         pci_serial::register_pci_driver();

@@ -1510,6 +1510,19 @@ pub fn aq_pci_probe(
     let irqvecs = pci_alloc_irq_vectors(&pdev, 1, numvecs).unwrap_or(1);
     let nic = TcbArc::new(AqNic::new(board, hw, Some(pdev), irqvecs));
 
+    aq_pci_probe_finish(nic, board, device.id.vendor, device.id.device)
+}
+
+/// Registration half of [`aq_pci_probe`], out of line so its
+/// error-cleanup and bound-driver state does not sit in the probe
+/// frame (stack-frame gate: `aq_pci_probe` was 8200 bytes).
+#[inline(never)]
+fn aq_pci_probe_finish(
+    nic: TcbArc<AqNic>,
+    board: &'static AqBoardRevision,
+    vendor: u16,
+    device_id: u16,
+) -> Result<(), narf_bus::ProbeError> {
     nic.aq_nic_cfg_start();
     nic.aq_nic_ndev_init();
 
@@ -1553,8 +1566,8 @@ pub fn aq_pci_probe(
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from(board.name),
         kind: narf_drivers::BoundKind::Net,
-        pci_vid: Some(device.id.vendor),
-        pci_did: Some(device.id.device),
+        pci_vid: Some(vendor),
+        pci_did: Some(device_id),
         domain: narf_drivers::BoundKind::Net.default_domain(),
     });
     Ok(())

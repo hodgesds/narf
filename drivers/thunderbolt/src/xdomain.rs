@@ -1331,6 +1331,8 @@ pub(crate) struct Engine {
     /// the channel can release their in-router paths (the rings
     /// stop when the transport drops at the end of the release).
     retired: Vec<RetiredLink>,
+    /// Between [`Self::suspend`] and [`Self::resume`]: no login.
+    asleep: bool,
 }
 
 /// A data transport extracted from a removed peer's netdev,
@@ -1362,6 +1364,7 @@ impl Engine {
             topology_key: Vec::new(),
             net_counter: 0,
             retired: Vec::new(),
+            asleep: false,
         }
     }
 
@@ -1423,6 +1426,46 @@ impl Engine {
         }
         self.sync_links();
         self.publish();
+    }
+
+    /// `tbnet_suspend`: log out of every session and release its paths. A
+    /// peer that does not answer is torn down here alone, as in
+    /// `tbnet_tear_down`.
+    pub(crate) async fn suspend(&mut self, ch: &mut impl XdChannel, domain: &Domain) {
+        self.asleep = true;
+        for peer in &mut self.peers {
+            if peer.connected() {
+                peer.want_logout = true;
+                peer.logout_retries = 0;
+            }
+        }
+        for _ in 0..=TBIP_LOGOUT_RETRIES {
+            if !self.peers.iter().any(Peer::connected) {
+                break;
+            }
+            self.service(ch, domain).await;
+        }
+        for peer in &mut self.peers {
+            peer.want_logout = false;
+            peer.session = Session::default();
+        }
+        self.service_data_links(ch, domain).await;
+        self.sync_links();
+        self.publish();
+    }
+
+    /// `tb_xdomain_resume` and `tbnet_resume`: ask every peer for its
+    /// properties again, then log in. One that is gone was removed with its
+    /// router.
+    pub(crate) fn resume(&mut self) {
+        self.asleep = false;
+        for peer in &mut self.peers {
+            peer.login_retries = 0;
+            peer.probes = 0;
+            if peer.state == PeerState::Ready {
+                peer.props_stale = true;
+            }
+        }
     }
 
     /// Bind and release production data transports with the
@@ -1794,6 +1837,7 @@ impl Engine {
                         });
                     }
                     if peer.has_network
+                        && !self.asleep
                         && !peer.relogin_hold
                         && !peer.session.login_sent
                         && peer.login_retries <= TBIP_LOGIN_RETRIES

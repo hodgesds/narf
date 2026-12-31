@@ -110,8 +110,9 @@ mod vmd_domain_tests;
 /// [`register_initcalls`] below — so the list IS the registered
 /// set by construction, and a driver added to that fn without its
 /// entry here trips the census the same way a missing
-/// `STORAGE_GROUP_NAMES` entry would. `sdhci` owns three names
-/// (its Subsys registration plus the two Late monitors); `rtsx`,
+/// `STORAGE_GROUP_NAMES` entry would. `sdhci` owns four names
+/// (its Subsys registration, the Device probe of its ACPI hosts and
+/// the two Late monitors); `rtsx`,
 /// `mptfusion` and `pvscsi` own two each; `vmd` owns the Device-stage `intel-vmd`.
 pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     #[cfg(feature = "ahci")]
@@ -132,6 +133,8 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "pvscsi",
     #[cfg(feature = "sdhci")]
     "sdhci",
+    #[cfg(feature = "sdhci")]
+    "sdhci-acpi",
     #[cfg(feature = "rtsx")]
     "rtsx",
     #[cfg(feature = "mptfusion")]
@@ -225,6 +228,12 @@ pub fn register_initcalls() {
     #[cfg(feature = "sdhci")]
     narf_init::register(Stage::Subsys, "sdhci", || {
         narf_drivers_storage_sdhci::register();
+        InitResult::Ok
+    });
+    // The SD hosts in the ACPI tables. Each needs its `_PS0` first.
+    #[cfg(feature = "sdhci")]
+    narf_init::register(Stage::Device, "sdhci-acpi", || {
+        narf_drivers_storage_sdhci::probe_acpi();
         InitResult::Ok
     });
     #[cfg(feature = "rtsx")]

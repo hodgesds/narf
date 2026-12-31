@@ -70,7 +70,13 @@ MODULE_VA_BASE_LD = 0xFFFFFF7FE8000000;
  * headroom over that table; a bare bump to 2M would be only ~1.9x, less
  * than the growth one merge wave just demonstrated. `cargo narf` fails the build
  * if the table outgrows it. */
-KASLR_RELOC_RESERVE = 4M;
+/* Board override via --defsym (the load-base pattern above): panther
+ * (#5675) packs into a 64 MiB boot partition and right-sizes both
+ * reserves to its measured tables (reloc ~1.2M filled, kallsyms
+ * ~3.4M filled at opt-level 3); the zero tails compress to almost
+ * nothing, so this is Image/RAM footprint, not packed size. The
+ * loud outgrow failure is the guard when GS201 drivers land. */
+KASLR_RELOC_RESERVE = DEFINED(NARF_KASLR_RELOC_RESERVE) ? NARF_KASLR_RELOC_RESERVE : 4M;
 
 /* Space reserved for the kernel symbol table (`/proc/kallsyms`). Filled after
  * linking by `cargo narf build kallsyms`, the same reserve-then-patch scheme as the
@@ -82,7 +88,7 @@ KASLR_RELOC_RESERVE = 4M;
  * 4.0 MiB for 351k, debug builds ~1.8 MiB. 8 MiB leaves ~1.8x over the
  * largest, the same margin `KASLR_RELOC_RESERVE` keeps. `cargo narf` fails the
  * build rather than truncating if a table outgrows it. */
-KALLSYMS_RESERVE = 8M;
+KALLSYMS_RESERVE = DEFINED(NARF_KALLSYMS_RESERVE) ? NARF_KALLSYMS_RESERVE : 8M;
 
 
 

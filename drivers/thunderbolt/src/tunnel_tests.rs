@@ -528,7 +528,8 @@ fn usb4_pcie_tunnel_waits_for_authorization() -> TestResult {
         || narf_scheduler::block_on_spin(reconcile(&mut m, &d, &mut tunnels, 7)).is_err()
         || tunnels.len() != 1
         || pm_on_suspend() != Err(DeviceSuspendError::Busy)
-        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels)).is_err()
+        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels, Quiesce::All))
+            .is_err()
         || pm_on_suspend() != Ok(())
     {
         return TestResult::Fail("PCIe tunnel did not establish and quiesce");
@@ -675,6 +676,60 @@ fn pcie_chain_model(mid_pcie: bool) -> (Domain, Model) {
 
 use narf_power::device_pm::DeviceSuspendError;
 
+/// `tb_suspend_noirq` and `tb_resume_noirq`: a sleep takes the DisplayPort
+/// tunnel down and leaves the USB3 one in the routers, and the resume starts
+/// both again.
+fn usb4_sleep_keeps_data_tunnels_and_restarts_all() -> TestResult {
+    __reset_orphaned_for_test();
+    __reset_pm_for_test();
+    let (d, mut m) = model();
+    let mut tunnels = Vec::new();
+    if narf_scheduler::block_on_spin(reconcile(&mut m, &d, &mut tunnels, 3)).is_err()
+        || tunnels.len() != 2
+    {
+        return TestResult::Fail("model did not activate USB3 + DP tunnels");
+    }
+    let active = fabric(&m);
+    let quiesce = Quiesce::Displays;
+    if pm_on_suspend() != Err(DeviceSuspendError::Busy)
+        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels, quiesce))
+            .is_err()
+        || tunnels.len() != 1
+        || tunnels[0].display.protocol != Protocol::Usb3
+        || !tunnels[0].has_unrolled_writes()
+        || live_domains() != [d.id]
+        || suspended_tunnels().len() != 1
+        || suspended_tunnels()[0].protocol != Protocol::DisplayPort
+    {
+        return TestResult::Fail("a sleep did not take down the DisplayPort tunnel alone");
+    }
+    // The routers forgot the USB3 adapters' enable over the sleep.
+    m.put(0, 3, CfgSpace::Port, 32, 0);
+    if pm_on_resume() != Ok(())
+        || narf_scheduler::block_on_spin(service_pm_resume(&mut m, &d, &mut tunnels)).is_err()
+        || tunnels.len() != 2
+        || tunnels[0].display.protocol != Protocol::Usb3
+        || live_tunnel_count() != 2
+        || !suspended_tunnels().is_empty()
+        || !replay_failures().is_empty()
+        || pm_phase(d.id) != PmPhase::Active
+    {
+        return TestResult::Fail("the tunnels were not started again after the sleep");
+    }
+    if m.get(0, 3, CfgSpace::Port, 32) != active[&(0, 3, CfgSpace::Port as u8, 32)] {
+        return TestResult::Fail("the kept USB3 tunnel was not programmed again");
+    }
+    for tunnel in tunnels.iter_mut().rev() {
+        let _ = narf_scheduler::block_on_spin(tunnel.teardown(&mut m, &d));
+    }
+    __reset_pm_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/thunderbolt/tunnel",
+    usb4_sleep_keeps_data_tunnels_and_restarts_all
+);
+
 /// The fabric state the paths own: every Hops word plus every
 /// Port word, as a register map. Switch-space words are mailbox
 /// registers (router operations), not path state, and are excluded.
@@ -728,7 +783,8 @@ fn usb4_tunnel_suspend_replay_cycle() -> TestResult {
         return TestResult::Fail("first suspend did not latch a quiesce as Busy");
     }
     // The CM service pass drains both paths and records them.
-    if narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels)).is_err()
+    if narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels, Quiesce::All))
+        .is_err()
         || !tunnels.is_empty()
         || live_tunnel_count() != 0
         || suspended_tunnels().len() != 2
@@ -790,7 +846,8 @@ fn usb4_tunnel_suspend_replay_cycle() -> TestResult {
     // whose child router is gone. The records are torn down, not
     // replayed — nothing programmed, nothing stranded, no failure.
     if pm_on_suspend() != Err(DeviceSuspendError::Busy)
-        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels)).is_err()
+        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels, Quiesce::All))
+            .is_err()
         || pm_on_suspend() != Ok(())
         || pm_on_resume() != Ok(())
     {
@@ -829,7 +886,8 @@ fn usb4_pcie_tunnel_suspend_replay() -> TestResult {
         return TestResult::Fail("PCIe tunnel not established");
     }
     if pm_on_suspend() != Err(DeviceSuspendError::Busy)
-        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels)).is_err()
+        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels, Quiesce::All))
+            .is_err()
         || !tunnels.is_empty()
         || live_tunnel_count() != 0
         || suspended_tunnels().len() != 1
@@ -873,7 +931,8 @@ fn usb4_tunnel_replay_failure_surfaces_and_retries() -> TestResult {
     if narf_scheduler::block_on_spin(reconcile(&mut m, &d, &mut tunnels, 2)).is_err()
         || tunnels.len() != 1
         || pm_on_suspend() != Err(DeviceSuspendError::Busy)
-        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels)).is_err()
+        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels, Quiesce::All))
+            .is_err()
         || pm_on_suspend() != Ok(())
     {
         return TestResult::Fail("DP tunnel did not quiesce");
@@ -892,10 +951,10 @@ fn usb4_tunnel_replay_failure_surfaces_and_retries() -> TestResult {
     {
         return TestResult::Fail("failed replay was left half-up or not recorded");
     }
-    // The failure is explicit in both handlers' verdicts: suspend
-    // stays refused, and the resume fan-out reports DriverError —
-    // while re-queueing the failed tunnel for one retry.
-    if pm_on_suspend() != Err(DeviceSuspendError::Busy)
+    // The failure does not refuse the next sleep, and the resume
+    // fan-out reports DriverError while re-queueing the failed tunnel
+    // for one retry.
+    if pm_on_suspend() != Ok(())
         || pm_on_resume() != Err(DeviceSuspendError::DriverError)
         || suspended_tunnels().len() != 1
         || !replay_failures().is_empty()
@@ -935,7 +994,8 @@ fn usb4_tunnel_quiesce_failure_stays_busy() -> TestResult {
     // live paths.
     m.set_fail_disable();
     if pm_on_suspend() != Err(DeviceSuspendError::Busy)
-        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels)).is_ok()
+        || narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels, Quiesce::All))
+            .is_ok()
         || tunnels.len() != 1
         || !tunnels[0].has_unrolled_writes()
         || !suspended_tunnels().is_empty()
@@ -945,7 +1005,8 @@ fn usb4_tunnel_quiesce_failure_stays_busy() -> TestResult {
     }
     // The one-shot fault is consumed; the retried quiesce completes
     // and the cycle closes cleanly.
-    if narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels)).is_err()
+    if narf_scheduler::block_on_spin(service_pm_suspend(&mut m, &d, &mut tunnels, Quiesce::All))
+        .is_err()
         || pm_on_suspend() != Ok(())
         || pm_on_resume() != Ok(())
         || narf_scheduler::block_on_spin(service_pm_resume(&mut m, &d, &mut tunnels)).is_err()

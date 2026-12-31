@@ -364,6 +364,8 @@ pub struct DtUsb {
     pub wrapper_path: Option<String>,
     /// Parent wrapper's first compatible, if any.
     pub wrapper_compatible: Option<String>,
+    /// `snps,usb3_lpm_capable`: USB 3 links may go into U1 and U2.
+    pub usb3_lpm_capable: bool,
 }
 
 /// Probe/bring-up failures.
@@ -577,6 +579,7 @@ pub fn find_dt(blob: &[u8]) -> Result<DtUsb, Dwc3Error> {
         },
         wrapper_path: wrapper.map(|w| w.path.clone()),
         wrapper_compatible: wrapper.and_then(|w| w.compatible().map(String::from)),
+        usb3_lpm_capable: core.prop("snps,usb3_lpm_capable").is_some(),
     })
 }
 
@@ -1545,7 +1548,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         PortCapability::Host | PortCapability::Otg => {
             // The xHCI register file sits at the window base, below
             // the globals; hand it to the existing host stack.
-            super::xhci::probe_platform(node.reg, XHCI_REGS_LEN)
+            super::xhci::probe_platform(node.reg, XHCI_REGS_LEN, node.usb3_lpm_capable)
                 .map_err(|_| narf_bus::ProbeError::BadDevice)?;
             host_handed_off = true;
         }

@@ -42,6 +42,7 @@ use narf_lib::id::DomainId;
 use narf_lib::shared_alloc::SharedAllocScope;
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::waker_list::{WakerList, WakerSlot};
+use narf_power::device_pm::DevicePmError;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::engine::{Queue, Reply, Transport, XportError, XportFuture};
@@ -53,6 +54,7 @@ use crate::pci::{
     CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::sleep::{park, pm_error, unpark, Parked, QueueSlot, VirtioSleep};
 use crate::{
     VIRTIO_F_VERSION_1, VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FAILED, VIRTIO_STATUS_FEATURES_OK,
@@ -279,6 +281,13 @@ impl HwQueue {
     /// Fail everything posted (teardown, after the device reset).
     fn kill(&self) {
         let vq = self.vq.lock().take();
+        self.fail_posted();
+        drop(vq);
+    }
+
+    /// Fail everything posted, once the device can touch it no more
+    /// (`virtcrypto_free_unused_reqs`).
+    fn fail_posted(&self) {
         let posted: Vec<Arc<ReqState>> = self
             .slots
             .lock()
@@ -290,7 +299,6 @@ impl HwQueue {
         }
         self.space.wake_all();
         drop(posted);
-        drop(vq);
         self.reap();
     }
 }
@@ -536,6 +544,7 @@ pub struct VirtioCryptoPci {
     pub cfg: Config,
     /// Data queues, then the control queue.
     queues: Vec<Arc<HwQueue>>,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     irq: IrqSafeSpinLock<Option<IrqState>>,
     /// MSI-X layout in use: 0 none, 1 shared, 2 per queue.
     pub msix_mode: u8,
@@ -776,6 +785,7 @@ impl VirtioCryptoPci {
             features,
             cfg: config,
             queues,
+            parked: IrqSafeSpinLock::new(None),
             irq: IrqSafeSpinLock::new(irq_state),
             msix_mode,
         };
@@ -939,6 +949,48 @@ impl VirtioCryptoPci {
                 .get(i as usize)
                 .filter(|_| (i as usize) + 1 < self.queues.len()),
         }
+    }
+}
+
+impl VirtioCryptoPci {
+    fn slots(&self) -> Vec<(u16, &QueueSlot)> {
+        self.queues.iter().map(|q| (q.index, &q.vq)).collect()
+    }
+}
+
+impl VirtioSleep for Arc<VirtioCryptoPci> {
+    /// `virtcrypto_freeze`: the requests with the device fail. A session that
+    /// it forgets is made again by the engine.
+    fn freeze(&self) -> Result<(), DevicePmError> {
+        if self.is_dead() {
+            return Ok(());
+        }
+        self.regs.hw_ready.store(false, Ordering::Release);
+        // SAFETY: the driver owns the device.
+        let parked = unsafe { park(&self.regs.common, &self.slots()) }.map_err(|error| {
+            self.hw_ready();
+            pm_error(error)
+        })?;
+        *self.parked.lock() = Some(parked);
+        for q in &self.queues {
+            q.fail_posted();
+        }
+        Ok(())
+    }
+
+    /// `virtcrypto_restore`.
+    fn restore(&self) -> Result<(), DevicePmError> {
+        let Some(parked) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        // SAFETY: the driver owns the device and the queue memory.
+        unsafe { unpark(&self.regs.common, self.features, parked, &self.slots()) }
+            .map_err(pm_error)?;
+        self.hw_ready();
+        for q in &self.queues {
+            q.space.wake_all();
+        }
+        Ok(())
     }
 }
 

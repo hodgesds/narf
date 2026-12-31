@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, kt_assert_ne, TestResult};
 
 use crate::crypto_boundary::{key_owner, sanitize_utrd, CryptoGrant, GrantError, KeyOwner};
 use crate::enumerate::{EnumError, PartitionEntry, Table};
@@ -21,6 +21,36 @@ use crate::glue::{
     COMPATIBLE, PANTHER_HCI_BASE,
 };
 use crate::policy::{authorize, authorize_raw, classify, Access, Denied, Designation, Op};
+
+/// SysMMU ops fixture: steps succeed; semantics are modelled, not
+/// register claims (#5735).
+#[derive(Debug)]
+struct SysMmuFixtureOps;
+
+impl narf_io::sysmmu::SysMmuHwOps for SysMmuFixtureOps {
+    fn block(&mut self, _u: &narf_io::sysmmu::UnitDesc) -> Result<(), narf_io::sysmmu::Error> {
+        Ok(())
+    }
+    fn program_root(
+        &mut self,
+        _u: &narf_io::sysmmu::UnitDesc,
+        _r: u64,
+    ) -> Result<(), narf_io::sysmmu::Error> {
+        Ok(())
+    }
+    fn invalidate(&mut self, _u: &narf_io::sysmmu::UnitDesc) -> Result<(), narf_io::sysmmu::Error> {
+        Ok(())
+    }
+    fn enable(&mut self, _u: &narf_io::sysmmu::UnitDesc) -> Result<(), narf_io::sysmmu::Error> {
+        Ok(())
+    }
+    fn disable_to_blocked(
+        &mut self,
+        _u: &narf_io::sysmmu::UnitDesc,
+    ) -> Result<(), narf_io::sysmmu::Error> {
+        Ok(())
+    }
+}
 
 // ── Modelled hardware seam ────────────────────────────────────────
 
@@ -195,7 +225,24 @@ fn fixture_bringup_order_and_gates() -> TestResult {
     // DMA fail-closed: bootloader-open SysMMU authorizes nothing.
     kt_assert_eq!(up.sysmmu(), SysMmu::BootloaderOpen);
     kt_assert_eq!(up.authorize_dma(), Err(GlueError::SysMmuNotAttached));
-    up.sysmmu_attached();
+    // No evidence, no attach: the secure-side path is unproven.
+    let mut domain = narf_io::sysmmu::Domain::new(
+        narf_io::sysmmu::RequesterKey::SecureSideProven,
+        Vec::new(),
+        40,
+    )
+    .expect("domain");
+    let mut sysmmu_ops = SysMmuFixtureOps;
+    domain
+        .attach(&mut sysmmu_ops, narf_io::sysmmu::PowerState::OnVerified, 0)
+        .expect("attach");
+    kt_assert_eq!(
+        up.sysmmu_attached(&domain, None),
+        Err(GlueError::SysMmuNotAttached)
+    );
+    let evidence =
+        narf_io::sysmmu::UfsTranslationEvidence::new("fixture citation").expect("evidence");
+    kt_assert_eq!(up.sysmmu_attached(&domain, Some(evidence)), Ok(()));
     kt_assert_eq!(up.authorize_dma(), Ok(()));
 
     // Teardown: core clock off last; HCI refused afterwards.
@@ -444,3 +491,163 @@ fn fixture_crypto_boundary() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/storage/ufs", fixture_crypto_boundary);
+
+// ── Transfer queue (round 3) ──────────────────────────────────────
+
+fn queue_request(op: Op, access: Access) -> crate::queue::Request {
+    crate::queue::Request {
+        op,
+        access,
+        offset_lba: 0,
+        count_lbas: 8,
+        partition_lbas: 1024,
+        ucd_iova: 0x10_0000,
+        segments: vec![(0x20_0000, 4096)],
+    }
+}
+
+fn fixture_queue_submission_gates() -> TestResult {
+    use crate::queue::{Queue, QueueError};
+    kt_assert_eq!(Queue::new(0, 512), Err(QueueError::BadQueueShape));
+    kt_assert_eq!(Queue::new(33, 512), Err(QueueError::BadQueueShape));
+    kt_assert_eq!(Queue::new(8, 1024), Err(QueueError::BadQueueShape));
+    let mut queue = Queue::new(2, 512).expect("queue");
+    // No translation: even a read refuses, occupying no slot.
+    let read = queue_request(Op::Read, Access::UnknownReadOnly);
+    kt_assert_eq!(
+        queue.submit(SysMmu::BootloaderOpen, &read, None),
+        Err(QueueError::NoTranslation)
+    );
+    kt_assert_eq!(queue.in_flight(), 0);
+    // Default nothing writable: write to undesignated/userdata/
+    // never-write refuses at policy even with translation.
+    for access in [
+        Access::UnknownReadOnly,
+        Access::UserdataGuarded,
+        Access::NeverWrite,
+    ] {
+        let write = queue_request(Op::Write, access);
+        kt_assert!(matches!(
+            queue.submit(SysMmu::Attached, &write, None),
+            Err(QueueError::Policy(_))
+        ));
+    }
+    kt_assert_eq!(queue.in_flight(), 0);
+    // Designated write + read submit into slots 0 and 1 with
+    // doorbell masks; a third is backpressure, not overwrite.
+    let write = queue_request(Op::Write, Access::DesignatedRootfs);
+    let first = queue.submit(SysMmu::Attached, &write, None).expect("write");
+    kt_assert_eq!((first.slot, first.doorbell_mask), (0, 0b01));
+    kt_assert!(!first.utrd.crypto && first.utrd.cci == 0);
+    kt_assert_eq!(first.utrd.prdt_entry_count, 1);
+    let second = queue.submit(SysMmu::Attached, &read, None).expect("read");
+    kt_assert_eq!((second.slot, second.doorbell_mask), (1, 0b10));
+    kt_assert_eq!(
+        queue.submit(SysMmu::Attached, &read, None),
+        Err(QueueError::QueueFull)
+    );
+    kt_assert_eq!(queue.in_flight(), 2);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/ufs", fixture_queue_submission_gates);
+
+fn fixture_queue_descriptor_consistency() -> TestResult {
+    use crate::queue::{Queue, QueueError};
+    let mut queue = Queue::new(4, 512).expect("queue");
+    let base = queue_request(Op::Write, Access::DesignatedRootfs);
+    // PRDT total != LBA bytes, zero IOVA, overlapping segments,
+    // no-data op carrying segments: all refuse, no slot taken.
+    for segments in [
+        vec![(0x20_0000, 2048)],
+        vec![(0, 4096)],
+        vec![(0x20_0000, 2048), (0x20_0800, 2048)],
+        vec![],
+    ] {
+        let mut request = base.clone();
+        request.segments = segments;
+        kt_assert_eq!(
+            queue.submit(SysMmu::Attached, &request, None),
+            Err(QueueError::BadDescriptor)
+        );
+    }
+    let mut flush = queue_request(Op::Flush, Access::DesignatedRootfs);
+    kt_assert_eq!(
+        queue.submit(SysMmu::Attached, &flush, None),
+        Err(QueueError::BadDescriptor)
+    );
+    flush.segments = vec![];
+    let submitted = queue.submit(SysMmu::Attached, &flush, None).expect("flush");
+    kt_assert_eq!(submitted.utrd.prdt_entry_count, 0);
+    // Split segments summing exactly submit; PRDT projection
+    // preserves order and counts.
+    let mut split = base.clone();
+    split.segments = vec![(0x20_0000, 1024), (0x30_0000, 3072)];
+    let prdt = Queue::prdt(&split);
+    kt_assert_eq!(prdt.len(), 2);
+    kt_assert_eq!((prdt[1].data_addr, prdt[1].byte_count), (0x30_0000, 3072));
+    kt_assert!(queue.submit(SysMmu::Attached, &split, None).is_ok());
+    // Crypto grant stamps the descriptor; without one it is clean
+    // even though the request is otherwise identical.
+    let grant = CryptoGrant::issue(SysMmu::Attached, 2, 8).expect("grant");
+    let stamped = queue
+        .submit(SysMmu::Attached, &base, Some(grant))
+        .expect("stamped");
+    kt_assert!(stamped.utrd.crypto && stamped.utrd.cci == 2);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/ufs", fixture_queue_descriptor_consistency);
+
+fn fixture_queue_completion_and_quarantine() -> TestResult {
+    use crate::queue::{Completion, Queue, QueueError};
+    use narf_drivers_storage_core::ufs::OcsStatus;
+    let mut queue = Queue::new(2, 512).expect("queue");
+    let read = queue_request(Op::Read, Access::UnknownReadOnly);
+    let first = queue.submit(SysMmu::Attached, &read, None).expect("read");
+    let second = queue.submit(SysMmu::Attached, &read, None).expect("read2");
+    // Clean completion frees the slot; double completion refuses.
+    let mut done = first.utrd;
+    done.ocs = OcsStatus::Success;
+    kt_assert_eq!(queue.complete(first.slot, &done), Ok(Completion::Success));
+    kt_assert_eq!(
+        queue.complete(first.slot, &done),
+        Err(QueueError::NotInFlight)
+    );
+    // Device-reported failure completes (and frees) as Failed.
+    let mut failed = second.utrd;
+    failed.ocs = OcsStatus::Aborted;
+    kt_assert_eq!(
+        queue.complete(second.slot, &failed),
+        Ok(Completion::Failed(OcsStatus::Aborted))
+    );
+    // Tampered read-back (device rewrote the UCD pointer)
+    // quarantines: slot not freed, queue depth shrinks, only
+    // operator reset recovers it.
+    let third = queue.submit(SysMmu::Attached, &read, None).expect("read3");
+    let mut tampered = third.utrd;
+    tampered.ocs = OcsStatus::Success;
+    tampered.ucd_phys = 0xdead_0000;
+    kt_assert_eq!(
+        queue.complete(third.slot, &tampered),
+        Err(QueueError::DescriptorTampered)
+    );
+    kt_assert_eq!(queue.quarantined(), 1);
+    kt_assert_eq!(
+        queue.complete(third.slot, &done),
+        Err(QueueError::NotInFlight)
+    );
+    let fourth = queue.submit(SysMmu::Attached, &read, None).expect("read4");
+    kt_assert_ne!(fourth.slot, third.slot);
+    kt_assert_eq!(
+        queue.submit(SysMmu::Attached, &read, None),
+        Err(QueueError::QueueFull)
+    );
+    queue.operator_reset_quarantine();
+    kt_assert_eq!(queue.quarantined(), 0);
+    kt_assert_eq!(queue.in_flight(), 1);
+    kt_assert!(queue.submit(SysMmu::Attached, &read, None).is_ok());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/storage/ufs",
+    fixture_queue_completion_and_quarantine
+);

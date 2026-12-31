@@ -31,10 +31,11 @@ the Linux forcedeth sequences (`nv_probe`, `phy_init`, `nv_open`,
 - one MSI vector where the chip has MSI, else the budgeted poller; RX
   cleaning serialised between the poller and the nested drain;
 - ring rebuild and TX queue reset on a 5 s TX timeout or a recoverable
-  MAC error, instead of failing the device.
+  MAC error, instead of failing the device;
+- system sleep and Wake-on-LAN (magic packet) as `nv_suspend`,
+  `nv_resume` and `nv_set_wol`, with `src/wol.rs` of the built-in driver.
 
-Not covered by the module: checksum/TSO/VLAN offloads, statistics, WoL
-and power management, MSI-X, INTx, forced speed/ethtool paths and jumbo
+Not covered by the module: checksum/TSO/VLAN offloads, statistics, MSI-X, INTx, forced speed/ethtool paths and jumbo
 frames. The `narf-drivers-net/forcedeth-module-only` facade feature
 keeps the built-in driver from claiming the device so the `.ko` can.
 Host tests: `cargo test -p narf-drivers-net-forcedeth

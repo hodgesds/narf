@@ -81,6 +81,18 @@ impl Clocks {
             Self::Dcn35(c) => c.update(requested, safe_to_lower, consumers).await,
         }
     }
+    pub(crate) async fn enter_low_power(&mut self) -> Result<clk::Clocks, clk::Error> {
+        match self {
+            Self::Dcn31(c) => c.enter_low_power().await,
+            Self::Dcn21(_) | Self::Dcn35(_) => Err(clk::Error::Unsupported),
+        }
+    }
+    pub(crate) async fn leave_low_power(&mut self) -> Result<(), clk::Error> {
+        match self {
+            Self::Dcn31(c) => c.leave_low_power().await,
+            Self::Dcn21(_) | Self::Dcn35(_) => Err(clk::Error::Unsupported),
+        }
+    }
     pub(crate) async fn enter_mission_mode(&mut self) -> Result<(), clk::Error> {
         match self {
             Self::Dcn21(c) => c.enter_mission_mode().await,

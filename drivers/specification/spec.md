@@ -366,6 +366,11 @@ mode and clock under the controller's `registry::BusLock`, so devices share
 a bus; `/dev/spidev<B>.0` takes the same lock and is `EBUSY` while a driver
 has that chip select. The lock is a spin lock that turns preemption off
 and leaves interrupts alone: never take it from an interrupt handler.
+The Intel LPSS controller waits up to 500 ms for a message in progress when the
+system goes to sleep, then turns the port off and answers `SpiError::Suspended`
+(`pxa2xx_spi_suspend`). The late suspend keeps its private registers and turns
+its ACPI device off, and the early resume undoes both (`acpi_lpss_suspend`,
+`acpi_lpss_resume`).
 
 SPI NOR (`jedec,spi-nor` and Linux's `spi_nor_dev_ids`) and SPI NAND
 (`spi-nand`) bind this way (`narf_drivers_storage_mtd::spi_drivers`), as
@@ -392,6 +397,18 @@ tells the tty layer to make no `/dev/ttyS<N>` for a port with a device.
 plain H4, and the Broadcom ACPI IDs of `hci_bcm` at the baud rate of their
 `UartSerialBus` after their shutdown and device-wakeup GPIOs are driven.
 
+A PCI serial port (`pci_serial`) is in D3 in a system sleep. Its suspend turns
+the modem lines and the interrupts off, gives the transmitter 30 ms to empty and
+clears the FIFOs; its resume programs the speed, the format, the FIFO, the modem
+lines and the interrupts that the tty had set (`uart_suspend_port`,
+`uart_resume_port`). The callbacks are in `narf_power::serial_pm`, because
+`narf-power` depends on this crate; `pci_serial::set_port_pm` hands it the ports.
+
+A serial port of an Intel LPSS (`intel_lpss`) gets its clock, its reset and its
+registers' address from the same module. It sleeps while nobody has it open: who uses
+the 8250 of a registry entry takes the handle from `UartInfo::uart_8250` and calls
+`registry::opened` before the first access and `registry::closed` after the last one.
+
 LINUX-GAP: no `/sys/bus/serial`, no Apple `baud` property, no DMI table of
 tablets whose UART devices are bogus
 (`acpi_quirk_skip_serdev_enumeration`), no devices behind PCI UARTs or
@@ -414,6 +431,17 @@ size except quick and block read. SMBus-only hosts override both.
 
 - **piix4** has no raw I2C: `transfer` returns `Unsupported`.
 - **i801** reports the sizes its `transfer` mapping executes, without raw I2C.
+  - The registers are in BAR 0 if that is memory, and else in BAR 4, which is
+    I/O ports. A host whose BAR 4 has no address is refused (`i801_probe`).
+  - A transaction that does not end in 200 ms is stopped with `KILL` and fails
+    with `Timeout`. After each one the firmware may use the host again
+    (`SMBHSTSTS_INUSE_STS`).
+  - Once AML below the PCI function uses one of the ports, the host belongs to
+    the firmware, and transfers fail with `Busy` (`i801_acpi_io_handler`).
+    Without an ACPI device to watch, a host whose ports are in a region of AML
+    is refused (`acpi_check_resource_conflict`).
+  - A reboot or a power-off gives the firmware its settings back
+    (`i801_shutdown`).
 
 `I2cError` maps one-to-one onto Linux errnos:
 
@@ -530,6 +558,51 @@ registration, and the register cache across suspend.
   native `smbus_xfer` first, then `i2c_smbus_xfer_emulated` (PEC, process
   call, I2C block) when the adapter has `I2C_FUNC_I2C`. Both return
   positive Linux errnos.
+- The DesignWare controllers (`amd_fch`, `lpss`) stop in the late suspend and
+  run again in the early resume (`dw_pm`, `i2c_dw_dev_pm_ops`), so the devices on
+  the bus can use it in their own suspend and resume. The late suspend waits up
+  to 100 ms for a transfer in progress, or fails with `Busy`; turns the controller
+  off; and puts its ACPI device into the deepest state that the sleep allows
+  (`acpi_subsys_suspend_late`). A PCI function goes through
+  `pci_pm::register_pci_driver_pm`. An Intel LPSS controller also keeps its
+  private registers and is in reset meanwhile. A transfer in the sleep fails with
+  `I2cError::Suspended` (`-ESHUTDOWN`), once with a line in the log. The i801
+  gives the firmware its `SMBHSTCFG` and `SMBHSTCNT` back in its suspend and
+  takes the host over again in its resume (`i801_pm_ops`).
+- They have runtime power management (`narf_power::runtime_pm`), with an
+  autosuspend delay of 1000 ms. A transfer holds a usage reference, which it takes
+  before the bus. An idle controller stops, and its ACPI device goes into the
+  deepest state (`acpi_subsys_runtime_suspend`); a PCI function goes into D3hot.
+  `power/` of the platform device has the files of it. In a sleep, a
+  runtime-suspended controller stays as it is if `acpi_dev_needs_resume` allows
+  that. It runs again in the early resume like the others. The controllers of Bay
+  Trail and Cherry Trail (`80860F41`, `808622C1`) are resumed before the sleep, and
+  so is a PCI function with an ACPI companion. Those of Bay Trail and Cherry Trail
+  stop and run again in the noirq phases, as the firmware uses the bus until then
+  (`resume_from_noirq`).
+- Haswell, Broadwell, Bay Trail and Cherry Trail have the private registers of an
+  LPSS controller at 0x800, a clock of 100 or 133 MHz, and need 10 ms after D3
+  except on Cherry Trail (`drivers/acpi/x86/lpss.c`). Later ones have them at
+  0x200 (`drivers/mfd/intel-lpss.c`).
+- The P-Unit of a Bay Trail or Cherry Trail uses the bus to the power chip too
+  (`_SEM`, `i2c-designware-baytrail.c`). The driver gets the bus from it
+  (`narf_power::iosf_mbi`) for a transfer and whenever it programs the controller.
+  Such a controller is never stopped at run time.
+- An LPSS controller that sleeps on these two chips takes the DMA controllers of the
+  LPSS with it if it is the last one, and wakes them before itself
+  (`narf_power::lpss_iosf`).
+- The PSP uses the bus of an `AMDI0019` too (`amdpsp`,
+  `i2c-designware-amdpsp.c`). A transfer gets it from the PSP and keeps it for
+  100 ms. While the PSP uses it, the CPU asks again every 25 ms, for up to 10 s.
+  The late suspend and the early resume get it for their own registers and give
+  it back at once, so the PSP has it in the sleep. If the PSP fails to answer,
+  the CPU takes the bus for its own from then on. A machine has one such
+  controller; another one is not driven. The messages go through
+  `narf_drivers_psp::platform_access`, by mailbox on Renoir and Cezanne (root
+  complex 1022:1630) and by doorbell on later ones. Without a PSP that takes
+  them, the controller gets no driver yet (`-EPROBE_DEFER`). It is offered again
+  each time that a PCI walk bound a device
+  (`narf_bus::register_deferred_probe`).
 - Each adapter is published as `/sys/devices/<parent>/i2c-<N>` (`name`,
   0200 `new_device` / `delete_device`, `uevent`, `subsystem`), the link
   `/sys/bus/i2c/devices/i2c-<N>`, the class device
@@ -770,6 +843,27 @@ both rearm level delivery after reading their respective transport.
 Reserved register
 slots are rejected as `InvalidPin` even when below the MMIO-derived pin count.
 
+A machine may have a second AMD bank, the RGPIO, with pins 256 to 271 in a window
+of its own. The `_DSD` property `pinctrl-resource-names` tells which memory window
+of the `_CRS` it is ("rgpio"). Its status register (0xf4) has a bit for each pin.
+The bank interrupts, sleeps and wakes the system through the same controller; it is
+left out if the main window does not hold exactly 256 registers.
+
+`GpioController::set_irq_wake(pin, on)` is `enable_irq_wake` for the interrupt of
+a pin. By default it arms the controller's vector. The AMD controller also sets
+the pin's wake bits for S0i3 and S3 (13 and 14), which its probe has cleared on
+every pin, and with `_AEI` also the one for S4. In the late suspend it saves the
+register of each pin in use and masks each interrupt without a wake bit
+(`amd_gpio_suspend`; for a hibernation the S4 bit counts). It also turns the
+debounce filter of the pin off, which can keep it from waking the system. The
+early resume writes the registers back. What an ACPI method or `rearm_irq` sets
+in between is kept. `WakePin` makes a pin the wake IRQ of the device behind it
+(`bus/` §3.16): the PM core arms it after the late suspend and turns it on, so
+that a level which came meanwhile wakes the system at once. An I2C client is a
+wakeup device (`I2cClient::init_wakeup`), with a `power/wakeup` file, while its
+driver has such a pin. With `pm_debug_messages` the LPS0 check before each wait names the pins that
+have an interrupt pending.
+
 ### 3.11 hwmon registration (`narf_drivers_hwmon::registry`)
 
 `register_device(Arc<dyn HwmonDevice>) -> HwmonId` is Linux
@@ -856,7 +950,9 @@ wakeup event, which ends a suspend that has begun, in the handler itself
 because the CPU that waits in s2idle runs no task. `cmos_suspend` turns the
 alarm interrupt off if `rtc0/device/power/wakeup` is `disabled`, and
 `cmos_resume` puts back the alarm and its interrupt if the firmware changed
-them. The class core keeps its own REALTIME
+them. The clock is `pm_trace`'s store as well (`power/`): the driver hands it
+the time found at boot and writes its traces, and `cmos_read_time` fails with
+`EIO` while the clock holds one. The class core keeps its own REALTIME
 hrtimer for the same instant, so an alarm is delivered at runtime even
 where `FIXED_RTC` keeps the RTC out of PM1. `name` reads
 `rtc_cmos rtc_cmos` (the platform-device name; NARF has no PNP bus).
@@ -1011,6 +1107,50 @@ notification 0x85 on the ACPI processors; `narf_power::amd_pstate` reads it
 again and hands it to the scheduler (`sched_set_itmt_core_prio`). What the
 ranking means for placement by cache size is in
 `scheduler/specification/spec.md` §3.3.
+
+### 3.17 ACPI events in suspend-to-idle (`narf_drivers_platform::{ec, buttons, lid}`)
+
+`ec_s2idle.rs` registers `narf_power::s2idle::S2idleOps` once the SCI handler is
+installed (`acpi_s2idle_ops`):
+
+- `prepare`: the SCI becomes a wake interrupt; only the wake GPEs stay on (the
+  EC's among them on a machine with an LPS0 device, and those of the devices
+  that may wake); the suspend path takes over the deferred ACPI work.
+- `wake` (`acpi_s2idle_wake`): a wakeup that is not the SCI's, a latched fixed
+  event (power button, sleep button, RTC alarm) and a latched GPE that is not
+  the EC's end the sleep. Otherwise the wakeup is taken back, the EC's events
+  are fetched and their `_Qxx` methods run in the loop itself. If one of the
+  drivers notified there reports a wakeup event, the sleep ends; if none does,
+  as for the battery, the charger and temperatures, the SCI is armed again.
+- `restore`: what the SCI still has is handled, then the run-time GPEs are on
+  again and the drain task gets its work back.
+
+`acpi.ec_no_wakeup` (0644, also set by Linux's DMI list) keeps the EC's GPE off
+for the sleep. On a machine without an EC the first GPE with a `\_GPE._Ixx`
+method takes the EC's part (`acpi_setup_ixx_gpes`). A driver whose device shares
+the SCI's line registers a check with `narf_acpi::wakeup`
+(`acpi_register_wakeup_handler`), which ends the sleep if its device woke the
+machine. The AMD GPIO controller does, and joins the SCI's vector instead of
+routing the line to one of its own.
+
+Each button and lid has a platform device bound to `acpi-button`, with a
+`power/wakeup` file that is `enabled` by default (`button_pm`). A press
+(`Notify` 0x80 or a fixed event), a wake notification (0x02) and a lid that
+reads open at a notification are wakeup events. While the buttons are suspended a
+press is only that: no key, no count, no subscriber, and no fixed event or
+`Notify` of a button for a loadable module, which is not told of a suspend. They
+stay suspended until every device has resumed. The events that came by then, by
+the SCI, the EC or a GPIO (`_AEI`), are run first (`ec::serve_events`), as no task
+could run them before. Then the power button reports `KEY_WAKEUP` and every lid
+is read again. LINUX-GAP: `KEY_WAKEUP` goes to the one "Power Button" input
+device.
+
+`amd_pmc` hands the RTC's alarm to Cezanne's PMFW (`amd_pmc_verify_czn_rtc`) when
+the sleep can reach S0i3 (`narf_power::s2idle::can_reach_deepest_state`): every
+CPU has a deep idle state and graphics has turned the display engine off
+(`narf_power::suspend::set_display_engine_off`). The PMFW's timer wakes from S0i3 only. In a
+lighter sleep the RTC's own interrupt stays on and wakes the machine. Linux hands
+the alarm over in every suspend-to-idle.
 
 ## 4. ABI versioning
 

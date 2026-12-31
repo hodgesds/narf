@@ -1616,9 +1616,12 @@ pub(crate) struct BuildArgs {
     /// exercised there too. `panther` is the Pixel 7 (GS201,
     /// Cortex-X1/A78/A55, ARMv8.2+): same target and `+lse`
     /// baseline, but linked for DRAM at 0x8000_0000
-    /// (`KERNEL_LOAD_BASE` 0x8008_0000, physical relocation off)
-    /// and built into its own target directory. Requires
-    /// `--arch=aarch64`; conflicts with `--native`/`--kasan`.
+    /// (`KERNEL_LOAD_BASE` 0x8008_0000, physical relocation off),
+    /// built into its own target directory, and (non-debug)
+    /// built with the size profile (`[profile.panther]`,
+    /// opt-level "z") so the packed image fits the 64 MiB
+    /// Android boot partition. Requires `--arch=aarch64`;
+    /// conflicts with `--native`/`--kasan`.
     #[arg(long, value_enum, default_value_t = Board::Generic)]
     board: Board,
 
@@ -7409,6 +7412,18 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
             "link-arg=--defsym=NARF_KIMAGE_VOFFSET=0xffffff7f40000000".into(),
             "-C".into(),
             "link-arg=--defsym=NARF_KASLR_PHYS_ENABLE=0".into(),
+            // Right-sized table reserves for the 64 MiB boot
+            // partition: measured filled sizes at opt-level 3
+            // were ~1.2 MiB reloc / ~3.4 MiB kallsyms against
+            // the generic 4 MiB / 8 MiB reserves. The zero
+            // tails compress to almost nothing, so this trims
+            // Image/RAM footprint, not packed size; the patch
+            // pass fails the build loudly if a table outgrows
+            // its reserve as GS201 drivers land.
+            "-C".into(),
+            "link-arg=--defsym=NARF_KASLR_RELOC_RESERVE=0x200000".into(),
+            "-C".into(),
+            "link-arg=--defsym=NARF_KALLSYMS_RESERVE=0x500000".into(),
         ]);
     }
     f
@@ -7595,6 +7610,32 @@ mod board_profile_tests {
             joined.contains("--defsym=NARF_KASLR_PHYS_ENABLE=0"),
             "{joined}"
         );
+        // Right-sized reserves for the boot partition; generic
+        // keeps the linker script's 4 MiB / 8 MiB defaults.
+        assert!(
+            joined.contains("--defsym=NARF_KASLR_RELOC_RESERVE=0x200000"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--defsym=NARF_KALLSYMS_RESERVE=0x500000"),
+            "{joined}"
+        );
+        assert!(!flags(Arch::Aarch64, Board::Generic)
+            .join(" ")
+            .contains("RESERVE"));
+    }
+
+    #[test]
+    fn panther_selects_size_profile() {
+        // Non-debug panther is the only size-profile build;
+        // generic/raspi4b stay release, debug stays debug on
+        // every board, native keeps its profile.
+        assert_eq!(kernel_profile(Board::Panther, false, false), "panther");
+        assert_eq!(kernel_profile(Board::Panther, false, true), "debug");
+        assert_eq!(kernel_profile(Board::Generic, false, false), "release");
+        assert_eq!(kernel_profile(Board::Raspi4b, false, false), "release");
+        assert_eq!(kernel_profile(Board::Generic, true, false), "native");
+        assert_eq!(kernel_profile(Board::Generic, false, true), "debug");
     }
 
     #[test]
@@ -8071,10 +8112,14 @@ fn android_boot_image(args: &android_boot::Args) -> Result<()> {
             build.board = Board::Panther;
             // The full driver set does not fit the 64 MiB boot
             // partition (measured: 211 MiB Image, 92 MiB
-            // LZ4-legacy). Default to the embedded DT-board
-            // preset; an explicit --config still wins.
+            // LZ4-legacy), and neither did the embedded
+            // DT-board preset at release opt-level (79,511,648
+            // bytes packed). Default to the panther preset
+            // (every non-GS201 selectable driver out; the
+            // board's size profile does the rest); an explicit
+            // --config still wins.
             if build.config.is_none() {
-                build.config = Some("embedded".to_string());
+                build.config = Some("panther".to_string());
             }
             // cargo_build returns the profile output directory.
             let elf_path = cargo_build(&build, &root)?.join(&build.package);
@@ -8119,6 +8164,25 @@ fn android_boot_image(args: &android_boot::Args) -> Result<()> {
         args.output.display()
     );
     Ok(())
+}
+
+/// Cargo profile name for one kernel build, pure over its
+/// inputs so the selection is fixture-testable. `native` and
+/// `debug` keep their meanings; a non-debug panther build
+/// selects the size profile (`[profile.panther]`, opt-level
+/// "z") because the 64 MiB Android boot partition is a hard
+/// size ceiling the release profile does not fit (#5675).
+/// Every other board stays on `release`, bit-identical.
+fn kernel_profile(board: Board, native: bool, debug: bool) -> &'static str {
+    if native {
+        "native"
+    } else if debug {
+        "debug"
+    } else if board == Board::Panther {
+        "panther"
+    } else {
+        "release"
+    }
 }
 
 fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
@@ -8207,10 +8271,14 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         }
         cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"));
     }
-    if args.native {
-        cmd.arg("--profile").arg("native");
-    } else if !args.debug {
-        cmd.arg("--release");
+    match kernel_profile(args.board, args.native, args.debug) {
+        "debug" => {}
+        "release" => {
+            cmd.arg("--release");
+        }
+        profile => {
+            cmd.arg("--profile").arg(profile);
+        }
     }
     let mut features = if args.kasan {
         if args.features.is_empty() {
@@ -8265,13 +8333,7 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         bail!("cargo build failed with status {status}");
     }
 
-    let profile = if args.native {
-        "native"
-    } else if args.debug {
-        "debug"
-    } else {
-        "release"
-    };
+    let profile = kernel_profile(args.board, args.native, args.debug);
     let out = target_dir.join(args.arch.triple()).join(profile);
 
     // KASLR: fill the relocation table reserved by the linker script.

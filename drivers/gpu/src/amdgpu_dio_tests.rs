@@ -41,11 +41,19 @@ struct Fw {
     typec: Option<(bool, bool, bool)>,
     defers: usize,
     fail_aux: bool,
+    /// DPCD EDP_CONFIGURATION_SET as the panel has it.
+    edp: u8,
+    /// The encoders whose scrambler reset was asked for.
+    unlocked: Vec<u8>,
 }
 impl Phy for Fw {
     async fn command(&mut self, command: [u8; 64]) -> Result<(), Error> {
         self.commands.push(command);
         Ok(())
+    }
+    async fn unlock_assr(&mut self, backend: u8) -> bool {
+        self.unlocked.push(backend);
+        true
     }
     async fn typec(&mut self, _: u8) -> Result<(bool, bool, bool), Error> {
         Ok(self.typec.unwrap_or((false, false, false)))
@@ -66,6 +74,10 @@ impl Phy for Fw {
             return Err(AuxError::Defer);
         }
         if action == 0x90 {
+            if address == EDP_CONFIGURATION_SET {
+                data[0] = self.edp;
+                return Ok(());
+            }
             if address != 0x202 {
                 return Err(AuxError::Failed);
             }
@@ -93,6 +105,7 @@ fn encoder(route: Route) -> Encoder<Regs> {
         dig: DCN_3_1_4_DIG,
         state: State::Disabled,
         settings: None,
+        panel: None,
     }
 }
 fn settings() -> Settings {
@@ -504,3 +517,132 @@ kernel_test_in!(
     "drivers/gpu/dio",
     dio_dcn315_dig_backend_sits_one_dword_lower
 );
+
+/// The panel firmware lit: its encoder is taken over while it runs, its PHY
+/// commands name an eDP connector, and its link comes back in the scrambler
+/// reset mode it had. If the register is locked, the panel gets the mode the
+/// register really holds. Two different ones would show noise.
+fn dio_panel_keeps_the_scrambler_mode_the_source_really_has() -> TestResult {
+    // DIG1's DIG_BE_EN_CNTL and DP_DPHY_INTERNAL_CTRL.
+    const ENABLE: usize = 0x21b2;
+    const MODE: usize = 0x220f;
+    let mut caps = [0; 16];
+    caps[0] = 0x14;
+    caps[2] = 0x84;
+    let link = PanelLink {
+        settings: settings(),
+        spread: 0,
+        rate_set: None,
+        caps,
+    };
+    if encoder(route()).adopt().is_ok() {
+        return TestResult::Fail("adopted an encoder that is off");
+    }
+    for (locked, before, told) in [(false, 0, Some(1)), (false, 1, None), (true, 1, Some(0))] {
+        let mut source = encoder(route());
+        source.io.values[ENABLE] = 1;
+        source.io.values[MODE] = 1;
+        if source.idle().is_ok() || source.adopt().is_err() || source.state() != State::Trained {
+            return TestResult::Fail("the takeover of a lit panel");
+        }
+        let mut fw = Fw {
+            edp: before,
+            ..Default::default()
+        };
+        source.io.values[ENABLE] = 0;
+        if run(source.disable(&mut fw)).is_err() {
+            return TestResult::Fail("the panel's PHY off");
+        }
+        // The power loss clears the mode. A locked register stays so.
+        source.io.values[MODE] = 0;
+        source.io.stuck = locked.then_some(MODE as u64);
+        source.io.values[ENABLE] = 1;
+        fw.status
+            .extend([[0x11, 0, 0, 0, 0, 0], [0x77, 0, 1, 0, 0, 0]]);
+        if run(source.retrain(&mut fw, &link)).is_err() || source.state() != State::Trained {
+            return TestResult::Fail("the panel's link");
+        }
+        let set = fw
+            .sink
+            .iter()
+            .find(|(at, _)| *at == EDP_CONFIGURATION_SET)
+            .map(|(_, data)| data[0]);
+        if set != told || source.io.values[MODE] != u32::from(!locked) {
+            return TestResult::Fail("panel and source disagree on the scrambler reset");
+        }
+        if fw.unlocked != [1] {
+            return TestResult::Fail("the security processor was not asked");
+        }
+        if fw.commands.iter().any(|command| command[14] != 20) {
+            return TestResult::Fail("a PHY command does not name the eDP connector");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dio",
+    dio_panel_keeps_the_scrambler_mode_the_source_really_has
+);
+
+/// A panel link that ran with forward error correction comes back with it: off
+/// before the PHY, announced before the training, on after it.
+fn dio_panel_link_keeps_its_error_correction() -> TestResult {
+    const ENABLE: usize = 0x21b2;
+    // DIG1's DP_DPHY_CNTL.
+    const PHY: usize = 0x2217;
+    let mut caps = [0; 16];
+    caps[0] = 0x14;
+    caps[2] = 0x84;
+    let link = PanelLink {
+        settings: settings(),
+        spread: 0,
+        rate_set: None,
+        caps,
+    };
+    for on in [true, false] {
+        let mut source = encoder(route());
+        source.io.values[ENABLE] = 1;
+        source.io.values[PHY] = if on { 0x30 } else { 0 };
+        let mut fw = Fw::default();
+        if source.adopt().is_err() {
+            return TestResult::Fail("the takeover");
+        }
+        source.io.values[ENABLE] = 0;
+        if run(source.disable(&mut fw)).is_err() || source.io.values[PHY] & 0x10 != 0 {
+            return TestResult::Fail("the correction outlived the link");
+        }
+        source.io.values[PHY] = 0;
+        source.io.values[ENABLE] = 1;
+        source.io.writes.clear();
+        fw.status
+            .extend([[0x11, 0, 0, 0, 0, 0], [0x77, 0, 1, 0, 0, 0]]);
+        if run(source.retrain(&mut fw, &link)).is_err() {
+            return TestResult::Fail("the training");
+        }
+        let told = fw
+            .sink
+            .iter()
+            .any(|(at, data)| *at == 0x120 && data == &[1]);
+        let states: Vec<u32> = source
+            .io
+            .writes
+            .iter()
+            .filter(|(reg, _)| *reg == PHY as u64)
+            .map(|(_, value)| value & 0x30)
+            .collect();
+        let right = if on {
+            states.first() == Some(&0x20) && source.io.values[PHY] & 0x30 == 0x30
+        } else {
+            states.iter().all(|state| *state == 0)
+        };
+        // This panel uses the ordinary scrambler reset.
+        if !fw.unlocked.is_empty() {
+            return TestResult::Fail("an unlock that no one needs");
+        }
+        if told != on || !right {
+            return TestResult::Fail("panel and source disagree on error correction");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/dio", dio_panel_link_keeps_its_error_correction);

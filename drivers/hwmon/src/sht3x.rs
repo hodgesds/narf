@@ -288,7 +288,8 @@ impl crate::HwmonDevice for Sht3x {
             I2cError::Abort(_)
             | I2cError::BadHardware
             | I2cError::Unsupported
-            | I2cError::Protocol => HwmonError::Io,
+            | I2cError::Protocol
+            | I2cError::Suspended => HwmonError::Io,
         })?;
         self.update_interval_ms
             .store(interval_ms, Ordering::Release);

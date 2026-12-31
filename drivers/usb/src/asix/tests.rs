@@ -559,7 +559,7 @@ fn smoke_asix_sleep() -> TestResult {
     ok!(run(chip.suspend()));
     // It has something to wait for, so the PHY stays on.
     kt_assert!(a.phy(|p| p.bmcr()) & mii::BMCR_PDOWN == 0);
-    kt_assert_eq!(a.with(|s| (s.medium & hw::medium::RE, s.wakeup)), (0, true));
+    kt_assert_eq!(a.with(|s| s.medium & hw::medium::RE), 0);
     // Its power was gone, and everything with it.
     a.with(|s| {
         (s.rx_ctl, s.medium, s.monitor) = (0, 0, 0);
@@ -567,15 +567,14 @@ fn smoke_asix_sleep() -> TestResult {
     });
     ok!(run(chip.resume()));
     ok!(run(chip.check_link(None)));
-    let now = a.with(|s| (s.rx_ctl, s.medium, s.monitor, s.wakeup));
-    kt_assert_eq!(now, (0x0088, 0x0336, MONITOR_MAGIC, false));
+    let now = a.with(|s| (s.rx_ctl, s.medium, s.monitor));
+    kt_assert_eq!(now, (0x0088, 0x0336, MONITOR_MAGIC));
     kt_assert_eq!(a.with(|s| s.node), chip.mac);
 
-    // Closed, it stays closed, and quiet without a reason to wake.
+    // Closed, it stays closed.
     ok!(run(chip.set_monitor(0)));
     ok!(run(chip.close()));
     ok!(run(chip.suspend()));
-    kt_assert!(!a.with(|s| s.wakeup));
     ok!(run(chip.resume()));
     kt_assert!(!ok!(run(chip.check_link(None))).carrier);
     TestResult::Pass

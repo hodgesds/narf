@@ -371,7 +371,11 @@ fn nvme1_pm() -> Option<super::NvmePm> {
     let dev = super::with_controller_at(1, |c| c.bus_device())??;
     let authority = bootstrap_registry_authority();
     let (_h, cap) = claim_device_cap(&authority, dev.addr).ok()?;
-    Some(super::NvmePm { instance: 1, cap })
+    Some(super::NvmePm {
+        instance: 1,
+        device: dev,
+        cap,
+    })
 }
 
 /// System suspend/resume round-trip on QEMU's nvme1 (#926, replacing
@@ -672,7 +676,9 @@ fn smoke_nvme_suspend_drains_in_flight_io() -> TestResult {
         return TestResult::Fail("the gate was already held");
     }
     // A wait that never observes the gate free: Busy, nothing touched.
-    let busy = super::suspend_slot(slot, &pm.cap, 50, &mut |cond, ms| (0..ms).any(|_| cond()));
+    let busy = super::suspend_slot(slot, &pm.cap, None, 50, &mut |cond, ms| {
+        (0..ms).any(|_| cond())
+    });
     if busy != super::SlotSuspend::Busy {
         slot.req_gate
             .store(false, core::sync::atomic::Ordering::Release);
@@ -705,6 +711,7 @@ fn smoke_nvme_suspend_drains_in_flight_io() -> TestResult {
     let outcome = super::suspend_slot(
         slot,
         &pm.cap,
+        None,
         super::SHUTDOWN_DRAIN_TIMEOUT_MS,
         &mut |cond, _budget| {
             loop {
@@ -751,6 +758,56 @@ fn smoke_nvme_suspend_drains_in_flight_io() -> TestResult {
     result
 }
 kernel_test_in!("drivers/nvme/flush", smoke_nvme_suspend_drains_in_flight_io);
+
+/// A controller that may stay on for the sleep takes its lowest power state,
+/// and the saved PCI state then keeps the bus from the function. One without
+/// such a state, or that refuses it, is shut down, and the function is the
+/// bus's. Either way it serves I/O after the resume.
+fn smoke_nvme_host_managed_sleep() -> TestResult {
+    if super::controller_count() < 2 {
+        return TestResult::Skip("needs the kernel-test NVMe controllers");
+    }
+    let (Some(pm), Some(slot)) = (nvme1_pm(), super::slot_of(1)) else {
+        return TestResult::Fail("nvme1 is not there");
+    };
+    let Some(pci) = narf_power::pci_pm::PciDevPm::find(&pm.device) else {
+        return TestResult::Skip("nvme1 has no PCI PM state");
+    };
+    pci.pci_forget_saved_state();
+    let Some(npss) = super::with_controller_at(1, |c| c.npss) else {
+        return TestResult::Fail("nvme1 is not there");
+    };
+    let mut wait = |cond: &mut dyn FnMut() -> bool, ms| {
+        narf_scheduler::responsive_spin_until(cond, narf_time::Deadline::after_ms(ms))
+    };
+    let outcome = super::suspend_slot(
+        slot,
+        &pm.cap,
+        Some(&pci),
+        super::SHUTDOWN_DRAIN_TIMEOUT_MS,
+        &mut wait,
+    );
+    let kept = pci.state_saved();
+    pci.pci_forget_saved_state();
+    let resumed = super::resume_slot(slot, &pm.cap, super::SHUTDOWN_DRAIN_TIMEOUT_MS, &mut wait);
+    let expected = match outcome {
+        super::SlotSuspend::LowPower => kept && npss != 0,
+        super::SlotSuspend::Suspended(ShutdownOutcome::Complete) => !kept,
+        _ => return TestResult::Fail("the suspend failed on a healthy controller"),
+    };
+    if resumed != super::SlotResume::Resumed {
+        return TestResult::Fail("the resume failed");
+    }
+    if !expected {
+        return TestResult::Fail("the saved PCI state must say who has the function's power");
+    }
+    let mut sector = [0u8; 512];
+    match narf_block::find_block_device("nvme1n1") {
+        Some(disk) if disk.read(0, 1, &mut sector).is_ok() => TestResult::Pass,
+        _ => TestResult::Fail("nvme1n1 does not read after the resume"),
+    }
+}
+kernel_test_in!("drivers/nvme/flush", smoke_nvme_host_managed_sleep);
 
 /// The resume identity re-check, model side: the rebuilt controller
 /// must be the one that was suspended. A serial, model or

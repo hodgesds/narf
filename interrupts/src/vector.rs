@@ -126,6 +126,16 @@ pub fn alloc() -> Result<u8, VectorError> {
     Err(VectorError::Exhausted)
 }
 
+/// [`alloc`] for an interrupt of the CPUs themselves, such as a call to another
+/// CPU or a counter overflow. Linux has no `irq_desc` for one, so a system sleep
+/// never holds it back as it does a device's
+/// ([`crate::wake::suspend_device_irqs`]).
+pub fn alloc_for_cpus() -> Result<u8, VectorError> {
+    let vector = alloc()?;
+    crate::wake::set_no_suspend(vector, true);
+    Ok(vector)
+}
+
 /// Reserve one specific vector — the dispatch slot of a fixed-INTID
 /// interrupt (an aarch64 SPI dispatches on `intid & 0xFF`), so no
 /// [`alloc`] caller (MSI / LPI) can be handed the same slot.

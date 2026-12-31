@@ -43,6 +43,12 @@
 //! - MAXFRS, SRRCTL.BSIZEPKT and the 2-KiB receive buffers derive from one
 //!   MTU, the way `mtu::mtu_transition` derives them for the built-in path.
 //!
+//! A system sleep stops the queues and resets the MAC as `ixgbe_down` does
+//! (`link::stop_queues`). Then `pm::set_wake` arms the filters that ethtool chose
+//! (`ixgbe_set_wol`), and `pm::suspend_link` turns off the optics and
+//! the PHY of a port that does not wake; resume resets the MAC and runs the program of the probe
+//! again with empty rings (`ixgbe_resume`).
+//!
 //! A module build links ONLY KSYMTAB imports — no kernel crates — so the
 //! `.ko`'s undefined-symbol set stays within the exported ABI (cargo narf's
 //! `nm -u` gate enforces it).
@@ -50,7 +56,12 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use super::module_hw::{self as hw, fc, link, narf_scheduler, narf_time, queues};
+use super::module_hw::{
+    self as hw, fc, link, narf_scheduler, narf_time, pm, queues, wol, FCTRL_BAM, FCTRL_MPE,
+    FCTRL_UPE, REG_FCTRL, SRRCTL_DESCTYPE_ADV_ONEBUF,
+};
+use crate::sleep;
+use crate::wake::{self, WakeOnLan};
 use queues::RegBank;
 
 /// Intel.
@@ -108,26 +119,19 @@ const REG_EIAC: u64 = 0x00810;
 const REG_EIMS_EX0: u64 = 0x00AA0;
 const REG_EIMC_EX0: u64 = 0x00AB0;
 const REG_EIMC_EX1: u64 = 0x00AB4;
-const REG_FCTRL: u64 = 0x05080;
 const REG_MAXFRS: u64 = 0x04268;
 const REG_RAL0: u64 = 0x0A200;
 const REG_RAH0: u64 = 0x0A204;
 
 const CTRL_EXT_NS_DIS: u32 = 1 << 16;
 const CTRL_EXT_DRV_LOAD: u32 = 1 << 28;
-const FCTRL_MPE: u32 = 1 << 8;
-const FCTRL_UPE: u32 = 1 << 9;
-const FCTRL_BAM: u32 = 1 << 10;
 const TXDCTL_ENABLE: u32 = 1 << 25;
 const RXDCTL_VME: u32 = 1 << 30;
-const SRRCTL_DESCTYPE_ADV_ONEBUF: u32 = 1 << 25;
 
 /// Queue 0's cause bit (EICR/EIMS/EIAC bit 0 = MSI-X entry 0).
 const QUEUE0_CAUSE: u32 = 1 << 0;
 /// EITR for a queue vector (Linux `IXGBE_20K_ITR`).
 const QUEUE_EITR: u32 = 200;
-/// NVM DEVICE_CAPS word (SFP+ policy and crosstalk bits; `wol.rs`).
-const EEPROM_DEVICE_CAPS_WORD: u16 = 0x2c;
 
 // Advanced TX data descriptor (82599 §7.2.3.2.4, Linux `ixgbe_tx_cmd_type`).
 const ADVTXD_DTYP_DATA: u32 = 0x3 << 20;
@@ -168,6 +172,8 @@ struct LinkCtx {
     info: link::MacInfo,
     state: link::LinkState,
     published: Option<(bool, u32)>,
+    /// RAL0 and RAH0, for the resume.
+    rar0: (u32, u32),
 }
 
 /// One port's [`LinkCtx`], touched only by the holder of
@@ -203,6 +209,11 @@ struct DeviceState {
     carrier: AtomicBool,
     msix: AtomicBool,
     ready: AtomicBool,
+    /// Between the suspend and the resume of a system sleep.
+    asleep: AtomicBool,
+    /// `ixgbe_wol_supported`, and the `WAKE_*` options that are armed.
+    wol_supported: AtomicBool,
+    wolopts: AtomicU32,
     link: LinkCell,
     tx_bufs: [AtomicU64; TX_RING_LEN],
     tx_addrs: [AtomicU64; TX_RING_LEN],
@@ -229,6 +240,9 @@ impl DeviceState {
             carrier: AtomicBool::new(false),
             msix: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            asleep: AtomicBool::new(false),
+            wol_supported: AtomicBool::new(false),
+            wolopts: AtomicU32::new(0),
             link: LinkCell(UnsafeCell::new(None)),
             tx_bufs: [const { AtomicU64::new(0) }; TX_RING_LEN],
             tx_addrs: [const { AtomicU64::new(0) }; TX_RING_LEN],
@@ -555,7 +569,6 @@ fn alloc_rings(state: &DeviceState, dev: u64) -> Result<(), i32> {
             return Err(-12);
         }
         let address = dma_address(dev, buffer)?;
-        dma_write(dev, rx_ring, slot * DESC_LEN, &rx_descriptor(address))?;
         state.rx_bufs[slot].store(buffer, Ordering::Relaxed);
         state.rx_addrs[slot].store(address, Ordering::Relaxed);
     }
@@ -566,6 +579,17 @@ fn alloc_rings(state: &DeviceState, dev: u64) -> Result<(), i32> {
     state.tx_ring.store(tx_ring, Ordering::Relaxed);
     state.tx_ring_addr.store(tx_ring_addr, Ordering::Relaxed);
     state.rx_ring.store(rx_ring, Ordering::Relaxed);
+    empty_rings(state, dev)
+}
+
+/// Give every receive buffer to the device and set the cursors to 0. The
+/// device is stopped.
+fn empty_rings(state: &DeviceState, dev: u64) -> Result<(), i32> {
+    let rx_ring = state.rx_ring.load(Ordering::Relaxed);
+    for slot in 0..RX_RING_LEN {
+        let address = state.rx_addrs[slot].load(Ordering::Relaxed);
+        dma_write(dev, rx_ring, slot * DESC_LEN, &rx_descriptor(address))?;
+    }
     state.tx_tail.store(0, Ordering::Relaxed);
     state.rx_head.store(0, Ordering::Relaxed);
     state.rx_discard.store(false, Ordering::Relaxed);
@@ -639,7 +663,11 @@ fn transmit_frame(state: &DeviceState, frame: &[u8]) -> i32 {
     {
         return -11; // -EAGAIN
     }
-    let rc = transmit_frame_locked(state, frame);
+    let rc = if state.asleep.load(Ordering::Acquire) {
+        -100
+    } else {
+        transmit_frame_locked(state, frame)
+    };
     state.tx_busy.store(false, Ordering::Release);
     rc
 }
@@ -847,6 +875,7 @@ fn link_pass(state: &DeviceState, bank: &mut Bar0, ctx: &mut LinkCtx) {
         info,
         state: ls,
         published,
+        rar0: _,
     } = ctx;
     ls.tick = (now / LINK_TICK_NS) as u32;
     let eicr = link::ack_other_causes(bank);
@@ -898,8 +927,9 @@ fn service(dev_token: u64, from_irq: bool) -> i32 {
     let Some(state) = device_state(dev_token) else {
         return -19;
     };
-    if !state.ready.load(Ordering::Acquire) {
-        // Probe still running, or exit began: keep the pump, do nothing.
+    if !state.ready.load(Ordering::Acquire) || state.asleep.load(Ordering::Acquire) {
+        // Probe still running, exit began, or a system sleep: keep the pump,
+        // do nothing.
         return 0;
     }
     let mut bank = Bar0 {
@@ -912,15 +942,21 @@ fn service(dev_token: u64, from_irq: bool) -> i32 {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
     {
-        rc = poll_receive(state, &mut bank);
+        if !state.asleep.load(Ordering::Acquire) {
+            rc = poll_receive(state, &mut bank);
+        }
         state.rx_busy.store(false, Ordering::Release);
     }
     let due = hw::monotonic_ns() >= state.next_link_ns.load(Ordering::Relaxed)
         || (from_irq && bank.read32(link::REG_EICS) & link::EICR_LINK_CAUSES != 0);
     if due {
-        let _ = state.with_link(|ctx| link_pass(state, &mut bank, ctx));
+        let _ = state.with_link(|ctx| {
+            if !state.asleep.load(Ordering::Acquire) {
+                link_pass(state, &mut bank, ctx);
+            }
+        });
     }
-    if state.msix.load(Ordering::Relaxed) {
+    if state.msix.load(Ordering::Relaxed) && !state.asleep.load(Ordering::Acquire) {
         // EIAM auto-masked queue 0 when the vector fired
         // (`ixgbe_irq_enable_queues` after the clean).
         bank.write32(REG_EIMS_EX0, QUEUE0_CAUSE);
@@ -996,6 +1032,7 @@ fn probe_device(state: &'static DeviceState, dev: u64) -> Result<(), i32> {
     }
     let vendor = u16::from_le_bytes([id[0], id[1]]);
     let did = u16::from_le_bytes([id[2], id[3]]);
+    let subsystem = u16::from_le_bytes([id[6], id[7]]);
     let function = id[15] & 7;
     if vendor != INTEL_VENDOR
         || !hw::MODULE_DEV_IDS.contains(&did)
@@ -1044,9 +1081,25 @@ fn probe_device(state: &'static DeviceState, dev: u64) -> Result<(), i32> {
         log("ixgbe(.ko): invalid MAC address in RAR0\n");
         return Err(-5);
     };
-    let device_caps =
-        link::eeprom_read(&mut bank, &mut link::BusyDelay, EEPROM_DEVICE_CAPS_WORD).ok();
+    let device_caps = link::eeprom_read(
+        &mut bank,
+        &mut link::BusyDelay,
+        wol::EEPROM_DEVICE_CAPS_WORD,
+    )
+    .ok();
     link::probe_info(&mut bank, &mut link::BusyDelay, &mut info, device_caps);
+    // `ixgbe_probe`: a port that can wake does so by the magic packet until
+    // ethtool says otherwise, and keeps its link mode across resets.
+    let board = device_caps.map_or_else(wol::WolBoardCap::default, |word| {
+        wol::WolBoardCap::from_device_caps(word, function)
+    });
+    info.wol_enabled = wol::wol_allowed(did, subsystem, function, board);
+    state
+        .wol_supported
+        .store(info.wol_enabled, Ordering::Release);
+    if info.wol_enabled {
+        state.wolopts.store(wake::WAKE_MAGIC, Ordering::Release);
+    }
     // Linux `ixgbe_get_hw_control` (+ the no-snoop disable the built-in sets).
     bank.set_bits(hw::REG_CTRL_EXT, CTRL_EXT_DRV_LOAD | CTRL_EXT_NS_DIS);
 
@@ -1060,6 +1113,7 @@ fn probe_device(state: &'static DeviceState, dev: u64) -> Result<(), i32> {
         info,
         state: link_state,
         published: None,
+        rar0: (bank.read32(REG_RAL0), bank.read32(REG_RAH0)),
     }) {
         return Err(-16);
     }
@@ -1082,9 +1136,6 @@ fn probe_device(state: &'static DeviceState, dev: u64) -> Result<(), i32> {
         if unsafe { narf_irq_set_handler(dev, vector, datapath_irq as usize, dev) } != 0 {
             return Err(-5);
         }
-        // `ixgbe_configure_msix`: queue 0 RX/TX to entry 0, auto-cleared.
-        let _ = queues::route_queue_vector(&mut bank, 0, 0);
-        bank.write32(REG_EIAC, QUEUE0_CAUSE);
         state.msix.store(true, Ordering::Release);
     } else if msix != -95 {
         return Err(msix);
@@ -1106,23 +1157,19 @@ fn probe_device(state: &'static DeviceState, dev: u64) -> Result<(), i32> {
         .store(hw::monotonic_ns(), Ordering::Relaxed);
     state.ready.store(true, Ordering::Release);
 
-    // `ixgbe_setup_gpie` + `ixgbe_irq_enable`: GPIE, misc routing,
-    // auto-mask, the other causes; then queue 0.
-    let msix_on = state.msix.load(Ordering::Acquire);
     if state
         .with_link(|ctx| {
             ctx.published = Some((seed_up, seed_speed));
-            link::arm_other_causes(&mut bank, &ctx.info, &ctx.state, msix_on);
+            arm_interrupts(state, &mut bank, ctx);
         })
         .is_none()
     {
         return Err(-16);
     }
-    if msix_on {
-        // The vector also carries queue 0: throttle it at the queue rate
-        // (`IXGBE_20K_ITR`), not the 1950 the other-cause vector gets.
-        bank.write32(link::REG_EITR0, QUEUE_EITR);
-        bank.write32(REG_EIMS_EX0, QUEUE0_CAUSE);
+    sleep::register(dev, system_sleep)?;
+    if wake::offer(dev, ifindex, state, ethtool).is_err() {
+        // The interface is of use without them.
+        log("ixgbe(.ko): no Wake-on-LAN operations\n");
     }
 
     // Always keep the periodic pump: it runs the 250-ms link service, is the
@@ -1132,6 +1179,201 @@ fn probe_device(state: &'static DeviceState, dev: u64) -> Result<(), i32> {
         return Err(-5);
     }
     Ok(())
+}
+
+/// `ixgbe_configure_msix`, `ixgbe_setup_gpie` and `ixgbe_irq_enable`: queue 0
+/// on entry 0, auto-cleared; GPIE, misc routing, auto-mask, the other causes;
+/// then queue 0.
+fn arm_interrupts(state: &DeviceState, bank: &mut Bar0, ctx: &LinkCtx) {
+    let msix = state.msix.load(Ordering::Acquire);
+    if msix {
+        let _ = queues::route_queue_vector(bank, 0, 0);
+        bank.write32(REG_EIAC, QUEUE0_CAUSE);
+    }
+    link::arm_other_causes(bank, &ctx.info, &ctx.state, msix);
+    if msix {
+        // The vector also carries queue 0: throttle it at the queue rate
+        // (`IXGBE_20K_ITR`), not the 1950 the other-cause vector gets.
+        bank.write32(link::REG_EITR0, QUEUE_EITR);
+        bank.write32(REG_EIMS_EX0, QUEUE0_CAUSE);
+    }
+}
+
+/// `ixgbe_get_wol` and `ixgbe_set_wol`.
+impl WakeOnLan for DeviceState {
+    fn wol(&self) -> (u32, u32) {
+        if self.wol_supported.load(Ordering::Acquire) {
+            (wol::WAKE_MODES, self.wolopts.load(Ordering::Acquire))
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        let filters = wol::WolConfig::from_wolopts(wolopts).ok_or(-95)?;
+        if !self.wol_supported.load(Ordering::Acquire) {
+            return if wolopts == 0 { Ok(false) } else { Err(-95) };
+        }
+        self.wolopts.store(wolopts, Ordering::Release);
+        Ok(filters.wufc_word() != 0)
+    }
+}
+
+extern "C" fn ethtool(
+    token: u64,
+    op: u32,
+    request: *const u8,
+    request_len: usize,
+    reply: *mut u8,
+    reply_cap: usize,
+    reply_len: *mut usize,
+) -> i32 {
+    let Some(state) = device_state(token) else {
+        return -19;
+    };
+    if state.asleep.load(Ordering::Acquire) {
+        return -16;
+    }
+    let call = wake::Call {
+        op,
+        request,
+        request_len,
+        reply,
+        reply_cap,
+        reply_len,
+    };
+    // SAFETY: the arguments of this very callback.
+    unsafe { wake::answer(token, state, &call) }
+}
+
+/// The callback of a system sleep.
+extern "C" fn system_sleep(token: u64, event: u32, _arg: u32) -> i32 {
+    let Some(state) = device_state(token) else {
+        return -19;
+    };
+    let mut bank = Bar0 {
+        dev: token,
+        bar: state.bar0.load(Ordering::Acquire),
+    };
+    match event {
+        sleep::SUSPEND => suspend(state, &mut bank),
+        sleep::RESUME => resume(state, &mut bank),
+        _ => 0,
+    }
+}
+
+/// `__ixgbe_shutdown`: stop the port, arm the wake-up filters and give the
+/// function back to the firmware.
+fn suspend(state: &DeviceState, bank: &mut Bar0) -> i32 {
+    if !state.ready.load(Ordering::Acquire) {
+        // A port that did not come up has nothing to stop.
+        return 0;
+    }
+    // No pass starts from here on; wait for those that run.
+    state.asleep.store(true, Ordering::Release);
+    let (Some(_tx), Some(_rx)) = (sleep::claim(&state.tx_busy), sleep::claim(&state.rx_busy))
+    else {
+        return sleep::AGAIN;
+    };
+    let stopped = state.with_link(|ctx| {
+        let filters = wol::WolConfig::from_wolopts(state.wolopts.load(Ordering::Acquire))
+            .filter(|filters| filters.wufc_word() != 0);
+        ctx.info.wol_enabled = filters.is_some();
+        // Without SR-IOV or RSS the port has one queue each way.
+        let queues = queues::QueueConfig::single();
+        let dev = bank.dev;
+        link::run_sync(link::stop_queues(
+            &mut *bank,
+            &mut link::BusyDelay,
+            &mut KabiPciCfg { dev },
+            &queues,
+        ));
+        // As in Linux, a reset that fails stops no sleep: the resume resets
+        // again.
+        if reset_mac(bank, ctx).is_err() {
+            log("ixgbe(.ko): no reset for the sleep\n");
+        }
+        pm::set_wake(bank, filters);
+        link::run_sync(pm::suspend_link(
+            &mut *bank,
+            &mut link::BusyDelay,
+            &ctx.info,
+            &mut ctx.state,
+            filters.is_some(),
+        ));
+        bank.clear_bits(hw::REG_CTRL_EXT, CTRL_EXT_DRV_LOAD);
+        ctx.published = None;
+    });
+    if stopped.is_none() {
+        return sleep::AGAIN;
+    }
+    publish_link(state, bank.dev, false, 0);
+    0
+}
+
+/// `ixgbe_resume`: reset the MAC, then the program of the probe with empty
+/// rings. The link service brings the link up again.
+fn resume(state: &DeviceState, bank: &mut Bar0) -> i32 {
+    if !state.asleep.load(Ordering::Acquire) {
+        return 0;
+    }
+    let Some(started) = state.with_link(|ctx| restart(state, bank, ctx)) else {
+        return sleep::AGAIN;
+    };
+    let rc = match started {
+        Ok(()) => {
+            state
+                .next_link_ns
+                .store(hw::monotonic_ns(), Ordering::Relaxed);
+            0
+        }
+        Err(errno) => {
+            log("ixgbe(.ko): no restart after a sleep; interface down\n");
+            mask_all(bank);
+            state.ready.store(false, Ordering::Release);
+            errno
+        }
+    };
+    state.asleep.store(false, Ordering::Release);
+    rc
+}
+
+fn restart(state: &DeviceState, bank: &mut Bar0, ctx: &mut LinkCtx) -> Result<(), i32> {
+    wol::WolConfig::disarm(bank);
+    mask_all(bank);
+    reset_mac(bank, ctx)?;
+    bank.set_bits(hw::REG_CTRL_EXT, CTRL_EXT_DRV_LOAD | CTRL_EXT_NS_DIS);
+    empty_rings(state, bank.dev)?;
+    configure_datapath(state, bank, ctx.info.kind)?;
+    ctx.state.relink(&ctx.info);
+    arm_interrupts(state, bank, ctx);
+    if bank.read32(link::REG_STATUS) == u32::MAX {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+/// Reset the MAC of a port that ran, mask it and give it its address back
+/// (`ixgbe_reset`).
+fn reset_mac(bank: &mut Bar0, ctx: &mut LinkCtx) -> Result<(), i32> {
+    let dev = bank.dev;
+    let args = link::ResetArgs {
+        multispeed: ctx.state.sfp.is_some_and(|module| module.multispeed),
+        phy: ctx.state.phy,
+        reset_if_overtemp: false,
+    };
+    let reset = link::run_sync(link::reset_mac_with(
+        &mut *bank,
+        &mut link::BusyDelay,
+        &mut KabiPciCfg { dev },
+        &mut ctx.info,
+        args,
+    ));
+    mask_all(bank);
+    // `ixgbe_set_rar_generic`.
+    bank.write32(REG_RAL0, ctx.rar0.0);
+    bank.write32(REG_RAH0, ctx.rar0.1);
+    reset.map_err(|_| -5)
 }
 
 /// Register the 82599/X540 matches through the kernel ABI. X550, X550EM

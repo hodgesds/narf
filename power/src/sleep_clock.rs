@@ -61,8 +61,11 @@ impl PersistentClock {
 
 static CLOCK: IrqSafeSpinLock<PersistentClock> = IrqSafeSpinLock::new(PersistentClock::new());
 
-/// `read_persistent_clock64`.
+/// `read_persistent_clock64`: `None` while the RTC holds a trace, not the time.
 fn read_persistent_clock() -> Option<i64> {
+    if !crate::pm_trace::rtc_valid() {
+        return None;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         let _ports = narf_arch::x86_64::rtc::RTC_LOCK.lock();

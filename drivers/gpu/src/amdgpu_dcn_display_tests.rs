@@ -478,3 +478,27 @@ kernel_test_in!(
     "drivers/gpu/dcn-display",
     display_mode_bounds_are_the_ones_the_blocks_enforce
 );
+
+/// DMCUB gets the clocks in the order of `struct dmub_clocks`.
+fn display_clock_notice_follows_dmub_clocks() -> TestResult {
+    let command = clock_notice(clk::Clocks {
+        dispclk_khz: 1,
+        dppclk_khz: 2,
+        dcfclk_khz: 3,
+        deep_sleep_dcfclk_khz: 4,
+        dtbclk_enabled: true,
+    });
+    let mut want = [0; 64];
+    want[0] = 73;
+    for (at, value) in [(4, 1), (8, 2), (12, 3), (16, 4)] {
+        want[at] = value;
+    }
+    if command != want {
+        return TestResult::Fail("the clocks are not where DMCUB reads them");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-display",
+    display_clock_notice_follows_dmub_clocks
+);

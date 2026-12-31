@@ -153,8 +153,19 @@ impl Slot {
 }
 
 struct TagState {
+    /// Nobody gets a slot: the device sleeps.
+    quiesced: bool,
     free: VecDeque<u16>,
     waiters: TcbQueue<Waker>,
+}
+
+impl TagState {
+    fn take_free(&mut self) -> Option<u16> {
+        if self.quiesced {
+            return None;
+        }
+        self.free.pop_front()
+    }
 }
 
 /// Outcome of a posted request.
@@ -230,6 +241,7 @@ impl BlkQueue {
             pool,
             slots: slots.into_boxed_slice(),
             tags: IrqSafeSpinLock::new(TagState {
+                quiesced: false,
                 free,
                 waiters: TcbQueue::new(),
             }),
@@ -301,20 +313,60 @@ impl BlkQueue {
         );
     }
 
+    // ── system sleep ──────────────────────────────────────────────
+
+    /// Begin no request until [`unquiesce`](Self::unquiesce)
+    /// (`blk_mq_quiesce_queue`). A new one waits for a slot.
+    pub(crate) fn quiesce(&self) {
+        self.tags.lock().quiesced = true;
+    }
+
+    pub(crate) fn unquiesce(&self) {
+        let waiting = {
+            let mut g = self.tags.lock();
+            g.quiesced = false;
+            g.waiters.iter().count()
+        };
+        for _ in 0..waiting {
+            let waiter = self.tags.lock().waiters.pop_front();
+            if let Some(w) = waiter {
+                w.wake();
+            }
+        }
+    }
+
+    /// Whether the device has no request, and nobody is about to post one. An
+    /// owner may still have to look at a request that ended.
+    pub(crate) fn is_idle(&self) -> bool {
+        if self.used_pending() {
+            self.process_used(false);
+        }
+        let g = self.tags.lock();
+        let ended = |slot: u16| {
+            let state = self.slots[usize::from(slot)].state.load(Ordering::Acquire);
+            state == DONE || state == ABANDONED_DONE
+        };
+        (0..self.slots.len() as u16).all(|slot| ended(slot) || g.free.contains(&slot))
+    }
+
+    pub(crate) fn virtqueue(&self) -> &crate::sleep::QueueSlot {
+        &self.queue
+    }
+
     // ── slots ─────────────────────────────────────────────────────
 
     pub fn try_alloc_slot(&self, waker: Option<&Waker>) -> Option<u16> {
-        if let Some(t) = self.tags.lock().free.pop_front() {
+        if let Some(t) = self.tags.lock().take_free() {
             return Some(t);
         }
         if self.sweep() > 0 {
-            if let Some(t) = self.tags.lock().free.pop_front() {
+            if let Some(t) = self.tags.lock().take_free() {
                 return Some(t);
             }
         }
         if let Some(w) = waker {
             let mut g = self.tags.lock();
-            if let Some(t) = g.free.pop_front() {
+            if let Some(t) = g.take_free() {
                 return Some(t);
             }
             if !g.waiters.iter().any(|q| q.will_wake(w)) {

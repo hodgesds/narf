@@ -44,6 +44,8 @@ working.
 - [`queue.rs`](./src/queue.rs) — split-virtqueue layout
   (`VirtqueueLayout`, built from the ring's own `DmaBuffer`), descriptor /
   avail / used helpers, and the `virtio_{wmb,rmb,mb}` barriers.
+- [`sleep.rs`](./src/sleep.rs): the system sleep of a virtio-PCI device,
+  with `park` and `unpark` for its queues.
 
 ## MSI-X
 

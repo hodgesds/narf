@@ -39,6 +39,7 @@ pub mod intel_pinctrl;
 pub mod intel_pinctrl_tables;
 pub mod registry;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// Direction of a GPIO pin.
@@ -151,8 +152,52 @@ pub trait GpioController: Send + Sync + core::fmt::Debug {
         None
     }
 
+    /// `irq_set_wake`, by `enable_irq_wake` and `disable_irq_wake` of the
+    /// pin's interrupt: whether it may end a sleep of the system. It has one
+    /// user, which turns it off as often as it turned it on. By default only
+    /// the controller's vector is told, as the pins of most controllers have
+    /// no wake setting. An error says that the pin cannot wake the system.
+    fn set_irq_wake(&self, _pin: u16, on: bool) -> Result<(), GpioError> {
+        set_vector_wake(self.irq_vector(), on)
+    }
+
     /// Mask the pin's interrupt + drop its handler. Idempotent.
     fn unregister_irq(&self, pin: u16);
+}
+
+/// The interrupt of a pin as the wake IRQ of the device behind it
+/// (`narf_bus::wakeup::dev_pm_set_wake_line`).
+#[derive(Debug)]
+pub struct WakePin {
+    controller: Arc<dyn GpioController>,
+    pin: u16,
+}
+
+impl WakePin {
+    pub fn new(controller: Arc<dyn GpioController>, pin: u16) -> Self {
+        Self { controller, pin }
+    }
+}
+
+impl narf_bus::wakeup::WakeLine for WakePin {
+    fn set_wake(&self, on: bool) -> bool {
+        self.controller.set_irq_wake(self.pin, on).is_ok()
+    }
+    fn enable(&self) {
+        let _ = self.controller.rearm_irq(self.pin);
+    }
+}
+
+/// `enable_irq_wake` or `disable_irq_wake` for a controller's own interrupt.
+pub fn set_vector_wake(vector: Option<u8>, on: bool) -> Result<(), GpioError> {
+    use narf_interrupts::wake::{disable_irq_wake, enable_irq_wake};
+    let vector = vector.ok_or(GpioError::Unsupported)?;
+    let set = if on {
+        enable_irq_wake
+    } else {
+        disable_irq_wake
+    };
+    set(vector).map_err(|_| GpioError::Unsupported)
 }
 
 /// Register all known GPIO controllers. Stage::Device entry — runs

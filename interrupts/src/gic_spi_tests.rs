@@ -51,6 +51,15 @@ fn smoke_gic_spi_configure_and_deliver() -> TestResult {
     {
         core::hint::spin_loop();
     }
+    // check_irq_resend: an edge line is made pending again, a level line not.
+    crate::dispatch::resend_edge(v);
+    let resent = narf_scheduler::responsive_spin_until(
+        || HITS.load(Ordering::Acquire) == 2,
+        narf_time::Deadline::after_ms(500),
+    );
+    let level = gic::configure_spi(intid, gic::SpiTrigger::Level).is_ok();
+    crate::dispatch::resend_edge(v);
+    let _ = narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_ms(5));
     if !was {
         // SAFETY: restore the caller's mask.
         unsafe { narf_arch::disable_interrupts() };
@@ -61,11 +70,11 @@ fn smoke_gic_spi_configure_and_deliver() -> TestResult {
     if !ok {
         return TestResult::Fail("configure/pend refused a valid SPI");
     }
-    if HITS.load(Ordering::Acquire) != 1 {
-        return TestResult::Fail("SPI not delivered exactly once");
+    if !resent || !level || HITS.load(Ordering::Acquire) != 2 {
+        return TestResult::Fail("SPI not delivered once for the pend and once for the resend");
     }
-    if crate::dispatch::fire_count(v) != before + 1 {
-        return TestResult::Fail("fire_count did not advance by one");
+    if crate::dispatch::fire_count(v) != before + 2 {
+        return TestResult::Fail("fire_count did not advance by one for each");
     }
     TestResult::Pass
 }

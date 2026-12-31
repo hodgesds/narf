@@ -471,6 +471,9 @@ impl<R: Registers> Registers for Ported<R> {
     fn pm_caps(&mut self) -> PmFlags {
         self.inner.pm_caps().union(self.profile.pm_caps)
     }
+    fn host_off_card_on(&self) -> bool {
+        self.profile.quirks2 & QUIRK2_HOST_OFF_CARD_ON != 0
+    }
     fn enable_dma(&mut self) -> Option<narf_io::DmaDevice> {
         // `SDHCI_QUIRK_BROKEN_DMA | BROKEN_ADMA` (bcm7211a0): PIO.
         if self.profile.quirks & (QUIRK_BROKEN_DMA | QUIRK_BROKEN_ADMA)

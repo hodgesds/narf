@@ -559,6 +559,32 @@ impl<I: Io> Engine<I> {
             }
         }
     }
+    /// `ih_v6_0_irq_disable`: the self-interrupt timer and both rings off, and
+    /// every read and write pointer at 0, here and in the registers.
+    fn suspend(&mut self) -> Result<(), Error> {
+        let l = self.layout;
+        let quiet = self.access(|io| set_self_interrupt(io, l, false));
+        self.disable()?;
+        self.access(|io| {
+            for ring in 0..l.ring_count {
+                write_masked(io, l.at(RPTR[ring]), 0, POINTER_OFFSET)?;
+                write_masked(io, l.at(WPTR[ring]), 0, POINTER_OFFSET)?;
+            }
+            Ok(())
+        })?;
+        self.rptr = [0; 2];
+        quiet
+    }
+    /// `ih_v6_0_irq_init` after [`Self::suspend`]: the same rings from the
+    /// start. Rings that no suspend stopped run already.
+    fn resume(&mut self, framebuffer: core::ops::Range<u64>) -> Result<(), Error> {
+        match self.state {
+            State::Ready => return Ok(()),
+            State::Failed(_) => self.suspend()?,
+            State::Prepared | State::Programming => {}
+        }
+        self.initialize(framebuffer).map(drop)
+    }
     fn drain(&mut self) -> Result<Batch, Error> {
         if self.state != State::Ready {
             return Err(Error::Busy);
@@ -732,6 +758,28 @@ impl Rings {
     /// failed is disabled as well: a reset is what brings it back.
     pub fn disable(&mut self) -> Result<(), Error> {
         self.0.disable()
+    }
+    /// `ih_v6_0_hw_fini` for an s0ix suspend. The rings keep their memory, so
+    /// [`Self::resume`] starts them again in place.
+    ///
+    /// # Safety
+    /// Nothing waits on an interrupt vector until `resume`.
+    pub(crate) async unsafe fn suspend(&mut self) -> Result<(), Error> {
+        let result = self.0.suspend();
+        // "Wait and acknowledge irq": Linux's mdelay(1).
+        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
+        result
+    }
+    /// `ih_v6_0_hw_init` after [`Self::suspend`].
+    ///
+    /// # Safety
+    /// As for [`Self::initialize`], with MMHUB and the NBIO's IH control up.
+    pub(crate) unsafe fn resume(&mut self, gmc: &gmc::Gmc) -> Result<(), Error> {
+        if !gmc.mmhub_ready() {
+            return Err(Error::Busy);
+        }
+        self.0
+            .resume(gmc.framebuffer_range().ok_or(Error::Invalid)?)
     }
     pub fn report(&self) -> Option<Report> {
         (self.0.state == State::Ready).then(|| self.0.report())

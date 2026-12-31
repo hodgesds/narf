@@ -615,6 +615,10 @@ struct Engine<I: Io> {
     state: State,
     aperture: Option<Aperture>,
     geometry: Option<Geometry>,
+    /// The clients' protection faults interrupt (`enable_phoenix_faults`).
+    fault_irqs: bool,
+    /// MMHUB's GART disabled by an s0ix suspend (`suspend_mmhub`).
+    mmhub_suspended: bool,
 }
 impl<I: Io> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> Result<T, Error>) -> Result<T, Error> {
@@ -698,17 +702,72 @@ impl<I: Io> Engine<I> {
         let layout = self.layout;
         self.access(|io| {
             for (base, regs) in layout.bases.into_iter().zip(layout.vmhub) {
-                for vmid in 1..=7 {
-                    let address = base + u64::from(regs.ctx0_cntl + vmid * regs.ctx_distance) * 4;
-                    let value = checked(io.read(address))? | 0x002a_aa00;
-                    io.write(address, value);
-                    if checked(io.read(address))? != value {
-                        return Err(Error::Invalid);
-                    }
-                }
+                enable_faults_on(io, base, regs)?;
             }
             Ok(())
+        })?;
+        self.fault_irqs = true;
+        Ok(())
+    }
+    /// `mmhub_v3_0_1_gart_disable`: every MMHUB context off, and with it its
+    /// fault interrupts, the L1 TLB and the advanced driver model off, the L2
+    /// cache off and `L2_CNTL3` cleared. The GFX hub is not touched: it is in
+    /// GFX's power domain, which GFXOFF keeps.
+    fn suspend_mmhub(&mut self) -> Result<(), Error> {
+        if self.layout.die != Gfx11Die::Phoenix || !self.state.vmid0_ready() || self.mmhub_suspended
+        {
+            return Err(Error::Busy);
+        }
+        let (base, r, contexts) = (
+            self.layout.bases[1],
+            self.layout.hubs[1],
+            self.layout.vmhub[1],
+        );
+        // The hub is off in part even if a step fails, so the resume programs
+        // it either way.
+        self.mmhub_suspended = true;
+        self.access(|io| {
+            // linux: n/a (AMDGPU_NUM_VMID 16 contexts)
+            for vmid in 0..16 {
+                let context = contexts.ctx0_cntl + vmid * contexts.ctx_distance;
+                io.write(base + u64::from(context) * 4, 0);
+            }
+            // linux-lit: 0x41=MMMC_VM_MX_L1_TLB_CNTL__ENABLE_L1_TLB_MASK | MMMC_VM_MX_L1_TLB_CNTL__ENABLE_ADVANCED_DRIVER_MODEL_MASK
+            update(io, base, r.l1, 0x41, 0)?;
+            // linux-lit: 1=MMVM_L2_CNTL__ENABLE_L2_CACHE_MASK
+            update(io, base, r.l2, 1, 0)?;
+            io.write(base + u64::from(r.l2_3) * 4, 0);
+            Ok(())
         })
+    }
+    /// The MMHUB half of `gmc_v11_0_gart_enable` after `suspend_mmhub`, on the
+    /// same tables: VMID 0, the client contexts at the empty root, the client
+    /// faults as they were, then the flush of the HDP and of VMID 0's TLB.
+    async fn resume_mmhub(&mut self) -> Result<(), Error> {
+        if !self.mmhub_suspended {
+            return Err(Error::Busy);
+        }
+        let geometry = self.geometry.ok_or(Error::Invalid)?;
+        let layout = self.layout;
+        let address = self.memory.address();
+        let clients = self.state == State::ClientsReady;
+        let faults = self.fault_irqs;
+        self.access(|io| {
+            let base = layout.bases[1];
+            program(io, base, layout.hubs[1], geometry, address)?;
+            if clients {
+                let root = geometry.physical(address + EMPTY_ROOT) | 1;
+                program_clients_on(io, base, layout.vmhub[1], root);
+            }
+            if faults {
+                enable_faults_on(io, base, layout.vmhub[1])?;
+            }
+            Ok(())
+        })?;
+        self.flush_tlb_on(0, Hub::Mm, false).await?;
+        self.verify_mmhub(geometry)?;
+        self.mmhub_suspended = false;
+        Ok(())
     }
     /// gmc_v11_0_process_interrupt: source 0 from SOC21 GC/VMC only.
     /// There is no retry/page-in owner; no fault is replayed. Status is read
@@ -937,6 +996,37 @@ impl<I: Io> crate::amdgpu_vmhub_regs::VmHubMmio for Bank<'_, I> {
         self.io.write(self.base + u64::from(byte_off), value);
     }
 }
+/// VMIDs 1..15 of the hub at `base`, each with GMC 11's geometry and faults on
+/// and its page tables at `root`, a valid directory entry.
+fn program_clients_on<I: Io>(io: &mut I, base: u64, regs: VmHubRegs, root: u64) {
+    let vm = VmGeometry::GMC11;
+    let mut bank = Bank { io, base };
+    for vmid in 1..16 {
+        hub::write_vmid_pt_base(&mut bank, &regs, vmid, root);
+        hub::write_vmid_aperture(&mut bank, &regs, vmid, 0, vm.max_pfn - 1);
+        hub::write_vmid_cntl(
+            &mut bank,
+            &regs,
+            vmid,
+            vm.num_level(),
+            vm.block_size as u8,
+            true,
+        );
+    }
+}
+/// The protection-fault interrupts of the graphics VMIDs, 1 to 7, on the hub
+/// at `base`.
+fn enable_faults_on<I: Io>(io: &mut I, base: u64, regs: VmHubRegs) -> Result<(), Error> {
+    for vmid in 1..=7 {
+        let address = base + u64::from(regs.ctx0_cntl + vmid * regs.ctx_distance) * 4;
+        let value = checked(io.read(address))? | 0x002a_aa00;
+        io.write(address, value);
+        if checked(io.read(address))? != value {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
+}
 impl<I: Io> Engine<I> {
     /// `gfxhub_v3_0_setup_vmid_config` / `mmhub_v3_0_setup_vmid_config` for
     /// VMIDs 1..15: each enabled with GMC 11's depth (3) and block size
@@ -973,19 +1063,7 @@ impl<I: Io> Engine<I> {
                 }
                 flush(io, layout.nbio)?;
                 for (bank, regs) in layout.bases.into_iter().zip(layout.vmhub) {
-                    let mut b = Bank { io, base: bank };
-                    for vmid in 1..16 {
-                        hub::write_vmid_pt_base(&mut b, &regs, vmid, base);
-                        hub::write_vmid_aperture(&mut b, &regs, vmid, 0, vm.max_pfn - 1);
-                        hub::write_vmid_cntl(
-                            &mut b,
-                            &regs,
-                            vmid,
-                            vm.num_level(),
-                            vm.block_size as u8,
-                            true,
-                        );
-                    }
+                    program_clients_on(io, bank, regs, base);
                 }
                 Ok(())
             })?;
@@ -1093,6 +1171,8 @@ impl Gmc {
                 state: State::Prepared,
                 aperture: None,
                 geometry: None,
+                fault_irqs: false,
+                mmhub_suspended: false,
             },
         })
     }
@@ -1105,10 +1185,11 @@ impl Gmc {
     }
     /// MMHUB alone is sufficient for IH and PSP, not for GC queues.
     pub(crate) fn mmhub_ready(&self) -> bool {
-        matches!(
-            self.engine.state,
-            State::MmReady | State::Ready | State::ClientsReady
-        )
+        !self.engine.mmhub_suspended
+            && matches!(
+                self.engine.state,
+                State::MmReady | State::Ready | State::ClientsReady
+            )
     }
     /// The die this owner was built for.
     pub fn die(&self) -> Gfx11Die {
@@ -1172,6 +1253,22 @@ impl Gmc {
     }
     pub(crate) fn enable_phoenix_faults(&mut self) -> Result<(), Error> {
         self.engine.enable_phoenix_faults()
+    }
+    /// `gmc_v11_0_hw_fini` for Phoenix's s0ix suspend: MMHUB's GART off, the
+    /// GFX hub left to GFXOFF.
+    ///
+    /// # Safety
+    /// No MMHUB client (IH, VCN, JPEG, the PSP's VMID 0 buffers) runs until
+    /// `resume_mmhub`.
+    pub(crate) unsafe fn suspend_mmhub(&mut self) -> Result<(), Error> {
+        self.engine.suspend_mmhub()
+    }
+    /// `gmc_v11_0_hw_init` after `suspend_mmhub`. `Busy` if none ran.
+    ///
+    /// # Safety
+    /// As for `suspend_mmhub`.
+    pub(crate) async unsafe fn resume_mmhub(&mut self) -> Result<(), Error> {
+        self.engine.resume_mmhub().await
     }
     pub(crate) fn phoenix_fault(
         &mut self,

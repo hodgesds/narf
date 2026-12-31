@@ -123,6 +123,8 @@ pub mod irq;
 /// Per-family MTU policy (issue #802): maxima, frame accounting
 /// and the register program for a requested MTU. Pure — no MMIO.
 pub(crate) mod mtu;
+/// Shadow RAM reads and the Wake-on-LAN record of the board.
+mod nvm;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::AtomicBool;
 use narf_lib::tcb_arena::TcbArc;
@@ -204,20 +206,10 @@ pub const I40E_DEV_1G_BASE_T_BC: u16 = 0x0DD2;
 pub const I40E_DEV_X710_N3000: u16 = 0x0CF8;
 /// `I40E_DEV_ID_XXV710_N3000`.
 pub const I40E_DEV_XXV710_N3000: u16 = 0x0D58;
-/// `I40E_DEV_ID_KX_X722`.
-pub const I40E_DEV_KX_X722: u16 = 0x37CE;
-/// `I40E_DEV_ID_QSFP_X722`.
-pub const I40E_DEV_QSFP_X722: u16 = 0x37CF;
-/// `I40E_DEV_ID_SFP_X722`.
-pub const I40E_DEV_SFP_X722: u16 = 0x37D0;
-/// `I40E_DEV_ID_1G_BASE_T_X722`.
-pub const I40E_DEV_1G_BASE_T_X722: u16 = 0x37D1;
-/// `I40E_DEV_ID_10G_BASE_T_X722`.
-pub const I40E_DEV_10G_BASE_T_X722: u16 = 0x37D2;
-/// `I40E_DEV_ID_SFP_I_X722`.
-pub const I40E_DEV_SFP_I_X722: u16 = 0x37D3;
-/// `I40E_DEV_ID_SFP_X722_A`.
-pub const I40E_DEV_SFP_X722_A: u16 = 0x0DDA;
+pub use nvm::{
+    I40E_DEV_10G_BASE_T_X722, I40E_DEV_1G_BASE_T_X722, I40E_DEV_KX_X722, I40E_DEV_QSFP_X722,
+    I40E_DEV_SFP_I_X722, I40E_DEV_SFP_X722, I40E_DEV_SFP_X722_A,
+};
 
 /// Every device ID this driver claims, in one `const` so
 /// `register_pci_driver` and the match-table smoke cannot drift.
@@ -492,6 +484,10 @@ pub enum AqOpcode {
     DriverVersion = 0x0002,
     /// Tell firmware the driver is unloading (direct).
     QueueShutdown = 0x0003,
+    /// Own a resource that the PFs share, like the NVM (direct).
+    RequestResource = 0x0008,
+    /// Give it back (direct).
+    ReleaseResource = 0x0009,
     /// Read the port's MAC addresses (indirect).
     MacAddressRead = 0x0107,
     /// Change the MAC addresses (direct). Used by WoL
@@ -521,6 +517,10 @@ pub enum AqOpcode {
     SetVsiPromiscuousModes = 0x0254,
     /// Enable the link and restart auto-negotiation (direct).
     SetLinkRestartAn = 0x0605,
+    /// Read from the NVM (indirect).
+    NvmRead = 0x0701,
+    /// Read a register at its physical address (direct).
+    DebugReadReg = 0xFF03,
 }
 
 /// Firmware return codes — `enum libie_aq_err`.
@@ -1339,6 +1339,13 @@ pub enum I40eError {
     Suspended,
 }
 
+impl I40eError {
+    /// The error of a command that firmware completed with `retval`.
+    const fn from_retval(retval: u16) -> Self {
+        Self::AdminQueueError(AqError::from_retval(retval))
+    }
+}
+
 // ── Live driver state ───────────────────────────────────────────────
 
 /// A probed 700-series PF, brought up far enough to talk to its
@@ -1729,9 +1736,7 @@ impl Hardware {
     /// Suspend the PF for system suspend (issue #793): mask
     /// interrupts and disable every LAN queue via the `pm` plan,
     /// then gate the datapath. A second suspend is a no-op success.
-    /// The Admin Queue rings, HMC contexts and VSI state persist —
-    /// only the LAN queue enables gate DMA — so resume is a
-    /// re-enable, not a bring-up replay.
+    /// After it the PCI layer may put the function into D3.
     pub fn suspend(&self) -> Result<(), I40eError> {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -1742,9 +1747,18 @@ impl Hardware {
         Ok(())
     }
 
+    /// Whether D3 took the registers of the PF away, the Admin Queue with
+    /// them, and the HMC contexts and the VSI.
+    fn lost_state(&self) -> bool {
+        // SAFETY: owned BAR0; the offset was checked at probe.
+        unsafe { self.csr.read32(REG_PF_ATQBAL) != self.atq.dma_addr().raw() as u32 }
+    }
+
     /// Resume a suspended PF (issue #793): re-enable every LAN
     /// queue and re-arm interrupts via the `pm` plan, then open the
-    /// datapath gate. Resuming a running PF is a no-op success. A
+    /// datapath gate. Resuming a running PF is a no-op success. A PF
+    /// that lost its registers in D3 goes to the recovery pump, which
+    /// resets and rebuilds it as Linux's resume does every time. A
     /// queue whose `QENA_STAT` never follows the request, or a PF
     /// whose cause register reports a fatal condition, fails the PF
     /// into the recovery pump (Linux rebuilds on resume,
@@ -1758,6 +1772,10 @@ impl Hardware {
         }
         if self.irq().failed() {
             return Err(I40eError::DeviceFailed);
+        }
+        if self.lost_state() {
+            self.irq().fail();
+            return Ok(());
         }
         let bank = pm::MmioBank::new(&self.csr);
         let queues: alloc::vec::Vec<u16> = (0..self.queues.len() as u16).collect();
@@ -2009,9 +2027,8 @@ impl Hardware {
         buf_len: u16,
     ) -> Result<(alloc::vec::Vec<u8>, AqDesc), I40eError> {
         let (bytes, wb) = self.aq_exchange(opcode, params, buf_in, buf_len)?;
-        let rc = AqError::from_retval(wb.retval);
-        if !rc.is_ok() {
-            return Err(I40eError::AdminQueueError(rc));
+        if wb.retval != 0 {
+            return Err(I40eError::from_retval(wb.retval));
         }
         Ok((bytes, wb))
     }
@@ -2248,52 +2265,6 @@ impl Hardware {
         MacAddresses::parse(&buf)
             .map(|m| m.pf_lan)
             .ok_or(I40eError::BadMacAddress)
-    }
-
-    /// `mac_address_write` (0x0108) — direct. Writes the command
-    /// flags + MAC in the `i40e_aqc_mac_address_write` layout
-    /// (see `wol::mac_address_write_params`).
-    pub fn aq_mac_address_write(&self, flags: u16, mac: [u8; 6]) -> Result<(), I40eError> {
-        let params = wol::mac_address_write_params(flags, mac);
-        self.aq_send(AqOpcode::MacAddressWrite, params, None, 0)?;
-        Ok(())
-    }
-
-    /// `i40e_enable_mc_magic_wake`: program the firmware's
-    /// magic-packet wake filters with the two `mac_address_write`
-    /// steps (first `LAA_WOL`, then `MC_MAG_EN |
-    /// WOL_PRESERVE_ON_PFR | UPDATE_MC_MAG`) against this PF's LAN
-    /// MAC. The caller gates this on the `WOL_MC_MAGIC_PKT_WAKE`
-    /// capability. Like Linux's `void` function, a failed step is
-    /// logged, not returned: a failed first write skips the second.
-    pub fn enable_mc_magic_wake(&self) {
-        use core::fmt::Write as _;
-        let [laa, mc_magic] = wol::mc_magic_wake_steps(self.mac);
-        if self.aq_mac_address_write(laa.0, laa.1).is_err() {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  i40e: Failed to update MAC address registers; cannot enable Multicast Magic packet wake up"
-            );
-            return;
-        }
-        if self.aq_mac_address_write(mc_magic.0, mc_magic.1).is_err() {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  i40e: Failed to enable Multicast Magic Packet wake up"
-            );
-        }
-    }
-
-    /// Program the PFPM WoL arming words (`i40e_io_suspend`):
-    /// `PFPM_APM = APME` and `PFPM_WUFC = MAG` when WoL is
-    /// enabled, both 0 otherwise.
-    pub fn set_wol_pfpm(&self, wol_en: bool) {
-        let (apm, wufc) = wol::suspend_pfpm(wol_en);
-        // SAFETY: `self.csr` is this PF's mapped CSR window.
-        unsafe {
-            self.csr.write32(REG_PFPM_APM, apm);
-            self.csr.write32(REG_PFPM_WUFC, wufc);
-        }
     }
 
     /// `get_link_status` (0x0607) — direct.
@@ -2643,10 +2614,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         domain: narf_drivers::BoundKind::Net.default_domain(),
     });
 
+    let wol_board = nic.wol_board();
     // Hand the net stack its ends of the frame rings.
     let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
     let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
     let nic = TcbArc::new(I40eNic::new(nic, rx_cons, tx_prod));
+    // `i40e_probe`: a port that can wake does so until ethtool says no.
+    nic.set_wol_board(wol_board);
+    let wake = crate::wake::WakeFunction::new(cap, device);
+    wake.set(nic.set_wol(wol::WAKE_MAGIC).is_ok());
     let index = {
         let mut g = CONTROLLERS.lock();
         g.push(nic.clone());
@@ -2669,7 +2645,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // MTU hook (issue #802): installed once the netdev name exists.
     narf_net::iface::set_device_control(
         &eth_name,
-        TcbArc::new(I40eMtuControl { nic: nic.clone() }),
+        TcbArc::new(I40eMtuControl {
+            nic: nic.clone(),
+            wake: Some(wake),
+        }),
     );
     narf_net::iface::set_owned_send_context(&eth_name, index as u64, i40e_send_frame_owned);
     // PTP hardware clock (#4076): start the PRTTSYN counter and
@@ -2739,6 +2718,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 #[derive(Debug)]
 pub struct I40eMtuControl {
     nic: TcbArc<I40eNic>,
+    wake: Option<crate::wake::WakeFunction>,
 }
 
 impl narf_net::iface::DeviceControl for I40eMtuControl {
@@ -2767,6 +2747,24 @@ impl narf_net::iface::DeviceControl for I40eMtuControl {
 }
 
 impl narf_net::nic::NicControl for I40eMtuControl {
+    /// Linux `i40e_get_wol`.
+    fn wol(&self) -> narf_net::nic::Result<narf_net::nic::WolInfo> {
+        let (supported, wolopts) = self.nic.get_wol();
+        Ok(narf_net::nic::WolInfo {
+            supported,
+            wolopts,
+            sopass: [0; 6],
+        })
+    }
+    /// Linux `i40e_set_wol`.
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> narf_net::nic::Result<()> {
+        self.nic.set_wol(wol.wolopts).map_err(|_| 95)?;
+        if let Some(function) = &self.wake {
+            function.set(wol.wolopts != 0);
+        }
+        Ok(())
+    }
+
     /// Linux `i40e_ethtool_get_pauseparam`: pause bits and AN state
     /// from the firmware-reported PHY abilities.
     fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {

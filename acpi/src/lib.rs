@@ -42,6 +42,7 @@ pub mod lid;
 pub mod lpit;
 pub mod madt_gic;
 pub mod smbios;
+pub mod wakeup;
 
 mod tests;
 

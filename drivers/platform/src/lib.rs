@@ -86,6 +86,12 @@ pub mod bcm2835_mbox;
 /// Pi 4): two mark-space channels registered into the
 /// `narf_pwm` controller registry by DT phandle.
 pub mod bcm2835_pwm;
+/// BCM4775 GNSS model for panther (Pixel 7 D4, #5729):
+/// DT admission, GPIO handshake, opaque-SSP fail-closed
+/// gate, NMEA GGA/RMC fix decode.
+pub mod bcm4775_gnss;
+#[cfg(target_arch = "x86_64")]
+mod button_pm;
 #[cfg(target_arch = "x86_64")]
 pub mod buttons;
 /// cpufreq for CPUs with a clock, a voltage and operating points in the devicetree,
@@ -504,6 +510,7 @@ pub fn register_initcalls() {
     });
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "acpi-buttons", || {
+        button_pm::init();
         buttons::init();
         InitResult::Ok
     });

@@ -777,6 +777,8 @@ pub struct SfhHub<B: Mp2Bus, W: SharedWindow, P: ReportBuffers> {
     fw_ready_timeout_ms: u64,
     /// MP2 1.1 window sensor-data base offset (1024).
     data_base: usize,
+    /// Between [`Self::suspend`] and [`Self::resume`].
+    asleep: bool,
 }
 
 impl<B: Mp2Bus, W: SharedWindow, P: ReportBuffers> core::fmt::Debug for SfhHub<B, W, P> {
@@ -833,6 +835,7 @@ impl<B: Mp2Bus, W: SharedWindow, P: ReportBuffers> SfhHub<B, W, P> {
             response_timeout_ms: RESPONSE_TIMEOUT_MS,
             fw_ready_timeout_ms: FW_READY_TIMEOUT_MS,
             data_base: data_1_1::BASE,
+            asleep: false,
         }
     }
 
@@ -1207,6 +1210,10 @@ impl<B: Mp2Bus, W: SharedWindow, P: ReportBuffers> SfhHub<B, W, P> {
     /// path (`hid_sensor_pub` — sysfs/IIO surface + legacy sensor
     /// ring). Returns how many events reached the ring.
     pub fn poll_all(&mut self, timestamp_ns: u64) -> usize {
+        // The function is in D3, and its registers are not there.
+        if self.asleep {
+            return 0;
+        }
         // Drain pending `sampling_frequency` requests (IIO surface)
         // into the mailbox period before polling, so a rate change
         // takes effect on this pass.
@@ -1348,14 +1355,17 @@ impl<B: Mp2Bus, W: SharedWindow, P: ReportBuffers> SfhHub<B, W, P> {
 
     /// Suspend: stop every enabled sensor except HPD (presence
     /// must survive sleep so it can be a wake source — the same
-    /// carve-out Linux makes). Fire-and-forget: PM handlers run
-    /// with interrupts gated and must not wait on firmware.
+    /// carve-out Linux makes). The firmware answers each command
+    /// before the next one, and before the function goes to D3.
+    /// From here to [`Self::resume`], [`Self::poll_all`] keeps off
+    /// the registers.
     pub fn suspend(&mut self) {
+        self.asleep = true;
         for i in 0..self.slot_count {
             let is_hpd = self.slots[i].def.map(|d| d.kind) == Some(HidSensorKind::Proximity);
             if self.slots[i].enabled && !is_hpd {
                 let sid = self.slots[i].sensor_id;
-                let _ = self.stop_sensor(sid, false);
+                let _ = self.stop_sensor(sid, true);
                 self.slots[i].suspended = true;
                 // stop_sensor cleared `enabled`; suspend keeps the
                 // logical "was running" bit in `suspended` so
@@ -1367,11 +1377,12 @@ impl<B: Mp2Bus, W: SharedWindow, P: ReportBuffers> SfhHub<B, W, P> {
 
     /// Resume: restart the sensors `suspend` stopped.
     pub fn resume(&mut self) {
+        self.asleep = false;
         for i in 0..self.slot_count {
             if self.slots[i].suspended {
                 let sid = self.slots[i].sensor_id;
                 self.slots[i].suspended = false;
-                let _ = self.start_sensor(sid, false);
+                let _ = self.start_sensor(sid, true);
             }
         }
     }
@@ -2288,6 +2299,27 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input", smoke_sfh_suspend_resume);
+
+    /// The presence sensor stays on in the sleep, but its register is in a
+    /// function that is in D3 then.
+    fn smoke_sfh_no_poll_while_suspended() -> TestResult {
+        reset_ring();
+        let (mut hub, fw, _m) = hub11(1 << SID_1_1_HPD, 0x0001_0000);
+        if hub.discover().is_err() || hub.start_sensor(SID_1_1_HPD, true).is_err() {
+            return TestResult::Fail("setup failed");
+        }
+        hub.suspend();
+        fw.borrow_mut().set_reg(c2p_msg(4), 1 << 24);
+        if hub.poll_all(1) != 0 {
+            return TestResult::Fail("a sleeping hub must not be polled");
+        }
+        hub.resume();
+        if hub.poll_all(2) != 1 {
+            return TestResult::Fail("no report after the resume");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input", smoke_sfh_no_poll_while_suspended);
 
     // -- descriptor / conversion contracts ------------------------------
 

@@ -77,6 +77,7 @@ pub mod ecam;
 pub mod gs201_pcie;
 pub mod hotplug;
 pub mod iommu_group;
+pub mod iosf_mbi;
 pub mod mlx4_reset;
 pub mod module_dt;
 pub mod module_sdio;
@@ -102,9 +103,11 @@ pub mod pci_enable;
 pub mod pci_events;
 pub mod pci_express;
 pub mod pci_firmware;
+pub mod pci_fixup;
 pub mod pci_ide;
 pub mod pci_link;
 pub mod pci_osc;
+pub mod pci_ready;
 pub mod pci_remove;
 pub mod pci_reset;
 pub(crate) mod pci_reset_quirks;
@@ -112,11 +115,13 @@ pub mod pci_resource_io;
 pub mod pci_resources;
 pub mod pci_rom;
 pub mod pci_slot;
+pub mod pci_state;
 pub mod pcie;
 pub mod pcie_aer;
 mod pcie_aer_source;
 pub mod pcie_aer_stats;
 pub mod pcie_dpc;
+pub mod pcie_pme;
 pub mod pcie_port;
 pub mod pcie_recovery;
 pub mod pm_qos;
@@ -159,8 +164,8 @@ pub use driver_match::{
     module_netif_monitor_enable_tx, module_netif_monitor_end, module_netif_monitor_frame,
     module_netif_register, module_netif_register_with_context, module_netif_rx,
     module_netif_set_link_layer, module_pci_enable, module_pci_prepare_probe, module_spawn_poller,
-    module_vmd_child_bus_publish, module_vmd_child_bus_unpublish, probe_all as probe_all_pci,
-    register as register_pci_driver, register_module_pci_driver,
+    module_vmd_bridge, module_vmd_child_bus_publish, module_vmd_child_bus_unpublish,
+    probe_all as probe_all_pci, register as register_pci_driver, register_module_pci_driver,
     register_remove as register_pci_remove, register_shutdown as register_pci_shutdown,
     registered as registered_pci_drivers, set_module_callback_call_gate,
     set_module_context_retired_hook, set_module_probe_call_gate, set_module_tx_call_gate,

@@ -42,18 +42,37 @@
 //! `arm/mali/arch<major>.<minor>/mali_csffw.bin`, with
 //! `arch10.8` (the G610/RK3588 generation) joined by
 //! `arch10.10` and `arch10.12` when G710/G510/G310 support was
-//! added upstream (2025). Which arch minor a given G710
+//! added upstream (2025). Which of 10.10/10.12 a given G710
 //! reports is a GPU_ID fact this lane has not read off
-//! silicon, so [`firmware_path`] takes the arch from the
-//! supplied identity and refuses arch versions Linux does not
-//! declare firmware for. In particular the programme doc's
-//! `arch10.8` line is **not** assumed to be the G710 path.
-//! The blob itself is redistributable linux-firmware, loaded
+//! silicon, so [`firmware_selection`] keys the allowed arch
+//! minors by model and refuses everything else: unknown
+//! model, undeclared minor, and model/arch mismatch — in
+//! particular a G710 identity reporting `arch10.8` is refused
+//! as the wrong (G610) generation, never silently loaded.
+//! The rootfs therefore carries both G710 candidates and the
+//! probe selects by the arch the GPU actually reports. The
+//! blob itself is redistributable linux-firmware, loaded
 //! from the rootfs by a later lane and never committed.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+/// DMA authorisation gate (#5680/#5735): GPU jobs may DMA only
+/// through the GPU's own MMU domain, attached and translating.
+/// A Samsung SysMMU domain is not a substitute, and there is no
+/// identity path: absent/blocked/faulted domains refuse.
+pub fn authorize_gpu_dma(
+    domain: Option<&narf_io::sysmmu::Domain>,
+) -> Result<narf_io::sysmmu::Authorization, narf_io::sysmmu::Error> {
+    narf_io::sysmmu::authorize_consumer(
+        narf_io::sysmmu::Consumer::Gpu,
+        narf_io::sysmmu::Tier::D3,
+        narf_io::sysmmu::DmaPolicy::Translated,
+        domain,
+        None,
+    )
+}
 
 /// Model mapping granularity for BO sizes and VM binds.
 ///
@@ -110,19 +129,89 @@ impl GpuIdentity {
 /// under arch major 10 (`MODULE_FIRMWARE` declarations).
 const DECLARED_FW_ARCH_MINORS: [u16; 3] = [8, 10, 12];
 
-/// Firmware path for an identity, or `None` when Linux
-/// declares no CSF firmware for that arch. The caller must
-/// supply the arch the GPU actually reports; this function
-/// deliberately does not map model -> arch minor, because
-/// that mapping is exactly the unverified fact.
-pub fn firmware_path(identity: GpuIdentity) -> Option<String> {
-    if identity.arch_major != 10 || !DECLARED_FW_ARCH_MINORS.contains(&identity.arch_minor) {
-        return None;
+impl MaliModel {
+    /// Arch minors declared for this model. `arch10.8` is the
+    /// G610 generation; G710/G510/G310 arrived with the
+    /// `arch10.10`/`arch10.12` declarations. Which of those
+    /// two a given G710 reports is unread GPU_ID fact, so
+    /// both stay admissible for those models and the probe
+    /// selects by the reported arch — but `arch10.8` is
+    /// never admissible for them.
+    pub const fn declared_fw_arch_minors(self) -> &'static [u16] {
+        match self {
+            MaliModel::G610 => &[8],
+            MaliModel::G710 | MaliModel::G510 | MaliModel::G310 => &[10, 12],
+            MaliModel::Unknown => &[],
+        }
     }
-    Some(format!(
-        "arm/mali/arch{}.{}/mali_csffw.bin",
-        identity.arch_major, identity.arch_minor
-    ))
+}
+
+/// Why firmware selection refused an identity. Distinct
+/// reasons so a silicon read that contradicts this table is
+/// diagnosable from the refusal alone, not guessed around.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirmwareRefusal {
+    /// Arch major below the CSF generation (Panfrost's GPUs).
+    NotCsfGeneration,
+    /// Product id Panthor does not name.
+    UnknownModel,
+    /// Arch version Linux declares no CSF firmware for at
+    /// all (e.g. 10.9, or a future 11.x this table predates).
+    ArchUndeclared,
+    /// Declared arch, wrong model generation: e.g. a G710
+    /// reporting `arch10.8` (the G610 firmware), or a G610
+    /// reporting `arch10.12`. Loading it would run another
+    /// generation's firmware; refuse instead.
+    ArchModelMismatch,
+}
+
+/// A firmware selection that passed every check: the model,
+/// the arch the GPU reported, and the rootfs path to load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirmwareSelection {
+    pub model: MaliModel,
+    pub arch_major: u16,
+    pub arch_minor: u16,
+    pub path: String,
+}
+
+/// Select CSF firmware for an identity, fail-closed on
+/// anything unknown. The caller must supply the arch the GPU
+/// actually reports (GPU_ID); this function deliberately
+/// does not pick between 10.10 and 10.12 for a G710, because
+/// that is exactly the unverified silicon fact.
+pub fn firmware_selection(identity: GpuIdentity) -> Result<FirmwareSelection, FirmwareRefusal> {
+    if !identity.is_csf_generation() {
+        return Err(FirmwareRefusal::NotCsfGeneration);
+    }
+    let model = identity.model();
+    if model == MaliModel::Unknown {
+        return Err(FirmwareRefusal::UnknownModel);
+    }
+    if identity.arch_major != 10 || !DECLARED_FW_ARCH_MINORS.contains(&identity.arch_minor) {
+        return Err(FirmwareRefusal::ArchUndeclared);
+    }
+    if !model
+        .declared_fw_arch_minors()
+        .contains(&identity.arch_minor)
+    {
+        return Err(FirmwareRefusal::ArchModelMismatch);
+    }
+    Ok(FirmwareSelection {
+        model,
+        arch_major: identity.arch_major,
+        arch_minor: identity.arch_minor,
+        path: format!(
+            "arm/mali/arch{}.{}/mali_csffw.bin",
+            identity.arch_major, identity.arch_minor
+        ),
+    })
+}
+
+/// Firmware path for an identity, or `None` when
+/// [`firmware_selection`] refuses it for any reason.
+pub fn firmware_path(identity: GpuIdentity) -> Option<String> {
+    firmware_selection(identity).ok().map(|s| s.path)
 }
 
 /// Panthor uAPI operations, by name. Numeric ioctl ids and
@@ -181,6 +270,9 @@ pub enum ProbeRefusal {
     NotCsfGeneration,
     UnknownModel,
     FirmwarePathUndeclared,
+    /// Declared firmware arch, wrong model generation (e.g.
+    /// G710 reporting the G610 `arch10.8`).
+    FirmwareArchMismatch,
     FirmwareAbsent,
 }
 
@@ -205,8 +297,12 @@ pub fn probe_verdict(facts: ProbeFacts) -> Result<MaliModel, ProbeRefusal> {
     if model == MaliModel::Unknown {
         return Err(ProbeRefusal::UnknownModel);
     }
-    if firmware_path(identity).is_none() {
-        return Err(ProbeRefusal::FirmwarePathUndeclared);
+    match firmware_selection(identity) {
+        Ok(_) => {}
+        Err(FirmwareRefusal::ArchModelMismatch) => {
+            return Err(ProbeRefusal::FirmwareArchMismatch);
+        }
+        Err(_) => return Err(ProbeRefusal::FirmwarePathUndeclared),
     }
     if !facts.firmware_present {
         return Err(ProbeRefusal::FirmwareAbsent);
@@ -297,6 +393,49 @@ pub enum VmBindOp {
     SyncOnly,
 }
 
+/// One access checked against a VM mapping. Read, write and
+/// exec are checked separately: a write-only mapping does
+/// not satisfy a read (command-stream fetch), and a readable
+/// mapping does not satisfy an exec access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmAccess {
+    Read,
+    Write,
+    Exec,
+}
+
+impl MapProt {
+    pub const fn allows(self, access: VmAccess) -> bool {
+        match access {
+            VmAccess::Read => self.read,
+            VmAccess::Write => self.write,
+            VmAccess::Exec => self.exec,
+        }
+    }
+}
+
+/// Successful model translation of one VA: which BO backs
+/// it, at what offset, with what protections. This is the
+/// abstract result a page-table walk would produce; the PTE
+/// format itself is unresolved hardware fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmTranslation {
+    pub bo: u32,
+    pub bo_offset: u64,
+    pub prot: MapProt,
+}
+
+/// Why a model translation faulted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmFault {
+    /// No mapping covers the VA (includes VA beyond the
+    /// VM's VA size).
+    Unmapped,
+    /// A mapping covers the VA but its protections refuse
+    /// the access.
+    Protection,
+}
+
 /// A GPU virtual address space. Mappings are kept sorted by
 /// VA and non-overlapping; unmap may trim or split a mapping.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,6 +467,36 @@ impl GpuVm {
         self.mappings
             .iter()
             .find(|m| va >= m.va && va.saturating_add(size) <= m.va.saturating_add(m.size))
+    }
+
+    /// Translate one VA for one access, as the GPU MMU
+    /// would. The whole access is a single byte at `va`;
+    /// range checks belong to [`GpuVm::covering`]. A fault
+    /// is reported, never papered over with a default
+    /// mapping.
+    pub fn translate(&self, va: u64, access: VmAccess) -> Result<VmTranslation, VmFault> {
+        if va >= self.va_size {
+            return Err(VmFault::Unmapped);
+        }
+        let mapping = self
+            .mappings
+            .iter()
+            .find(|m| va >= m.va && va < m.va.saturating_add(m.size))
+            .ok_or(VmFault::Unmapped)?;
+        if !mapping.prot.allows(access) {
+            return Err(VmFault::Protection);
+        }
+        Ok(VmTranslation {
+            bo: mapping.bo,
+            bo_offset: mapping.bo_offset + (va - mapping.va),
+            prot: mapping.prot,
+        })
+    }
+
+    /// Total mapped bytes across all mappings (model
+    /// accounting for fixtures; not a page-table size).
+    pub fn mapped_bytes(&self) -> u64 {
+        self.mappings.iter().map(|m| m.size).sum()
     }
 
     fn bind_map(&mut self, mapping: VmMapping, bo: &BufferObject) -> Result<(), PanthorError> {
@@ -479,10 +648,14 @@ pub struct FirmwareSlots {
 }
 
 /// Abstract scheduling decision: which group/queue pairs may
-/// occupy firmware slots now, highest priority first.
+/// occupy firmware slots now, highest priority first, and
+/// which runnable groups got no slot (`deferred`, in the
+/// same priority order — the preemption candidates when a
+/// higher-priority group arrives or a slot frees).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchedulePlan {
     pub runnable: Vec<(u32, u32)>,
+    pub deferred: Vec<u32>,
 }
 
 /// Tiler heap creation request (Panthor `TILER_HEAP_CREATE`
@@ -511,6 +684,9 @@ pub struct DevfreqRequest {
 pub struct PanthorDevice {
     state: DeviceState,
     model: Option<MaliModel>,
+    /// Firmware path selected at probe from the reported
+    /// GPU_ID arch; `None` until probed.
+    firmware_path: Option<String>,
     next_handle: u32,
     bos: Vec<BufferObject>,
     vms: Vec<GpuVm>,
@@ -529,6 +705,7 @@ impl PanthorDevice {
         Self {
             state: DeviceState::Unprobed,
             model: None,
+            firmware_path: None,
             next_handle: 1,
             bos: Vec::new(),
             vms: Vec::new(),
@@ -545,6 +722,13 @@ impl PanthorDevice {
         self.model
     }
 
+    /// CSF firmware path chosen at probe, from the arch the
+    /// GPU reported. The silicon lane loads exactly this
+    /// path; it never re-derives one from the model name.
+    pub fn firmware_path(&self) -> Option<&str> {
+        self.firmware_path.as_deref()
+    }
+
     fn alloc_handle(&mut self) -> u32 {
         let handle = self.next_handle;
         self.next_handle = self.next_handle.saturating_add(1);
@@ -555,6 +739,11 @@ impl PanthorDevice {
     /// `Identified`. Does not touch hardware.
     pub fn probe(&mut self, facts: ProbeFacts) -> Result<MaliModel, ProbeRefusal> {
         let model = probe_verdict(facts)?;
+        // probe_verdict admitted only a selectable identity,
+        // so this cannot refuse; record the exact path the
+        // firmware lane must load.
+        let identity = facts.identity.ok_or(ProbeRefusal::IdentityUnread)?;
+        self.firmware_path = firmware_path(identity);
         self.model = Some(model);
         self.state = DeviceState::Identified;
         Ok(model)
@@ -667,6 +856,21 @@ impl PanthorDevice {
                 vm.bind_unmap(va, size)
             }
         }
+    }
+
+    /// Model MMU translation in a VM (see
+    /// [`GpuVm::translate`]). Unknown VM is `NotFound`; a
+    /// faulting VA is the fault, not an error conflated
+    /// with it.
+    pub fn vm_translate(
+        &self,
+        vm_id: u32,
+        va: u64,
+        access: VmAccess,
+    ) -> Result<Result<VmTranslation, VmFault>, PanthorError> {
+        self.require_identified()?;
+        let vm = self.vm(vm_id).ok_or(PanthorError::NotFound)?;
+        Ok(vm.translate(va, access))
     }
 
     pub fn group_create(
@@ -785,11 +989,21 @@ impl PanthorDevice {
 
     /// Pick which group/queue pairs occupy firmware slots.
     /// Refuses until the firmware lane supplies slot counts;
-    /// groups with no pending work are not runnable.
+    /// a supplied count of zero is a broken firmware fact,
+    /// not an empty plan, and refuses the same way. Groups
+    /// with no pending work are not runnable; runnable
+    /// groups past the slot cap are reported `deferred`.
+    /// Within a group, queues occupy slots highest queue
+    /// priority first.
     pub fn schedule(&self, slots: FirmwareSlots) -> Result<SchedulePlan, PanthorError> {
-        let max_groups = slots.max_groups.ok_or(PanthorError::PrerequisiteMissing)?;
+        self.require_identified()?;
+        let max_groups = slots
+            .max_groups
+            .filter(|&n| n > 0)
+            .ok_or(PanthorError::PrerequisiteMissing)?;
         let max_queues = slots
             .max_queues_per_group
+            .filter(|&n| n > 0)
             .ok_or(PanthorError::PrerequisiteMissing)?;
         let mut runnable: Vec<&Group> = self
             .groups
@@ -800,17 +1014,28 @@ impl PanthorDevice {
         // so the plan is deterministic for fixtures.
         runnable.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.id.cmp(&b.id)));
         let mut plan = Vec::new();
-        for group in runnable.into_iter().take(max_groups as usize) {
-            let mut taken = 0u32;
-            for (index, queue) in group.queues.iter().enumerate() {
-                if queue.pending_jobs == 0 || taken >= max_queues {
-                    continue;
-                }
-                plan.push((group.id, index as u32));
-                taken += 1;
+        let mut deferred = Vec::new();
+        for (rank, group) in runnable.into_iter().enumerate() {
+            if rank >= max_groups as usize {
+                deferred.push(group.id);
+                continue;
+            }
+            let mut queues: Vec<(u32, &Queue)> = group
+                .queues
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| q.pending_jobs > 0)
+                .map(|(index, q)| (index as u32, q))
+                .collect();
+            queues.sort_by(|a, b| b.1.priority.cmp(&a.1.priority).then(a.0.cmp(&b.0)));
+            for (index, _) in queues.into_iter().take(max_queues as usize) {
+                plan.push((group.id, index));
             }
         }
-        Ok(SchedulePlan { runnable: plan })
+        Ok(SchedulePlan {
+            runnable: plan,
+            deferred,
+        })
     }
 
     pub fn tiler_heap_create(&mut self, req: TilerHeapCreate) -> Result<u32, PanthorError> {
@@ -890,9 +1115,12 @@ mod tests {
             Some("arm/mali/arch10.12/mali_csffw.bin")
         );
         assert_eq!(
-            firmware_path(g710(8)).as_deref(),
-            Some("arm/mali/arch10.8/mali_csffw.bin")
+            firmware_path(g710(10)).as_deref(),
+            Some("arm/mali/arch10.10/mali_csffw.bin")
         );
+        // arch10.8 is the G610 generation: a G710 reporting
+        // it is a mismatch, refused — never loaded.
+        assert_eq!(firmware_path(g710(8)), None);
         // Undeclared arch minor: refuse rather than guess.
         assert_eq!(firmware_path(g710(9)), None);
         let old = GpuIdentity {
@@ -900,6 +1128,93 @@ mod tests {
             ..g710(8)
         };
         assert_eq!(firmware_path(old), None);
+    }
+
+    #[test]
+    fn firmware_selection_refuses_unknown_and_mismatched() {
+        // G610 at its own arch is the one arch10.8 case.
+        let g610 = GpuIdentity {
+            product_minor: 7,
+            ..g710(8)
+        };
+        let sel = firmware_selection(g610).unwrap();
+        assert_eq!(sel.model, MaliModel::G610);
+        assert_eq!(sel.path, "arm/mali/arch10.8/mali_csffw.bin");
+        // Every cross-generation pairing refuses as mismatch.
+        for (minor, arch) in [(2, 8), (3, 8), (4, 8), (7, 10), (7, 12)] {
+            let id = GpuIdentity {
+                product_minor: minor,
+                ..g710(arch)
+            };
+            assert_eq!(
+                firmware_selection(id),
+                Err(FirmwareRefusal::ArchModelMismatch),
+                "product_minor={minor} arch10.{arch}"
+            );
+        }
+        // Unknown model refuses even at a declared arch.
+        let unknown = GpuIdentity {
+            product_minor: 99,
+            ..g710(12)
+        };
+        assert_eq!(
+            firmware_selection(unknown),
+            Err(FirmwareRefusal::UnknownModel)
+        );
+        // Undeclared minors and future majors refuse; the
+        // table is updated with evidence, not widened here.
+        assert_eq!(
+            firmware_selection(g710(9)),
+            Err(FirmwareRefusal::ArchUndeclared)
+        );
+        assert_eq!(
+            firmware_selection(GpuIdentity {
+                arch_major: 11,
+                ..g710(0)
+            }),
+            Err(FirmwareRefusal::ArchUndeclared)
+        );
+        assert_eq!(
+            firmware_selection(GpuIdentity {
+                arch_major: 9,
+                ..g710(8)
+            }),
+            Err(FirmwareRefusal::NotCsfGeneration)
+        );
+        // G510/G310 share the G710 candidate arches.
+        for minor in [3, 4] {
+            for arch in [10, 12] {
+                let id = GpuIdentity {
+                    product_minor: minor,
+                    ..g710(arch)
+                };
+                assert!(firmware_selection(id).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn probe_records_selected_firmware_path_and_refuses_mismatch() {
+        let dev = admitted();
+        assert_eq!(
+            dev.firmware_path(),
+            Some("arm/mali/arch10.12/mali_csffw.bin")
+        );
+        let full = ProbeFacts {
+            platform_node_present: true,
+            clocks_owned: true,
+            power_domain_owned: true,
+            identity: Some(g710(8)),
+            firmware_present: true,
+        };
+        assert_eq!(probe_verdict(full), Err(ProbeRefusal::FirmwareArchMismatch));
+        assert_eq!(
+            probe_verdict(ProbeFacts {
+                identity: Some(g710(9)),
+                ..full
+            }),
+            Err(ProbeRefusal::FirmwarePathUndeclared)
+        );
     }
 
     #[test]
@@ -1286,6 +1601,271 @@ mod tests {
     }
 
     #[test]
+    fn mmu_translate_checks_prot_and_offset() {
+        let mut dev = admitted();
+        let (vm, bo) = vm_with_bo(&mut dev);
+        // Map BO pages 1..3 at 0x1_0000, read+write.
+        dev.vm_bind(
+            vm,
+            VmBindOp::Map(VmMapping {
+                va: 0x1_0000,
+                size: 2 * MODEL_PAGE_SIZE,
+                bo,
+                bo_offset: MODEL_PAGE_SIZE,
+                prot: MapProt {
+                    read: true,
+                    write: true,
+                    exec: false,
+                },
+            }),
+        )
+        .unwrap();
+        let t = dev
+            .vm_translate(vm, 0x1_0000 + 0x123, VmAccess::Read)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.bo, bo);
+        assert_eq!(t.bo_offset, MODEL_PAGE_SIZE + 0x123);
+        // Exec into a non-exec mapping faults on protection,
+        // not as unmapped.
+        assert_eq!(
+            dev.vm_translate(vm, 0x1_0000, VmAccess::Exec).unwrap(),
+            Err(VmFault::Protection)
+        );
+        // Just past the mapping, and past the whole VA size.
+        assert_eq!(
+            dev.vm_translate(vm, 0x1_2000, VmAccess::Read).unwrap(),
+            Err(VmFault::Unmapped)
+        );
+        assert_eq!(
+            dev.vm_translate(vm, 1 << 32, VmAccess::Read).unwrap(),
+            Err(VmFault::Unmapped)
+        );
+        assert_eq!(
+            dev.vm_translate(9999, 0, VmAccess::Read),
+            Err(PanthorError::NotFound)
+        );
+        assert_eq!(dev.vm(vm).unwrap().mapped_bytes(), 2 * MODEL_PAGE_SIZE);
+    }
+
+    #[test]
+    fn mmu_adjacent_spanning_unmap_and_rebind() {
+        let mut dev = admitted();
+        let (vm, bo) = vm_with_bo(&mut dev);
+        // Two adjacent mappings; a range spanning both is
+        // covered by neither single mapping.
+        dev.vm_bind(vm, mapping(bo, 0x1_0000, 2 * MODEL_PAGE_SIZE))
+            .unwrap();
+        dev.vm_bind(vm, mapping(bo, 0x1_2000, 2 * MODEL_PAGE_SIZE))
+            .unwrap();
+        assert!(dev
+            .vm(vm)
+            .unwrap()
+            .covering(0x1_1000, 2 * MODEL_PAGE_SIZE)
+            .is_none());
+        // Unmap spanning the seam trims both mappings.
+        dev.vm_bind(
+            vm,
+            VmBindOp::Unmap {
+                va: 0x1_1000,
+                size: 2 * MODEL_PAGE_SIZE,
+            },
+        )
+        .unwrap();
+        let maps = dev.vm(vm).unwrap().mappings();
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps[0].size, MODEL_PAGE_SIZE);
+        assert_eq!(maps[1].va, 0x1_3000);
+        assert_eq!(dev.vm(vm).unwrap().mapped_bytes(), 2 * MODEL_PAGE_SIZE);
+        // The freed hole can be rebound.
+        dev.vm_bind(vm, mapping(bo, 0x1_1000, 2 * MODEL_PAGE_SIZE))
+            .unwrap();
+        assert_eq!(dev.vm(vm).unwrap().mapped_bytes(), 4 * MODEL_PAGE_SIZE);
+        // Edge of VA space: last page maps, one past refuses.
+        dev.vm_bind(
+            vm,
+            mapping(bo, (1 << 32) - MODEL_PAGE_SIZE, MODEL_PAGE_SIZE),
+        )
+        .unwrap();
+        assert_eq!(
+            dev.vm_bind(vm, mapping(bo, 1 << 32, MODEL_PAGE_SIZE)),
+            Err(PanthorError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn submit_batch_is_atomic_and_stream_prot_checked() {
+        let mut dev = admitted();
+        let (vm, bo) = vm_with_bo(&mut dev);
+        // Write-only mapping: command-stream fetch needs read.
+        dev.vm_bind(
+            vm,
+            VmBindOp::Map(VmMapping {
+                va: 0x1_0000,
+                size: 4 * MODEL_PAGE_SIZE,
+                bo,
+                bo_offset: 0,
+                prot: MapProt {
+                    read: false,
+                    write: true,
+                    exec: false,
+                },
+            }),
+        )
+        .unwrap();
+        let group = dev
+            .group_create(
+                vm,
+                GroupPriority::Medium,
+                &[QueueCreate {
+                    priority: GroupPriority::Medium,
+                    ring_size: MODEL_PAGE_SIZE,
+                }],
+            )
+            .unwrap();
+        dev.advance(DeviceState::FirmwareLoaded, true).unwrap();
+        dev.advance(DeviceState::Running, true).unwrap();
+        let job = Job {
+            queue_index: 0,
+            stream_va: 0x1_0000,
+            stream_size: MODEL_PAGE_SIZE,
+        };
+        assert_eq!(
+            dev.group_submit(group, &[job]),
+            Err(PanthorError::InvalidArgument)
+        );
+        // Readable mapping at another VA; batch with one bad
+        // job accounts none of them.
+        dev.vm_bind(vm, mapping(bo, 0x2_0000, MODEL_PAGE_SIZE))
+            .unwrap();
+        let good = Job {
+            stream_va: 0x2_0000,
+            ..job
+        };
+        let crossing = Job {
+            stream_va: 0x2_0000,
+            stream_size: 2 * MODEL_PAGE_SIZE,
+            ..job
+        };
+        assert_eq!(
+            dev.group_submit(group, &[good, crossing]),
+            Err(PanthorError::InvalidArgument)
+        );
+        assert_eq!(dev.group(group).unwrap().queues[0].pending_jobs, 0);
+        assert_eq!(
+            dev.group_submit(
+                group,
+                &[Job {
+                    queue_index: 7,
+                    ..good
+                }]
+            ),
+            Err(PanthorError::InvalidArgument)
+        );
+        dev.group_submit(group, &[good]).unwrap();
+        assert_eq!(dev.group(group).unwrap().queues[0].pending_jobs, 1);
+    }
+
+    #[test]
+    fn schedule_queue_priority_deferred_and_zero_slots() {
+        let mut dev = admitted();
+        let (vm, bo) = vm_with_bo(&mut dev);
+        dev.vm_bind(vm, mapping(bo, 0x1_0000, 4 * MODEL_PAGE_SIZE))
+            .unwrap();
+        // One group, low queue created before high queue:
+        // slot order follows queue priority, not index.
+        let group = dev
+            .group_create(
+                vm,
+                GroupPriority::Medium,
+                &[
+                    QueueCreate {
+                        priority: GroupPriority::Low,
+                        ring_size: MODEL_PAGE_SIZE,
+                    },
+                    QueueCreate {
+                        priority: GroupPriority::Realtime,
+                        ring_size: MODEL_PAGE_SIZE,
+                    },
+                ],
+            )
+            .unwrap();
+        let other = dev
+            .group_create(
+                vm,
+                GroupPriority::Low,
+                &[QueueCreate {
+                    priority: GroupPriority::Low,
+                    ring_size: MODEL_PAGE_SIZE,
+                }],
+            )
+            .unwrap();
+        let idle = dev
+            .group_create(
+                vm,
+                GroupPriority::Realtime,
+                &[QueueCreate {
+                    priority: GroupPriority::Realtime,
+                    ring_size: MODEL_PAGE_SIZE,
+                }],
+            )
+            .unwrap();
+        dev.advance(DeviceState::FirmwareLoaded, true).unwrap();
+        dev.advance(DeviceState::Running, true).unwrap();
+        let job = |queue_index| Job {
+            queue_index,
+            stream_va: 0x1_0000,
+            stream_size: MODEL_PAGE_SIZE,
+        };
+        dev.group_submit(group, &[job(0), job(1)]).unwrap();
+        dev.group_submit(other, &[job(0)]).unwrap();
+        // Zero slots is a broken firmware fact, not a plan.
+        for slots in [
+            FirmwareSlots {
+                max_groups: Some(0),
+                max_queues_per_group: Some(1),
+            },
+            FirmwareSlots {
+                max_groups: Some(1),
+                max_queues_per_group: Some(0),
+            },
+        ] {
+            assert_eq!(dev.schedule(slots), Err(PanthorError::PrerequisiteMissing));
+        }
+        let plan = dev
+            .schedule(FirmwareSlots {
+                max_groups: Some(1),
+                max_queues_per_group: Some(1),
+            })
+            .unwrap();
+        assert_eq!(plan.runnable, alloc::vec![(group, 1)]);
+        // Idle realtime group is not runnable or deferred;
+        // the low group with work is deferred.
+        assert_eq!(plan.deferred, alloc::vec![other]);
+        assert!(!plan.deferred.contains(&idle));
+        // Retiring the high queue's work frees the slot for
+        // the group's low queue, then for the other group.
+        dev.queue_retire(group, 1, 1).unwrap();
+        let plan = dev
+            .schedule(FirmwareSlots {
+                max_groups: Some(2),
+                max_queues_per_group: Some(2),
+            })
+            .unwrap();
+        assert_eq!(plan.runnable, alloc::vec![(group, 0), (other, 0)]);
+        assert!(plan.deferred.is_empty());
+        // A faulted device schedules nothing.
+        dev.advance(DeviceState::Faulted, false).unwrap();
+        assert_eq!(
+            dev.schedule(FirmwareSlots {
+                max_groups: Some(1),
+                max_queues_per_group: Some(1),
+            }),
+            Err(PanthorError::WrongState)
+        );
+    }
+
+    #[test]
     fn handles_are_never_reused() {
         let mut dev = admitted();
         let a = dev.vm_create(MODEL_PAGE_SIZE).unwrap();
@@ -1293,5 +1873,13 @@ mod tests {
         let b = dev.vm_create(MODEL_PAGE_SIZE).unwrap();
         assert_ne!(a, b);
         assert_eq!(dev.vm(a), None);
+    }
+
+    #[test]
+    fn gpu_dma_requires_gpu_mmu_domain() {
+        assert!(authorize_gpu_dma(None).is_err());
+        let sysmmu = narf_io::sysmmu::Domain::for_group(narf_io::sysmmu::GroupId::Dpu, 40)
+            .expect("dpu domain");
+        assert!(authorize_gpu_dma(Some(&sysmmu)).is_err());
     }
 }

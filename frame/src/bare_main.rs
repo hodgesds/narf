@@ -1087,7 +1087,7 @@ fn sync_fb_console_to_active_scanout() {
 /// ask each root's firmware which PCIe features NARF may take over and
 /// record the answer in `narf_bus::pci_osc`, which the `pcieport`
 /// driver, the AER and hot-plug interrupt walks and ASPM/LTR setup
-/// follow. A refusal, an error or no `_OSC` leaves AER, native hot-plug
+/// follow. A refusal, an error or no `_OSC` leaves AER, native hot-plug, PME
 /// and DPC with firmware on that root. Under `pcie_ports=compat` the
 /// roots are still queried, asking for nothing, as Linux does to report
 /// support; `native` / `dpc-native` override firmware for the port
@@ -1964,12 +1964,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_interrupts::install_resched_ipi();
             // Remote earlier hrtimer (`trigger_dyntick_cpu`): the same IPI,
             // whose handler re-programs the target's clockevent.
-            narf_scheduler::narf_time::hrtimer::set_remote_kick(|cpu| {
-                narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(
-                    cpu as usize,
-                    narf_interrupts::VECTOR_RESCHED,
-                );
-            });
+            narf_scheduler::narf_time::hrtimer::set_remote_kick(
+                narf_interrupts::x86_64::timer_pump::kick_hrtimer,
+            );
             narf_scheduler::set_resched_ipi_hook(|cpu| {
                 narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(
                     cpu as usize,
@@ -4632,10 +4629,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // narf_power queues an orderly kernel power-off that a
             // task-context worker runs (sync every filesystem, then
             // the device shutdown hooks). Never a power-off from the
-            // notifying context: it runs under the subscriber lock.
+            // notifying context: it runs under the subscriber lock. A press
+            // that ends a system sleep is not reported.
             #[cfg(target_arch = "x86_64")]
             narf_drivers_platform::ec::subscribe_platform_event(|event| {
-                if event == narf_drivers_platform::ec::PlatformEvent::PowerButton {
+                if event == narf_drivers_platform::ec::PlatformEvent::PowerButton
+                    && !narf_aml::buttons::suspended()
+                {
                     let _ = narf_power::button::report_power_button();
                 }
             });
@@ -4779,12 +4779,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             });
 
             // PCIe port services (#3828): register the `pcieport`
-            // class match (AER + native hot-plug MSI wiring for
+            // class match (AER + native hot-plug wiring for
             // root/downstream ports) and install the hot-plug
             // default dispatcher its ISR feeds, ahead of
             // pci-probe-all below. Exact-match bridge drivers
             // still win by specificity.
             narf_init::register(narf_init::Stage::Device, "pcieport", || {
+                narf_power::pci_intx::serve_ports();
                 narf_bus::pcie_port::register_pci_driver();
                 let _ = narf_bus::hotplug::install_default_dispatcher();
                 narf_init::InitResult::Ok

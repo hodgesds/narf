@@ -30,9 +30,11 @@
 //! an atomic pending mask and wakes one drain task, and the drain task
 //! ([`run_pending`]) evaluates the AML method from task context and then
 //! rearms level pins (the controller masks a level pin until
-//! `rearm_irq`, the `IRQF_ONESHOT` equivalent). Wake-capable events arm
-//! the controller's shared interrupt vector, which is the line Linux's
-//! per-pin `enable_irq_wake` ends up arming on the parent.
+//! `rearm_irq`, the `IRQF_ONESHOT` equivalent). While a system sleep has
+//! the ACPI work, the suspend path runs the methods in the task's place
+//! ([`narf_power::acpi_work`]). Wake-capable events arm
+//! their pin ([`GpioController::set_irq_wake`]) and with it the controller's
+//! shared interrupt vector, as Linux's per-pin `enable_irq_wake` does.
 //!
 //! Limits: controllers are matched to `_AEI` by ACPI device path, which
 //! the AMD FCH driver and the table-driven Intel driver
@@ -56,6 +58,7 @@ use core::task::{Poll, Waker};
 use narf_aml::resource::ResourceItem;
 use narf_aml::Value;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::acpi_work;
 
 use crate::{registry, GpioController, GpioIrqConfig, GpioIrqHandler, GpioPull};
 
@@ -328,10 +331,8 @@ fn install_one(ctrl: &Arc<dyn GpioController>, slot: usize, plan: EventPlan) -> 
     };
     if plan.wake {
         // Linux arms the event's IRQ for wake for as long as it is
-        // requested; the pin's parent line is the controller vector.
-        if let Some(vector) = ctrl.irq_vector() {
-            let _ = narf_interrupts::wake::enable_irq_wake(vector);
-        }
+        // requested.
+        let _ = ctrl.set_irq_wake(pin, true);
     }
     // ActiveBoth: run once now if the line already reads low.
     if !plan.irq.level_triggered && plan.irq.polarity == 2 && ctrl.read_pin(pin) == Ok(false) {
@@ -391,14 +392,17 @@ async fn drain_task() {
     loop {
         poll_fn(|cx| {
             *DRAIN_WAKER.lock() = Some(cx.waker().clone());
-            if PENDING.load(Ordering::Acquire) != 0 {
+            // The end of the hold runs what is pending then.
+            if PENDING.load(Ordering::Acquire) != 0 && !acpi_work::held() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
             }
         })
         .await;
-        run_pending();
+        if let Some(_guard) = acpi_work::enter() {
+            run_pending();
+        }
     }
 }
 
@@ -428,6 +432,7 @@ pub fn install_all() -> usize {
         }
     }
     if total > 0 && !DRAIN_SPAWNED.swap(true, Ordering::AcqRel) {
+        acpi_work::register_source(|| run_pending() != 0);
         // On its own stack: an `_EVT` method sleeps, and waits for the methods
         // of other tasks (`acpi_gpio_irq_handler_threaded` is a kthread).
         narf_scheduler::spawn_stackful_in_domain(drain_task(), narf_lib::id::DomainId::ACPI);
@@ -453,9 +458,7 @@ pub fn __reset_for_test() {
     for e in &events {
         e.ctrl.unregister_irq(e.plan.pin);
         if e.plan.wake {
-            if let Some(vector) = e.ctrl.irq_vector() {
-                let _ = narf_interrupts::wake::disable_irq_wake(vector);
-            }
+            let _ = e.ctrl.set_irq_wake(e.plan.pin, false);
         }
     }
     for k in &KEYS {

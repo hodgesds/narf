@@ -778,6 +778,8 @@ pub struct UvcDevice {
     /// `last_stream`, only for a device whose stream was live) and
     /// taken by the resume replay; `None` means "nothing to restore".
     pub suspended_stream: Option<VsProbeCommit>,
+    /// How often the device was reset and went on.
+    pub resets: u32,
 }
 
 /// System-wide registry of bound UVC devices (records carry their
@@ -1454,6 +1456,39 @@ async fn known_camera<T: UvcTransport>(
     )
 }
 
+/// `uvc_resume` with `reset`, for a camera that forgot its settings: every
+/// VideoStreaming interface gets SET_INTERFACE(0), since "some devices crash or
+/// otherwise misbehave if they don't receive a SET_INTERFACE request before any
+/// other video control request", and the controls that somebody changed get
+/// their values back (`uvc_ctrl_restore_values`). A stream starts again in
+/// [`resume_replay_with`], and [`crate::uvc_status::listen`] hears the camera again.
+pub(crate) async fn reset_resume_with<T: UvcTransport>(transport: &T, slot_id: u8) {
+    let streams: Vec<(u8, u8, usize)> = {
+        let here = (transport.controller_id(), slot_id);
+        let devices = UVC_DEVICES.lock();
+        let bound = devices.iter().filter(|d| !d.detached);
+        bound
+            .filter(|d| (d.controller, d.slot_id) == here)
+            .map(|d| (d.vc_iface, d.vs_iface, d.video_node))
+            .collect()
+    };
+    for &(_, vs_iface, _) in &streams {
+        let _ = select_alternate_setting(transport, slot_id, vs_iface, 0).await;
+    }
+    // One node of a camera is enough, whatever chain it has.
+    let mut told: Vec<u8> = Vec::new();
+    for (vc_iface, _, video_node) in streams {
+        if !told.contains(&vc_iface) {
+            told.push(vc_iface);
+            narf_drivers_video::devfs_bridge::restore_controls(video_node).await;
+        }
+        let mut devices = UVC_DEVICES.lock();
+        if let Some(stream) = devices.iter_mut().find(|d| d.video_node == video_node) {
+            stream.resets = stream.resets.wrapping_add(1);
+        }
+    }
+}
+
 /// [`bind_cameras_with_transport`], for who wants the first node alone.
 pub async fn try_bind_video_with_transport<T: UvcTransport>(
     transport: &T,
@@ -1718,6 +1753,7 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
             hub_port: self.hub_port,
             last_stream: None,
             suspended_stream: None,
+            resets: 0,
         });
         idx
     }
@@ -3018,9 +3054,20 @@ pub fn detach_uvc(controller: u8, slot_id: u8) {
     detach_matching_uvc(|device| device.controller == controller && device.slot_id == slot_id);
 }
 
-/// Retire every camera belonging to a recovering controller.
-pub fn detach_all_uvc(controller: u8) {
-    detach_matching_uvc(|device| device.controller == controller);
+/// Retire every camera belonging to a recovering controller, but those in the
+/// slots `keep`.
+pub fn detach_all_uvc(controller: u8, keep: &[u8]) {
+    detach_matching_uvc(|device| {
+        device.controller == controller && !keep.contains(&device.slot_id)
+    });
+}
+
+/// Whether a camera is bound to `slot_id`.
+pub(crate) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    let devices = UVC_DEVICES.lock();
+    devices
+        .iter()
+        .any(|d| !d.detached && (d.controller, d.slot_id) == (controller, slot_id))
 }
 
 fn detach_matching_uvc(matches: impl Fn(&UvcDevice) -> bool) {
@@ -3099,6 +3146,12 @@ impl crate::uvc_status::Camera for ListenedCamera {
         let devices = UVC_DEVICES.lock();
         let nodes = self.0.iter().filter_map(|idx| devices.get(*idx));
         Some(nodes.map(|device| device.video_node).collect())
+    }
+
+    fn resets(&self) -> u32 {
+        let devices = UVC_DEVICES.lock();
+        let first = self.0.first().and_then(|idx| devices.get(*idx));
+        first.map_or(0, |device| device.resets)
     }
 
     async fn begin(

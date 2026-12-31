@@ -269,7 +269,6 @@ const STATUS_LU: u32 = 1 << 1;
 const STATUS_SPEED_MASK: u32 = 0b11 << 6;
 const STATUS_SPEED_100: u32 = 0b01 << 6;
 const STATUS_SPEED_1000: u32 = 0b10 << 6;
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const REG_EERD: u64 = 0x0014;
 /// Interrupt Cause Read — reading this register returns the set of
 /// pending causes and clears them all (8254x SDM §13.4.17). The ISR
@@ -370,9 +369,7 @@ const EXTCNF_CTRL_SWFLAG: u32 = 1 << 5;
 // bits 25:21, opcode in bits 27:26 (01 = write, 10 = read), READY in
 // bit 28, ERROR in bit 30. Values match Linux `e1000_hw.h`
 // (`E1000_MDIC_*`) and the igb crate's in-tree MDIC constants
-// (`drivers/net/igb/src/igb.rs`); the internal copper PHY lives at
-// PHY address 1 on every bound part (Linux classic e1000 uses
-// phy_addr 1 for all non-CE4100 parts; igb hardcodes the same).
+// (`drivers/net/igb/src/igb.rs`). [`phy_addr`] gives the PHY address.
 /// `E1000_MDIC` — MDI Control.
 const REG_MDIC: u64 = 0x0020;
 /// `E1000_MDIC_DATA_MASK` — data field of an MDIC word.
@@ -381,8 +378,6 @@ const MDIC_DATA_MASK: u32 = 0x0000_FFFF;
 const MDIC_REG_SHIFT: u32 = 16;
 /// `E1000_MDIC_PHY_SHIFT` — PHY-address field shift.
 const MDIC_PHY_SHIFT: u32 = 21;
-/// Internal-PHY address (1) placed in the MDIC PHY field.
-const MDIC_PHY_ADDR: u32 = 1 << MDIC_PHY_SHIFT;
 /// `E1000_MDIC_OP_WRITE` — MDIC write opcode.
 const MDIC_OP_WRITE: u32 = 0x0400_0000;
 /// `E1000_MDIC_OP_READ` — MDIC read opcode.
@@ -1218,6 +1213,14 @@ fn vlan_reinsert_tag(buf: &mut [u8], len: usize, tci: u16) -> Option<usize> {
 mod rx_mode;
 pub use rx_mode::RxMode;
 
+/// What a system sleep asks of an 82574L or of a MAC in a PCH.
+#[path = "e1000_sleep.rs"]
+pub mod sleep;
+
+/// The same for a classic 8254x.
+#[path = "e1000_wol.rs"]
+mod wol;
+
 // ── Multicast filtering ─────────────────────────────────────────────
 // 8254x SDM §3.2.1: exact match = the 16-entry RAL/RAH array; hash
 // match = the 4096-bit MTA vector indexed by 12 bits of the
@@ -1750,14 +1753,27 @@ fn release_phy_swflag(mmio: &MmioRegion, owned: bool) {
     }
 }
 
-/// Build an MDIC read command word for `reg` (internal PHY address 1).
-fn mdic_read_cmd(reg: u32) -> u32 {
-    ((reg & 0x1F) << MDIC_REG_SHIFT) | MDIC_PHY_ADDR | MDIC_OP_READ
+/// Where the registers 0 to 15 of the PHY are. The PHY of a PCH part has
+/// them, its page 0, at address 2, and the pages from 768 on at address 1
+/// (Linux `e1000_get_phy_addr_for_hv_page`). Every other bound part has one
+/// PHY, at address 1.
+fn phy_addr(did: u16) -> u32 {
+    if is_pch_part(did) {
+        2
+    } else {
+        1
+    }
 }
 
-/// Build an MDIC write command word for `reg` carrying `data`.
-fn mdic_write_cmd(reg: u32, data: u16) -> u32 {
-    (data as u32) | ((reg & 0x1F) << MDIC_REG_SHIFT) | MDIC_PHY_ADDR | MDIC_OP_WRITE
+/// Build an MDIC read command word for `reg` of the PHY at `addr`.
+fn mdic_read_cmd(addr: u32, reg: u32) -> u32 {
+    ((reg & 0x1F) << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | MDIC_OP_READ
+}
+
+/// Build an MDIC write command word for `reg` of the PHY at `addr`, carrying
+/// `data`.
+fn mdic_write_cmd(addr: u32, reg: u32, data: u16) -> u32 {
+    (data as u32) | ((reg & 0x1F) << MDIC_REG_SHIFT) | (addr << MDIC_PHY_SHIFT) | MDIC_OP_WRITE
 }
 
 /// Extract the 16-bit data field from a completed MDIC word.
@@ -2080,12 +2096,12 @@ pub fn flow_control_watermarks(pba_rxa_kb: u32, max_frame: u32) -> Option<(u32, 
 /// `responsive_spin_until` bound, strictly looser), then fail on
 /// the ERROR bit and return the low 16 bits. No SWFLAG scoping
 /// here — callers (`E1000::phy_read`) own the per-access handshake.
-fn mdic_read(mmio: &MmioRegion, reg: u32) -> Result<u16, E1000Error> {
+fn mdic_read(mmio: &MmioRegion, addr: u32, reg: u32) -> Result<u16, E1000Error> {
     // SAFETY: identity-mapped MMIO; MDIC is inside the e1000 BAR0
     // register window on every bound part.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     unsafe {
-        mmio.write32(REG_MDIC, mdic_read_cmd(reg));
+        mmio.write32(REG_MDIC, mdic_read_cmd(addr, reg));
     }
     let ready = narf_scheduler::responsive_spin_until(
         // SAFETY: identity-mapped MMIO.
@@ -2112,12 +2128,12 @@ fn mdic_read(mmio: &MmioRegion, reg: u32) -> Result<u16, E1000Error> {
 /// path). The write path checks READY only — Linux does not test
 /// the ERROR bit here either. No SWFLAG scoping here — callers
 /// (`E1000::phy_write`) own the per-access handshake.
-fn mdic_write(mmio: &MmioRegion, reg: u32, data: u16) -> Result<(), E1000Error> {
+fn mdic_write(mmio: &MmioRegion, addr: u32, reg: u32, data: u16) -> Result<(), E1000Error> {
     // SAFETY: identity-mapped MMIO; MDIC is inside the e1000 BAR0
     // register window on every bound part.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     unsafe {
-        mmio.write32(REG_MDIC, mdic_write_cmd(reg, data));
+        mmio.write32(REG_MDIC, mdic_write_cmd(addr, reg, data));
     }
     let ready = narf_scheduler::responsive_spin_until(
         // SAFETY: identity-mapped MMIO.
@@ -2143,12 +2159,12 @@ fn mdic_write(mmio: &MmioRegion, reg: u32, data: u16) -> Result<(), E1000Error> 
 /// IPCNFG/EEER only (exactly Linux's `e1000_set_eee_pchlan`),
 /// so no MMD write helper is provided — an unused one would be
 /// dead code, and inventing a use for it would diverge from Linux.
-fn mmd_read(mmio: &MmioRegion, dev: u16, reg: u16) -> Result<u16, E1000Error> {
-    mdic_write(mmio, PHY_MMDAC, dev)?;
-    mdic_write(mmio, PHY_MMDAAD, reg)?;
-    mdic_write(mmio, PHY_MMDAC, dev | MMDAC_FUN_DATA)?;
-    let result = mdic_read(mmio, PHY_MMDAAD);
-    let cleanup = mdic_write(mmio, PHY_MMDAC, 0);
+fn mmd_read(mmio: &MmioRegion, addr: u32, dev: u16, reg: u16) -> Result<u16, E1000Error> {
+    mdic_write(mmio, addr, PHY_MMDAC, dev)?;
+    mdic_write(mmio, addr, PHY_MMDAAD, reg)?;
+    mdic_write(mmio, addr, PHY_MMDAC, dev | MMDAC_FUN_DATA)?;
+    let result = mdic_read(mmio, addr, PHY_MMDAAD);
+    let cleanup = mdic_write(mmio, addr, PHY_MMDAC, 0);
     cleanup?;
     result
 }
@@ -2161,13 +2177,13 @@ fn mmd_read(mmio: &MmioRegion, dev: u16, reg: u16) -> Result<u16, E1000Error> {
 /// it calls this directly), and `E1000::autoneg_setup` takes it
 /// for the sequence. Must NOT be called with no SWFLAG held on a
 /// PCH part with an active ME.
-fn autoneg_setup_mmio(mmio: &MmioRegion) -> Result<(), E1000Error> {
-    let anar = mdic_read(mmio, PHY_ANAR)?;
-    mdic_write(mmio, PHY_ANAR, aneg_anar_next(anar))?;
-    let gbcr = mdic_read(mmio, PHY_GBCR)?;
-    mdic_write(mmio, PHY_GBCR, aneg_gbcr_next(gbcr))?;
-    let bmcr = mdic_read(mmio, PHY_BMCR)?;
-    mdic_write(mmio, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
+fn autoneg_setup_mmio(mmio: &MmioRegion, addr: u32) -> Result<(), E1000Error> {
+    let anar = mdic_read(mmio, addr, PHY_ANAR)?;
+    mdic_write(mmio, addr, PHY_ANAR, aneg_anar_next(anar))?;
+    let gbcr = mdic_read(mmio, addr, PHY_GBCR)?;
+    mdic_write(mmio, addr, PHY_GBCR, aneg_gbcr_next(gbcr))?;
+    let bmcr = mdic_read(mmio, addr, PHY_BMCR)?;
+    mdic_write(mmio, addr, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
     Ok(())
 }
 
@@ -2195,6 +2211,26 @@ fn disable_eee_pchlan(mmio: &MmioRegion) {
         let eeer = mmio.read32(REG_EEER);
         mmio.write32(REG_EEER, eeer & !EEER_LPI_MASK);
     }
+}
+
+/// What a system sleep needs to know, from probe and from ethtool.
+#[derive(Copy, Clone, Debug, Default)]
+struct WakeState {
+    /// The `WUFC_*` filters to arm (`adapter->wol`).
+    wufc: u32,
+    /// The filters that the EEPROM of a classic 8254x asks for
+    /// (`adapter->eeprom_wol`).
+    eeprom_wol: u32,
+    /// The PHY wakes the MAC (`FLAG2_HAS_PHY_WAKEUP`).
+    phy_wakeup: bool,
+    /// PHY identifier with its revision, 0 when it did not answer.
+    phy_id: u32,
+    /// K1 stays off in this machine (`FLAG2_DISABLE_K1`).
+    k1_off: bool,
+    /// Low power idle was on when the sleep began.
+    eee: bool,
+    /// The PCI function, or `None` for a register model.
+    function: Option<crate::wake::WakeFunction>,
 }
 
 /// Live e1000 controller. Holds the MMIO mapping and descriptor/buffer rings.
@@ -2317,6 +2353,10 @@ impl PtpState {
 
 pub struct E1000 {
     mmio: MmioRegion,
+    /// The flash registers of an I217 or I218 (BAR 1), which hold its NVM.
+    flash: Option<MmioRegion>,
+    /// Wake-on-LAN and what the sleep has to know of the PHY.
+    wake: IrqSafeSpinLock<WakeState>,
     /// TX descriptor-ring DMA buffer.
     tx_ring: DmaBuffer,
     /// Persistent TX frame buffers, one per descriptor slot
@@ -2606,7 +2646,7 @@ impl E1000 {
         //    SWFLAG is already held (step 0) on PCH parts, so the
         //    raw mmio sequence is correct here; the `E1000`
         //    method must NOT be used (it would release early).
-        let _ = autoneg_setup_mmio(&mmio);
+        let _ = autoneg_setup_mmio(&mmio, phy_addr(device.id.device));
 
         // 2. Read MAC from RAL/RAH.
         // SAFETY: `mmio` was mapped from BAR0; `REG_RAL0` is a valid 32-bit
@@ -2874,8 +2914,17 @@ impl E1000 {
         // pool as backpressure instead of allocating in its send path.
         let _ = tx_zc_pool.prefill(TX_RING_LEN);
 
+        // From the Sunrise Point on, the flash registers are in BAR 0.
+        let flash = match sleep::Part::of(device.id.device) {
+            // SAFETY: caller owns the device.
+            Some(sleep::Part::Pch(sleep::Pch::Lpt)) => unsafe { map_bar(device, 1) }.ok(),
+            _ => None,
+        };
+
         let e1000 = Self {
             mmio,
+            flash,
+            wake: IrqSafeSpinLock::new(WakeState::default()),
             tx_ring,
             tx_pool,
             tx_zc_pool,
@@ -3883,16 +3932,10 @@ impl E1000 {
     // NARF deltas, all documented here rather than silently
     // differing: (1) no PCI power-state transition — the bus layer
     // owns PCI config, this driver never power-gates the function;
-    // (2) no full reset/reinit on resume — the rings persist across
-    // suspend (only the EN bits gate DMA), so in-flight descriptor
-    // state survives and resume is a control-word restore, not a
-    // bring-up replay; (3) no PHY power-down on suspend and no PHY
-    // power-up on resume — deliberate: the PHY is never powered
-    // down, so its autoneg advertisement persists across suspend
-    // and resume re-links without an AN restart;
-    // (4) no WoL arming on suspend — WoL (audit gap 6) needs this
-    // contract first and lands as its own item, so suspend is
-    // always unarmed (no WUC/WUFC programming exists to clear).
+    // (2) no PHY power-down on suspend, so its autoneg advertisement
+    // persists. The 82574L and the PCH parts follow Linux in this: see
+    // `sleep`.
+    // The function sleeps in D3, so resume is a full reset and rebuild.
     //
     // Flag ordering matters: suspend sets `suspended` BEFORE the
     // MMIO writes so a concurrent datapath entry fails at the gate
@@ -3987,21 +4030,39 @@ impl E1000 {
         // finds the runtime receive mode in RCTL.
         // SAFETY: identity-mapped MMIO; RCTL is a valid 32-bit register.
         let live = unsafe { self.mmio.read32(REG_RCTL) };
-        pm::suspend_plan(&mut pm::MmioBank::new(&self.mmio), self.rctl_config(live));
+        let rctl = self.rctl_config(live);
+        pm::suspend_plan(&mut pm::MmioBank::new(&self.mmio), rctl);
+        if let Some(nic) = self.sleep_nic() {
+            let wake = {
+                let mut wake = self.wake.lock();
+                wake.eee = self.eee_enabled();
+                *wake
+            };
+            // `device_may_wakeup`: sysfs can switch it off behind ethtool.
+            let may_wake = wake.function.is_none_or(|function| function.may_wake());
+            let wufc = if may_wake { wake.wufc } else { 0 };
+            nic.suspend(wufc, wake.phy_wakeup, rctl, wake.eee);
+        } else {
+            let wake = *self.wake.lock();
+            self.classic().suspend(wake.wufc, rctl);
+            // The last word is ethtool's here, not that of sysfs.
+            if let Some(function) = wake.function {
+                function.set(wake.wufc != 0);
+            }
+        }
         self.lsc_pending.store(false, Ordering::Release);
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
     }
 
-    /// Resume a suspended device: restore the configured RCTL and
-    /// the bring-up TCTL words, re-arm the interrupt mask (only
-    /// when a vector is bound — polled devices keep the all-masked
-    /// state bring-up left them in), and republish link from live
-    /// STATUS.
+    /// Resume a suspended device (Linux `e1000_resume` and
+    /// `e1000e_pm_resume`): the function comes out of D3 and may have
+    /// lost every register, so reset the MAC and program all of it
+    /// again as a TX recovery does. The link is republished from live
+    /// STATUS, and once more when it is back.
     /// Resuming a running device is a no-op success; resuming a
-    /// detached device fails. The rings were never torn down, so no
-    /// descriptor re-priming is needed: RDT/RDH/TDT/TDH still point
-    /// where suspend left them and DMA continues from there.
+    /// detached device fails. A MAC that does not come out of its reset
+    /// stays suspended.
     pub fn resume(&self) -> Result<(), E1000Error> {
         if self.detached.load(Ordering::Acquire) {
             return Err(E1000Error::Other("e1000 device detached"));
@@ -4009,31 +4070,139 @@ impl E1000 {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
-        // The register program lives in `pm::resume_plan` so
-        // fixtures drive the exact conversation against a fake
-        // bank (issue #793). TCTL is the bring-up word (step 6);
-        // RCTL is the configured receive word plus EN — BSIZE/LPE
-        // from the programmed MTU (issue #802), VFE from the VLAN
-        // filter, and UPE/MPE as suspend saved them in RCTL, never
-        // forced on (`set_rx_mode` opts in).
-        // SAFETY: identity-mapped MMIO; RCTL is a valid 32-bit register.
-        let live = unsafe { self.mmio.read32(REG_RCTL) };
-        pm::resume_plan(
-            &mut pm::MmioBank::new(&self.mmio),
-            RCTL_EN | self.rctl_config(live),
-            self.irq_vector.is_some(),
-        );
+        let nic = self.sleep_nic();
+        let wake = *self.wake.lock();
+        if let Some(nic) = &nic {
+            nic.resume(wake.phy_wakeup);
+        }
+        self.recover_inner(nic.as_ref().filter(|_| self.pch_part))?;
+        if self.pch_part {
+            // The PHY came out of its reset with its own advertisement.
+            let _ = self.set_eee(wake.eee);
+            let _ = self.autoneg_setup();
+            let _ = self.set_pause(self.pause());
+        }
+        if nic.is_none() {
+            self.classic().resume();
+        }
         self.suspended.store(false, Ordering::Release);
-        let status = self.read_status();
-        crate::publish::publish_link(self.ifname(), link_sample_from_status(status));
+        Ok(())
+    }
+
+    /// The parts whose sleep `sleep` knows.
+    fn sleep_nic(&self) -> Option<sleep::Nic<sleep::Bars<'_>>> {
+        let bars = sleep::Bars {
+            mmio: &self.mmio,
+            flash: self.flash.as_ref(),
+        };
+        let wake = *self.wake.lock();
+        Some(sleep::Nic::new(bars, self.did, wake.phy_id)?.without_k1(wake.k1_off))
+    }
+
+    /// The registers of a classic 8254x, as `wol` drives them.
+    fn classic(&self) -> wol::Classic<sleep::Bars<'_>> {
+        wol::Classic {
+            regs: sleep::Bars {
+                mmio: &self.mmio,
+                flash: None,
+            },
+            did: self.did,
+        }
+    }
+
+    /// Whether the driver lets the link go to low power idle.
+    fn eee_enabled(&self) -> bool {
+        // SAFETY: identity-mapped MMIO; EEER is a register of every PCH part.
+        self.pch_part && unsafe { self.mmio.read32(REG_EEER) } & EEER_LPI_MASK != 0
+    }
+
+    /// The Wake-on-LAN half of `e1000_probe`: the magic packet wakes when the
+    /// NVM says so. And K1 as the machine needs it, which every later reset
+    /// asks for.
+    fn init_wake(&self, function: crate::wake::WakeFunction) {
+        let mut system = [narf_firmware_smbios::SmbiosSystem::ZERO];
+        let k1_off = narf_firmware_smbios::copy_system(&mut system) > 0
+            && sleep::k1_stays_off(self.did, &system[0]);
+        self.wake.lock().k1_off = k1_off;
+        let Some(nic) = self.sleep_nic() else {
+            let eeprom_wol = self.classic().eeprom_wol();
+            *self.wake.lock() = WakeState {
+                wufc: eeprom_wol,
+                eeprom_wol,
+                function: Some(function),
+                ..WakeState::default()
+            };
+            function.set(eeprom_wol != 0);
+            return;
+        };
+        nic.init_k1();
+        let (magic, phy_wakeup) = nic.wake_config();
+        let wufc = if magic { sleep::WUFC_MAG } else { 0 };
+        *self.wake.lock() = WakeState {
+            wufc,
+            eeprom_wol: 0,
+            phy_wakeup,
+            phy_id: nic.read_phy_id(),
+            k1_off,
+            eee: false,
+            function: Some(function),
+        };
+        if wufc != 0 || nic.manageability() {
+            function.set(true);
+        }
+    }
+
+    /// Whether the function can wake the machine (`device_can_wakeup`).
+    fn can_wake(&self) -> bool {
+        let function = self.wake.lock().function;
+        function.is_none_or(|function| function.can_wake())
+    }
+
+    /// Linux `e1000_get_wol` of e1000e and of e1000: the supported and the
+    /// armed `WAKE_*` options. Only an e1000e wakes on a link change.
+    pub fn wol(&self) -> (u32, u32) {
+        let wake = *self.wake.lock();
+        let can_wake = self.can_wake();
+        if sleep::Part::of(self.did).is_none() {
+            self.classic().wol(wake.eeprom_wol, can_wake, wake.wufc)
+        } else if can_wake {
+            let supported = wol::WAKE_FRAMES | crate::wake::WAKE_PHY;
+            (supported, wol::options(wake.wufc))
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Linux `e1000_set_wol` of e1000e and of e1000: the next system sleep
+    /// arms these.
+    pub fn set_wol(&self, wolopts: u32) -> Result<(), i32> {
+        const EOPNOTSUPP: i32 = 95;
+        let (supported, _) = self.wol();
+        if supported == 0 || !self.can_wake() {
+            // A classic 8254x that cannot wake takes the wish not to.
+            let refused = wolopts != 0 || sleep::Part::of(self.did).is_some();
+            return if refused { Err(EOPNOTSUPP) } else { Ok(()) };
+        }
+        if wolopts & !supported != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let wufc = wol::filters(wolopts);
+        let function = {
+            let mut wake = self.wake.lock();
+            wake.wufc = wufc;
+            wake.function
+        };
+        if let Some(function) = function {
+            function.set(wufc != 0);
+        }
         Ok(())
     }
 
     /// Device half of detach: set the datapath gate and drop the
     /// ISR's MMIO base first (so no new datapath work or late
     /// interrupt can race the teardown), then mask interrupts and
-    /// stop the TX/RX units. There is no WoL arming to clear: this
-    /// driver never programs WUC/WUFC. The registry half lives in
+    /// stop the TX/RX units. There is no WoL arming to clear: only a
+    /// suspend programs WUC/WUFC. The registry half lives in
     /// [`e1000_detach`].
     fn detach_device(&self) {
         self.detached.store(true, Ordering::Release);
@@ -4117,7 +4286,7 @@ impl E1000 {
         if self.recovering.swap(true, Ordering::AcqRel) {
             return Err(E1000Error::Other("e1000 TX recovery already in progress"));
         }
-        let result = self.recover_inner();
+        let result = self.recover_inner(None);
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
             self.tx_resets.fetch_add(1, Ordering::Relaxed);
@@ -4125,7 +4294,9 @@ impl E1000 {
         result
     }
 
-    fn recover_inner(&self) -> Result<(), E1000Error> {
+    /// `slept` is the PCH part that comes back from a system sleep: its PHY
+    /// is reset together with the MAC.
+    fn recover_inner(&self, slept: Option<&sleep::Nic<sleep::Bars<'_>>>) -> Result<(), E1000Error> {
         // CTRL.RST clears CTRL.VME (and VET); keep whether VLAN
         // tag strip/insert was on so it is restored with VET below.
         // SAFETY: identity-mapped MMIO.
@@ -4146,17 +4317,24 @@ impl E1000 {
         // 2. Master reset (CTRL.RST = 1; cleared by hardware after
         // reset). 8254x SDM §13.3.1: RST self-clears within ~10 ms;
         // 100 ms is the wedge threshold (same bound as bring-up).
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio.write32(REG_CTRL, CTRL_RST);
-        }
-        let cleared = narf_scheduler::responsive_spin_until(
+        let cleared = if let Some(nic) = slept {
+            nic.reset()
+        } else {
             // SAFETY: identity-mapped MMIO.
-            || unsafe { self.mmio.read32(REG_CTRL) } & CTRL_RST == 0,
-            narf_time::Deadline::after_ms(100),
-        );
+            unsafe {
+                self.mmio.write32(REG_CTRL, CTRL_RST);
+            }
+            narf_scheduler::responsive_spin_until(
+                // SAFETY: identity-mapped MMIO.
+                || unsafe { self.mmio.read32(REG_CTRL) } & CTRL_RST == 0,
+                narf_time::Deadline::after_ms(100),
+            )
+        };
         if !cleared {
             return Err(E1000Error::Other("e1000 reset did not self-clear"));
+        }
+        if let Some(nic) = self.sleep_nic().filter(|_| slept.is_none()) {
+            nic.init_k1();
         }
         // Zero the TX ring: a descriptor the reset abandoned keeps
         // whatever DD state it had, and a later frame's DD bit on
@@ -4298,10 +4476,9 @@ impl E1000 {
     }
 }
 
-// ── Suspend/resume register plans (issue #793) ───────────────────────
+// ── Suspend register plan (issue #793) ───────────────────────────────
 //
-// The register conversation `E1000::suspend` / `E1000::resume` run,
-// factored over a minimal bank so fixtures drive the exact program
+// The register conversation `E1000::suspend` runs, factored over a minimal bank so fixtures drive the exact program
 // against a fake bank (end-to-end register writes, no silicon) while
 // the live path runs it against BAR0 via [`MmioBank`]. Same shape as
 // ixgbe's `pm` + `queues::RegBank`. No new constants: every word is
@@ -4309,17 +4486,13 @@ impl E1000 {
 // drift from the live sequence it factors out of.
 //
 // Deliberate deltas (unchanged from the methods above): no PCI
-// power-state transition — the bus layer owns PCI config, this
-// driver never power-gates the function; no full reset/reinit on
-// resume — the rings persist across suspend (only the EN bits gate
-// DMA); no PHY power-down — the PHY is never powered down, so its
-// autoneg advertisement persists and resume re-links without an AN
-// restart; no WoL arming — WoL (audit gap 6) lands as its own item.
+// power-state transition — the bus layer owns PCI config and puts the
+// function into D3 (`narf_power::pci_bus_pm`), so resume is a full
+// reset and rebuild. The PHY and Wake-on-LAN of the 82574L and of the
+// PCH parts follow in `sleep`, the Wake-on-LAN of a classic 8254x in
+// `wol`. A classic 8254x keeps its PHY up.
 mod pm {
-    use super::{
-        MmioRegion, IMS_DEFAULT, REG_ICR, REG_IMC, REG_IMS, REG_RCTL, REG_STATUS, REG_TCTL,
-        TCTL_COLD_63, TCTL_CT_15, TCTL_EN, TCTL_PSP, TCTL_RTLC,
-    };
+    use super::{MmioRegion, REG_ICR, REG_IMC, REG_RCTL, REG_TCTL};
     use crate::e1000::E1000;
 
     /// Minimal 32-bit register-bank abstraction so the register
@@ -4368,26 +4541,6 @@ mod pm {
         let _ = bank.read32(REG_ICR);
         bank.write32(REG_TCTL, E1000::TCTL_SUSPEND_OFF);
         bank.write32(REG_RCTL, rctl);
-    }
-
-    /// Resume register program: restore the RCTL word and the
-    /// bring-up TCTL word, re-arm the interrupt mask only when a
-    /// vector is bound (polled devices keep the all-masked state
-    /// bring-up left them in), then sample live STATUS so the caller
-    /// can republish link from hardware rather than from a stale
-    /// snapshot. The caller passes the configured RCTL word with EN
-    /// set (`E1000::rctl_config`: the programmed MTU's BSIZE/LPE,
-    /// issue #802, VFE, and the UPE/MPE suspend saved).
-    pub fn resume_plan(bank: &mut impl RegBank, rctl: u32, irq_bound: bool) -> u32 {
-        bank.write32(REG_RCTL, rctl);
-        bank.write32(
-            REG_TCTL,
-            TCTL_EN | TCTL_PSP | TCTL_CT_15 | TCTL_COLD_63 | TCTL_RTLC,
-        );
-        if irq_bound {
-            bank.write32(REG_IMS, IMS_DEFAULT);
-        }
-        bank.read32(REG_STATUS)
     }
 }
 
@@ -4472,6 +4625,18 @@ impl narf_net::iface::DeviceControl for E1000MtuControl {
 }
 
 impl narf_net::nic::NicControl for E1000MtuControl {
+    fn wol(&self) -> narf_net::nic::Result<narf_net::nic::WolInfo> {
+        let (supported, wolopts) = self.controller.wol();
+        Ok(narf_net::nic::WolInfo {
+            supported,
+            wolopts,
+            sopass: [0; 6],
+        })
+    }
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> narf_net::nic::Result<()> {
+        self.controller.set_wol(wol.wolopts)
+    }
+
     /// Linux `e1000e_get_pauseparam`: the configured policy.
     fn pause_status(&self) -> narf_net::nic::Result<narf_net::nic::Pause> {
         let p = self.controller.pause();
@@ -4613,6 +4778,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Ok(t) => t,
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
+    dev_inner.init_wake(crate::wake::WakeFunction::new(cap, device));
     *dev_inner.rx_ipc_prod.lock() = Some(rx_prod);
     let dev = TcbArc::new(dev_inner);
     // Retain before any ring DMA address reaches the device; the
@@ -4821,6 +4987,7 @@ async fn e1000_rx_pump(
     // net; devices without a wired vector retain the 1-ms polling fallback.
     const IRQ_FALLBACK_MS: u64 = 10;
     let poll_fallback_cycles = narf_time::ns_to_cycles(1_000_000);
+    let mut polled_link = None;
     loop {
         // Link Status Change drain (issue #791): the ISR flagged a
         // transition; re-sample STATUS in task context and republish.
@@ -4858,9 +5025,23 @@ async fn e1000_rx_pump(
         // Empty ring is the NAPI-complete point for software GRO. This is a
         // no-op when this CPU holds no GRO flows.
         narf_net::tcp_stack::gro_flush();
-        let missed = device.read_mpc();
-        if missed > 0 {
-            narf_net::iface::note_rx_overrun(device.ifname(), missed as u64);
+        // The registers do not answer in D3.
+        let awake = E1000::datapath_allowed(
+            device.detached.load(Ordering::Acquire),
+            device.suspended.load(Ordering::Acquire),
+        );
+        if awake {
+            let missed = device.read_mpc();
+            if missed > 0 {
+                narf_net::iface::note_rx_overrun(device.ifname(), missed as u64);
+            }
+            // No interrupt tells of a link change, which each reset is.
+            if irq_waiter.is_none() {
+                let up = device.read_status() & STATUS_LU != 0;
+                if polled_link.replace(up) != Some(up) {
+                    device.lsc_pending.store(true, Ordering::Release);
+                }
+            }
         }
         match irq_waiter {
             Some(waiter) => {
@@ -5469,7 +5650,7 @@ impl E1000 {
         } else {
             false
         };
-        let r = mdic_read(&self.mmio, reg);
+        let r = mdic_read(&self.mmio, phy_addr(self.did), reg);
         if self.pch_part {
             release_phy_swflag(&self.mmio, owned);
         }
@@ -5485,7 +5666,7 @@ impl E1000 {
         } else {
             false
         };
-        let r = mdic_write(&self.mmio, reg, data);
+        let r = mdic_write(&self.mmio, phy_addr(self.did), reg, data);
         if self.pch_part {
             release_phy_swflag(&self.mmio, owned);
         }
@@ -5546,8 +5727,9 @@ impl E1000 {
         // SAFETY: STATUS (0x0008) is a 32-bit read-only status register
         // inside the mapped BAR0 window on every PCH part.
         let status = unsafe { self.mmio.read32(REG_STATUS) };
-        let partner = mmd_read(&self.mmio, EEE_MMD_DEV, EEE_MMD_LP_ADV)?;
-        let partner2 = mmd_read(&self.mmio, EEE_MMD_DEV, EEE_MMD_LP_ADV2)?;
+        let addr = phy_addr(self.did);
+        let partner = mmd_read(&self.mmio, addr, EEE_MMD_DEV, EEE_MMD_LP_ADV)?;
+        let partner2 = mmd_read(&self.mmio, addr, EEE_MMD_DEV, EEE_MMD_LP_ADV2)?;
         let advertised = (if ipcnfg & IPCNFG_EEE_100M_AN != 0 {
             EEE_ADV_100M
         } else {
@@ -5610,8 +5792,9 @@ impl E1000 {
             self.mmio.write32(REG_IPCNFG, ipcnfg_next);
             self.mmio.write32(REG_EEER, eeer_next);
         }
-        let bmcr = mdic_read(&self.mmio, PHY_BMCR)?;
-        mdic_write(&self.mmio, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
+        let addr = phy_addr(self.did);
+        let bmcr = mdic_read(&self.mmio, addr, PHY_BMCR)?;
+        mdic_write(&self.mmio, addr, PHY_BMCR, aneg_bmcr_restart(bmcr))?;
         Ok(())
     }
 
@@ -5655,7 +5838,7 @@ impl E1000 {
         } else {
             false
         };
-        let r = autoneg_setup_mmio(&self.mmio);
+        let r = autoneg_setup_mmio(&self.mmio, phy_addr(self.did));
         if self.pch_part {
             release_phy_swflag(&self.mmio, owned);
         }
@@ -6397,17 +6580,25 @@ mod tests {
     );
     fn smoke_mdic_command_words() -> TestResult {
         // Read of PHYSID1 (reg 2): OP_READ | phy 1 | reg 2.
-        if super::mdic_read_cmd(super::PHY_ID1) != 0x0822_0000 {
+        let addr = super::phy_addr(super::E1000_DEV_82540EM);
+        if super::mdic_read_cmd(addr, super::PHY_ID1) != 0x0822_0000 {
             return TestResult::Fail("e1000 MDIC read command word wrong");
         }
         // Write of 0x1140 to reg 0: OP_WRITE | phy 1 | data.
-        if super::mdic_write_cmd(0, 0x1140) != 0x0420_1140 {
+        if super::mdic_write_cmd(addr, 0, 0x1140) != 0x0420_1140 {
             return TestResult::Fail("e1000 MDIC write command word wrong");
         }
         // Register field is 5 bits: reg 0x3F masks to 0x1F.
-        if super::mdic_read_cmd(0x3F) != (super::MDIC_OP_READ | super::MDIC_PHY_ADDR | (0x1F << 16))
-        {
+        if super::mdic_read_cmd(addr, 0x3F) != 0x083F_0000 {
             return TestResult::Fail("e1000 MDIC register field not masked to 5 bits");
+        }
+        // Page 0 of the PHY of a PCH part answers at address 2.
+        let addr = super::phy_addr(super::E1000E_DEV_I219LM);
+        if super::mdic_read_cmd(addr, super::PHY_ID1) != 0x0842_0000
+            || super::mdic_write_cmd(addr, 0, 0x1140) != 0x0440_1140
+            || super::phy_addr(super::E1000E_DEV_82574L) != 1
+        {
+            return TestResult::Fail("e1000 asked the wrong PHY address for page 0");
         }
         // Data extraction masks off READY/ERROR/opcode bits.
         if super::mdic_data(0x5000_1234) != 0x1234 {
@@ -7020,6 +7211,8 @@ mod tests {
             let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
             let device = E1000 {
                 mmio: csr,
+                flash: None,
+                wake: IrqSafeSpinLock::new(super::WakeState::default()),
                 tx_ring,
                 tx_pool,
                 tx_zc_pool,
@@ -7220,8 +7413,8 @@ mod tests {
     kernel_test_in!("drivers/net/e1000", smoke_e1000_phc_clock);
 
     /// In-memory register bank for the PM fixtures: 16 KiB of BAR0
-    /// window, covering every register the suspend/resume plans
-    /// touch (highest is TCTL at 0x400; STATUS at 0x8, ICR at 0xC0,
+    /// window, covering every register the suspend plan
+    /// touches (highest is TCTL at 0x400; STATUS at 0x8, ICR at 0xC0,
     /// IMS/IMC at 0xD0/0xD8, RCTL at 0x100).
     struct FakeBank {
         regs: alloc::vec::Vec<u32>,
@@ -7603,57 +7796,131 @@ mod tests {
     }
     kernel_test_in!("drivers/net/e1000", smoke_e1000_pm_suspend_stops_dma);
 
-    fn smoke_e1000_pm_resume_restores_and_relinks() -> TestResult {
-        let mut bank = FakeBank::new();
-        super::pm::suspend_plan(&mut bank, super::E1000::RCTL_SUSPEND_OFF);
-        // Live link: STATUS reports LU at 1000 Full.
-        bank.write32(
-            super::REG_STATUS,
-            super::STATUS_LU | super::STATUS_SPEED_1000 | super::STATUS_FD,
-        );
-        let rctl = super::RCTL_EN
-            | super::RCTL_BAM
-            | super::RCTL_UPE
-            | super::RCTL_MPE
-            | super::RCTL_SECRC
-            | super::RCTL_BSIZE_2K;
-        let status = super::pm::resume_plan(&mut bank, rctl, true);
-        if bank.value(super::REG_RCTL) & super::RCTL_EN == 0
-            || bank.value(super::REG_TCTL) & super::TCTL_EN == 0
+    /// The registers are at their defaults after D3: `resume` programs the
+    /// address, the rings and the units again, with empty rings.
+    fn smoke_e1000_resume_from_d3() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = fixture.device.as_ref().expect("fixture device");
+        if device.suspend().is_err() {
+            return TestResult::Fail("e1000 fixture suspend failed");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            for reg in [
+                super::REG_RAL0,
+                super::REG_RAH0,
+                super::REG_TDBAL,
+                super::REG_TDLEN,
+                super::REG_RDBAL,
+                super::REG_RDLEN,
+                super::REG_CTRL,
+                super::REG_RCTL,
+                super::REG_TCTL,
+            ] {
+                device.mmio.write32(reg, 0);
+            }
+        }
+        *device.rx_head.lock() = 5;
+        if device.resume().is_err() {
+            return TestResult::Fail("e1000 resume failed after D3");
+        }
+        // SAFETY: as above.
+        let read = |reg| unsafe { device.mmio.read32(reg) };
+        if (read(super::REG_RAL0), read(super::REG_RAH0)) != rar_encode(&device.mac) {
+            return TestResult::Fail("e1000 resume left the station address unprogrammed");
+        }
+        if read(super::REG_TDBAL) != device.tx_ring.dma_addr().raw() as u32
+            || read(super::REG_RDBAL) != device.rx_ring.dma_addr().raw() as u32
+            || read(super::REG_TDLEN) == 0
+            || read(super::REG_RDLEN) == 0
         {
-            return TestResult::Fail("e1000 resume did not re-enable DMA engines");
+            return TestResult::Fail("e1000 resume left the rings unprogrammed");
         }
-        if bank.value(super::REG_IMS) != super::IMS_DEFAULT {
-            return TestResult::Fail("e1000 resume did not re-arm the interrupt mask");
-        }
-        if status & super::STATUS_LU == 0 {
-            return TestResult::Fail("e1000 resume did not sample live STATUS");
-        }
-        let sample = super::link_sample_from_status(status);
-        if !sample.carrier || sample.speed_mbps != Some(1000) {
-            return TestResult::Fail("e1000 resume link sample lost carrier/speed");
-        }
-        // Polled device: no vector bound, mask stays as bring-up left it.
-        let mut polled = FakeBank::new();
-        super::pm::suspend_plan(&mut polled, super::E1000::RCTL_SUSPEND_OFF);
-        let _ = super::pm::resume_plan(&mut polled, rctl, false);
-        if polled.value(super::REG_IMS) != 0 {
-            return TestResult::Fail("e1000 resume armed IMS on a polled device");
-        }
-        // Suspend → resume → suspend is stable: a second cycle
-        // programs the same words (idempotent fan-out).
-        super::pm::suspend_plan(&mut bank, super::E1000::RCTL_SUSPEND_OFF);
-        if bank.value(super::REG_RCTL) != super::E1000::RCTL_SUSPEND_OFF
-            || bank.value(super::REG_TCTL) != super::E1000::TCTL_SUSPEND_OFF
+        if read(super::REG_RCTL) & super::RCTL_EN == 0
+            || read(super::REG_TCTL) & super::TCTL_EN == 0
+            || read(super::REG_CTRL) & super::CTRL_SLU == 0
         {
-            return TestResult::Fail("e1000 second suspend drifted from the first");
+            return TestResult::Fail("e1000 resume did not restart the MAC");
+        }
+        if *device.rx_head.lock() != 0 {
+            return TestResult::Fail("e1000 resume kept the old RX position");
         }
         TestResult::Pass
     }
-    kernel_test_in!(
-        "drivers/net/e1000",
-        smoke_e1000_pm_resume_restores_and_relinks
-    );
+    kernel_test_in!("drivers/net/e1000", smoke_e1000_resume_from_d3);
+
+    /// `e1000_get_wol`, `e1000_set_wol`, `__e1000_shutdown` and
+    /// `e1000_resume` of a classic 8254x.
+    fn smoke_e1000_classic_wol() -> TestResult {
+        use super::sleep::{REG_WUC, REG_WUFC, REG_WUS, WUC_PME_EN, WUFC_MAG, WUFC_MC};
+        use crate::wake::{WAKE_MAGIC, WAKE_MCAST, WAKE_PHY};
+        let mut fixture = TxTimeoutFixture::new();
+        let device = fixture.device.as_mut().expect("fixture device");
+        if device.wol().0 & (WAKE_MAGIC | WAKE_PHY) != WAKE_MAGIC
+            || device.set_wol(WAKE_PHY) != Err(95)
+            || device.set_wol(WAKE_MAGIC | WAKE_MCAST).is_err()
+            || device.wol().1 != WAKE_MAGIC | WAKE_MCAST
+        {
+            return TestResult::Fail("ethtool did not change what the 82540EM arms");
+        }
+        if device.suspend().is_err() {
+            return TestResult::Fail("e1000 fixture suspend failed");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        let read = |device: &E1000, reg| unsafe { device.mmio.read32(reg) };
+        let receiver = super::RCTL_EN | super::RCTL_MPE;
+        // `E1000_CTRL_ADVD3WUC` and `E1000_CTRL_EN_PHY_PWR_MGMT`.
+        let power = 0x0030_0000;
+        if read(device, REG_WUFC) != WUFC_MAG | WUFC_MC
+            || read(device, REG_WUC) != WUC_PME_EN
+            || read(device, super::REG_RCTL) & receiver != receiver
+            || read(device, super::REG_CTRL) & power != power
+        {
+            return TestResult::Fail("the 82540EM sleeps without its wake-up filters");
+        }
+        if device.resume().is_err() || read(device, REG_WUC) != 0 || read(device, REG_WUS) != !0 {
+            return TestResult::Fail("the 82540EM kept its wake-up state after the sleep");
+        }
+        if device.set_wol(0).is_err()
+            || device.suspend().is_err()
+            || read(device, REG_WUFC) != 0
+            || read(device, super::REG_RCTL) & super::RCTL_EN != 0
+            || device.resume().is_err()
+        {
+            return TestResult::Fail("the 82540EM looks for frames that nobody asked for");
+        }
+        // `e1000_wol_exclusion`.
+        device.did = super::E1000_DEV_82545EM;
+        if device.wol() != (0, 0)
+            || device.set_wol(WAKE_MAGIC) != Err(95)
+            || device.set_wol(0).is_err()
+        {
+            return TestResult::Fail("the 82545EM took a Wake-on-LAN option");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/e1000", smoke_e1000_classic_wol);
+
+    /// `e1000_get_wol` and `e1000_set_wol` of e1000e.
+    fn smoke_e1000e_ethtool_wol() -> TestResult {
+        use super::sleep::{WUFC_LNKC, WUFC_MAG};
+        use crate::wake::{WAKE_MAGIC, WAKE_PHY};
+        let mut fixture = TxTimeoutFixture::new();
+        let device = fixture.device.as_mut().expect("fixture device");
+        device.did = super::E1000E_DEV_82574L;
+        if device.wol().0 & (WAKE_MAGIC | WAKE_PHY) != WAKE_MAGIC | WAKE_PHY
+            || device.set_wol(WAKE_MAGIC | WAKE_PHY).is_err()
+            || device.wake.lock().wufc != WUFC_MAG | WUFC_LNKC
+            || device.wol().1 != WAKE_MAGIC | WAKE_PHY
+        {
+            return TestResult::Fail("ethtool did not change what the 82574L arms");
+        }
+        if device.set_wol(1 << 4) != Err(95) || device.wake.lock().wufc != WUFC_MAG | WUFC_LNKC {
+            return TestResult::Fail("an option without a filter changed the armed ones");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/e1000", smoke_e1000e_ethtool_wol);
 
     fn smoke_rctl_bsize_lpe_follows_mtu() -> TestResult {
         // Standard MTU: 2K step (0), LPE clear — the bring-up word.

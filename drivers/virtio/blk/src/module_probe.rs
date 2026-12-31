@@ -41,6 +41,10 @@
 //! interrupts (`VIRTQ_AVAIL_F_NO_INTERRUPT`, INTx disabled, no MSI-X
 //! vector).
 //!
+//! A system sleep resets the device (`virtblk_freeze`), and the resume gives
+//! it the same features and the same ring again, empty (`virtblk_restore`). The
+//! kernel holds the requests of the disk back meanwhile.
+//!
 //! The built-in driver (`narf-drivers-virtio`: `blk_pci` + `blk_mq`) stays
 //! the full one: MSI-X completion, many requests in flight, multi-segment
 //! chains, sysfs.
@@ -92,6 +96,10 @@ const EINVAL: i32 = -22;
 const ENOSPC: i32 = -28;
 const ETIMEDOUT: i32 = -110;
 
+// `narf_register_device_pm` events.
+const PM_SUSPEND: u32 = 1;
+const PM_RESUME: u32 = 2;
+
 const PCI_CMD_MEM_SPACE: u16 = 1 << 1;
 const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
 const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
@@ -123,6 +131,7 @@ unsafe extern "C" {
     fn narf_dma_wait8(dev: u64, dma: u64, off: u64, mask: u8, expected: u8, timeout_ns: u64)
         -> i32;
     fn narf_dma_retain_on_teardown(dev: u64, retain: u32) -> i32;
+    fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32;
     fn narf_blk_register(
         dev: u64,
         name: *const u8,
@@ -163,6 +172,8 @@ struct Controller {
     ring: AtomicU64,
     data: AtomicU64,
     queue_size: AtomicU32,
+    /// The features that the device has.
+    features: AtomicU64,
     /// Next `avail.idx` to publish / next `used.idx` to expect, minus one.
     avail_idx: AtomicU32,
     used_idx: AtomicU32,
@@ -178,6 +189,8 @@ struct Controller {
     /// The device reached DRIVER_OK and holds this driver's ring addresses:
     /// exit must reset it before its DMA buffers may go.
     live: AtomicBool,
+    /// A system sleep has reset the device.
+    asleep: AtomicBool,
 }
 
 impl Controller {
@@ -191,6 +204,7 @@ impl Controller {
             ring: AtomicU64::new(0),
             data: AtomicU64::new(0),
             queue_size: AtomicU32::new(0),
+            features: AtomicU64::new(0),
             avail_idx: AtomicU32::new(0),
             used_idx: AtomicU32::new(0),
             lba_shift: AtomicU32::new(0),
@@ -200,6 +214,7 @@ impl Controller {
             busy: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             live: AtomicBool::new(false),
+            asleep: AtomicBool::new(false),
         }
     }
 
@@ -483,20 +498,9 @@ fn sample_config(m: &Mapped, features: u64) -> Result<ConfigSample, i32> {
     })
 }
 
-/// Everything after the reset, up to (not including) DRIVER_OK. Returns the
-/// disk geometry.
-fn set_up(ctrl: &Controller, dev: u64, m: &Mapped) -> Result<Geometry, i32> {
-    let common = m.common;
-    common.add_status(VIRTIO_STATUS_ACKNOWLEDGE)?;
-    common.add_status(VIRTIO_STATUS_DRIVER)?;
-
-    // Features (VirtIO 1.2 §3.1.1 steps 4-6).
-    common.w32(CC_DEVICE_FEATURE_SELECT, 0)?;
-    let low = common.r32(CC_DEVICE_FEATURE)?;
-    common.w32(CC_DEVICE_FEATURE_SELECT, 1)?;
-    let high = common.r32(CC_DEVICE_FEATURE)?;
-    let offered = u64::from(low) | u64::from(high) << 32;
-    let features = codec::negotiate(offered, m.device_len).ok_or(ENODEV)?;
+/// Tell the device the features, a subset of what it offers, and see that it
+/// takes them.
+fn set_features(common: Window, features: u64) -> Result<(), i32> {
     common.w32(CC_DRIVER_FEATURE_SELECT, 0)?;
     common.w32(CC_DRIVER_FEATURE, features as u32)?;
     common.w32(CC_DRIVER_FEATURE_SELECT, 1)?;
@@ -505,19 +509,18 @@ fn set_up(ctrl: &Controller, dev: u64, m: &Mapped) -> Result<Geometry, i32> {
     if u32::from(common.r8(CC_DEVICE_STATUS)?) & VIRTIO_STATUS_FEATURES_OK == 0 {
         return Err(ENODEV);
     }
+    Ok(())
+}
 
-    // Queue 0 (Linux `setup_vq`): it must exist and not be live yet.
-    if common.r16(CC_NUM_QUEUES)? == 0 {
-        return Err(ENODEV);
-    }
-    common.w16(CC_QUEUE_SELECT, QUEUE)?;
-    let queue_size = codec::queue_size(common.r16(CC_QUEUE_SIZE)?).ok_or(ENODEV)?;
-    if common.r16(CC_QUEUE_ENABLE)? != 0 {
-        return Err(ENODEV);
-    }
-
-    let ring = dma_alloc(dev, RING_BYTES)?;
-    let data = dma_alloc(dev, DATA_LEN)?;
+/// Lay out the ring page, empty, and give it to the selected queue, which is
+/// still to be enabled.
+fn set_up_queue(
+    dev: u64,
+    common: Window,
+    ring: u64,
+    data: u64,
+    queue_size: u16,
+) -> Result<(), i32> {
     dma_zero(dev, ring, RING_BYTES)?;
     let desc_addr = dma_addr(dev, ring, RING_DESC)?;
     let avail_addr = dma_addr(dev, ring, RING_AVAIL)?;
@@ -528,8 +531,6 @@ fn set_up(ctrl: &Controller, dev: u64, m: &Mapped) -> Result<Geometry, i32> {
         return Err(EINVAL);
     }
     let data_addr = dma_addr(dev, data, 0)?;
-    let data_len =
-        codec::contiguous_len(DATA_PAGES, PAGE, |page| dma_addr(dev, data, page * PAGE))?;
 
     // No used-buffer interrupts: completions are polled.
     dma_write_u16(dev, ring, AVAIL_FLAGS, VIRTQ_AVAIL_F_NO_INTERRUPT)?;
@@ -566,7 +567,40 @@ fn set_up(ctrl: &Controller, dev: u64, m: &Mapped) -> Result<Geometry, i32> {
     common.w64(CC_QUEUE_DRIVER, avail_addr)?;
     common.w64(CC_QUEUE_DEVICE, used_addr)?;
     common.w16(CC_QUEUE_MSIX_VECTOR, VIRTIO_MSI_NO_VECTOR)?;
-    common.w16(CC_MSIX_CONFIG, VIRTIO_MSI_NO_VECTOR)?;
+    common.w16(CC_MSIX_CONFIG, VIRTIO_MSI_NO_VECTOR)
+}
+
+/// Everything after the reset, up to (not including) DRIVER_OK. Returns the
+/// disk geometry.
+fn set_up(ctrl: &Controller, dev: u64, m: &Mapped) -> Result<Geometry, i32> {
+    let common = m.common;
+    common.add_status(VIRTIO_STATUS_ACKNOWLEDGE)?;
+    common.add_status(VIRTIO_STATUS_DRIVER)?;
+
+    // Features (VirtIO 1.2 §3.1.1 steps 4-6).
+    common.w32(CC_DEVICE_FEATURE_SELECT, 0)?;
+    let low = common.r32(CC_DEVICE_FEATURE)?;
+    common.w32(CC_DEVICE_FEATURE_SELECT, 1)?;
+    let high = common.r32(CC_DEVICE_FEATURE)?;
+    let offered = u64::from(low) | u64::from(high) << 32;
+    let features = codec::negotiate(offered, m.device_len).ok_or(ENODEV)?;
+    set_features(common, features)?;
+
+    // Queue 0 (Linux `setup_vq`): it must exist and not be live yet.
+    if common.r16(CC_NUM_QUEUES)? == 0 {
+        return Err(ENODEV);
+    }
+    common.w16(CC_QUEUE_SELECT, QUEUE)?;
+    let queue_size = codec::queue_size(common.r16(CC_QUEUE_SIZE)?).ok_or(ENODEV)?;
+    if common.r16(CC_QUEUE_ENABLE)? != 0 {
+        return Err(ENODEV);
+    }
+
+    let ring = dma_alloc(dev, RING_BYTES)?;
+    let data = dma_alloc(dev, DATA_LEN)?;
+    let data_len =
+        codec::contiguous_len(DATA_PAGES, PAGE, |page| dma_addr(dev, data, page * PAGE))?;
+    set_up_queue(dev, common, ring, data, queue_size)?;
     let notify_off = codec::notify_offset(
         &m.notify,
         common.r16(CC_QUEUE_NOTIFY_OFF)?,
@@ -586,6 +620,7 @@ fn set_up(ctrl: &Controller, dev: u64, m: &Mapped) -> Result<Geometry, i32> {
     ctrl.data.store(data, Ordering::Relaxed);
     ctrl.queue_size
         .store(u32::from(queue_size), Ordering::Relaxed);
+    ctrl.features.store(features, Ordering::Relaxed);
     ctrl.avail_idx.store(0, Ordering::Relaxed);
     ctrl.used_idx.store(0, Ordering::Relaxed);
     ctrl.lba_shift.store(geometry.lba_shift, Ordering::Relaxed);
@@ -653,6 +688,74 @@ fn quiesce(ctrl: &Controller) {
     ctrl.ready.store(false, Ordering::Release);
     if reset_and_unpin(ctrl.dev.load(Ordering::Acquire), ctrl.common()) {
         ctrl.live.store(false, Ordering::Release);
+    }
+}
+
+/// `virtblk_restore`: the device was reset, and gets the features and the ring
+/// that it had, up to DRIVER_OK.
+fn restart(ctrl: &Controller) -> Result<(), i32> {
+    let dev = ctrl.dev.load(Ordering::Relaxed);
+    let common = ctrl.common();
+    // SAFETY: this device's live context.
+    rc(unsafe {
+        narf_pci_enable(
+            dev,
+            PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER | PCI_CMD_INTX_DISABLE,
+        )
+    })?;
+    // From here on the device may hold the ring addresses.
+    // SAFETY: as above.
+    rc(unsafe { narf_dma_retain_on_teardown(dev, 1) })?;
+    ctrl.live.store(true, Ordering::Release);
+    reset(common)?;
+    common.add_status(VIRTIO_STATUS_ACKNOWLEDGE)?;
+    common.add_status(VIRTIO_STATUS_DRIVER)?;
+    set_features(common, ctrl.features.load(Ordering::Relaxed))?;
+    common.w16(CC_QUEUE_SELECT, QUEUE)?;
+    set_up_queue(
+        dev,
+        common,
+        ctrl.ring.load(Ordering::Relaxed),
+        ctrl.data.load(Ordering::Relaxed),
+        ctrl.queue_size.load(Ordering::Relaxed) as u16,
+    )?;
+    common.w16(CC_QUEUE_ENABLE, 1)?;
+    ctrl.avail_idx.store(0, Ordering::Relaxed);
+    ctrl.used_idx.store(0, Ordering::Relaxed);
+    common.add_status(VIRTIO_STATUS_DRIVER_OK)
+}
+
+/// System sleep of slot `cookie`. A disk that has stopped stays stopped. Linux
+/// leaves the device alone at a shutdown, too.
+extern "C" fn power(cookie: u64, event: u32, _arg: u32) -> i32 {
+    let Some(ctrl) = CONTROLLERS.get(cookie as usize) else {
+        return EINVAL;
+    };
+    match event {
+        PM_SUSPEND if ctrl.ready.load(Ordering::Acquire) => {
+            quiesce(ctrl);
+            if ctrl.live.load(Ordering::Acquire) {
+                // The device did not answer: it may be in any state.
+                if restart(ctrl).is_err() {
+                    log(b"virtio_blk(.ko): no reset for a sleep, disk stopped\n");
+                    return EIO;
+                }
+                ctrl.ready.store(true, Ordering::Release);
+                return EBUSY;
+            }
+            ctrl.asleep.store(true, Ordering::Release);
+            0
+        }
+        PM_RESUME if ctrl.asleep.swap(false, Ordering::AcqRel) => {
+            if let Err(err) = restart(ctrl) {
+                quiesce(ctrl);
+                log(b"virtio_blk(.ko): no restart after a sleep, disk stopped\n");
+                return err;
+            }
+            ctrl.ready.store(true, Ordering::Release);
+            0
+        }
+        _ => 0,
     }
 }
 
@@ -853,6 +956,11 @@ extern "C" fn probe_c(dev: u64, _reserved: u64) -> i32 {
         quiesce(ctrl);
         log(b"virtio_blk(.ko): disk registration failed\n");
         return err;
+    }
+    // SAFETY: `power` has the callback signature and stays mapped until the
+    // kernel retires this device's context.
+    if unsafe { narf_register_device_pm(dev, power as usize, slot as u64) } != 0 {
+        log(b"virtio_blk(.ko): no part in a system sleep\n");
     }
     log(b"virtio_blk(.ko): polled virtqueue live, registered ");
     log(&name);

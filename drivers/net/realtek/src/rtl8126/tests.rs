@@ -462,6 +462,7 @@ fn smoke_rtl8126_model() -> TestResult {
         mtu: IrqSafeSpinLock::new(1500),
         rx_mode: IrqSafeSpinLock::new(crate::r8169::default_rx_mode(super::VER)),
         wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
+        slowed_from: IrqSafeSpinLock::new(None),
         link_up: false,
         suspended: AtomicBool::new(false),
         irq_vector: None,
@@ -648,6 +649,7 @@ impl TxTimeoutFixture {
             mtu: IrqSafeSpinLock::new(1500),
             rx_mode: IrqSafeSpinLock::new(crate::r8169::default_rx_mode(super::VER)),
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
+            slowed_from: IrqSafeSpinLock::new(None),
             link_up: true,
             suspended: AtomicBool::new(false),
             irq_vector: None,
@@ -934,6 +936,85 @@ fn smoke_rtl8126_tx_own_slot_untouched() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/rtl8126", smoke_rtl8126_tx_own_slot_untouched);
+
+/// `rtl8169_resume`: the chip lost its registers in D3, and has them all again
+/// afterwards, with empty rings.
+fn smoke_rtl8126_resume_from_d3() -> TestResult {
+    use super::{CR_RE, CR_TE, PHYSTAT_LINKSTS, REG_CR, REG_IDR0, REG_PHYSTAT, REG_TNPDS};
+    let fixture = TxTimeoutFixture::new();
+    let device = &fixture.device;
+    if device.suspend().is_err() {
+        return TestResult::Fail("rtl8126 suspend failed");
+    }
+    // SAFETY: fixture-owned fake MMIO of 0x7000 bytes.
+    unsafe {
+        for offset in (0..0x7000u64).step_by(4) {
+            device.mmio.write32(offset, 0);
+        }
+        device.mmio.write8(REG_PHYSTAT, PHYSTAT_LINKSTS);
+    }
+    *device.tx_head.lock() = 3;
+    if device.resume().is_err() {
+        return TestResult::Fail("rtl8126 resume failed");
+    }
+    // SAFETY: as above.
+    let (tx, rx, mac, cr) = unsafe {
+        (
+            device.mmio.read32(REG_TNPDS),
+            device.mmio.read32(super::REG_RDSAR),
+            device.mmio.read32(REG_IDR0),
+            device.mmio.read8(REG_CR),
+        )
+    };
+    if tx != device.tx_ring.dma_addr().raw() as u32 || rx != device.rx_ring.dma_addr().raw() as u32
+    {
+        return TestResult::Fail("rtl8126 resume left the ring bases unprogrammed");
+    }
+    if mac.to_le_bytes() != device.mac[..4] {
+        return TestResult::Fail("rtl8126 resume left the MAC address unprogrammed");
+    }
+    if cr & (CR_TE | CR_RE) != CR_TE | CR_RE || *device.tx_head.lock() != 0 {
+        return TestResult::Fail("rtl8126 resume did not restart the rings");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/rtl8126", smoke_rtl8126_resume_from_d3);
+
+/// `__rtl8169_set_wol` and `rtl_wol_enable_rx`: armed, the chip sleeps with
+/// its receiver open; not armed, with it closed.
+fn smoke_rtl8126_sleeps_with_wol() -> TestResult {
+    use crate::features::{WolOpts, CONFIG5_LANWAKE, REG_CONFIG5};
+    use crate::rtl8168::mac::{ACCEPT_BROADCAST, ACCEPT_MULTICAST, ACCEPT_MY_PHYS, RX_CONFIG};
+    let accept = ACCEPT_BROADCAST | ACCEPT_MULTICAST | ACCEPT_MY_PHYS;
+    for (opts, open) in [(WolOpts::MAGIC, true), (WolOpts::NONE, false)] {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        if device.set_wol_opts(opts).is_err() || device.wol_opts() != opts {
+            return TestResult::Fail("rtl8126 did not take the wake options");
+        }
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe { device.mmio.write32(RX_CONFIG, 0) };
+        if device.suspend().is_err() {
+            return TestResult::Fail("rtl8126 suspend failed");
+        }
+        // SAFETY: as above.
+        let (rx, config5, pmch) = unsafe {
+            (
+                device.mmio.read32(RX_CONFIG),
+                device.mmio.read8(REG_CONFIG5),
+                device.mmio.read8(crate::rtl8168::mac::PMCH),
+            )
+        };
+        if (rx & accept == accept) != open || (config5 & CONFIG5_LANWAKE != 0) != open {
+            return TestResult::Fail("rtl8126 does not sleep as its wake options say");
+        }
+        if pmch & 0x40 == 0 || (open && pmch & 0x80 == 0) {
+            return TestResult::Fail("rtl8126 may stop the PLL that the wake needs");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/rtl8126", smoke_rtl8126_sleeps_with_wol);
 
 /// IPv6 TSO (Linux `rtl8169_tso_csum_v2` -> `tcp_v6_gso_csum_prep`):
 /// the stack builds the frame with payload_len = TCP length and the

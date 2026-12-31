@@ -30,7 +30,8 @@ def make_rootfs(base, omit=()):
         "usr/lib/libgbm.so.1",
         "usr/lib/libEGL.so.1",
         "usr/lib/libGLESv2.so.2",
-        "usr/lib/firmware/arm/mali/arch10.8/mali_csffw.bin",
+        "usr/lib/firmware/arm/mali/arch10.10/mali_csffw.bin",
+        "usr/lib/firmware/arm/mali/arch10.12/mali_csffw.bin",
     ]
     for rel in files:
         if rel in omit:
@@ -81,7 +82,7 @@ def test_rootfs_missing_pieces_fail():
         "usr/lib/dri/kmsro_dri.so": "kmsro",
         "usr/lib/dri/panfrost_dri.so": "panfrost",
         "usr/lib/libgbm.so.1": "GBM",
-        "usr/lib/firmware/arm/mali/arch10.8/mali_csffw.bin": "firmware",
+        "usr/lib/firmware/arm/mali/arch10.12/mali_csffw.bin": "firmware",
     }
     for omit, needle in cases.items():
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,12 +99,55 @@ def test_debian_lib_layout_passes():
             "usr/lib/aarch64-linux-gnu/libgbm.so.1",
             "usr/lib/aarch64-linux-gnu/libEGL.so.1",
             "usr/lib/aarch64-linux-gnu/libGLESv2.so.2",
-            "lib/firmware/arm/mali/arch10.8/mali_csffw.bin",
+            "lib/firmware/arm/mali/arch10.10/mali_csffw.bin",
+            "lib/firmware/arm/mali/arch10.12/mali_csffw.bin",
         ]:
             path = base / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"fixture")
         assert checker.check_rootfs(base) == []
+
+
+def test_arch10_8_only_rootfs_fails():
+    # Regression for #5737: arch10.8 is G610 firmware. A rootfs
+    # carrying only it (the pre-correction manifest) must FAIL,
+    # with or without a claimed GPU arch minor.
+    with tempfile.TemporaryDirectory() as tmp:
+        base = make_rootfs(tmp, omit={
+            "usr/lib/firmware/arm/mali/arch10.10/mali_csffw.bin",
+            "usr/lib/firmware/arm/mali/arch10.12/mali_csffw.bin",
+        })
+        g610 = Path(base) / "usr/lib/firmware/arm/mali/arch10.8/mali_csffw.bin"
+        g610.parent.mkdir(parents=True, exist_ok=True)
+        g610.write_bytes(b"fixture")
+        assert checker.check_rootfs(base) != []
+        assert checker.check_rootfs(base, gpu_arch_minor=10) != []
+        assert checker.check_rootfs(base, gpu_arch_minor=8) != []
+
+
+def test_gpu_arch_minor_selects_exact_candidate():
+    with tempfile.TemporaryDirectory() as tmp:
+        base = make_rootfs(tmp, omit={
+            "usr/lib/firmware/arm/mali/arch10.12/mali_csffw.bin",
+        })
+        # GPU_ID unread: one candidate is not enough.
+        assert checker.check_rootfs(base) != []
+        # GPU_ID read as arch10.10: exact candidate passes.
+        assert checker.check_rootfs(base, gpu_arch_minor=10) == []
+        # Read as 10.12 but that file is absent: fail.
+        assert checker.check_rootfs(base, gpu_arch_minor=12) != []
+        # Unknown minor fails closed, never guessed.
+        assert checker.check_rootfs(base, gpu_arch_minor=9) != []
+
+
+def test_manifest_rejects_arch10_8_path():
+    import copy
+    manifest = copy.deepcopy(MANIFEST)
+    manifest["firmware"]["paths"] = ["arm/mali/arch10.8/mali_csffw.bin"]
+    assert checker.check_manifest(manifest) != []
+    manifest = copy.deepcopy(MANIFEST)
+    manifest["firmware"]["path"] = "arm/mali/arch10.8/mali_csffw.bin"
+    assert checker.check_manifest(manifest) != []
 
 
 def test_cli_verdicts():

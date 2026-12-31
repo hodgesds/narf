@@ -8,12 +8,15 @@
 //! The same bring-up, ring and descriptor sequences as the built-in
 //! driver (`genet.rs`, U-Boot `bcmgenet.c` / Linux `bcmgenet`),
 //! sharing every register constant and pure encoder through
-//! `defs.rs`. What differs is only how the hardware is reached:
+//! `defs.rs` and every register program through `engine.rs`. What differs is only how the hardware is reached:
 //! the node's `reg` window is BAR handle 1 (`narf_mmio_*`), the
 //! rings are `narf_dma_alloc_mapped` buffers below 4 GiB, node
 //! properties come from `narf_dt_property` /
 //! `narf_dt_phandle_property`, and the interface publishes through
 //! the shared wired-NIC module platform.
+//!
+//! The main clock (`enet`) runs while the port does: a system sleep and the exit
+//! of the module turn it off, after the power of an internal PHY.
 //!
 //! Interrupts: the DT datapath KABI has no GIC-SPI binding export
 //! yet, so INTRL2 sources stay masked (exactly the built-in
@@ -28,6 +31,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_driver_macros::barrier::dma_wmb;
 
 use crate::defs::*;
+use crate::engine::{self, RingState};
 use crate::platform::{self, ffi, net::TxMeta, network, BusDevice, DmaBuffer, Lock, MmioRegion};
 
 const NAME: &[u8] = b"genet";
@@ -53,6 +57,82 @@ impl GenetIo for Io {
     fn write32(&self, offset: u64, value: u32) {
         // SAFETY: as `read32`.
         unsafe { self.region.write32(offset, value) }
+    }
+}
+
+// ── The main clock ────────────────────────────────────────────────
+
+unsafe extern "C" {
+    fn narf_clk_prepare_enable(phandle: u32, spec: *const u32, spec_len: usize) -> i32;
+    fn narf_clk_disable_unprepare(phandle: u32, spec: *const u32, spec_len: usize) -> i32;
+}
+
+/// The clock that the node calls `enet`: its provider and the cells that name it
+/// there. The binding has it first. It stops with the drop.
+#[derive(Debug)]
+struct Clock {
+    provider: u32,
+    cells: [u32; Clock::MAX_CELLS],
+    count: usize,
+    runs: AtomicBool,
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        self.disable();
+    }
+}
+
+impl Clock {
+    const MAX_CELLS: usize = 8;
+
+    /// `devm_clk_get_optional`.
+    fn of(device: &BusDevice) -> Result<Option<Self>, i32> {
+        let mut names = [0u8; 64];
+        let named = dt_prop(device, "clock-names", &mut names);
+        let named =
+            named.is_some_and(|len| names[..len].split(|&b| b == 0).next() == Some(b"enet"));
+        if !named {
+            return Ok(None);
+        }
+        let mut clocks = [0u8; 128];
+        let len = dt_prop(device, "clocks", &mut clocks).ok_or(-22)?;
+        let mut size = [0u8; 4];
+        device.dt_phandle_property("clocks", "#clock-cells", &mut size)?;
+        let count = u32::from_be_bytes(size) as usize;
+        let mut list = clocks[..len]
+            .chunks_exact(4)
+            .map(|cell| u32::from_be_bytes([cell[0], cell[1], cell[2], cell[3]]));
+        let provider = list.next().ok_or(-22)?;
+        let mut cells = [0; Self::MAX_CELLS];
+        for cell in cells.get_mut(..count).ok_or(-22)? {
+            *cell = list.next().ok_or(-22)?;
+        }
+        Ok(Some(Self {
+            provider,
+            cells,
+            count,
+            runs: AtomicBool::new(false),
+        }))
+    }
+
+    fn enable(&self) -> Result<(), i32> {
+        // SAFETY: `cells` has `count` cells.
+        match unsafe { narf_clk_prepare_enable(self.provider, self.cells.as_ptr(), self.count) } {
+            0 => {
+                self.runs.store(true, Ordering::Release);
+                Ok(())
+            }
+            error => Err(error),
+        }
+    }
+
+    fn disable(&self) {
+        if self.runs.swap(false, Ordering::AcqRel) {
+            // SAFETY: as in `enable`. The kernel refuses it only without an
+            // `enable`.
+            unsafe { narf_clk_disable_unprepare(self.provider, self.cells.as_ptr(), self.count) };
+        }
     }
 }
 
@@ -134,6 +214,11 @@ impl Mdio {
         Ok(value as u16)
     }
 
+    fn write(&self, io: &Io, reg: u8, value: u16) -> Result<(), i32> {
+        self.transact(io, mdio_write_cmd(self.phy_addr, reg & 0x1f, value))
+            .map(|_| ())
+    }
+
     fn phy_id(&self, io: &Io) -> Result<u32, i32> {
         let hi = self.read(io, 2)?;
         let lo = self.read(io, 3)?;
@@ -197,17 +282,18 @@ impl Mdio {
 
 // ── Controller ────────────────────────────────────────────────────
 
-struct RingState {
-    tx_prod: u32,
-    rx_cons: u32,
-}
-
 struct Genet {
     device: BusDevice,
     io: Io,
     mdio: Mdio,
+    /// The PHY is inside the chip.
+    internal_phy: bool,
+    /// The main clock. It runs except while the port is `dark`.
+    clk: Option<Clock>,
+    /// Without its clock, and an internal PHY without power. No register
+    /// answers.
+    dark: AtomicBool,
     mac: [u8; 6],
-    rgmii_rxid: bool,
     rx_bufs: DmaBuffer,
     tx_bufs: DmaBuffer,
     state: Lock<RingState>,
@@ -227,127 +313,8 @@ impl core::fmt::Debug for Genet {
 static DEVICES: Lock<Vec<Arc<Genet>>> = Lock::new(Vec::new());
 
 impl Genet {
-    fn desc_write(&self, base: u64, index: usize, dma_addr: u64, status: u32) {
-        let desc = base + index as u64 * DMA_DESC_SIZE;
-        self.io.write32(desc + DMA_DESC_ADDRESS_LO, dma_addr as u32);
-        self.io
-            .write32(desc + DMA_DESC_ADDRESS_HI, (dma_addr >> 32) as u32);
-        dma_wmb();
-        self.io.write32(desc + DMA_DESC_LENGTH_STATUS, status);
-    }
-
     fn buf_addr(&self, bufs: &DmaBuffer, index: usize) -> u64 {
         bufs.dma_addr_at((index * BUF_LENGTH) as u64).raw()
-    }
-
-    fn umac_reset(io: &Io) {
-        let reg = io.read32(SYS_RBUF_FLUSH_CTRL) | (1 << 1);
-        io.write32(SYS_RBUF_FLUSH_CTRL, reg);
-        delay_us(10);
-        io.write32(SYS_RBUF_FLUSH_CTRL, reg & !(1 << 1));
-        delay_us(10);
-        io.write32(SYS_RBUF_FLUSH_CTRL, 0);
-        delay_us(10);
-        io.write32(UMAC_CMD, 0);
-        io.write32(UMAC_CMD, CMD_SW_RESET | CMD_LCL_LOOP_EN);
-        delay_us(2);
-        io.write32(UMAC_CMD, 0);
-        io.write32(UMAC_MIB_CTRL, MIB_RESET_RX | MIB_RESET_TX | MIB_RESET_RUNT);
-        io.write32(UMAC_MIB_CTRL, 0);
-        io.write32(UMAC_MAX_FRAME_LEN, ENET_MAX_MTU_SIZE);
-        let reg = io.read32(TBUF_CTRL) | TBUF_64B_EN;
-        io.write32(TBUF_CTRL, reg);
-        let reg = io.read32(RBUF_CTRL) | RBUF_ALIGN_2B | RBUF_64B_EN;
-        io.write32(RBUF_CTRL, reg);
-        io.write32(RBUF_TBUF_SIZE_CTRL, 1);
-    }
-
-    fn disable_dma(io: &Io) {
-        io.write32(
-            TDMA_REG_BASE + DMA_CTRL,
-            io.read32(TDMA_REG_BASE + DMA_CTRL) & !DMA_EN,
-        );
-        io.write32(
-            RDMA_REG_BASE + DMA_CTRL,
-            io.read32(RDMA_REG_BASE + DMA_CTRL) & !DMA_EN,
-        );
-        io.write32(UMAC_TX_FLUSH, 1);
-        delay_us(10);
-        io.write32(UMAC_TX_FLUSH, 0);
-    }
-
-    fn rx_ring_init(&self) -> u32 {
-        let io = &self.io;
-        io.write32(RDMA_REG_BASE + DMA_SCB_BURST_SIZE, DMA_MAX_BURST_LENGTH);
-        io.write32(RDMA_RING_REG_BASE + DMA_START_ADDR, 0);
-        io.write32(RDMA_READ_PTR, 0);
-        io.write32(RDMA_WRITE_PTR, 0);
-        io.write32(
-            RDMA_RING_REG_BASE + DMA_END_ADDR,
-            (TOTAL_DESCS as u32 * DMA_DESC_SIZE as u32) / 4 - 1,
-        );
-        let cons = io.read32(RDMA_PROD_INDEX);
-        io.write32(RDMA_CONS_INDEX, cons);
-        io.write32(
-            RDMA_RING_REG_BASE + DMA_RING_BUF_SIZE,
-            ((TOTAL_DESCS as u32) << DMA_RING_SIZE_SHIFT) | BUF_LENGTH as u32,
-        );
-        io.write32(
-            RDMA_XON_XOFF_THRESH,
-            (DMA_FC_THRESH_LO << 16) | DMA_FC_THRESH_HI,
-        );
-        io.write32(RDMA_RING_REG_BASE + DMA_MBUF_DONE_THRESH, 1);
-        io.write32(RDMA_REG_BASE + DMA_RING_CFG, 1 << DEFAULT_Q);
-        for i in 0..TOTAL_DESCS {
-            let addr = self.buf_addr(&self.rx_bufs, i);
-            self.desc_write(GENET_RX_OFF, i, addr, rx_desc_status());
-        }
-        cons
-    }
-
-    fn tx_ring_init(&self) -> u32 {
-        let io = &self.io;
-        io.write32(TDMA_REG_BASE + DMA_SCB_BURST_SIZE, DMA_MAX_BURST_LENGTH);
-        io.write32(TDMA_RING_REG_BASE + DMA_START_ADDR, 0);
-        io.write32(TDMA_READ_PTR, 0);
-        io.write32(TDMA_WRITE_PTR, 0);
-        io.write32(
-            TDMA_RING_REG_BASE + DMA_END_ADDR,
-            (TOTAL_DESCS as u32 * DMA_DESC_SIZE as u32) / 4 - 1,
-        );
-        let prod = io.read32(TDMA_CONS_INDEX);
-        io.write32(TDMA_PROD_INDEX, prod);
-        io.write32(TDMA_RING_REG_BASE + DMA_MBUF_DONE_THRESH, 1);
-        io.write32(TDMA_FLOW_PERIOD, 0);
-        io.write32(
-            TDMA_RING_REG_BASE + DMA_RING_BUF_SIZE,
-            ((TOTAL_DESCS as u32) << DMA_RING_SIZE_SHIFT) | BUF_LENGTH as u32,
-        );
-        io.write32(TDMA_REG_BASE + DMA_RING_CFG, 1 << DEFAULT_Q);
-        prod
-    }
-
-    fn enable_dma(io: &Io) {
-        let dma_ctrl = (1 << (DEFAULT_Q as u32 + DMA_RING_BUF_EN_SHIFT)) | DMA_EN;
-        io.write32(TDMA_REG_BASE + DMA_CTRL, dma_ctrl);
-        io.write32(
-            RDMA_REG_BASE + DMA_CTRL,
-            io.read32(RDMA_REG_BASE + DMA_CTRL) | dma_ctrl,
-        );
-    }
-
-    fn adjust_link(&self, speed_mbps: u32) -> Result<(), i32> {
-        let speed = umac_speed(speed_mbps).ok_or(-100)?;
-        let mut reg = self.io.read32(EXT_RGMII_OOB_CTRL);
-        reg = (reg & !OOB_DISABLE) | RGMII_LINK | RGMII_MODE_EN | ID_MODE_DIS;
-        // Both supported modes are RGMII; U-Boot sets ID_MODE_DIS
-        // for rgmii and rgmii-rxid alike.
-        let _ = self.rgmii_rxid;
-        self.io.write32(EXT_RGMII_OOB_CTRL, reg);
-        let cmd = self.io.read32(UMAC_CMD);
-        let cmd = (cmd & !(CMD_SPEED_MASK << CMD_SPEED_SHIFT)) | (speed << CMD_SPEED_SHIFT);
-        self.io.write32(UMAC_CMD, cmd);
-        Ok(())
     }
 
     fn refresh_link(&self) -> Link {
@@ -355,7 +322,7 @@ impl Genet {
         let mut cached = self.link.lock();
         if link != *cached {
             if link.up && link.speed_mbps != 0 {
-                let _ = self.adjust_link(link.speed_mbps);
+                engine::adjust_link(&self.io, self.internal_phy, link.speed_mbps);
             }
             *cached = link;
         }
@@ -400,7 +367,7 @@ impl Genet {
             core::ptr::copy_nonoverlapping(frame.as_ptr(), dst.add(STATUS_64_LEN), frame.len());
         }
         let addr = self.buf_addr(&self.tx_bufs, index);
-        self.desc_write(GENET_TX_OFF, index, addr, status);
+        engine::desc_write(&self.io, GENET_TX_OFF, index, addr, status);
         state.tx_prod = state.tx_prod.wrapping_add(1) & 0xffff;
         dma_wmb();
         self.io.write32(TDMA_PROD_INDEX, state.tx_prod);
@@ -431,7 +398,7 @@ impl Genet {
             }
         }
         let addr = self.buf_addr(&self.rx_bufs, index);
-        self.desc_write(GENET_RX_OFF, index, addr, rx_desc_status());
+        engine::desc_write(&self.io, GENET_RX_OFF, index, addr, rx_desc_status());
         state.rx_cons = state.rx_cons.wrapping_add(1) & 0xffff;
         dma_wmb();
         self.io.write32(RDMA_CONS_INDEX, state.rx_cons);
@@ -440,14 +407,46 @@ impl Genet {
 
     fn shutdown(&self) {
         self.running.store(false, Ordering::Release);
+        if self.dark.load(Ordering::Acquire) {
+            return;
+        }
         // Mask and clear every INTRL2 source, stop DMA and the MAC:
         // no descriptor may be touched after the context teardown
         // revokes the token. DMA buffers stay pinned by the
         // retain-on-teardown grant set at probe.
-        intrl2_disable_all(&self.io);
-        Self::disable_dma(&self.io);
-        let cmd = self.io.read32(UMAC_CMD) & !(CMD_TX_EN | CMD_RX_EN);
-        self.io.write32(UMAC_CMD, cmd);
+        engine::stop(&self.io, delay_us);
+        self.power_off();
+    }
+
+    /// `bcmgenet_suspend_noirq` without Wake-on-LAN: an internal PHY loses its
+    /// power, then the main clock stops.
+    fn power_off(&self) {
+        if self.dark.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.internal_phy {
+            engine::internal_phy_power(&self.io, delay_us, false);
+        }
+        if let Some(clk) = &self.clk {
+            clk.disable();
+        }
+    }
+
+    /// `bcmgenet_resume_noirq`: the clock, then the PHY, before anything of the
+    /// MAC.
+    fn power_on(&self) -> Result<(), i32> {
+        if let Some(clk) = &self.clk {
+            clk.enable()?;
+        }
+        if self.internal_phy {
+            engine::internal_phy_power(&self.io, delay_us, true);
+        }
+        self.dark.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn phy_power(&self, on: bool) -> Result<(), i32> {
+        engine::phy_power(on, delay_us, |bmcr| self.mdio.write(&self.io, 0, bmcr))
     }
 }
 
@@ -506,6 +505,45 @@ impl network::Nic for Genet {
             (0, 0)
         }
     }
+    fn sleeps(&self) -> bool {
+        true
+    }
+    /// `bcmgenet_suspend` without Wake-on-LAN, which Linux offers only with a
+    /// third interrupt; the BCM2711 node has two.
+    fn suspend(&self) {
+        if !engine::stop(&self.io, delay_us) {
+            narf_module_rt::printkln!("genet: DMA did not stop for a sleep");
+        }
+        if self.phy_power(false).is_err() {
+            narf_module_rt::printkln!("genet: the PHY did not power down");
+        }
+        *self.link.lock() = Link::DOWN;
+        // No interrupt of this build can come any more.
+        self.power_off();
+    }
+    /// `bcmgenet_resume`: reset the MAC and build empty rings. The poll sets
+    /// the speed when the PHY has negotiated again.
+    fn resume(&self) -> Result<(), i32> {
+        if let Err(error) = self.power_on() {
+            self.running.store(false, Ordering::Release);
+            return Err(error);
+        }
+        if !rev_is_v5(self.io.read32(SYS_REV_CTRL)) {
+            self.running.store(false, Ordering::Release);
+            return Err(-19);
+        }
+        engine::prepare(&self.io, delay_us, self.internal_phy, Some(self.mac));
+        if self.phy_power(true).is_err() {
+            narf_module_rt::printkln!("genet: the PHY did not power up");
+        }
+        *self.state.lock() = engine::start_rings(&self.io, |i| self.buf_addr(&self.rx_bufs, i));
+        engine::enable_mac(&self.io);
+        if self.io.region.failed() {
+            self.shutdown();
+            return Err(-5);
+        }
+        Ok(())
+    }
     fn failed(&self) -> bool {
         !self.running.load(Ordering::Acquire) || self.io.region.failed()
     }
@@ -524,17 +562,16 @@ fn bring_up(token: u64) -> Result<(), i32> {
     if platform::mmio_len(&region).is_none_or(|len| len < MIN_REG_LEN) {
         return Err(-19);
     }
-    // phy-mode: only the RGMII modes the Pi 4 uses (U-Boot).
+    // phy-mode: the RGMII modes the Pi 4 uses (U-Boot), or a PHY in the chip.
     let mut mode_buf = [0u8; 32];
     let mode_len = dt_prop(&device, "phy-mode", &mut mode_buf).ok_or(-19)?;
     let mode = core::str::from_utf8(&mode_buf[..mode_len])
         .map_err(|_| -22)?
         .trim_end_matches('\0');
-    let rgmii_rxid = match mode {
-        "rgmii" => false,
-        "rgmii-rxid" => true,
-        _ => return Err(-19),
-    };
+    let internal_phy = mode == "internal";
+    if !internal_phy && !matches!(mode, "rgmii" | "rgmii-rxid") {
+        return Err(-19);
+    }
     // PHY MDIO address: first `reg` cell of the `phy-handle` node.
     let mut phy_reg = [0u8; 16];
     let phy_len = device
@@ -559,29 +596,20 @@ fn bring_up(token: u64) -> Result<(), i32> {
         })
         .filter(|mac| mac_valid(*mac));
 
+    let clk = Clock::of(&device)?;
+    if let Some(clk) = &clk {
+        clk.enable()?;
+    }
     let io = Io { region };
     if !rev_is_v5(io.read32(SYS_REV_CTRL)) {
         return Err(-19);
     }
+    if internal_phy {
+        engine::internal_phy_power(&io, delay_us, true);
+    }
     // Quiesce every interrupt source first; they stay masked in
     // this build (polled datapath, see module docs).
-    intrl2_disable_all(&io);
-    io.write32(SYS_PORT_CTRL, PORT_MODE_EXT_GPHY);
-    Genet::umac_reset(&io);
-    let mac = match dt_mac {
-        Some(mac) => mac,
-        None => {
-            let mac = mac_from_regs(io.read32(UMAC_MAC0), io.read32(UMAC_MAC1));
-            if !mac_valid(mac) {
-                return Err(-5);
-            }
-            mac
-        }
-    };
-    let (mac0, mac1) = mac_regs(mac);
-    io.write32(UMAC_MAC0, mac0);
-    io.write32(UMAC_MAC1, mac1);
-    Genet::disable_dma(&io);
+    let mac = engine::prepare(&io, delay_us, internal_phy, dt_mac).ok_or(-5)?;
 
     // Lazy allocation: rings exist only because this node bound.
     // Below 4 GiB, matching the built-in DMA mask.
@@ -596,8 +624,10 @@ fn bring_up(token: u64) -> Result<(), i32> {
         mdio: Mdio {
             phy_addr: phy_addr as u8,
         },
+        internal_phy,
+        clk,
+        dark: AtomicBool::new(false),
         mac,
-        rgmii_rxid,
         rx_bufs,
         tx_bufs,
         state: Lock::new(RingState {
@@ -608,23 +638,16 @@ fn bring_up(token: u64) -> Result<(), i32> {
         polls: Lock::new(0),
         running: AtomicBool::new(true),
     });
-    let rx_cons = nic.rx_ring_init();
-    let tx_prod = nic.tx_ring_init();
-    {
-        let mut state = nic.state.lock();
-        state.rx_cons = rx_cons & 0xffff;
-        state.tx_prod = tx_prod & 0xffff;
-    }
-    Genet::enable_dma(&nic.io);
+    let rings = engine::start_rings(&nic.io, |i| nic.buf_addr(&nic.rx_bufs, i));
+    *nic.state.lock() = rings;
     // The PHY must answer before the MAC is enabled.
-    let phy_id = nic.mdio.phy_id(&nic.io)?;
+    let phy_id = nic.mdio.phy_id(&nic.io).unwrap_or(0);
     if phy_id == 0 || phy_id == 0xffff_ffff {
         nic.shutdown();
         return Err(-5);
     }
     let link = nic.refresh_link();
-    nic.io
-        .write32(UMAC_CMD, nic.io.read32(UMAC_CMD) | CMD_TX_EN | CMD_RX_EN);
+    engine::enable_mac(&nic.io);
     if nic.io.region.failed() {
         nic.shutdown();
         return Err(-5);

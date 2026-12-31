@@ -590,13 +590,15 @@ pub fn build_set_phy_cfg(
 }
 
 /// The link status `ixgbe_aci_get_link_info` reports (the
-/// fields the EEE path uses; the full 32-byte struct also
-/// carries topology, FEC, and PHY-type fields).
+/// fields that the EEE and sleep paths use; the full
+/// 32-byte struct also carries topology and FEC fields).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkStatus {
     pub link_info: u8,
     pub eee_status: u8,
     pub link_speed: u16,
+    pub phy_type_low: u64,
+    pub phy_type_high: u64,
 }
 
 /// Parse a get_link_status_data buffer (32 bytes).
@@ -611,10 +613,13 @@ pub fn parse_link_status(buf: &[u8]) -> Result<LinkStatus, AciError> {
     if buf.len() < LINK_STATUS_DATA_LEN {
         return Err(AciError::BadLength);
     }
+    let le64 = |off: usize| u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
     Ok(LinkStatus {
         link_info: buf[2],
         eee_status: buf[14],
         link_speed: u16::from_le_bytes(buf[10..12].try_into().unwrap()),
+        phy_type_low: le64(16),
+        phy_type_high: le64(24),
     })
 }
 

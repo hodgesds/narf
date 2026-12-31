@@ -18,6 +18,7 @@ import selectors
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -208,6 +209,7 @@ def main():
                             break
                         received.extend(block)
                         log_path.write_bytes(received)
+                print(received[-20000:].decode(errors="replace"), file=sys.stderr)
                 raise RuntimeError(f"{name}: missing {marker!r}; see {log_path}")
 
             def send(data):

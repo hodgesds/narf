@@ -5,8 +5,10 @@
 // - drivers/i2c/busses/i2c-designware-platdrv.c (GPL-2.0-or-later)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/i2c/busses/i2c-designware-platdrv.c
 //   Original authors: Texas Instruments, MontaVista Software Inc., Provigent Ltd
+// - drivers/i2c/busses/i2c-designware-baytrail.c (GPL-2.0), v7.4
+//   Original authors: Intel Corporation
 // - drivers/acpi/x86/lpss.c (GPL-2.0-only)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/acpi/x86/lpss.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/drivers/acpi/x86/lpss.c
 //   Original authors: Intel Corporation
 // - drivers/mfd/intel-lpss-pci.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/mfd/intel-lpss-pci.c
@@ -34,8 +36,13 @@
 //! ----------------------
 //! Intel's "Low-Power Sub-System" wraps the same DesignWare APB I2C IP
 //! AMD FCH uses, but adds:
-//! - An LPSS-private register page above the DW core (at offset 0x200;
-//!   holds PCH-specific clock-gating + reset bits).
+//! - An LPSS-private register page above the DW core (at offset 0x200, or
+//!   0x800 up to Broadwell and on the Atoms, see `Wrapper`; holds
+//!   PCH-specific clock-gating + reset bits).
+//! - On some Bay Trail and Cherry Trail machines the P-Unit uses the bus too,
+//!   to talk to the power chip. The namespace says so with `_SEM`. Then the
+//!   driver gets the bus from the P-Unit for each transfer
+//!   (`narf_power::iosf_mbi`, `i2c-designware-baytrail.c`).
 //! - Presentation varies by generation: ACPI MMIO platform devices
 //!   ("LPSS-ACPI" mode) on some, PCI functions bound by Linux
 //!   `intel_lpss_pci` on others — Alder Lake-P Serial IO I2C #0/#1
@@ -58,14 +65,21 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use async_trait::async_trait;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_aml::resource::ResourceItem;
 use narf_bus::{BusDevice, BusDeviceCap, MatchKind, PciMatch};
 use narf_capabilities::{Cap, Write};
 use narf_lib::mutex::Mutex as AsyncMutex;
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_memory::PhysAddr;
+use narf_power::iosf_mbi::PmicBus;
+use narf_power::lpss_iosf;
+use narf_power::runtime_pm::{RuntimePmDevice, SchedulerEnv};
+use narf_scheduler::{block_on_spin, responsive_spin_until};
 
 use crate::dw::{DwRegs, MmioDwRegs};
+use crate::dw_pm::{self, AdapterSleep, DwPm, DwSleep, Power, Sharer};
 use crate::{I2cBus, I2cError, I2cOp};
 
 // ── ACPI HIDs we recognise ─────────────────────────────────────────
@@ -133,8 +147,100 @@ const IC_COMP_TYPE: u64 = 0xfc;
 
 // ── LPSS Private Registers ─────────────────────────────────────────
 const LPSS_PRIV_OFFSET: u64 = 0x200;
+/// The private registers that a sleep may lose, from the first on.
+const LPSS_PRIV_REG_COUNT: usize = 9;
 const LPSS_PRIV_RESETS: u64 = LPSS_PRIV_OFFSET + 0x04;
 const LPSS_PRIV_REMAP_ADDR: u64 = LPSS_PRIV_OFFSET + 0x40;
+
+/// `prv_offset` of the I2C controllers in `drivers/acpi/x86/lpss.c`.
+const ACPI_LPSS_PRIV_OFFSET: u64 = 0x800;
+/// `LPSS_RESETS` there, with `LPSS_RESETS_RESET_FUNC | LPSS_RESETS_RESET_APB`.
+const ACPI_LPSS_RESETS: u64 = ACPI_LPSS_PRIV_OFFSET + 0x04;
+const ACPI_LPSS_RESET_BITS: u32 = 0b11;
+/// The enable bit of the clock gate, in the first private register.
+const ACPI_LPSS_CLK_GATE: u32 = 1 << 0;
+/// The clock of `clk-lpss-atom`.
+const ACPI_LPSS_CLK_KHZ: u32 = 100_000;
+/// `fixed_clk_rate` of `byt_i2c_setup`.
+const ATOM_FAST_CLK_KHZ: u32 = 133_000;
+/// `acpi_lpss_d3_to_d0_delay`.
+const ACPI_LPSS_D3_TO_D0_MS: u64 = 10;
+
+/// Bay Trail and Cherry Trail (`ACCESS_NO_IRQ_SUSPEND`, `resume_from_noirq`).
+fn is_atom(hid: &str) -> bool {
+    matches!(hid, "80860F41" | "808622C1")
+}
+
+/// What Intel put around the core.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Wrapper {
+    /// From Sunrise Point on (`drivers/mfd/intel-lpss.c`). In a sleep the
+    /// controller is in reset.
+    Mfd,
+    /// Haswell, Broadwell and the Atoms (`drivers/acpi/x86/lpss.c`).
+    Acpi {
+        /// `LPSS_CLK_GATE`.
+        gate: bool,
+        /// Without `LPSS_NO_D3_DELAY`.
+        d3_delay: bool,
+    },
+}
+
+impl Wrapper {
+    /// `acpi_lpss_device_ids`.
+    fn for_hid(hid: &str) -> Self {
+        match hid {
+            // lpt_i2c_dev_desc
+            "INT33C2" | "INT33C3" | "INT3432" | "INT3433" => Self::Acpi {
+                gate: true,
+                d3_delay: true,
+            },
+            // byt_i2c_dev_desc
+            "80860F41" => Self::Acpi {
+                gate: false,
+                d3_delay: true,
+            },
+            // bsw_i2c_dev_desc
+            "808622C1" => Self::Acpi {
+                gate: false,
+                d3_delay: false,
+            },
+            _ => Self::Mfd,
+        }
+    }
+
+    const fn private_offset(self) -> u64 {
+        match self {
+            Self::Mfd => LPSS_PRIV_OFFSET,
+            Self::Acpi { .. } => ACPI_LPSS_PRIV_OFFSET,
+        }
+    }
+
+    /// The private registers that a sleep may lose.
+    fn private_registers(self) -> impl Iterator<Item = u64> {
+        (self.private_offset()..)
+            .step_by(4)
+            .take(LPSS_PRIV_REG_COUNT)
+    }
+
+    /// How much of the window the driver uses.
+    const fn window(self) -> u64 {
+        match self {
+            Self::Mfd => LPSS_PRIV_REMAP_ADDR + 8,
+            Self::Acpi { .. } => ACPI_LPSS_PRIV_OFFSET + 4 * LPSS_PRIV_REG_COUNT as u64,
+        }
+    }
+
+    /// After the device was powered on.
+    fn wait_d3_to_d0(self) {
+        if matches!(self, Self::Acpi { d3_delay: true, .. }) {
+            responsive_spin_until(
+                || false,
+                narf_time::Deadline::after_ms(ACPI_LPSS_D3_TO_D0_MS),
+            );
+        }
+    }
+}
 
 // ── IC_CON bits ────────────────────────────────────────────────────
 const IC_CON_MASTER_MODE: u32 = 1 << 0;
@@ -182,6 +288,16 @@ pub struct LpssI2c<R = MmioDwRegs> {
     irq_vector: Option<u8>,
     bus: AsyncMutex<()>,
     enabled: AtomicBool,
+    /// Whether the system sleeps, which ends every transfer.
+    sleep: AdapterSleep,
+    /// The runtime power management, once the probe has set it up.
+    runtime: OnceLock<TcbArc<RuntimePmDevice>>,
+    wrapper: Wrapper,
+    /// The P-Unit of a Bay Trail or Cherry Trail uses the bus too. Then the
+    /// controller stays on (`shared_with_punit`).
+    punit: Option<Arc<PmicBus>>,
+    /// `priv_ctx`: the private registers while the controller is off.
+    private: IrqSafeSpinLock<[u32; LPSS_PRIV_REG_COUNT]>,
     last_target: AtomicU8,
     /// DW core input clock in kHz for this controller's HID, when
     /// grounded ([`ic_clk_khz_for_hid`]). `None` = not grounded;
@@ -208,6 +324,9 @@ pub struct LpssI2c<R = MmioDwRegs> {
 ///   120 MHz.
 /// - `INT34B7` (Cannon Lake-lineage I2C, incl. Tiger Lake) →
 ///   `cnl_i2c_info`, 216 MHz.
+///
+/// The controllers of `drivers/acpi/x86/lpss.c` have their clock from
+/// `LpssI2c::acpi_lpss_clk_khz`, which looks at the hardware.
 ///
 /// Every other HID in [`LPSS_I2C_HIDS`] returns `None` here: the
 /// sources above do not pin a rate for them (several are
@@ -270,11 +389,26 @@ impl<R: DwRegs> LpssI2c<R> {
             irq_vector,
             bus: AsyncMutex::new(()),
             enabled: AtomicBool::new(false),
+            sleep: AdapterSleep::new(),
+            runtime: OnceLock::new(),
+            wrapper: Wrapper::Mfd,
+            punit: None,
+            private: IrqSafeSpinLock::new([0; LPSS_PRIV_REG_COUNT]),
             last_target: AtomicU8::new(0xff),
             ic_clk_khz: None,
             bus_speed_hz: None,
             parent: None,
             companion,
+        }
+    }
+
+    /// A controller of Bay Trail, whose bus the P-Unit may share.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(crate) fn bay_trail_for_test(self, punit: Option<Arc<PmicBus>>) -> Self {
+        Self {
+            wrapper: Wrapper::for_hid("80860F41"),
+            punit,
+            ..self
         }
     }
 
@@ -346,6 +480,51 @@ impl<R: DwRegs> LpssI2c<R> {
     /// Read IC_COMP_TYPE and confirm we're talking to a DW I2C IP.
     /// Ungates the LPSS core first so the register file responds.
     pub fn probe_component_type(&self) -> Result<(), I2cError> {
+        match self.wrapper {
+            Wrapper::Mfd => self.ungate_mfd(),
+            Wrapper::Acpi { gate, .. } => {
+                // lpss_deassert_reset, and the clock for i2c_dw_prepare_clk.
+                self.set_bits(ACPI_LPSS_RESETS, ACPI_LPSS_RESET_BITS);
+                if gate {
+                    self.set_bits(ACPI_LPSS_PRIV_OFFSET, ACPI_LPSS_CLK_GATE);
+                }
+            }
+        }
+
+        // SAFETY: IC_COMP_TYPE is a fixed DW I2C register offset well within
+        // the mapped MMIO window; probe runs serially so we have exclusive
+        // access to the register file.
+        // SAFETY: Valid MMIO bounds or trusted driver environment
+        let ct = unsafe { self.read32(IC_COMP_TYPE) };
+        if ct == DW_COMP_TYPE_MAGIC {
+            Ok(())
+        } else {
+            Err(I2cError::BadHardware)
+        }
+    }
+
+    fn set_bits(&self, off: u64, bits: u32) {
+        // SAFETY: a private register of the controller's window, for the probe or
+        // the holder of the bus.
+        unsafe { self.write32(off, self.read32(off) | bits) };
+    }
+
+    /// The input clock that `drivers/acpi/x86/lpss.c` gives the controller, once
+    /// it is out of reset.
+    fn acpi_lpss_clk_khz(&self) -> Option<u32> {
+        let Wrapper::Acpi { gate, .. } = self.wrapper else {
+            return None;
+        };
+        // SAFETY: the first private register of the controller's window.
+        let fast = !gate && unsafe { self.read32(ACPI_LPSS_PRIV_OFFSET) } != 0;
+        Some(if fast {
+            ATOM_FAST_CLK_KHZ
+        } else {
+            ACPI_LPSS_CLK_KHZ
+        })
+    }
+
+    fn ungate_mfd(&self) {
         // SAFETY: probe-time, exclusive access to the MMIO window.
         unsafe {
             // Un-gate LPSS core
@@ -360,17 +539,6 @@ impl<R: DwRegs> LpssI2c<R> {
                 LPSS_PRIV_REMAP_ADDR + 4,
                 (self.mmio_base.raw() >> 32) as u32,
             );
-        }
-
-        // SAFETY: IC_COMP_TYPE is a fixed DW I2C register offset well within
-        // the mapped MMIO window; probe runs serially so we have exclusive
-        // access to the register file.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        let ct = unsafe { self.read32(IC_COMP_TYPE) };
-        if ct == DW_COMP_TYPE_MAGIC {
-            Ok(())
-        } else {
-            Err(I2cError::BadHardware)
         }
     }
 
@@ -453,6 +621,16 @@ impl<R: DwRegs> LpssI2c<R> {
         self.last_target.store(addr, Ordering::Release);
     }
 
+    /// Write what [`DwSleep::stop`] saved.
+    fn restore_private(&self) {
+        let private = self.private.lock();
+        for (off, value) in self.wrapper.private_registers().zip(private.iter()) {
+            // SAFETY: a private register of the controller's window, which nobody
+            // uses before the controller is enabled.
+            unsafe { self.write32(off, *value) };
+        }
+    }
+
     fn check_abort(&self) -> Result<(), I2cError> {
         // SAFETY: IC_RAW_INTR_STAT is a fixed DW I2C register offset within
         // the mapped MMIO window; called only from transfer with the bus
@@ -481,13 +659,72 @@ impl<R: DwRegs> LpssI2c<R> {
     }
 }
 
+impl<R: DwRegs> DwSleep for LpssI2c<R> {
+    fn bus(&self) -> &AsyncMutex<()> {
+        &self.bus
+    }
+    fn sleep(&self) -> &AdapterSleep {
+        &self.sleep
+    }
+    fn runtime(&self) -> &OnceLock<TcbArc<RuntimePmDevice>> {
+        &self.runtime
+    }
+    fn sharer(&self) -> Option<Sharer<'_>> {
+        self.punit.as_ref().map(Sharer::Punit)
+    }
+    /// Save the private registers (`acpi_lpss_save_ctx`). With
+    /// `intel_lpss_suspend`, put the controller into reset.
+    fn stop(&self) {
+        if self.punit.is_none() {
+            dw_pm::disable(&self.regs);
+        }
+        let mut private = self.private.lock();
+        for (off, value) in self.wrapper.private_registers().zip(private.iter_mut()) {
+            // SAFETY: a private register of the controller's window; the caller
+            // holds the bus.
+            *value = unsafe { self.read32(off) };
+        }
+        drop(private);
+        match self.wrapper {
+            // SAFETY: as above, and the controller is off.
+            Wrapper::Mfd => unsafe { self.write32(LPSS_PRIV_RESETS, 0) },
+            // SAFETY: as above. i2c_dw_prepare_clk stops the clock.
+            Wrapper::Acpi { gate: true, .. } => unsafe {
+                let gate = self.read32(ACPI_LPSS_PRIV_OFFSET);
+                self.write32(ACPI_LPSS_PRIV_OFFSET, gate & !ACPI_LPSS_CLK_GATE);
+            },
+            Wrapper::Acpi { gate: false, .. } => {}
+        }
+    }
+    /// With `intel_lpss_resume`, or `acpi_lpss_resume`.
+    fn start(&self) -> Result<(), I2cError> {
+        if self.wrapper == Wrapper::Mfd {
+            dw_pm::wait_powered(|| self.probe_component_type())?;
+            self.restore_private();
+        } else {
+            self.wrapper.wait_d3_to_d0();
+            self.restore_private();
+            dw_pm::wait_powered(|| self.probe_component_type())?;
+        }
+        self.last_target.store(0xff, Ordering::Release);
+        self.enable()
+    }
+}
+
 #[async_trait]
 impl<R: DwRegs> I2cBus for LpssI2c<R> {
     async fn transfer(&self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
         if !self.enabled.load(Ordering::Acquire) {
             return Err(I2cError::BadHardware);
         }
+        self.sleep.check(&self.name)?;
+        let _active = dw_pm::active(self).await?;
         let _bus_guard = self.bus.lock().await;
+        self.sleep.check(&self.name)?;
+        let _punit = match &self.punit {
+            Some(bus) => Some(dw_pm::block_punit(bus).await?),
+            None => None,
+        };
 
         if self.last_target.load(Ordering::Acquire) != addr {
             self.program_target(addr);
@@ -710,6 +947,14 @@ pub fn probe_all() -> usize {
     count
 }
 
+/// `acpi_dev_uid_to_integer`, with 0 for what is no number.
+fn uid_number(uid: &narf_aml::Value) -> u64 {
+    match uid {
+        narf_aml::Value::String(text) => text.parse().unwrap_or(0),
+        number => number.as_integer(),
+    }
+}
+
 fn probe_one(hid: &str, path: &str) -> Option<()> {
     use core::fmt::Write;
 
@@ -736,7 +981,8 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     let res = decode_ctrl_crs(path)?;
     // The low identity map is gone before Device initcalls. Map the
     // complete firmware-owned controller window as device memory first.
-    if res.mmio_base % 4 != 0 || res.mmio_len < IC_COMP_TYPE + 4 {
+    let wrapper = Wrapper::for_hid(hid);
+    if res.mmio_base % 4 != 0 || res.mmio_len < wrapper.window() {
         let _ = writeln!(
             narf_console::Writer,
             "  i2c: {path} invalid MMIO range {:#x}+{:#x}",
@@ -745,6 +991,28 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
         );
         return None;
     }
+    // i2c_dw_baytrail_probe_lock_support. The host bridge was enumerated before,
+    // so a P-Unit without a mailbox gets none later.
+    let shared = narf_aml::eval::evaluate_object(&format!("{path}._SEM"), &[])
+        .is_ok_and(|shared| shared.as_integer() != 0);
+    let punit = if shared {
+        let Some(bus) = narf_power::iosf_mbi::pmic_bus() else {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  lpss-i2c: {path}: no mailbox to the P-Unit that shares the bus"
+            );
+            return None;
+        };
+        let _ = writeln!(
+            narf_console::Writer,
+            "  lpss-i2c: {path}: I2C bus managed by PUNIT"
+        );
+        let uid = narf_aml::eval::evaluate_object(&format!("{path}._UID"), &[]);
+        lpss_iosf::ignore_shared_i2c(uid.map_or(0, |uid| uid_number(&uid)));
+        Some(bus)
+    } else {
+        None
+    };
     // SAFETY: this serial platform probe owns the controller's CRS window;
     // the mapping covers every driver register and remains cache-owned.
     let claim = match unsafe { narf_bus::claim_mmio(res.mmio_base, res.mmio_len, path) } {
@@ -759,6 +1027,16 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     };
     let mapping = claim.region();
 
+    // The ACPI PM domain powers the device on before the probe
+    // (acpi_lpss_activate).
+    let mut power = Power::acpi(path);
+    power.up();
+    power.lpss = matches!(wrapper, Wrapper::Acpi { .. });
+    if power.lpss {
+        lpss_iosf::init();
+    }
+    wrapper.wait_d3_to_d0();
+
     let irq_vec = res.gsi.and_then(|gsi| try_route_irq(gsi, res.irq_flags));
 
     let mut driver = LpssI2c::with_regs(
@@ -768,16 +1046,11 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
         irq_vec,
         MmioDwRegs::new(&mapping),
     );
-    // #772: record the grounded input clock for this HID and the
-    // composed _CRS bus speed (slowest declared wins, Linux
-    // i2c_acpi_find_bus_speed semantics). enable() derives the
-    // SCL counts only when both are known.
-    let ic_clk_khz = ic_clk_khz_for_hid(hid);
-    driver.set_ic_clk_khz(ic_clk_khz);
-    driver.set_bus_speed_hz(crate::dw_speed::bus_speed_hz(path));
-    let bus_speed = driver.bus_speed_hz();
+    driver.wrapper = wrapper;
+    driver.punit = punit;
 
-    if let Err(e) = driver.probe_component_type() {
+    let probed = block_on_spin(dw_pm::with_lock(&driver, || driver.probe_component_type()));
+    if let Err(e) = probed.unwrap_or_else(Err) {
         let _ = writeln!(
             narf_console::Writer,
             "  lpss-i2c: {} probe failed ({:?}) at {:#x}",
@@ -787,7 +1060,18 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
         );
         return None;
     }
-    if let Err(e) = driver.enable() {
+    // #772: record the grounded input clock for this HID and the
+    // composed _CRS bus speed (slowest declared wins, Linux
+    // i2c_acpi_find_bus_speed semantics). enable() derives the
+    // SCL counts only when both are known.
+    let ic_clk_khz = driver
+        .acpi_lpss_clk_khz()
+        .or_else(|| ic_clk_khz_for_hid(hid));
+    driver.set_ic_clk_khz(ic_clk_khz);
+    driver.set_bus_speed_hz(crate::dw_speed::bus_speed_hz(path));
+    let bus_speed = driver.bus_speed_hz();
+    let enabled = block_on_spin(dw_pm::with_lock(&driver, || driver.enable()));
+    if let Err(e) = enabled.unwrap_or_else(Err) {
         let _ = writeln!(
             narf_console::Writer,
             "  lpss-i2c: {} enable failed ({:?})",
@@ -802,7 +1086,22 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
     claim.keep();
     let driver = Arc::new(driver);
+    let rpm = dw_pm::enable_runtime(path, &driver, &power, TcbArc::new(SchedulerEnv));
+    if driver.punit.is_some() {
+        rpm.get_noresume();
+    }
+    dw_pm::publish_runtime(driver.parent.as_deref(), &rpm);
     let registered = crate::registry::register_unique(driver.clone());
+    let pm = TcbArc::new(DwPm {
+        controller: driver,
+        power,
+        smart_suspend: !is_atom(hid),
+        direct_complete: false,
+        noirq: is_atom(hid),
+    });
+    narf_power::device_pm::register_device_pm_ops(path, pm.clone());
+    DwPm::register_async(&pm, path);
+    let _ = rpm.put();
     let _ = writeln!(
         narf_console::Writer,
         "  lpss-i2c: detected at MMIO={:#x}+{:#x} {} irq=GSI{}->v{} bus-speed={}",
@@ -940,7 +1239,34 @@ pub fn probe_pci(
         device.id.device,
         name
     );
-    crate::registry::register_unique(Arc::new(driver));
+    let direct_complete = driver.companion.is_none();
+    let driver = Arc::new(driver);
+    // The PCI layer saves the function and puts it into D3, at run time too.
+    let runtime = narf_power::runtime_pm_pci::register_pci_device(
+        &name,
+        cap,
+        device,
+        dw_pm::runtime_ops(&driver, Power::default()),
+        None,
+        TcbArc::new(SchedulerEnv),
+    )
+    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    dw_pm::use_autosuspend(&*driver, &runtime.device);
+    crate::registry::register_unique(driver.clone());
+    let pci = narf_power::pci_pm::PciDevPm::new(cap, device);
+    narf_power::runtime_pm_pci::link_pci_dev_pm(&runtime, Some(&pci));
+    let pm = TcbArc::new(DwPm {
+        controller: driver,
+        power: Power::default(),
+        smart_suspend: direct_complete,
+        direct_complete,
+        noirq: false,
+    });
+    narf_power::pci_pm::register_pci_driver_pm(&name, pci, pm.clone());
+    DwPm::register_async(&pm, &name);
+    // intel_lpss_pci_probe: pm_runtime_put and pm_runtime_allow.
+    let _ = runtime.device.put();
+    runtime.device.allow();
     Ok(())
 }
 
@@ -961,6 +1287,48 @@ pub fn register_pci_driver() {
 #[doc(hidden)]
 pub fn recognised_hids() -> &'static [&'static str] {
     LPSS_I2C_HIDS
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::*;
+    use crate::dw_model::DwModel;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// `acpi_lpss_device_ids` and `byt_i2c_setup`: where the private registers
+    /// are, and the clock.
+    fn smoke_acpi_lpss_layout_and_clock() -> TestResult {
+        for hid in LPSS_I2C_HIDS {
+            let acpi = matches!(Wrapper::for_hid(hid), Wrapper::Acpi { .. });
+            if acpi == (hid.starts_with("INT34B") || hid.starts_with("INT344")) {
+                return TestResult::Fail("a controller has the registers of another one");
+            }
+        }
+        let model = DwModel::new();
+        let name = "smoke-lpss-clock".to_string();
+        let new = |model: &DwModel| {
+            LpssI2c::with_regs(name.clone(), PhysAddr::new(0), 4096, None, model.clone())
+        };
+        if new(&model).acpi_lpss_clk_khz().is_some() {
+            return TestResult::Fail("a clock from registers that the chip lacks");
+        }
+        let driver = new(&model).bay_trail_for_test(None);
+        if driver.probe_component_type().is_err() || model.stored_reg(0x804) != 0b11 {
+            return TestResult::Fail("the controller was not taken out of reset");
+        }
+        if model.stored_reg(0x204) != 0 {
+            return TestResult::Fail("a register of a later chip was written");
+        }
+        if driver.acpi_lpss_clk_khz() != Some(100_000) {
+            return TestResult::Fail("the clock of clk-lpss-atom");
+        }
+        driver.set_bits(0x800, 1);
+        if driver.acpi_lpss_clk_khz() != Some(133_000) {
+            return TestResult::Fail("the fixed clock of byt_i2c_setup");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers-i2c", smoke_acpi_lpss_layout_and_clock);
 }
 
 #[doc(hidden)]

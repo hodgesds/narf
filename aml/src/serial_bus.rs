@@ -200,6 +200,37 @@ pub const DEVICE_PROPERTIES_UUID: [u8; 16] = [
     0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d, 0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01,
 ];
 
+/// `prp_guids`: the UUIDs of a property package. Linux takes every property
+/// under each of them.
+const PROPERTY_UUIDS: [[u8; 16]; 6] = [
+    DEVICE_PROPERTIES_UUID,
+    // Hotplug in D3: 6211e2c0-58a3-4af3-90e1-927a4e0c55a4.
+    [
+        0xc0, 0xe2, 0x11, 0x62, 0xa3, 0x58, 0xf3, 0x4a, 0x90, 0xe1, 0x92, 0x7a, 0x4e, 0x0c, 0x55,
+        0xa4,
+    ],
+    // External facing port: efcc06cc-73ac-4bc3-bff0-76143807c389.
+    [
+        0xcc, 0x06, 0xcc, 0xef, 0xac, 0x73, 0xc3, 0x4b, 0xbf, 0xf0, 0x76, 0x14, 0x38, 0x07, 0xc3,
+        0x89,
+    ],
+    // Thunderbolt, IMR_VALID: c44d002f-69f9-4e7d-a904-a7baabdf43f7.
+    [
+        0x2f, 0x00, 0x4d, 0xc4, 0xf9, 0x69, 0x7d, 0x4e, 0xa9, 0x04, 0xa7, 0xba, 0xab, 0xdf, 0x43,
+        0xf7,
+    ],
+    // Thunderbolt, WAKE_SUPPORTED: 6c501103-c189-4296-ba72-9bf5a26ebe5d.
+    [
+        0x03, 0x11, 0x50, 0x6c, 0x89, 0xc1, 0x96, 0x42, 0xba, 0x72, 0x9b, 0xf5, 0xa2, 0x6e, 0xbe,
+        0x5d,
+    ],
+    // Storage device needs D3: 5025030f-842f-4ab4-a561-99a5189762d0.
+    [
+        0x0f, 0x03, 0x25, 0x50, 0x2f, 0x84, 0xb4, 0x4a, 0xa5, 0x61, 0x99, 0xa5, 0x18, 0x97, 0x62,
+        0xd0,
+    ],
+];
+
 /// `acpi_extract_properties`: the `(name, value)` pairs of every
 /// device-properties package in a `_DSD` value. Malformed entries are
 /// skipped, as `acpi_properties_format_valid` rejects them.
@@ -212,7 +243,7 @@ pub fn dsd_device_properties(dsd: &Value) -> Vec<(String, Value)> {
         let (Value::Buffer(uuid), Value::Package(props)) = (&pair[0], &pair[1]) else {
             continue;
         };
-        if uuid.as_slice() != DEVICE_PROPERTIES_UUID {
+        if !PROPERTY_UUIDS.iter().any(|known| uuid.as_slice() == known) {
             continue;
         }
         for prop in props {

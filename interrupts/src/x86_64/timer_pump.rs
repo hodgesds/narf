@@ -112,13 +112,20 @@ static USE_HPET_FALLBACK: AtomicBool = AtomicBool::new(true);
 /// comparator's own register lock nests inside.
 static BROADCAST_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
+/// The broadcast is shut down by [`tick_suspend_broadcast`]. Written under
+/// [`BROADCAST_LOCK`].
+static BROADCAST_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
 /// `tick_broadcast_set_event`: program comparator 0 for the earliest event
 /// queued on any CPU, or for `deadline_cycles` if that is earlier
 /// (`u64::MAX`: none of the caller's). Does nothing while no CPU needs the
 /// broadcast.
 fn broadcast_program(deadline_cycles: u64) {
     let _g = BROADCAST_LOCK.lock();
-    if !STATE.initialised.load(Ordering::Acquire) || !USE_HPET_FALLBACK.load(Ordering::Acquire) {
+    if !STATE.initialised.load(Ordering::Acquire)
+        || !USE_HPET_FALLBACK.load(Ordering::Acquire)
+        || BROADCAST_SUSPENDED.load(Ordering::Acquire)
+    {
         return;
     }
     // An event is published before its CPU comes here, so whoever holds the
@@ -370,6 +377,77 @@ pub fn resume() {
     broadcast_program(u64::MAX);
 }
 
+/// `tick_suspend_local`: stop this CPU's clock event for the time it is
+/// suspended to idle. Give the result to [`tick_resume_local`]. Until then a
+/// timer that another CPU queues here sends no interrupt ([`kick_hrtimer`]).
+///
+/// # Safety
+/// `init_bsp` or `init_ap` ran, and interrupts are off on this CPU up to
+/// [`tick_resume_local`] but for the handlers that end a halt.
+pub unsafe fn tick_suspend_local() -> super::apic::SuspendedTick {
+    tick_suspended_here().store(true, Ordering::SeqCst);
+    // SAFETY: the caller's contract.
+    unsafe { super::apic::tick_suspend_local() }
+}
+
+/// `tick_resume_local`: this CPU's clock event runs again and looks for due
+/// timers at once (`hrtimers_resume_local`).
+///
+/// # Safety
+/// The CPU that `tick` is from, with interrupts still off.
+pub unsafe fn tick_resume_local(tick: super::apic::SuspendedTick) {
+    // Before the timer is started: its interrupt then finds what was queued
+    // here without a kick.
+    tick_suspended_here().store(false, Ordering::SeqCst);
+    // SAFETY: the caller's contract.
+    unsafe { super::apic::tick_resume_local(tick) };
+}
+
+/// `tick_suspend_broadcast`: stop the clock events that serve all CPUs, while
+/// CLOCK_MONOTONIC stands still. An event that is due by then would never
+/// expire, as its time does not come, and so raise its interrupt for ever. By
+/// the CPU that stops the clock.
+pub fn tick_suspend_broadcast() {
+    super::hpet_clockevent::suspend();
+    let _g = BROADCAST_LOCK.lock();
+    BROADCAST_SUSPENDED.store(true, Ordering::Release);
+    if STATE.initialised.load(Ordering::Acquire) && USE_HPET_FALLBACK.load(Ordering::Acquire) {
+        broadcast_shutdown();
+    }
+}
+
+/// `tick_resume_broadcast`: the clock runs again. Each of its clock events is
+/// programmed for its next event.
+pub fn tick_resume_broadcast() {
+    {
+        let _g = BROADCAST_LOCK.lock();
+        BROADCAST_SUSPENDED.store(false, Ordering::Release);
+    }
+    broadcast_program(u64::MAX);
+    super::hpet_clockevent::resume();
+}
+
+/// The CPUs between [`tick_suspend_local`] and [`tick_resume_local`].
+static TICK_SUSPENDED: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
+
+fn tick_suspended_here() -> &'static AtomicBool {
+    &TICK_SUSPENDED[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
+}
+
+/// `trigger_dyntick_cpu`: have `cpu` program its clock event for a timer that
+/// was queued there, or for a clock that was set. Not while its tick is
+/// suspended: it looks at its timers when that resumes, and the interrupt would
+/// only end its sleep.
+pub fn kick_hrtimer(cpu: u32) {
+    let suspended = TICK_SUSPENDED
+        .get(cpu as usize)
+        .is_some_and(|suspended| suspended.load(Ordering::SeqCst));
+    if !suspended {
+        super::apic::send_fixed_ipi_cpu(cpu as usize, crate::VECTOR_RESCHED);
+    }
+}
+
 /// Initialise the timer pump. Must be called once at boot after:
 ///   - `narf_time::hpet::init` succeeded.
 ///   - `narf_interrupts::x86_64::init_bsp` ran (x2APIC + IDT live).
@@ -440,6 +518,9 @@ pub fn init() -> Result<(), TimerPumpInitError> {
         let _ = narf_time::hpet::disarm(0);
     }
     crate::install_handler_named(vector, "hpet-timer", 0, |_| pump_irq());
+    // IRQF_TIMER: the timers of a CPU without a working one of its own, which
+    // the suspend waits on too.
+    crate::wake::set_no_suspend(vector, true);
 
     if fsb {
         match super::remap::compose_msi(super::remap::IrSource::Hpet(0), 0, 1, dest_apic, vector) {

@@ -14,32 +14,35 @@
 //! knows the driver is gone), §8.2.3.24 (WUS clear on suspend).
 //!
 //! Order matters and is the whole point of this module:
-//! * Suspend: mask interrupts → stop RX (RXEN = 0) → disable the
-//!   TX/RX queues → clear stale wake status → arm WoL (if any) →
-//!   mark quiesced. The datapath checks the quiesced flag and
+//! * Suspend: mark quiesced → stop RX (RXEN = 0) and the RX queues →
+//!   mask interrupts → stop the TX queues ([`link::stop_queues`]) → reset
+//!   the MAC, as `ixgbe_down` does → arm WoL, if any ([`set_wake`]). The
+//!   datapath checks the quiesced flag and
 //!   refuses new TX / reports no RX while it is set, so the pumps
 //!   (which the driver cannot cancel — they hold `Arc` clones)
 //!   spin harmlessly instead of feeding a stopped device.
-//! * Resume: REBUILD the DMA rings in place, then unquiesce (see
-//!   `resume_rebuild_plan` and spec §13l for the decision): clear
-//!   queue enables → reprogram ring bases, lengths, heads, tails
+//!   Then [`suspend_link`] turns off what the wake-up does not need: the
+//!   optics of an SFP+ port, the link in D3, the copper PHY.
+//! * Resume: the function was in D3, so reset the MAC and program
+//!   everything again as a recovery does, then unquiesce. The DMA
+//!   rings are REBUILT in place (see `resume_rebuild_plan` and spec
+//!   §13l for the decision): clear queue enables → reprogram ring bases, lengths, heads, tails
 //!   from the retained host buffers, one entry per configured
 //!   queue → re-arm the RX filter + master enable → unmask the
-//!   misc vector. The rebuild is unconditional and idempotent —
-//!   it is correct whether or not the suspend actually lost
-//!   device state — and fail-closed: any validation failure
-//!   returns before a single register is written, so the device
-//!   stays quiesced and the caller may re-probe instead.
-//! * Detach: the suspend sequence with no WoL, plus clearing
+//!   misc vector. It is fail-closed: on an error the device stays
+//!   quiesced and the caller may re-probe instead.
+//! * Detach: mask, stop the receiver and queue 0, disarm WoL and clear
 //!   CTRL_EXT.DRV_LOAD, plus (in `detach_controller`, ixgbe.rs) the
 //!   framework steps — clear the CONTROLLER slot, clear the RX
 //!   mirror note for the published name, and unregister the iface
 //!   — so a re-probe under a recycled `eth%d` name starts clean
 //!   (see net spec §3, issue #789).
 
+use super::link::{self, Delay, LinkState, MacInfo, MacKind};
+use super::phy;
 use super::queues::{rx_queue_regs, tx_queue_regs, QueueConfig, RegBank};
 use super::wol::WolConfig;
-use super::{FCTRL_BAM, FCTRL_MPE, FCTRL_UPE, REG_FCTRL, SRRCTL_DESCTYPE_ADV_ONEBUF};
+use super::{FCTRL_BAM, FCTRL_MPE, FCTRL_UPE, REG_CTRL, REG_FCTRL, SRRCTL_DESCTYPE_ADV_ONEBUF};
 
 /// RXCTRL register + RXEN bit (datasheet §8.2.3.8.10).
 pub const REG_RXCTRL: u64 = 0x03000;
@@ -55,9 +58,12 @@ pub const XDCTL_ENABLE_PM: u32 = 1 << 25;
 pub const EIMS_MISC_VECTOR: u32 = 1;
 pub const REG_EIMS_PM: u64 = 0x00880;
 
-/// Quiesce the datapath for suspend or detach. `wol` arms wake-up
-/// (suspend only); detach passes `None`.
-pub fn suspend_plan(bank: &mut impl RegBank, wol: Option<WolConfig>) {
+/// FCTRL: `IXGBE_FCTRL_PMCF`, `IXGBE_FCTRL_DPF`.
+const FCTRL_PMCF: u32 = 1 << 12;
+const FCTRL_DPF: u32 = 1 << 13;
+
+/// Quiesce the datapath for detach.
+fn quiesce(bank: &mut impl RegBank) {
     // 1. Mask all extended interrupts.
     bank.write32(REG_EIMC_PM, 0xFFFF_FFFF);
     // 2. Stop the receiver at the master enable.
@@ -69,11 +75,50 @@ pub fn suspend_plan(bank: &mut impl RegBank, wol: Option<WolConfig>) {
     if let Some(rx) = rx_queue_regs(0) {
         bank.clear_bits(rx.rxdctl, XDCTL_ENABLE_PM);
     }
-    // 4. Wake-up: arm, or leave the filter set cleared.
+}
+
+/// The wake-up of `__ixgbe_shutdown`, once the reset took the receive filter:
+/// arm `wol`, or leave the filter set cleared.
+pub fn set_wake(bank: &mut impl RegBank, wol: Option<WolConfig>) {
     match wol {
-        Some(cfg) => cfg.arm(bank),
+        Some(cfg) => {
+            // `ixgbe_set_rx_mode`. Multicast packets reach the wake-up filters,
+            // and the function asks for the bus no more.
+            bank.write32(REG_FCTRL, FCTRL_BAM | FCTRL_DPF | FCTRL_PMCF | FCTRL_MPE);
+            bank.set_bits(REG_CTRL, link::CTRL_GIO_DIS);
+            cfg.arm(bank);
+        }
         None => WolConfig::disarm(bank),
     }
+}
+
+/// The link's part of `__ixgbe_shutdown`, once the port is reset and
+/// [`set_wake`] ran: the optics, the MAC and the copper PHY keep the link only for a port
+/// that wakes the system. The resume needs no counterpart on the 82599 and the
+/// X540: its reset has the link service set the link up again.
+pub async fn suspend_link<B: RegBank, D: Delay>(
+    bank: &mut B,
+    d: &mut D,
+    info: &MacInfo,
+    state: &mut LinkState,
+    wake: bool,
+) {
+    if info.laser_ctl {
+        if wake {
+            link::enable_tx_laser(bank, d).await;
+        } else {
+            link::disable_tx_laser(bank, d);
+        }
+        state.laser_on = wake;
+    }
+    if wake {
+        return;
+    }
+    if info.kind == MacKind::Mac82599 {
+        link::stop_link_on_d3(bank, d);
+    }
+    // Linux ignores the result too: the PHY then stays on.
+    let _ = phy::set_port_power(bank, d, info, &mut state.phy, false);
 }
 
 /// Rebuild the DMA datapath after resume, in place, from the
@@ -89,12 +134,12 @@ pub fn suspend_plan(bank: &mut impl RegBank, wol: Option<WolConfig>) {
 /// base / length / head / tail, then set enable) and NARF's own
 /// bring-up values (RX tail = ring_len - 1 after all descriptors
 /// are armed, SRRCTL 2K advanced one-buffer, FCTRL BAM|UPE|MPE, RXCTRL RXEN).
-/// The caller (`Ixgbe::resume`) zeroes the TX ring memory and
+/// The caller (`Ixgbe::recover_inner`) zeroes the TX ring memory and
 /// re-arms the RX descriptors from the retained slot buffers
 /// before calling this; this plan only programs registers.
 /// `srrctl_bsize` is the SRRCTL.BSIZEPKT value (1 KiB units) for
 /// the programmed MTU (issue #802) — 2 at the 1500 default, 10 at
-/// 9710. The caller owns MAXFRS: `Ixgbe::resume` reprograms it
+/// 9710. The caller owns MAXFRS: `Ixgbe::recover_inner` reprograms it
 /// from the stored MTU after this plan runs.
 pub fn resume_rebuild_plan(
     bank: &mut impl RegBank,
@@ -145,9 +190,10 @@ pub fn resume_rebuild_plan(
     Ok(())
 }
 
-/// Detach extras, after [`suspend_plan`] with no WoL: tell
-/// firmware the driver is gone.
+/// Stop the port, with no wake-up, and tell firmware the driver is
+/// gone.
 pub fn detach_plan(bank: &mut impl RegBank) {
-    suspend_plan(bank, None);
+    quiesce(bank);
+    set_wake(bank, None);
     bank.clear_bits(REG_CTRL_EXT_PM, CTRL_EXT_DRV_LOAD_PM);
 }

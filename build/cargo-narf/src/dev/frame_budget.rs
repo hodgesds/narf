@@ -110,6 +110,8 @@ pub const BUDGET: u64 = 8 * 1024;
 /// How many of the functions that a large generic shim calls are named, to
 /// tell whose state it holds.
 const SHIM_CALLEES: usize = 8;
+/// The same for a function that is new over the budget.
+const NEW_CALLEES: usize = 24;
 
 /// How far under its ceiling the worst path may be before the ceiling has to
 /// be lowered.
@@ -492,7 +494,7 @@ fn is_generic_shim(name: &str) -> bool {
         || name == "narf_scheduler::tcb::poll_erased"
 }
 
-/// What the largest instance of the shim `name` calls directly, by name and
+/// What the largest instance of the function `name` calls directly, by name and
 /// without other shims: which caller's state it holds.
 fn shim_callees(
     name: &str,
@@ -908,7 +910,13 @@ pub fn check(elf: &Path, list: &Path, enforce: bool, variant: Option<&str>) -> R
     let mut notes = Vec::new();
     for (name, size) in &over {
         if !allowed.contains_key(name.as_str()) {
-            problems.push(format!("  {size:>7}  {name}  (new; budget {BUDGET})"));
+            // Of a generic function, what it calls tells the instance.
+            let callees = shim_callees(name, &image.raw_frames, &image.calls);
+            let shown = &callees[..callees.len().min(NEW_CALLEES)];
+            problems.push(format!(
+                "  {size:>7}  {name}  (new; budget {BUDGET}; calls {})",
+                shown.join(", ")
+            ));
         }
     }
     for (name, entry) in &allowed {

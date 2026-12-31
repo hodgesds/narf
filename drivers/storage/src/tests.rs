@@ -2450,6 +2450,41 @@ kernel_test_in!(
     smoke_ahci_hba_init_restores_firmware_config
 );
 
+/// D3 can reset the registers that only firmware programs. The resume has them
+/// from the bring-up, or the ports would be gone.
+fn smoke_ahci_hba_reinit_after_d3() -> TestResult {
+    use crate::ahci::{hba_disable_irq, hba_global_init, hba_reinit};
+    let cap = (1 << 31) | (1 << 28) | (1 << 27) | 5;
+    let m = ModelHba::new(cap, 0x0001_0301, 0x15, 1, 0);
+    m.set(m_port_cmd(2), 1 << 18);
+    let Ok(cfg) = hba_global_init(&m) else {
+        return TestResult::Fail("hba_global_init failed on a healthy model");
+    };
+    m.set(M_GHC, m.get(M_GHC) | 0b10);
+    hba_disable_irq(&m);
+    if m.get(M_GHC) != 1 << 31 {
+        return TestResult::Fail("the interrupts must be off before D3");
+    }
+    for (reg, value) in [
+        (M_CAP, cap & !((1 << 27) | (1 << 28))),
+        (M_PI, 0),
+        (M_GHC, 0),
+        (m_port_cmd(2), 0),
+    ] {
+        m.set(reg, value);
+    }
+    m.hr_reads.set(3);
+    match hba_reinit(&m, &cfg) {
+        Ok(again) if again == cfg => {}
+        _ => return TestResult::Fail("the HBA must come back as it was probed"),
+    }
+    if m.get(M_CAP) != cap || m.get(M_PI) != 0x15 || m.get(m_port_cmd(2)) != 1 << 18 {
+        return TestResult::Fail("the firmware's values must be back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/ahci", smoke_ahci_hba_reinit_after_d3);
+
 /// Port-level AHCI register model: PxCMD.CR follows ST and FR follows FRE
 /// (the engines stop at once) except on `stuck` ports, whose CR stays set
 /// once set; `stick_on_start` ports latch CR the moment ST is written.

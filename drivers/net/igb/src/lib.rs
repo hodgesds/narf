@@ -13,8 +13,8 @@
 //! `module` build (`module_probe`) re-implements the queue-0 bring-up and
 //! datapath over the device KABI and the shared module platform
 //! (`drivers/net/module_platform.rs`): reset, MAC, advanced-descriptor RX/TX
-//! rings, single-vector MSI-X (or polling), link reporting and an exit-time
-//! DMA quiesce.
+//! rings, single-vector MSI-X (or polling), link reporting, system sleep with
+//! Wake-on-LAN and an exit-time DMA quiesce. `nvm.rs` makes it GPL-2.0-only.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -34,6 +34,13 @@ pub use narf_drivers_net_core::*;
 #[cfg(feature = "builtin")]
 pub mod igb;
 
+/// What the NVM and the board say about Wake-on-LAN, for both builds.
+#[path = "igb/nvm.rs"]
+pub mod nvm;
+/// The sleep and the Wake-on-LAN of both builds.
+#[cfg_attr(feature = "module", allow(dead_code))] // The module needs a part.
+pub mod sleep;
+
 #[cfg(feature = "module")]
 mod module_probe;
 
@@ -41,7 +48,7 @@ narf_driver! {
     name: "igb",
     module: {
         version: "0.1.0",
-        license: "GPL-2.0-or-later",
+        license: "GPL-2.0-only",
         author: "narf",
         description: "Intel I210/I211/82576/I350 1GbE NIC",
         target_domain: "net",

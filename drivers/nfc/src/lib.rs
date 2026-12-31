@@ -26,6 +26,10 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub mod nxp_pn553;
+/// ST21NFC NFCC model for panther (Pixel 7 D4, #5728):
+/// DT admission, power sequencing, NCI session, fail-closed
+/// vendor/NFCEE groups; eSE out of scope.
+pub mod st21nfc;
 
 #[cfg(any(test, feature = "kernel-test"))]
 pub mod tests;

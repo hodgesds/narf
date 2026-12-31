@@ -8,9 +8,8 @@
 //! - **`s2idle_bug_mmio`:** at restore, clear bit 0 of the FCH PM scratch
 //!   byte (`amd_pmc_skip_nvme_smi_handler`), which skips a firmware SMI
 //!   that mishandles NVMe's D0 transition.
-//! - **`spurious_8042`:** IRQ1 must not wake the system (`amd_pmc_wa_irq1`).
-//!   NARF's s2idle park masks every discrete IRQ, IRQ1 included, and only
-//!   SCI-funneled sources wake it, so nothing more is needed.
+//! - **`spurious_8042`:** IRQ1 must not wake the system (`amd_pmc_wa_irq1`):
+//!   the keyboard's `power/wakeup` turns `disabled` as a suspend begins.
 //! - **`need_suspend_delay`:** 2.5 s before each S0i3 entry.
 use alloc::string::String;
 

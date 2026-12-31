@@ -4439,8 +4439,9 @@ and their group for good, keep their count, and count nothing if they are
 enabled again. An event of a PMU that several CPUs share, and with it its group,
 goes on at another online one of those, if there is one, with the count and the
 times it has (`perf_pmu_migrate_context`). An event of a task counts again as
-soon as its task runs, there or elsewhere. In s2idle, where Linux leaves the CPUs online, and for the boot
-CPU, the events only pause. An event for a CPU that is down is `ENODEV`. On
+soon as its task runs, there or elsewhere. The events of the boot CPU only pause.
+Suspend-to-idle takes no CPU down, and perf does not see it. An event for a CPU
+that is down is `ENODEV`. On
 aarch64 the PMU of a CPU that runs again is reset before any event gets a
 counter there (`cpu_pm_pmu_notify`, `arm_perf_starting_cpu`).
 `time_enabled` advances while the event is enabled and its context is

@@ -981,10 +981,13 @@ Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
    notifiers): the hwrng feeder finishes its read and starts no other.
    Hibernation does the same before its filesystem sync, and
    `software_resume` before it reads the image (`PM_RESTORE_PREPARE`).
-2. Freeze user tasks (`freeze_processes`). One that does not freeze aborts the
-   suspend: `SuspendError::Aborted`, with the failure at `SuspendStep::Freeze`.
-3. Prepare the `AsyncSystemPm` devices, then freeze the kernel threads
-   (`freeze_kernel_threads`).
+2. Freeze user tasks (`freeze_processes`), then the kernel's freezable work
+   (`freeze_kernel_threads`), as `suspend_freeze_processes` does. One that does
+   not freeze aborts the suspend: `SuspendError::Aborted`, with the failure at
+   `SuspendStep::Freeze`. Hibernation freezes in the same order.
+3. Prepare the `AsyncSystemPm` devices, and wait for the AML evaluations that
+   other tasks began meanwhile (`freezer::wait_for_aml`). A USB bus goes down
+   here, so writeback to a disk on it has to be finished.
 4. Suspend every device (`device_pm`, reverse registration order).
 5. Save the remaining CPU state, suspend the timekeeper and enter the
    low-power state (arch-specific). For S3 the wake sources' interrupts stay on
@@ -993,6 +996,12 @@ Flow of `suspend_async` and the s2idle equivalent (`suspend_frozen`):
    entries saved before the sleep (`ioapic_resume`), resume the timekeeper
    with the length of the sleep, restart the HPET and its tick broadcast
    (`timer_pump::resume`), then the devices, and undo steps 3, 2 and 1.
+
+`suspend::set_display_engine_off(bool)` is the GPU driver's word, given in its
+part of step 3 of a suspend-to-idle and taken back at its resume, that the
+display engine is off in this sleep. An SoC driver reads it with
+`suspend::display_engine_off()` to know whether to expect S0i3. The default is
+"on".
 
 The synchronous entries `suspend` and `suspend_to_idle` start at step 4. A
 wakeup event during any of steps 2 to 4 (`pm_wakeup_pending()`) aborts the
@@ -1031,7 +1040,7 @@ slots and firmware enters them in different modes:
   the boot CPU's speculation-control MSRs that
   `save_resume_context` saved (`narf_arch::x86_64::pm_msr`, Linux
   `msr_restore_context`; `arch/specification/cpu-security.md`,
-  "System sleep"), and only then runs the device resume hook.
+  "System sleep"), and only then runs the resume hook.
 - `FirmwareWakingVector` (+12): firmware enters it in real mode,
   at a sub-1 MiB address. The kernel copies a real-mode stub to
   phys 0x8000 (the AP trampoline page, dead after bring-up) and
@@ -1169,7 +1178,7 @@ device (`narf_bus::device_link::probing_device`), or named by
 `device_pm_add_device`, acts for that bus device. The first registration of
 a device is its own: its parent is the registration of the nearest PCI
 bridge above it, and its device links' suppliers (`narf_bus::device_link`)
-come before it too. A later registration of the same device is the first's
+come before it too, as does the bus's registration of a PCI function (§3.5a). A later registration of the same device is the first's
 child. `set_device_pm_parent` names a parent for any registration. Each
 transition orders the registrations into a `dpm_list` (superiors first,
 registration order otherwise; a cycle drops its open edges). A registration
@@ -1204,11 +1213,12 @@ earlier successful hook before it returns `SuspendError::Aborted`.
 The coordinator passes its actual target: s2idle uses `S0Idle`, suspend-to-RAM
 uses `S3`, hibernation `S4`. For `S4`, preparation is Linux's `freeze`: the
 device is quiesced and whatever must outlive power loss is moved into system
-memory, which the image captures. Nothing runs between the snapshot and power
-off (Linux's `thaw` and `poweroff` for a normal hibernation leave a frozen
-device alone). The paired resume is `restore` in the resumed image, or `thaw`
-after a failed snapshot or write; the device may have lost power either way.
-No coordinator enters `S4` yet. `prepare_suspend_target` defaults to the
+memory, which the image captures. `hibernate` (§3.6.0f) prepares for `S4`, and
+the hooks stay prepared until it ends: while the image is written and the
+machine powers off, only the synchronous callbacks run (`thaw_all_devices`,
+`poweroff_all_devices`). The paired resume is `restore` in the resumed image, or
+`thaw` after a failed snapshot or write; the device may have lost power either
+way. `prepare_suspend_target` defaults to the
 existing no-argument preparation so current drivers retain their behavior. The legacy
 `prepare_async_system_pm()` entry remains the S3 wrapper. Firmware wake
 owners use the target for `_DSW(enable,Sx,Dx)` instead of guessing it from
@@ -1229,7 +1239,10 @@ retains those independent providers and includes the wake tests as well.
 `lps0` is Linux's `drivers/acpi/x86/s2idle.c` LPS0 half:
 
 ```rust
-pub trait Dsm { fn call(&mut self, uuid: [u8; 16], revision: u64, function: u32) -> Option<narf_aml::Value>; }
+pub trait Dsm {
+    fn path(&self) -> &str;
+    fn call(&mut self, uuid: [u8; 16], revision: u64, function: u32) -> Option<narf_aml::Value>;
+}
 pub struct Lps0 { pub amd: bool, pub vendor: Option<u32>, pub microsoft: Option<u32> }
 impl Lps0 {
     pub fn attach(dsm: &mut impl Dsm, amd: bool, hid: Option<&str>) -> Option<Self>;
@@ -1241,6 +1254,7 @@ pub fn setup() -> bool;              // lps0_device_attach, x86_64 Subsys initca
 pub fn attached() -> bool;
 pub fn register(handler: &'static dyn Handler);   // acpi_register_lps0_dev
 pub fn has_handler(name: &str) -> bool;
+pub fn begin();                      // acpi_s2idle_begin_lps0
 pub fn prepare_late(); pub fn check(); pub fn restore_early();
 ```
 
@@ -1255,7 +1269,7 @@ above 0x3 left by one and set bit 0. Calls after function 0 use revision 0
 on AMD and 1 on Intel, and a function runs only if its mask lists it.
 
 Suspend-to-idle calls `prepare_late` after the device fan-out and the
-framebuffer blank, before the IRQ mask:
+framebuffer blank, before the other CPUs stop:
 - screen off;
 - LPS0 entry (on AMD the vendor entry comes before the Microsoft Modern
   Standby pair, on Intel after it);
@@ -1268,8 +1282,16 @@ framebuffer blank, before the IRQ mask:
 - the Microsoft exit, display-on intent and Modern Standby exit;
 - screen on.
 
-Without an attached device all three do nothing. The constraint checks
-(`lpi_check_constraints`, which only log) are not done.
+Without an attached device all three do nothing, nor with
+`acpi.sleep_no_lps0=1`. The handler registered last runs first.
+
+With `acpi.check_lps0_constraints=1` the first `begin` reads the vendor's list of
+device constraints (function 1), in AMD's shape or in Intel's. `prepare_late`
+compares it with the devices before the screen-off call. A device in a lighter
+power state than its minimum keeps the machine from its deepest state and is
+named in the log: `LPI: Constraint not met; min power state:D3hot current power
+state:D0`. One whose power the firmware does not control is named once. With
+`pm_debug_messages` each `_DSM` transition is logged.
 
 ### 3.3a Typed PCI firmware policy metadata
 
@@ -1354,9 +1376,10 @@ PM's `acpi_enable_gpe` references coexist with a lease. Both firmware methods ma
 an existing failing method is a failure. The GPE lease preserves pre-existing
 and subsequently requested runtime enables. D3cold is refused because the
 power-resource/auxiliary-supply owner is absent. The route owner does not
-change D-state, claim native Root Port PME service or write a bridge through
-an endpoint capability. The current platform has no native PCIe-PME `_OSC`
-takeover; this API is specifically the firmware-owned route.
+change D-state or write a bridge through an endpoint capability. This API is the
+route that the firmware owns. Where `_OSC` gave PME to the system, the interrupt
+of the root port wakes it too while a route is armed (`narf_bus::pcie_pme`), and
+the PME status of the function is left to the owner of the route.
 
 `admits(SleepState, WakeState)` also checks the exact endpoint's optional
 `_S0W` or `_S3D`/`_S3W` bounds before choosing its D-state. An ancestor's
@@ -1401,9 +1424,8 @@ claim/release handoff, so failed second claims and old host cleanup cannot
 erase another generation's observed wake.
 
 The SCI hard-IRQ path calls `note_gpe_irq` before deferring AML. It performs
-atomic recording and latches s2idle wake only for a currently leased GPE.
-Recorded leased-GPE evidence survives the park entry's generic-latch clear
-until terminal cleanup; SCI has already W1C-cleared its physical status and
+atomic recording and ends a suspend in progress only for a currently leased
+GPE. Recorded leased-GPE evidence stays until terminal cleanup; SCI has already W1C-cleared its physical status and
 must not be assumed to retrigger it. This adds no aarch64 wake route: fixed
 FADT byte-port GPE/SCI ownership is currently x86_64-only, and the existing
 aarch64 production s2idle gate remains closed. A route alone does not
@@ -1425,7 +1447,8 @@ pub fn suspend_to_idle(cap: &Cap<Power, Invoke>) -> Result<(), SuspendError>;
 pub async fn suspend_to_idle_async(cap: &Cap<Power, Invoke>) -> Result<(), SuspendError>;
 pub fn s2idle_supported() -> bool;   // the platform could park
 pub fn s2idle_available() -> bool;   // the state can be entered now
-pub fn note_wake_event(source: WakeSource);
+pub struct S2idleOps { pub prepare: fn(), pub wake: fn() -> bool, pub restore: fn() }
+pub fn s2idle_set_ops(ops: S2idleOps);
 pub fn enable_production_s2idle(cap: &Cap<Power, Invoke>) -> Result<bool, SuspendError>;
 ```
 
@@ -1436,20 +1459,134 @@ semantics differ: no `\_S3_` / FADT requirement (`s2idle_supported()` needs
 an arch park primitive plus a wake source deliverable under the park mask),
 no CPU context save or resume trampoline (the
 CPU never loses power — execution stays in the caller's frame), no TSC
-snapshot, no `\_PTS` / FACS / PM1 write. The platform step masks every IRQ
-vector except the wake allowlist (`wake_irq_allowlist()`: the vector the
-platform installed the ACPI SCI handler on, recorded in `narf_acpi` by the
-install path — not a FADT-derived value — plus every driver line armed with
-`narf_interrupts::wake::enable_irq_wake`, Linux's `IRQD_WAKEUP_ARMED` lines
-left enabled by `suspend_device_irqs`) and
-parks via `narf_arch::idle_halt_then_disable` until a wake source latches an
-event with `note_wake_event`, or an armed driver line fires inside the
-`narf_interrupts::wake::set_suspend_window` the park holds open
-(`wake_event_pending()` also reads `narf_interrupts::wake::wakeup_pending()`).
-A hard wakeup event (`narf_bus::wakeup::pm_wakeup_hard_event`) since the suspend
-began ends the park as well, so an RTC alarm that goes off while the devices
-suspend is not slept through. Both kinds of event interrupt the parked CPU if
-they arrive at another one (`s2idle_wake`).
+snapshot, no `\_PTS` / FACS / PM1 write.
+
+The order is `suspend_enter`'s: the devices' suspend and late suspend, the
+platform's `prepare`, the devices' noirq suspend, the LPS0 entry, the
+`pm_test` level `platform`, the loop, and all of it back in reverse
+(`device_pm::set_platform_noirq` puts `prepare` and `restore` between the late
+and the noirq phase). `pm_test` `devices` ends after the devices' suspend, for
+S3 too: their late and noirq suspend do not run, and the platform is left alone.
+
+Every CPU stays online in the loop and waits in its deepest idle state, without
+which the package does not reach its own (`s2idle_cpus.rs`). The tasks of the
+other CPUs do not run: `nonboot_cpu::disable_nonboot_cpus(false)` parks their
+executors between polls (scheduler §3.5.1), and `cpu_lifecycle::set_parked_idle`
+gives a parked CPU its wait. `s2idle_enter` sets the state, interrupts them all
+(`wake_up_all_idle_cpus`), and each then does what `cpuidle_enter_s2idle` does:
+`tick_freeze` stops its timer, and the last CPU stops the clocks
+(`timekeeping_suspend`); the CPU waits in the idle state with the longest exit
+latency that user space has not turned off, other than C1, by MWAIT or by the I/O
+port of its `_CST`, with interrupts off (`executor::prepare_s2idle`,
+`enter_s2idle`); `tick_unfreeze` starts the clocks again on the first CPU that is
+back. A wakeup ends the wait of the suspending CPU, which then interrupts the
+others, and between two waits they halt with their timers running. `stateK/s2idle`
+in sysfs counts those waits.
+
+A CPU with no such state stops neither its timer nor the clocks, as in
+`cpuidle_idle_call`: it takes its deepest idle state without them
+(`executor::prepare_deepest`), often a halt, with only its tick stopped. The
+clocks then run in the whole sleep, since only the last CPU stops them, and
+`stateK/usage` counts the wait. `scheduler::touch_stall_watchdog` tells the stall
+watchdog after each wait that no CPU was to serve its tasks up to then. Perf
+events stay on the counters of their CPUs.
+
+`cpu_wakeup_latency_qos_limit` (`narf_power_core::qos`) bounds the exit latency of
+the state that a CPU may take in the sleep. A program sets it with
+`/dev/cpu_wakeup_latency`, as it sets the limit for a running system with
+`/dev/cpu_dma_latency` (`cpu_latency_dev.rs`, `kernel/power/qos.c`): an open file
+is a request, a write gives it microseconds, a read the smallest of all requests.
+The governor obeys both (`cpuidle_governor_latency_req`), and a new limit for the
+running system wakes the idle CPUs (`scheduler::wake_up_all_idle_cpus`).
+
+`iosf_mbi::PmicBus::block` keeps the P-Unit of a Bay Trail or Cherry Trail off the
+I2C bus to the power chip until its result is dropped
+(`iosf_mbi_block_punit_i2c_access`). The first user asks for the semaphore, for up
+to 500 ms, and the last one gives it back. Meanwhile a request of 0 us keeps the
+CPUs out of deep idle states, as entering one would need the P-Unit to use the bus.
+`pmic_bus()` is the bus of this machine, if it has the mailbox
+(`narf_bus::iosf_mbi`).
+
+`lpss_iosf` lets the two DMA controllers of the LPSS in a Bay Trail or Cherry Trail
+sleep, which the firmware cannot (`lpss_iosf_enter_d3_state` and `_exit_d3_state` of
+`drivers/acpi/x86/lpss.c`). A driver calls `enter_d3_state()` after its LPSS device
+went to sleep. The DMA controllers follow if the PMC (`pmc_atom_read`) says that no
+other device of the LPSS or the storage controllers runs. `exit_d3_state()`, before
+a device wakes, wakes them first. The I2C and SPI drivers do this, at run time and
+in a suspend-to-idle.
+
+`acpi_lpss::PowerDomain` is `acpi_lpss_pm_domain` for one device: it keeps the private
+registers, runs the ACPI methods and calls `lpss_iosf`. It takes the ports from Skylake
+on too (`drivers/mfd/intel-lpss.c`). `PlatformPm` calls a driver (`PlatformDriver`)
+around it, at run time and in a sleep, always with the power on: the driver's suspend
+is in the suspend phase and the power goes in the late one.
+
+`serial_pm` gives the serial drivers their sleep, since they lie below this crate. A PCI
+port is shut down and programmed again (`pciserial_suspend_one`). `probe_lpss` finds the
+ports of an LPSS (`8250_dw.c`), maps them and registers them. Such a port has neither
+clock nor power while nobody has it open (`dw8250_runtime_suspend`):
+`registry::opened` and `closed` of the serial crate are its users.
+
+`sdhci_acpi` finds the SD hosts of Intel chips in the ACPI tables and says what is behind
+each: an eMMC, an SD slot or an SDIO card (`sdhci_acpi_uids`). `Host::power_on` gives the
+host and its card power for the probe, and `Host::attach` puts the host and its driver into
+the `PlatformPm` above. A host without a driver sleeps (`Host::leave_off`), as the DMA
+controllers of the LPSS wait for every one of them. The driver never runs before the bridge
+of a Bay Trail was set again (`sdhci_acpi_byt_setting`).
+
+`pmc_atom` is that PMC (`drivers/platform/x86/pmc_atom.c`). At boot it keeps the LPC
+clock and the GPIOs from ending S0ix and registers the clocks that the chip gives to
+the board (`clk-pmc-atom.c`): `pmc_plt_clk_0` to `_5`, of which 3 is also `mclk` and
+4 `ether_clk`. What the firmware left on and no driver took stops at the end of the
+boot, unless the command line has `clk_ignore_unused` or the machine is one of
+`critclk_systems`. In `/sys/kernel/debug/pmc_atom/`, `dev_state` has the devices that
+sleep, `pss_state` the power islands that are off and `sleep_state` the time in each
+S0ix state. Before the CPUs wait in a suspend-to-idle, the log gets each device and
+clock that keeps the chip from S0i3. `system::power_off` uses `pmc_power_off` if the
+machine is still on after ACPI S5, or if the firmware has no S5.
+
+`can_reach_deepest_state()` says whether the hardware can reach its deepest state
+in this sleep: every CPU has such an idle state within the latency limit, and the graphics driver has said
+in its suspend that the display engine is off (`suspend::set_display_engine_off`). Each
+sleep begins with the display engine on.
+
+From the devices' noirq suspend to their noirq resume no device interrupt runs a
+handler (`narf_interrupts::wake::suspend_device_irqs`), and what arrives is
+delivered at `resume_device_irqs`, before any device's `resume_early`: the
+drivers wait for their interrupts in their resume, and a device that raises none
+before its last is served, such as the i8042, would stay silent otherwise. A line
+armed with `narf_interrupts::wake::enable_irq_wake`, the SCI among them, ends the
+sleep (`pm_system_wakeup`). The CPUs wait with their timers off
+(`timer_pump::tick_suspend_local`), as the clock stands still. A wakeup event at
+another CPU interrupts the one that runs the suspend (`s2idle_wake`).
+
+S3 suspends the device interrupts at the same place and resumes them there on
+every way out, after a sleep and after an attempt that stopped before it. The SCI
+stays on (`set_no_suspend`; its vector is the one its handler was installed on,
+recorded in `narf_acpi`, not a FADT-derived value), since an event before the
+sleep must still end the suspend. The wake hook brings back only what
+`syscore_resume` does in Linux: the LAPIC, interrupt remapping, the IOAPICs and
+the clocks. The firmware leaves the sleep state, the other CPUs start, and then
+the devices resume, with their interrupts, in the thread that suspended them.
+
+`s2idle_loop` asks the platform's `wake` before each halt, with interrupts
+enabled and the clocks running; only the wait itself stands outside
+CLOCK_MONOTONIC. No task runs there, so `wake` does in place what the interrupt
+was about, and answers whether to wake up. The ACPI operations are the EC
+driver's (`drivers/` §3, `ec_s2idle.rs`). What they need of deferred work goes
+through `acpi_work`: `acpi_os_execute` queues work for a task of its own,
+except while the suspend path holds the work and runs it itself (`hold`,
+`run_queued`, `release`). An interrupt handler cannot allocate, so one with ACPI
+work of its own (the GPIO events of `_AEI`) marks it pending for its task and
+registers how to run it (`register_source`). The battery's check after a notification is such
+work, so a battery at its critical level or at its alarm ends the sleep. A
+suspend whose loop would start while a task that was stopped is inside an AML
+method aborts: the loop could not get that task's mutexes.
+
+A hard wakeup event (`narf_bus::wakeup::pm_wakeup_hard_event`, or
+`acpi_pm_wakeup_event` while ACPI events are handled for suspend-to-idle) at any
+time since the suspend began ends it, so an RTC alarm that goes off while the
+devices suspend is not slept through.
 
 A sleep state is offered only while it can be entered: `s2idle_available()` /
 `s3_available()`, that is supported and armed. LINUX-GAP: Linux always offers
@@ -1472,11 +1609,8 @@ sleeps. Suspend-to-idle has no step for `processors` and `core`. As in Linux's
 `request_sleep`, with a warning and `-EAGAIN`, which `suspend_stats` records.
 
 Platform scope: the s2idle park is x86_64-only today. No aarch64 wake source
-exists yet — the allowlist is empty there, so the park snapshot would mask
-every SPI (INTID 32..=255) while the wake latch's only setters are IRQ
-handlers, and a production park could never observe a wake event.
-`s2idle_supported()` therefore returns `false` on aarch64 until an aarch64
-wake source (allowlist entry plus a latching handler) lands (#868); the
+exists yet, so nothing could end the park there. `s2idle_supported()` therefore
+returns `false` on aarch64 until a wake line is armed there (#868); the
 `/sys/power/state` surface below inherits the gate, so `freeze` is neither
 listed nor accepted there. The park machinery itself is arch-neutral and
 stays exercised on aarch64 through the bounded test entry only.
@@ -1509,13 +1643,7 @@ capability model, since the writer holds no Power cap.
 
 As built: the hook is installed by the platform power-service
 composition (`drivers/platform`, Stage::Late, alongside the action
-executor), and the wake latch's production callers are the
-platform EC SCI funnel (`PlatformEvent` → the matching
-`WakeSource`, latched before the event fans out to subscribers),
-the CMOS RTC's alarm (in the SCI's handler itself, `drivers/` §3.13),
-the button drivers (power / sleep press), and the lid driver
-(open only — a close requests suspend through the service, it is
-not a wake source). With no composition installed the store keeps
+executor). With no composition installed the store keeps
 its fail-closed shape: a supported state's write is refused
 `ENODEV`, never silently dropped.
 
@@ -1530,7 +1658,9 @@ current state alone, `off`; a written `mem` becomes the `mem_sleep` choice;
 `reboot`, `suspend`, `test_resume`; `[disabled]` / `EPERM` without
 hibernation; `system::current_hibernation_mode` drives the S4 power-down:
 `suspend` restarts the secondary CPUs after the write and runs the
-`mem_sleep` suspend core inside the hibernation's claim, a wake drops the
+`mem_sleep` suspend core inside the hibernation's claim, with the async
+prepare bracket resumed from S4 and prepared again for that state (and for S4
+again if the suspend fails); a wake drops the
 image and a failure powers down as `platform`/`shutdown`, which stays the
 mode; `test_resume` reads the written image back through the resume path
 (`resume_from` with the CPUs already stopped) and restores it without a
@@ -1561,13 +1691,31 @@ offers `none freezer devices platform core`, and takes `processors` with more
 than one CPU online — the abort points of the S3 core; the s2idle core has
 those up to `platform` — waits 5 s at the level, unwinds and reports
 success; `pm_print_times` times device-PM callbacks, `pm_debug_messages`
-gates the PM core's extra console lines).
+gates the PM core's extra console lines), and `pm_trace` / `pm_trace_dev_match`
+(`pm_trace`).
+
+`pm_trace` (off by default; `drivers/base/power/trace.c`) leaves a trace of a
+suspend in the CMOS RTC's date and time, which a hard reset keeps. While it is
+on, each device callback of a suspend or resume writes a user part (0 before it,
+its error after it, modulo 16), a hash of the step (modulo 997) and a hash of
+the device's registered name (modulo 1009), in Linux's encoding; the devices
+then suspend one after the other. Suspend-to-idle adds steps of its own between
+the devices' suspend and resume, which Linux does not have: the platform's
+prepare and restore, the LPS0 entry and exit, the other CPUs, each wakeup check
+and each halt. The next boot prints `Magic number: user:step:device`, a
+`hash matches file:line` with the step's name for the line in `pm_trace.rs`, and
+the devices with the hash, which `pm_trace_dev_match` lists too. It has to start
+within three minutes of the hang. From the first trace to the end of the suspend
+the RTC is no clock: reading it is `EIO`, so no alarm can be set, and the
+persistent clock is absent. The driver of the CMOS RTC provides the clock
+(`pm_trace::init`); without one nothing is traced.
 
 ```rust
 pub fn mem_sleep::current() -> MemSleep;  pub fn mem_sleep::set(MemSleep) -> Result<(), ()>;
 pub fn suspend_stats::pm_report_hw_sleep_time(us: u64);  pub fn suspend_stats::pm_report_max_hw_sleep(us: u64);
 pub async fn pm_sync::pm_sleep_fs_sync() -> Result<(), ()>;  pub fn pm_sync::{sync_on_suspend_enabled, pm_async_enabled};
 pub fn pm_debug::{test_level, set_test_level, suspend_test, print_times, debug_messages};
+pub fn pm_trace::{enabled, rtc_valid}() -> bool;  pub fn pm_trace::init(time: &MagicTime, write: fn(&MagicTime));
 pub fn hibernate::snapshot::{image_size, reserved_size, set_image_size, set_reserved_size, image_target};
 pub fn narf_bus::wakeup_count::{pm_get_wakeup_count, pm_save_wakeup_count, pm_wakeup_pending};
 pub fn narf_bus::wakeup_count::{arm_wait, disarm_wait}(id: u64 /* , &Waker */);
@@ -2481,6 +2629,7 @@ impl RuntimePmDevice {
     pub fn set_suspended(&self) -> Result<(), RpmError>;
     pub fn enable(&self);
     pub async fn disable(self: &TcbArc<Self>);
+    pub async fn barrier(self: &TcbArc<Self>);               // pm_runtime_barrier
     pub fn ignore_children(&self, enable: bool);
     pub async fn forbid(self: &TcbArc<Self>) -> Result<RpmOk, RpmError>;
     pub fn set_forbidden_active(&self) -> Result<(), RpmError>;
@@ -2561,6 +2710,25 @@ shared node per upstream bridge, which is active and forbidden like an
 unbound Linux bridge. The older `DeviceRuntimePm` registry above remains
 the bare suspend/resume fan-out without usage counting.
 
+`pcie_pme::handle_request` answers the PME messages of `narf_bus::pcie_pme`
+(`pcie_pme_handle_request`): it finds the function with the requester ID, or the
+conventional PCI functions below the root port or PCIe to PCI bridge that spoke
+for them. A function whose PME status is set gets a wakeup event and a resume
+request, its PME goes off, and the PME poll list drops it.
+
+`acpi_pm_domain::AcpiCompanion` is the general ACPI PM domain (Linux v7.4
+`drivers/acpi/device_pm.c`, `acpi_general_pm_domain`) of a platform, I2C or SPI
+device. Its driver calls it at the places where the domain runs in Linux:
+`attach` before the probe (`acpi_dev_pm_attach`, power on), `detach` after the
+unbind (power off), `suspend(wakeup, Wake)` after the driver's runtime or late
+callback (`acpi_dev_suspend`: arm the wake GPE, then the deepest state that the
+target sleep state and `_SxD` / `_SxW` allow), `resume` before the driver's
+(`acpi_dev_resume`: D0, then the GPE off), `needs_resume` for a device that is
+runtime-suspended before a sleep (`acpi_dev_needs_resume`). `fix_up_power` is
+`acpi_device_fix_up_power`: `_PS0` for a device without `_PSC` and power
+resources, which counts as on. `power_off` puts the device into D3cold. The
+`power/acpi` tests cover each of these against a firmware model.
+
 `runtime_pm_sysfs` is the device `power/` group of
 drivers/base/power/sysfs.c (`pm_runtime_attr_group` plus the
 `CONFIG_PM_ADVANCED_DEBUG` files): `runtime_status`, `control` (rw),
@@ -2607,8 +2775,10 @@ fails with EPERM as `pcie_aspm_set_policy` does then.
 // narf_power::pci_pm — Linux pci_bus_type.pm (drivers/pci/pci-driver.c)
 pub enum PciState { D0, D1, D2, D3Hot, D3Cold, Unknown }   // pci_power_t order
 pub trait PciSleepIo: Send + Sync { pmc, read_pmcsr, write_pmcsr, save_state,
-                                    restore_state, delay_us }
-pub struct EcamSleepIo;                 // bus::pci::pme registers, type-0 header + enabled MSI / MSI-X
+    restore_state, delay_us, /* with defaults: */ read_command, suspend_ptm,
+    resume_ptm, clear_root_pme_status, clear_command, disable_enabled_device,
+    reenable_device, wait_for_secondary_bus, port_power }
+pub struct EcamSleepIo;                 // bus::pci::pme registers + bus::pci_state
 pub trait PciPlatformWake: Send + Sync {   // platform_pci_* (drivers/pci/pci.c)
     fn set_wakeup(&self, enable: bool) -> i32;                  // acpi_pci_wakeup
     fn wakeup_valid(&self) -> bool { false }                    // pci_acpi_setup
@@ -2617,6 +2787,9 @@ pub trait PciPlatformWake: Send + Sync {   // platform_pci_* (drivers/pci/pci.c)
     fn get_power_state(&self) -> PciState { PciState::Unknown }
     fn refresh_power_state(&self) {}
     fn choose_state(&self, may_wakeup: bool, d3cold_allowed: bool) -> Option<PciState> { None }
+    fn bridge_d3(&self) -> bool { false }                       // acpi_pci_bridge_d3
+    fn need_resume(&self, bridge: bool, may_wakeup: bool) -> bool { false } // acpi_pci_need_resume
+    fn storage_d3(&self) -> bool { false }                      // StorageD3Enable
 }
 // narf_power::pci_acpi — drivers/pci/pci-acpi.c
 pub struct AcpiPciPlatform;             // impl PciPlatformWake
@@ -2680,9 +2853,12 @@ pub struct AcpiPmTransition;          // begin(state) .. Drop = acpi_pm_end
 pub struct PciDevPm;                    // struct pci_dev's PM fields
 impl PciDevPm {
     pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self>;  // + pci_pm_init
+    pub fn find(device: &BusDevice) -> Option<Arc<Self>>;       // of a function set up before
     pub fn with_io(cap, device, io, platform, power_manageable) -> Arc<Self>;
     pub fn pci_save_state(&self) -> i32;
     pub fn pci_restore_state(&self);
+    pub fn pci_forget_saved_state(&self);                       // pci_load_saved_state(NULL)
+    pub fn acpi_storage_d3(&self) -> bool;                      // + force_storage_d3
     pub fn pci_set_power_state(&self, state: PciState) -> i32;
     pub fn pci_enable_wake(&self, state: PciState, enable: bool) -> i32;
     pub fn pci_wake_from_d3(&self, enable: bool) -> i32;
@@ -2697,7 +2873,52 @@ impl PciDevPm {
 pub struct PciSystemPm;                 // DevicePmOps around a driver's DevicePmOps
 pub fn register_pci_driver_pm(name: &str, pci: Arc<PciDevPm>,
                               driver: TcbArc<dyn DevicePmOps>) -> TcbArc<PciSystemPm>;
+// narf_power::pci_bus_pm: the same callbacks for every other function
+pub fn start();                         // Stage::Late: a PciDevPm for every function
 ```
+
+`pci_bus_pm` gives the bus layer to every PCI function whose driver does not
+use `PciSystemPm` (a registration with `DevicePmOps::handles_pci_power`).
+`attach()` runs before each fan-out (suspend, s2idle, and the freeze and
+poweroff of hibernation). It gives each function a registration of the bus in
+front of all others in `device_pm` (`set_bus_entries`), ports first. The
+driver's registration is its child, so in each phase of a suspend the driver
+runs first and the function after it, and in each phase of a resume the other
+way round. A driver needs no change for it: it finds its function in D0 with
+its configuration in every callback. `prepare` clears `state_saved` and
+`skip_bus_pm`, so a driver may call `PciDevPm::find(..)` and `pci_save_state`
+in its suspend to keep the power of its function to itself. The kinds:
+
+| Function | Sleep |
+| --- | --- |
+| PCIe port or event collector (not with `pcie_ports=compat`) | `narf_bus::pcie_port::{suspend_services, resume_noirq_services, resume_services}`, saved, D3 with `bridge_d3` |
+| with a registration of a driver | saved, `pci_prepare_to_sleep`; left alone when the driver put it into a low-power state |
+| without one: no driver, or one that has no PM callbacks in Linux either (`cxgb4`, `enic`) | bus mastering off, saved, stays in D0 (`pci_pm_default_suspend`) |
+| without one, but its driver put it into a low-power state through `driver_pm` | left alone, its ports may enter D3 |
+| without one, but Linux has callbacks for its driver, and it still masters the bus | left alone in D0, its ports too |
+| display class with a driver | the driver's; its ports stay in D0 while it is in D0 |
+
+`bridge_d3` (`pci_bridge_d3_possible`, `pci_bridge_d3_update`): a root,
+upstream or downstream port may enter D3 when the BIOS is from 2015 or later
+and the board is not on Linux's list, a hot-plug port only when `_OSC` gave
+hot-plug to the system and `acpi_pci_bridge_d3` agrees (`_S0W`, `_PR0`/`_PS0`,
+the root port's `HotPlugSupportInD3`) or it is Intel Thunderbolt;
+`pcie_port_pm=off|force` decides for all. Every function below it must be
+allowed into D3cold and, when it may wake the system, signal PME from there.
+In suspend-to-idle a function that stays in D0 is not touched on either way
+(`pm_suspend_no_platform`), and its port stays in D0. A port that comes out of
+D3cold waits for the functions below it (`pci_bridge_wait_for_secondary_bus`);
+when they do not come up, they are disconnected and nothing touches their
+power again. `pci_fixup` holds the quirks that change a function's sleep: D3hot
+and D3cold delays, `PCI_DEV_FLAGS_NO_D3`, PME states that do not work, and
+`amd_rp_pme_suspend` for the USB4 routers of Rembrandt, Phoenix and Hawk Point.
+It also has `quirk_apple_poweroff_thunderbolt`, which cuts the power of the
+Cactus Ridge controller of a Mac in S3 and S4 by methods of the firmware.
+The firmware may shorten both delays (`pci_acpi_optimize_delay`: `_DSM`
+functions 8 of the host bridge and 9 of the function). The fixups that write
+registers again after a sleep run from `narf_bus::pci_fixup`, for every function
+with or without a driver, at the two places of `pci_pm_resume_noirq` and
+`pci_pm_default_resume`.
 
 `PciDevPm::new` reads PMC once (`pm_cap`, `pme_support`, D1/D2) and runs
 `pci_pm_init`'s tail: a PME-capable function becomes wakeup-capable
@@ -2713,6 +2934,7 @@ driver's callback of the same phase:
   suspend_late / poweroff_late: the driver. suspend_noirq / poweroff_noirq:
   the driver (an error ends the callback; a driver that left the function
   in a low-power state unsaved skips the bus layer), then `pci_save_state`
+  (`narf_bus::pci_state`: the header, the PCI Express capabilities, MSI, MSI-X)
   unless the driver saved, and `pci_prepare_to_sleep` (`pci_target_state`,
   `pci_enable_wake`, the D-state with its 10 ms settle; wake undone if that
   fails); suspend_noirq then marks a D0 function's state unknown.
@@ -2723,8 +2945,8 @@ driver's callback of the same phase:
 - freeze: `state_saved` cleared, the driver; freeze_noirq: the driver, then
   save unless the driver did; no D-state change.
 - thaw_noirq: power up, restore, the driver; thaw: the driver.
-- `pci_dev_pm_ops` has no freeze_late, thaw_early or restore_early: those
-  phases call nothing.
+- `pci_dev_pm_ops` has no freeze_late, thaw_early or restore_early: in those
+  phases the core calls the driver, and the PCI layer does nothing.
 
 `platform_pci_set_wakeup` is the optional `PciPlatformWake`; without one it
 succeeds, as Linux's `acpi_pci_wakeup` does with no wake-capable ACPI
@@ -2829,11 +3051,11 @@ exit without No_Soft_Reset runs `pci_dev_wait(PCIE_RESET_READY_POLL_MS)`
 (Command register until not all-ones, 1/2/4… ms, `-ENOTTY`; failure leaves
 the function D3cold and `pci_power_up` `-EIO`); `PciSleepIo::read_command`
 defaults to ready. Direct-complete is the `device_pm` prepare phase
-above; `PciSystemPm::complete` still forwards to the driver's alone (no
-`pci_dev_complete_resume`). Not modelled: smart-suspend, PTM, RRS
-Software Visibility and
-link retraining in `pci_dev_wait`, the poll list's bridge check,
-`pci_restore_bars`, and the PCIe parts of `pci_save_state`.
+above: `PciSystemPm::prepare` refuses it when `pci_dev_need_resume` says that
+the function cannot stay as it is, and `complete` runs `pci_pm_complete`.
+Not modelled: smart-suspend, RRS Software Visibility and
+link retraining in `pci_dev_wait`, the poll list's bridge check, and
+`pci_restore_bars`.
 
 ### 3.5b PCI interrupt pins
 
@@ -2844,6 +3066,7 @@ impl Intx {
         action: IrqAction) -> Option<Intx>;
     pub fn vector(&self) -> u8;
 }   // Drop is free_irq
+pub fn serve_ports();  // INTx for PCIe ports that cannot send messages
 ```
 
 `Intx::request` resolves the function's pin (x86_64: `_PRT` through
@@ -3219,7 +3442,16 @@ device then rolls the hibernation back with the image consumed
 (`power_down`'s `swsusp_unmark`), any other failure powers off as
 `HIBERNATION_SHUTDOWN`. The restored image returns from step 4 with
 `Captured::Restored`. It frees its copy frames, runs `restore_all_devices`,
-thaws, consumes the image and returns `Ok(())`.
+consumes the image, thaws and returns `Ok(())`.
+
+Every way out of `hibernate` consumes the image once the asynchronous hooks have
+resumed and before the tasks thaw (`discard_image`): only then is a disk on a USB
+bus within reach again. The disk of a controller that lost its registers is a new
+one after the reset, so for up to 10 s the image file is also looked for by its
+locator on every registered device. Before the suspend of the `suspend` mode, as
+before any other sleep, the preparation of the drivers ends with a wait for AML
+evaluations (`freezer::wait_for_aml`); one that does not end powers the machine
+down instead.
 
 `software_resume` is Linux's `software_resume`: a late initcall, reading
 through the normal block and TPM drivers. It follows `narf.resume=<device>
@@ -3255,7 +3487,8 @@ virtual address (`set_resume_context_virt`), reloads the image's EFER, CR3,
 FS/GS bases, RSP, GDT, IDT, CR0 and CR4, and long-jumps back into
 `capture`. Nothing depends on the image's page table identity-mapping its
 text. The S3
-wake hook skips its device resume while `restoring_image()`. The wake
+wake hook brings back only the LAPIC and the CPU while `restoring_image()`.
+The wake
 continuation writes the image's saved speculation-control MSRs back first,
 as for S3: the CPU arrives holding the boot kernel's `IA32_SPEC_CTRL`,
 including the SSBD bit of whichever task that kernel was running.
@@ -3285,12 +3518,11 @@ resume stops the boot kernel's own secondary CPUs before the jump, so none of th
 runs code the image overwrites.
 
 Every CPU leaves its perf counters before it loses them
-(`narf_lib::perf::cpu_down`): the boot CPU in the syscore phase of S3 and
-s2idle and around the capture and the jump of a hibernation, each secondary CPU
-before it stops. `cpu_up` puts its events back on counters. For S3 and
-hibernation the secondary CPUs are unplugged, which ends the perf events of
-those CPUs as Linux's CPU hotplug does; s2idle, where Linux keeps them online,
-keeps their events (`disable_nonboot_cpus(unplug)`).
+(`narf_lib::perf::cpu_down`): the boot CPU in the syscore phase of S3 and around
+the capture and the jump of a hibernation, each secondary CPU before it stops.
+`cpu_up` puts its events back on counters. The secondary CPUs are unplugged there,
+which ends the perf events of those CPUs as Linux's CPU hotplug does. In s2idle
+every CPU stays online and perf does nothing (`disable_nonboot_cpus(unplug)`).
 
 #### 3.6.1 Power-off paths vs Linux
 

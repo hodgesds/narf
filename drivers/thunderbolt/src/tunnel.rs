@@ -148,36 +148,33 @@ pub fn __reset_orphaned_for_test() {
 
 // ── Tunnel suspend / resume replay (#1035) ──────────────────────
 //
-// The device-PM handlers (`pm.rs`) run on the boot CPU with
-// interrupts gated and may not schedule, sleep, or await a config
-// transaction — but quiescing a tunnel *is* config transactions,
-// and the tunnels are owned by the per-domain CM task. The two
-// sides therefore meet in the latch below:
+// Quiescing a tunnel is config transactions, and the tunnels are owned
+// by the per-domain CM task. The device-PM handlers (`pm.rs`) and that
+// task therefore meet in the latch below:
 //
 // - The suspend handler calls [`pm_on_suspend`]. While any domain
 //   still has live, unquiesced tunnels it latches that domain
-//   `SuspendRequested` and returns `Busy` — the documented
-//   retry-later verdict. The CM task services the latch from its
-//   own loop (`topology::run`), draining each tunnel through the
-//   journaled teardown (hop drain before credit release, exactly
-//   teardown's order) and recording the tunnel's identity in
-//   `records`. Once every domain is quiesced the handler returns
-//   `Ok` and the suspend attempt proceeds.
-// - The resume handler calls [`pm_on_resume`], which latches
-//   `ResumeRequested`. The CM re-scans the topology first, then
+//   `SuspendRequested` and returns `Busy`. The handler goes on when
+//   the domain's task holds still for the sleep (`sleep.rs`). The task
+//   services the latch in the last phase of the suspend: it drains
+//   each DisplayPort tunnel through the journaled teardown (hop drain
+//   before credit release, exactly teardown's order) and records the
+//   tunnel's identity in `records`. The other tunnels stay in the
+//   routers, and `kept` says so.
+// - The first phase of the resume calls [`pm_on_resume`], which
+//   latches `ResumeRequested`. The CM re-scans the topology first, then
 //   replays each record through the same `Tunnel::activate` path
 //   that programmed it originally — replay, not rediscovery: the
 //   recorded endpoints are matched against the re-scanned domain,
-//   and a peer that vanished across the sleep is dropped (its
-//   paths were drained at quiesce), never replayed.
+//   and a peer that vanished across the sleep is dropped, never
+//   replayed. What the routers kept is taken down first.
 // - A replay that fails is rolled back through the failed
 //   activation's own journal, so no path is left half-programmed,
 //   and the tunnel is named in `failures`. Outstanding failures
-//   make the suspend handler keep returning `Busy` and the resume
-//   handler return `DriverError`; a resume call also re-queues
-//   failed tunnels for one retry. Nothing about a failed replay is
-//   silent: it is logged by the CM, held in
-//   [`replay_failures`], and reflected in both handlers' verdicts.
+//   make the resume handler return `DriverError`; a resume call also
+//   re-queues failed tunnels for one retry. Nothing about a failed
+//   replay is silent: it is logged by the CM, held in
+//   [`replay_failures`], and reflected in the resume verdict.
 
 /// Replay phase of one domain, driven by the PM latch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +204,22 @@ struct PmDomain {
     /// Tunnels whose replay failed and rolled back, held until a
     /// resume call re-queues them for a retry.
     failures: Vec<TunnelInfo>,
+    /// Tunnels stayed programmed over the sleep ([`Quiesce::Displays`]).
+    /// The replay takes them down first.
+    kept: bool,
+}
+
+/// What a suspend takes down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Quiesce {
+    /// The DisplayPort tunnels, as `tb_suspend_noirq` does. The routers keep
+    /// the others while they sleep, so a device behind one can still wake the
+    /// system, and no controller sees its device go.
+    Displays,
+    /// Every tunnel.
+    // The fixtures', to look at an empty fabric.
+    #[cfg(feature = "kernel-test")]
+    All,
 }
 
 static PM_DOMAINS: SharedRegistryLock<Vec<PmDomain>> = SharedRegistryLock::new(Vec::new());
@@ -220,6 +233,7 @@ fn pm_domain_mut(domains: &mut Vec<PmDomain>, domain: u32) -> &mut PmDomain {
                 phase: PmPhase::Active,
                 records: Vec::new(),
                 failures: Vec::new(),
+                kept: false,
             });
             domains.len() - 1
         }
@@ -285,7 +299,7 @@ pub fn __reset_pm_for_test() {
 /// effects described above. Called only from `pm.rs`.
 pub(crate) fn pm_on_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     use narf_power::device_pm::DeviceSuspendError;
-    if !orphaned_path_domains().is_empty() || !replay_failures().is_empty() {
+    if !orphaned_path_domains().is_empty() {
         return Err(DeviceSuspendError::Busy);
     }
     let mut ready = true;
@@ -338,15 +352,14 @@ pub(crate) fn pm_on_resume() -> Result<(), narf_power::device_pm::DeviceSuspendE
             state.records.extend(retry);
             state.phase = PmPhase::ResumeRequested;
         } else if state.records.is_empty()
+            && !state.kept
             && matches!(state.phase, PmPhase::Quiesced | PmPhase::SuspendRequested)
         {
             // Nothing recorded to replay (the suspend attempt was
             // aborted before the CM quiesced, or the domain had
             // already drained): the domain is simply active again.
             state.phase = PmPhase::Active;
-        } else if !state.records.is_empty()
-            && matches!(state.phase, PmPhase::Quiesced | PmPhase::SuspendRequested)
-        {
+        } else if matches!(state.phase, PmPhase::Quiesced | PmPhase::SuspendRequested) {
             state.phase = PmPhase::ResumeRequested;
         }
     }
@@ -357,26 +370,39 @@ pub(crate) fn pm_on_resume() -> Result<(), narf_power::device_pm::DeviceSuspendE
     }
 }
 
-/// Service one domain's latched suspend request: quiesce each of
-/// its tunnels through the journaled teardown (hop drain before
+/// The domains with a live tunnel.
+pub(crate) fn live_domains() -> Vec<u32> {
+    DISPLAYS.lock().iter().map(|t| t.domain).collect()
+}
+
+/// Service one domain's latched suspend request: quiesce the tunnels
+/// that `what` names through the journaled teardown (hop drain before
 /// credit release), recording each tunnel's identity for replay,
 /// in reverse activation order — the same order CM exit uses.
 /// Called from the CM task (`topology::run`), never from the PM
-/// handler. A teardown failure leaves the remaining tunnels live
-/// and the request latched, so the handler keeps returning
-/// `Busy` and the next service pass retries the quiesce.
+/// handler. With `Quiesce::All` a teardown failure leaves the
+/// remaining tunnels live and the request latched, so the handler
+/// keeps returning `Busy` and the next service pass retries the
+/// quiesce. With [`Quiesce::Displays`] it leaves that tunnel to the
+/// resume, for a tunnel does not stop a sleep.
 pub(crate) async fn service_pm_suspend(
     ctl: &mut impl Config,
     domain: &Domain,
     tunnels: &mut Vec<Tunnel>,
+    what: Quiesce,
 ) -> Result<(), Error> {
     if pm_phase(domain.id) != PmPhase::SuspendRequested {
         return Ok(());
     }
+    let mut kept = false;
     let mut index = tunnels.len();
     while index > 0 {
         index -= 1;
         if tunnels[index].display.domain != domain.id {
+            continue;
+        }
+        if what == Quiesce::Displays && tunnels[index].display.protocol != Protocol::DisplayPort {
+            kept = true;
             continue;
         }
         let mut tunnel = tunnels.remove(index);
@@ -389,13 +415,46 @@ pub(crate) async fn service_pm_suspend(
             }
             Err(e) => {
                 tunnels.insert(index, tunnel);
-                return Err(e);
+                if what != Quiesce::Displays {
+                    return Err(e);
+                }
+                kept = true;
             }
         }
     }
     let mut domains = PM_DOMAINS.lock();
-    pm_domain_mut(&mut domains, domain.id).phase = PmPhase::Quiesced;
+    let state = pm_domain_mut(&mut domains, domain.id);
+    state.kept = kept;
+    state.phase = PmPhase::Quiesced;
     Ok(())
+}
+
+/// The first half of the replay in `tb_resume_noirq`: take down the tunnels
+/// that the routers kept, for nobody knows what is left of them. Returns their
+/// records in the order of [`PmDomain::records`]. A tunnel that does not come
+/// down stays in `tunnels` with its journal.
+async fn drain_kept(
+    ctl: &mut impl Config,
+    domain: &Domain,
+    tunnels: &mut Vec<Tunnel>,
+) -> Vec<TunnelInfo> {
+    let mut records = Vec::new();
+    let mut usb3 = false;
+    for index in (0..tunnels.len()).rev() {
+        if tunnels[index].display.domain != domain.id {
+            continue;
+        }
+        if tunnels[index].teardown(ctl, domain).await.is_ok() {
+            let tunnel = tunnels.remove(index);
+            usb3 |= tunnel.display.protocol == Protocol::Usb3;
+            records.push(tunnel.display);
+        }
+    }
+    if usb3 {
+        // USB3 requires delay before it can be re-activated.
+        narf_time::sleep_ms(500).await;
+    }
+    records
 }
 
 /// Service one domain's latched resume request: replay each
@@ -414,15 +473,19 @@ pub(crate) async fn service_pm_resume(
     tunnels: &mut Vec<Tunnel>,
 ) -> Result<(), Error> {
     use core::fmt::Write as _;
-    let mut records = {
+    let (mut records, kept) = {
         let mut domains = PM_DOMAINS.lock();
         match domains.iter_mut().find(|d| d.domain == domain.id) {
-            Some(state) if state.phase == PmPhase::ResumeRequested => {
-                core::mem::take(&mut state.records)
-            }
+            Some(state) if state.phase == PmPhase::ResumeRequested => (
+                core::mem::take(&mut state.records),
+                core::mem::take(&mut state.kept),
+            ),
             _ => return Ok(()),
         }
     };
+    if kept {
+        records.extend(drain_kept(ctl, domain, tunnels).await);
+    }
     while let Some(info) = records.pop() {
         if port(domain, info.input).is_err() || port(domain, info.output).is_err() {
             let _ = writeln!(

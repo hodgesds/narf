@@ -121,6 +121,7 @@ const CBW_FLAG_IN: u8 = 0x80;
 const SCSI_TEST_UNIT_READY: u8 = 0x00;
 const SCSI_REQUEST_SENSE: u8 = 0x03;
 const SCSI_INQUIRY: u8 = 0x12;
+const SCSI_MODE_SENSE_6: u8 = 0x1A;
 const SCSI_START_STOP_UNIT: u8 = 0x1B;
 const SCSI_READ_CAPACITY_10: u8 = 0x25;
 const SCSI_READ_10: u8 = 0x28;
@@ -726,6 +727,55 @@ fn host_status_of(err: &MscError) -> u8 {
         err if is_gone(err) => host_status::DID_NO_CONNECT,
         _ => host_status::DID_ERROR,
     }
+}
+
+/// `SD_TIMEOUT`, in milliseconds.
+const SD_TIMEOUT_MS: u32 = 30_000;
+/// How long a disk may take to empty its cache: twice as long as for any other
+/// command (`SD_FLUSH_TIMEOUT_MULTIPLIER`).
+const SD_FLUSH_TIMEOUT_MS: u32 = 2 * SD_TIMEOUT_MS;
+
+/// `sd_read_cache_type`: whether the answer to MODE SENSE(6) says that the disk
+/// has a write cache in use. One that does not say has none. A write protected
+/// disk is not to be flushed.
+fn write_cache_on(mode: &[u8]) -> bool {
+    let &[length, _, device, descriptors, ..] = mode else {
+        return false;
+    };
+    if device & 0x80 != 0 {
+        return false;
+    }
+    let mode = &mode[..mode.len().min(usize::from(length) + 1)];
+    let mut at = 4 + usize::from(descriptors);
+    while let Some(&[page, size, flags]) = mode.get(at..).and_then(|rest| rest.first_chunk::<3>()) {
+        match page & 0x3f {
+            // Caching.
+            0x08 => return flags & 0x04 != 0,
+            // Write parameters of a simplified disk (RBC), the other way round.
+            0x06 => return flags & 0x01 == 0,
+            _ => {}
+        }
+        at += if page & 0x40 != 0 {
+            let low = mode.get(at + 3).copied().unwrap_or(0);
+            4 + usize::from(u16::from_be_bytes([flags, low]))
+        } else {
+            2 + usize::from(size)
+        };
+    }
+    false
+}
+
+/// `sd_sync_cache`: whether `r`, the end of a SYNCHRONIZE CACHE, lets a suspend
+/// go on. What the disk cannot do, and a disk that is gone, do not prevent it.
+fn cache_is_out(r: &ScsiResult) -> bool {
+    r.is_good()
+        || matches!(
+            r.host,
+            host_status::DID_BAD_TARGET | host_status::DID_NO_CONNECT
+        )
+        || r.sense_header().is_some_and(|sense| {
+            narf_drivers_usb_storage::codec::cache_is_out(sense.key, sense.asc, sense.ascq)
+        })
 }
 
 /// How a bulk-only exchange went.
@@ -1578,6 +1628,66 @@ impl MscDevice {
         self.cmd_no_data(t, &encode_synchronize_cache10()).await
     }
 
+    /// `sd_suspend`: a disk that has a write cache writes it to the medium.
+    /// False if the data may still be in the cache.
+    pub(crate) async fn flush_for_sleep<T: BotTransport>(&self, t: &T, ways: &DeviceWays) -> bool {
+        // All pages, in the 192 bytes that every other host asks for: some
+        // devices do not survive a request for the caching page alone.
+        let mut mode = [0u8; 192];
+        let ask = [SCSI_MODE_SENSE_6, 0, 0x3f, 0, mode.len() as u8, 0];
+        let r = self
+            .scsi_command(t, &ask, ScsiData::In(&mut mode), SD_TIMEOUT_MS, ways)
+            .await;
+        let got = mode.len().saturating_sub(r.resid as usize);
+        if !r.is_good() || !write_cache_on(&mode[..got]) {
+            return true;
+        }
+        let sync = encode_synchronize_cache10();
+        // It may fail three times.
+        for _ in 0..4 {
+            let r = self
+                .scsi_command(t, &sync, ScsiData::None, SD_FLUSH_TIMEOUT_MS, ways)
+                .await;
+            if cache_is_out(&r) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// After a reset the unit reports a unit attention, which says nothing to
+    /// the users of the disk (`scsi_report_bus_reset`, `expecting_cc_ua`), and
+    /// a disk that lost its power has to spin up, which gets until `ready_by`.
+    /// False if the unit says that its `removable` medium was changed: Linux
+    /// lets nobody use the disk any more then (`sdev->changed`).
+    pub(crate) async fn ready_after_reset<T: BotTransport>(
+        &self,
+        t: &T,
+        ways: &DeviceWays,
+        removable: bool,
+        ready_by: narf_time::Deadline,
+    ) -> bool {
+        /// One for each reason that a unit may queue.
+        const ATTENTIONS: usize = 8; // linux: n/a (Linux retries each command)
+        const ANSWER_MS: u32 = 5_000;
+        let ask = [SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0];
+        let mut attentions = 0;
+        loop {
+            let r = self
+                .scsi_command(t, &ask, ScsiData::None, ANSWER_MS, ways)
+                .await;
+            let Some(sense) = r.sense_header() else {
+                return true;
+            };
+            match (sense.key, sense.asc, sense.ascq) {
+                (6, 0x28, 0) if removable => return false,
+                (6, ..) if attentions < ATTENTIONS => attentions += 1,
+                (2, 4, 1) if !ready_by.expired() => narf_time::sleep_ms(100).await,
+                _ => return true,
+            }
+        }
+    }
+
     /// `INQUIRY` (SPC-4 §6.5). Returns the standard 36-byte INQUIRY
     /// response (vendor / product / revision / etc.).
     pub async fn inquiry<T: BotTransport>(&self, t: &T) -> Result<[u8; 36], MscError> {
@@ -2062,6 +2172,29 @@ async fn try_bind_uas(
     slot_id: u8,
     cfg: &[u8],
 ) -> Result<Vec<MscDevice>, MscError> {
+    let shared = alloc::sync::Arc::new(set_up_uas(xhci_dev, slot_id, cfg).await?);
+    let result = attach_uas_luns(xhci_dev, &shared).await;
+    if result.is_err() {
+        drop_pipes(xhci_dev, slot_id, &shared.dcis).await;
+    }
+    result
+}
+
+/// Unwind the pipe configuration, so that BOT can configure its setting. If that
+/// fails, the BOT configure says so with an error of its own.
+async fn drop_pipes(xhci_dev: &Xhci, slot_id: u8, dcis: &[u8]) {
+    if let Some(generation) = xhci_dev.device_generation(slot_id) {
+        let _ = xhci_dev
+            .drop_endpoints_generation(slot_id, generation, dcis)
+            .await;
+    }
+}
+
+/// The part of the UAS bind that a reset undoes (`uas_configure_endpoints`, and
+/// the alternate setting that `usb_reset_and_verify_device` selects again): the
+/// four pipes with their streams, then the setting. The state is a new one,
+/// without commands.
+async fn set_up_uas(xhci_dev: &Xhci, slot_id: u8, cfg: &[u8]) -> Result<UasShared, MscError> {
     // Cap the array at 32 entries (31 tags): per streamed pipe
     // that is 32 rings + 32 DMA pages, already ~200 pages across
     // three pipes; deeper queues buy nothing at this chunk size.
@@ -2088,71 +2221,110 @@ async fn try_bind_uas(
         .configure_endpoints_streamed(slot_id, &endpoints, &[0, usable, usable, usable])
         .await
         .map_err(MscError::Xhci)?;
-    let result = async {
-        if set.alt_setting != 0 {
+    let mut selected = Ok(0);
+    if set.alt_setting != 0 {
+        selected = xhci_dev
+            .control_out(
+                slot_id,
+                crate::control::RT_RECIP_INTERFACE,
+                crate::control::REQ_SET_INTERFACE,
+                u16::from(set.alt_setting),
+                u16::from(set.interface),
+                &[],
+            )
+            .await;
+    }
+    let shared = selected.map_err(MscError::Xhci).and_then(|_| {
+        UasShared::new(slot_id, dcis, set.interface, set.alt_setting, usable)
+            .ok_or(MscError::EndpointsMissing)
+    });
+    if shared.is_err() {
+        drop_pipes(xhci_dev, slot_id, &dcis).await;
+    }
+    shared
+}
+
+/// One device for each logical unit behind the pipes of `shared`.
+async fn attach_uas_luns(
+    xhci_dev: &Xhci,
+    shared: &alloc::sync::Arc<UasShared>,
+) -> Result<Vec<MscDevice>, MscError> {
+    let luns = uas_report_luns(xhci_dev, shared).await;
+    let mut devs = Vec::new();
+    let mut last_err: Option<MscError> = None;
+    for lun in &luns {
+        let mut dev = MscDevice {
+            slot_id: shared.slot_id,
+            bulk_in: shared.dcis[1],
+            bulk_out: shared.dcis[3],
+            lun: *lun,
+            interface: shared.interface,
+            lba_bytes: 0,
+            last_lba: 0,
+            cmd16: false,
+            generation: 0,
+            tag: IrqSafeSpinLock::new(1),
+            hub_port: None,
+            controller: 0,
+            uas: Some(shared.clone()),
+        };
+        let attached = dev.read_geometry(xhci_dev).await;
+        match attached {
+            Ok(()) => devs.push(dev),
+            Err(e) => {
+                if luns.len() == 1 {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    if devs.is_empty() {
+        return Err(last_err.unwrap_or(MscError::EndpointsMissing));
+    }
+    Ok(devs)
+}
+
+/// The part of the Bulk-Only bind that a reset undoes: the alternate setting on
+/// a SuperSpeed device, which may sit on its UAS one, and the bulk pair. Gives
+/// the DCIs of the pair and the interface number.
+async fn set_up_bot(
+    xhci_dev: &Xhci,
+    slot_id: u8,
+    cfg: &[u8],
+    super_speed: bool,
+) -> Result<(u8, u8, u8), MscError> {
+    let (bulk_in, bulk_out, interface) = if super_speed {
+        let bot = find_bot_alt_setting(cfg)?;
+        if bot.alt_setting != 0 {
             xhci_dev
                 .control_out(
                     slot_id,
                     crate::control::RT_RECIP_INTERFACE,
                     crate::control::REQ_SET_INTERFACE,
-                    u16::from(set.alt_setting),
-                    u16::from(set.interface),
+                    u16::from(bot.alt_setting),
+                    u16::from(bot.interface),
                     &[],
                 )
                 .await
                 .map_err(MscError::Xhci)?;
         }
-        let shared = alloc::sync::Arc::new(
-            UasShared::new(slot_id, dcis, set.interface, set.alt_setting, usable)
-                .ok_or(MscError::EndpointsMissing)?,
-        );
-        let luns = uas_report_luns(xhci_dev, &shared).await;
-        let mut devs = Vec::new();
-        let mut last_err: Option<MscError> = None;
-        for lun in &luns {
-            let mut dev = MscDevice {
-                slot_id,
-                bulk_in: dcis[1],
-                bulk_out: dcis[3],
-                lun: *lun,
-                interface: set.interface,
-                lba_bytes: 0,
-                last_lba: 0,
-                cmd16: false,
-                generation: 0,
-                tag: IrqSafeSpinLock::new(1),
-                hub_port: None,
-                controller: 0,
-                uas: Some(shared.clone()),
-            };
-            let attached = dev.read_geometry(xhci_dev).await;
-            match attached {
-                Ok(()) => devs.push(dev),
-                Err(e) => {
-                    if luns.len() == 1 {
-                        return Err(e);
-                    }
-                    last_err = Some(e);
-                }
-            }
-        }
-        if devs.is_empty() {
-            return Err(last_err.unwrap_or(MscError::EndpointsMissing));
-        }
-        Ok(devs)
-    }
-    .await;
-    if result.is_err() {
-        // Unwind the pipe configuration so BOT can configure its
-        // setting; best-effort — if the drop fails the BOT
-        // configure will surface its own error.
-        if let Some(generation) = xhci_dev.device_generation(slot_id) {
-            let _ = xhci_dev
-                .drop_endpoints_generation(slot_id, generation, &dcis)
-                .await;
-        }
-    }
-    result
+        (bot.bulk_in, bot.bulk_out, bot.interface)
+    } else {
+        find_bot_endpoints(cfg)?
+    };
+    xhci_dev
+        .configure_endpoints(slot_id, &[bulk_in, bulk_out])
+        .await
+        .map_err(MscError::Xhci)?;
+    Ok((dci_of(&bulk_in), dci_of(&bulk_out), interface))
+}
+
+fn is_super_speed(xhci_dev: &Xhci, slot_id: u8) -> bool {
+    matches!(
+        xhci_dev.device_info(slot_id).map(|(_, speed, _)| speed),
+        Some(PortSpeed::Super | PortSpeed::SuperPlus)
+    )
 }
 
 /// Bind to an already-addressed device using its full configuration
@@ -2201,62 +2373,25 @@ pub async fn try_bind_msc_already_addressed(
     // the device offers a UAS setting and the controller can
     // stream. Any failure before publication falls back to BOT
     // below — a device that lies about UAS still gets storage.
-    let super_speed = matches!(
-        xhci_dev.device_info(slot_id).map(|(_, speed, _)| speed),
-        Some(PortSpeed::Super | PortSpeed::SuperPlus)
-    );
-    let devs = if super_speed {
-        match try_bind_uas(xhci_dev, slot_id, cfg).await {
-            Ok(devs) => devs,
-            Err(uas_err) => {
-                // BOT fallback: select the BOT alternate setting
-                // explicitly (the device may sit on UAS), then
-                // the historic BOT bind. No BOT setting means
-                // the UAS failure is the bind failure.
-                let bot = find_bot_alt_setting(cfg).map_err(|_| uas_err)?;
-                if bot.alt_setting != 0 {
-                    xhci_dev
-                        .control_out(
-                            slot_id,
-                            crate::control::RT_RECIP_INTERFACE,
-                            crate::control::REQ_SET_INTERFACE,
-                            u16::from(bot.alt_setting),
-                            u16::from(bot.interface),
-                            &[],
-                        )
-                        .await
-                        .map_err(MscError::Xhci)?;
-                }
-                xhci_dev
-                    .configure_endpoints(slot_id, &[bot.bulk_in, bot.bulk_out])
-                    .await
-                    .map_err(MscError::Xhci)?;
-                attach_all_luns(
-                    xhci_dev,
-                    slot_id,
-                    dci_of(&bot.bulk_in),
-                    dci_of(&bot.bulk_out),
-                    bot.interface,
-                )
-                .await?
-            }
-        }
+    let super_speed = is_super_speed(xhci_dev, slot_id);
+    let uas = if super_speed {
+        try_bind_uas(xhci_dev, slot_id, cfg).await
     } else {
-        let (ep_in, ep_out, interface) = find_bot_endpoints(cfg)?;
-        xhci_dev
-            .configure_endpoints(slot_id, &[ep_in, ep_out])
-            .await
-            .map_err(MscError::Xhci)?;
-        // One device instance per LUN (#831): GET MAX LUN, then a
-        // READ CAPACITY conversation per LUN inside attach_all_luns.
-        attach_all_luns(
-            xhci_dev,
-            slot_id,
-            dci_of(&ep_in),
-            dci_of(&ep_out),
-            interface,
-        )
-        .await?
+        Err(MscError::NotMsc)
+    };
+    let devs = match uas {
+        Ok(devs) => devs,
+        Err(uas_err) => {
+            if super_speed && find_bot_alt_setting(cfg).is_err() {
+                // No BOT setting means the UAS failure is the bind failure.
+                return Err(uas_err);
+            }
+            let (bulk_in, bulk_out, interface) =
+                set_up_bot(xhci_dev, slot_id, cfg, super_speed).await?;
+            // One device instance per LUN (#831): GET MAX LUN, then a
+            // READ CAPACITY conversation per LUN inside attach_all_luns.
+            attach_all_luns(xhci_dev, slot_id, bulk_in, bulk_out, interface).await?
+        }
     };
     let mut first_idx = None;
     for mut dev in devs {
@@ -2414,6 +2549,13 @@ impl ScsiTransport for UsbMscBlockDevice {
         let Ok((xhci, dev)) = self.transport_snapshot() else {
             return ScsiResult::host(host_status::DID_NO_CONNECT, len);
         };
+        // `_request` drops last, so a suspend finds the interface free.
+        let Some(_request) = begin_request(&xhci) else {
+            return ScsiResult::host(host_status::DID_BUS_BUSY, len);
+        };
+        if !still_bound(&dev) {
+            return ScsiResult::host(host_status::DID_NO_CONNECT, len);
+        }
         let claim = match dev.uas {
             Some(_) => None,
             None => {
@@ -2476,10 +2618,10 @@ impl ScsiTransport for UsbMscBlockDevice {
         let (ResetScope::Device, Ok((xhci, dev))) = (scope, self.transport_snapshot()) else {
             return false;
         };
-        let Some(claim) = io_claim(&dev) else {
+        let Some(claim) = io_claim(&xhci, &dev) else {
             return false;
         };
-        if let Some(claim) = &claim {
+        if let Some(claim) = &claim.interface {
             // The device may take its time over each step.
             claim.hold_long();
         }
@@ -2559,16 +2701,18 @@ pub fn detach_msc(controller: u8, slot_id: u8) {
 }
 
 /// Wholesale variant of [`detach_msc`]: tombstone and unpublish
-/// every MSC device bound on `controller`, regardless of slot. This is the MSC half
-/// of controller-recovery teardown; the supervisor's epoch path
-/// (`attach::detach_all_bindings`) should call it alongside the
-/// pumped classes it already clears.
-pub fn unbind_all_msc(controller: u8) {
+/// every MSC device bound on `controller` but those in the slots `keep`. This is
+/// the MSC half of controller-recovery teardown
+/// (`attach::detach_all_bindings`), alongside the pumped classes.
+pub(crate) fn unbind_all_msc(controller: u8, keep: &[u8]) {
     let mut indices = Vec::new();
     {
         let mut g = MSC_DEVICES.lock();
         for (idx, slot) in g.iter_mut().enumerate() {
-            if slot.as_ref().is_some_and(|d| d.controller == controller) {
+            if slot
+                .as_ref()
+                .is_some_and(|d| d.controller == controller && !keep.contains(&d.slot_id))
+            {
                 if let Some(dev) = slot.as_ref() {
                     if let Some(shared) = &dev.uas {
                         shared.teardown();
@@ -2752,6 +2896,12 @@ pub fn __insert_msc_for_test(slot_id: u8) -> usize {
 /// `lba_bytes` bytes.
 #[doc(hidden)]
 pub fn __insert_msc_sized_for_test(slot_id: u8, lba_bytes: u32) -> usize {
+    __insert_msc_on_for_test(0, slot_id, lba_bytes)
+}
+
+/// [`__insert_msc_sized_for_test`] on `controller`.
+#[doc(hidden)]
+pub fn __insert_msc_on_for_test(controller: u8, slot_id: u8, lba_bytes: u32) -> usize {
     let dev = MscDevice {
         slot_id,
         bulk_in: 3,
@@ -2764,7 +2914,7 @@ pub fn __insert_msc_sized_for_test(slot_id: u8, lba_bytes: u32) -> usize {
         generation: 0,
         tag: IrqSafeSpinLock::new(1),
         hub_port: None,
-        controller: 0,
+        controller,
         uas: None,
     };
     let idx = insert_device(dev);
@@ -3143,8 +3293,9 @@ fn patient_bridge<F: core::future::Future>(fut: F, mut between: impl FnMut() -> 
 /// wire. Slots past the table are left unserialised.
 const MSC_IO_SLOTS: usize = 256 * xhci::MAX_CONTROLLERS;
 static MSC_IO_BUSY: [AtomicBool; MSC_IO_SLOTS] = [const { AtomicBool::new(false) }; MSC_IO_SLOTS];
-/// While the holder sends a user's command, which may take as long as the user
-/// said: the CPU its task is on, and 1. Such a holder lets other tasks run.
+/// While the holder lets other tasks run: the CPU its task is on, and 1. It
+/// sends a user's command, which may take as long as the user said, or is a task
+/// that waits for the disk ([`Interface::run`]).
 static MSC_IO_LONG: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) }; MSC_IO_SLOTS];
 /// How many wait for the interface, not counting the senders of users'
 /// commands.
@@ -3154,8 +3305,12 @@ static MSC_IO_WAITING: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) };
 /// that has to recover a device that does not answer.
 const MSC_IO_CLAIM_MS: u64 = 2_000;
 
+/// The interface, if it is one of the table, until this is dropped.
+struct Interface(Option<usize>);
+
+/// [`Interface`] for a synchronous caller. The fields drop in this order.
 struct MscIoClaim {
-    idx: Option<usize>,
+    interface: Interface,
     /// Not with a user's command, whose sender lets other tasks run. Everyone
     /// else keeps the CPU: a waiter that cannot leave it would wait in vain for
     /// a holder that has to run there.
@@ -3167,7 +3322,7 @@ fn cpu_mark() -> u32 {
     narf_lib::percpu::current_cpu() as u32 + 1
 }
 
-/// Whether a user's command has the interface.
+/// Whether the interface has a holder that lets other tasks run.
 fn has_long_command(controller: u8, slot_id: u8) -> bool {
     MSC_IO_LONG
         .get(usize::from(controller) * 256 + usize::from(slot_id))
@@ -3191,6 +3346,67 @@ impl Drop for Waiting {
     }
 }
 
+impl Interface {
+    /// Take the interface if nobody has it.
+    fn try_take(idx: usize) -> Option<Self> {
+        let Some(busy) = MSC_IO_BUSY.get(idx) else {
+            return Some(Self(None));
+        };
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Some(idx)))
+    }
+
+    /// For a task that lets others run while it waits for the interface, and
+    /// while it has it. The wait is as long as that of [`MscIoClaim::acquire`].
+    async fn acquire(controller: u8, slot_id: u8) -> Option<Self> {
+        let _waiting = Waiting::new(controller, slot_id);
+        let patience = || narf_time::Deadline::after_ms(MSC_IO_CLAIM_MS);
+        let mut deadline = patience();
+        loop {
+            if let Some(interface) =
+                Self::try_take(usize::from(controller) * 256 + usize::from(slot_id))
+            {
+                interface.hold_long();
+                return Some(interface);
+            }
+            if has_long_command(controller, slot_id) {
+                deadline = patience();
+            } else if deadline.expired() {
+                return None;
+            }
+            narf_scheduler::yield_now().await;
+        }
+    }
+
+    /// Run `exchange` on the interface. Every poll says anew which CPU the task
+    /// is on, since it may move.
+    async fn run<F: core::future::Future>(&self, exchange: F) -> F::Output {
+        let mut exchange = core::pin::pin!(exchange);
+        core::future::poll_fn(|cx| {
+            self.hold_long();
+            exchange.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    /// Have the others wait until the interface is free.
+    fn hold_long(&self) {
+        if let Some(idx) = self.0 {
+            MSC_IO_LONG[idx].store(cpu_mark(), Ordering::Release);
+        }
+    }
+}
+
+impl Drop for Interface {
+    fn drop(&mut self) {
+        if let Some(idx) = self.0 {
+            MSC_IO_LONG[idx].store(0, Ordering::Release);
+            MSC_IO_BUSY[idx].store(false, Ordering::Release);
+        }
+    }
+}
+
 impl MscIoClaim {
     /// Wait for the interface, `patience_ms` at most from when nobody has it
     /// for a user's command. The senders of those (`yields`) leave it to the
@@ -3199,7 +3415,7 @@ impl MscIoClaim {
         let idx = usize::from(controller) * 256 + usize::from(slot_id);
         let Some(busy) = MSC_IO_BUSY.get(idx) else {
             return Some(Self {
-                idx: None,
+                interface: Interface(None),
                 _cpu: None,
             });
         };
@@ -3213,13 +3429,9 @@ impl MscIoClaim {
             let leave =
                 yields && MSC_IO_WAITING[idx].load(Ordering::Acquire) != 0 && !theirs.expired();
             let cpu = (!yields).then(KeepCpu::new);
-            if !leave
-                && busy
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
+            if let Some(interface) = (!leave).then(|| Interface::try_take(idx)).flatten() {
                 return Some(Self {
-                    idx: Some(idx),
+                    interface,
                     _cpu: cpu,
                 });
             }
@@ -3243,30 +3455,274 @@ impl MscIoClaim {
 
     /// Have the others wait until the claim is dropped.
     fn hold_long(&self) {
-        if let Some(idx) = self.idx {
-            MSC_IO_LONG[idx].store(cpu_mark(), Ordering::Release);
+        self.interface.hold_long();
+    }
+}
+
+/// Start a request, which counts as work on the controller: a system suspend
+/// waits for its end, as `usb_stor_suspend` and `uas_suspend` do. While a
+/// suspend holds the controller, a caller that can leave its CPU waits. Any
+/// other gives up after a while, and one that the suspend itself waits for
+/// gives up at once. (Requests from the block layer wait in `held_back`, and
+/// do not get here meanwhile.)
+fn begin_request(xhci: &Xhci) -> Option<xhci::User<'_>> {
+    let deadline = narf_time::Deadline::after_ms(MSC_IO_CLAIM_MS);
+    loop {
+        // While the resume sets the disks up again it works on the controller
+        // itself, which others may join otherwise.
+        if let Some(request) = xhci
+            .try_begin_operation()
+            .filter(|_| !crate::reset_resume::is_running(xhci.id()))
+        {
+            return Some(request);
+        }
+        if narf_power::device_pm::in_transition() {
+            return None;
+        }
+        if !narf_scheduler::cooperative_yield() {
+            if deadline.expired() {
+                return None;
+            }
+            core::hint::spin_loop();
         }
     }
 }
 
-impl Drop for MscIoClaim {
-    fn drop(&mut self) {
-        if let Some(idx) = self.idx {
-            MSC_IO_LONG[idx].store(0, Ordering::Release);
-            MSC_IO_BUSY[idx].store(false, Ordering::Release);
-        }
-    }
+/// What a block op holds. The fields drop in this order.
+struct IoClaim<'a> {
+    /// BOT serialises per slot. UAS queues by tag, so taking the claim would
+    /// defeat the transport: its ops run without one (admission is the
+    /// bound).
+    interface: Option<MscIoClaim>,
+    _request: xhci::User<'a>,
 }
 
-/// The I/O claim a block op needs: BOT serialises per slot;
-/// UAS queues by tag, so taking the claim would defeat the
-/// transport — UAS ops run unclaimed (admission is the bound).
-fn io_claim(dev: &MscDevice) -> Option<Option<MscIoClaim>> {
-    if dev.uas.is_some() {
-        Some(None)
+/// Whether the disk that `dev` was a snapshot of is still bound. Its slot may
+/// have another device after a wait.
+fn still_bound(dev: &MscDevice) -> bool {
+    MSC_DEVICES
+        .lock()
+        .iter()
+        .flatten()
+        .any(|bound| bound.generation == dev.generation)
+}
+
+fn io_claim<'a>(xhci: &'a Xhci, dev: &MscDevice) -> Option<IoClaim<'a>> {
+    let request = begin_request(xhci).filter(|_| still_bound(dev))?;
+    let interface = if dev.uas.is_some() {
+        None
     } else {
         let _waiting = Waiting::new(dev.controller, dev.slot_id);
-        MscIoClaim::acquire(dev.controller, dev.slot_id, MSC_IO_CLAIM_MS, false).map(Some)
+        Some(MscIoClaim::acquire(
+            dev.controller,
+            dev.slot_id,
+            MSC_IO_CLAIM_MS,
+            false,
+        )?)
+    };
+    Some(IoClaim {
+        interface,
+        _request: request,
+    })
+}
+
+/// [`MscDevice::flush_for_sleep`] for every disk of `xhci`, which the caller
+/// holds. False ends the suspend, as the error of `sd_suspend` does. Other tasks
+/// run while a disk writes.
+pub(crate) async fn flush_for_sleep(xhci: &Xhci) -> bool {
+    let count = MSC_DEVICES.lock().len();
+    for idx in 0..count {
+        if !flush_disk(xhci, idx).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// The disk `idx`, if it is on `xhci`.
+async fn flush_disk(xhci: &Xhci, idx: usize) -> bool {
+    if with_device(idx, |dev| dev.controller == xhci.id()) != Some(true) {
+        return true;
+    }
+    let Some(disk) = UsbMscBlockDevice::from_index(idx) else {
+        return true;
+    };
+    let Ok((_, dev)) = disk.transport_snapshot() else {
+        return true;
+    };
+    let Some(_request) = begin_request(xhci) else {
+        return false;
+    };
+    // Not for UAS, as in `io_claim`.
+    let interface = match dev.uas {
+        Some(_) => Some(Interface(None)),
+        None => Interface::acquire(dev.controller, dev.slot_id).await,
+    };
+    // One that is gone has nothing to write.
+    if !still_bound(&dev) {
+        return true;
+    }
+    let Some(interface) = interface else {
+        return false;
+    };
+    interface.run(dev.flush_for_sleep(xhci, &disk.ways)).await
+}
+
+/// `sd_shutdown` for every disk of `xhci`. One that fails does not keep the others
+/// from it, and none may take longer than one SYNCHRONIZE CACHE does at most.
+pub(crate) async fn flush_for_shutdown(xhci: &Xhci) {
+    let count = MSC_DEVICES.lock().len();
+    for idx in 0..count {
+        let limit = narf_time::Deadline::after_ms(u64::from(SD_FLUSH_TIMEOUT_MS));
+        let flush = alloc::boxed::Box::pin(flush_disk(xhci, idx));
+        if narf_time::timeout(limit, flush).await != Ok(true) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  usb-msc: disk {idx} may not have written its cache"
+            );
+        }
+    }
+}
+
+/// The disks on the device in `slot_id`, one for each logical unit, and whether
+/// the medium of each can be changed.
+fn disks_in(controller: u8, slot_id: u8) -> Vec<(UsbMscBlockDevice, bool)> {
+    let indices: Vec<usize> = MSC_DEVICES
+        .lock()
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            d.as_ref()
+                .is_some_and(|d| (d.controller, d.slot_id) == (controller, slot_id))
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    let removable = |idx: usize| {
+        let luns = SCSI_LUNS.lock();
+        // One that did not answer INQUIRY may be a card reader.
+        luns.iter()
+            .find(|l| l.idx == idx)
+            .is_none_or(|l| l.device.info().removable)
+    };
+    indices
+        .into_iter()
+        .filter_map(|idx| Some((UsbMscBlockDevice::from_index(idx)?, removable(idx))))
+        .collect()
+}
+
+/// Whether the device in `slot_id` is bound here.
+pub(crate) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    MSC_DEVICES
+        .lock()
+        .iter()
+        .flatten()
+        .any(|d| (d.controller, d.slot_id) == (controller, slot_id))
+}
+
+/// Whether the disks in `slot_id` run over UAS (Linux: the `uas` driver).
+pub(crate) fn uses_uas(controller: u8, slot_id: u8) -> bool {
+    MSC_DEVICES
+        .lock()
+        .iter()
+        .flatten()
+        .any(|d| (d.controller, d.slot_id) == (controller, slot_id) && d.uas.is_some())
+}
+
+/// How long the disks of a device may take to spin up in a resume. In Linux the
+/// first command waits for it instead (`scsi_io_completion_action`).
+const SPIN_UP_MS: u64 = 30_000;
+
+/// `usb_stor_reset_resume` and `uas_reset_resume`: the device in `slot_id` was
+/// reset, addressed and configured again. Its pipes are set up as they were, and
+/// its disks go on, but for those whose medium was changed ([`change_medium`]).
+/// After an error the device has to be bound anew.
+pub(crate) async fn reset_resume(xhci: &Xhci, slot_id: u8, cfg: &[u8]) -> Result<(), MscError> {
+    let disks = disks_in(xhci.id(), slot_id);
+    let mut units = Vec::new();
+    for (disk, removable) in &disks {
+        let (_, unit) = disk
+            .transport_snapshot()
+            .map_err(|_| MscError::EndpointsMissing)?;
+        units.push((unit, &disk.ways, *removable));
+    }
+    let Some((first, ..)) = units.first() else {
+        return Err(MscError::EndpointsMissing);
+    };
+    match &first.uas {
+        Some(shared) => {
+            let now = set_up_uas(xhci, slot_id, cfg).await?;
+            if !shared.restart_as(&now) {
+                return Err(MscError::EndpointsMissing);
+            }
+        }
+        None => {
+            let super_speed = is_super_speed(xhci, slot_id);
+            let now = set_up_bot(xhci, slot_id, cfg, super_speed).await?;
+            if now != (first.bulk_in, first.bulk_out, first.interface) {
+                return Err(MscError::EndpointsMissing);
+            }
+        }
+    }
+    let ready_by = narf_time::Deadline::after_ms(SPIN_UP_MS);
+    for (unit, ways, removable) in units {
+        if !unit
+            .ready_after_reset(xhci, ways, removable, ready_by)
+            .await
+        {
+            change_medium(unit);
+        }
+    }
+    Ok(())
+}
+
+/// `sdev->changed`: nobody goes on with a disk whose medium was changed. The
+/// block devices of this logical `unit` go, those of the others on the device
+/// stay. Once the resume is over, a task looks at the new medium
+/// (`sd_revalidate_disk`).
+fn change_medium(mut unit: MscDevice) {
+    withdraw_unit(unit.generation);
+    let Some(xhci) = xhci::controller_by_id(unit.controller) else {
+        return;
+    };
+    let slot_id = unit.slot_id;
+    let device = xhci.device_generation(slot_id);
+    crate::class_registry::spawn_probe((unit.controller, slot_id), async move {
+        let _work = xhci.begin_work().await;
+        unit.cmd16 = false;
+        {
+            // The other units use the interface already.
+            let Some(interface) = Interface::acquire(unit.controller, slot_id).await else {
+                return;
+            };
+            if device.is_none() || xhci.device_generation(slot_id) != device {
+                return;
+            }
+            // A unit without a medium has no block device, as in the bind.
+            if interface.run(unit.read_geometry(&*xhci)).await.is_err() {
+                return;
+            }
+        }
+        register_msc_block_device(insert_device(unit));
+    });
+}
+
+/// [`detach_msc`] for the logical unit that was bound as `generation` alone.
+fn withdraw_unit(generation: u64) {
+    let idx = {
+        let mut units = MSC_DEVICES.lock();
+        let is_it = |unit: &Option<MscDevice>| {
+            unit.as_ref()
+                .is_some_and(|unit| unit.generation == generation)
+        };
+        let idx = units.iter().position(is_it);
+        if let Some(idx) = idx {
+            units[idx] = None;
+        }
+        idx
+    };
+    if let Some(idx) = idx {
+        unregister_msc_block_device(idx);
     }
 }
 
@@ -3323,16 +3779,17 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
             ..Default::default()
         }
     }
-    /// While a user's command has the interface.
+    /// While a user's command has the interface, or the system sleeps.
     fn held_back(&self) -> Option<narf_block::registry::HeldBack> {
-        let (_, dev) = self.transport_snapshot().ok()?;
+        let (xhci, dev) = self.transport_snapshot().ok()?;
         let (controller, slot_id) = (dev.controller, dev.slot_id);
-        if !has_long_command(controller, slot_id) {
+        if !has_long_command(controller, slot_id) && !xhci.holds_disks() {
             return None;
         }
         let waiting = Waiting::new(controller, slot_id);
         Some(alloc::boxed::Box::pin(async move {
             let _waiting = waiting;
+            drop(xhci.begin_work().await);
             while has_long_command(controller, slot_id) {
                 narf_time::sleep_ms(1).await;
             }
@@ -3360,7 +3817,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
     /// as an error, never as success (#829).
     fn flush(&self) -> Result<(), narf_block::BlockIoError> {
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = io_claim(&dev_snapshot) else {
+        let Some(_claim) = io_claim(&c, &dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         let result = sync_bridge(async { dev_snapshot.synchronize_cache(&*c).await });
@@ -3395,7 +3852,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
             return Err(narf_block::BlockIoError::BufferTooSmall);
         }
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = io_claim(&dev_snapshot) else {
+        let Some(_claim) = io_claim(&c, &dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -3429,7 +3886,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
         // snapshots carry the shared transport and skip the
         // serialising claim so commands queue by tag (#833).
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = io_claim(&dev_snapshot) else {
+        let Some(_claim) = io_claim(&c, &dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -3457,7 +3914,7 @@ impl narf_block::BlockDeviceSync for UsbMscBlockDevice {
         }
         // Identity gate + claim, identical to `read`.
         let (c, dev_snapshot) = self.transport_snapshot()?;
-        let Some(_claim) = io_claim(&dev_snapshot) else {
+        let Some(_claim) = io_claim(&c, &dev_snapshot) else {
             return Err(narf_block::BlockIoError::DriverError);
         };
         sync_bridge(async {
@@ -3547,6 +4004,155 @@ mod block_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/msc", smoke_msc_fua_preflights_whole_request);
+
+    /// A changed medium takes the block device of its logical unit alone.
+    fn smoke_msc_changed_medium_leaves_the_other_units() -> TestResult {
+        /// A controller that no test machine has.
+        const CONTROLLER: u8 = 6;
+        let unit = |lun| MscDevice {
+            slot_id: 9,
+            bulk_in: 3,
+            bulk_out: 2,
+            lun,
+            interface: 0,
+            lba_bytes: 512,
+            last_lba: 2047,
+            cmd16: false,
+            generation: 0,
+            tag: IrqSafeSpinLock::new(1),
+            hub_port: None,
+            controller: CONTROLLER,
+            uas: None,
+        };
+        let (kept, changed) = (insert_device(unit(0)), insert_device(unit(1)));
+        let disk = |idx| UsbMscBlockDevice::from_index(idx).map(|disk| disk.generation);
+        let (before, generation) = (disk(kept), disk(changed));
+        if let Some(generation) = generation {
+            withdraw_unit(generation);
+        }
+        let (after, gone) = (disk(kept), disk(changed));
+        detach_msc(CONTROLLER, 9);
+        if gone.is_some() {
+            return TestResult::Fail("a disk with another medium kept its block device");
+        }
+        if after.is_none() || after != before {
+            return TestResult::Fail("another logical unit lost its block device");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/msc",
+        smoke_msc_changed_medium_leaves_the_other_units
+    );
+
+    /// A system suspend waits for a command that runs, and the block layer
+    /// keeps new ones back until the resume. The disk is on no slot, and no
+    /// command is sent.
+    fn smoke_msc_commands_wait_for_the_resume() -> TestResult {
+        use core::task::{Context, Waker};
+        use narf_block::BlockDeviceSync;
+        let Some(xhci) = xhci::first_controller() else {
+            return TestResult::Skip("no controller");
+        };
+        if xhci.held_for_sleep() {
+            return TestResult::Skip("the controller sleeps");
+        }
+        let idx = insert_device(MscDevice {
+            slot_id: 0,
+            bulk_in: 3,
+            bulk_out: 2,
+            lun: 0,
+            interface: 0,
+            lba_bytes: 512,
+            last_lba: 2047,
+            cmd16: false,
+            generation: 0,
+            tag: IrqSafeSpinLock::new(1),
+            hub_port: None,
+            controller: xhci.id(),
+            uas: None,
+        });
+        let result = (|| {
+            let disk = UsbMscBlockDevice::from_index(idx).ok_or("the disk is gone")?;
+            if disk.held_back().is_some() {
+                return Err("a command waited without a suspend");
+            }
+            let (_, dev) = disk.transport_snapshot().map_err(|_| "no transport")?;
+            let command = io_claim(&xhci, &dev).ok_or("the interface is taken")?;
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut hold = alloc::boxed::Box::pin(xhci.hold_for_sleep());
+            let suspend_waits = hold.as_mut().poll(&mut cx).is_pending();
+            drop(hold);
+            let mut wait = disk.held_back();
+            let mut command_waits = || {
+                wait.as_mut()
+                    .is_some_and(|wait| wait.as_mut().poll(&mut cx).is_pending())
+            };
+            let before = command_waits();
+            drop(command);
+            let during = command_waits();
+            xhci.release_after_sleep();
+            let after = command_waits();
+            if !suspend_waits {
+                return Err("the suspend went on below a running command");
+            }
+            if !before || !during {
+                return Err("a new command started during the suspend");
+            }
+            if after || disk.held_back().is_some() {
+                return Err("a command still waits after the resume");
+            }
+            Ok(())
+        })();
+        if let Some(entry) = MSC_DEVICES.lock().get_mut(idx) {
+            *entry = None;
+        }
+        result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    }
+    kernel_test_in!("drivers/usb/msc", smoke_msc_commands_wait_for_the_resume);
+
+    /// A task that has the interface lets others run, so new block requests are
+    /// told to wait for as long as it has it, and it waits its own turn without
+    /// keeping the CPU. The slot has no device.
+    fn smoke_msc_task_holds_the_interface_across_a_wait() -> TestResult {
+        use core::task::{Context, Poll, Waker};
+        fn sendable<F: core::future::Future + Send>(fut: F) -> F {
+            fut
+        }
+        const HOST: u8 = (xhci::MAX_CONTROLLERS - 1) as u8;
+        let Some(first) = MscIoClaim::acquire(HOST, 0, MSC_IO_CLAIM_MS, false) else {
+            return TestResult::Skip("the interface is taken");
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let exchanging = AtomicBool::new(false);
+        let mut task = alloc::boxed::Box::pin(sendable(async {
+            let interface = Interface::acquire(HOST, 0).await?;
+            let exchange = async {
+                exchanging.store(true, Ordering::Release);
+                narf_scheduler::yield_now().await;
+            };
+            interface.run(exchange).await;
+            Some(())
+        }));
+        if task.as_mut().poll(&mut cx).is_ready() || exchanging.load(Ordering::Acquire) {
+            return TestResult::Fail("two had the interface");
+        }
+        drop(first);
+        if task.as_mut().poll(&mut cx).is_ready() || !exchanging.load(Ordering::Acquire) {
+            return TestResult::Fail("the task did not take the free interface");
+        }
+        if !has_long_command(HOST, 0) {
+            return TestResult::Fail("nobody is told that the holder lets others run");
+        }
+        if task.as_mut().poll(&mut cx) != Poll::Ready(Some(())) || has_long_command(HOST, 0) {
+            return TestResult::Fail("the task did not give the interface back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/msc",
+        smoke_msc_task_holds_the_interface_across_a_wait
+    );
 }
 
 /// The built-in binder and `usb-storage.ko` must put identical bytes on the
@@ -3593,6 +4199,13 @@ mod codec_parity_tests {
         let (last, block) = codec::decode_read_capacity10(&capacity);
         let cap_ok = super::decode_read_capacity10(&capacity) == Some((block, last))
             && (last, block) == (0x1000, 512);
+        let mut sense = [0u8; 18];
+        (sense[2], sense[12], sense[13]) = (0xF2, 0x04, 0x01);
+        if codec::decode_sense(&sense) != (2, 4, 1)
+            || codec::decode_sense(&sense[..13]) != (0, 0, 0)
+        {
+            return TestResult::Fail("shared sense decoding is wrong");
+        }
         let mut bad = csw;
         bad[0] ^= 0xFF;
         if !csw_ok || codec::decode_csw(&bad).is_some() || !cap_ok {

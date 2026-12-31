@@ -14,7 +14,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -68,6 +68,8 @@ fn bounded_counting_loop() -> Vec<u8> {
 /// The program's data page and task, for [`note_hand_off`].
 static DATA: AtomicU64 = AtomicU64::new(0);
 static TASK: AtomicU64 = AtomicU64::new(0);
+/// The CPU it is pinned to.
+static CPU: AtomicUsize = AtomicUsize::new(0);
 /// Its CPU time, which has user time from its first stay in user mode on.
 static CPUTIME: IrqSafeSpinLock<Option<narf_lib::tcb_arena::TcbArc<TaskCputime>>> =
     IrqSafeSpinLock::new(None);
@@ -76,10 +78,25 @@ static HANDED_OFF_AT: AtomicU64 = AtomicU64::new(NOT_HANDED_OFF);
 /// Whether the program had been in user mode by then.
 static HAD_RUN: AtomicBool = AtomicBool::new(false);
 
-/// Reclaim hook: note how far the program had got, and stop it.
-fn note_hand_off(_worker: usize) {
+/// Reclaim hook of the program's CPU, one per CPU: note how far the program had
+/// got, and stop it.
+fn note_hand_off(worker: usize) {
+    if worker != CPU.load(Ordering::Acquire) {
+        // What another CPU had retired.
+        return;
+    }
+    let task = TASK.load(Ordering::Acquire);
+    let in_program = narf_scheduler::current_task_id().raw() == task;
+    if !in_program && !narf_userspace::task::task_has_exited(task) {
+        // The executor, before the program's first turn or between two of its
+        // stays: this grace period is not the tick's. Another object needs the
+        // next one. The queue is emptied so that it calls this again, in the
+        // place where a CPU without a worker does it.
+        narf_rcu::run_offloaded_reclaim_for(worker);
+        narf_rcu::retire_box(Box::new(0u64));
+        return;
+    }
     // Outside the program's own task its data page may be gone already.
-    let in_program = narf_scheduler::current_task_id().raw() == TASK.load(Ordering::Acquire);
     let data = PhysAddr::new(DATA.load(Ordering::Acquire));
     let at = if in_program {
         count(data)
@@ -124,10 +141,12 @@ fn smoke_rcu_grace_period_completes_under_a_user_loop() -> TestResult {
     };
     let run = run_process_with(build, true, None, |task| {
         TASK.store(task, Ordering::Release);
+        CPU.store(narf_lib::percpu::current_cpu(), Ordering::Release);
         *CPUTIME.lock() = narf_scheduler::user_task_cputime(TaskId(task));
-        // Nothing older may trip the hook.
+        // Nothing older may trip the hook, and nothing of another CPU: each has
+        // a queue of its own.
         narf_rcu::sync();
-        narf_rcu::set_reclaim_offload(1, note_hand_off);
+        narf_rcu::set_reclaim_offload(narf_lib::percpu::MAX_CPUS, note_hand_off);
         narf_rcu::report_quiescent();
         narf_rcu::retire_box(Box::new(0u64));
     });

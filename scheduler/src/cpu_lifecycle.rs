@@ -9,7 +9,7 @@
 //! polls, and parks, stops and restarts a CPU for a system sleep. Unplugging a
 //! CPU from a running system is [`crate::cpu_hotplug`], on top of this.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 
@@ -292,6 +292,29 @@ pub fn cpu_unpark(
     policy::notify_cpu_state(cpu, CpuState::Active, None);
     crate::resched_remote(cpu.0);
     Ok(())
+}
+
+/// The `fn() -> bool` of [`set_parked_idle`], or 0.
+static PARKED_IDLE: AtomicUsize = AtomicUsize::new(0);
+
+/// How a parked CPU waits while the system is suspended to idle. `idle` runs on
+/// the CPU, in its executor, with interrupts off. It returns with them off, once
+/// an interrupt is pending or was served, or with false when a plain halt will
+/// do.
+pub fn set_parked_idle(idle: fn() -> bool) {
+    PARKED_IDLE.store(idle as usize, Ordering::Release);
+}
+
+/// The hook of [`set_parked_idle`]; false without one.
+pub(crate) fn parked_idle() -> bool {
+    let raw = PARKED_IDLE.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    // SAFETY: only `set_parked_idle` stores here, and it stores a
+    // `fn() -> bool`.
+    let idle: fn() -> bool = unsafe { core::mem::transmute::<usize, fn() -> bool>(raw) };
+    idle()
 }
 
 /// How the architecture stops and restarts a CPU: INIT and INIT-SIPI-SIPI on

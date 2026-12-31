@@ -1097,11 +1097,15 @@ pub(crate) async fn scan(
 /// implementation re-initializes the controller (`bring_up`, Linux
 /// `nhi_probe` order) against the live channel; the caller clears
 /// the poisoned flag afterwards, once no reply can be in flight.
-/// Never called on a healthy channel — the recovery is
-/// failure-gated (see `resume_scan`).
+/// Never called on a healthy channel: a resume scan has failed
+/// (see `resume_scan`), or `quiet` has stopped the channel for a sleep
+/// (see `sleep::park`).
 #[allow(async_fn_in_trait)]
 pub(crate) trait ResumeRecovery<R: Link> {
     async fn recover(&mut self, ctl: &mut Control<R>) -> Result<(), Error>;
+    /// Stop the channel, the interrupts and bus mastering, so that the
+    /// controller may lose power. `false` when it still masters the bus.
+    fn quiet(&mut self, ctl: &mut Control<R>) -> bool;
 }
 
 /// Resume scan with one controller-recovery attempt, in Linux's
@@ -1274,20 +1278,40 @@ pub(crate) async fn run(
     let mut xd_identified = false;
     // The power-transition count `current` was last confirmed at.
     let mut confirmed_at = super::pm::transitions();
+    // Whether the routers still have the wakes of the last sleep.
+    let mut wakes_armed = false;
+    // The sessions of `xd` ended for a sleep.
+    let mut logged_out = false;
     let result = async {
         loop {
-            // Tunnel suspend/replay service (#1035): the device-PM
-            // handler latches requests in `tunnel`'s PM state; the
-            // quiesce/replay itself runs here, in task context,
-            // where config transactions may await.
-            if super::tunnel::pm_phase(id) == super::tunnel::PmPhase::SuspendRequested {
-                if let Err(e) = super::tunnel::service_pm_suspend(ctl, &current, &mut tunnels).await
-                {
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "usb4: domain {id}: tunnel quiesce failed: {e:?}; suspend stays refused"
-                    );
+            if core::mem::take(&mut logged_out) {
+                xd.resume();
+            }
+            // A system sleep takes the controller's power away, so this
+            // task parks. With tunnels in use it does so when the devices
+            // behind them sleep: see `sleep`.
+            if super::sleep::requested(id) {
+                xd.suspend(ctl, &current).await;
+                logged_out = true;
+                if !tunnels.is_empty() {
+                    if !super::sleep::hold(id).await {
+                        continue;
+                    }
+                    // Tunnel suspend/replay service (#1035): the device-PM
+                    // handler latches requests in `tunnel`'s PM state; the
+                    // quiesce/replay itself runs here, where config
+                    // transactions may await.
+                    super::tunnel::service_pm_suspend(
+                        ctl,
+                        &current,
+                        &mut tunnels,
+                        super::tunnel::Quiesce::Displays,
+                    )
+                    .await?;
                 }
+                super::sleep::park(ctl, &current, recover).await?;
+                wakes_armed = true;
+                continue;
             }
             if super::tunnel::pm_phase(id) == super::tunnel::PmPhase::ResumeRequested {
                 // Replay against the re-scanned topology, never
@@ -1319,8 +1343,12 @@ pub(crate) async fn run(
                 // Withdraw the directory of a device that is gone, so
                 // that a later one at its route gets a new one.
                 super::sysfs::publish_domain(&current);
+                if core::mem::take(&mut wakes_armed) {
+                    super::sleep::disable_wakes(ctl, &current).await;
+                }
                 super::tunnel::service_pm_resume(ctl, &current, &mut tunnels).await?;
             }
+            super::sleep::restored(id);
             if matches!(
                 super::tunnel::pm_phase(id),
                 super::tunnel::PmPhase::Quiesced | super::tunnel::PmPhase::SuspendRequested
@@ -1332,7 +1360,7 @@ pub(crate) async fn run(
                 let deadline = narf_time::Deadline::after_ms(1000);
                 loop {
                     ctl.poll_events()?;
-                    if !ctl.events.is_empty() || deadline.expired() {
+                    if !ctl.events.is_empty() || deadline.expired() || super::sleep::requested(id) {
                         break;
                     }
                     ctl.ring.wait(20).await;
@@ -1398,6 +1426,9 @@ pub(crate) async fn run(
             confirmed_at = transitions;
             let changed = next != current;
             current = next;
+            if core::mem::take(&mut wakes_armed) {
+                super::sleep::disable_wakes(ctl, &current).await;
+            }
             super::tunnel::reconcile(ctl, &current, &mut tunnels, controls).await?;
             // Publish /sys/bus/thunderbolt from the live snapshot
             // so userspace can write `authorized` for a device
@@ -1455,6 +1486,7 @@ pub(crate) async fn run(
                 if !ctl.events.is_empty()
                     || deadline.expired()
                     || super::pm::transitions() != confirmed_at
+                    || super::sleep::requested(id)
                 {
                     break;
                 }
@@ -1746,12 +1778,13 @@ mod tests {
         /// Quiesce the tunnels for suspend and latch their replay, with
         /// the UID at route 1 changed to `uid` in between.
         fn sleep(&mut self, uid: u32) -> bool {
-            use super::super::tunnel::{pm_on_resume, pm_on_suspend, service_pm_suspend};
+            use super::super::tunnel::{pm_on_resume, pm_on_suspend, service_pm_suspend, Quiesce};
             let quiesced = pm_on_suspend().is_err()
                 && narf_scheduler::block_on_spin(service_pm_suspend(
                     &mut self.model,
                     &self.current,
                     &mut self.tunnels,
+                    Quiesce::All,
                 ))
                 .is_ok()
                 && self.tunnels.is_empty()
@@ -2468,6 +2501,10 @@ mod tests {
             }
             ctl.ring.dead = false;
             Ok(())
+        }
+        fn quiet(&mut self, ctl: &mut Control<DeadLink>) -> bool {
+            ctl.ring.dead = true;
+            true
         }
     }
 

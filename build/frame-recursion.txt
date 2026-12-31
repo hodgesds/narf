@@ -97,6 +97,7 @@ narf_drivers_gpu::amdgpu_vm::pt::Node::tables # Node::descend creates children o
 narf_drivers_gpu::intel_gpu_ppgtt::Ppgtt::free_subtree # GPU PPGTT subtree free; depth is page-table level count
 narf_drivers_gpu::intel_gpu_scanout::View::footprint # scanout view tree footprint; depth is view nesting
 narf_drivers_nvme::imp::mq::IoQueue::poll_cmd # NVMe completion poll re-entry on queue refill; depth is the refill chain
+narf_drivers_platform::gs201_clk::CmuProvider<I>::enable_desc # clock parent-chain enable; depth is capped at 32 in enable_desc/enable_by_name, external parents stop the walk
 narf_drivers_storage_mtd::partitions::del_partitions # MTD partition list teardown; depth is the partition chain length
 narf_drivers_thunderbolt::xdomain::format_dir # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
 narf_drivers_thunderbolt::xdomain::parse_dir # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block, at most 8

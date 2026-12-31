@@ -120,8 +120,11 @@
 //! suspend path with a STATE_CHANGE_REQ (cmd 4) carrying
 //! requested_states; the firmware acknowledges with the same
 //! command and cmd_status set. The device_pm hooks use it to
-//! notify the hub across system sleep (ISH is a wake source);
-//! notification is best-effort and never vetoes suspend.
+//! notify the hub in suspend-to-idle (ISH is a wake source).
+//! When it answers, its function stays in D0 and the firmware
+//! enters D0i3 by itself. Otherwise the PCI layer puts the
+//! function into D3, and the session is rebuilt afterwards. A
+//! failure never vetoes suspend.
 //!
 //! ## Unit contract
 //!
@@ -168,9 +171,8 @@
 //!   (e.g. an ISH-attached keyboard) are enumerated and logged
 //!   but not presented: non-sensor HID belongs to the USB /
 //!   I2C-HID paths in this stack (#773's surface is sensor-only).
-//! - Full D0i3 / D3 platform power management of the PCI
-//!   function belongs to platform PM; this module wires the
-//!   ISHTP-level suspend/resume notification only.
+//! - No runtime D0i3 of the PCI function: only the system
+//!   sleep uses it.
 //!
 //! TCB: this module lives in `drivers/input`, outside the TCB
 //! (frame/ + memory/ domain manager + capabilities/ core +
@@ -179,6 +181,7 @@
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::device_lock::DeviceLock;
 
 use crate::hid_sensor::{self, HidSensorKind, HidSensorProfile, SensorEvent};
@@ -733,6 +736,9 @@ pub struct IshHub<B: IshBus> {
     /// Firmware signalled a reset (MNG RESET_NOTIFY / FW_STOP):
     /// the session is dead and must be rebuilt before use.
     session_dead: bool,
+    /// Between [`Self::sleep`] and [`Self::wake`]: nothing touches
+    /// the registers.
+    asleep: bool,
     /// Management commands seen but not handled (counted, dropped).
     mng_unhandled: u32,
     /// RX reassembly buffer (fragments of one ISHTP message).
@@ -778,6 +784,7 @@ impl<B: IshBus> IshHub<B> {
             sys_wait: None,
             sys_acked: false,
             session_dead: false,
+            asleep: false,
             mng_unhandled: 0,
             rx_asm: Vec::new(),
             fw_ready_timeout_ms: FW_READY_TIMEOUT_MS,
@@ -1682,6 +1689,29 @@ impl<B: IshBus> IshHub<B> {
         }
         Ok(())
     }
+
+    /// Linux `ish_suspend`. With `keeps_power` (suspend-to-idle)
+    /// the firmware is told, and when it answers it goes to D0i3 by
+    /// itself: `true`, and the function has to stay in D0. In any
+    /// other case the function goes to D3, where the firmware loses
+    /// its state, and the session with it.
+    pub fn sleep(&mut self, keeps_power: bool) -> bool {
+        self.asleep = true;
+        let answered = keeps_power && self.sys_conn == ConnState::Up && self.suspend().is_ok();
+        if !answered {
+            self.mark_session_dead();
+        }
+        answered
+    }
+
+    /// Linux `ish_resume`. A lost session is left to the pump, which
+    /// builds it again.
+    pub fn wake(&mut self) {
+        self.asleep = false;
+        if !self.session_dead && self.resume().is_err() {
+            self.mark_session_dead();
+        }
+    }
 }
 
 // ── Production glue ──────────────────────────────────────────────
@@ -1697,36 +1727,32 @@ pub fn is_probed() -> bool {
     HUB.lock().as_ref().map(|h| h.is_up()).unwrap_or(false)
 }
 
-/// device_pm suspend hook: notify the hub firmware so it can
-/// gate its sensors and arm wake sources. Always `Ok` — the
-/// notification is best-effort (see `IshHub::suspend`): a wedged
-/// or absent hub must never veto system sleep. (A blanket Busy
-/// here is what #1028 was filed against; this handler answers
-/// from actual state, and its only failure mode is having
-/// nothing to notify.)
+/// The function of [`HUB`].
+static DEVICE: IrqSafeSpinLock<Option<narf_driver_runtime::BusDevice>> = IrqSafeSpinLock::new(None);
+
+/// device_pm suspend hook. Always `Ok`: a wedged or absent hub must
+/// never veto system sleep (see [`IshHub::sleep`]).
 fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+    let keeps_power = narf_power::suspend::pm_suspend_no_platform();
     let mut hub = HUB.lock();
-    if let Some(hub) = hub.as_mut() {
-        if hub.is_up() {
-            if let Err(e) = hub.suspend() {
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  intel-ish: suspend notify failed: {e:?} (continuing)"
-                );
-            }
+    let stays_on = hub.as_mut().is_some_and(|hub| hub.sleep(keeps_power));
+    drop(hub);
+    if stays_on {
+        // The saved state keeps the PCI layer from the function.
+        let device = *DEVICE.lock();
+        if let Some(pci) = device.and_then(|d| narf_power::pci_pm::PciDevPm::find(&d)) {
+            pci.pci_save_state();
         }
     }
     Ok(())
 }
 
-/// device_pm resume hook: notify the firmware, or rebuild the
-/// session if the hub reset while the system slept.
+/// device_pm resume hook: notify the firmware, or let the pump
+/// rebuild the session.
 fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     let mut hub = HUB.lock();
     if let Some(hub) = hub.as_mut() {
-        if let Err(e) = hub.resume() {
-            let _ = writeln!(narf_console::Writer, "  intel-ish: resume failed: {e:?}");
-        }
+        hub.wake();
     }
     Ok(())
 }
@@ -1745,7 +1771,9 @@ async fn pump_task() {
             // Read with the hub in hand: the wait for it may have been long.
             let now = narf_time::monotonic_ns();
             if let Some(hub) = hub.as_mut() {
-                if hub.session_dead() {
+                if hub.asleep {
+                    // Its registers may not be there.
+                } else if hub.session_dead() {
                     let _ = writeln!(
                         narf_console::Writer,
                         "  intel-ish: firmware reset detected; rebuilding session"
@@ -1819,6 +1847,7 @@ pub fn probe(
     let n_profiles: usize = hub.devices.iter().map(|d| d.profiles.len()).sum();
     hid_sensor::init_sensor_ring();
     *HUB.lock() = Some(hub);
+    *DEVICE.lock() = Some(device);
 
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("intel-ish"),
@@ -2951,6 +2980,32 @@ pub mod tests {
         }
     }
     kernel_test_in!("drivers/input", smoke_ish_suspend_without_sysstate);
+
+    /// The function stays in D0 only for a firmware that answered.
+    /// Else D3 ends the session.
+    fn smoke_ish_sleep_keeps_or_ends_the_session() -> TestResult {
+        let (mut hub, fw) = make_hub();
+        if hub.bring_up().is_err() {
+            return TestResult::Fail("bring_up failed");
+        }
+        if !hub.sleep(true) || !hub.asleep || hub.session_dead() {
+            return TestResult::Fail("suspend-to-idle must keep the session");
+        }
+        hub.wake();
+        if hub.asleep || !hub.is_up() || fw.borrow().state_requests.last() != Some(&0) {
+            return TestResult::Fail("the firmware must hear of the resume");
+        }
+        let heard = fw.borrow().state_requests.len();
+        if hub.sleep(false) || !hub.session_dead() || fw.borrow().state_requests.len() != heard {
+            return TestResult::Fail("D3 must end the session without a request");
+        }
+        hub.wake();
+        if hub.bring_up().is_err() || !hub.is_up() {
+            return TestResult::Fail("the session must come back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input", smoke_ish_sleep_keeps_or_ends_the_session);
 
     // -- firmware reset recovery ----------------------------------------
 

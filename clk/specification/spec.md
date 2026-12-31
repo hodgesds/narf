@@ -64,6 +64,7 @@ pub trait ClockProvider: Send + Sync {
     fn unprepare(&self, specifier: &[u32]);
     fn enable(&self, specifier: &[u32]) -> Result<(), ClockError>;
     fn disable(&self, specifier: &[u32]);
+    fn is_running(&self, specifier: &[u32]) -> bool; // default: false
 }
 
 pub struct Clock; // Clone; clones share refcounts
@@ -77,12 +78,19 @@ impl Clock {
     pub fn disable(&self);
     pub fn prepare_enable(&self) -> Result<(), ClockError>;
     pub fn disable_unprepare(&self);
+    pub fn disable_unused(&self);
 }
 
 // `provider` is shared memory (`narf_lib::sync::shared_arc`).
 pub fn register_provider(phandle: u32, provider: Arc<dyn ClockProvider>);
 pub fn unregister_provider(phandle: u32);
 pub fn lookup(phandle: u32, specifier: &[u32]) -> Result<Clock, ClockError>;
+
+// Clocks without a devicetree (Linux clkdev).
+pub fn register_named(name: &'static str, clock: Clock);
+pub fn unregister_named(name: &str);
+pub fn lookup_named(name: &str) -> Result<Clock, ClockError>;
+pub fn disable_unused_named();
 
 pub fn parse_dt_clocks(clocks: &[u8], clock_names: Option<&[u8]>,
     provider_cells: impl Fn(u32) -> Option<u32>)
@@ -99,6 +107,8 @@ pub fn register_dt_fixed_clocks(blob: &[u8]) -> usize;
 - `enable` without a held `prepare` is `ClockError::NotPrepared`.
 - A failed `prepare_enable` leaves no reference behind.
 - Unmatched `disable`/`unprepare` are no-ops, never underflows.
+- `disable_unused` (Linux `clk_disable_unused`) stops a clock that
+  the hardware runs and no consumer holds enabled.
 - Re-registering a phandle replaces the provider for new
   resolutions; handles already handed out keep their provider.
 - `register_dt_fixed_clocks` registers only enabled nodes with a
@@ -110,7 +120,9 @@ pub fn register_dt_fixed_clocks(blob: &[u8]) -> usize;
 Architecture-neutral. On aarch64/DT boards the fixed-clock scan
 plus consumer resolution is the boot path; on x86_64 an
 ACPI-described firmware clock registers as a `FixedClock` under
-the same API. No boot-stage work: `register_initcalls` is the
+the same API. The platform clocks of a Bay Trail or Cherry Trail
+(`clk-pmc-atom.c`) are in `power/src/pmc_atom/clocks.rs`, by the names
+`pmc_plt_clk_0` to `_5`, `mclk` and `ether_clk`. No boot-stage work: `register_initcalls` is the
 force-link hook, providers register from their drivers, and
 consumer probes run the fixed-clock scan before resolving.
 

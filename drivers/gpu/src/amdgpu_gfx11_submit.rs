@@ -972,11 +972,71 @@ pub struct Navi31Submitter {
     /// What the hang watcher must act on without waiting out a job timeout:
     /// one bit for each ring that reported a fault, and [`RESET`].
     reports: AtomicU8,
+    /// [`OPEN`], [`DRAINING`] or [`HELD`].
+    hold: AtomicU8,
 }
+
+/// Jobs reach the rings.
+const OPEN: u8 = 0;
+/// A system suspend waits for the jobs on the rings. New ones stay queued.
+const DRAINING: u8 = 1;
+/// The rings are empty and stay so until the resume.
+const HELD: u8 = 2;
 
 /// The bit of [`Navi31Submitter::reports`] that asks for a GPU reset no
 /// single ring is to blame for.
 const RESET: u8 = 1 << RING_IDS;
+
+/// The rings of a submitter, empty and closed to new jobs for a system suspend
+/// ([`hold_for_suspend`]). Dropping it lets the queued jobs run.
+pub(crate) struct Held(narf_lib::tcb_arena::TcbArc<Navi31Submitter>);
+impl Held {
+    /// No GPU reset has begun since, so the rings are still these.
+    pub(crate) fn intact(&self) -> bool {
+        self.0.jobs.lock().terminal.is_none()
+    }
+    /// `amdgpu_vmid_reset_all` after an s0ix sleep: the next job of each
+    /// client VMID flushes it and maps its PASID again.
+    pub(crate) fn reset_vmids(&self) {
+        self.0.vmids.lock().gpu_reset();
+    }
+    /// Reset the GPU, whose engines a system resume could not start again. The
+    /// queued jobs end as after any other reset, and none reaches the rings.
+    pub(crate) async fn recover(self) {
+        let engine = self.0.clone();
+        let _in_reset = crate::amdgpu_ctx::InReset::begin();
+        engine.jobs.lock().finish(FsError::Canceled);
+        engine.backend.withdraw();
+        // The hang watcher finds its queues withdrawn and ends.
+        drop(self);
+        crate::amdgpu_fence_navi22::notify_all();
+        Navi31Submitter::recover(&engine).await;
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.hold.store(OPEN, Ordering::Release);
+        crate::amdgpu_fence_navi22::notify_change();
+    }
+}
+
+/// Empty the client rings and keep them empty, for a system suspend. `None` if
+/// no queues serve clients. `Busy` if jobs still run after `timeout_ms`, or the
+/// queues are being reset: nothing is held then.
+pub(crate) async fn hold_for_suspend(timeout_ms: u64) -> Result<Option<Held>, FsError> {
+    use crate::amdgpu_cs::Submitter as _;
+    let Some(engine) = current().filter(|s| s.die == Gfx11Die::Phoenix) else {
+        return Ok(None);
+    };
+    let ended = engine.jobs.lock().terminal.is_some();
+    if ended && !engine.resetting() {
+        return Ok(None);
+    }
+    Navi31Submitter::hold(&engine, timeout_ms)
+        .await
+        .map(Some)
+        .ok_or(FsError::Busy)
+}
 
 /// The oldest job the hang watcher saw on each ring, and since when.
 type Watched = [Option<(u64, u64)>; RING_IDS];
@@ -1088,6 +1148,7 @@ impl Navi31Submitter {
             workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),
             preamble: AtomicBool::new(false),
             reports: AtomicU8::new(0),
+            hold: AtomicU8::new(OPEN),
         })
     }
 
@@ -1223,9 +1284,45 @@ impl Navi31Submitter {
     pub(crate) fn request_reset(&self) {
         self.reports.fetch_or(RESET, Ordering::AcqRel);
     }
+    /// Whether a system suspend holds the empty rings.
+    pub(crate) fn held(&self) -> bool {
+        self.hold.load(Ordering::Acquire) == HELD
+    }
+    /// `amdgpu_device_suspend`'s wait for the rings (`amdgpu_vm_flush_entities`,
+    /// `amdgpu_fence_wait_empty`). Queued jobs are not waited for: none is
+    /// written to a ring before the [`Held`] is dropped. A job that hangs is
+    /// the hang watcher's, which goes on until the rings are empty.
+    async fn hold(this: &narf_lib::tcb_arena::TcbArc<Self>, timeout_ms: u64) -> Option<Held> {
+        this.hold.store(DRAINING, Ordering::Release);
+        let held = Held(this.clone());
+        let deadline = narf_time::Deadline::after_ms(timeout_ms);
+        loop {
+            let observed = crate::amdgpu_fence_navi22::change_sequence();
+            {
+                // No job is being written and no queue reset with both.
+                let _gfx = this.admission[0].enter().await;
+                let _compute = this.admission[1].enter().await;
+                this.progress()?;
+                let jobs = this.jobs.lock();
+                if (0..RING_IDS).all(|id| jobs.oldest(id).is_none()) {
+                    this.hold.store(HELD, Ordering::Release);
+                    return Some(held);
+                }
+            }
+            if deadline.expired() {
+                return None;
+            }
+            Self::park(observed, u64::MAX).await;
+        }
+    }
     /// One pass of the hang watcher at `now`. As `drm_sched_job_timedout`, a
     /// fault on a ring with no job running blames nobody.
     fn check_hang(&self, watched: &mut Watched, now: u64) -> Verdict {
+        // drm_sched_stop's cancel_delayed_work: no job runs, and a report waits
+        // for the resume.
+        if self.held() {
+            return Verdict::Healthy;
+        }
         let reports = self.reports.swap(0, Ordering::AcqRel);
         if self.progress().is_none() {
             return Verdict::Gone;
@@ -1780,6 +1877,12 @@ impl Navi31Submitter {
             // attempt: a throttle or VMID wait must not park it. The reset
             // of the ring's queue holds it too, and is bounded.
             let _permit = self.admission[id].enter().await;
+            if self.hold.load(Ordering::Acquire) != OPEN {
+                drop(_permit);
+                deadline = narf_time::monotonic_ns().saturating_add(THROTTLE_NS);
+                Self::park(observed, u64::MAX).await;
+                continue;
+            }
             if self.watched() {
                 deadline = narf_time::monotonic_ns().saturating_add(THROTTLE_NS);
             }

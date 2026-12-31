@@ -98,6 +98,10 @@ fn smoke_usb_sysfs_root_hub_matches_linux() -> TestResult {
                 return Err("root hub attributes differ from Linux's");
             }
         }
+        // usb_add_hcd: a root hub can wake the system, but may not by default.
+        if show(&alloc::format!("{hub}/power"), "wakeup").as_deref() != Some("disabled\n") {
+            return Err("power/wakeup of the root hub must be there and off");
+        }
         let k = lookup(&hub).ok_or("usb7 missing")?;
         let mut buf = [0u8; 64];
         let n = k.bin_attr_read("descriptors", 0, &mut buf).unwrap_or(0);

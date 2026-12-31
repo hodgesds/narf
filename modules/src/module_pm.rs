@@ -19,7 +19,7 @@
 //! | event | when | `arg` | return |
 //! |---|---|---|---|
 //! | [`event::SUSPEND`] | async system-PM prepare, before the synchronous device fan-out gates interrupts | [`target`] code | 0 done, [`IN_PROGRESS`] call again, or a negative errno |
-//! | [`event::RESUME`] | async system-PM resume, after the synchronous fan-out restored the transport | 0 | as SUSPEND |
+//! | [`event::RESUME`] | async system-PM resume, after the synchronous fan-out restored the transport | 0, or [`WAS_RESET`] | as SUSPEND |
 //! | [`event::SHUTDOWN`] | reboot / power-off, after the persistent-log flush | 0 | ignored |
 //!
 //! A module's suspend work is asynchronous (firmware exchanges, MHI state
@@ -36,6 +36,24 @@
 //! Linux panics when its watchdog fires. NARF fails the phase instead, so
 //! a stuck module aborts the suspend rather than hanging the machine.
 //!
+//! The disks that the device registered (`narf_blk_register`) take no request
+//! from before SUSPEND until after RESUME, and none runs when SUSPEND comes.
+//! Hibernation is the exception, because it writes its image in between.
+//!
+//! RESUME's `arg` is [`WAS_RESET`] when the device of a USB driver with
+//! [`narf_bus::module_usb::DRIVER_RESET_RESUME`] was reset over the sleep. Its
+//! address, configuration and endpoints are set up again by then, and the rest
+//! of its state is gone. If the callback cannot go on with it and fails, the
+//! device is unbound and probed again. A device with `USB_QUIRK_RESET_RESUME`
+//! that runtime PM had suspended gets the same RESUME before the next request
+//! to its disk ([`resume_after_reset`]).
+//!
+//! The PCI function of such a driver gets the bus's part of the sleep
+//! (`narf_power::pci_bus_pm`), as every driver with PM callbacks does in
+//! Linux: after SUSPEND it is saved and enters D3, unless the driver left it
+//! in a low-power state itself, and before RESUME it is back in D0 with its
+//! configuration, MSI and MSI-X.
+//!
 //! A registration lives as long as the device context. When the context is
 //! retired (unplug, declined reprobe, unload), the entry goes inert: a
 //! later system transition skips it, and a reload's registration replaces
@@ -51,7 +69,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
-use narf_power::device_pm::DevicePmError;
+use narf_power::device_pm::{DevicePmError, DevicePmOps};
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
 
 /// The module's device PM callback.
@@ -77,6 +95,9 @@ pub mod target {
     /// Hibernation.
     pub const S4: u32 = 4;
 }
+
+/// RESUME's `arg` for a USB device that was reset over the sleep.
+pub const WAS_RESET: u32 = 1;
 
 /// SUSPEND / RESUME return: started or still running; call again.
 pub const IN_PROGRESS: i32 = 1;
@@ -112,6 +133,8 @@ pub struct ModuleDevicePm {
     callback: ModulePmFn,
     cookie: u64,
     retired: AtomicBool,
+    /// RESUME runs.
+    resuming: AtomicBool,
 }
 
 impl core::fmt::Debug for ModuleDevicePm {
@@ -146,6 +169,7 @@ impl ModuleDevicePm {
             callback,
             cookie,
             retired: AtomicBool::new(false),
+            resuming: AtomicBool::new(false),
         })
     }
 
@@ -245,19 +269,56 @@ impl AsyncSystemPm for ModuleDevicePm {
             let Some(code) = target_code(state) else {
                 return Err(DevicePmError::NotImplemented);
             };
+            let holds = matches!(state, SystemSleepState::S0Idle | SystemSleepState::S3);
+            if holds && !crate::module_block::hold_token(self.owner, self.token).await {
+                return Err(DevicePmError::Busy);
+            }
             let end = self.run_phase(event::SUSPEND, code, PHASE_BUDGET_MS).await;
             warn(self, "suspend", end);
-            suspend_result(end)
+            let result = suspend_result(end);
+            if result.is_err() {
+                crate::module_block::release_token(self.owner, self.token);
+            }
+            result
         })
     }
 
     fn resume_from_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
         Box::pin(async move {
-            let end = self.run_phase(event::RESUME, 0, PHASE_BUDGET_MS).await;
+            let reset = narf_bus::module_usb::take_reset(self.owner, self.token);
+            let arg = if reset { WAS_RESET } else { 0 };
+            self.resuming.store(true, Ordering::Release);
+            let end = self.run_phase(event::RESUME, arg, PHASE_BUDGET_MS).await;
+            self.resuming.store(false, Ordering::Release);
             warn(self, "resume", end);
+            if reset && end != PhaseEnd::Done {
+                narf_bus::module_usb::rebind(self.owner, self.token);
+            }
+            crate::module_block::release_token(self.owner, self.token);
             resume_result(end)
         })
     }
+}
+
+/// The module's place among the device phases. Its callback has done the work
+/// before them; the bus acts on the PCI function that this stands for.
+#[derive(Debug)]
+struct Quiesced;
+
+impl DevicePmOps for Quiesced {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+}
+
+/// Have the bus put the function at `addr` to sleep after `entry` SUSPENDs.
+fn give_to_the_bus(entry: &ModuleDevicePm, addr: narf_bus::BusAddr) {
+    let name = entry.name();
+    narf_power::device_pm::register_device_pm_ops(&name, TcbArc::new(Quiesced));
+    narf_power::device_pm::device_pm_add_device(&name, addr);
 }
 
 /// Live registrations, in registration order (shutdown runs them reversed,
@@ -311,19 +372,61 @@ pub fn register(owner: u64, token: u64, callback: usize, cookie: u64) -> i32 {
     // mapped until its device context is retired (which retires the entry
     // before unload unmaps the text).
     let callback: ModulePmFn = unsafe { core::mem::transmute(callback) };
-    publish(ModuleDevicePm::new(owner, token, callback, cookie))
+    let entry = ModuleDevicePm::new(owner, token, callback, cookie);
+    let published = publish(entry.clone());
+    if published == 0 {
+        if let Some((device, _)) = narf_bus::driver_match::module_pci_device(owner, token) {
+            give_to_the_bus(&entry, device.addr);
+        }
+    }
+    published
 }
 
 /// A module device context was retired: its registration goes inert.
 pub fn retire_token(owner: u64, token: u64) {
-    let mut entries = ENTRIES.lock();
-    entries.retain(|e| {
-        let ours = e.owner == owner && e.token == token;
-        if ours {
-            e.retire();
-        }
-        !ours
+    let retired = {
+        let mut entries = ENTRIES.lock();
+        let at = entries
+            .iter()
+            .position(|e| e.owner == owner && e.token == token);
+        at.map(|i| entries.remove(i))
+    };
+    if let Some(entry) = retired {
+        entry.retire();
+        narf_power::device_pm::unregister_device_pm(&entry.name());
+    }
+}
+
+/// The RESUME of a USB device that was reset when runtime PM woke it, for a
+/// caller that cannot await. False if the driver cannot go on; it is bound anew
+/// then.
+pub fn resume_after_reset(owner: u64, token: u64) -> bool {
+    let entry = {
+        let entries = ENTRIES.lock();
+        entries
+            .iter()
+            .find(|e| e.owner == owner && e.token == token)
+            .cloned()
+    };
+    let end = entry.map_or(PhaseEnd::Failed(ENODEV), |entry| {
+        let phase = entry.run_phase(event::RESUME, WAS_RESET, PHASE_BUDGET_MS);
+        let end = narf_scheduler::block_on_spin(phase);
+        warn(&entry, "resume", end);
+        end
     });
+    if end != PhaseEnd::Done {
+        narf_bus::module_usb::rebind(owner, token);
+    }
+    end == PhaseEnd::Done
+}
+
+/// Whether the RESUME of the module's device runs now.
+pub fn resuming(owner: u64, token: u64) -> bool {
+    let entries = ENTRIES.lock();
+    let mut own = entries
+        .iter()
+        .filter(|e| e.owner == owner && e.token == token);
+    own.any(|e| e.resuming.load(Ordering::Acquire))
 }
 
 /// Live registrations (diagnostics and tests).
@@ -482,10 +585,93 @@ mod tests {
         if publish(again.clone()) != 0 {
             return TestResult::Fail("re-registration after retirement refused");
         }
+        // Its PCI function takes part in the device phases until it retires.
+        let addr = narf_bus::BusAddr::Pcie(narf_bus::PcieAddr::new(0x7f54, 1, 0, 0));
+        let among_the_devices = || {
+            narf_power::device_pm::registered_devices()
+                .iter()
+                .any(|d| d.name == again.name())
+        };
+        give_to_the_bus(&again, addr);
+        if !among_the_devices() {
+            return TestResult::Fail("the function is not among the devices");
+        }
         retire_token(crate::symbols::KERNEL_MODULE_ID.0, TOKEN);
+        if among_the_devices() {
+            return TestResult::Fail("a retired function is still among the devices");
+        }
         TestResult::Pass
     }
     kernel_test_in!("modules/kabi", smoke_kabi_device_pm_retire_and_publish);
+
+    /// Whether the disks of the device were held in the last SUSPEND.
+    static HELD: AtomicBool = AtomicBool::new(false);
+    const DISK_TOKEN: u64 = 0x7e57_0005;
+
+    fn disks_held() -> bool {
+        crate::module_block::__held_for_test(crate::symbols::KERNEL_MODULE_ID.0, DISK_TOKEN)
+    }
+
+    extern "C" fn disk_callback(cookie: u64, ev: u32, arg: u32) -> i32 {
+        HELD.store(disks_held(), Ordering::Release);
+        callback(cookie, ev, arg)
+    }
+
+    extern "C" fn no_request(_: u64, _: u64, _: u32, _: u64, _: u32) -> i32 {
+        0
+    }
+
+    /// The disks of a device take no request from before SUSPEND until after
+    /// RESUME, except for hibernation. A SUSPEND that fails gives them back.
+    fn smoke_kabi_device_pm_holds_its_disks() -> TestResult {
+        let owner = crate::symbols::KERNEL_MODULE_ID.0;
+        let spec = crate::module_block::DiskSpec {
+            lba_size: 512,
+            capacity: 8,
+            max_blocks: 8,
+            flags: 0,
+            request: no_request,
+            cookie: 0,
+        };
+        if crate::module_block::register_unchecked(owner, DISK_TOKEN, b"mblkp0", spec) != 0 {
+            return TestResult::Fail("could not register the test disk");
+        }
+        let e = ModuleDevicePm::new(owner, DISK_TOKEN, disk_callback, 0x5a);
+        let prepare =
+            |state| narf_scheduler::block_on_spin(e.prepare_suspend_target(state)).is_ok();
+        let resume = || narf_scheduler::block_on_spin(e.resume_from_suspend()).is_ok();
+        // The callback's answer to SUSPEND, whether the disk is held in it and
+        // whether it is held after it.
+        let cases = [
+            (SystemSleepState::S0Idle, 0, true, true),
+            (SystemSleepState::S3, 0, true, true),
+            (SystemSleepState::S3, -5, true, false),
+            (SystemSleepState::S4, 0, false, false),
+        ];
+        let mut failed = None;
+        for (state, answer, during, after) in cases {
+            reset(1, answer);
+            let prepared = prepare(state);
+            if prepared != (answer == 0)
+                || HELD.load(Ordering::Acquire) != during
+                || disks_held() != after
+            {
+                failed = Some("a suspend did not hold the disks as it should");
+            }
+            if prepared {
+                reset(1, 0);
+                if !resume() || HELD.load(Ordering::Acquire) != during || disks_held() {
+                    failed = Some("a disk was released too early or not at all");
+                }
+            }
+        }
+        crate::module_block::retire_token(owner, DISK_TOKEN);
+        match failed {
+            Some(why) => TestResult::Fail(why),
+            None => TestResult::Pass,
+        }
+    }
+    kernel_test_in!("modules/kabi", smoke_kabi_device_pm_holds_its_disks);
 
     fn smoke_kabi_device_pm_export_refusals() -> TestResult {
         // SAFETY: invalid inputs; nothing is called or dereferenced.
