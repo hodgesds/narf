@@ -195,7 +195,7 @@ impl CdcNcmFunction {
                 };
                 // A host may shrink its NTBs, never grow them past
                 // the advertised cap or below one max datagram.
-                if size < self.max_datagram_size as u32 || size > MAX_NTB_SIZE {
+                if !(self.max_datagram_size as u32..=MAX_NTB_SIZE).contains(&size) {
                     return ControlOutcome::Stall;
                 }
                 self.ntb_input_size = size;
@@ -219,7 +219,7 @@ impl CdcNcmFunction {
                     Some(bytes) => u16::from_le_bytes(bytes.try_into().expect("2 bytes")),
                     None => return ControlOutcome::Stall,
                 };
-                if size < 64 || size > MAX_DATAGRAM_SIZE {
+                if !(64..=MAX_DATAGRAM_SIZE).contains(&size) {
                     return ControlOutcome::Stall;
                 }
                 self.max_datagram_size = size;
