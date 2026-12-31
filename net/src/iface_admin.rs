@@ -374,7 +374,10 @@ fn revert_mtu(name: &str, old: u32, new: u32) {
 
 /// Called inside the actual grant and exact typed-registry invocation.
 /// No callback, notifier or capability operation runs under IFACES.
-pub(crate) fn mutate(name: &str, binding: Binding, change: Change) -> Option<Effects> {
+/// The effects are boxed: `Effects` carries up to three interface
+/// snapshots, and by value it was most of `apply_name`'s frame on the
+/// frame gate's worst direct-call path.
+pub(crate) fn mutate(name: &str, binding: Binding, change: Change) -> Option<Box<Effects>> {
     let mut guard = IFACES.lock();
     let entry = guard
         .as_mut()?
@@ -385,13 +388,13 @@ pub(crate) fn mutate(name: &str, binding: Binding, change: Change) -> Option<Eff
             return None;
         }
     }
-    let mut effects = Effects {
+    let mut effects = Box::new(Effects {
         link: None,
         retired_capture: None,
         device: None,
         native: Vec::new(),
         netdev: None,
-    };
+    });
     if entry.control.is_some() && matches!(change, Change::Mtu(_) | Change::Mac(_)) {
         effects.device = Some(change);
         return Some(effects);

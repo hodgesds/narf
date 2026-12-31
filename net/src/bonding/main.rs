@@ -861,24 +861,31 @@ pub(super) fn bond_enslave(bond: &TcbArc<BondDev>, slave_name: &str) -> Result<(
         bond_enslave_dev(bond, &slave, &bond_dev)
     });
     if result.is_err() {
-        // err_undo_flags:
-        let empty = {
-            let mut s = bond.state.lock();
-            s.params.fail_over_mac = policy;
-            s.slaves.is_empty()
-        };
-        // "Enslave of first slave has failed and we need to fix master's mac"
-        if empty && bond.dev().is_some_and(|d| d.mac == slave.mac) {
-            bond_random_addr(bond);
-        }
-        if let Some(dev) = bond.dev().filter(|d| empty && d.is_headerless()) {
-            if dev.link_up {
-                iface::set_link_state(&bond.name, false);
-            }
-            iface::flags::become_ethernet(&bond.name);
-        }
+        bond_enslave_undo(bond, &slave, policy);
     }
     result
+}
+
+/// `err_undo_flags`: out of line, so its snapshots are not in
+/// `bond_enslave`'s frame on the frame gate's worst path; it runs
+/// after the enslave attempt, not under it.
+#[inline(never)]
+fn bond_enslave_undo(bond: &TcbArc<BondDev>, slave: &NetIfaceSnapshot, policy: u8) {
+    let empty = {
+        let mut s = bond.state.lock();
+        s.params.fail_over_mac = policy;
+        s.slaves.is_empty()
+    };
+    // "Enslave of first slave has failed and we need to fix master's mac"
+    if empty && bond.dev().is_some_and(|d| d.mac == slave.mac) {
+        bond_random_addr(bond);
+    }
+    if let Some(dev) = bond.dev().filter(|d| empty && d.is_headerless()) {
+        if dev.link_up {
+            iface::set_link_state(&bond.name, false);
+        }
+        iface::flags::become_ethernet(&bond.name);
+    }
 }
 
 /// The part of `bond_enslave` that changes the slave.

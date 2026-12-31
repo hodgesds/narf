@@ -809,10 +809,15 @@ pub(crate) fn report_allocation_failure(layout: Layout, block: *mut u8) {
 struct PendingConsoleReport {
     bytes: [u8; REPORT_BYTES],
     len: usize,
+    occupied: bool,
 }
 
-static PENDING_CONSOLE_REPORT: narf_lib::sync::IrqSafeSpinLock<Option<PendingConsoleReport>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PENDING_CONSOLE_REPORT: narf_lib::sync::IrqSafeSpinLock<PendingConsoleReport> =
+    narf_lib::sync::IrqSafeSpinLock::new(PendingConsoleReport {
+        bytes: [0; REPORT_BYTES],
+        len: 0,
+        occupied: false,
+    });
 static CONSOLE_REPORTS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Reports dropped because the console stayed busy and the pending
@@ -838,13 +843,16 @@ fn console_write(bytes: &[u8]) {
     if bytes.is_empty() || console_try_write(bytes) {
         return;
     }
-    let mut pending = PendingConsoleReport {
-        bytes: [0; REPORT_BYTES],
-        len: bytes.len().min(REPORT_BYTES),
-    };
-    pending.bytes[..pending.len].copy_from_slice(&bytes[..pending.len]);
+    // Straight into the pending slot: a second report-sized buffer in
+    // this frame counted in full on the frame gate's worst path,
+    // under the caller's own report buffer.
     match PENDING_CONSOLE_REPORT.try_lock() {
-        Some(mut slot) if slot.is_none() => *slot = Some(pending),
+        Some(mut slot) if !slot.occupied => {
+            let len = bytes.len().min(REPORT_BYTES);
+            slot.bytes[..len].copy_from_slice(&bytes[..len]);
+            slot.len = len;
+            slot.occupied = true;
+        }
         _ => {
             CONSOLE_REPORTS_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
@@ -857,14 +865,17 @@ fn console_write(bytes: &[u8]) {
 /// drain instead of waiting behind whoever holds it.
 pub fn flush_pending_console_report() {
     let pending = match PENDING_CONSOLE_REPORT.try_lock() {
-        Some(mut slot) => slot.take(),
-        None => return,
+        Some(mut slot) if slot.occupied => {
+            slot.occupied = false;
+            *slot
+        }
+        _ => return,
     };
-    let Some(pending) = pending else { return };
     if !console_try_write(&pending.bytes[..pending.len]) {
         if let Some(mut slot) = PENDING_CONSOLE_REPORT.try_lock() {
-            if slot.is_none() {
-                *slot = Some(pending);
+            if !slot.occupied {
+                *slot = pending;
+                slot.occupied = true;
                 return;
             }
         }
