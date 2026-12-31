@@ -59,6 +59,13 @@ fn attached_dpu() -> Result<(Domain, FixtureOps), &'static str> {
 }
 
 fn inventory_matches_dt() -> TestResult {
+    match inventory_matches_dt_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn inventory_matches_dt_inner() -> Result<(), &'static str> {
     if UNITS.len() != 31 {
         return Err("29 v8 + 2 pcie units");
     }
@@ -88,6 +95,13 @@ fn inventory_matches_dt() -> TestResult {
 kernel_test_in!("io/sysmmu", inventory_matches_dt);
 
 fn dt_validation_fails_closed() -> TestResult {
+    match dt_validation_fails_closed_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn dt_validation_fails_closed_inner() -> Result<(), &'static str> {
     let good = DtUnitDesc {
         compatible: "samsung,sysmmu-v8",
         base: 0x1C10_0000,
@@ -125,6 +139,13 @@ fn dt_validation_fails_closed() -> TestResult {
 kernel_test_in!("io/sysmmu", dt_validation_fails_closed);
 
 fn table_permissions_and_strict_unmap() -> TestResult {
+    match table_permissions_and_strict_unmap_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn table_permissions_and_strict_unmap_inner() -> Result<(), &'static str> {
     let mut table = TranslationTable::new(40).map_err(|_| "table")?;
     table
         .map(0x1_0000, 0x8000_0000, 0x2000, IommuPerms::READ)
@@ -160,6 +181,13 @@ fn table_permissions_and_strict_unmap() -> TestResult {
 kernel_test_in!("io/sysmmu", table_permissions_and_strict_unmap);
 
 fn attach_ordering_and_power_gate() -> TestResult {
+    match attach_ordering_and_power_gate_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn attach_ordering_and_power_gate_inner() -> Result<(), &'static str> {
     let mut domain = Domain::for_group(GroupId::Dpu, 40).map_err(|_| "domain")?;
     let mut ops = FixtureOps::default();
     // Power unproven: no register step may run.
@@ -209,6 +237,13 @@ fn attach_ordering_and_power_gate() -> TestResult {
 kernel_test_in!("io/sysmmu", attach_ordering_and_power_gate);
 
 fn partial_attach_rolls_back_blocked() -> TestResult {
+    match partial_attach_rolls_back_blocked_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn partial_attach_rolls_back_blocked_inner() -> Result<(), &'static str> {
     let mut domain = Domain::for_group(GroupId::Dpu, 40).map_err(|_| "domain")?;
     let mut ops = FixtureOps {
         fail_at: Some("enable"),
@@ -225,6 +260,13 @@ fn partial_attach_rolls_back_blocked() -> TestResult {
 kernel_test_in!("io/sysmmu", partial_attach_rolls_back_blocked);
 
 fn fault_blocks_without_identity_retry() -> TestResult {
+    match fault_blocks_without_identity_retry_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn fault_blocks_without_identity_retry_inner() -> Result<(), &'static str> {
     let (mut domain, mut ops) = attached_dpu()?;
     domain
         .map(0x2_0000, 0x8000_0000, 0x1000, IommuPerms::READ_WRITE)
@@ -262,6 +304,13 @@ fn fault_blocks_without_identity_retry() -> TestResult {
 kernel_test_in!("io/sysmmu", fault_blocks_without_identity_retry);
 
 fn registry_blocks_every_unit() -> TestResult {
+    match registry_blocks_every_unit_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn registry_blocks_every_unit_inner() -> Result<(), &'static str> {
     let mut registry = Registry::new();
     registry.register_gs201().map_err(|_| "register")?;
     if registry.unit_count() != 31 || registry.register(&UNITS[0]) != Err(Error::DuplicateUnit) {
@@ -282,6 +331,13 @@ fn registry_blocks_every_unit() -> TestResult {
 kernel_test_in!("io/sysmmu", registry_blocks_every_unit);
 
 fn mandatory_consumers_have_no_identity_path() -> TestResult {
+    match mandatory_consumers_have_no_identity_path_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn mandatory_consumers_have_no_identity_path_inner() -> Result<(), &'static str> {
     let grant = RestrictedPoolGrant::new("D2 exit review").ok_or("grant")?;
     let pool = DmaPolicy::RestrictedPool(grant);
     // Default policy denies everything.
@@ -400,6 +456,13 @@ fn mandatory_consumers_have_no_identity_path() -> TestResult {
 kernel_test_in!("io/sysmmu", mandatory_consumers_have_no_identity_path);
 
 fn dwc3_pool_exception_sunsets() -> TestResult {
+    match dwc3_pool_exception_sunsets_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn dwc3_pool_exception_sunsets_inner() -> Result<(), &'static str> {
     let grant = RestrictedPoolGrant::new("D2 exit review re-approval").ok_or("grant")?;
     let pool = DmaPolicy::RestrictedPool(grant);
     for tier in [Tier::D0, Tier::D1] {

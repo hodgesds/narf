@@ -813,7 +813,7 @@ impl Domain {
     /// never clear-and-continue, never identity. The caller logs
     /// unit `port-name` + consumer; which SPI reported it and the
     /// fault encoding are [unknown] and not decoded here.
-    pub fn handle_fault(&mut self, ops: &mut dyn SysMmuHwOps, fault: &FaultRecord) -> FaultAction {
+    pub fn handle_fault(&mut self, ops: &mut dyn SysMmuHwOps, _fault: &FaultRecord) -> FaultAction {
         self.faults = self.faults.saturating_add(1);
         self.state = DomainState::Faulted;
         for unit in &self.units {
