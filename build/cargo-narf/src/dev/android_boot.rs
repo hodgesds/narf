@@ -431,7 +431,7 @@ fn lz4_block_compress(src: &[u8]) -> Vec<u8> {
     // u32::MAX is the empty link.
     let mut head = vec![u32::MAX; 1 << HASH_BITS];
     let mut prev = vec![u32::MAX; src.len()];
-    let mut insert = |head: &mut [u32], prev: &mut [u32], pos: usize| {
+    let insert = |head: &mut [u32], prev: &mut [u32], pos: usize| {
         if pos + 4 <= src.len() {
             let slot = hash(seq_at(pos));
             prev[pos] = head[slot];
@@ -486,7 +486,7 @@ fn lz4_block_compress(src: &[u8]) -> Vec<u8> {
     // Invariant: positions < pos are inserted in the chains.
     while pos + 12 < src.len() {
         let (match_len, offset) = find_match(&head, &prev, pos);
-        if match_len >= 4 && match_len < LZ4_LAZY_MIN && pos + 13 < src.len() {
+        if (4..LZ4_LAZY_MIN).contains(&match_len) && pos + 13 < src.len() {
             // Lazy step: if pos+1 matches longer by more than
             // the literal it costs, take one literal instead.
             insert(&mut head, &mut prev, pos);
