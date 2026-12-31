@@ -595,6 +595,30 @@ impl core::fmt::Debug for RtlNic {
     }
 }
 
+/// Allocate the RX/TX buffer pools, out of line so the pool
+/// construction does not sit in `bring_up`'s frame (stack-frame
+/// gate: `bring_up` was 8208 bytes on aarch64).
+#[inline(never)]
+fn alloc_pools(
+    dma: &narf_io::DmaDevice,
+) -> Result<(alloc::vec::Vec<DmaBuffer>, alloc::vec::Vec<DmaBuffer>), NicError> {
+    let mut rx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
+    for _ in 0..RING_LEN {
+        rx_pool.push(
+            dma.alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0)
+                .map_err(|_| NicError::NoMemory)?,
+        );
+    }
+    let mut tx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
+    for _ in 0..RING_LEN {
+        tx_pool.push(
+            dma.alloc_coherent(TX_BUF_LEN, DomainId::DRIVER_0)
+                .map_err(|_| NicError::NoMemory)?,
+        );
+    }
+    Ok((rx_pool, tx_pool))
+}
+
 impl RtlNic {
     /// Probe half of Linux's `rtl_init_one` (r8169_main.c:5595), up to
     /// but not including `rtl_hw_initialize`: map BAR2, refuse a dead
@@ -669,20 +693,7 @@ impl RtlNic {
         let rx_ring = dma
             .alloc_coherent(RING_BYTES, DomainId::DRIVER_0)
             .map_err(|_| NicError::NoMemory)?;
-        let mut rx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
-        for _ in 0..RING_LEN {
-            rx_pool.push(
-                dma.alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0)
-                    .map_err(|_| NicError::NoMemory)?,
-            );
-        }
-        let mut tx_pool: alloc::vec::Vec<DmaBuffer> = alloc::vec::Vec::with_capacity(RING_LEN);
-        for _ in 0..RING_LEN {
-            tx_pool.push(
-                dma.alloc_coherent(TX_BUF_LEN, DomainId::DRIVER_0)
-                    .map_err(|_| NicError::NoMemory)?,
-            );
-        }
+        let (rx_pool, tx_pool) = alloc_pools(&dma)?;
 
         let counters = dma
             .alloc_coherent(64, DomainId::DRIVER_0)
