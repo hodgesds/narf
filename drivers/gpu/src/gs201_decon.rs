@@ -1343,6 +1343,9 @@ pub struct PresentReceipt {
     pub trigger: Option<MmioWrite>,
 }
 
+/// Validated resulting atomic state: (mode, active, windows).
+type ResultingState = (Option<PanelMode>, bool, Vec<Option<WindowConfig>>);
+
 impl DeconKms {
     pub fn window(&self, index: u32) -> Option<WindowConfig> {
         self.windows.get(index as usize).copied().flatten()
@@ -1362,7 +1365,7 @@ impl DeconKms {
     fn resulting_state(
         &self,
         commit: &AtomicCommit,
-    ) -> Result<(Option<PanelMode>, bool, Vec<Option<WindowConfig>>), DeconError> {
+    ) -> Result<ResultingState, DeconError> {
         let mode = match commit.mode {
             Some(m) => m,
             None => self.mode,
