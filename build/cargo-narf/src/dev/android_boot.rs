@@ -398,41 +398,126 @@ pub(crate) fn lz4_legacy_decompress(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// One LZ4 block. Greedy hash-table match search; correctness
-/// over ratio (the kernel still lands far under the partition).
+/// One LZ4 block. Hash-chain match search with one step of
+/// lazy evaluation (the LZ4 "HC" shape): every position is
+/// inserted into a chain keyed by its 4-byte sequence, a match
+/// search walks up to [`LZ4_CHAIN_ATTEMPTS`] candidates inside
+/// the 64 KiB offset window and keeps the longest, and a short
+/// match is deferred by one literal when the next position
+/// matches longer. Ratio matters here, not just correctness:
+/// the previous greedy single-candidate search packed the
+/// embedded-config kernel at 79,511,648 bytes against the
+/// 64 MiB boot partition, and the chain search is worth
+/// roughly a seventh of the packed size on kernel text
+/// (measured on the same Image; docs/PIXEL7_PANTHER.md). The
+/// output is ordinary LZ4 block format either way — ABL
+/// decompresses it unchanged. Host-side only, so the search
+/// cost (seconds on a full Image) is paid once per pack.
 fn lz4_block_compress(src: &[u8]) -> Vec<u8> {
-    const HASH_BITS: u32 = 16;
-    let mut table = vec![u32::MAX; 1 << HASH_BITS];
+    const HASH_BITS: u32 = 18;
+    /// Candidates examined per match search. Bounds the worst
+    /// case on instruction-dense text, where one 4-byte
+    /// sequence can chain thousands of positions inside the
+    /// offset window.
+    const LZ4_CHAIN_ATTEMPTS: usize = 128;
+    /// Matches at least this long are taken immediately; the
+    /// lazy step only pays for short matches, where one extra
+    /// literal can buy a much longer match.
+    const LZ4_LAZY_MIN: usize = 32;
     let hash = |v: u32| (v.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize;
+    let seq_at = |pos: usize| u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
+    // Chain heads by hash, and per-position previous link.
+    // Positions are chunk-local (<= 8 MiB), so u32 is ample;
+    // u32::MAX is the empty link.
+    let mut head = vec![u32::MAX; 1 << HASH_BITS];
+    let mut prev = vec![u32::MAX; src.len()];
+    let mut insert = |head: &mut [u32], prev: &mut [u32], pos: usize| {
+        if pos + 4 <= src.len() {
+            let slot = hash(seq_at(pos));
+            prev[pos] = head[slot];
+            head[slot] = pos as u32;
+        }
+    };
+    // Longest match at `pos` over chain candidates strictly
+    // before `pos` (the caller inserts positions as it passes
+    // them, so the chain holds exactly those). Returns
+    // (length, offset); length 0 means no usable match.
+    let find_match = |head: &[u32], prev: &[u32], pos: usize| -> (usize, u16) {
+        // Keep 5 trailing literals after the match (LZ4 block
+        // format rule), which also caps the match length.
+        let max_len = src.len().saturating_sub(5).saturating_sub(pos);
+        if max_len < 4 || pos == 0 {
+            return (0, 0);
+        }
+        let mut best_len = 0usize;
+        let mut best_offset = 0u16;
+        let mut candidate = head[hash(seq_at(pos))];
+        let mut attempts = 0;
+        while candidate != u32::MAX && attempts < LZ4_CHAIN_ATTEMPTS {
+            let cand = candidate as usize;
+            if pos - cand > 0xffff {
+                // Chain positions only decrease; every later
+                // candidate is farther still.
+                break;
+            }
+            attempts += 1;
+            if src[cand..cand + 4] == src[pos..pos + 4] {
+                let mut len = 4;
+                while len < max_len && src[cand + len] == src[pos + len] {
+                    len += 1;
+                }
+                if len > best_len {
+                    best_len = len;
+                    best_offset = (pos - cand) as u16;
+                    if len >= max_len {
+                        break;
+                    }
+                }
+            }
+            candidate = prev[cand];
+        }
+        (best_len, best_offset)
+    };
     let mut out = Vec::with_capacity(src.len() + src.len() / 255 + 16);
     let mut anchor = 0usize;
     let mut pos = 0usize;
-    // Matches must start at least 12 bytes before the end and the
-    // last literals run to the end (LZ4 block format rules).
+    // Matches must start at least 12 bytes before the end and
+    // the last literals run to the end (LZ4 block format rules).
+    // Invariant: positions < pos are inserted in the chains.
     while pos + 12 < src.len() {
-        let seq = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
-        let slot = hash(seq);
-        let candidate = table[slot];
-        table[slot] = pos as u32;
-        if candidate == u32::MAX || pos - candidate as usize > 0xffff {
-            pos += 1;
+        let (match_len, offset) = find_match(&head, &prev, pos);
+        if match_len >= 4 && match_len < LZ4_LAZY_MIN && pos + 13 < src.len() {
+            // Lazy step: if pos+1 matches longer by more than
+            // the literal it costs, take one literal instead.
+            insert(&mut head, &mut prev, pos);
+            let (next_len, _) = find_match(&head, &prev, pos + 1);
+            if next_len > match_len + 1 {
+                pos += 1;
+                continue;
+            }
+            // Taking the match at pos; pos is already inserted,
+            // so the insert loop below starts after it.
+            let literals = &src[anchor..pos];
+            emit_sequence(&mut out, literals, offset, match_len);
+            for p in pos + 1..pos + match_len {
+                insert(&mut head, &mut prev, p);
+            }
+            pos += match_len;
+            anchor = pos;
             continue;
         }
-        let cand = candidate as usize;
-        if src[cand..cand + 4] != src[pos..pos + 4] {
+        if match_len >= 4 {
+            let literals = &src[anchor..pos];
+            emit_sequence(&mut out, literals, offset, match_len);
+            for p in pos..pos + match_len {
+                insert(&mut head, &mut prev, p);
+            }
+            pos += match_len;
+            anchor = pos;
+        } else {
+            insert(&mut head, &mut prev, pos);
             pos += 1;
-            continue;
         }
-        // Extend the match, keeping 5 trailing literals.
-        let mut match_len = 4;
-        while pos + match_len + 5 < src.len() && src[cand + match_len] == src[pos + match_len] {
-            match_len += 1;
-        }
-        let literals = &src[anchor..pos];
-        let offset = (pos - cand) as u16;
-        emit_sequence(&mut out, literals, offset, match_len);
-        pos += match_len;
-        anchor = pos;
     }
     // Final literals-only sequence.
     emit_sequence(&mut out, &src[anchor..], 0, 0);
@@ -1111,6 +1196,36 @@ mod tests {
         assert_eq!(
             lz4_legacy_decompress(&lz4_legacy_compress(&data)).unwrap(),
             data
+        );
+    }
+
+    #[test]
+    fn lz4_chain_search_finds_distant_matches() {
+        // Instruction-dense text shape: a small vocabulary of
+        // 4-byte words in a pseudo-random order, repeated with
+        // variation far beyond one greedy candidate. The chain
+        // search must still round-trip and compress well under
+        // the literal size; a single-candidate greedy search
+        // leaves most of these matches unfound.
+        let mut state = 0x9e37_79b9u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let vocab: Vec<u32> = (0..256).map(|_| next()).collect();
+        let mut data = Vec::new();
+        for _ in 0..200_000 {
+            data.extend_from_slice(&vocab[(next() % 256) as usize].to_le_bytes());
+        }
+        let compressed = lz4_legacy_compress(&data);
+        assert_eq!(lz4_legacy_decompress(&compressed).unwrap(), data);
+        assert!(
+            compressed.len() < data.len() / 2,
+            "compressed {} of {} bytes",
+            compressed.len(),
+            data.len()
         );
     }
 
