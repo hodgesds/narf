@@ -1,0 +1,29 @@
+[Unit]
+Description=NARF panther D1 software desktop (cage/wlroots pixman + foot)
+Documentation=https://github.com/hodgesds/narf/issues/5688
+After=seatd.service systemd-user-sessions.service
+Wants=seatd.service
+# The compositor is the graphical session; if simpledrm/input are not up
+# yet cage exits and Restart=on-failure retries instead of wedging boot.
+Conflicts=getty@tty1.service
+
+[Service]
+User=narf
+SupplementaryGroups=seat video input render
+PAMName=login
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+# Software rendering only until D3 Panthor: pixman renderer, DRM backend
+# against simpledrm, libinput for FT3658 touch / gpio-keys / USB HID.
+Environment=WLR_BACKENDS=drm,libinput
+Environment=WLR_RENDERER=pixman
+Environment=LIBSEAT_BACKEND=seatd
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_CURRENT_DESKTOP=cage
+ExecStart=/usr/bin/cage -s -- /usr/bin/foot
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical.target
