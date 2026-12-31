@@ -256,9 +256,16 @@ core::arch::global_asm!(
     "ret",
     ".size narf_domain_guarded_call, . - narf_domain_guarded_call",
     // Built-in variant: SysV rdi=thunk, rsi=data, rdx=domain-owned
-    // recovery slot, rcx=widen PKRS value. The widen value rides in
-    // r12 (saved on the stack above, restored by the pops) so the
-    // recovery label can install it before touching FRAME memory.
+    // recovery slot, rcx=widen PKRS value. The widen value is
+    // pushed on the stack, above a padding slot that keeps the
+    // call 16-byte aligned, so the recovery label can install it
+    // before touching FRAME memory. It must not ride in a
+    // register: on the fault path every register holds its
+    // fault-time value, and the closed-scope body is free to
+    // clobber callee-saved registers (it did: r12 held the domain
+    // byte, so recovery installed that as PKRS and the guard's
+    // first FRAME read after resuming faulted again, fatally,
+    // with the entry already claimed).
     ".global narf_domain_guarded_call_widen",
     ".type narf_domain_guarded_call_widen, @function",
     "narf_domain_guarded_call_widen:",
@@ -269,26 +276,31 @@ core::arch::global_asm!(
     "push r14",
     "push r15",
     "pushfq",
+    "push rcx",
+    "sub rsp, 8",
     "mov rbx, rdx",
-    "mov r12, rcx",
     "mov qword ptr [rbx], rsp",
     "mov rax, rdi",
     "mov rdi, rsi",
     "call rax",
     "mov qword ptr [rbx], 0",
     "xor eax, eax",
+    "add rsp, 16",
     "jmp 2f",
     ".global narf_domain_guarded_call_widen_recover",
     "narf_domain_guarded_call_widen_recover:",
     // Widen first: FRAME+TCB+domain, so the Rust fault path and
     // the scope-guard drop may touch FRAME statics. Registers
-    // only until the WRMSR; rsp names the domain stack, which
-    // both the closed and the widened rights allow.
+    // and the widen slot on the domain stack only until the
+    // WRMSR; rsp names that stack, which both the closed and
+    // the widened rights allow. The published rsp points at the
+    // padding slot, so the widen value is at [rsp + 8].
+    "mov eax, dword ptr [rsp + 8]",
     "mov ecx, 0x6e1",
-    "mov eax, r12d",
     "xor edx, edx",
     "wrmsr",
     "mov eax, 1",
+    "add rsp, 16",
     "2:",
     "popfq",
     "pop r15",
