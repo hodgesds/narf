@@ -5414,6 +5414,8 @@ fn populate_cpu_devices_with(
     speculation_control::populate(&cpu_dir, locations, online_mask);
     #[cfg(target_arch = "aarch64")]
     cpu_arm64::populate(&cpu_dir, n, online_mask);
+    #[cfg(target_arch = "aarch64")]
+    arch_topology::populate(&cpu_dir, n);
 
     // ── /sys/devices/system/cpu/cpu<N>/ ──────────────────────────────
     // Each topology set is built once and shared by its members.
