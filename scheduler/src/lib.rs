@@ -7167,6 +7167,7 @@ pub fn clear_task_cpuset_mask(id: TaskId) -> bool {
 /// allowed. A mid-poll task has no slot in either queue; its requeue
 /// path reads the registry. With `spread` a queued slot goes where a new task
 /// would, also from a CPU that is allowed.
+#[inline(never)]
 fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u64, spread: bool) {
     // Search out of line: the queue walk and the slot it lifts out are
     // finished before `enqueue_on` runs, so their frame must not sit
@@ -7838,9 +7839,7 @@ fn ensure_ready_capacity(cpu: usize, extra: usize) {
             if queue.len() + extra <= queue.capacity() || queue.len() > fresh.capacity() {
                 None
             } else {
-                while let Some(slot) = queue.pop_front() {
-                    fresh.push_back(slot);
-                }
+                fresh.absorb(queue);
                 Some(core::mem::replace(queue, fresh))
             }
         };
@@ -7872,9 +7871,7 @@ fn ensure_wake_capacity(cpu: usize, extra: usize) {
             if inbox.len() + extra <= inbox.capacity() || inbox.len() > fresh.capacity() {
                 None
             } else {
-                while let Some(item) = inbox.pop_front() {
-                    fresh.push_back(item);
-                }
+                fresh.absorb(&mut inbox);
                 Some(core::mem::replace(&mut *inbox, fresh))
             }
         };
@@ -8577,17 +8574,21 @@ fn energy_enqueue_target(cpu: usize, slot: &mut TaskSlot) -> Option<usize> {
         .filter(|&target| target != cpu && allowed.contains(CpuId(target as u32)))
 }
 
-/// Push `slot` onto `cpu`'s ready queue. Panics if `init()` hasn't run.
-fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueReason) {
-    // A [`wake_on`] destination: one relaxed load unless one is pending.
-    let explicit_wake_cpu = slot.awake.wake_cpu.load(Ordering::Relaxed) != NO_WAKE_CPU;
-    let cpu = if explicit_wake_cpu {
-        take_wake_cpu(&slot, cpu, &mut reason)
-    } else {
-        cpu
-    };
-    user_policy::refresh(&mut slot, cpu);
-    refresh_slot_cgroup(&mut slot);
+/// Where `slot` goes instead of `cpu`, when placement sends it
+/// elsewhere: a realtime task that cannot run here, a deadline
+/// task that would wait here, or a fair task whose wake did not
+/// look for the cheapest CPU. The second value is the wake cell
+/// to note as an RT wake at the destination, after the enqueue
+/// there. Out of line, so the placement masks and temporaries
+/// are not in the frame of `enqueue_on` on the frame gate's
+/// worst path; this stage is finished before the slot is queued.
+#[inline(never)]
+fn enqueue_retarget(
+    cpu: usize,
+    slot: &mut TaskSlot,
+    reason: policy::TaskEnqueueReason,
+    explicit_wake_cpu: bool,
+) -> Option<(usize, Option<WakeRef>)> {
     // RT push at the one boundary that knows the slot (Linux
     // `select_task_rq_rt` on wake, `push_rt_tasks` thereafter): a runnable
     // RT task that cannot run on `cpu` — a stronger or equal RT task is
@@ -8607,15 +8608,14 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         && (!slot.awake.mm.is_user() || user_task_smp_enabled())
         && slot_is_dispatchable(&slot, narf_time::now_cycles())
     {
-        refresh_slot_affinity(&mut slot);
+        refresh_slot_affinity(slot);
         let allowed = slot.spec.affinity.allowed.mask();
         let needed = uclamp::realtime_capacity(&slot.awake);
         if let Some(target) = rt_wake_target(cpu, allowed, slot.spec.priority, needed) {
             if matches!(reason, policy::TaskEnqueueReason::Admitted) {
                 trace_new_task(&slot.awake, cpu);
             }
-            enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
-            return;
+            return Some((target, None));
         }
     }
     // The same for a deadline task that would wait here, or on a CPU that is too
@@ -8623,11 +8623,9 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     // back unless one with an earlier deadline comes there first.
     if slot.spec.class == SchedClass::Deadline {
         if !explicit_wake_cpu {
-            if let Some(target) = deadline::enqueue_target(cpu, &mut slot) {
+            if let Some(target) = deadline::enqueue_target(cpu, slot) {
                 let cell = slot.awake.clone();
-                enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
-                user_policy::note_rt_wake(&cell, target as u32);
-                return;
+                return Some((target, Some(cell)));
             }
         }
         if slot_is_dispatchable(&slot, narf_time::now_cycles()) {
@@ -8637,10 +8635,17 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     // And for a task whose wake did not look for the CPU that costs the least.
     if slot.awake.unplaced.load(Ordering::Relaxed) && !explicit_wake_cpu {
         if let Some(target) = energy_enqueue_target(cpu, &mut slot) {
-            enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
-            return;
+            return Some((target, None));
         }
     }
+    None
+}
+
+/// Vruntimes, ownership and tracing for a slot about to be
+/// queued on `cpu`. Out of line for the same frame reason as
+/// [`enqueue_retarget`].
+#[inline(never)]
+fn enqueue_place(cpu: usize, slot: &mut TaskSlot, reason: policy::TaskEnqueueReason) -> usize {
     // A selection that requeues before execution has spent no CPU credit.
     // Executed picks have already consumed this marker at their charge site.
     slot.dispatch_reason = policy::DispatchReason::Policy;
@@ -8681,13 +8686,30 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     } else if previous_home != cpu {
         trace_migration(&slot.awake, previous_home, cpu);
     }
-    if !slot.awake.executor_runnable() {
-        if let Some(parked) = park_slot(cpu, slot, reason) {
-            enqueue_on(cpu, parked.slot, parked.reason);
-        }
-        return;
-    }
+    previous_home
+}
 
+/// Park a sleeping slot, requeueing it at once when a wake
+/// raced the park. Out of line: the parked slot it may lift
+/// back out is over a kilobyte and must not sit in the frame
+/// of `enqueue_on`.
+#[inline(never)]
+fn park_or_requeue(cpu: usize, slot: TaskSlot, reason: policy::TaskEnqueueReason) {
+    if let Some(parked) = park_slot(cpu, slot, reason) {
+        enqueue_on(cpu, parked.slot, parked.reason);
+    }
+}
+
+/// Publish a runnable slot's class guards and accounting
+/// before it becomes visible in a queue. Out of line for the
+/// same frame reason as [`enqueue_retarget`].
+#[inline(never)]
+fn enqueue_publish(
+    cpu: usize,
+    slot: &mut TaskSlot,
+    reason: policy::TaskEnqueueReason,
+    previous_home: usize,
+) {
     if uclamp::used() {
         uclamp::note_queued(&slot.awake, cpu);
     }
@@ -8710,10 +8732,18 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     }
     // Publish the conservative ClassScheduler shortcut guard before the slot
     // can become visible either in READY or in the remote wake inbox.
-    publish_class_fifo_shape(cpu, &mut slot);
+    publish_class_fifo_shape(cpu, slot);
     note_runnable_peer(cpu as u32, slot.id.raw());
-    let me = narf_lib::percpu::current_cpu();
+}
 
+/// Queue a placed, published slot: staged on a draining remote
+/// CPU's wake inbox, or directly in the local ready queue. Out
+/// of line, so its masks and queue temporaries are not in the
+/// frame of `enqueue_on`; only this stage sits under the wake
+/// inbox push on the frame gate's worst path.
+#[inline(never)]
+fn enqueue_finish(cpu: usize, mut slot: TaskSlot, reason: policy::TaskEnqueueReason) {
+    let me = narf_lib::percpu::current_cpu();
     // REMOTE target off-load: stage onto the target's lock-free wake list (Linux
     // `ttwu_queue_wakelist`) and kick it, rather than reaching across to take its
     // `CPU_SCHEDULERS[target]` policy slot. The target folds the task into its
@@ -8801,6 +8831,33 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     {
         let _ = kick_idle_puller(cpu, allowed.without(cpu), cookie);
     }
+}
+
+/// Push `slot` onto `cpu`'s ready queue. Panics if `init()` hasn't run.
+fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueReason) {
+    // A [`wake_on`] destination: one relaxed load unless one is pending.
+    let explicit_wake_cpu = slot.awake.wake_cpu.load(Ordering::Relaxed) != NO_WAKE_CPU;
+    let cpu = if explicit_wake_cpu {
+        take_wake_cpu(&slot, cpu, &mut reason)
+    } else {
+        cpu
+    };
+    user_policy::refresh(&mut slot, cpu);
+    refresh_slot_cgroup(&mut slot);
+    if let Some((target, cell)) = enqueue_retarget(cpu, &mut slot, reason, explicit_wake_cpu) {
+        enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
+        if let Some(cell) = cell {
+            user_policy::note_rt_wake(&cell, target as u32);
+        }
+        return;
+    }
+    let previous_home = enqueue_place(cpu, &mut slot, reason);
+    if !slot.awake.executor_runnable() {
+        park_or_requeue(cpu, slot, reason);
+        return;
+    }
+    enqueue_publish(cpu, &mut slot, reason, previous_home);
+    enqueue_finish(cpu, slot, reason);
 }
 
 #[inline]
@@ -14087,24 +14144,20 @@ fn try_steal_counted(
     try_steal_counted_mode(victim, cpu, strategy, mode)
 }
 
-fn try_steal_counted_mode(
+/// Scan `victim`'s ready queue for the best slot `strategy`
+/// permits `cpu` to steal, and lift it out. Returns the slot,
+/// how many of the queue's slots could be dispatched now
+/// (`None` when a lock was contended, so the queue was not
+/// examined), and how many tasks the victim had runnable.
+#[inline(never)]
+fn steal_from_ready(
     victim: usize,
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
     mode: StealMode,
-) -> Option<usize> {
+) -> (Option<TaskSlot>, Option<usize>, usize) {
     let thief = crate::affinity::CpuId(cpu as u32);
     let victim_id = crate::affinity::CpuId(victim as u32);
-    // Non-blocking on BOTH the victim's policy slot and its run queue. A
-    // blocking `with_scheduler(victim, ..)` here lets idle thieves pile onto a
-    // queue-rich victim's `CPU_SCHEDULERS[victim]` lock and starve its own
-    // dispatch of the slot (the SPIN-NOT-POLLING stall). Best-effort stealing
-    // makes "skip a contended victim" correct: the slot stays for the lock
-    // holder or another thief. `None` (slot contended) => this victim yields
-    // nothing, same as an empty/contended queue.
-    //
-    // Set once the ready queue has been scanned: how many of its slots could be
-    // dispatched now. Left `None` when a lock was contended.
     let mut ready_dispatchable = None;
     let mut ready_runnable = 0usize;
     let stolen = policy::try_with_scheduler(victim_id, |scheduler| {
@@ -14198,10 +14251,33 @@ fn try_steal_counted_mode(
             None => None,
         }
     });
+    (stolen.flatten(), ready_dispatchable, ready_runnable)
+}
+
+fn try_steal_counted_mode(
+    victim: usize,
+    cpu: usize,
+    strategy: &dyn crate::steal::StealStrategy,
+    mode: StealMode,
+) -> Option<usize> {
+    // Non-blocking on BOTH the victim's policy slot and its run queue. A
+    // blocking `with_scheduler(victim, ..)` here lets idle thieves pile onto a
+    // queue-rich victim's `CPU_SCHEDULERS[victim]` lock and starve its own
+    // dispatch of the slot (the SPIN-NOT-POLLING stall). Best-effort stealing
+    // makes "skip a contended victim" correct: the slot stays for the lock
+    // holder or another thief. `None` (slot contended) => this victim yields
+    // nothing, same as an empty/contended queue.
+    //
+    // The ready-queue scan runs out of line: its frame (the scan
+    // state and the slot it lifts out) is finished before
+    // `enqueue_on` runs, so it must not sit under it on the frame
+    // gate's worst path.
+    let (stolen, ready_dispatchable, ready_runnable) =
+        steal_from_ready(victim, cpu, strategy, mode);
     // `try_with_scheduler` -> None means the victim's policy slot was contended
     // (skip it); the inner closure -> None means no dispatchable slot to steal.
     // Both collapse to "this victim yielded nothing".
-    if let Some(slot) = stolen.flatten() {
+    if let Some(slot) = stolen {
         // ── BUG FIX (intermittent permanent SMP wedge) ──
         // Re-home the stolen slot to the THIEF before it lands on the
         // thief's queue. `awake.cpu` is the CPU a cross-core waker will

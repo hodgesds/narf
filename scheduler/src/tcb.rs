@@ -289,15 +289,53 @@ impl<T> ArenaDeque<T> {
             return;
         }
         let new_cap = (self.buf.len() * 2).max(8);
-        let mut next: TcbVec<MaybeUninit<T>> = TcbVec::new();
-        next.resize_with(new_cap, MaybeUninit::uninit);
-        for i in 0..self.len {
-            // SAFETY: logical elements are initialised.
-            let value = unsafe { self.buf.as_slice()[self.slot(i)].assume_init_read() };
-            next.as_mut_slice()[i].write(value);
+        let mut next = Self::with_capacity(new_cap);
+        next.absorb(self);
+        *self = next;
+    }
+
+    /// Move every element of `other` into this empty ring, in
+    /// logical order, leaving `other` empty. The elements move
+    /// buffer-to-buffer in at most two segment copies, never
+    /// through a stack temporary: a `TaskSlot` is over a
+    /// kilobyte, and the pop/push growth loop put two of them
+    /// in the frame of every queue-growth caller on the frame
+    /// gate's worst path. Panics when this ring is not empty or
+    /// cannot hold `other`'s elements.
+    pub fn absorb(&mut self, other: &mut Self) {
+        assert!(self.len == 0, "ArenaDeque::absorb into a non-empty ring");
+        assert!(
+            other.len <= self.buf.len(),
+            "ArenaDeque::absorb over capacity"
+        );
+        if other.len == 0 {
+            return;
         }
-        self.buf = next;
+        let cap = other.buf.len();
+        let first = (cap - other.head).min(other.len);
+        // SAFETY: the two segment copies cover exactly `other`'s
+        // initialised logical elements, in order, into this
+        // ring's uninitialised slots; the buffers are distinct
+        // allocations. `other` is emptied below, so no element
+        // is dropped twice.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                other.buf.as_slice().as_ptr().add(other.head),
+                self.buf.as_mut_slice().as_mut_ptr(),
+                first,
+            );
+            if other.len > first {
+                core::ptr::copy_nonoverlapping(
+                    other.buf.as_slice().as_ptr(),
+                    self.buf.as_mut_slice().as_mut_ptr().add(first),
+                    other.len - first,
+                );
+            }
+        }
         self.head = 0;
+        self.len = other.len;
+        other.head = 0;
+        other.len = 0;
     }
 
     pub fn get(&self, index: usize) -> Option<&T> {
