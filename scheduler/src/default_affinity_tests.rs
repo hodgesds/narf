@@ -339,10 +339,11 @@ fn smoke_offline_moves_default_tasks_on() -> TestResult {
         name("up_again", up_again),
         name("down_again", down_again),
         name("up_at_last", up_at_last),
-    ] {
-        if let Some(failure) = failure {
-            return TestResult::Fail(failure);
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        return TestResult::Fail(failure);
     }
     if left || !RAN.load(Ordering::Acquire) {
         return TestResult::Fail("a default task was left on an offline CPU");
