@@ -8634,7 +8634,7 @@ fn enqueue_retarget(
     }
     // And for a task whose wake did not look for the CPU that costs the least.
     if slot.awake.unplaced.load(Ordering::Relaxed) && !explicit_wake_cpu {
-        if let Some(target) = energy_enqueue_target(cpu, &mut slot) {
+        if let Some(target) = energy_enqueue_target(cpu, slot) {
             return Some((target, None));
         }
     }
