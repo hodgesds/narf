@@ -333,7 +333,7 @@ fn smoke_offline_moves_default_tasks_on() -> TestResult {
         Err(HotPlugError::AuthorityRevoked) => Some("authority revoked"),
         Err(_) => Some("the CPU did not change state"),
     };
-    for failure in [
+    if let Some(failure) = [
         name("up", up),
         name("down", down),
         name("up_again", up_again),
@@ -342,6 +342,7 @@ fn smoke_offline_moves_default_tasks_on() -> TestResult {
     ]
     .into_iter()
     .flatten()
+    .next()
     {
         return TestResult::Fail(failure);
     }
