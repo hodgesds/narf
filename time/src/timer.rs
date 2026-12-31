@@ -613,13 +613,14 @@ fn refile_timers(base: &TimerBase, w: &mut WheelInner, now: u64) {
         // SAFETY: gathered above under this lock ⇒ live; `next` is read
         // before `enqueue_timer` rewrites the links. The timer stays put
         // while linked (mod_timer contract), as it did in its old bucket.
-        let t = unsafe { &*head };
-        let next = unsafe { *t.next.get() };
-        unsafe {
+        let next = unsafe {
+            let t = &*head;
+            let next = *t.next.get();
             *t.next.get() = ptr::null_mut();
             *t.prev.get() = ptr::null_mut();
             enqueue_timer(base, w, t);
-        }
+            next
+        };
         head = next;
     }
 }
