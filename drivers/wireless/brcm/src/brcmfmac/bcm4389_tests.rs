@@ -30,8 +30,8 @@ fn smoke_brcmf_bcm4389_profile_extraction_and_mac() -> TestResult {
     if chip_profile::tcm_rambase(CHIP, 0) != Some(0x200000)
         || row.map(|r| (r.base, r.clm)) != Some((FIRMWARE_BASE, true))
         || chip_profile::covered(CHIP).is_some()
-        || super::pcie_ids::ALL_DEV_IDS.contains(&PCI_DEVICE)
-        || super::pcie_ids::name_for(PCI_DEVICE) != "brcmfmac-4389"
+        || super::super::pcie_ids::ALL_DEV_IDS.contains(&PCI_DEVICE)
+        || super::super::pcie_ids::name_for(PCI_DEVICE) != "brcmfmac-4389"
     {
         return TestResult::Fail("BCM4389 profile facts or guarded admission differ");
     }
