@@ -170,3 +170,123 @@ kernel_test_in!(
     "drivers/wireless/brcmfmac/chips",
     smoke_brcmf_bcm4389_sysmem_banks
 );
+
+/// Names-only extraction audit: exact board-suffixed set or refuse.
+fn smoke_brcmf_bcm4389_extraction_names_audit() -> TestResult {
+    let plan = extraction_plan(BOARD).unwrap();
+    let names: [&str; 3] = [
+        plan[0].registry_key.as_str(),
+        plan[1].registry_key.as_str(),
+        plan[2].registry_key.as_str(),
+    ];
+    if audit_extraction_names(BOARD, &names) != ExtractionAudit::Complete
+        || audit_extraction_names(BOARD, &[names[2], names[0], names[1]])
+            != ExtractionAudit::Complete
+    {
+        return TestResult::Fail("complete extraction names refused");
+    }
+    // Generic fallback name, other board, duplicate, foreign name:
+    // each refuses the whole audit.
+    for staged in [
+        ["brcm/brcmfmac4389c1-pcie.bin", names[1], names[2]],
+        [
+            "brcm/brcmfmac4389c1-pcie.google,gs201-cheetah.bin",
+            names[1],
+            names[2],
+        ],
+        [names[0], names[0], names[2]],
+        [
+            names[0],
+            names[1],
+            "brcm/brcmfmac4389c1-pcie.google,gs201-panther.clm",
+        ],
+    ] {
+        if audit_extraction_names(BOARD, &staged) != ExtractionAudit::UnexpectedName {
+            return TestResult::Fail("unexpected extraction name admitted");
+        }
+    }
+    if audit_extraction_names(BOARD, &[names[0]])
+        != (ExtractionAudit::Missing {
+            firmware: false,
+            nvram: true,
+            clm: true,
+        })
+        || audit_extraction_names(BOARD, &[])
+            != (ExtractionAudit::Missing {
+                firmware: true,
+                nvram: true,
+                clm: true,
+            })
+        || audit_extraction_names("../panther", &names) != ExtractionAudit::BadBoard
+    {
+        return TestResult::Fail("extraction audit missing/bad-board differs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/brcmfmac/chips",
+    smoke_brcmf_bcm4389_extraction_names_audit
+);
+
+/// Start machine: guard once, steps in order, failures latch.
+fn smoke_brcmf_bcm4389_start_machine() -> TestResult {
+    let mut machine = StartMachine::new();
+    // No step or sleep-unload before the guard.
+    if machine.step(StartStep::SrpwrDomains, true) != Err(TransitionError::OutOfOrder)
+        || machine.unload_for_sleep() != Err(TransitionError::OutOfOrder)
+    {
+        return TestResult::Fail("start machine moved before guard");
+    }
+    // A refused guard latches; only operator reset clears it.
+    let mut facts = ready();
+    facts.dma = DmaDomain::RestrictedPool;
+    if machine.begin(&facts) != Err(TransitionError::Guard(Refusal::NoSysMmuDomain))
+        || machine.begin(&ready()) != Err(TransitionError::Latched)
+        || machine.step(StartStep::SrpwrDomains, true) != Err(TransitionError::Latched)
+    {
+        return TestResult::Fail("refused guard did not latch");
+    }
+    machine.operator_reset();
+    if machine.begin(&ready()).is_err() || machine.begin(&ready()).is_ok() {
+        return TestResult::Fail("guard did not run exactly once");
+    }
+    // Out-of-order and repeated steps refuse without moving state.
+    if machine.step(StartStep::Flr, true) != Err(TransitionError::OutOfOrder)
+        || machine.step(StartStep::SrpwrDomains, true).is_err()
+        || machine.step(StartStep::SrpwrDomains, true) != Err(TransitionError::OutOfOrder)
+        || machine.unload_for_sleep() != Err(TransitionError::OutOfOrder)
+    {
+        return TestResult::Fail("start sequence order not enforced");
+    }
+    // A failed step latches Incomplete (the hang-guard state).
+    if machine.step(StartStep::Flr, false)
+        != Ok(StartState::Incomplete {
+            failed: StartStep::Flr,
+        })
+        || !machine.attempt_incomplete()
+        || machine.begin(&ready()) != Err(TransitionError::Latched)
+    {
+        return TestResult::Fail("failed step did not latch incomplete");
+    }
+    machine.operator_reset();
+    // Full ordered sequence reaches Ready; sleep unloads to Idle.
+    if machine.begin(&ready()).is_err() {
+        return TestResult::Fail("reset machine refused guard");
+    }
+    for step in StartStep::ORDER {
+        if machine.step(step, true).is_err() {
+            return TestResult::Fail("ordered start step refused");
+        }
+    }
+    if !matches!(machine.state(), StartState::Ready(_))
+        || machine.step(StartStep::ClmLoad, true) != Err(TransitionError::OutOfOrder)
+        || machine.unload_for_sleep() != Ok(StartState::Idle)
+    {
+        return TestResult::Fail("ready/sleep-unload transition differs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/brcmfmac/chips",
+    smoke_brcmf_bcm4389_start_machine
+);

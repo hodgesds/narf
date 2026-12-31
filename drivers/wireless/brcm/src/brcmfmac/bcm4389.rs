@@ -256,6 +256,237 @@ pub fn guarded_start(facts: &StartFacts) -> Result<StartPlan, Refusal> {
     })
 }
 
+/// Names-only audit of a staged per-device extraction.
+///
+/// The extraction tooling (host-side, owner's vendor image) reports
+/// only the registry *names* it staged; this seam never sees bytes,
+/// so no blob can ride in through it. The staged set must be exactly
+/// the board-suffixed plan: a generic `brcm/<base>.<ext>` name, a
+/// name for another board, a duplicate, or an extra name all refuse
+/// the whole audit rather than being ignored — a stray generic file
+/// is exactly how another device's calibration would shadow this
+/// one's. Missing roles are reported by role so the operator knows
+/// which vendor file to re-extract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExtractionAudit {
+    /// Exactly the three board-suffixed names, each once.
+    Complete,
+    /// A staged name is not in the plan (generic, other-board,
+    /// duplicate, or foreign). The audit is refused whole.
+    UnexpectedName,
+    /// The board suffix itself is not a valid registry component.
+    BadBoard,
+    /// These roles are absent from the staged names.
+    Missing {
+        firmware: bool,
+        nvram: bool,
+        clm: bool,
+    },
+}
+
+pub fn audit_extraction_names(board: &str, staged: &[&str]) -> ExtractionAudit {
+    let Some(plan) = extraction_plan(board) else {
+        return ExtractionAudit::BadBoard;
+    };
+    let mut seen = [false; 3];
+    for name in staged {
+        match plan.iter().position(|step| step.registry_key == *name) {
+            Some(i) if !seen[i] => seen[i] = true,
+            _ => return ExtractionAudit::UnexpectedName,
+        }
+    }
+    if seen == [true; 3] {
+        ExtractionAudit::Complete
+    } else {
+        ExtractionAudit::Missing {
+            firmware: !seen[0],
+            nvram: !seen[1],
+            clm: !seen[2],
+        }
+    }
+}
+
+/// One ordered step of the multi-backplane start sequence the
+/// retained loader does not have yet. The machine below enforces
+/// the order and the failure latch; the register work behind each
+/// step is the named silicon remainder, so a step completing here
+/// is a seam report, not a claim about hardware.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartStep {
+    /// srpwr power domains up.
+    SrpwrDomains,
+    /// Function-level reset.
+    Flr,
+    /// TCM window switched past the 4 MiB BAR (RAM at 0x200000).
+    TcmWindow,
+    /// Firmware downloaded to TCM.
+    FirmwareDownload,
+    /// NVRAM with the WCC random-seed footer staged.
+    NvramSeed,
+    /// External CLM downloaded (`clmload`).
+    ClmLoad,
+}
+
+impl StartStep {
+    pub const ORDER: [StartStep; 6] = [
+        StartStep::SrpwrDomains,
+        StartStep::Flr,
+        StartStep::TcmWindow,
+        StartStep::FirmwareDownload,
+        StartStep::NvramSeed,
+        StartStep::ClmLoad,
+    ];
+}
+
+/// Guarded-start state. `Refused` and `Incomplete` are latched:
+/// the only exit is an explicit operator reset, mirroring the
+/// hang guard in [`guarded_start`] — a function that refused or
+/// hung mid-sequence is never silently retried by the next caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartState {
+    Idle,
+    /// Guard passed; no backplane step has run yet.
+    Guarded(StartPlan),
+    /// Steps `ORDER[..next]` completed; `next` is the only step
+    /// that may run next.
+    Sequencing {
+        plan: StartPlan,
+        next: usize,
+    },
+    /// Every step completed. Still not association: the station
+    /// path and silicon validation are separate remainders.
+    Ready(StartPlan),
+    /// The guard refused; latched until operator reset.
+    Refused(Refusal),
+    /// A step failed mid-sequence; latched until operator reset.
+    /// The next boot's facts must carry
+    /// `previous_attempt_incomplete` for this state.
+    Incomplete {
+        failed: StartStep,
+    },
+}
+
+/// Why a machine transition was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransitionError {
+    /// Transition does not exist from the current state.
+    OutOfOrder,
+    /// Latched `Refused`/`Incomplete`; operator reset required.
+    Latched,
+    /// The guard itself refused (state is now `Refused`).
+    Guard(Refusal),
+}
+
+/// The guarded start as a state machine over [`guarded_start`].
+///
+/// Invariants enforced here rather than by caller discipline:
+/// the guard runs exactly once per attempt and before any step;
+/// steps run in [`StartStep::ORDER`] with no skipping or repeats;
+/// a failed step latches `Incomplete` (the hang-guard state);
+/// sleep unloads only from `Ready`/`Guarded` (never mid-sequence,
+/// where the function state is unknown); DMA confinement is part
+/// of the guard facts, so no state reachable here authorises DMA
+/// without the SysMMU domain (#5680).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartMachine {
+    state: StartState,
+}
+
+impl Default for StartMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StartMachine {
+    pub const fn new() -> Self {
+        Self {
+            state: StartState::Idle,
+        }
+    }
+
+    pub const fn state(&self) -> StartState {
+        self.state
+    }
+
+    /// Whether the next boot must be told this attempt never
+    /// finished (feeds `StartFacts::previous_attempt_incomplete`).
+    pub const fn attempt_incomplete(&self) -> bool {
+        matches!(self.state, StartState::Incomplete { .. })
+    }
+
+    /// Run the guard. Only from `Idle`; a latched machine refuses
+    /// until [`Self::operator_reset`].
+    pub fn begin(&mut self, facts: &StartFacts) -> Result<StartPlan, TransitionError> {
+        match self.state {
+            StartState::Idle => match guarded_start(facts) {
+                Ok(plan) => {
+                    self.state = StartState::Guarded(plan);
+                    Ok(plan)
+                }
+                Err(refusal) => {
+                    self.state = StartState::Refused(refusal);
+                    Err(TransitionError::Guard(refusal))
+                }
+            },
+            StartState::Refused(_) | StartState::Incomplete { .. } => Err(TransitionError::Latched),
+            _ => Err(TransitionError::OutOfOrder),
+        }
+    }
+
+    /// Report one backplane step's outcome. `step` must be the
+    /// next expected step; `ok == false` latches `Incomplete`.
+    pub fn step(&mut self, step: StartStep, ok: bool) -> Result<StartState, TransitionError> {
+        let (plan, next) = match self.state {
+            StartState::Guarded(plan) => (plan, 0),
+            StartState::Sequencing { plan, next } => (plan, next),
+            StartState::Refused(_) | StartState::Incomplete { .. } => {
+                return Err(TransitionError::Latched);
+            }
+            _ => return Err(TransitionError::OutOfOrder),
+        };
+        if StartStep::ORDER.get(next) != Some(&step) {
+            return Err(TransitionError::OutOfOrder);
+        }
+        if !ok {
+            self.state = StartState::Incomplete { failed: step };
+            return Ok(self.state);
+        }
+        self.state = if next + 1 == StartStep::ORDER.len() {
+            StartState::Ready(plan)
+        } else {
+            StartState::Sequencing {
+                plan,
+                next: next + 1,
+            }
+        };
+        Ok(self.state)
+    }
+
+    /// Unload around sleep ([`UNLOAD_AROUND_SLEEP`]). Only a
+    /// not-yet-sequencing or fully-ready function may unload;
+    /// mid-sequence the function state is unknown and the attempt
+    /// must finish or latch first.
+    pub fn unload_for_sleep(&mut self) -> Result<StartState, TransitionError> {
+        match self.state {
+            StartState::Guarded(_) | StartState::Ready(_) => {
+                self.state = StartState::Idle;
+                Ok(self.state)
+            }
+            StartState::Refused(_) | StartState::Incomplete { .. } => Err(TransitionError::Latched),
+            _ => Err(TransitionError::OutOfOrder),
+        }
+    }
+
+    /// Explicit operator reset: the only exit from a latched
+    /// state, and a no-op reset to `Idle` from anywhere else.
+    /// Deliberately not called by any automatic path.
+    pub fn operator_reset(&mut self) -> StartState {
+        self.state = StartState::Idle;
+        self.state
+    }
+}
+
 /// Loading seam: the three extracted assets from the signed firmware
 /// registry under their board-suffixed keys. Missing/unsigned NVRAM
 /// or CLM fails closed; no generic-name fallback is tried.
