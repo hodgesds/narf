@@ -346,16 +346,15 @@ jobs:
       - name: cargo fmt --all --check
         run: cargo fmt --all -- --check
 
-  # Cheap independent jobs (host-tests, packaging, uefi-loader,
-  # feature-matrix) run beside lint instead of behind it: each is
-  # minutes, clippy is ~7-10m/arch, so serialising them only adds
-  # wall-clock and delays their own failures. Expensive QEMU/module
-  # jobs stay behind lint-gate (a lint failure skips ~350-450
-  # runner-minutes there). No gate is removed; main still runs all.
+  # Cheap jobs (host-tests, packaging, uefi-loader, feature-matrix)
+  # stay behind lint-gate like the expensive QEMU/module jobs:
+  # clippy verdict first, then everything else. A lint failure skips
+  # the downstream runner-minutes instead of burning them on a tree
+  # that is already known bad.
   host-tests:
     name: host unit tests
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.module_only != 'true' }}
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.module_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -401,8 +400,8 @@ jobs:
 
   packaging:
     name: native package and UEFI layout tests
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_packaging == 'true' }}
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_packaging == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -795,8 +794,8 @@ jobs:
 
   uefi-loader:
     name: UEFI loader unit tests and aarch64 lint
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_uefi == 'true' }}
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_uefi == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -2336,8 +2335,8 @@ jobs:
 
   feature-matrix:
     name: feature-check / ${{ matrix.features }}
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.run_feature_matrix == 'true' }}
+    needs: [changes, lint-gate]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_feature_matrix == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
