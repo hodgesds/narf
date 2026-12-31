@@ -11,6 +11,11 @@ partition policy: never-write list enforced in code, `userdata`
 read-only guard, writes confined to one designated sacrificial
 rootfs partition at partition and raw-LBA granularity.
 
+Round 3 adds the transfer-descriptor queue model (`queue`):
+submission only under attached translation and partition policy
+(default nothing writable), PRDT/LBA consistency, bounded slots,
+completion read-back validation with quarantine on tamper.
+
 Silicon unrun; the DT probe records the node and touches no MMIO.
 Bring-up binds to hardware when the clock (#5677), regulator/PD
 (#5679), and SysMMU (#5680) providers land.
