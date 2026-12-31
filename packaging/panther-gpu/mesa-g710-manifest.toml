@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+#
+# Panther (Pixel 7 / GS201) D3 GPU userspace packaging manifest (#5693).
+# Host/packaging config only: no userspace code, no firmware blobs, no
+# device interaction. Consumed by check-mesa-g710.py and by the rootfs
+# lane (#5688) when it assembles the graphical rootfs.
+#
+# Evidence classes follow the programme doc: [source] cited external
+# claim, [unknown] not established -- do not assume.
+
+[device]
+board = "panther"
+soc = "gs201"
+gpu = "Mali-G710"
+gpu_arch = "Valhall v10 (CSF)"
+display = "DECON0/DSIM + S6E3FC3 panel, 1080x2400 (#5684, parallel lane)"
+kernel_driver = "Panthor-class (#5692, parallel lane; not this slice)"
+
+[mesa]
+# Panthor (CSF) support landed in Mesa 24.1 alongside the Linux 6.10
+# Panthor kernel driver, which covers 10th-gen Mali (G310/G510/G710)
+# [source: Mesa 24.1 / kernel 6.10 Panthor announcements].
+minimum_version = "24.1"
+# Upstream Mesa's supported-hardware table (latest docs, 26.3 era)
+# lists Valhall v10 as "G310, G610" only -- G710 is absent, and only
+# G610 is conformant (GLES 3.1 / Vulkan 1.4). A stock packaged Mesa
+# therefore does not recognise the G710 model ID and will not enable
+# Panfrost on panther [source: docs.mesa3d.org/drivers/panfrost.html;
+# lore.kernel.org 2026-12-13 MT6983 series: "Tested with panthor on
+# the OnePlus Pad (Mesa needs the G710 id)"].
+g710_in_upstream_model_list = false
+# Omamobile ships "Mesa patched for G710" from its signed repo; on
+# cheetah (same GS201/G710) GPU is "works", on panther "testing --
+# Panthor on the Mali-G710; Hyprland renders on it"
+# [source: omamobile.org/devices/cheetah/, /devices/panther/,
+# release 2026.11.24 notes]. The v10 code path exists; the missing
+# piece is the G710 model entry, not a driver.
+g710_patch_required = true
+gallium_drivers = ["panfrost", "kmsro"]
+# kmsro is mandatory: Mali is render-only, Mesa uses kmsro to pair the
+# Panfrost render driver with the DECON display controller
+# [source: Mesa Panfrost docs, Building section].
+vulkan_driver = "panfrost (PanVK; optional, not a D3 exit gate -- experimental on G710, conformant only on G610)"
+gles_target = "3.1"
+
+[firmware]
+# Redistributable linux-firmware blob; installed into the rootfs by
+# the rootfs lane, never committed to this repo.
+path = "arm/mali/arch10.8/mali_csffw.bin"
+source = "linux-firmware (LICENCE.mali_csffw, redistributable)"
+committed = false
+
+[packages.archlinux-arm]
+# Programme doc section 4 lean: Arch ARM rootfs, systemd PID 1.
+# Versions observed 2026-12-31; exact aarch64 pkgrels must be
+# re-verified at rootfs build time [unknown until then].
+mesa_observed = "1:26.3.2-1 (Arch packaging, x86_64); ALARM mesa-docs armv7h 1:26.3.3-1 built 2026-12-22"
+hyprland_observed = "0.57.2-6 (ALARM extra, armv7h, built 2026-12-28); aarch64 extra carries hyprland"
+packages = [
+  "mesa",
+  "vulkan-panfrost",
+  "mesa-utils",
+  "kmscube",
+  "hyprland",
+  "libinput",
+  "seatd",
+  "xorg-xwayland",
+]
+kwin_alternative = ["kwin", "plasma-wayland-session"]
+notes = "Stock mesa package is unpatched for G710; see g710_patch_required. Patched build or omamobile-repo mesa is a Daniel call (README)."
+
+[packages.debian-trixie]
+mesa_observed = "25.0.7-2+deb13u1 (trixie arm64)"
+packages = [
+  "libgl1-mesa-dri",
+  "libegl-mesa0",
+  "libgbm1",
+  "libgles2",
+  "mesa-vulkan-drivers",
+  "mesa-utils",
+  "kmscube",
+  "kwin-wayland",
+]
+notes = "Same unpatched-G710 problem, older Mesa; Hyprland availability in trixie arm64 is [unknown]. Not the lean."
+
+[compositor]
+primary = "hyprland"
+alternative = "kwin"
+# DECON (display) and Panthor (render) are separate DRM devices.
+# Both cards must be visible to the compositor; card numbering is
+# dynamic, so by-path names must be recorded on silicon and filled
+# into the overlay env -- they are [unknown] until #5684/#5692 land.
+drm_devices = "record /dev/dri/by-path/*-card for DECON and Panthor on silicon; do not hardcode card0/card1"
+cpu_fallback_allowed = false
+
+[validation]
+# D3 exit (#5693): packaged Mesa in rootfs; compositor on GPU;
+# GLES2/3 app renders; no CPU-render fallback. Silicon steps run
+# only after #5684 + #5692 and Daniel unlocks the phone.
+host_checks = [
+  "python3 packaging/panther-gpu/check-mesa-g710.py --manifest packaging/panther-gpu/mesa-g710-manifest.toml",
+  "python3 packaging/panther-gpu/check-mesa-g710.py --rootfs <rootfs> --mesa-version <ver> --patched-g710",
+  "python3 -m pytest packaging/panther-gpu/test_panther_gpu.py (or plain python3 run)",
+]
+silicon_checks = [
+  "dmesg: panthor probes, mali_csffw.bin loads, no firmware-missing error",
+  "ls -l /dev/dri/by-path/ -- record DECON and Panthor card/render nodes",
+  "eglinfo -B: renderer Mali-G710, OpenGL ES 3.1 (llvmpipe/softpipe = FAIL)",
+  "kmscube on DECON card renders via GBM/EGL",
+  "glmark2-es2-drm / glmark2-es2-wayland completes on GPU",
+  "Hyprland log: renderer is Mali-G710, panel mode 1080x2400",
+  "LIBGL_ALWAYS_SOFTWARE unset; no pixman/WLR_RENDERER software path in env",
+  "thermal soak with compositor + GLES app (envelope per programme doc section 5)",
+]
