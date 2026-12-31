@@ -39,6 +39,8 @@ pub use narf_drivers_storage_rtsx::rtsx;
 pub use narf_drivers_storage_sdhci::sdhci;
 #[cfg(feature = "smartpqi")]
 pub use narf_drivers_storage_smartpqi::smartpqi;
+#[cfg(feature = "ufs")]
+pub use narf_drivers_storage_ufs as ufs_glue;
 #[cfg(feature = "vmd")]
 pub use narf_drivers_storage_vmd::vmd;
 
@@ -154,6 +156,11 @@ pub fn register_initcalls() {
     // composition time, not an initcall, so the census is unchanged.
     // The bus's Stage::Device DT walk binds the flash node.
     narf_drivers_storage_mtd::physmap::register_dt_driver();
+    // GS201 UFS (panther, #5687): same composition-time DT-match
+    // idiom. The probe records the node only — no MMIO, no DMA —
+    // until the clock/regulator/SysMMU providers land.
+    #[cfg(feature = "ufs")]
+    narf_drivers_storage_ufs::register_dt_driver();
     // SPI NOR and SPI NAND: SPI core driver-list state, likewise. They
     // bind as the SPI core creates the devices.
     narf_drivers_storage_mtd::spi_drivers::register_spi_drivers();

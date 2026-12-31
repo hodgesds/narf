@@ -45,6 +45,11 @@ pub const BRCM_CC_43752: u16 = 43752;
 pub const BRCM_CC_4377: u16 = 0x4377;
 pub const BRCM_CC_4378: u16 = 0x4378;
 pub const BRCM_CC_4387: u16 = 0x4387;
+/// BCM4389 (Pixel 7/7 Pro): not in upstream Linux's tables; the row facts
+/// below are from the Omamobile mainline-based kernel
+/// (`omamobile/linux-omamobile`, brcmfmac pcie.c/chip.c/brcm_hw_ids.h),
+/// which runs this chip on panther/cheetah silicon.
+pub const BRCM_CC_4389: u16 = 0x4389;
 
 /// `BCMA_CORE_INTERNAL_MEM` (SOCRAM) and `BCMA_CORE_SYS_MEM`.
 pub const CORE_INTERNAL_MEM: u16 = 0x80e;
@@ -61,7 +66,7 @@ pub const fn tcm_rambase(chip: u16, chiprev: u8) -> Option<u32> {
         0x4335 | 0x4339 | BRCM_CC_4350 | BRCM_CC_4354 | BRCM_CC_4356 | BRCM_CC_43567
         | BRCM_CC_43569 | BRCM_CC_43570 | BRCM_CC_4358 | BRCM_CC_43602 | BRCM_CC_4371 => 0x180000,
         BRCM_CC_43465 | BRCM_CC_43525 | BRCM_CC_4365 | BRCM_CC_4366 | BRCM_CC_43664
-        | BRCM_CC_43666 => 0x200000,
+        | BRCM_CC_43666 | BRCM_CC_4389 => 0x200000,
         BRCM_CC_4355 | BRCM_CC_4359 => {
             if chiprev < 9 {
                 0x180000
@@ -126,6 +131,7 @@ pub const FIRMWARE: &[FwMapping] = &[
     fw(BRCM_CC_4378, 0x0000000F, "brcmfmac4378b1-pcie", true),
     fw(BRCM_CC_4378, 0xFFFFFFE0, "brcmfmac4378b3-pcie", true),
     fw(BRCM_CC_4387, 0xFFFFFFFF, "brcmfmac4387c2-pcie", true),
+    fw(BRCM_CC_4389, 0xFFFFFFFF, "brcmfmac4389c1-pcie", true),
 ];
 
 /// `firmware.c::brcmf_fw_alloc_request` table walk: a revision at or above
@@ -204,6 +210,7 @@ pub const PCI_DEVICES: &[PciMatch] = &[
     dev(0x4488, Wcc, true),  // 4377
     dev(0x4425, Wcc, true),  // 4378
     dev(0x4433, Wcc, true),  // 4387
+    dev(0x4441, Wcc, true),  // 4389 (Omamobile kernel; WCC_SEED)
     dev(0x449d, Wcc, true),  // 43752
     dev(0x4417, Cyw, false), // CY 54591
 ];
@@ -417,9 +424,13 @@ pub struct Profile {
     pub firmware: &'static FwMapping,
 }
 /// Chips covered here. 43602 is the retained original profile. Left out:
-/// 4354 (no Linux PCIe firmware row), CYW-vendor 43596/54591, and chips
-/// with no PCIe row. BCM43752 and the OTP chips 4355/4364/4377/4378/4387
-/// have no CPU table fact: Linux discovers their ARM. The OTP chips need
+/// 4354 (no Linux PCIe firmware row), CYW-vendor 43596/54591, chips
+/// with no PCIe row, and BCM4389: its table facts above are known, but
+/// the retained loader has none of its multi-backplane start sequence
+/// (srpwr power domains, FLR, TCM window past the BAR), so it is not
+/// admitted here; `super::bcm4389` is its guarded profile (#5690).
+/// BCM43752 and the OTP chips 4355/4364/4377/4378/4387 have no CPU
+/// table fact: Linux discovers their ARM. The OTP chips need
 /// an OTP-bound signed selection (`provision`) before they are admitted.
 const COVERED: &[(u16, Option<Cpu>)] = &[
     (BRCM_CC_43602, Some(Cpu::Cr4)),

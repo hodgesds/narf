@@ -20,7 +20,6 @@
 //!   the driver itself is a finding, and libFuzzer's `-timeout`
 //!   (set by the nightly workflow) is what reports it.
 
-use narf_lib::tcb_arena::TcbArc;
 pub mod host {
     use std::future::Future;
     use std::sync::Once;
@@ -193,6 +192,7 @@ pub mod host {
 pub mod fswalk {
 
     use narf_filesystem::{DirOps, FileOps, FileType};
+    use narf_lib::tcb_arena::TcbArc;
 
     use crate::host;
 

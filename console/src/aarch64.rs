@@ -98,6 +98,7 @@ pub unsafe fn init(base: usize, kind: UartKind, clock_hz: Option<u32>) {
             unsafe { init_aux(base) }
         }
         UartKind::Uart16550 => debug_assert!(false, "16550 is the x86_64 backend"),
+        UartKind::None => {}
     }
 }
 
@@ -170,7 +171,7 @@ pub unsafe fn try_read_byte(base: usize, kind: UartKind) -> Option<u8> {
                 }
                 Some(read_u32((base + AUX_IO) as *const u32) as u8)
             }
-            UartKind::Uart16550 => None,
+            UartKind::Uart16550 | UartKind::None => None,
         }
     }
 }
@@ -227,7 +228,7 @@ unsafe fn putc(base: usize, kind: UartKind, byte: u8) {
                 }
                 write_u32((base + AUX_IO) as *mut u32, u32::from(byte));
             }
-            UartKind::Uart16550 => {}
+            UartKind::Uart16550 | UartKind::None => {}
         }
     }
 }

@@ -348,7 +348,16 @@ pub fn direct_map_live() -> bool {
 /// frame allocator: `init_from_map` (and the boot path before it) clip the
 /// usable map here, and `online_memory_range` refuses a range past it.
 #[cfg(target_arch = "aarch64")]
-pub const KERNEL_DIRECT_MAP_PHYS_END: u64 = 0x8000_0000;
+pub const KERNEL_DIRECT_MAP_PHYS_END: u64 = if cfg!(narf_board_panther) {
+    // Panther (#5675): the 1 GiB RAM window boot.S demotes is
+    // PA 0x8000_0000..0xc000_0000 (hi_L1[2]); DRAM above that
+    // (the phone has 8 GiB) is outside the linear map and is
+    // clipped from the allocator exactly as RAM above 2 GiB is
+    // on QEMU virt. Widening the window is later work.
+    0xC000_0000
+} else {
+    0x8000_0000
+};
 
 /// Physical extent of the direct map `[0, end)`, or 0 while it is not live.
 ///

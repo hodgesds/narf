@@ -1247,3 +1247,50 @@ fn smoke_graphics_logo_many_cpus_stay_one_row() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("graphics", smoke_graphics_logo_many_cpus_stay_one_row);
+
+/// The fb console on a portrait panel with a padded stride (the
+/// Pixel 7's 1080x2400 shape at half scale, #5683): text stays
+/// inside the visible width, the stride padding and the memory
+/// past the last row are never written, and scrolling a screenful
+/// of lines keeps the grid bounded.
+fn smoke_fb_console_portrait_padded_stride() -> TestResult {
+    use crate::{FbConsole, Framebuffer, Pixel32};
+    use alloc::vec;
+    const W: u32 = 540;
+    const H: u32 = 1200;
+    const STRIDE: u32 = W + 8;
+    const SENTINEL: u32 = 0x5eed_5eed;
+    // One guard row past the framebuffer.
+    let mut buf = vec![SENTINEL; (STRIDE * (H + 1)) as usize];
+    // SAFETY: backing buffer outlives the console.
+    let fb = unsafe { Framebuffer::new(buf.as_mut_ptr(), W, H, STRIDE) };
+    let mut con = FbConsole::new(fb, Pixel32::WHITE, Pixel32::BLACK);
+    if con.cols() == 0 || con.rows() == 0 || con.cols() > W / 8 || con.rows() > H / 8 {
+        return TestResult::Fail("portrait console grid out of bounds");
+    }
+    for _ in 0..400 {
+        con.write_bytes(b"panther console line that scrolls the portrait panel\n");
+    }
+    // Stride padding untouched on every row; guard row untouched.
+    for y in 0..H as usize {
+        for x in W as usize..STRIDE as usize {
+            if buf[y * STRIDE as usize + x] != SENTINEL {
+                return TestResult::Fail("console wrote into stride padding");
+            }
+        }
+    }
+    if buf[(STRIDE * H) as usize..].iter().any(|&p| p != SENTINEL) {
+        return TestResult::Fail("console wrote past the last row");
+    }
+    // And text actually landed in the visible area.
+    let visible = (0..H as usize).any(|y| {
+        buf[y * STRIDE as usize..y * STRIDE as usize + W as usize]
+            .iter()
+            .any(|&p| p == Pixel32::WHITE.raw())
+    });
+    if !visible {
+        return TestResult::Fail("console text not visible on portrait panel");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("graphics", smoke_fb_console_portrait_padded_stride);

@@ -1585,6 +1585,27 @@ struct NativeModel {
     bz: Option<super::super::bz_fixture::Case>,
     six: Option<SixModel>,
 }
+/// What `Guard::prepare_native` hands to `Guard::finish_guard`: the
+/// station model boxed, so neither stage holds it by value under the
+/// other.
+struct PreparedNative {
+    receive_model: ReceiveModel,
+    tx_model: Option<TxModel>,
+    api89: Option<gen3_station_tests::Case>,
+    bz: Option<super::super::bz_fixture::Case>,
+    six: Option<SixModel>,
+    hardware: alloc::boxed::Box<Hardware>,
+    firmware: model::Firmware,
+    trace: TxTrace,
+    versions: Vec<u8>,
+    authored: Vec<u8>,
+    multi_receive: bool,
+    api109: bool,
+}
+/// The device's per-category transmit producers, as `make_state`
+/// builds them for `make_device`.
+type TxProducers =
+    [IrqSafeSpinLock<Option<narf_ipc::Producer<narf_net::Frame, { narf_net::TX_RING_N }>>>; 4];
 struct Guard {
     device: Option<TcbArc<Device>>,
     policy_db: Arc<narf_wireless::reg::db::Database>,
@@ -1685,6 +1706,41 @@ impl Guard {
         eht: Option<eht_tests::Model>,
         wide_six: Option<wide_six_tests::Model>,
     ) -> R<Self> {
+        // Prepare out of line, as the finish already was (#4035): the
+        // authored image, parsed metadata and station model built here
+        // are finished before `finish_guard` runs, so their frame must
+        // not sit under it on the frame gate's worst aarch64 path
+        // (8144 bytes under 4384 at ci 52894117421).
+        let prepared = Self::prepare_native(name, sources, phy, model, eht)?;
+        Self::finish_guard(
+            secured,
+            fault,
+            name,
+            phy,
+            prepared.receive_model,
+            prepared.tx_model,
+            prepared.api89,
+            prepared.bz,
+            prepared.six,
+            eht,
+            wide_six,
+            prepared.hardware,
+            prepared.firmware,
+            prepared.trace,
+            prepared.versions,
+            prepared.authored,
+            prepared.multi_receive,
+            prepared.api109,
+        )
+    }
+    #[inline(never)]
+    fn prepare_native(
+        name: Option<&'static str>,
+        sources: Option<(&crate::firmware_asset::Asset, &crate::firmware_asset::Asset)>,
+        phy: Option<PhyModel>,
+        model: NativeModel,
+        eht: Option<eht_tests::Model>,
+    ) -> R<PreparedNative> {
         let NativeModel {
             receive_model,
             tx_model,
@@ -1837,28 +1893,20 @@ impl Guard {
         }
         Device::validate_station_profile(&hardware)?;
         let api109 = parsed.api.has_capability(109);
-        // Finish out of line (#4035): wire/state/device construction
-        // inlined here put this fixture over the frame budget.
-        Self::finish_guard(
-            secured,
-            fault,
-            name,
-            phy,
+        Ok(PreparedNative {
             receive_model,
             tx_model,
             api89,
             bz,
             six,
-            eht,
-            wide_six,
-            alloc::boxed::Box::new(hardware),
+            hardware: alloc::boxed::Box::new(hardware),
             firmware,
             trace,
             versions,
             authored,
             multi_receive,
             api109,
-        )
+        })
     }
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
@@ -1882,6 +1930,97 @@ impl Guard {
         multi_receive: bool,
         api109: bool,
     ) -> R<Self> {
+        let mut wire = Self::make_wire(
+            secured,
+            fault,
+            phy,
+            receive_model,
+            tx_model,
+            api89,
+            bz,
+            six,
+            eht,
+            wide_six,
+            firmware,
+            trace,
+            versions,
+            multi_receive,
+            api109,
+        )?;
+        let configured = run(Device::configure(&mut hardware, OWN), || wire.service());
+        let nvm = match configured {
+            Ok(Ok(nvm)) => nvm,
+            _ => {
+                // SAFETY: no host future remains and no physical DMA was armed.
+                unsafe {
+                    model::destroy(*hardware);
+                }
+                return Err(wire.error.unwrap_or("Sc post-INIT configure failed"));
+            }
+        };
+        let (rx_producer, rx_consumer) = narf_ipc::channel();
+        let (state, tx) = Self::make_state(hardware, rx_producer);
+        let policy_db = Arc::new(narf_wireless::reg::db::Database::new());
+        policy_db.install(if six.is_some() {
+            six_ghz_tests::policy()
+        } else if phy.is_some_and(|phy| phy.width == 3) {
+            native_160_tests::policy()
+        } else if phy.is_some() {
+            he_tests::policy()
+        } else {
+            policy()
+        });
+        let device = Self::make_device(
+            name,
+            receive_model,
+            authored,
+            nvm.channels,
+            nvm.six_channels,
+            nvm.tx_chains,
+            nvm.rx_chains,
+            nvm.phy,
+            state,
+            tx,
+            rx_consumer,
+            &policy_db,
+        )?;
+        *ACTIVE.lock() = Some(device.clone());
+        *HARNESS.lock() = Some((device.clone(), wire));
+        narf_net::iface::register(device.name(), OWN, send_frame);
+        narf_net::iface::set_link_state(device.name(), true); // operator IFF_UP
+        device.set_link(false);
+        narf_net::iface::install_rx_handler(narf_net::tcp_stack::rx_handler);
+        narf_net::iface::install_rx_drain(drain);
+        Ok(Self {
+            device: Some(device),
+            policy_db,
+            #[cfg(feature = "kernel-test")]
+            owner: None,
+        })
+    }
+    /// The fixture wire, built out of line: the `FakeAp` and the wire
+    /// literal are finished before `Device::configure` runs, so their
+    /// frame must not sit under it on the frame gate's worst aarch64
+    /// path (ci 52894117421), as with `prepare_native`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn make_wire(
+        secured: bool,
+        fault: Fault,
+        phy: Option<PhyModel>,
+        receive_model: ReceiveModel,
+        tx_model: Option<TxModel>,
+        api89: Option<gen3_station_tests::Case>,
+        bz: Option<super::super::bz_fixture::Case>,
+        six: Option<SixModel>,
+        eht: Option<eht_tests::Model>,
+        wide_six: Option<wide_six_tests::Model>,
+        firmware: model::Firmware,
+        trace: TxTrace,
+        versions: Vec<u8>,
+        multi_receive: bool,
+        api109: bool,
+    ) -> R<Box<Wire>> {
         let channel = six.map_or_else(|| phy.map_or(6, PhyModel::channel), |six| six.channel);
         let legacy = if six.is_some() { 5 } else { channel };
         let ap = if secured {
@@ -1899,7 +2038,7 @@ impl Guard {
             }
         })
         .map_err(|_| "shared Sc AP configuration")?;
-        let mut wire = Box::new(Wire {
+        Ok(Box::new(Wire {
             client: matches!(receive_model, ReceiveModel::Client),
             client_mac: 0,
             client_public: Vec::new(),
@@ -1964,19 +2103,16 @@ impl Guard {
                     api109,
                 )
             }),
-        });
-        let configured = run(Device::configure(&mut hardware, OWN), || wire.service());
-        let nvm = match configured {
-            Ok(Ok(nvm)) => nvm,
-            _ => {
-                // SAFETY: no host future remains and no physical DMA was armed.
-                unsafe {
-                    model::destroy(*hardware);
-                }
-                return Err(wire.error.unwrap_or("Sc post-INIT configure failed"));
-            }
-        };
-        let (rx_producer, rx_consumer) = narf_ipc::channel();
+        }))
+    }
+    /// The device state and its transmit producers, built out of line
+    /// for the same reason as `make_wire`: moving the boxed station
+    /// model into `State` is finished before the device is published.
+    #[inline(never)]
+    fn make_state(
+        hardware: alloc::boxed::Box<Hardware>,
+        rx_producer: narf_ipc::Producer<narf_net::Frame, { narf_net::RX_RING_N }>,
+    ) -> (alloc::boxed::Box<State>, TxProducers) {
         let mut state = alloc::boxed::Box::new(State {
             hardware: *hardware,
             scan_uid: 0,
@@ -2005,6 +2141,26 @@ impl Guard {
             state.tx[category] = Some(consumer);
             IrqSafeSpinLock::new(Some(producer))
         });
+        (state, tx)
+    }
+    /// The published device, built out of line for the same reason as
+    /// `make_wire`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn make_device(
+        name: Option<&'static str>,
+        receive_model: ReceiveModel,
+        authored: Vec<u8>,
+        channels: Vec<u8>,
+        six_channels: Vec<super::super::native_band::Channel>,
+        tx_chains: u32,
+        rx_chains: u32,
+        phy: super::super::ht_vht::Local,
+        state: alloc::boxed::Box<State>,
+        tx: TxProducers,
+        rx_consumer: narf_ipc::Consumer<narf_net::Frame, { narf_net::RX_RING_N }>,
+        policy_db: &Arc<narf_wireless::reg::db::Database>,
+    ) -> R<TcbArc<Device>> {
         let source = state.hardware.source_fence()?;
         let ap_capable = super::super::ap_session::supported(&state.hardware);
         let protected_twt = state.hardware.protected_twt();
@@ -2013,22 +2169,12 @@ impl Guard {
                 state.hardware.version(3, 0xfc).map(|version| version.1),
                 None | Some(1 | 99)
             );
-        let policy_db = Arc::new(narf_wireless::reg::db::Database::new());
-        policy_db.install(if six.is_some() {
-            six_ghz_tests::policy()
-        } else if phy.is_some_and(|phy| phy.width == 3) {
-            native_160_tests::policy()
-        } else if phy.is_some() {
-            he_tests::policy()
-        } else {
-            policy()
-        });
         // The physical adapter caches iwl_ifname for its lifetime. A
         // fixture must keep that name reserved: registering/unregistering
         // it consumes the reservation and lets another driver allocate it.
         // Explicit names still exercise their original endpoint identity.
         let test_name = Some(name.unwrap_or_else(|| narf_net::iface::reserve_name("iwlsc%d")));
-        let device = TcbArc::new_cyclic(|me| Device {
+        Ok(TcbArc::new_cyclic(|me| Device {
             test_name,
             me: me.clone(),
             radio_control: Arc::new(narf_wireless::ap_control::ExclusiveControl::new()),
@@ -2054,11 +2200,11 @@ impl Guard {
             admission: IrqSafeSpinLock::new(()),
             mac: OWN,
             irq_vector: None,
-            channels: nvm.channels,
-            six_channels: nvm.six_channels,
-            tx_chains: nvm.tx_chains,
-            rx_chains: nvm.rx_chains,
-            phy: nvm.phy,
+            channels,
+            six_channels,
+            tx_chains,
+            rx_chains,
+            phy,
             firmware: if matches!(receive_model, ReceiveModel::P2p) {
                 authored
             } else {
@@ -2084,20 +2230,7 @@ impl Guard {
             time_sync: None,
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,
-        });
-        *ACTIVE.lock() = Some(device.clone());
-        *HARNESS.lock() = Some((device.clone(), wire));
-        narf_net::iface::register(device.name(), OWN, send_frame);
-        narf_net::iface::set_link_state(device.name(), true); // operator IFF_UP
-        device.set_link(false);
-        narf_net::iface::install_rx_handler(narf_net::tcp_stack::rx_handler);
-        narf_net::iface::install_rx_drain(drain);
-        Ok(Self {
-            device: Some(device),
-            policy_db,
-            #[cfg(feature = "kernel-test")]
-            owner: None,
-        })
+        }))
     }
     fn device(&self) -> &TcbArc<Device> {
         self.device.as_ref().unwrap()
@@ -2234,7 +2367,16 @@ fn flush() -> R {
 }
 
 fn composition(secured: bool) -> R {
+    // Guard construction is the head of the frame gate's worst aarch64
+    // direct-call path (ci 52894117421); the composition body's own
+    // futures and buffers must not sit under it, so they run out of line
+    // once the guard exists.
     let guard = Guard::new(secured, Fault::None)?;
+    composition_body(&guard, secured)
+}
+
+#[inline(never)]
+fn composition_body(guard: &Guard, secured: bool) -> R {
     let device = guard.device();
     carrier(device, false)?;
     require(

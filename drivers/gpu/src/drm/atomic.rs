@@ -177,6 +177,12 @@ pub struct PlaneState {
     /// "rotation" (its committed values unless the request sets them);
     /// `None` on planes without them.
     pub props: Option<super::card::PlaneProps>,
+    /// `FB_DAMAGE_CLIPS` for this commit
+    /// (`drm_plane_state.fb_damage_clips`): the framebuffer
+    /// region that changed since the last presented frame.
+    /// `Damage::Full` when the commit names no clips, which is
+    /// every commit on a plane without the property.
+    pub damage: super::fb_cmd::Damage,
 }
 
 // ── AtomicState ────────────────────────────────────────────────────────

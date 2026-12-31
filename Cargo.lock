@@ -2897,6 +2897,7 @@ dependencies = [
  "narf-drivers-storage-rtsx",
  "narf-drivers-storage-sdhci",
  "narf-drivers-storage-smartpqi",
+ "narf-drivers-storage-ufs",
  "narf-drivers-storage-vmd",
  "narf-filesystem",
  "narf-init",
@@ -3167,6 +3168,17 @@ dependencies = [
  "narf-memory",
  "narf-scheduler",
  "narf-time",
+]
+
+[[package]]
+name = "narf-drivers-storage-ufs"
+version = "7.0.0"
+dependencies = [
+ "narf-bus",
+ "narf-drivers-storage-core",
+ "narf-firmware-fdt",
+ "narf-kernel-test",
+ "narf-lib",
 ]
 
 [[package]]
@@ -4265,6 +4277,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-pinctrl",
  "narf-power",
  "narf-regulator",
  "narf-scheduler",

@@ -82,4 +82,9 @@ pub unsafe fn init_mmu() -> Result<PhysAddr, MmuError> {
 
 /// Physical address the image window maps from, before the delta.
 /// `build_image_l2` indexes from the RAM base, not from 0 as on x86_64.
-pub const KERNEL_WINDOW_PHYS_BASE: u64 = 0x4000_0000;
+pub const KERNEL_WINDOW_PHYS_BASE: u64 = if cfg!(narf_board_panther) {
+    // Panther RAM GiB (#5675); see `build_image_l2`.
+    0x8000_0000
+} else {
+    0x4000_0000
+};
