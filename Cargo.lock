@@ -3177,6 +3177,7 @@ dependencies = [
  "narf-bus",
  "narf-drivers-storage-core",
  "narf-firmware-fdt",
+ "narf-io",
  "narf-kernel-test",
  "narf-lib",
 ]

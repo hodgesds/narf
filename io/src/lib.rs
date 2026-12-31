@@ -45,6 +45,8 @@ pub mod pool;
 pub mod sg;
 pub mod smmuv3;
 pub mod smmuv3_event;
+pub mod sysmmu;
+mod sysmmu_tests;
 mod tests;
 
 use core::fmt;

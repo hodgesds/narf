@@ -228,6 +228,24 @@ pub mod smmuv3 {
     /// DT unit is registered (called by iommu::init on aarch64).
     pub fn register_iort_from_acpi() -> bool;
 }
+pub mod sysmmu {
+    //! Samsung SysMMU (GS201) policy/domain model (#5735, design
+    //! #5680): DmaPolicy default Deny, requester keys (group /
+    //! pcie channel / GPU MMU / proven secure-side), GS201 unit
+    //! inventory, software translation table, multi-unit domain
+    //! attach over an abstract hw-ops seam (unprovided refuses;
+    //! register/PTE semantics unestablished, never invented),
+    //! fault = blocked, no retry into identity. Consumer lines:
+    //! UFS/PCIe-Wi-Fi/DECON/GPU mandatory translation, DWC3 gadget
+    //! restricted pool + simplefb carveout D0/D1 sunsetted only.
+    pub enum DmaPolicy { Deny, Translated,
+        RestrictedPool(RestrictedPoolGrant),
+        PinnedCarveout { sunset: &'static str } }
+    pub fn authorize_consumer(consumer: Consumer, tier: Tier,
+        policy: DmaPolicy, domain: Option<&Domain>,
+        ufs: Option<UfsTranslationEvidence>)
+        -> Result<Authorization, Error>;
+}
 pub mod iommu {
     pub enum IommuMode { Disabled, Identity, PerDomain, Blocked }
     impl IommuMode { pub const fn identity_dma_allowed(self) -> bool;

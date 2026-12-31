@@ -22,6 +22,36 @@ use crate::glue::{
 };
 use crate::policy::{authorize, authorize_raw, classify, Access, Denied, Designation, Op};
 
+/// SysMMU ops fixture: steps succeed; semantics are modelled, not
+/// register claims (#5735).
+#[derive(Debug)]
+struct SysMmuFixtureOps;
+
+impl narf_io::sysmmu::SysMmuHwOps for SysMmuFixtureOps {
+    fn block(&mut self, _u: &narf_io::sysmmu::UnitDesc) -> Result<(), narf_io::sysmmu::Error> {
+        Ok(())
+    }
+    fn program_root(
+        &mut self,
+        _u: &narf_io::sysmmu::UnitDesc,
+        _r: u64,
+    ) -> Result<(), narf_io::sysmmu::Error> {
+        Ok(())
+    }
+    fn invalidate(&mut self, _u: &narf_io::sysmmu::UnitDesc) -> Result<(), narf_io::sysmmu::Error> {
+        Ok(())
+    }
+    fn enable(&mut self, _u: &narf_io::sysmmu::UnitDesc) -> Result<(), narf_io::sysmmu::Error> {
+        Ok(())
+    }
+    fn disable_to_blocked(
+        &mut self,
+        _u: &narf_io::sysmmu::UnitDesc,
+    ) -> Result<(), narf_io::sysmmu::Error> {
+        Ok(())
+    }
+}
+
 // ── Modelled hardware seam ────────────────────────────────────────
 
 #[derive(Debug, Default)]
@@ -195,7 +225,24 @@ fn fixture_bringup_order_and_gates() -> TestResult {
     // DMA fail-closed: bootloader-open SysMMU authorizes nothing.
     kt_assert_eq!(up.sysmmu(), SysMmu::BootloaderOpen);
     kt_assert_eq!(up.authorize_dma(), Err(GlueError::SysMmuNotAttached));
-    up.sysmmu_attached();
+    // No evidence, no attach: the secure-side path is unproven.
+    let mut domain = narf_io::sysmmu::Domain::new(
+        narf_io::sysmmu::RequesterKey::SecureSideProven,
+        Vec::new(),
+        40,
+    )
+    .expect("domain");
+    let mut sysmmu_ops = SysMmuFixtureOps;
+    domain
+        .attach(&mut sysmmu_ops, narf_io::sysmmu::PowerState::OnVerified, 0)
+        .expect("attach");
+    kt_assert_eq!(
+        up.sysmmu_attached(&domain, None),
+        Err(GlueError::SysMmuNotAttached)
+    );
+    let evidence =
+        narf_io::sysmmu::UfsTranslationEvidence::new("fixture citation").expect("evidence");
+    kt_assert_eq!(up.sysmmu_attached(&domain, Some(evidence)), Ok(()));
     kt_assert_eq!(up.authorize_dma(), Ok(()));
 
     // Teardown: core clock off last; HCI refused afterwards.

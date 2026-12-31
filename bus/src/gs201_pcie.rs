@@ -90,9 +90,10 @@
 //! pool ([`RestrictedPool`]) that does not overlap any controller
 //! window or the outbound MMIO window. There is no identity-DMA
 //! path in this API: a restricted pool without SysMMU translation
-//! is hygiene, not isolation, and is refused as such. Until the
-//! SysMMU backend slice (#5680) lands a seam, DMA authorisation
-//! always refuses — that is the intended state, not a stub.
+//! is hygiene, not isolation, and is refused as such. Until a domain
+//! attaches through the #5735 seam ([`SysMmuDomainSeam`]) with
+//! cited hardware ops, DMA authorisation refuses — that is the
+//! intended state, not a stub.
 //!
 //! ## Link training
 //!
@@ -1001,6 +1002,39 @@ impl Seams for UnprovidedSeams {
     }
     fn msi(&self, _host: &Host) -> SeamVerdict {
         SeamVerdict::ProviderAbsent
+    }
+}
+
+/// SysMMU seam backed by a `narf_io::sysmmu` domain (#5735):
+/// `Ready` only when the domain is attached and translating for
+/// this host's channel-matched pcie-sysmmu unit under
+/// [`narf_io::sysmmu::DmaPolicy::Translated`]. A blocked, faulted,
+/// wrong-channel or absent domain is `ProviderAbsent`/`Refused`,
+/// never a pool-only or identity fallback. Compose with the other
+/// provider seams by delegating `Seams::sysmmu` here.
+#[derive(Debug)]
+pub struct SysMmuDomainSeam<'a> {
+    pub domain: Option<&'a narf_io::sysmmu::Domain>,
+}
+
+impl SysMmuDomainSeam<'_> {
+    pub fn verdict(&self, host: &Host, unit: &SysMmuUnit) -> SeamVerdict {
+        if unit.vid_num != host.channel {
+            return SeamVerdict::Refused;
+        }
+        match narf_io::sysmmu::authorize_consumer(
+            narf_io::sysmmu::Consumer::PcieWifi {
+                channel: host.channel,
+            },
+            narf_io::sysmmu::Tier::D2,
+            narf_io::sysmmu::DmaPolicy::Translated,
+            self.domain,
+            None,
+        ) {
+            Ok(_) => SeamVerdict::Ready,
+            Err(narf_io::sysmmu::Error::NotAttached) => SeamVerdict::ProviderAbsent,
+            Err(_) => SeamVerdict::Refused,
+        }
     }
 }
 
