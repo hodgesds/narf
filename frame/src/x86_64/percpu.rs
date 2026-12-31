@@ -213,7 +213,7 @@ pub unsafe fn init_ap(cpu_id: u32, kernel_stack_top: u64, irq_stack_top: u64) ->
     let own = NARF_X86_NMI_KERNEL_GS
         .get(cpu_id as usize)
         .map(|slot| slot.load(Ordering::Acquire))
-        .filter(|addr| *addr != 0 && addr.is_multiple_of(4096));
+        .filter(|addr| *addr != 0 && addr % 4096 == 0);
     let page = match own {
         Some(addr) => addr as *mut u8,
         // SAFETY: layout is non-zero; null is handled by the fallback.
