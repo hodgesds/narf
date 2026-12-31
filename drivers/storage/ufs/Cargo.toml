@@ -1,0 +1,37 @@
+# GS201 (Pixel 7 / panther) UFS glue over the generic UFSHCI codecs in
+# narf-drivers-storage-core, plus the rootfs partition policy (#5687,
+# Wave C of the panther programme #5676). Host/fixture slice: DT-bound
+# probe records the node and touches no MMIO; bring-up is a modelled
+# sequence over an ops seam, DMA is fail-closed until the SysMMU lane
+# (#5680) attaches, and writes are confined to a designated sacrificial
+# rootfs partition by the policy module. Built-in only for now (no .ko
+# datapath exists to publish); a module split follows the sdhci pattern
+# when silicon bring-up lands.
+[package]
+name         = "narf-drivers-storage-ufs"
+description  = "GS201 UFS PHY/clocks/PD glue model + rootfs partition policy (panther)."
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "narf_drivers_storage_ufs"
+path = "src/lib.rs"
+
+[dependencies]
+narf-drivers-storage-core = { path = "../core" }
+narf-bus                  = { path = "../../../bus" }
+narf-firmware-fdt         = { path = "../../../firmware/fdt" }
+narf-lib                  = { path = "../../../lib" }
+narf-kernel-test          = { path = "../../../verification/kernel-test" }
+
+[features]
+# Declared so the facade's kernel-test propagation resolves; the
+# fixture tests are always compiled (kernel_test_in! entries are inert
+# outside the test kernel), matching the storage-core idiom.
+kernel-test = []
+
+[lints]
+workspace = true

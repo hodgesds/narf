@@ -61,6 +61,10 @@ pub enum UartKind {
     /// firmware-programmed baud: the aux clock rate is not known
     /// before the clock framework, so no divisor is derived here.
     Bcm2835Aux,
+    /// No UART at all (Pixel 7/GS201, #5675): init/read/write
+    /// are no-ops and the framebuffer console hook is the only
+    /// physical output. `base` is ignored.
+    None,
 }
 
 /// PL011 baud divisors `(IBRD, FBRD)` for `baud` from a UARTCLK of

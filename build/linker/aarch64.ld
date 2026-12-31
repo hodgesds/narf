@@ -8,7 +8,13 @@
 
 ENTRY(_start)
 
-KERNEL_LOAD_BASE = 0x40080000;
+/* Board overrides arrive as --defsym from `cargo narf`
+ * (`kernel_rustflags`): panther (Pixel 7, #5675) links at
+ * 0x80080000 for DRAM at 0x80000000 and shifts KIMAGE_VOFFSET
+ * down by the same 0x40000000, so the image VA window is
+ * unchanged. Without the defsyms these are the generic values,
+ * bit-identical to before. */
+KERNEL_LOAD_BASE = DEFINED(NARF_KERNEL_LOAD_BASE) ? NARF_KERNEL_LOAD_BASE : 0x40080000;
 KERNEL_VIRT_BASE = 0xFFFFFF8000000000;
 
 /* Virtual offset of the kernel IMAGE, distinct from the linear map above.
@@ -35,7 +41,7 @@ KERNEL_VIRT_BASE = 0xFFFFFF8000000000;
  * Disjoint L2 ranges in one L1 slot, leaving ~824 MiB for the image to slide
  * into. 1 GiB aligned so a 2 MiB block mapping can place the image exactly:
  * VA and phys then share 2 MiB alignment. */
-KIMAGE_VOFFSET = 0xFFFFFF7F80000000;
+KIMAGE_VOFFSET = DEFINED(NARF_KIMAGE_VOFFSET) ? NARF_KIMAGE_VOFFSET : 0xFFFFFF7F80000000;
 
 /* Start of the region reserved for the module window — the mirror of
  * `memory::module_text::MODULE_VA_BASE`, which is the region base, not the
@@ -112,7 +118,7 @@ KASLR_SLIDE_FIXED = 0x00000000;
  * suite's 1 GiB. */
 /* Master switch for physical relocation. With it on and KASLR_PHYS_FIXED at 0,
  * `.Lfdt_pick` in boot.S chooses the target from the DTB at boot. */
-KASLR_PHYS_ENABLE = 1;
+KASLR_PHYS_ENABLE = DEFINED(NARF_KASLR_PHYS_ENABLE) ? NARF_KASLR_PHYS_ENABLE : 1;
 
 KASLR_PHYS_FIXED = 0;
 

@@ -475,10 +475,11 @@ _start:
     mov  x5, #0x60
     orr  x1, x1, x5, lsl #48    /* PXN (53) | UXN (54) — see below */
     str  x1, [x0, #0]
-    /* lo_L1[1] (PA 0x4000_0000, all of RAM the kernel can reach) is
-     * filled in further down, after the L2 demotion, so that only
-     * `.boot` — the one thing that executes at a TTBR0 identity address
-     * after the MMU comes up — stays executable. */
+    /* The RAM GiB's lo_L1 entry (PA 0x4000_0000 generic/Pi,
+     * 0x8000_0000 panther) is filled in further down, after the
+     * L2 demotion, so that only `.boot` — the one thing that
+     * executes at a TTBR0 identity address after the MMU comes
+     * up — stays executable. */
 
     /* hi_L0[511] -> hi_L1 */
     adrp x0, l0_hi
@@ -498,7 +499,8 @@ _start:
      * convention; aarch64 with this KERNEL_VIRT_BASE wants L1[1],
      * and 510 GiB past the L0 base overflows T1SZ entirely. */
     add  x0, x0, #4096      /* x0 = &hi_L1 */
-    /* hi_L1[1] is filled in further down, after the L2 demotion. */
+    /* The RAM GiB's hi_L1 entry is filled in further down,
+     * after the L2 demotion. */
 
     /* hi_L1[0] = 0x0000_0000 (Device, virt 0xFFFFFF80_00000000).
      *
@@ -548,12 +550,48 @@ _start:
     str  x2, [x0, #(3 * 8)]
 1:
 
+    /* ── A board whose RAM starts at 2 GiB (panther) ───────────────────
+     *
+     * The RAM GiB is derived from `__kernel_start` below, not
+     * assumed to be GiB 1: generic/Pi link at 0x4008_0000 (GiB
+     * 1), panther at 0x8008_0000 (GiB 2, DRAM 0x8000_0000..
+     * 0x2_8000_0000). GiB 0 stays Device (GS201 MMIO: GIC,
+     * UART, DWC3, DECON all live there), GiB 1 is left unmapped
+     * (no RAM or device the M1 path may touch is described
+     * there), and GiBs 3..9 — the rest of the 8 GiB DRAM — get
+     * plain Normal PXN|UXN 1 GiB blocks in both halves so the
+     * bootloader-patched DTB and simple-framebuffer are
+     * reachable wherever in DRAM ABL put them. The allocator
+     * still only donates the first RAM GiB
+     * (`KERNEL_DIRECT_MAP_PHYS_END`); these blocks are reach,
+     * not donation, and reserved-memory is subtracted before
+     * anything is handed out. */
+    ldr  x3, =__kernel_start
+    lsr  x3, x3, #30            /* RAM GiB index */
+    cmp  x3, #2
+    b.ne 1f
+    mov  x4, #3                 /* GiB index */
+2:  mov  x1, #0x401             /* valid block, Normal, AF */
+    orr  x1, x1, x4, lsl #30    /* | PA = GiB << 30 */
+    mov  x5, #0x60
+    orr  x1, x1, x5, lsl #48    /* PXN | UXN */
+    adrp x0, l1_lo
+    add  x0, x0, #:lo12:l1_lo
+    str  x1, [x0, x4, lsl #3]
+    adrp x0, l1_hi
+    add  x0, x0, #:lo12:l1_hi
+    str  x1, [x0, x4, lsl #3]
+    add  x4, x4, #1
+    cmp  x4, #10
+    b.ne 2b
+1:
+
     /* ── Demote both 1 GiB RAM blocks to 2 MiB, NX outside kernel text ──
      *
      * These two blocks used to be plain `0x401`: valid, Normal, AF, and
      * — because bits 53/54 were clear — **executable at EL1**. Between
      * them they alias every physical page the kernel can reach (the
-     * TTBR1 window at PA 0x4000_0000 is what `PhysAddr::kernel_ptr`
+     * TTBR1 window at the RAM base is what `PhysAddr::kernel_ptr`
      * resolves to, so it covers the whole heap, the buddy arena, and
      * every BPF prog pack) as simultaneously writable and executable.
      * An RX mapping of JIT text elsewhere in the address space is not a
@@ -583,13 +621,19 @@ _start:
     add  x1, x1, x21
     ldr  x2, =__boot_end
     add  x2, x2, x21
+    ldr  x3, =__kernel_start
+    and  x3, x3, #0xFFFFFFFFC0000000 /* RAM GiB base */
+    add  x3, x3, x21            /* identity map follows the copy */
     bl   build_ram_l2
     adrp x3, l1_lo
     add  x3, x3, #:lo12:l1_lo
     adrp x0, l2_lo_1
     add  x0, x0, #:lo12:l2_lo_1
     orr  x0, x0, #0x3           /* valid + table descriptor */
-    str  x0, [x3, #(1 * 8)]
+    ldr  x4, =__kernel_start
+    add  x4, x4, x21
+    lsr  x4, x4, #30
+    str  x0, [x3, x4, lsl #3]
 
     /* The linear map gets NO executable range. The image executes from its own
      * window (built below), so passing the kernel-text extent here would leave
@@ -600,13 +644,19 @@ _start:
     add  x0, x0, #:lo12:l2_hi_1
     mov  x1, #0
     mov  x2, #0
+    ldr  x3, =__kernel_start
+    and  x3, x3, #0xFFFFFFFFC0000000 /* RAM GiB base */
+    add  x3, x3, x21
     bl   build_ram_l2
     adrp x3, l1_hi
     add  x3, x3, #:lo12:l1_hi
     adrp x0, l2_hi_1
     add  x0, x0, #:lo12:l2_hi_1
     orr  x0, x0, #0x3
-    str  x0, [x3, #(1 * 8)]
+    ldr  x4, =__kernel_start
+    add  x4, x4, x21
+    lsr  x4, x4, #30
+    str  x0, [x3, x4, lsl #3]
 
     /* ── The kernel image's own window ──────────────────────────────────
      *
@@ -616,7 +666,7 @@ _start:
      * alignment and a block mapping places the image exactly.
      *
      * hi_L0[510] -> l1_img -> l2_img, and l2_img[ (slide>>21) + i ] maps
-     * phys 0x4000_0000 + i*2MiB. The module window lives at l2_img[448..] and
+     * phys RAM_BASE + i*2MiB. The module window lives at l2_img[448..] and
      * is populated later by `module_text`; the linker ASSERTs that the image
      * plus the widest slide cannot reach it.
      */
@@ -779,13 +829,14 @@ _start_rust_entry:
     b 1b
 .size _start, . - _start
 
-/* Fill a 512-entry L2 table covering PA 0x4000_0000..0x8000_0000 with
+/* Fill a 512-entry L2 table covering one RAM GiB with
  * 2 MiB block descriptors, PXN|UXN except where the block overlaps
  * [x1, x2).
  *
  *   x0 = &l2 table
  *   x1 = exec_start (physical, inclusive)
  *   x2 = exec_end   (physical, exclusive)
+ *   x3 = RAM GiB base (build_ram_l2 only)
  *
  * Clobbers x3-x9, and x11 in `build_image_l2`. Runs pre-MMU at a low PA, so it
  * must stay in `.boot`.
@@ -1271,7 +1322,8 @@ _start_rust_entry:
  * x3 = slide, x4 = image end (phys), x10 = physical relocation delta.
  *
  * Entry index is `(slide >> 21) + i` and the output PA is
- * `0x4000_0000 + i*2MiB + delta`, for i covering 0x4000_0000 .. page_up_2M(x4).
+ * `RAM_BASE + i*2MiB + delta`, for i covering RAM_BASE .. page_up_2M(x4),
+ * where RAM_BASE is the GiB `__kernel_start` links in.
  *
  * The loop counter, the bound and the exec range all stay in LINK-TIME space
  * and only the descriptor's output address gets the delta. Keeping the delta
@@ -1281,7 +1333,7 @@ _start_rust_entry:
  * 49 leaves to 176 and overran the PD the slide has to fit inside.
  *
  * The
- * image starts at `KERNEL_LOAD_BASE` (0x4008_0000), part-way into the first
+ * image starts at `KERNEL_LOAD_BASE` (RAM_BASE + 0x80000), part-way into the first
  * block, so that block is mapped too — it also holds `.boot`, which is
  * harmless here: this window is never used to execute `.boot`, and the block
  * is PXN|UXN unless it overlaps kernel text.
@@ -1289,7 +1341,7 @@ _start_rust_entry:
 build_image_l2:
     lsr  x3, x3, #21            /* slide in 2 MiB units -> index offset */
     mov  x5, #0                 /* i */
-    movz x6, #0x4000, lsl #16   /* pa = 0x4000_0000 */
+    and  x6, x1, #0xFFFFFFFFC0000000 /* pa = RAM GiB base */
 1:
     mov  x7, #0x401             /* valid block | AttrIndx=0 (Normal) | AF */
     add  x8, x6, #0x200000      /* pa_end */
@@ -1314,8 +1366,8 @@ build_image_l2:
     ret
 
 build_ram_l2:
+    mov  x4, x3                 /* pa = RAM GiB base (x3) */
     mov  x3, #0                 /* i */
-    movz x4, #0x4000, lsl #16   /* pa = 0x4000_0000 */
 2:
     mov  x5, #0x401             /* valid block | AttrIndx=0 (Normal) | AF */
     add  x6, x4, #0x200000      /* pa_end */

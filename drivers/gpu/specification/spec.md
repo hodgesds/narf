@@ -306,13 +306,26 @@ fixed-mode KMS card when no native display driver registered one.
   - The CRTC starts enabled in that mode, as fbdev emulation leaves
     simpledrm's.
 - Dumb buffers, ADDFB/ADDFB2, SETCRTC, PAGE_FLIP (with flip-complete
-  events) and DIRTYFB present by CPU copy into the boot framebuffer, under
-  the scanout lease above. DIRTYFB copies only the rows its clip rectangles
-  cover. The first copy takes the framebuffer from the console. The
-  device's last close gives it back.
-  - LINUX-GAP: simpledrm is `DRIVER_ATOMIC`. This card takes legacy KMS
-    only, as the bochs card does, and `DRM_CLIENT_CAP_ATOMIC` is
-    `EOPNOTSUPP`.
+  events), DIRTYFB and atomic commits present by CPU copy into the boot
+  framebuffer, under the scanout lease above. The first copy takes the
+  framebuffer from the console. The device's last close gives it back.
+  - The card is `DRIVER_ATOMIC` as Linux's simpledrm is (#5683):
+    `DRM_CLIENT_CAP_ATOMIC` is accepted, and the primary plane carries
+    `FB_DAMAGE_CLIPS` (`drm_plane_enable_fb_damage_clips`). A
+    full-screen unscaled commit copies only the merged damage
+    rectangle (`drm_atomic_helper_damage_merged` → `drm_fb_blit`); an
+    empty damage copies nothing; a positioned/scaled plane or a commit
+    without clips presents whole. DIRTYFB likewise copies the clip
+    rectangles' bounding box, in both axes.
+  - Flush model: the copy lands through the scanout's
+    write-combining mapping, then the scanout owner's flush hook runs
+    (virtio-gpu TRANSFER+FLUSH, native frontbuffer tracking). A plain
+    DT simple-framebuffer has no hook and needs none the kernel knows
+    of — the bootloader left the controller scanning the buffer out.
+    No display-controller trigger register is written; community
+    claims about one on GS201/DECON are unverified, and DECON KMS
+    owns it when it replaces this card with the same uAPI shape
+    (one CRTC/encoder/connector, XRGB8888 primary, fixed mode).
   - A console adopted onto another scanout (an AMD external DP stream)
     no longer matches the boot framebuffer, so the card's copies are
     dropped.
@@ -443,9 +456,11 @@ publishes no KMS state, so such a card answered every KMS ioctl with
 - Every other family registers its card as before.
 
 The `drivers/gpu/simpledrm` kernel tests cover the publication rule, the
-amdgpu rule, the fixed mode, the parent lookup, the platform sysfs topology,
-and, on x86_64 over the live scanout, the KMS ioctls, presentation, master
-arbitration and takeover.
+amdgpu rule, the fixed mode (including the 1080x2400 portrait panel
+shape and malformed-geometry refusals), the parent lookup, the platform
+sysfs topology, and, on x86_64 over the live scanout, the KMS ioctls,
+presentation, master arbitration and takeover. The DIRTYFB rectangle
+and FB_DAMAGE_CLIPS merge are covered in `drivers/gpu/drm/fb_legacy`.
 
 ### DRM connector sysfs, probe state and hotplug uevents
 

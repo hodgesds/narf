@@ -470,7 +470,12 @@ path, `narf_power` dumps `Shutdown` after the devices are shut down, and
 - Real hardware: the UART `chosen.stdout-path` names via
   devicetree — PL011, or the BCM2835 mini-UART on a Raspberry Pi
   routing its console there; PL011 fallback when it names
-  nothing usable.
+  nothing usable and no devicetree (or an EFI handoff) is
+  present. A devicetree describing no usable UART selects
+  `UartKind::None` (no-op backend; Pixel 7/GS201, #5675) rather
+  than poking QEMU's PL011 address on hardware where that is a
+  different device; the framebuffer console hook is then the
+  only physical output.
 
 ## 6. Dependencies
 

@@ -26,6 +26,7 @@ fn smoke_brcmf_chip_profile_linux_rambase_and_firmware_rows() -> TestResult {
         (BRCM_CC_4359, 9, Some(0x160000)),
         (0x4345, 6, Some(0x198000)),
         (BRCM_CC_4387, 7, Some(0x740000)),
+        (BRCM_CC_4389, 0, Some(0x200000)),
         (43439, 0, None),
     ] {
         if tcm_rambase(chip, rev) != base {
@@ -42,6 +43,7 @@ fn smoke_brcmf_chip_profile_linux_rambase_and_firmware_rows() -> TestResult {
         (BRCM_CC_43664, 3, None),
         (BRCM_CC_4355, 13, Some("brcmfmac54591-pcie")),
         (BRCM_CC_4355, 12, Some("brcmfmac4355c1-pcie")),
+        (BRCM_CC_4389, 0, Some("brcmfmac4389c1-pcie")),
         (BRCM_CC_4354, 1, None),
         (BRCM_CC_4356, 32, None),
     ] {
@@ -49,7 +51,10 @@ fn smoke_brcmf_chip_profile_linux_rambase_and_firmware_rows() -> TestResult {
             return TestResult::Fail("firmware row differs from brcmf_fw_alloc_request");
         }
     }
-    if !firmware(BRCM_CC_4356, 2).unwrap().clm || firmware(BRCM_CC_4366, 4).unwrap().clm {
+    if !firmware(BRCM_CC_4356, 2).unwrap().clm
+        || firmware(BRCM_CC_4366, 4).unwrap().clm
+        || !firmware(BRCM_CC_4389, 0).unwrap().clm
+    {
         return TestResult::Fail("BRCMF_FW_CLM_DEF marking differs");
     }
     TestResult::Pass

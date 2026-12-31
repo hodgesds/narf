@@ -668,3 +668,12 @@ address is already a device address and must not be translated again through
 a physical `dma-ranges` window. Missing DMA metadata permits PIO; it never
 permits unscoped DMA. RTSX command buffers and Fusion-MPT's 1078 masked
 allocation also use their probed requester contexts.
+
+GS201 UFS (`ufs`, panther #5687) is the requester-scoped extreme:
+DMA is fail-closed until the Samsung SysMMU lane (#5680) attaches a
+domain — the bootloader-left-open S2MPU state authorizes no DMA in
+either direction — and write-class DMA additionally requires the
+partition policy's authorization (never-write list, `userdata`
+read-only guard, single designated sacrificial rootfs, raw-LBA
+confinement). Inline crypto is carried as opaque CCI grants issued
+only after SysMMU attach; the driver holds no key material.

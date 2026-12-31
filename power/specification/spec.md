@@ -3550,6 +3550,17 @@ driver also publishes Linux sbs-manager's mains supply as
 register 0x3c turbo bit (7) is set. Each read is live; a failed read returns
 an I/O error and is omitted from `uevent`, never reported as off-line.
 
+`max77759` is the panther MAX77759 gauge/charger/Type-C model (#5686):
+read-only fuel-gauge, charger-status and TCPCI role readout over a bus
+seam (TOP `0x66`, charger `0x69`, gauge `0x36`, TCPC `0x25`), with
+charger control present only behind `ChargeGate` — evidence legs
+(silicon validation, trusted battery model) default off, and a charge
+plan additionally requires a trusted gauge, SOC below the 80% desk
+limit, battery temperature inside the guard band, valid input and a
+healthy battery detail. Stopping the charger is never gated. No
+battery model is loaded and no shunt value is guessed; both are named
+remainders until silicon/board data lands.
+
 ## 4. Invariants & safety properties
 
 - Suspend never returns without either `WokeUp` or `Aborted`;

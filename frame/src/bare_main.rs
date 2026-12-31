@@ -836,6 +836,91 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
     );
 }
 
+/// Banner + bootloader handoff dump for a framebuffer-only
+/// board (Pixel 7/panther, #5675): with no UART, the first
+/// thing the screen must answer is what ABL actually handed
+/// over — `/memory`, `/reserved-memory`, `/chosen` bootargs,
+/// and the simple-framebuffer node — because every one of
+/// those is a runtime patch the stock DTB does not contain.
+/// Called right after the early FB console installs, so the
+/// dump paints through the console hook (and reaches serial
+/// too where one exists). Panics after this point take the
+/// same hook via the panic sink.
+#[cfg(target_arch = "aarch64")]
+fn dump_boot_handoff(info: &narf_boot::info::BootInfo) {
+    let _ = writeln!(console::Writer, "NARF panther M1: framebuffer console up");
+    let Some(dtb_phys) = info.dtb_phys else {
+        let _ = writeln!(console::Writer, "  handoff: no DTB");
+        return;
+    };
+    let _ = writeln!(console::Writer, "  handoff: DTB at {:#x}", dtb_phys.raw());
+    // SAFETY: the DTB is in DRAM the TTBR1 linear map covers
+    // (boot.S maps the RAM GiB and, on panther, the rest of
+    // DRAM); discover caps the size and checks the magic.
+    let blob = unsafe {
+        narf_firmware_fdt::discover(dtb_phys.kernel_ptr::<u8>() as usize, 4 * 1024 * 1024)
+    };
+    let Some(blob) = blob else {
+        let _ = writeln!(console::Writer, "  handoff: DTB does not parse");
+        return;
+    };
+    let mut ranges = [narf_firmware_fdt::Reservation::default(); 16];
+    let n = narf_firmware_fdt::copy_memory_ranges(blob, &mut ranges);
+    for r in &ranges[..n] {
+        let _ = writeln!(console::Writer, "  /memory {:#x} + {:#x}", r.addr, r.size);
+    }
+    if n == 0 {
+        let _ = writeln!(console::Writer, "  /memory: absent");
+    }
+    let mut reserved = [narf_firmware_fdt::ReservedRegion::default(); 64];
+    let n = narf_firmware_fdt::copy_reserved_memory_ranges(blob, &mut reserved);
+    for r in &reserved[..n] {
+        let _ = writeln!(
+            console::Writer,
+            "  /reserved-memory {:#x} + {:#x}{}",
+            r.addr,
+            r.size,
+            if r.no_map { " no-map" } else { "" }
+        );
+    }
+    match narf_firmware_fdt::chosen_bootargs(blob) {
+        Some(args) => {
+            let args = args.as_str();
+            let shown = args.get(..args.len().min(240)).unwrap_or(args);
+            let _ = writeln!(console::Writer, "  /chosen bootargs: {shown}");
+        }
+        None => {
+            let _ = writeln!(console::Writer, "  /chosen bootargs: absent");
+        }
+    }
+    match narf_firmware_fdt::simplefb::simple_framebuffer_node(blob) {
+        Some(node) => {
+            let _ = writeln!(
+                console::Writer,
+                "  simple-framebuffer {:#x} + {:#x} {}x{} stride {} format {:?}",
+                node.base,
+                node.size,
+                node.width,
+                node.height,
+                node.stride,
+                node.format
+            );
+        }
+        None => {
+            let _ = writeln!(console::Writer, "  simple-framebuffer: absent");
+        }
+    }
+    for region in info.memory_map {
+        let _ = writeln!(
+            console::Writer,
+            "  usable {:#x} + {:#x} {:?}",
+            region.start.raw(),
+            region.len,
+            region.kind
+        );
+    }
+}
+
 /// The git commit this kernel was built from, NUL-padded, for the boot
 /// header. `cargo narf` writes it into the linked image
 /// (`build/cargo-narf/src/dev/build_commit.rs`); a plain `cargo build`
@@ -1277,6 +1362,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         let uart_kind = match console_kind {
             narf_firmware_fdt::console::ConsoleKind::Pl011 => UartKind::Pl011,
             narf_firmware_fdt::console::ConsoleKind::Bcm2835Aux => UartKind::Bcm2835Aux,
+            narf_firmware_fdt::console::ConsoleKind::None => UartKind::None,
         };
         console::early_init_with_clock(console_base, uart_kind, console_clock_hz);
 
@@ -3903,6 +3989,18 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // arm makes after `init_mmu`.
                         narf_memory::release_early_ceiling();
 
+                        // Framebuffer-only board (panther, #5675):
+                        // install the early FB console as soon as
+                        // ioremap can map the scanout, then dump
+                        // the bootloader handoff to it. The
+                        // generic scanout was registered from
+                        // BootInfo earlier; Stage::Device's
+                        // simplefb consumer then sees it taken.
+                        if let Some(fb_info) = info.framebuffer {
+                            try_install_early_fb_console(fb_info);
+                            dump_boot_handoff(&info);
+                        }
+
                         let s = narf_memory::frame_stats();
                         let _ = writeln!(
                             console::Writer,
@@ -4649,6 +4747,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 narf_init::InitResult::Ok
             });
 
+            // Google GS201 PCIe host (Pixel 7 panther, #5689):
+            // register the DT match so the Stage::Device DT walk
+            // parses and records each `samsung,exynos-pcie-rc`
+            // node. The probe deliberately stops at NotDriven —
+            // clock/PD/PHY/SysMMU seams and register semantics
+            // are unproven, so link and DMA stay fail-closed and
+            // no MMIO is touched. On non-GS201 trees this is a
+            // no-op.
+            narf_init::register(narf_init::Stage::Device, "gs201-pcie", || {
+                narf_bus::gs201_pcie::register_dt_driver();
+                narf_init::InitResult::Ok
+            });
+
             // PCIe port services (#3828): register the `pcieport`
             // class match (AER + native hot-plug wiring for
             // root/downstream ports) and install the hot-plug
@@ -4695,18 +4806,21 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
             });
 
-            // Pi firmware framebuffer (Stage::Device, after the DT
-            // probe walk bound the mailbox): allocate over the
-            // VideoCore property interface and register as the
-            // generic scanout, so the fb console here and
-            // simpledrm at Stage::Late consume it exactly as a
-            // bootloader simplefb. No VC4/HVS driver exists yet;
-            // this is the firmware-display path Linux's
-            // bcm2708_fb uses. NotPresent wherever no mailbox
-            // bound (x86_64, QEMU virt) or a bootloader FB is
-            // already registered.
+            // Firmware framebuffer (Stage::Device, after the DT
+            // probe walk bound the mailbox): a bootloader-patched
+            // `simple-framebuffer` DT node (#3681, #5683) on any
+            // aarch64 board, or on the Pi an allocation over the
+            // VideoCore property interface, registered as the
+            // generic scanout so the fb console here and
+            // simpledrm at Stage::Late consume it. No VC4/HVS or
+            // DECON driver exists yet; this is the firmware-display
+            // path Linux's bcm2708_fb / simpledrm use. NotPresent
+            // wherever neither source exists (QEMU virt) or a
+            // bootloader FB is already registered. The early
+            // console is M1's (#5675); this is the Stage::Device
+            // console + DRM card path.
             #[cfg(target_arch = "aarch64")]
-            narf_init::register(narf_init::Stage::Device, "pi-firmware-fb", || {
+            narf_init::register(narf_init::Stage::Device, "firmware-fb", || {
                 use narf_graphics::{FbConsole, Pixel32};
                 if narf_fb::generic_phys().is_some() {
                     return narf_init::InitResult::Ok;
@@ -4732,49 +4846,56 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         Err(error) => {
                             let _ = writeln!(
                                 console::Writer,
-                                "  pi-firmware-fb: allocation failed: {error:?}"
+                                "  firmware-fb: mailbox allocation failed: {error:?}"
                             );
-                            Err(narf_init::InitResult::Error("pi firmware fb"))
+                            Err(narf_init::InitResult::Error("firmware fb mailbox"))
                         }
                     }
                 };
                 // A firmware-described simple-framebuffer node
-                // (#3681) wins over allocating a second display
-                // over the mailbox: firmware already owns that
-                // scanout. Only presentable formats with valid
-                // geometry register; anything else is named and
-                // the mailbox path decides.
-                let dt_fb = narf_bus::boot_dtb().and_then(|phys| {
+                // wins over allocating a second display over the
+                // mailbox: firmware already owns that scanout.
+                // Selection fails closed (#5683): an enabled node
+                // that is incomplete, unpresentable, or malformed
+                // registers nothing and does NOT fall back to the
+                // mailbox, which would fight the display firmware
+                // left scanning out. Only an absent node lets the
+                // mailbox path decide. The node's window was kept
+                // out of the allocator at boot
+                // (`simple_framebuffer_reservation`).
+                use narf_firmware_fdt::simplefb::SimpleFbSelection;
+                let dt_fb = narf_bus::boot_dtb().map_or(SimpleFbSelection::Absent, |phys| {
                     // SAFETY: boot DTB reserved in direct-mapped
                     // RAM; `discover` bounds by totalsize.
                     let blob = unsafe {
                         narf_firmware_fdt::discover(phys.raw() as usize, 4 * 1024 * 1024)
-                    }?;
-                    narf_firmware_fdt::simplefb::simple_framebuffer_node(blob)
+                    };
+                    blob.map_or(SimpleFbSelection::Absent, |blob| {
+                        narf_firmware_fdt::simplefb::simple_framebuffer(blob)
+                    })
                 });
                 let (fb_phys, fb_width, fb_height, fb_pitch, fb_bpp, fb_size, fb_source) =
                     match dt_fb {
-                        Some(node) if node.format.presentable() && node.geometry_valid() => (
+                        SimpleFbSelection::Valid(node) => (
                             node.base,
                             node.width,
                             node.height,
                             node.stride,
                             node.format.bpp(),
-                            node.size,
+                            // Map the scanout, not the whole stated
+                            // reg window: the window may carry a
+                            // carve-out far past stride * height.
+                            u64::from(node.stride) * u64::from(node.height),
                             "simple-framebuffer DT node",
                         ),
-                        Some(node) => {
+                        SimpleFbSelection::Refused { node, reason } => {
                             let _ = writeln!(
                                 console::Writer,
-                                "  pi-firmware-fb: simplefb {:?} {}x{} stride {} size {:#x} not presentable; mailbox decides",
-                                node.format, node.width, node.height, node.stride, node.size
+                                "  firmware-fb: simple-framebuffer refused ({reason:?} {node:?}); no console, no simpledrm card"
                             );
-                            match mailbox_fb() {
-                                Ok(fb) => fb,
-                                Err(result) => return result,
-                            }
+                            return narf_init::InitResult::NotPresent;
                         }
-                        None => match mailbox_fb() {
+                        SimpleFbSelection::Absent => match mailbox_fb() {
                             Ok(fb) => fb,
                             Err(result) => return result,
                         },
@@ -4796,10 +4917,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     Err(_) => {
                         let _ = writeln!(
                             console::Writer,
-                            "  pi-firmware-fb: could not map {:#x}",
+                            "  firmware-fb: could not map {:#x}",
                             fb_phys
                         );
-                        return narf_init::InitResult::Error("pi firmware fb map");
+                        return narf_init::InitResult::Error("firmware fb map");
                     }
                 };
                 narf_fb::register_generic(narf_graphics_driver::generic::GenericFb::new(
@@ -4811,7 +4932,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     // the scanout points at the WC mapping above.
                     let scanout = match narf_fb::select_active() {
                         Some(s) => s,
-                        None => return narf_init::InitResult::Error("pi firmware fb scanout"),
+                        None => return narf_init::InitResult::Error("firmware fb scanout"),
                     };
                     // SAFETY: as above; generic scanout over the
                     // mapped firmware allocation.
@@ -4822,7 +4943,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
                 let _ = writeln!(
                     console::Writer,
-                    "  pi-firmware-fb: {}x{} pitch {} at {:#x} ({})",
+                    "  firmware-fb: {}x{} pitch {} at {:#x} ({})",
                     fb_width,
                     fb_height,
                     fb_pitch,
@@ -8587,7 +8708,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
     // host port to guest :7777, so the host-side `cargo narf smoke net-smoke`
     // harness can connect and round-trip without driving the console.
     #[cfg(feature = "qemu-net")]
-    {
+    if !narf_boot::args().has_flag("no_qemu_net") {
         if !narf_verification::NARF_NETSERVE_SMOKE_ELF.is_empty() {
             spawn_one("netserve", narf_verification::NARF_NETSERVE_SMOKE_ELF);
         }
