@@ -98,6 +98,20 @@ impl CoherentPool {
     pub fn virt(&self) -> usize;
     pub fn pages(&self) -> usize;
     pub fn free_pages(&self) -> usize;
+    /// Whether `[phys, phys + len)` lies wholly inside the pool
+    /// (restricted-pool containment; empty ranges refuse).
+    pub fn contains(&self, phys: u64, len: u64) -> bool;
+}
+/// Labelled, time-boxed grant to DMA untranslated from one named
+/// restricted pool (#5680): for a master firmware gives no IOMMU
+/// unit to attach to. Bypass-risk hygiene, not isolation. Never
+/// derived from Devicetree alone and never driver-selectable:
+/// glue policy names the device, pool and sunset gate and logs
+/// the grant at boot. Empty sunset refuses construction.
+pub struct RestrictedPoolGrant { /* sunset: &'static str */ }
+impl RestrictedPoolGrant {
+    pub fn new(sunset: &'static str) -> Option<Self>;
+    pub fn sunset(&self) -> &'static str;
 }
 /// `struct device` DMA facts, built by `narf_bus::dma::configure`.
 pub struct DmaDevice { /* coherence + selected pool */ }
@@ -128,6 +142,14 @@ impl DmaDevice {
     pub fn with_node(self, node: usize) -> Self;
     pub fn node(&self) -> Option<usize>;
     pub fn pool(&self) -> Option<&TcbArc<CoherentPool>>;
+    /// Device under a `RestrictedPoolGrant`: non-coherent,
+    /// pool-only, untranslated. Allocation, `can_access_buffer`
+    /// and streaming maps refuse anything outside the pool in
+    /// every IOMMU mode (including PerDomain/Blocked, where an
+    /// ungranted domain-less device fails closed).
+    pub fn restricted_pool(pool: TcbArc<CoherentPool>,
+                           grant: RestrictedPoolGrant) -> Self;
+    pub fn restricted_pool_grant(&self) -> Option<RestrictedPoolGrant>;
     /// `*dev->dma_mask` / `dev->coherent_dma_mask`: all-ones from
     /// `coherent()` / `new()`; `with_pci_default_masks` sets both to
     /// `DMA_BIT_MASK(32)` (`pci_setup_device`).
