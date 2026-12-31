@@ -533,23 +533,36 @@ fn get_or_add(entry: SwapPte, ahead: usize) -> Result<(CachedPage, bool), SwapEr
     }
 }
 
-/// The page of `entry` was read, or could not be.
-fn finish_read(entry: SwapPte, phys: PhysAddr, ok: bool) {
-    let mut swap = SWAP.lock();
-    let slots = swap.area_mut(entry.swap_type).map(|area| &mut area.slots);
-    if let Some(word) = slots.and_then(|slots| slots.page_mut(entry.offset)) {
-        if page_in(*word) == Some(phys) {
-            *word &= !READING;
-            if !ok {
-                *word |= FAILED;
+/// The page of `entry` was read, or could not be. One that nobody waited
+/// for (`wanted` is false: it was only read beside the page that was
+/// needed) leaves the cache on a failed read instead of staying there
+/// marked failed: whoever asks for it later reads it anew, and a
+/// transient failure beside one page does not lose its neighbours.
+fn finish_read(entry: SwapPte, phys: PhysAddr, ok: bool, wanted: bool) {
+    let mut leaving = None;
+    {
+        let mut swap = SWAP.lock();
+        let slots = swap.area_mut(entry.swap_type).map(|area| &mut area.slots);
+        if let Some(word) = slots.and_then(|slots| slots.page_mut(entry.offset)) {
+            if page_in(*word) == Some(phys) {
+                *word &= !READING;
+                if !ok && wanted {
+                    *word |= FAILED;
+                } else if !ok {
+                    leaving = take_out(&mut swap, entry);
+                }
             }
         }
+    }
+    if let Some(phys) = leaving {
+        // The reference the cache had.
+        crate::frame::free_frame(PhysFrame::new(phys));
     }
 }
 
 /// Read pages in neighbouring slots of one area with one request (`swap_read_folio`,
 /// `swap_read_submit`).
-fn read_run(run: &[(SwapPte, PhysAddr)]) {
+fn read_run(run: &[(SwapPte, PhysAddr, bool)]) {
     let backend = {
         let mut swap = SWAP.lock();
         swap.area_mut(run[0].0.swap_type).map(|area| {
@@ -559,9 +572,9 @@ fn read_run(run: &[(SwapPte, PhysAddr)]) {
     };
     let slots: Vec<SwapSlot> = run
         .iter()
-        .map(|(entry, _)| SwapSlot(entry.offset))
+        .map(|(entry, _, _)| SwapSlot(entry.offset))
         .collect();
-    let pages: Vec<PhysAddr> = run.iter().map(|(_, phys)| *phys).collect();
+    let pages: Vec<PhysAddr> = run.iter().map(|(_, phys, _)| *phys).collect();
     let read = |range: Range<usize>| {
         count_event(VmEvent::Nrswpin, 1);
         let backend = backend.as_ref();
@@ -574,10 +587,10 @@ fn read_run(run: &[(SwapPte, PhysAddr)]) {
         crate::memcg::count_event_at(*phys, VmEvent::Pswpin, 1);
     }
     let whole = read(0..run.len());
-    for (at, (entry, phys)) in run.iter().enumerate() {
+    for (at, (entry, phys, wanted)) in run.iter().enumerate() {
         // One bad block is no reason to do without the pages beside it.
         let ok = whole || (run.len() > 1 && read(at..at + 1));
-        finish_read(*entry, *phys, ok);
+        finish_read(*entry, *phys, ok, *wanted);
     }
 }
 
@@ -648,12 +661,12 @@ pub(crate) fn read_in(
 ) -> Result<ReadIn, SwapError> {
     let mut pages = Vec::with_capacity(wanted.len());
     let mut others = Vec::with_capacity(beside.len());
-    let mut mine: Vec<(SwapPte, PhysAddr)> = Vec::with_capacity(wanted.len() + beside.len());
+    let mut mine: Vec<(SwapPte, PhysAddr, bool)> = Vec::with_capacity(wanted.len() + beside.len());
     for (index, entry) in wanted.iter().enumerate() {
         match get_or_add(*entry, index) {
             Ok((page, is_new)) => {
                 if is_new {
-                    mine.push((*entry, page.phys));
+                    mine.push((*entry, page.phys, true));
                 }
                 pages.push(page);
             }
@@ -669,7 +682,7 @@ pub(crate) fn read_in(
                     crate::active::mark_read_ahead(page.phys);
                     count_event(VmEvent::SwapRa, 1);
                 }
-                mine.push((*entry, page.phys));
+                mine.push((*entry, page.phys, false));
                 others.push(page);
             }
             // Somebody has it, or it needs none.
@@ -677,8 +690,8 @@ pub(crate) fn read_in(
             Err(_) => break,
         }
     }
-    mine.sort_unstable_by_key(|(entry, _)| (entry.swap_type, entry.offset));
-    for run in mine.chunk_by(|(a, _), (b, _)| {
+    mine.sort_unstable_by_key(|(entry, _, _)| (entry.swap_type, entry.offset));
+    for run in mine.chunk_by(|(a, _, _), (b, _, _)| {
         a.swap_type == b.swap_type && a.offset.checked_add(1) == Some(b.offset)
     }) {
         read_run(run);
@@ -909,7 +922,7 @@ impl Moving {
     /// ([`crate::frame::transfer_frame_memcg`]).
     pub(crate) fn done(self) {
         mark(self.to);
-        finish_read(self.entry, self.to, true);
+        finish_read(self.entry, self.to, true, true);
         crate::frame::free_frame(PhysFrame::new(self.from));
     }
 

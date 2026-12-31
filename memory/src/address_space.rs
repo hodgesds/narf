@@ -13740,8 +13740,11 @@ impl AddressSpace {
     /// The head and tail fragments preserve the original region's
     /// full perms field including those flags.
     ///
-    /// The mappings change one after the other, in address order, and the first
-    /// error ends the call with those before it changed (`do_mprotect_pkey`).
+    /// A refusal for want of a mapping or of the access a mapping may have
+    /// (`do_mprotect_pkey`'s checks) is judged over the whole range, in
+    /// address order, before anything changes: the first such error ends
+    /// the call with nothing changed. Later errors (limits, commit) end it
+    /// with those before them changed, as in Linux.
     ///
     /// Returns:
     /// - `Ok(())` on a successful change or zero-length no-op.
@@ -13912,6 +13915,37 @@ impl AddressSpace {
             })
         {
             self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::ProtectionVma);
+        }
+
+        // Judge the whole range first for the refusals that depend only
+        // on what is mapped and what it may become, in address order:
+        // a hole and a refusal are reported by whichever comes first,
+        // and neither leaves the mappings before it changed.
+        {
+            let mut at = lo;
+            while at < hi {
+                let huge_region = huge.iter().find(|region| {
+                    let rb = region.base.as_u64();
+                    rb <= at && at < rb.saturating_add(region.len)
+                });
+                let (old, end) = match huge_region {
+                    Some(region) => (
+                        region.perms,
+                        region.base.as_u64().saturating_add(region.len).min(hi),
+                    ),
+                    None => {
+                        let region = g.containing(at).ok_or(AddressSpaceError::Unmapped)?;
+                        (
+                            region.perms,
+                            region.base.as_u64().saturating_add(region.len).min(hi),
+                        )
+                    }
+                };
+                if !old.may(prot) || new_perms.needs_jit(old) {
+                    return Err(AddressSpaceError::AccessDenied);
+                }
+                at = end;
+            }
         }
 
         // "for_each_vma_range(vmi, vma, end)".
