@@ -46,16 +46,17 @@ impl Registers for Mmio {
 
 /// `devm_of_iomap`: the registers of the node at `path`, at least `least` bytes.
 pub(crate) fn map(blob: &[u8], path: &str, least: u64) -> Result<Arc<dyn Registers>, ProbeError> {
-    use narf_memory::ioremap::{ioremap, MmioAttrs};
     let (base, len) = fdt::translate::node_reg(blob, path, 0).ok_or(ProbeError::BadDevice)?;
     if len < least {
         return Err(ProbeError::BadDevice);
     }
     // SAFETY: the node says that these are the registers of the controller, which the
-    // match of its node gives to one driver.
-    let mapping =
-        unsafe { ioremap(base, len, MmioAttrs::Device) }.map_err(|_| ProbeError::BadDevice)?;
-    Ok(Arc::new(Mmio { va: mapping.va() }))
+    // match of its node gives to one driver. The claim reserves the window for
+    // good (`devm_of_iomap`): the controller never unbinds.
+    let region = unsafe { narf_bus::claim_mmio(base, len, path) }
+        .map_err(|_| ProbeError::BadDevice)?
+        .keep();
+    Ok(Arc::new(Mmio { va: region.virt }))
 }
 
 /// The property `name` of the node at `path`.

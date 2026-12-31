@@ -5219,6 +5219,7 @@ pub(crate) fn wake_notification_pending(cpu: usize) -> bool {
 
 /// Runs on the target's task stack, outside hard IRQ context. Claim before
 /// drain so concurrent wakes retain their notification for the exit loop.
+#[inline(never)]
 pub(crate) fn activate_pending_wakes(cpu: usize) -> usize {
     WAKE_PENDING[cpu].swap(false, Ordering::SeqCst);
     activate_wake_list(cpu)
@@ -7167,6 +7168,31 @@ pub fn clear_task_cpuset_mask(id: TaskId) -> bool {
 /// path reads the registry. With `spread` a queued slot goes where a new task
 /// would, also from a CPU that is allowed.
 fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u64, spread: bool) {
+    // Search out of line: the queue walk and the slot it lifts out are
+    // finished before `enqueue_on` runs, so their frame must not sit
+    // under it on the frame gate's worst path.
+    if let AffinitySlot::Moved(target, slot) =
+        take_affinity_slot(id, affinity, affinity_generation, spread)
+    {
+        enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
+    }
+}
+
+/// What [`take_affinity_slot`] found.
+enum AffinitySlot {
+    /// Lifted out of its queue, for this CPU.
+    Moved(usize, TaskSlot),
+    /// Updated in place, or running: nothing to enqueue.
+    Settled,
+}
+
+#[inline(never)]
+fn take_affinity_slot(
+    id: TaskId,
+    affinity: Affinity,
+    affinity_generation: u64,
+    spread: bool,
+) -> AffinitySlot {
     // If the task is queued, update and (when its old CPU is no longer
     // allowed) move it before it can dispatch again. At most one READY lock is
     // held at a time; enqueue_on acquires the destination only after removal.
@@ -7199,15 +7225,14 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
         });
         if let Some(moved) = found {
             let Some(moved) = moved else {
-                return;
+                return AffinitySlot::Settled;
             };
             let target = if spread {
                 target_cpu(&moved.spec)
             } else {
                 requeue_cpu_for_affinity(affinity, cpu)
             };
-            enqueue_on(target, moved, policy::TaskEnqueueReason::Migrated);
-            return;
+            return AffinitySlot::Moved(target, moved);
         }
 
         let parked = {
@@ -7222,7 +7247,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
             entry.slot.spec.affinity = affinity;
             entry.slot.affinity_generation = affinity_generation;
             if affinity.allowed.contains(cpu_id) {
-                return;
+                return AffinitySlot::Settled;
             }
             slots.remove(&id)
         };
@@ -7231,8 +7256,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
             // the CPU it is leaving; take the node along.
             unlink_parked_wake(cpu, &entry.slot.awake);
             let target = requeue_cpu_for_affinity(affinity, cpu);
-            enqueue_on(target, entry.slot, policy::TaskEnqueueReason::Migrated);
-            return;
+            return AffinitySlot::Moved(target, entry.slot);
         }
     }
 
@@ -7248,6 +7272,7 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
             user_policy::request_resched(cpu);
         }
     }
+    AffinitySlot::Settled
 }
 
 fn registered_affinity(id: TaskId) -> Option<Affinity> {
@@ -7807,7 +7832,9 @@ fn ensure_ready_capacity(cpu: usize, extra: usize) {
             if queue.len() + extra <= queue.capacity() || queue.len() > fresh.capacity() {
                 None
             } else {
-                fresh.extend(queue.drain(..));
+                while let Some(slot) = queue.pop_front() {
+                    fresh.push_back(slot);
+                }
                 Some(core::mem::replace(queue, fresh))
             }
         };
@@ -7839,7 +7866,9 @@ fn ensure_wake_capacity(cpu: usize, extra: usize) {
             if inbox.len() + extra <= inbox.capacity() || inbox.len() > fresh.capacity() {
                 None
             } else {
-                fresh.extend(inbox.drain(..));
+                while let Some(item) = inbox.pop_front() {
+                    fresh.push_back(item);
+                }
                 Some(core::mem::replace(&mut *inbox, fresh))
             }
         };
@@ -8244,11 +8273,13 @@ fn wake_list_pending(cpu: usize) -> bool {
 /// as in Linux). Drains front-to-back (arrival order → FIFO). `pop_front` retains
 /// the ring-buffer capacity, so a steady wake stream reuses it without
 /// allocating. Arrivals beyond this batch retain a notification for the next.
+#[inline(never)]
 fn drain_wake_list(cpu: usize) {
     activate_pending_wakes(cpu);
     reap_revoked_parked(cpu);
 }
 
+#[inline(never)]
 fn activate_wake_list(cpu: usize) -> usize {
     let mut activated = 0;
     // Bound this batch; new arrivals retain WAKE_PENDING for the next pass.
@@ -8332,6 +8363,7 @@ fn reap_revoked_parked(cpu: usize) {
     }
 }
 
+#[inline(never)]
 fn drain_parked_wakes(cpu: usize) -> usize {
     let mut activated = 0;
     let mut batch = take_parked_wake_batch(cpu);

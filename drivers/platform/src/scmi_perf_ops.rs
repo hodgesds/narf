@@ -20,6 +20,7 @@
 //! lets schedutil change the frequency at once.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_firmware::scmi::{ScmiError, Status};
@@ -331,11 +332,37 @@ impl FastWindow for Registers {
     }
 }
 
+/// Fast-channel windows already claimed, kept for good
+/// ([`narf_bus::MmioClaim::keep`]): a domain's channels may share one
+/// window, so the first of them reserves it and the rest reuse that
+/// reservation instead of losing a second claim as busy.
+static CLAIMED_WINDOWS: narf_lib::sync::IrqSafeSpinLock<Vec<narf_bus::MmioRegion>> =
+    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+
 /// `devm_ioremap`: the [`MapWindow`] of this machine.
 pub(super) fn map_registers(phys: u64, size: usize) -> Option<Arc<dyn FastWindow>> {
-    use narf_memory::ioremap::{ioremap, MmioAttrs};
-    // SAFETY: the firmware says that these are for the kernel to use with it, and
-    // nobody else in the kernel does.
-    let mapping = unsafe { ioremap(phys, size as u64, MmioAttrs::Device) }.ok()?;
-    Some(Arc::new(Registers { va: mapping.va() }))
+    let size = size as u64;
+    let claimed = {
+        let windows = CLAIMED_WINDOWS.lock();
+        windows.iter().find_map(|window| {
+            let offset = phys.checked_sub(window.phys.raw())?;
+            window.subregion(offset, size)
+        })
+    };
+    let region = match claimed {
+        Some(region) => region,
+        None => {
+            // SAFETY: the firmware says that these are for the kernel to use
+            // with it, and nobody else in the kernel does. The window may lie
+            // in memory the firmware kept back, so it is claimed as firmware
+            // memory; a range only partly overlapping a claimed window is
+            // refused as busy rather than shared unreserved.
+            let region = unsafe { narf_bus::claim_firmware(phys, size, "scmi fast channel") }
+                .ok()?
+                .keep();
+            CLAIMED_WINDOWS.lock().push(region);
+            region
+        }
+    };
+    Some(Arc::new(Registers { va: region.virt }))
 }

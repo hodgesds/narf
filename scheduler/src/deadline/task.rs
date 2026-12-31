@@ -434,6 +434,13 @@ impl Drop for DlTask {
         }
         self.replenish.cancel();
         self.inactive.cancel();
+        // The rest of the LEAVING chain, one at a time: each task's
+        // link is taken before it drops, so a long chain frees in a
+        // loop, not a call per task.
+        let mut next = self.next.lock().take();
+        while let Some(task) = next {
+            next = task.next.lock().take();
+        }
     }
 }
 
