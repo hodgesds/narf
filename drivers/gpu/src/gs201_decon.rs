@@ -69,13 +69,28 @@
 //!   because ABL left it on" is the stated assumption until
 //!   a silicon lane reads state back.
 //!
+//! Round 3 (#5684 child) adds the KMS-proper layer on top of
+//! that model: an atomic check/commit transaction (all-or-
+//! nothing, `TEST_ONLY`, `allow_modeset` gating, mirroring
+//! Linux `drm_atomic_state` semantics in
+//! `drivers/gpu/drm/drm_atomic.c`), DECON window/blending
+//! fixtures (source rect, alpha, DRM pixel-blend modes,
+//! z-order/occlusion, damage clips, caller-budgeted scanout
+//! bandwidth — pure model math, no register encodings), a
+//! page-flip pending/complete lifecycle for command mode,
+//! and the panel mode/brightness seam (refresh and
+//! brightness curve/maximum are evidence inputs, refused
+//! when unevidenced, never defaulted).
+//!
 //! ## Remainder (named, not hidden)
 //!
 //! DECON/DSIM register programming (window/plane config,
 //! DPHY PLL/timing, DSC, command-mode TE trigger timing),
 //! the S6E3FC3 vendor init/brightness-calibration sequences,
 //! refresh-rate and lane-count evidence, SysMMU binding
-//! (#5680), clock/PD readback, and all silicon validation.
+//! (#5680), clock/PD readback, wiring this model into the
+//! DRM ioctl/card registry so userspace atomic commits reach
+//! it, and all silicon validation.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -105,7 +120,12 @@ pub struct DtWindow {
 
 impl DtWindow {
     pub const fn contains(&self, addr: u64) -> bool {
-        addr >= self.base && addr < self.base + self.size
+        // Checked end: a wrapping window contains nothing
+        // past the wrap instead of everything.
+        match self.base.checked_add(self.size) {
+            Some(end) => addr >= self.base && addr < end,
+            None => addr >= self.base,
+        }
     }
 }
 
@@ -699,10 +719,22 @@ impl Plane {
                 "scaled plane (scaler programming unknown)",
             ));
         }
-        if self.pitch < self.fb_width * self.format.bytes_per_pixel() {
+        let min_pitch = self
+            .fb_width
+            .checked_mul(self.format.bytes_per_pixel())
+            .ok_or(DeconError::InvalidPlane("pitch overflow"))?;
+        if self.pitch < min_pitch {
             return Err(DeconError::InvalidPlane("pitch too small"));
         }
-        if self.dst_x + self.dst_w > mode.width || self.dst_y + self.dst_h > mode.height {
+        let dst_right = self
+            .dst_x
+            .checked_add(self.dst_w)
+            .ok_or(DeconError::InvalidPlane("plane rect overflow"))?;
+        let dst_bottom = self
+            .dst_y
+            .checked_add(self.dst_h)
+            .ok_or(DeconError::InvalidPlane("plane rect overflow"))?;
+        if dst_right > mode.width || dst_bottom > mode.height {
             return Err(DeconError::InvalidPlane("plane outside CRTC mode"));
         }
         Ok(())
@@ -749,21 +781,28 @@ pub struct DeconKms {
     state: KmsState,
     mode: Option<PanelMode>,
     planes: Vec<Option<Plane>>,
+    windows: Vec<Option<WindowConfig>>,
     panel: Panel,
     power_requested: bool,
+    frame_seq: u64,
+    flip_pending: bool,
 }
 
 impl DeconKms {
     pub fn probe(probe: Probe) -> Result<Self, DeconError> {
         probe.validate()?;
         let planes = vec![None; probe.max_win as usize];
+        let windows = vec![None; probe.max_win as usize];
         Ok(Self {
             probe,
             state: KmsState::Disabled,
             mode: None,
             planes,
+            windows,
             panel: Panel::default(),
             power_requested: false,
+            frame_seq: 0,
+            flip_pending: false,
         })
     }
 
@@ -870,6 +909,10 @@ impl DeconKms {
         for plane in &mut self.planes {
             *plane = None;
         }
+        for window in &mut self.windows {
+            *window = None;
+        }
+        self.flip_pending = false;
         self.mode = None;
         self.state = KmsState::Disabled;
         Ok(())
@@ -898,6 +941,7 @@ impl DeconKms {
             }
         }
         self.planes[index as usize] = plane;
+        self.windows[index as usize] = plane.map(WindowConfig::opaque);
         Ok(())
     }
 
@@ -959,5 +1003,581 @@ impl DeconKms {
         Err(DeconError::UnknownSequence(
             "DSIM lane count / DPHY programming (not in DT evidence)",
         ))
+    }
+}
+
+// ── Round 3: windows/blending, atomic KMS, panel seam ─────
+
+/// DRM pixel blend mode (`pixel blend mode` plane property,
+/// Linux `drm_plane_create_blend_mode_property`). Semantics
+/// are the DRM standard; DECON blend register encodings are
+/// `[unknown]` and no encoding is claimed here.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BlendMode {
+    /// Source replaces destination (alpha ignored).
+    None,
+    /// Premultiplied alpha: `out = src + dst*(1-src_a)`.
+    Premultiplied,
+    /// Coverage: `out = src*src_a + dst*(1-src_a)`.
+    Coverage,
+}
+
+/// A damage rectangle in CRTC coordinates
+/// (`FB_DAMAGE_CLIPS` shape). `None` on a window means the
+/// whole destination is damaged, as in Linux.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// One DECON window assignment with blending state: the
+/// round-2 [`Plane`] plus source rect, plane alpha
+/// (DRM `alpha`, 0..=0xffff), blend mode and damage.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct WindowConfig {
+    pub plane: Plane,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    /// DRM plane alpha, 0 (transparent) ..= 0xffff (opaque).
+    pub alpha: u16,
+    pub blend: BlendMode,
+    pub damage: Option<DamageRect>,
+}
+
+impl WindowConfig {
+    /// Full-source opaque window: what the legacy
+    /// `set_plane` path installs.
+    pub fn opaque(plane: Plane) -> Self {
+        Self {
+            src_x: 0,
+            src_y: 0,
+            src_w: plane.fb_width,
+            src_h: plane.fb_height,
+            plane,
+            alpha: 0xffff,
+            blend: BlendMode::None,
+            damage: None,
+        }
+    }
+
+    pub fn validate(&self, mode: &PanelMode, max_win: u32) -> Result<(), DeconError> {
+        self.plane.validate(mode)?;
+        if self.plane.zpos >= max_win {
+            return Err(DeconError::InvalidPlane("zpos >= max_win"));
+        }
+        if self.src_w == 0 || self.src_h == 0 {
+            return Err(DeconError::InvalidPlane("zero-size source rect"));
+        }
+        // No scaler evidence (as for dst==fb): source size
+        // must equal destination size.
+        if self.src_w != self.plane.dst_w || self.src_h != self.plane.dst_h {
+            return Err(DeconError::InvalidPlane(
+                "scaled window (scaler programming unknown)",
+            ));
+        }
+        let src_right = self
+            .src_x
+            .checked_add(self.src_w)
+            .ok_or(DeconError::InvalidPlane("source rect overflow"))?;
+        let src_bottom = self
+            .src_y
+            .checked_add(self.src_h)
+            .ok_or(DeconError::InvalidPlane("source rect overflow"))?;
+        if src_right > self.plane.fb_width || src_bottom > self.plane.fb_height {
+            return Err(DeconError::InvalidPlane("source rect outside fb"));
+        }
+        // Alpha blending needs an alpha channel to blend
+        // with; Xrgb8888 carries none, so a blended or
+        // translucent Xrgb window is refused rather than
+        // silently treated as opaque.
+        if self.plane.format == PlaneFormat::Xrgb8888
+            && (self.blend != BlendMode::None || self.alpha != 0xffff)
+        {
+            return Err(DeconError::InvalidPlane(
+                "alpha/blend on Xrgb8888 (no alpha channel)",
+            ));
+        }
+        if let Some(d) = self.damage {
+            if d.w == 0 || d.h == 0 {
+                return Err(DeconError::InvalidPlane("zero-size damage rect"));
+            }
+            let right =
+                d.x.checked_add(d.w)
+                    .ok_or(DeconError::InvalidPlane("damage rect overflow"))?;
+            let bottom =
+                d.y.checked_add(d.h)
+                    .ok_or(DeconError::InvalidPlane("damage rect overflow"))?;
+            if d.x < self.plane.dst_x
+                || d.y < self.plane.dst_y
+                || right > self.plane.dst_x + self.plane.dst_w
+                || bottom > self.plane.dst_y + self.plane.dst_h
+            {
+                return Err(DeconError::InvalidPlane("damage outside window dst"));
+            }
+        }
+        Ok(())
+    }
+
+    /// True when this window fully hides everything under
+    /// it inside its destination rect.
+    pub fn is_opaque_cover(&self) -> bool {
+        self.alpha == 0xffff
+            && (self.blend == BlendMode::None || self.plane.format == PlaneFormat::Xrgb8888)
+    }
+
+    /// Scanout bytes read per frame for the source rect.
+    pub fn bytes_per_frame(&self) -> u64 {
+        u64::from(self.src_w)
+            * u64::from(self.src_h)
+            * u64::from(self.plane.format.bytes_per_pixel())
+    }
+}
+
+/// Blend one ARGB8888 pixel over another under a blend mode
+/// and plane alpha. Pure fixture math pinning the DRM
+/// semantics; rounding is truncating, stated so fixtures
+/// are exact. `BlendMode::None` returns `src` with alpha
+/// forced opaque, as scanout of an opaque window does.
+pub fn blend_pixel(dst: u32, src: u32, alpha: u16, mode: BlendMode) -> u32 {
+    if mode == BlendMode::None {
+        return src | 0xff00_0000;
+    }
+    // Effective source alpha: pixel alpha scaled by plane
+    // alpha, 0..=255.
+    let sa = ((src >> 24) & 0xff) * u32::from(alpha) / 0xffff;
+    let inv = 255 - sa;
+    let chan = |shift: u32| -> u32 {
+        let s = (src >> shift) & 0xff;
+        let d = (dst >> shift) & 0xff;
+        let s_term = match mode {
+            BlendMode::Premultiplied => s * u32::from(alpha) / 0xffff,
+            BlendMode::Coverage => s * sa / 255,
+            BlendMode::None => s,
+        };
+        (s_term + d * inv / 255).min(255)
+    };
+    let out_a = (sa + ((dst >> 24) & 0xff) * inv / 255).min(255);
+    (out_a << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0)
+}
+
+/// Composite order: window indices sorted by zpos,
+/// bottom first. Windows fully covered by an opaque window
+/// above them are reported occluded (a compositor may skip
+/// rendering them; DECON still scans what it is given).
+pub fn composite_order(windows: &[Option<WindowConfig>]) -> (Vec<usize>, Vec<usize>) {
+    let mut order: Vec<usize> = windows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| w.map(|_| i))
+        .collect();
+    order.sort_by_key(|&i| windows[i].unwrap().plane.zpos);
+    let mut occluded = Vec::new();
+    for (pos, &i) in order.iter().enumerate() {
+        let w = windows[i].unwrap().plane;
+        let covered = order[pos + 1..].iter().any(|&j| {
+            let above = windows[j].unwrap();
+            let a = above.plane;
+            above.is_opaque_cover()
+                && a.dst_x <= w.dst_x
+                && a.dst_y <= w.dst_y
+                && a.dst_x + a.dst_w >= w.dst_x + w.dst_w
+                && a.dst_y + a.dst_h >= w.dst_y + w.dst_h
+        });
+        if covered {
+            occluded.push(i);
+        }
+    }
+    (order, occluded)
+}
+
+/// Panel mode evidence seam. The evidenced mode needs no
+/// evidence; any refresh rate does, because DT states none.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ModeEvidence<'a> {
+    /// No refresh evidence: only the evidenced mode with
+    /// unknown refresh resolves.
+    Unknown,
+    /// Refresh rates transcribed from vendor/DT evidence.
+    EvidencedRefreshHz(&'a [u16]),
+}
+
+/// Resolve a requested panel mode against evidence.
+/// Unevidenced resolution is `InvalidMode`; an unevidenced
+/// refresh rate fails closed naming the remainder — this
+/// is where a future 60/90Hz claim must present its source.
+pub fn resolve_panel_mode(
+    width: u32,
+    height: u32,
+    refresh_hz: Option<u16>,
+    evidence: ModeEvidence<'_>,
+) -> Result<PanelMode, DeconError> {
+    let mode = PanelMode {
+        width,
+        height,
+        refresh_hz,
+    };
+    mode.validate()?;
+    if let Some(hz) = refresh_hz {
+        match evidence {
+            ModeEvidence::EvidencedRefreshHz(rates) if rates.contains(&hz) => {}
+            _ => {
+                return Err(DeconError::UnknownSequence(
+                    "S6E3FC3 refresh rate (not in DT evidence)",
+                ));
+            }
+        }
+    }
+    Ok(mode)
+}
+
+/// Brightness seam: how a percent becomes a DCS byte, and
+/// the evidenced ceiling. The panel curve/maximum are
+/// `[unknown]`; the linear model is labelled as such and an
+/// evidenced table, when presented, must be monotonic.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BrightnessCurve<'a> {
+    /// Linear percent->byte model mapping (not a panel
+    /// claim), ceiling 255.
+    LinearModel,
+    /// Evidenced percent table: exactly 101 entries
+    /// (0..=100%), monotonic non-decreasing; its last entry
+    /// is the evidenced maximum byte.
+    EvidencedTable(&'a [u8]),
+}
+
+impl BrightnessCurve<'_> {
+    pub fn max_byte(&self) -> Result<u8, DeconError> {
+        match self {
+            Self::LinearModel => Ok(255),
+            Self::EvidencedTable(t) => {
+                self.validate_table(t)?;
+                Ok(t[100])
+            }
+        }
+    }
+
+    fn validate_table(&self, t: &[u8]) -> Result<(), DeconError> {
+        if t.len() != 101 || t.windows(2).any(|w| w[1] < w[0]) {
+            return Err(DeconError::InvalidState(
+                "brightness table not 101 monotonic entries",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn percent_to_byte(&self, percent: u8) -> Result<u8, DeconError> {
+        if percent > 100 {
+            return Err(DeconError::InvalidState("brightness percent > 100"));
+        }
+        match self {
+            Self::LinearModel => Ok(((u16::from(percent) * 255) / 100) as u8),
+            Self::EvidencedTable(t) => {
+                self.validate_table(t)?;
+                Ok(t[usize::from(percent)])
+            }
+        }
+    }
+}
+
+impl Panel {
+    /// Brightness through the seam: percent mapped by the
+    /// presented curve, refused above its evidenced ceiling
+    /// by construction of the table.
+    pub fn set_brightness_curve(
+        &mut self,
+        percent: u8,
+        curve: BrightnessCurve<'_>,
+        sink: &mut dyn DcsSink,
+    ) -> Result<(), DeconError> {
+        let byte = curve.percent_to_byte(percent)?;
+        self.set_brightness(byte, sink)
+    }
+}
+
+/// One atomic KMS transaction for the DECON0 pipe,
+/// mirroring Linux `drm_atomic_state`: every field is a
+/// delta (`None` = untouched), check validates the whole
+/// resulting state, commit applies all of it or none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AtomicCommit {
+    /// `DRM_MODE_ATOMIC_ALLOW_MODESET`.
+    pub allow_modeset: bool,
+    /// `DRM_MODE_ATOMIC_TEST_ONLY`: check, never apply.
+    pub test_only: bool,
+    /// Mode delta: `Some(None)` disables the CRTC.
+    pub mode: Option<Option<PanelMode>>,
+    /// Active (DPMS On) delta.
+    pub active: Option<bool>,
+    /// Window deltas by plane index; `None` clears.
+    pub windows: Vec<(u32, Option<WindowConfig>)>,
+    /// Brightness percent delta, applied through the
+    /// linear model unless `brightness_curve` is presented.
+    pub brightness_percent: Option<u8>,
+    /// Caller scanout budget in bytes/frame. No hardware
+    /// limit is invented: `None` reports usage unchecked.
+    pub bandwidth_budget: Option<u64>,
+}
+
+/// What a checked commit would do / did.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AtomicReceipt {
+    pub modeset: bool,
+    pub windows_changed: usize,
+    pub bytes_per_frame: u64,
+    pub frame_seq: u64,
+    pub test_only: bool,
+}
+
+/// A presented frame awaiting completion (command-mode
+/// flip). `trigger` is the modelled MMIO write when the
+/// community lead was explicitly presented, else `None`
+/// and completion is the caller's evidenced path.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PresentReceipt {
+    pub frame_seq: u64,
+    pub trigger: Option<MmioWrite>,
+}
+
+impl DeconKms {
+    pub fn window(&self, index: u32) -> Option<WindowConfig> {
+        self.windows.get(index as usize).copied().flatten()
+    }
+
+    pub fn frame_seq(&self) -> u64 {
+        self.frame_seq
+    }
+
+    pub fn flip_pending(&self) -> bool {
+        self.flip_pending
+    }
+
+    /// Resulting window set if `commit` applied, validated
+    /// whole. Shared by check and commit so they cannot
+    /// disagree (Linux `atomic_check`/`atomic_commit`).
+    fn resulting_state(
+        &self,
+        commit: &AtomicCommit,
+    ) -> Result<(Option<PanelMode>, bool, Vec<Option<WindowConfig>>), DeconError> {
+        let mode = match commit.mode {
+            Some(m) => m,
+            None => self.mode,
+        };
+        if let Some(m) = mode {
+            m.validate()?;
+            if !self.power_requested {
+                return Err(DeconError::InvalidState("atomic mode before power-up"));
+            }
+        }
+        let active = match commit.active {
+            Some(a) => a,
+            None => self.state == KmsState::Active,
+        };
+        let modeset = mode != self.mode || active != (self.state == KmsState::Active);
+        if modeset && !commit.allow_modeset {
+            return Err(DeconError::InvalidState("modeset without ALLOW_MODESET"));
+        }
+        if active && mode.is_none() {
+            return Err(DeconError::InvalidState("atomic active without mode"));
+        }
+        if active && self.panel.state() == PanelState::Uninitialised {
+            return Err(DeconError::InvalidState(
+                "atomic active before panel init (init sequence unknown)",
+            ));
+        }
+        let mut windows = self.windows.clone();
+        for (index, window) in &commit.windows {
+            if *index as usize >= windows.len() {
+                return Err(DeconError::InvalidPlane("plane index >= max_win"));
+            }
+            if commit.windows.iter().filter(|(i, _)| i == index).count() > 1 {
+                return Err(DeconError::InvalidPlane("duplicate plane in commit"));
+            }
+            windows[*index as usize] = *window;
+        }
+        if mode.is_none() && windows.iter().any(|w| w.is_some()) {
+            return Err(DeconError::InvalidState("windows on a disabled CRTC"));
+        }
+        if let Some(m) = mode {
+            for window in windows.iter().flatten() {
+                window.validate(&m, self.probe.max_win)?;
+            }
+            for (i, a) in windows.iter().enumerate() {
+                for b in windows.iter().skip(i + 1).flatten() {
+                    if let Some(a) = a {
+                        if a.plane.zpos == b.plane.zpos {
+                            return Err(DeconError::InvalidPlane("duplicate zpos"));
+                        }
+                    }
+                }
+            }
+        }
+        if active && windows.first().copied().flatten().is_none() {
+            return Err(DeconError::InvalidState(
+                "atomic active without primary window",
+            ));
+        }
+        if let Some(p) = commit.brightness_percent {
+            if p > 100 {
+                return Err(DeconError::InvalidState("brightness percent > 100"));
+            }
+            if self.panel.state() == PanelState::Uninitialised {
+                return Err(DeconError::InvalidState(
+                    "atomic brightness before panel init",
+                ));
+            }
+        }
+        Ok((mode, active, windows))
+    }
+
+    fn receipt(&self, commit: &AtomicCommit, windows: &[Option<WindowConfig>]) -> AtomicReceipt {
+        AtomicReceipt {
+            modeset: commit.mode.is_some_and(|m| m != self.mode)
+                || commit
+                    .active
+                    .is_some_and(|a| a != (self.state == KmsState::Active)),
+            windows_changed: commit.windows.len(),
+            bytes_per_frame: windows.iter().flatten().map(|w| w.bytes_per_frame()).sum(),
+            frame_seq: self.frame_seq,
+            test_only: commit.test_only,
+        }
+    }
+
+    /// `atomic_check`: validate the whole resulting state,
+    /// mutate nothing, send nothing.
+    pub fn atomic_check(&self, commit: &AtomicCommit) -> Result<AtomicReceipt, DeconError> {
+        let (_mode, _active, windows) = self.resulting_state(commit)?;
+        let receipt = self.receipt(commit, &windows);
+        if let Some(budget) = commit.bandwidth_budget {
+            if receipt.bytes_per_frame > budget {
+                return Err(DeconError::InvalidPlane(
+                    "scanout bytes/frame over caller budget",
+                ));
+            }
+        }
+        Ok(receipt)
+    }
+
+    /// `atomic_commit`: check, then apply all-or-nothing.
+    /// A sink failure mid-DPMS/brightness restores the prior
+    /// model state (commands already sent cannot be unsent;
+    /// that is the sink's record, disclosed here). A
+    /// plane-only commit while Active queues a flip.
+    pub fn atomic_commit(
+        &mut self,
+        commit: &AtomicCommit,
+        sink: &mut dyn DcsSink,
+    ) -> Result<AtomicReceipt, DeconError> {
+        let receipt = self.atomic_check(commit)?;
+        if commit.test_only {
+            return Ok(receipt);
+        }
+        let (mode, active, windows) = self.resulting_state(commit)?;
+        let snapshot = (
+            self.state,
+            self.mode,
+            self.planes.clone(),
+            self.windows.clone(),
+            self.panel.clone(),
+            self.flip_pending,
+        );
+        let apply = |kms: &mut Self, sink: &mut dyn DcsSink| -> Result<(), DeconError> {
+            kms.mode = mode;
+            kms.windows = windows.clone();
+            kms.planes = windows.iter().map(|w| w.map(|w| w.plane)).collect();
+            // Brightness before a wake is recorded dark and
+            // restored by DPMS On exactly once; after a
+            // sleep it records without lighting the panel.
+            let waking = active && mode.is_some();
+            if waking {
+                if let Some(p) = commit.brightness_percent {
+                    kms.panel.set_brightness_percent(p, sink)?;
+                }
+            }
+            if commit.active.is_some() || commit.mode == Some(None) {
+                let dpms = if waking {
+                    Dpms::On
+                } else if mode.is_none() {
+                    Dpms::Off
+                } else {
+                    Dpms::Standby
+                };
+                if kms.panel.state() != PanelState::Uninitialised {
+                    kms.panel.set_dpms(dpms, sink)?;
+                }
+            }
+            if !waking {
+                if let Some(p) = commit.brightness_percent {
+                    kms.panel.set_brightness_percent(p, sink)?;
+                }
+            }
+            kms.state = if mode.is_none() {
+                KmsState::Disabled
+            } else if active {
+                KmsState::Active
+            } else {
+                KmsState::ModeSet
+            };
+            Ok(())
+        };
+        if let Err(e) = apply(self, sink) {
+            (
+                self.state,
+                self.mode,
+                self.planes,
+                self.windows,
+                self.panel,
+                self.flip_pending,
+            ) = snapshot;
+            return Err(e);
+        }
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        if self.state == KmsState::Active && !commit.windows.is_empty() {
+            self.flip_pending = true;
+        }
+        Ok(AtomicReceipt {
+            frame_seq: self.frame_seq,
+            ..receipt
+        })
+    }
+
+    /// Present the current primary window (command-mode
+    /// flip): one flip in flight at a time, as a page-flip
+    /// event contract. Trigger programming stays
+    /// fail-closed: `Unknown` refuses and queues nothing;
+    /// the community lead is emitted labelled unverified.
+    pub fn present(&mut self, evidence: TriggerEvidence) -> Result<PresentReceipt, DeconError> {
+        if self.flip_pending {
+            return Err(DeconError::InvalidState("flip already pending"));
+        }
+        let trigger = match evidence {
+            TriggerEvidence::Unknown => {
+                return Err(DeconError::UnknownSequence(
+                    "DECON command-mode trigger register programming",
+                ));
+            }
+            TriggerEvidence::CommunityLeadUnverified => Some(self.trigger_flip(evidence)?),
+        };
+        self.flip_pending = true;
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        Ok(PresentReceipt {
+            frame_seq: self.frame_seq,
+            trigger,
+        })
+    }
+
+    /// Flip completion (TE/frame-done on silicon; the IRQ
+    /// wiring is remainder). Completing with none pending
+    /// is an error, not a no-op.
+    pub fn complete_flip(&mut self) -> Result<u64, DeconError> {
+        if !self.flip_pending {
+            return Err(DeconError::InvalidState("complete_flip with none pending"));
+        }
+        self.flip_pending = false;
+        Ok(self.frame_seq)
     }
 }
