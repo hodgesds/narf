@@ -20,7 +20,11 @@
 //!   kernel-driver headers; these constants are the device-side
 //!   reality, not Linux's interpretation of them.
 //!
-//! No GPL / Linux source consulted.
+//! The codec modules above consult no GPL / Linux source. The
+//! [`gs201`] module is the exception: its register geometry is
+//! evidence-grounded in the public Linux GS101 pinctrl driver and
+//! the stock GS201 device tree, cited in its module header; no
+//! Linux code is copied.
 //!
 //! ## What this crate is
 //!
@@ -38,6 +42,11 @@
 //!   Enable / Mask / Type / Polarity registers.
 //! - [`qcom_pmic`] — Qualcomm PMIC peripheral GPIO type registers
 //!   (mode select, drive control, output value).
+//! - [`gs201`] — Samsung GS201 (Pixel 7) pinctrl/GPIO/wakeup-EINT
+//!   driver model: DT-generic controller/bank/pinmux-state and
+//!   `gpio-keys` parsing plus register programming behind an
+//!   `Mmio` trait. Evidence and silicon-owed unknowns are stated
+//!   in the module header.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -46,8 +55,12 @@
 extern crate alloc;
 
 pub mod dwapb;
+pub mod gs201;
 pub mod pinmux;
 pub mod qcom_pmic;
 pub mod spmi;
 
+mod gs201_tests;
+#[cfg(test)]
+mod host_test_shims;
 mod tests;
