@@ -128,6 +128,7 @@ members = [
     "drivers/storage/rtsx",
     "drivers/storage/sdhci",
     "drivers/storage/smartpqi",
+    "drivers/storage/ufs",
     "drivers/storage/vmd",
     "drivers/usb",
     "drivers/usbpd",
