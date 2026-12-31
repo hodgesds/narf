@@ -743,8 +743,9 @@ kernel_test_in!("procsys_e2e/global", e2e_global_cmdline_single_line);
 // ── /proc/self ───────────────────────────────────────────────────────────────
 
 /// `/proc/self` stats as a symlink whose readlink text is the caller's pid.
-/// With no current-pid hook installed in the test harness the hook falls
-/// back to pid 0, so the target must be the decimal string of `current_pid`.
+/// The kernel-test thread is no process (`current_pid` is 0 with the hooks
+/// installed), so its readlink is ENOENT, as for `/proc/thread-self`; for a
+/// caller with a pid the target is that pid in decimal.
 fn e2e_global_self_is_symlink_to_pid() -> TestResult {
     use alloc::string::ToString;
     let root: TcbArc<dyn DirOps> = TcbArc::new(ProcRoot);
@@ -757,11 +758,14 @@ fn e2e_global_self_is_symlink_to_pid() -> TestResult {
     if st.mode.file_type != FileType::Symlink || st.size != 0 {
         return TestResult::Fail("/proc/self is not a zero-size Symlink");
     }
-    // readlink target is the caller pid as decimal.
-    let expected = crate::procfs::current_pid().to_string();
+    // readlink target is the caller pid as decimal, or ENOENT for a
+    // caller that is no process.
+    let pid = crate::procfs::current_pid();
+    let expected = pid.to_string();
     let mut buf = [0u8; 32];
     let n = match poll_once(f.read(0, &mut buf)) {
-        Some(Ok(n)) => n,
+        Some(Ok(n)) if pid != 0 => n,
+        Some(Err(crate::FsError::NotFound)) if pid == 0 => return TestResult::Pass,
         _ => return TestResult::Fail("/proc/self readlink read failed"),
     };
     match core::str::from_utf8(&buf[..n]) {
