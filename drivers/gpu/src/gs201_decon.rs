@@ -1362,10 +1362,7 @@ impl DeconKms {
     /// Resulting window set if `commit` applied, validated
     /// whole. Shared by check and commit so they cannot
     /// disagree (Linux `atomic_check`/`atomic_commit`).
-    fn resulting_state(
-        &self,
-        commit: &AtomicCommit,
-    ) -> Result<ResultingState, DeconError> {
+    fn resulting_state(&self, commit: &AtomicCommit) -> Result<ResultingState, DeconError> {
         let mode = match commit.mode {
             Some(m) => m,
             None => self.mode,
