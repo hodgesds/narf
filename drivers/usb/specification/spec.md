@@ -162,6 +162,22 @@ shared-allocation window). A usbfs file's requests and claims are
 DRIVER_3's: the task that runs them is spawned there, and the last user
 of the file drops them there.
 
+DWC3 gadget (#1061/#5682): `snps,dwc3` and the Samsung
+`synopsys,dwc3` core spelling bind from Devicetree; host mode
+fronts xHCI, peripheral mode runs the UDC. Under a
+`samsung,exynos9-dwusb` wrapper (GS201/Pixel 7 shape) the glue
+is gadget-only under the #5680 restricted-pool exception:
+buffers only from the DT `memory-region` `shared-dma-pool`
+(`DmaDevice::restricted_pool`, sunset named in code and boot
+log), host mode and any tree describing `iommus` refused
+fail-closed, PHY/power-domain recorded and left as the
+bootloader left them (#5679), composite CDC-ACM + CDC-NCM
+(`gadget_cdc_ncm`, NTB-16 only) composed, and a `usb_role`
+switch provider consuming Type-C data-role decisions
+(device starts, none stops, host refused; no charger/VBUS
+control surface). Silicon validation pending (phone not
+unlocked); fixture/model tests carry the GS201 tree shape.
+
 Each xHCI host owns its PCI requester's `DmaDevice`. All command/event and
 transfer rings, contexts, scratchpads, endpoint streams and transfer staging
 allocate under that domain and coherent mask. No controller uses another

@@ -54,6 +54,7 @@ use alloc::sync::Arc;
 pub use coherent_pool::{
     alloc_coherent_for, alloc_coherent_for_unzeroed, dma_alloc_coherent,
     dma_alloc_coherent_unzeroed, dma_bit_mask, CoherentPool, DmaCoherence, DmaDevice,
+    RestrictedPoolGrant,
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
 /// The barriers that order coherent memory against its device.

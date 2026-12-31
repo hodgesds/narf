@@ -221,6 +221,17 @@ impl CoherentPool {
         self.pages
     }
 
+    /// Whether `[phys, phys + len)` lies wholly inside this pool.
+    /// The restricted-pool grant's containment check: a DMA address
+    /// outside the pool is never published under the exception.
+    pub fn contains(&self, phys: u64, len: u64) -> bool {
+        let end = self.phys + (self.pages as u64) * PAGE_SIZE;
+        phys >= self.phys
+            && phys
+                .checked_add(len)
+                .is_some_and(|buf_end| buf_end <= end && len > 0)
+    }
+
     /// Unallocated pages.
     pub fn free_pages(&self) -> usize {
         let used: u32 = self.bitmap.lock().iter().map(|w| w.count_ones()).sum();
@@ -299,6 +310,38 @@ impl CoherentPool {
     }
 }
 
+/// A labelled, time-boxed grant to DMA untranslated from one named
+/// restricted pool (#5680): the device has no IOMMU unit in firmware to
+/// attach to, so buffers may come only from its `memory-region`
+/// `shared-dma-pool`. This is bypass-risk hygiene, not isolation — it
+/// bounds where a well-behaved driver points the device and stops
+/// nothing hostile. A grant is therefore never derived from Devicetree
+/// alone and never selectable by a driver for itself: board/glue policy
+/// code names the device, the pool and the sunset gate, and logs the
+/// grant at boot. `sunset` names the gate at which the grant, its pool
+/// wiring and its boot-log line are removed (a proven translation path,
+/// or a re-approval review); an empty sunset refuses construction.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RestrictedPoolGrant {
+    sunset: &'static str,
+}
+
+impl RestrictedPoolGrant {
+    /// Grant untranslated DMA from the restricted pool until `sunset`.
+    /// `None` for an empty/blank sunset: no sunset, no exception.
+    pub fn new(sunset: &'static str) -> Option<Self> {
+        if sunset.trim().is_empty() {
+            return None;
+        }
+        Some(Self { sunset })
+    }
+
+    /// The named gate at which this exception is removed or re-approved.
+    pub const fn sunset(&self) -> &'static str {
+        self.sunset
+    }
+}
+
 /// The DMA facts Linux keeps on `struct device` (`dma_coherent`,
 /// `dma_mem`) plus the global default pool a non-coherent device falls back
 /// to. Built by bus code from firmware (`narf_bus::dma::configure`).
@@ -317,6 +360,10 @@ pub struct DmaDevice {
     /// `iommu::claim_backend_bringup`): allocation for this device
     /// is exempt from fail-closed entry while the claim is held.
     bringup_bdf: Option<u16>,
+    /// A [`RestrictedPoolGrant`]: pool-only untranslated DMA under a
+    /// labelled, sunsetted exception (#5680). Mutually exclusive with an
+    /// IOMMU domain in practice: a translated device needs no grant.
+    restricted_pool: Option<RestrictedPoolGrant>,
     /// `*dev->dma_mask` (streaming) and `dev->coherent_dma_mask`.
     dma_mask: u64,
     coherent_dma_mask: u64,
@@ -373,7 +420,15 @@ impl DmaDevice {
             (Some(device), Some((mapped, iova))) if Arc::ptr_eq(device, mapped) => *iova,
             (None, None)
                 if crate::iommu::mode().identity_dma_allowed()
-                    || (self.bringup_bdf.is_some() && buffer.bringup_bdf == self.bringup_bdf) =>
+                    || (self.bringup_bdf.is_some() && buffer.bringup_bdf == self.bringup_bdf)
+                    // Restricted-pool grant: the buffer already proved
+                    // it came from this device's pool above (non-coherent
+                    // pool identity); its physical address is the DMA
+                    // address, in every IOMMU mode, pool-contained only.
+                    || (self.restricted_pool.is_some()
+                        && self.pool.as_ref().is_some_and(|pool| {
+                            pool.contains(buffer.phys_addr().raw(), buffer.len() as u64)
+                        })) =>
             {
                 buffer.phys_addr().raw()
             }
@@ -447,6 +502,13 @@ impl DmaDevice {
         list: Arc<crate::sg::PageList>,
         dir: crate::DmaDirection,
     ) -> Result<Arc<crate::sg::PageList>, IoError> {
+        if self.restricted_pool.is_some() {
+            // Pool-only, in every mode (identity included): every page
+            // of the list must lie in the pool; a foreign page refuses
+            // rather than DMAing untranslated outside the grant.
+            self.check_pool_pages(&list)?;
+            return Ok(list);
+        }
         if crate::iommu::mode().identity_dma_allowed() || self.bringup_exempt() {
             self.check_direct_pages(&list)?;
             return Ok(list);
@@ -482,6 +544,7 @@ impl DmaDevice {
             iommu: None,
             pci: false,
             bringup_bdf: None,
+            restricted_pool: None,
             dma_mask: u64::MAX,
             coherent_dma_mask: u64::MAX,
             node: None,
@@ -559,6 +622,7 @@ impl DmaDevice {
             iommu: None,
             pci: false,
             bringup_bdf: None,
+            restricted_pool: None,
             dma_mask: u64::MAX,
             coherent_dma_mask: u64::MAX,
             node: None,
@@ -632,6 +696,7 @@ impl DmaDevice {
     ) -> Result<(), IoError> {
         match &self.iommu {
             Some(domain) => list.map_into_masked_dir(domain, self.dma_mask, self.pci, dir),
+            None if self.restricted_pool.is_some() => self.check_pool_pages(list),
             None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain
                 || (crate::iommu::dma_blocked() && !self.bringup_exempt()) =>
             {
@@ -662,6 +727,25 @@ impl DmaDevice {
         Ok(())
     }
 
+    /// Every segment of `list` inside this device's restricted pool
+    /// (and inside its streaming mask): the grant's streaming rule.
+    fn check_pool_pages(&self, list: &crate::sg::PageList) -> Result<(), IoError> {
+        let pool = self.pool.as_ref().ok_or(IoError::NotMapped)?;
+        let segments = list.segments();
+        if segments.is_empty()
+            || segments.iter().any(|segment| {
+                !pool.contains(segment.dma, segment.len as u64)
+                    || segment
+                        .dma
+                        .checked_add(segment.len as u64 - 1)
+                        .is_none_or(|end| end > self.dma_mask)
+            })
+        {
+            return Err(IoError::NotMapped);
+        }
+        Ok(())
+    }
+
     pub fn coherence(&self) -> DmaCoherence {
         self.coherence
     }
@@ -669,6 +753,31 @@ impl DmaDevice {
     /// The pool this device allocates coherent memory from, if any.
     pub fn pool(&self) -> Option<&TcbArc<CoherentPool>> {
         self.pool.as_ref()
+    }
+
+    /// A device under a [`RestrictedPoolGrant`]: non-coherent, pool-only,
+    /// untranslated. Coherent allocation, `can_access_buffer` and
+    /// streaming maps all refuse anything outside `pool`, in every
+    /// IOMMU mode — including `PerDomain`/`Blocked`, where an ungranted
+    /// device without a domain fails closed. Glue policy code only:
+    /// the caller names the device and logs the grant + sunset at boot.
+    pub fn restricted_pool(pool: TcbArc<CoherentPool>, grant: RestrictedPoolGrant) -> Self {
+        Self {
+            coherence: DmaCoherence::NonCoherent,
+            pool: Some(pool),
+            iommu: None,
+            pci: false,
+            bringup_bdf: None,
+            restricted_pool: Some(grant),
+            dma_mask: u64::MAX,
+            coherent_dma_mask: u64::MAX,
+            node: None,
+        }
+    }
+
+    /// The restricted-pool grant this device DMAs under, if any.
+    pub fn restricted_pool_grant(&self) -> Option<RestrictedPoolGrant> {
+        self.restricted_pool
     }
 }
 
@@ -718,6 +827,10 @@ fn alloc_coherent_for_zeroed(
     let dma_mask = dma_mask.min(dev.coherent_dma_mask);
     let phys_mask = match &dev.iommu {
         Some(_) => u64::MAX,
+        // Restricted-pool grant: pool-only allocation proceeds
+        // untranslated in every mode; the pool branch below is the
+        // only backing it can take (a grant device always has a pool).
+        None if dev.restricted_pool.is_some() => dma_mask,
         None if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain
             || (crate::iommu::dma_blocked() && !dev.bringup_exempt()) =>
         {
