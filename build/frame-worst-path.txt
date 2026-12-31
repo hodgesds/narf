@@ -22,7 +22,7 @@
 # xfrm input and WireGuard/UDP/TCP retransmit. The pipe staging, the
 # admin effects and the pending console report moved to the heap / the
 # pending slot to bring both back under.
-x86_64 74024 # lowered from 84296: measured at 8673339 ci 52534083262
+x86_64 71080 # lowered from 74024: measured at 90db603 ci 52911101466
 aarch64 66656 # lowered from 71040: measured at 8673339 ci 52534083262
 x86_64 native-ring 86208 # raised from 83500 (#5583 estimate, still under pre-#5563 87280): measured at ec7f5af ci 52210982154
 aarch64 native-ring 71344 # lowered from 72368: measured at 1154ce4 ci 52448910740
