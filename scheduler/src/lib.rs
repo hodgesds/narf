@@ -14349,7 +14349,12 @@ fn steal_from_ready(
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
     mode: StealMode,
-) -> (Option<TaskSlot>, Option<usize>, usize, Option<cache_aware::Pull>) {
+) -> (
+    Option<TaskSlot>,
+    Option<usize>,
+    usize,
+    Option<cache_aware::Pull>,
+) {
     let thief = crate::affinity::CpuId(cpu as u32);
     let victim_id = crate::affinity::CpuId(victim as u32);
     let mut ready_dispatchable = None;
