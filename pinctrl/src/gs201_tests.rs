@@ -396,7 +396,7 @@ fn smoke_gs201_pull_and_drive_fields() -> TestResult {
     if ctrl.set_pull("gpa8", 5, PUD_UP).is_err() || ctrl.set_drive("gpa8", 5, 2).is_err() {
         return TestResult::Fail("pull/drive set");
     }
-    drop(ctrl);
+    let _ = ctrl;
     if fx.read32(0x48) != PUD_UP << 20 || fx.read32(0x4c) != 2 << 20 {
         return TestResult::Fail("pull/drive fields");
     }
@@ -424,7 +424,7 @@ fn smoke_gs201_eint_configure_mask_ack() -> TestResult {
     if ctrl.function("gpa10", 1) != Ok(FUNC_EINT) {
         return TestResult::Fail("con = eint");
     }
-    drop(ctrl);
+    let _ = ctrl;
     // ECON field pin1 = 4 (both edges) at shift 4; EMASK bit1 set.
     if fx.read32(0x700 + 0x1c) != 4 << 4 || fx.read32(0x900 + 0x1c) != 1 << 1 {
         return TestResult::Fail("econ/emask");
@@ -433,13 +433,13 @@ fn smoke_gs201_eint_configure_mask_ack() -> TestResult {
     if ctrl.eint_unmask("gpa10", 1).is_err() || ctrl.eint_pending("gpa10", 1) != Ok(false) {
         return TestResult::Fail("unmask/pending");
     }
-    drop(ctrl);
+    let _ = ctrl;
     fx.write32(0xa00 + 0x1c, 0b11);
     let mut ctrl = Controller::new(desc, &mut fx);
     if ctrl.eint_pending_mask("gpa10") != Ok(0b11) || ctrl.eint_ack("gpa10", 1).is_err() {
         return TestResult::Fail("pending mask/ack");
     }
-    drop(ctrl);
+    let _ = ctrl;
     // Ack writes only bit1 (write-1-to-clear semantics).
     if fx.read32(0xa00 + 0x1c) != 1 << 1 {
         return TestResult::Fail("ack writes single bit");
@@ -524,7 +524,7 @@ fn smoke_gs201_apply_dt_state() -> TestResult {
     if ctrl.function("gpa10", 1) != Ok(FUNC_EINT) {
         return TestResult::Fail("applied function");
     }
-    drop(ctrl);
+    let _ = ctrl;
     // gpa10 CON at 0xe0 (bank 7), PUD at 0xe8; pin1 shift 4.
     if fx.read32(0xe0) != 15 << 4 || fx.read32(0xe8) != PUD_UP << 4 {
         return TestResult::Fail("applied registers");

@@ -807,13 +807,7 @@ impl<'a> Controller<'a> {
         for p in &state.pins {
             let b = self.bank(&p.bank)?;
             if let Some(v) = state.value {
-                set_field(
-                    self.mmio,
-                    b.pctl_offset + REG_DAT,
-                    p.pin as u32,
-                    1,
-                    v as u32,
-                );
+                set_field(self.mmio, b.pctl_offset + REG_DAT, p.pin as u32, 1, v);
             }
             if let Some(f) = state.function {
                 self.set_function(&p.bank, p.pin, f)?;
@@ -941,6 +935,12 @@ pub struct DtController {
     pub desc: Option<&'static ControllerDesc>,
 }
 
+/// One DT node's properties: (name, raw value) pairs.
+type PropList = Vec<(String, Vec<u8>)>;
+
+/// Named DT child nodes with their properties.
+type NamedPropLists = Vec<(String, PropList)>;
+
 fn prop_cells(props: &[(String, Vec<u8>)], name: &str) -> Vec<u32> {
     for (n, v) in props {
         if n == name {
@@ -977,7 +977,7 @@ fn prop_string_list(props: &[(String, Vec<u8>)], name: &str) -> Vec<String> {
     out
 }
 
-fn collect_props(props: fdt::PropIter<'_>) -> Vec<(String, Vec<u8>)> {
+fn collect_props(props: fdt::PropIter<'_>) -> PropList {
     props
         .map(|(n, v)| (String::from(n), Vec::from(v)))
         .collect()
@@ -992,8 +992,8 @@ pub fn parse_controllers(blob: &[u8]) -> Vec<DtController> {
     // First pass: record controller nodes and their children.
     struct Raw {
         node: String,
-        props: Vec<(String, Vec<u8>)>,
-        children: Vec<(String, Vec<(String, Vec<u8>)>)>,
+        props: PropList,
+        children: NamedPropLists,
     }
     let mut controllers: Vec<Raw> = Vec::new();
     // Node names of controllers, to attach depth-2 children.
@@ -1154,8 +1154,8 @@ impl GpioKeys {
 /// pinmux states in `pinctrl-0` (power itself is a PMIC key, not
 /// a GPIO key). Returns `None` when no such node exists.
 pub fn parse_gpio_keys(blob: &[u8]) -> Option<GpioKeys> {
-    let mut found: Option<(u8, Vec<(String, Vec<u8>)>)> = None;
-    let mut buttons: Vec<(String, Vec<(String, Vec<u8>)>)> = Vec::new();
+    let mut found: Option<(u8, PropList)> = None;
+    let mut buttons: NamedPropLists = Vec::new();
     fdt::walk_nodes(blob, |path, props| {
         let props = collect_props(props);
         let compat = prop_string_list(&props, "compatible");
