@@ -39,9 +39,16 @@ cargo narf build android-boot-image --arch=aarch64 --board=panther
 ```
 
 That builds the kernel for `--board panther` with the
-`embedded` driver preset by default (the full driver set does
-not fit the 64 MiB boot partition; an explicit `--config`
-overrides), flattens the ELF to
+`panther` driver preset (`configs/panther.toml`, every
+non-GS201 selectable driver off) and the size-optimized
+`[profile.panther]` (opt-level `z`) by default; an explicit
+`--config` overrides. Size history (#5734): the `embedded`
+preset at release opt-level 3 packed to 79,511,648 bytes
+against the 64 MiB (67,108,864) partition and the packer
+refused it; the packer's LZ4 hash-chain (HC) search alone
+reached 68,519,766, still over — preset + opt-`z` + HC +
+right-sized kallsyms/reloc reserves stack to fit, measured
+in the #5734 PR. It flattens the ELF to
 a raw arm64 `Image`, and packs it as stock panther's `boot` is
 shaped (all verified against the factory image):
 
@@ -91,8 +98,10 @@ adb reboot bootloader
 # 2. Confirm the device and its current slot. Note the slot;
 #    it stays stock.
 fastboot devices
+fastboot getvar product         # expect: panther — stop if not
 fastboot getvar current-slot
 fastboot getvar unlocked
+fastboot getvar battery-voltage # charge first if low
 
 # 3. Unlock. THIS WIPES THE PHONE. Confirm on-device with the
 #    volume/power keys.

@@ -1558,6 +1558,81 @@ mod tests {
     }
 
     #[test]
+    fn panther_preset_is_gs201_floor() {
+        // Issue #5675: the Pixel 7 boot image packs into a
+        // 64 MiB partition, so the panther preset is the
+        // `minimal` core shape with every non-GS201 selectable
+        // driver out — including genet/sdhci, which `embedded`
+        // keeps for DT boards — plus the platform/serial/accel
+        // suppressions `minimal` does not express. Exact
+        // census: a new selection surface defaulting to "y"
+        // must be decided into or out of panther here, not
+        // silently ride into the boot image.
+        let root = workspace_root();
+        let resolved = resolve("panther", &root).expect("configs/panther.toml resolves");
+        assert!(resolved.no_default_features);
+        assert!(resolved.modules.is_empty(), "panther has no \"m\" keys");
+        assert_eq!(resolved.source, root.join("configs/panther.toml"));
+        for excluded in [
+            "genet",
+            "sdhci",
+            "drivers-net",
+            "drivers-storage",
+            "drivers-nvme",
+        ] {
+            assert!(
+                !resolved
+                    .features
+                    .iter()
+                    .any(|feature| feature.contains(excluded)),
+                "{excluded} must be out of panther: {:?}",
+                resolved.features
+            );
+        }
+        let mut expected = vec!["user-task-smp".to_string()];
+        expected.push("intel-npu-no-builtin".to_string());
+        for key in PLATFORM_KEYS {
+            if let Some(feature) = platform_module_only_feature(key) {
+                expected.push(feature.to_string());
+            }
+        }
+        for key in PLATFORM_KEYS.iter().chain(SERIAL_KEYS.iter()) {
+            if key.starts_with("bcm2835_") {
+                expected.push(format!("{}-no-builtin", key.replace('_', "-")));
+            }
+        }
+        expected.extend(WIRELESS_KEYS.iter().map(|key| {
+            format!(
+                "narf-drivers-wireless/{}",
+                wireless_module_only_feature(key).expect("wireless key feature")
+            )
+        }));
+        expected.push("btintel-pcie-no-builtin".to_string());
+        expected.push("btusb-no-builtin".to_string());
+        expected.extend(USB_KEYS.iter().map(|key| {
+            format!(
+                "narf-drivers-usb/{}",
+                usb_module_only_feature(key).expect("usb key feature")
+            )
+        }));
+        expected.push("thunderbolt-nhi-no-builtin".to_string());
+        expected.push("narf-drivers-usb/uvc-module-only".to_string());
+        expected.push("narf-drivers-virtio/virtio-blk-module-only".to_string());
+        expected.push("amdgpu-no-builtin".to_string());
+        expected.push("intel-gpu-no-builtin".to_string());
+        expected.extend(FS_KEYS.iter().map(|key| format!("fs-{key}-no-builtin")));
+        expected.extend(
+            SOUND_KEYS
+                .iter()
+                .map(|key| format!("sound-{}-no-builtin", key.replace('_', "-"))),
+        );
+        let mut got = resolved.features.clone();
+        got.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(got, expected, "panther census drifted");
+    }
+
+    #[test]
     fn wireless_selection_unclaims_and_stages() {
         // "m": module set + unclaim feature. "n": unclaim only.
         // "y" (and unspecified): neither.

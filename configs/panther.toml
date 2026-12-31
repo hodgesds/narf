@@ -1,0 +1,131 @@
+# Pixel 7 (`panther`, GS201) profile (issue #5675, tracker
+# #5676): the driver set the Android boot image is packed with.
+# The boot partition is 64 MiB and the kernel is LZ4-legacy
+# compressed into it, so this preset is the size floor the
+# panther build is measured against — every selectable driver
+# that is not GS201 hardware is "n", including the DT-board
+# pair `embedded` keeps (genet is the BCM2711 MAC, sdhci is
+# Pi-style SD storage; panther has neither — its storage is
+# UFS and its Wi-Fi is a Broadcom PCIe part, neither of which
+# has a selection surface yet).
+#
+# M1 is framebuffer-console bring-up: no selectable driver is
+# GS201 hardware yet, so every key is "n" and the image is the
+# always-on core (the `minimal` shape) plus the platform /
+# serial / accel suppressions `minimal` does not express
+# (ThinkPad/System76/Samsung leaves, bcm2835 Pi leaves, Intel
+# NPU). As GS201 drivers land (UFS, DWC3 USB, brcmfmac, Panthor
+# GPU, ...), flip their keys to "y" here in the same change and
+# re-measure the packed image against the partition.
+#
+# Honest limit, same as `minimal`/`embedded`: several families
+# (wireless, gpu, fs, sound, bluetooth, thunderbolt, usb,
+# virtio, platform, serial, accel) are always linked facades,
+# so "n" there is id-unclaim / registration suppression, not
+# code exclusion — see build/cargo-narf/src/dev/configs.rs.
+# The packed size is held under the partition by this preset
+# plus the size-optimized panther cargo profile and the
+# packer's LZ4 match search, measured in docs/PIXEL7_PANTHER.md.
+
+[drivers.net]
+aqc1xx = "n"
+atheros = "n"
+bnxt = "n"
+cxgb4 = "n"
+e100 = "n"
+e1000 = "n"
+ena = "n"
+enic = "n"
+forcedeth = "n"
+genet = "n"
+i40e = "n"
+igb = "n"
+igc = "n"
+ixgbe = "n"
+mlx4 = "n"
+mlx5 = "n"
+realtek = "n"
+rtl8139 = "n"
+tg3 = "n"
+vmxnet3 = "n"
+
+[drivers.storage]
+ahci = "n"
+ata_piix = "n"
+megaraid = "n"
+mpt3sas = "n"
+mptfusion = "n"
+nbd = "n"
+pvscsi = "n"
+rtsx = "n"
+sdhci = "n"
+smartpqi = "n"
+vmd = "n"
+nvme = "n"
+
+[drivers.accel]
+intel_npu = "n"
+
+[drivers.platform]
+acpi_input = "n"
+samsung_hotkey = "n"
+system76_kbd = "n"
+thinkpad_hkey = "n"
+thinkpad_led = "n"
+bcm2835_aux_clk = "n"
+bcm2835_i2s = "n"
+bcm2835_pwm = "n"
+
+[drivers.serial]
+bcm2835_aux_uart = "n"
+
+[drivers.wireless]
+ath9k = "n"
+ath10k = "n"
+ath11k = "n"
+brcm = "n"
+iwlwifi = "n"
+mt76 = "n"
+rtl = "n"
+rtw = "n"
+
+[drivers.bluetooth]
+btintel_pcie = "n"
+btusb = "n"
+
+[drivers.usb]
+ax88179 = "n"
+cdc_acm = "n"
+cdc_ecm = "n"
+cdc_ncm = "n"
+ch341 = "n"
+cp210x = "n"
+ftdi = "n"
+pl2303 = "n"
+r8152 = "n"
+rndis = "n"
+storage = "n"
+
+[drivers.thunderbolt]
+nhi = "n"
+
+[drivers.video]
+uvcvideo = "n"
+
+[drivers.virtio]
+blk = "n"
+
+[drivers.gpu]
+amdgpu = "n"
+intel = "n"
+
+[drivers.fs]
+minix = "n"
+iso9660 = "n"
+fat = "n"
+exfat = "n"
+
+[drivers.sound]
+hda = "n"
+acp = "n"
+snd_dummy = "n"
