@@ -29,6 +29,11 @@ pub enum WatchdogError {
     NoReset,
     /// No watchdog device is registered under the requested name.
     NotPresent,
+    /// Timeout programming needs a source-clock rate the driver
+    /// has not been given (GS201 until #5677 supplies one); the
+    /// request is refused rather than programmed against a
+    /// guessed rate.
+    ClockRateUnknown,
 }
 
 /// Live status snapshot of a watchdog device.
