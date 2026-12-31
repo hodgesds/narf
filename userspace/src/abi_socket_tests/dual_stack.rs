@@ -20,6 +20,7 @@ mod alt_proto;
 mod confirm;
 mod diag;
 mod error_queue;
+mod ext_headers;
 mod headers;
 mod listener;
 mod original_dst;
@@ -1069,7 +1070,10 @@ kernel_test_in!(
 );
 
 /// `udp_reuseport_add_sock`: the sockets of one user share the datagrams to a
-/// port by SO_REUSEPORT. Those of another user on it are not of their group.
+/// port by SO_REUSEPORT. Those of another user on it are not of their group. The group
+/// that a lookup comes to first takes them all: with AF_INET the newest one, and with
+/// AF_INET6, whose sockets with SO_REUSEPORT go to the end of their chain, the oldest
+/// (`udp_lib_get_port`).
 fn smoke_abi_dual_stack_reuseport_group_has_one_user() -> TestResult {
     const PORT: u16 = 46_225;
     const SENDERS: u16 = 16;
@@ -1104,15 +1108,29 @@ fn smoke_abi_dual_stack_reuseport_group_has_one_user() -> TestResult {
             .zip(ats.into_iter().zip([At::Inet(LOOP4), At::Inet6(LOOP6)]))
         {
             let mine = [sharing(at)?, sharing(at)?];
-            for sender in 1..=SENDERS {
-                let tx = bound(to, SOCK_DGRAM, PORT + sender)?;
-                if sockopt_sendto(tx, b"x", &sockaddr(to, PORT)) != Some(1) {
-                    return Err("sendto failed");
+            // How many of the datagrams from as many ports each of `sockets` gets.
+            let shares = |sockets: &[u64]| -> Result<Vec<u16>, &'static str> {
+                for sender in 1..=SENDERS {
+                    let tx = bound(to, SOCK_DGRAM, PORT + sender)?;
+                    if sockopt_sendto(tx, b"x", &sockaddr(to, PORT)) != Some(1) {
+                        return Err("sendto failed");
+                    }
+                    sockopt_close(&[tx]);
                 }
-                sockopt_close(&[tx]);
+                sockets.iter().map(|fd| count(*fd)).collect()
+            };
+            let [one, two] = mine;
+            let mut got = shares(&[first, one, two])?;
+            match at {
+                At::Inet(_) if got[0] == 0 => got = got[1..].to_vec(),
+                At::Inet6(_) if got == [SENDERS, 0, 0] => {
+                    // The next group has its turn when this one is gone.
+                    sockopt_close(&[first]);
+                    got = shares(&mine)?;
+                }
+                _ => return Err("another group got datagrams than the first of the port"),
             }
-            let [one, two] = [count(mine[0])?, count(mine[1])?];
-            if one == 0 || two == 0 || one + two != SENDERS || count(first)? != 0 {
+            if got.contains(&0) || got.iter().sum::<u16>() != SENDERS {
                 return Err("the group is not the sockets of one user");
             }
         }

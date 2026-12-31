@@ -104,19 +104,17 @@ pub(super) fn frame(space: &AddressSpace, at: VirtAddr) -> PhysAddr {
         .map_or(PhysAddr::new(0), |(_, phys)| phys)
 }
 
-/// Whether the first byte of the page is `byte`, which faults it in.
+/// Whether the first byte of the page is `byte`, which faults it in. The
+/// fault comes first: a page that a fork shares may be resident in the
+/// region without a leaf in this space, and reading its frame through the
+/// region would touch nothing, leaving it with no leaf and no owner here.
 pub(super) fn reads(space: &AddressSpace, at: VirtAddr, byte: u8) -> bool {
-    let mut got = [0u8; 16];
-    if space.copy_user_bytes_nofault(at, &mut got) != got.len() {
-        // SAFETY: the fixture's live root; the ordinary fault path.
-        if unsafe { space.demand_alloc_page(at) }.is_err() {
-            return false;
-        }
-        if space.copy_user_bytes_nofault(at, &mut got) != got.len() {
-            return false;
-        }
+    // SAFETY: the fixture's live root; the ordinary fault path.
+    if unsafe { space.demand_alloc_page(at) }.is_err() {
+        return false;
     }
-    got == [byte; 16]
+    let mut got = [0u8; 16];
+    space.copy_user_bytes_nofault(at, &mut got) == got.len() && got == [byte; 16]
 }
 
 /// Whether both have the page in `phys`, with a leaf.

@@ -40,6 +40,7 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
         Err(errno) if handler_sys_write::waits_for_room(&endpoint, errno) => {
             handler_sys_write::wait_for_room(ctx, &endpoint);
         }
+        Err(narf_lib::errno::ERESTARTSYS) => handler_sys_read::restart_read(ctx),
         Err(errno) => ctx.set_return(errno_ret(errno)),
     }
 }
@@ -47,7 +48,7 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
 /// `vfs_write(file, buf, count, &pos)` with a position of the caller's own:
 /// everything after `ksys_pwrite64`'s FMODE_PWRITE test. An `io_submit(2)`
 /// PWRITE is the same transfer, so it runs here too. The result is the bytes
-/// written or a positive errno.
+/// written or a positive errno; `ERESTARTSYS` is the caller's to act on.
 pub(super) fn write_at(
     task: u64,
     endpoint: &super::CopyFdEndpoint,
@@ -121,6 +122,9 @@ pub(super) fn write_at(
                 return Err(EAGAIN);
             }
             Err(narf_filesystem::FsError::WouldBlock) => break,
+            Err(narf_filesystem::FsError::Restart) if total == 0 => {
+                return Err(narf_lib::errno::ERESTARTSYS);
+            }
             Err(narf_filesystem::FsError::BrokenPipe) => {
                 if endpoint.epipe_raises_sigpipe() {
                     raise_signal_pending(task, 13); // SIGPIPE even after a prefix

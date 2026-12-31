@@ -260,6 +260,18 @@ pub fn __forget_builtin_module_for_test(name: &str) {
     BUILTIN.lock().retain(|n| n.as_str() != name);
 }
 
+/// Put back what [`__forget_builtin_module_for_test`] took away, for a
+/// test that loaded the loadable twin of a built-in driver: its name is
+/// taken again from here on. The kobject itself is the caller's to
+/// leave as it found it.
+#[doc(hidden)]
+pub fn __remember_builtin_module_for_test(name: &str) {
+    let mut g = BUILTIN.lock();
+    if !g.iter().any(|n| n.as_str() == name) {
+        g.push(ArenaString::copy_from_str(name));
+    }
+}
+
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;

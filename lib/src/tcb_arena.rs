@@ -306,6 +306,17 @@ fn alloc(layout: Layout) -> (*mut u8, bool) {
             let alloc_fn: TcbAllocFn = unsafe { core::mem::transmute(hook) };
             // SAFETY: as above.
             let ptr = unsafe { alloc_fn(layout) };
+            if !ptr.is_null() && is_early_pool_ptr(ptr) {
+                // The provider recycled adopted pool storage (a freed
+                // pre-install block, or the pool remainder it carved):
+                // census it as a fresh early-pool allocation, so the
+                // matching `dealloc` decrement balances instead of
+                // driving the live census below zero on reuse.
+                EARLY_TOTAL.fetch_add(1, Ordering::Relaxed);
+                EARLY_LIVE.fetch_add(1, Ordering::Relaxed);
+                EARLY_LIVE_BYTES
+                    .fetch_add(layout.size().max(layout.align()).max(32), Ordering::Relaxed);
+            }
             return (ptr, !ptr.is_null());
         }
         let ptr = early_alloc(layout);

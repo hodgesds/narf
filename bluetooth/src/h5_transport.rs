@@ -1959,8 +1959,8 @@ pub mod tests {
         if info.bd_addr != [0x11, 0x22, 0x33, 0x44, 0x55, 0x66] {
             return TestResult::Fail("BD_ADDR not captured");
         }
-        // Eight commands (reset, version, BD_ADDR, buffer size, event
-        // mask, local name, class, LE features), each at the next
+        // Nine commands (reset, version, BD_ADDR, buffer size, event
+        // mask, local name, class, LE features, LE states), each at the next
         // sequence number.
         let frames = peer.received_frames();
         let cmds: Vec<u8> = frames
@@ -1968,8 +1968,8 @@ pub mod tests {
             .filter(|f| f.header.ptype == H5PacketType::HciCommand)
             .map(|f| f.header.seq)
             .collect();
-        if cmds != alloc::vec![0u8, 1, 2, 3, 4, 5, 6, 7] {
-            return TestResult::Fail("bring-up commands not sequenced 0..7");
+        if cmds != alloc::vec![0u8, 1, 2, 3, 4, 5, 6, 7, 8] {
+            return TestResult::Fail("bring-up commands not sequenced 0..8");
         }
         TestResult::Pass
     }

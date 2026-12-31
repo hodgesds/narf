@@ -28,8 +28,11 @@
 //! NARF's zones carry one warning and one critical threshold, so the trip
 //! table maps as the ACPI bridge's does: critical ← the first `critical` (else
 //! `hot`) trip, warning ← the first `passive` (else `active`) trip. Trip
-//! hysteresis, `cooling-maps` and `critical-action` are parsed by Linux but
-//! have nothing to drive here. Unregistering the hwmon device stops its
+//! hysteresis and `critical-action` are parsed by Linux but have
+//! nothing to drive here; `cooling-maps` are parsed and exposed
+//! ([`OfZone::cooling_maps`]) so a platform throttling model can
+//! bind a trip to its cooling device (on GS201, the matching
+//! `exynos-acme` cpufreq domain) without re-walking the tree. Unregistering the hwmon device stops its
 //! zones' reads; `narf_power::thermal` has no zone removal, so the zone
 //! stays with its last temperature.
 
@@ -83,6 +86,20 @@ pub struct OfZone {
     /// `polling-delay` / `polling-delay-passive`, ms (absent: 0).
     pub polling_delay: u32,
     pub passive_delay: u32,
+    /// `cooling-maps` children, in tree order.
+    pub cooling_maps: Vec<OfCoolingMap>,
+}
+
+/// One `cooling-maps` child (`thermal_of_cooling_maps_init`): the
+/// trip it binds and the cooling device it drives, by phandle, with
+/// the `cooling-device = <&dev min max>` state range as written
+/// (`0xffffffff` is Linux's `THERMAL_NO_LIMIT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OfCoolingMap {
+    pub trip_phandle: u32,
+    pub cooling_phandle: u32,
+    pub min_state: u32,
+    pub max_state: u32,
 }
 
 impl OfZone {
@@ -162,7 +179,11 @@ struct RawZone {
     /// `Some` once its `trips` child is seen; one entry per trip child:
     /// `(temperature, hysteresis, type)`.
     trips: Option<Vec<RawTrip>>,
+    /// One entry per `cooling-maps` child: `(trip, cooling-device)`.
+    cooling_maps: Vec<RawCoolingMap>,
 }
+
+type RawCoolingMap = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 type RawTrip = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
 
@@ -178,6 +199,7 @@ fn collect(blob: &[u8]) -> (Vec<Target>, Option<Vec<RawZone>>) {
     let mut zones: Option<Vec<RawZone>> = None;
     let mut zone_depth_open = false;
     let mut in_trips = false;
+    let mut in_cooling_maps = false;
     fdt::walk_with_cells(blob, |path, props, _| {
         let depth = usize::from(path.depth());
         if let Some(ph) = fdt::prop_phandle(props) {
@@ -211,9 +233,11 @@ fn collect(blob: &[u8]) -> (Vec<Target>, Option<Vec<RawZone>>) {
                     delay: prop(props, "polling-delay").map(<[u8]>::to_vec),
                     passive: prop(props, "polling-delay-passive").map(<[u8]>::to_vec),
                     trips: None,
+                    cooling_maps: Vec::new(),
                 });
                 zone_depth_open = true;
                 in_trips = false;
+                in_cooling_maps = false;
             }
             3 if zone_depth_open => {
                 // `of_get_child_by_name(np, "trips")`: the first one.
@@ -222,6 +246,7 @@ fn collect(blob: &[u8]) -> (Vec<Target>, Option<Vec<RawZone>>) {
                 if in_trips {
                     zone.trips = Some(Vec::new());
                 }
+                in_cooling_maps = base_name(path.last_segment()) == "cooling-maps";
             }
             4 if zone_depth_open && in_trips => {
                 if let Some(trips) = list.last_mut().and_then(|z| z.trips.as_mut()) {
@@ -229,6 +254,14 @@ fn collect(blob: &[u8]) -> (Vec<Target>, Option<Vec<RawZone>>) {
                         prop(props, "temperature").map(<[u8]>::to_vec),
                         prop(props, "hysteresis").map(<[u8]>::to_vec),
                         prop(props, "type").map(<[u8]>::to_vec),
+                    ));
+                }
+            }
+            4 if zone_depth_open && in_cooling_maps => {
+                if let Some(zone) = list.last_mut() {
+                    zone.cooling_maps.push((
+                        prop(props, "trip").map(<[u8]>::to_vec),
+                        prop(props, "cooling-device").map(<[u8]>::to_vec),
                     ));
                 }
             }
@@ -364,12 +397,30 @@ pub fn thermal_of_zone_find(blob: &[u8], sensor: u32, id: u32) -> Result<OfZone,
                     zone.path
                 );
             })?;
+        // `thermal_of_cooling_maps_init`: a map without a `trip`
+        // or a `cooling-device` phandle is malformed and skipped,
+        // not fatal to the zone (Linux logs and continues).
+        let cooling_maps = zone
+            .cooling_maps
+            .iter()
+            .filter_map(|(trip, cooling)| {
+                let trip_phandle = be32(trip.as_deref()?, 0)?;
+                let cooling = cooling.as_deref()?;
+                Some(OfCoolingMap {
+                    trip_phandle,
+                    cooling_phandle: be32(cooling, 0)?,
+                    min_state: be32(cooling, 4).unwrap_or(0),
+                    max_state: be32(cooling, 8).unwrap_or(0),
+                })
+            })
+            .collect();
         return Ok(OfZone {
             name: zone.name.clone(),
             path: zone.path.clone(),
             trips,
             polling_delay: delays.0,
             passive_delay: delays.1,
+            cooling_maps,
         });
     }
     Err(ENODEV)

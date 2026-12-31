@@ -471,13 +471,15 @@ pub(crate) fn add(index: u16, irk: Irk) {
 }
 
 /// Replace all of controller `index`'s IRKs (Linux `load_irks`). Blocked
-/// ones are left out.
+/// ones are left out. The list is in priority order: where two entries
+/// share a key, the first of them resolves it, so they are added last
+/// first (`search` takes the newest match, as `add` leaves it).
 pub(crate) fn load(index: u16, irks: &[Irk]) {
     with(index, |c| {
         c.irks.clear();
         c.resolving = true;
     });
-    for irk in irks {
+    for irk in irks.iter().rev() {
         if !is_blocked(index, KeyKind::Identity, &irk.key) {
             add(index, irk.clone());
         }

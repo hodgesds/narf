@@ -443,6 +443,7 @@ fn enqueue(
         };
         payload.truncate(kept);
     }
+    sock.udp_save_rxhash();
     let rcvbuf = sock.options.lock().rcvbuf as usize;
     let charge = payload.len() + DGRAM_TRUESIZE_OVERHEAD;
     rx.dropcount = sock.dropcount();
@@ -582,7 +583,6 @@ pub(super) fn deliver_wire(
         }
         let targets = copies4(&packet);
         for t in &targets {
-            t.udp_save_rxhash();
             enqueue(t, peer, rx, payload.to_vec(), meta.sum);
         }
         return !targets.is_empty();
@@ -590,7 +590,6 @@ pub(super) fn deliver_wire(
     let Some(sock) = lookup4(&packet, Some((meta, payload))) else {
         return false;
     };
-    sock.udp_save_rxhash();
     enqueue(&sock, peer, rx, payload.to_vec(), meta.sum);
     // Consumed even when the receive buffer dropped it: a socket owns the
     // port, so the net layer must not treat the datagram as unclaimed.

@@ -59,7 +59,7 @@ pub mod bench;
 mod tests;
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};

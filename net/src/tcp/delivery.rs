@@ -126,7 +126,7 @@ pub(super) fn writes(t: &mut Tcb) {
         t.loss.ca_state < CaState::Recovery || !t.retx_queue.iter().any(OutSeg::needs_resend);
     let idles = t.send_buf.unsent_len() < mss as usize && in_device == 0;
     if idles && in_flight < t.cong.cwnd && resent {
-        let known = t.loss.delivered.wrapping_add(in_flight.div_ceil(mss));
+        let known = t.loss.delivered.wrapping_add(in_flight);
         t.delivery.app_limited = known.max(1);
     }
 }
@@ -215,7 +215,7 @@ pub(super) fn stops(t: &mut Tcb, sent: bool) {
     let mss = send_mss(t);
     let unsent = u32::try_from(t.send_buf.unsent_len()).unwrap_or(u32::MAX);
     let window = t.snd_wnd.saturating_sub(t.snd_nxt.wrapping_sub(t.snd_una));
-    let has_cwnd = t.cong.cwnd.saturating_sub(recovery::in_flight(t)) >= mss;
+    let has_cwnd = t.cong.cwnd > recovery::in_flight(t);
     let waits_for_buffer = sent && has_cwnd && unsent == 0 && !t.user_can_write();
     let known = &mut t.delivery;
     known.start(BUSY, now);

@@ -5,9 +5,10 @@
 //! Actual grants contain the metadata mutation, not only a prior name check.
 use super::*;
 use crate::iface::admin::{self, Binding, Change, Effects};
+use alloc::boxed::Box;
 
 impl AdminHandle {
-    pub(crate) fn invoke_metadata(&self, change: Change) -> Result<Effects, AdminError> {
+    pub(crate) fn invoke_metadata(&self, change: Change) -> Result<Box<Effects>, AdminError> {
         self.cap
             .invoke(Operation {
                 handle: self,
@@ -22,7 +23,7 @@ struct Operation<'a> {
     change: Change,
 }
 impl narf_capabilities::CapOp<AdminCap, Invoke> for Operation<'_> {
-    type Output = Option<Effects>;
+    type Output = Option<Box<Effects>>;
     fn execute(
         self,
         _: &Cap<AdminCap, Invoke>,
@@ -48,7 +49,7 @@ struct Delegated<'a> {
     change: Change,
 }
 impl narf_capabilities::CapOp<StackDaemon, Invoke> for Delegated<'_> {
-    type Output = Option<Effects>;
+    type Output = Option<Box<Effects>>;
     fn execute(
         self,
         _: &Cap<StackDaemon, Invoke>,
@@ -65,7 +66,7 @@ impl narf_capabilities::CapOp<StackDaemon, Invoke> for Delegated<'_> {
     }
 }
 impl narf_capabilities::CapOp<NetIface, Write> for Delegated<'_> {
-    type Output = Option<Effects>;
+    type Output = Option<Box<Effects>>;
     fn execute(
         self,
         cap: &Cap<NetIface, Write>,

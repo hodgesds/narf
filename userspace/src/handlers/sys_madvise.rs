@@ -278,10 +278,8 @@ pub(crate) fn do_madvise(start: u64, len_in: u64, advice: i32) -> SyscallReturn 
         // `VM_HUGEPAGE`, `VM_NOHUGEPAGE`), splitting the first and last
         // where it changes them. A driver's `vm_ops->may_split` can refuse
         // (`perf_mmap_may_split` always does): `madvise_walk_vmas` returns
-        // that EINVAL at once, ahead of any hole's ENOMEM. The first two go to
-        // the other mappings too, where reclaim looks at them. NARF does not act
-        // on the last two; it keeps them only for such mappings, to know when a
-        // split would be refused.
+        // that EINVAL at once, ahead of any hole's ENOMEM. Reclaim looks at the
+        // first two. NARF does not act on the last two.
         MADV_NORMAL | MADV_SEQUENTIAL | MADV_RANDOM | MADV_HUGEPAGE | MADV_NOHUGEPAGE => {
             use narf_memory::{AddressSpaceError, VmaAdvice};
             const VM_SEQ_READ: u8 = 1 << 0;
@@ -307,15 +305,13 @@ pub(crate) fn do_madvise(start: u64, len_in: u64, advice: i32) -> SyscallReturn 
                 errno_ret(EINVAL)
             } else {
                 let kept = match advice {
-                    MADV_NORMAL => Some(VmaAdvice::Normal),
-                    MADV_SEQUENTIAL => Some(VmaAdvice::Sequential),
-                    MADV_RANDOM => Some(VmaAdvice::Random),
-                    _ => None,
+                    MADV_NORMAL => VmaAdvice::Normal,
+                    MADV_SEQUENTIAL => VmaAdvice::Sequential,
+                    MADV_RANDOM => VmaAdvice::Random,
+                    MADV_HUGEPAGE => VmaAdvice::HugePage,
+                    _ => VmaAdvice::NoHugePage,
                 };
-                let done = kept.map_or(Ok(()), |kept| {
-                    crate::mapped_file::madvise_vma_flag(&as_ref, start, start + len, kept)
-                });
-                match done {
+                match crate::mapped_file::madvise_vma_flag(&as_ref, start, start + len, kept) {
                     Ok(()) if as_ref.range_fully_mapped(base, len) => SyscallReturn::ok(0),
                     Ok(()) => errno_ret(ENOMEM),
                     Err(AddressSpaceError::AlignmentMismatch) => errno_ret(EINVAL),

@@ -2713,9 +2713,12 @@ fn smoke_abi_socket_logind_sockopts_match_linux() -> TestResult {
         if setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &fprog) != Some(EINVAL) {
             return Err("invalid classic-filter image must be EINVAL");
         }
-        fprog[8..16].copy_from_slice(&0u64.to_ne_bytes());
-        if setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &fprog) != Some(EFAULT) {
-            return Err("unreadable classic-filter image must be EFAULT");
+        // `bpf_check_basics_ok` looks for an image before one is read.
+        for (image, errno) in [(0, EINVAL), (BAD_USER_PTR, EFAULT)] {
+            fprog[8..16].copy_from_slice(&image.to_ne_bytes());
+            if setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &fprog) != Some(errno) {
+                return Err("no classic-filter image must be EINVAL, and an unreadable one EFAULT");
+            }
         }
 
         crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);

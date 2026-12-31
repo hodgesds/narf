@@ -91,6 +91,11 @@ pub trait ControllerState: Send + Sync + core::fmt::Debug + 'static {
         Err(FsError::ReadOnly)
     }
 
+    /// [`Self::write`] through a description with `O_NONBLOCK`.
+    fn write_nonblocking(&self, file: &str, buf: &[u8]) -> Result<(), FsError> {
+        self.write(file, buf)
+    }
+
     /// Whether `file` accepts writes (drives the stat mode bits).
     fn writable(&self, _file: &str) -> bool {
         false

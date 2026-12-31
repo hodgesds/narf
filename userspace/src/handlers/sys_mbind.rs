@@ -175,6 +175,8 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
         }
         Ok(())
     };
+    // `mbind_range` cuts the first and last mapping, which counts for a System V segment.
+    let modify = (space.as_deref()).and_then(|space| ShmModify::begin(space, addr, end));
     // Asked and bound under the VMA transaction, as Linux does both under
     // `mmap_write_lock`: a CLONE_VM sibling cannot map a ring into the range's
     // ends in between, or unmap a part of it.
@@ -206,6 +208,9 @@ pub(crate) fn sys_mbind(ctx: &mut dyn TrapContext) {
             Ok(stopped.or(refused))
         })
     });
+    if let Some((space, modify)) = space.as_deref().zip(modify) {
+        modify.finish(space);
+    }
     let stopped = match bound {
         Ok(stopped) => stopped,
         Err(errno) => {

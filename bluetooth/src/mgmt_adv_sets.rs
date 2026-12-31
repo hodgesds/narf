@@ -115,13 +115,12 @@ fn handle_is_on(index: u16, handle: u8) -> bool {
     ids.any(|id| is_on(index, id))
 }
 
-/// SET_ADVERTISING if it is on, or if its set is on the air all the same
-/// ([`apply_current`]), and the instances that userspace has made in full and
-/// that have a set.
+/// SET_ADVERTISING if it is on, and the instances that userspace has made
+/// in full and that have a set. A set left on the air by a SET_ADVERTISING
+/// that was only recorded is not in use: a pause takes it off for good.
 pub(crate) fn in_use(index: u16) -> Vec<u8> {
     let mut ids = Vec::new();
-    let global = get(index, GLOBAL).is_some_and(|set| set.enabled || set.paused);
-    if global || advertising_mode(index) != 0 {
+    if advertising_mode(index) != 0 {
         ids.push(GLOBAL);
     }
     ids.extend(instances::complete(index));
@@ -484,7 +483,8 @@ pub(crate) fn directed(
     peer: &[u8; 7],
 ) -> Vec<Step> {
     let mut steps = Vec::with_capacity(6);
-    let ids = in_use(index).into_iter().chain([DIRECTED]);
+    // Every set that is on the air makes way, in use or not.
+    let ids = instances::ids(index).into_iter().chain([GLOBAL, DIRECTED]);
     let mut sets = ids.filter_map(|id| get(index, id));
     if sets.any(|set| set.on_air()) {
         let off = gap::ExtendedAdvertisingEnable::disable_all();

@@ -258,6 +258,8 @@ fn smoke_abi_ipv6_datagrams_count_when_they_are_read() -> TestResult {
         }
         Ok(())
     };
+    // The files of `/proc/net`, which are not there yet where only tests run.
+    narf_filesystem::procfs::net::register_all();
     with_setup(|| {
         let args = a2(AF_INET6.into(), SOCK_DGRAM, 0);
         let fd = call(Syscall::SocketOpen.raw(), args).and_then(|fd| u64::try_from(fd).ok());
@@ -347,6 +349,8 @@ fn smoke_abi_ipv6_flowinfo_send() -> TestResult {
         for fd in [fd, stream] {
             let _ = call(Syscall::Close.raw(), a0(fd));
         }
+        // The label would stay for some seconds, and keep others from labels of theirs.
+        narf_net::ipv6::flowlabel::__forget_unused_for_test(0);
         outcome
     })
 }

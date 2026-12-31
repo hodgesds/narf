@@ -14,7 +14,6 @@
 //! again ([`narf_scheduler::cpu_hotplug`]).
 
 use alloc::format;
-use alloc::sync::Arc;
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_capabilities::{Cap, Invoke};

@@ -438,6 +438,7 @@ fn an_object_goes_with_its_device() -> TestResult {
             return Err("the objects were not made again");
         }
         set_link_metadata(DEVS[1], false, None, None);
+        crate::iface::linkwatch_run_queue();
         if listed(NET, 0, &[]) != [1, 3] {
             return Err("an object outlived the carrier of its device");
         }

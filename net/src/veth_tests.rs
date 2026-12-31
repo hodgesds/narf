@@ -165,3 +165,55 @@ fn smoke_veth_peer_is_in_the_namespace() -> TestResult {
     }
 }
 kernel_test_in!("net/veth", smoke_veth_peer_is_in_the_namespace);
+
+/// `veth_newlink`, `veth_open` and `veth_close`: a new pair has no carrier, both ends have it
+/// while both are up, and each change counts once for either end.
+fn both_ends_of_a_pair_have_carrier_while_both_are_up() -> TestResult {
+    type Counts = (bool, u32, (u32, u32));
+    let run = (|| -> Result<(), &'static str> {
+        teardown();
+        let ops = rtnl_link_ops_get("veth").ok_or("veth kind not registered")?;
+        let req = LinkReq {
+            ifname: Some(A),
+            ..LinkReq::default()
+        };
+        (ops.newlink)(&req, Some(&peer_data(B))).map_err(|_| "veth newlink")?;
+        let both = |want: Counts| {
+            [A, B].iter().all(|name| {
+                iface::lookup(name).is_some_and(|dev| {
+                    let changes = (dev.carrier_up_count, dev.carrier_down_count);
+                    (dev.carrier, dev.carrier_changes, changes) == want
+                })
+            })
+        };
+        if !both((false, 1, (0, 1))) {
+            return Err("a new pair has carrier, or did not count the loss of it");
+        }
+        iface::set_link_state(A, true);
+        if !both((false, 1, (0, 1))) {
+            return Err("carrier with one end up");
+        }
+        iface::set_link_state(B, true);
+        if !both((true, 2, (1, 1))) {
+            return Err("no carrier with both ends up, or not counted once");
+        }
+        iface::set_link_state(A, false);
+        if !both((false, 3, (1, 2))) {
+            return Err("carrier with one end down, or its loss not counted once");
+        }
+        iface::set_link_state(A, true);
+        if !both((true, 4, (2, 2))) {
+            return Err("the carrier did not come back with the end that was down");
+        }
+        Ok(())
+    })();
+    teardown();
+    match run {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "net/veth",
+    both_ends_of_a_pair_have_carrier_while_both_are_up
+);

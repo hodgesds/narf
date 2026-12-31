@@ -507,7 +507,7 @@ fn smoke_pump_a_change_reaches_the_set_enabled_last() -> TestResult {
         let named = |id: u8, last: u8| [id, 0x61, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2, 0xFF, last];
         radio.set(ADD_ADVERTISING, &named(1, 1))?;
         radio.set(ADD_ADVERTISING, &named(2, 1))?;
-        if told(&radio)?.0 != "PDSEPDSEPDSE" {
+        if told(&radio)?.0 != "PDRSEPDSEPDSE" {
             return Err("the data of an instance were not sent");
         }
         radio.set(SET_CONNECTABLE, &[1])?;

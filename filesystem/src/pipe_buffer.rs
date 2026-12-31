@@ -89,7 +89,9 @@ fn with_pinned_bytes<R>(
     len: usize,
     read: impl FnOnce(&[u8]) -> R,
 ) -> R {
-    let mut staging = [0u8; PIPE_BUF];
+    // On the heap: a page of staging in this frame headed the frame
+    // gate's worst direct-call path on both arches.
+    let mut staging = alloc::vec![0u8; len];
     pin.copy_into(offset, &mut staging[..len]);
     read(&staging[..len])
 }
@@ -529,6 +531,21 @@ impl PipeBufs {
             copied += take;
         }
         (copied, copied)
+    }
+
+    /// How much of `max` bytes is in the first `buffers` buffers, and whether there is a
+    /// buffer behind the last one that has some of it.
+    pub fn front_span(&self, buffers: usize, max: usize) -> (usize, bool) {
+        let mut bytes = 0;
+        let mut taken = 0;
+        for frame in self.frames.iter().take(buffers) {
+            if bytes == max {
+                break;
+            }
+            bytes += frame.len.min(max - bytes);
+            taken += 1;
+        }
+        (bytes, taken < self.frames.len())
     }
 
     pub fn commit(&mut self, mut count: usize) {

@@ -14,7 +14,7 @@ use narf_lib::sysctl::tcp_mib::TcpMib;
 use crate::pkt::ETH_HDR_LEN;
 use crate::pkt_tcp::{TcpError, TcpHeader, FLAG_ACK, FLAG_RST, FLAG_SYN};
 
-use super::core::{segment_span, Tcb};
+use super::core::{segment_span, tcp_header6, Tcb};
 use super::state_machine::TcpState;
 
 /// `tcp_v4_rcv`, `tcp_v6_rcv`: `segment` came in, "count it even if it's bad". Its
@@ -89,10 +89,10 @@ pub(super) fn segments(payload: usize, mss: Option<u16>) -> u32 {
 pub(super) fn sending(t: &Tcb, frame: &[u8], mss: Option<u16>, again: bool) {
     let mib = &t.ctl.mib;
     let tcp = match t.is_ipv6 {
-        true => 40,
-        false => usize::from(frame.get(ETH_HDR_LEN).map_or(0, |b| b & 0x0f)) * 4,
+        true => tcp_header6(frame).unwrap_or(frame.len()),
+        false => ETH_HDR_LEN + usize::from(frame.get(ETH_HDR_LEN).map_or(0, |b| b & 0x0f)) * 4,
     };
-    let flags = frame.get(ETH_HDR_LEN + tcp + 13).copied().unwrap_or(0);
+    let flags = frame.get(tcp + 13).copied().unwrap_or(0);
     let syn = flags & FLAG_SYN != 0;
     let repeated = |t: &Tcb| t.retx_queue.front().is_some_and(|syn| syn.retransmitted);
     let again = again || (syn && repeated(t));

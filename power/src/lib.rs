@@ -32,6 +32,7 @@ pub mod acpi_cpc;
 pub mod acpi_device_pm;
 mod acpi_supply_glue;
 pub mod acpi_thermal;
+pub mod acpm_cpufreq;
 pub mod alarmtimer;
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pstate;

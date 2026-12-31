@@ -24,7 +24,8 @@ const TCP_SYNCNT: u64 = 7;
 const TCP_DEFER_ACCEPT: u64 = 9;
 const TCP_INFO: u64 = 11;
 const ECONNRESET_ERR: i64 = -104;
-const ETIMEDOUT_ERR: i64 = -110;
+const EALREADY_ERR: i64 = -114;
+const EINPROGRESS_ERR: i64 = -115;
 const SECOND: u64 = 1_000_000_000;
 
 fn sys(n: Syscall, args: SyscallArgs) -> Option<i64> {
@@ -231,7 +232,8 @@ kernel_test_in!(
 );
 
 /// `tcp_conn_request`: half-open connections count against the backlog. One more has a SYN
-/// cookie stand for it, and does not wait; without cookies its SYN is dropped.
+/// cookie stand for it, and does not wait for data; without cookies its SYN is dropped, and
+/// the client is in SYN_SENT.
 fn smoke_abi_defer_accept_has_a_queue() -> TestResult {
     with_setup(|| {
         let set_syncookies = |text: &str| {
@@ -252,11 +254,16 @@ fn smoke_abi_defer_accept_has_a_queue() -> TestResult {
         if !set_syncookies("0\n") {
             return Err("tcp_syncookies could not be set");
         }
-        let dropped = with_name(Syscall::SocketConnect, late, &addr);
-        let _ = set_syncookies("1\n");
-        if dropped != Some(ETIMEDOUT_ERR) || accept(service)?.is_some() {
+        let dropped = [(); 2].map(|()| with_name(Syscall::SocketConnect, late, &addr));
+        let early = accept(service);
+        close(late);
+        if !set_syncookies("1\n") {
+            return Err("tcp_syncookies could not be set back");
+        }
+        if dropped != [Some(EINPROGRESS_ERR), Some(EALREADY_ERR)] || early?.is_some() {
             return Err("a full queue of half-open connections took another");
         }
+        let late = open(family)?;
         if with_name(Syscall::SocketConnect, late, &addr) != Some(0) {
             return Err("a SYN cookie did not take the connection");
         }

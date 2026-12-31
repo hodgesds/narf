@@ -109,9 +109,10 @@ mod vulnerabilities_arm64;
 mod zram;
 pub use ksysfs::install_fscaps_hook;
 pub use module_kobj::{
-    __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, add_core_param_rw,
-    cmdline_param_values, find_module_kobject, is_builtin_module, module_kobject, param_bool_text,
-    param_set_bool, param_set_int, param_set_ulong, remove_module_kobject,
+    __forget_builtin_module_for_test, __remember_builtin_module_for_test, add_builtin_param,
+    add_builtin_param_rw, add_core_param_rw, cmdline_param_values, find_module_kobject,
+    is_builtin_module, module_kobject, param_bool_text, param_set_bool, param_set_int,
+    param_set_ulong, remove_module_kobject,
 };
 pub use pci_hooks::{install_pci_function_hook, PciFunctionHook};
 pub use perf_pmus::publish_perf_pmu;
@@ -477,6 +478,17 @@ pub fn install_net_iflink_hook(f: NetIflinkFn) {
     *NET_IFLINK_HOOK.lock() = Some(f);
 }
 
+/// `linkwatch_sync_dev` of the interface of a [`NetIfaceInfo::key`].
+type NetLinkSyncFn = fn(&str);
+
+static NET_LINK_SYNC_HOOK: IrqSafeSpinLock<Option<NetLinkSyncFn>> = IrqSafeSpinLock::new(None);
+
+/// Install the hook that a read of `carrier` calls, after [`install_net_snapshot_hook`]:
+/// others are told of the carrier that the read shows, if they were not yet.
+pub fn install_net_link_sync_hook(f: NetLinkSyncFn) {
+    *NET_LINK_SYNC_HOOK.lock() = Some(f);
+}
+
 /// Hook type: returns a Vec of `NetIfaceInfo` for all registered interfaces.
 type NetSnapshotFn = fn() -> Vec<NetIfaceInfo>;
 
@@ -488,6 +500,7 @@ pub fn install_net_snapshot_hook(f: NetSnapshotFn) {
     // Those tell of the devices of the hook before.
     *NET_DEVICE_HOOK.lock() = None;
     *NET_IFLINK_HOOK.lock() = None;
+    *NET_LINK_SYNC_HOOK.lock() = None;
     NET_SNAPSHOT_HOOK.store(f as usize, Ordering::Release);
 }
 

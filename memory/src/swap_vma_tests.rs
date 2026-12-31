@@ -559,10 +559,15 @@ mod spaces {
         use crate::vmstat::{events, VmEvent};
 
         const BASE: u64 = 0x0000_0080_3b00_0000;
-        // There is a page of a file that could make way for it.
+        // There is a page of a file that could make way for it. It is in
+        // use, and on its list: one still in a batch counts for nothing
+        // yet, and the page that comes back would not be recent.
         let Ok(other) = crate::alloc_cache_frame() else {
             return TestResult::Skip("no memory");
         };
+        crate::active::mark_accessed(other.start_address(), 1);
+        crate::active::mark_accessed(other.start_address(), 1);
+        crate::lru::drain_all();
         let result = run(|| {
             let space = space()?;
             map(&space, BASE, &[0xB1])?;

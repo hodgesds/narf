@@ -14009,11 +14009,11 @@ mod tests {
         }
         let sent = fake.sent_command_params();
         let expect_params: [u8; 7] = [0x00, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00];
-        // Bring-up is 8 commands (#815, #4064), so the first post-bring-up
+        // Bring-up is 9 commands (#815, #4064), so the first post-bring-up
         // command sits at index 8.
-        if sent.len() != 9
-            || sent[8].0 != op::HCI_LE_SET_SCAN_PARAMETERS
-            || sent[8].1 != expect_params
+        if sent.len() != 10
+            || sent[9].0 != op::HCI_LE_SET_SCAN_PARAMETERS
+            || sent[9].1 != expect_params
         {
             reset_all();
             return TestResult::Fail("Set Scan Parameters bytes mismatch");
@@ -14026,7 +14026,9 @@ mod tests {
         fake.enqueue_event(cc(op::HCI_LE_SET_SCAN_PARAMETERS, &[0]));
         let _ = pump_once(0);
         let sent = fake.sent_command_params();
-        if sent.len() != 10 || sent[9].0 != op::HCI_LE_SET_SCAN_ENABLE || sent[9].1 != [0x01, 0x00]
+        if sent.len() != 11
+            || sent[10].0 != op::HCI_LE_SET_SCAN_ENABLE
+            || sent[10].1 != [0x01, 0x00]
         {
             reset_all();
             return TestResult::Fail("Set Scan Enable(1) not issued on parameters complete");
@@ -14079,9 +14081,9 @@ mod tests {
             return TestResult::Fail("central_connect rejected from Scanning");
         }
         let sent = fake.sent_command_params();
-        if sent.len() != 11
-            || sent[10].0 != op::HCI_LE_SET_SCAN_ENABLE
-            || sent[10].1 != [0x00, 0x00]
+        if sent.len() != 12
+            || sent[11].0 != op::HCI_LE_SET_SCAN_ENABLE
+            || sent[11].1 != [0x00, 0x00]
         {
             reset_all();
             return TestResult::Fail("connect did not disable scan first");
@@ -14100,9 +14102,9 @@ mod tests {
             0x30, 0x00, 0x30, 0x00, 0x00, 0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0x00, 0x18,
             0x00, 0x28, 0x00, 0x00, 0x00, 0x90, 0x01, 0x00, 0x00, 0x00, 0x00,
         ];
-        if sent.len() != 12
-            || sent[11].0 != op::HCI_LE_CREATE_CONNECTION
-            || sent[11].1 != expect_create
+        if sent.len() != 13
+            || sent[12].0 != op::HCI_LE_CREATE_CONNECTION
+            || sent[12].1 != expect_create
         {
             reset_all();
             return TestResult::Fail("LE Create Connection bytes mismatch");
@@ -14462,11 +14464,11 @@ mod tests {
             0x00, 0x00, 0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0x01, 0x30, 0x00, 0x30, 0x00,
             0x18, 0x00, 0x28, 0x00, 0x00, 0x00, 0x90, 0x01, 0x00, 0x00, 0x00, 0x00,
         ];
-        // Bring-up is 8 commands (#815, #4064): the extended create is
-        // the 9th command sent.
-        if sent.len() != 9
-            || sent[8].0 != op::HCI_LE_EXTENDED_CREATE_CONNECTION
-            || sent[8].1 != expect_params
+        // Bring-up is 9 commands (#815, #4064): the extended create is
+        // the 10th command sent.
+        if sent.len() != 10
+            || sent[9].0 != op::HCI_LE_EXTENDED_CREATE_CONNECTION
+            || sent[9].1 != expect_params
         {
             reset_all();
             return TestResult::Fail("LE Extended Create Connection bytes mismatch");
@@ -14720,8 +14722,8 @@ mod tests {
             == Err(CentralError::WrongPhase);
         ok &= central_stop_scan(0) == Err(CentralError::WrongPhase);
         ok &= central_phase(99).is_none() && central_peers(99).is_none();
-        // No extra commands beyond bring-up (8) + the one direct Create.
-        ok &= fake.sent_command_params().len() == 9;
+        // No extra commands beyond bring-up (9) + the one direct Create.
+        ok &= fake.sent_command_params().len() == 10;
         reset_all();
         if !ok {
             return TestResult::Fail("wrong-phase call issued a command or wrong error");
@@ -14797,10 +14799,10 @@ mod tests {
         }
         let sent = fake.sent_command_params();
         let expect_params: [u8; 8] = [0x00, 0x00, 0x01, 0x00, 0x30, 0x00, 0x30, 0x00];
-        // Bring-up is 8 commands (#815, #4064): parameters are the 9th.
-        if sent.len() != 9
-            || sent[8].0 != op::HCI_LE_SET_EXTENDED_SCAN_PARAMETERS
-            || sent[8].1 != expect_params
+        // Bring-up is 9 commands (#815, #4064): parameters are the 10th.
+        if sent.len() != 10
+            || sent[9].0 != op::HCI_LE_SET_EXTENDED_SCAN_PARAMETERS
+            || sent[9].1 != expect_params
         {
             reset_all();
             return TestResult::Fail("Set Extended Scan Parameters bytes mismatch");
@@ -14813,9 +14815,9 @@ mod tests {
         fake.enqueue_event(cc(op::HCI_LE_SET_EXTENDED_SCAN_PARAMETERS, &[0]));
         let _ = pump_once(0);
         let sent = fake.sent_command_params();
-        if sent.len() != 10
-            || sent[9].0 != op::HCI_LE_SET_EXTENDED_SCAN_ENABLE
-            || sent[9].1 != [0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
+        if sent.len() != 11
+            || sent[10].0 != op::HCI_LE_SET_EXTENDED_SCAN_ENABLE
+            || sent[10].1 != [0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
         {
             reset_all();
             return TestResult::Fail(
@@ -14998,10 +15000,10 @@ mod tests {
             0x00, 0x13, 0x00, 0xA0, 0x00, 0x00, 0xA0, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x7F, 0x01, 0x00, 0x01, 0x00, 0x00,
         ];
-        // Bring-up is 8 commands (#815, #4064): parameters are the 9th.
-        if sent.len() != 9
-            || sent[8].0 != op::HCI_LE_SET_EXTENDED_ADVERTISING_PARAMETERS
-            || sent[8].1 != expect_params
+        // Bring-up is 9 commands (#815, #4064): parameters are the 10th.
+        if sent.len() != 10
+            || sent[9].0 != op::HCI_LE_SET_EXTENDED_ADVERTISING_PARAMETERS
+            || sent[9].1 != expect_params
         {
             reset_all();
             return TestResult::Fail("Set Extended Advertising Parameters bytes mismatch");
@@ -15024,9 +15026,9 @@ mod tests {
         let expect_data: [u8; 13] = [
             0x00, 0x03, 0x01, 0x09, 0x02, 0x01, 0x06, 0x05, 0x09, b'N', b'A', b'R', b'F',
         ];
-        if sent.len() != 10
-            || sent[9].0 != op::HCI_LE_SET_EXTENDED_ADVERTISING_DATA
-            || sent[9].1 != expect_data
+        if sent.len() != 11
+            || sent[10].0 != op::HCI_LE_SET_EXTENDED_ADVERTISING_DATA
+            || sent[10].1 != expect_data
         {
             reset_all();
             return TestResult::Fail(
@@ -15043,9 +15045,9 @@ mod tests {
         fake.enqueue_event(cc(op::HCI_LE_SET_EXTENDED_ADVERTISING_DATA, &[0]));
         let _ = pump_once(0);
         let sent = fake.sent_command_params();
-        if sent.len() != 11
-            || sent[10].0 != op::HCI_LE_SET_EXTENDED_SCAN_RESPONSE_DATA
-            || sent[10].1 != [0x00, 0x03, 0x01, 0x03, 0x02, 0x01, 0x06]
+        if sent.len() != 12
+            || sent[11].0 != op::HCI_LE_SET_EXTENDED_SCAN_RESPONSE_DATA
+            || sent[11].1 != [0x00, 0x03, 0x01, 0x03, 0x02, 0x01, 0x06]
         {
             reset_all();
             return TestResult::Fail("Set Extended Scan Response Data not issued on data complete");
@@ -15054,9 +15056,9 @@ mod tests {
         fake.enqueue_event(cc(op::HCI_LE_SET_EXTENDED_SCAN_RESPONSE_DATA, &[0]));
         let _ = pump_once(0);
         let sent = fake.sent_command_params();
-        if sent.len() != 12
-            || sent[11].0 != op::HCI_LE_SET_EXTENDED_ADVERTISING_ENABLE
-            || sent[11].1 != [0x01, 0x01, 0x00, 0x00, 0x00, 0x00]
+        if sent.len() != 13
+            || sent[12].0 != op::HCI_LE_SET_EXTENDED_ADVERTISING_ENABLE
+            || sent[12].1 != [0x01, 0x01, 0x00, 0x00, 0x00, 0x00]
         {
             reset_all();
             return TestResult::Fail(
@@ -15193,8 +15195,8 @@ mod tests {
             reset_all();
             return TestResult::Fail("oversize advertising data must be BadData");
         }
-        // Bring-up is 8 commands (#815, #4064): nothing else sent yet.
-        if fake.sent_command_params().len() != 8 {
+        // Bring-up is 9 commands (#815, #4064): nothing else sent yet.
+        if fake.sent_command_params().len() != 9 {
             reset_all();
             return TestResult::Fail("BadData start must not issue a command");
         }
@@ -15299,8 +15301,8 @@ mod tests {
         }
         let sent = fake.sent_command_params();
         let expect_inquiry: [u8; 5] = [0x33, 0x8B, 0x9E, 0x08, 0x00];
-        // Bring-up is 8 commands (#815, #4064): the inquiry is the 9th.
-        if sent.len() != 9 || sent[8].0 != op::HCI_INQUIRY || sent[8].1 != expect_inquiry {
+        // Bring-up is 9 commands (#815, #4064): the inquiry is the 10th.
+        if sent.len() != 10 || sent[9].0 != op::HCI_INQUIRY || sent[9].1 != expect_inquiry {
             reset_all();
             return TestResult::Fail("HCI_Inquiry bytes mismatch");
         }
@@ -17408,7 +17410,7 @@ mod tests {
             .map(|(_, f)| f.payload.clone());
         // Byte-exact Pairing Request: NoInputNoOutput (0x03 per
         // Part H §3.5.1 — NOT 0x00, which is DisplayOnly),
-        // bonding|SC, IdKey|Sign offered and requested.
+        // bonding|SC, EncKey|IdKey|Sign offered and requested.
         if req
             != Some(alloc::vec![
                 0x01,
@@ -17416,8 +17418,8 @@ mod tests {
                 0x00,
                 0x09,
                 16,
-                0x06,
-                0x06
+                0x07,
+                0x07
             ])
         {
             return fail("initiator Pairing Request bytes wrong");
@@ -17796,7 +17798,7 @@ mod tests {
             .map(|(_, f)| f.payload.clone());
         // Byte-exact Pairing Request: NoInputNoOutput (0x03 per
         // Part H §3.5.1 — NOT 0x00, which is DisplayOnly),
-        // bonding|SC, IdKey|Sign offered and requested.
+        // bonding|SC, EncKey|IdKey|Sign offered and requested.
         if req
             != Some(alloc::vec![
                 0x01,
@@ -17804,8 +17806,8 @@ mod tests {
                 0x00,
                 0x09,
                 16,
-                0x06,
-                0x06
+                0x07,
+                0x07
             ])
         {
             return fail("mgmt-initiated Pairing Request bytes wrong");
@@ -18397,10 +18399,10 @@ mod tests {
             return fail(m);
         }
         // Pairing Request: KeyboardDisplay (0x04), bonding|SC|
-        // MITM (0x0D), IdKey|Sign both directions.
+        // MITM (0x0D), EncKey|IdKey|Sign both directions.
         let keys = match mgmt_pair_to_public_key(
             &fake,
-            &[0x01, 0x04, 0x00, 0x0D, 16, 0x06, 0x06],
+            &[0x01, 0x04, 0x00, 0x0D, 16, 0x07, 0x07],
             &[0x01, 0x00, 0x0D, 16, 0x06, 0x06],
         ) {
             Ok(keys) => keys,
@@ -18581,7 +18583,7 @@ mod tests {
         }
         let keys = match mgmt_pair_to_public_key(
             &fake,
-            &[0x01, 0x04, 0x00, 0x0D, 16, 0x06, 0x06],
+            &[0x01, 0x04, 0x00, 0x0D, 16, 0x07, 0x07],
             &[0x01, 0x00, 0x0D, 16, 0x06, 0x06],
         ) {
             Ok(keys) => keys,
@@ -18688,7 +18690,7 @@ mod tests {
         // Pairing Request: DisplayOnly (0x00), bonding|SC|MITM.
         let keys = match mgmt_pair_to_public_key(
             &fake,
-            &[0x01, 0x00, 0x00, 0x0D, 16, 0x06, 0x06],
+            &[0x01, 0x00, 0x00, 0x0D, 16, 0x07, 0x07],
             &[0x02, 0x00, 0x0D, 16, 0x06, 0x06],
         ) {
             Ok(keys) => keys,
@@ -18847,7 +18849,7 @@ mod tests {
             .iter()
             .find(|(h, f)| *h == SMP888_HANDLE && f.cid == CID_SMP)
             .map(|(_, f)| f.payload.clone());
-        if req != Some(alloc::vec![0x01, 0x02, 0x00, 0x0D, 16, 0x06, 0x06]) {
+        if req != Some(alloc::vec![0x01, 0x02, 0x00, 0x0D, 16, 0x07, 0x07]) {
             return fail("mgmt-initiated Pairing Request bytes wrong");
         }
         let rsp = smp888_step_acls(
@@ -19066,7 +19068,7 @@ mod tests {
         // hold the peer's OOB data), bonding|SC.
         let keys = match mgmt_pair_to_public_key(
             &fake,
-            &[0x01, 0x03, 0x01, 0x09, 16, 0x06, 0x06],
+            &[0x01, 0x03, 0x01, 0x09, 16, 0x07, 0x07],
             &[0x03, 0x00, 0x09, 16, 0x06, 0x06],
         ) {
             Ok(keys) => keys,
@@ -19709,8 +19711,8 @@ mod tests {
                 0x00,
                 0x09,
                 16,
-                0x06,
-                0x06
+                0x07,
+                0x07
             ]]
         {
             return fail("Security Request did not produce the initiator Pairing Request");
@@ -20240,10 +20242,10 @@ mod tests {
             return TestResult::Fail("periodic_adv_set_parameters rejected");
         }
         let sent = fake.sent_command_params();
-        // Bring-up is 8 commands (#815, #4064): parameters are the 9th.
-        if sent.len() != 9
-            || sent[8].0 != op::HCI_LE_SET_PERIODIC_ADVERTISING_PARAMETERS
-            || sent[8].1 != [0x00, 0x50, 0x00, 0x50, 0x00, 0x01, 0x00]
+        // Bring-up is 9 commands (#815, #4064): parameters are the 10th.
+        if sent.len() != 10
+            || sent[9].0 != op::HCI_LE_SET_PERIODIC_ADVERTISING_PARAMETERS
+            || sent[9].1 != [0x00, 0x50, 0x00, 0x50, 0x00, 0x01, 0x00]
         {
             reset_all();
             return TestResult::Fail("Set Periodic Adv Parameters bytes mismatch");
@@ -20267,9 +20269,9 @@ mod tests {
             return TestResult::Fail("periodic_adv_set_data rejected from Configured");
         }
         let sent = fake.sent_command_params();
-        if sent.len() != 10
-            || sent[9].0 != op::HCI_LE_SET_PERIODIC_ADVERTISING_DATA
-            || sent[9].1 != [0x00, 0x03, 0x03, 0x02, 0x01, 0x06]
+        if sent.len() != 11
+            || sent[10].0 != op::HCI_LE_SET_PERIODIC_ADVERTISING_DATA
+            || sent[10].1 != [0x00, 0x03, 0x03, 0x02, 0x01, 0x06]
         {
             reset_all();
             return TestResult::Fail("Set Periodic Adv Data bytes mismatch");
@@ -20281,9 +20283,9 @@ mod tests {
             return TestResult::Fail("periodic_adv_set_enable rejected from Configured");
         }
         let sent = fake.sent_command_params();
-        if sent.len() != 11
-            || sent[10].0 != op::HCI_LE_SET_PERIODIC_ADVERTISING_ENABLE
-            || sent[10].1 != [0x01, 0x00]
+        if sent.len() != 12
+            || sent[11].0 != op::HCI_LE_SET_PERIODIC_ADVERTISING_ENABLE
+            || sent[11].1 != [0x01, 0x00]
         {
             reset_all();
             return TestResult::Fail("Set Periodic Adv Enable bytes mismatch");
@@ -20306,9 +20308,9 @@ mod tests {
         let want_create: [u8; 14] = [
             0x02, 0x01, 0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0x00, 0x00, 0xE8, 0x03, 0xFF,
         ];
-        if sent.len() != 12
-            || sent[11].0 != op::HCI_LE_PERIODIC_ADVERTISING_CREATE_SYNC
-            || sent[11].1 != want_create
+        if sent.len() != 13
+            || sent[12].0 != op::HCI_LE_PERIODIC_ADVERTISING_CREATE_SYNC
+            || sent[12].1 != want_create
         {
             reset_all();
             return TestResult::Fail("Create Sync bytes mismatch");
@@ -21185,8 +21187,8 @@ mod tests {
             reset_all();
             return TestResult::Fail("terminate/cancel accepted from Idle");
         }
-        // Bring-up is 8 commands (#815, #4064): nothing else sent yet.
-        if fake.sent_command_params().len() != 8 {
+        // Bring-up is 9 commands (#815, #4064): nothing else sent yet.
+        if fake.sent_command_params().len() != 9 {
             reset_all();
             return TestResult::Fail("rejected calls emitted commands");
         }
@@ -21209,7 +21211,7 @@ mod tests {
             reset_all();
             return TestResult::Fail("out-of-range Create Sync accepted");
         }
-        if fake.sent_command_params().len() != 8 {
+        if fake.sent_command_params().len() != 9 {
             reset_all();
             return TestResult::Fail("bad parameters emitted commands");
         }

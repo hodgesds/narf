@@ -42,20 +42,21 @@ use crate::pkt::{
     ETHERTYPE_IPV6, ETH_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP,
 };
 
+pub use crate::tcp::core::OwnHeaders;
 pub use crate::tcp::core::{
     accept, at_urgent_mark, close, close_linger, close_linger_wait, connect, connect6_errno_in,
-    connect6_errno_with_options_in, connect6_start_in, connect_errno_in, connect_in,
-    connect_start_in, connect_status, connect_unheard_in, connect_wait, endpoints, endpoints6,
-    getsockopt_cong, getsockopt_int, has_peer_name, listen, listen6_in, listen_has_pending,
-    listen_in, listen_on_in, lookup_tcb, loopback_answer_passes, loopback_handshake_passes,
-    loopback_is_hooked, poll_err_hup, poll_rdhup, poll_state, readable, recv, recv_errno,
-    recv_oob_errno, recv_peek_errno, release, remove_tcb, send, send_errno, send_oob_errno,
-    set_oobinline, setsockopt_int, setsockopt_str, shutdown, shutdown_errno, take_sigurg,
-    take_sock_error, tick_retransmit, writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION,
-    TCP_CORK, TCP_DEFER_ACCEPT, TCP_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
-    TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK, TCP_RTO_MAX_MS,
-    TCP_RTO_MIN_US, TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
-    TCP_WINDOW_CLAMP,
+    connect6_errno_with_options_in, connect6_start_in, connect6_start_with, connect_errno_in,
+    connect_in, connect_start_in, connect_status, connect_unheard_in, connect_wait, endpoints,
+    endpoints6, getsockopt_cong, getsockopt_int, has_peer_name, listen, listen6_in,
+    listen_has_pending, listen_in, listen_on_in, lookup_tcb, loopback_answer_passes,
+    loopback_handshake_passes, loopback_is_hooked, poll_err_hup, poll_rdhup, poll_state,
+    push_pending, readable, recv, recv_errno, recv_oob_errno, recv_peek_errno, release, remove_tcb,
+    send, send_errno, send_errno_more, send_oob_errno, set_oobinline, setsockopt_int,
+    setsockopt_str, shutdown, shutdown_errno, take_sigurg, take_sock_error, tick_retransmit,
+    writable, ConnectStatus, PollState, Tcb, TCP_CONGESTION, TCP_CORK, TCP_DEFER_ACCEPT,
+    TCP_KEEPALIVE, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY,
+    TCP_NOTSENT_LOWAT, TCP_QUICKACK, TCP_RTO_MAX_MS, TCP_RTO_MIN_US, TCP_SYNCNT, TCP_THIN_DUPACK,
+    TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT, TCP_WINDOW_CLAMP,
 };
 pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
 pub use crate::tcp::core::{set_tls_tx, tls_sock_info, TlsSockInfo};

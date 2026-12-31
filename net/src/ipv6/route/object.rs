@@ -18,13 +18,13 @@ use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_map::{TcbChunks, TcbSet};
 use narf_scheduler::narf_time::monotonic_ns;
 
-use super::change::insert;
+use super::change::{insert, Added};
 use super::{
     forget_orphaned_redirects, key, Fib6, Flow6, Group, NamespacedRoute, Oif, Route, RouteKey,
     Share, Tables, ROUTES, SILENT,
 };
 use crate::ipv6::ndp::{self, FailedNeigh, NeighState};
-use crate::netlink_route::RTM_DELROUTE;
+use crate::netlink_route::{Told6, RTM_DELROUTE};
 use crate::nexthop::{Info, Nexthop, Shape};
 use crate::prefix_trie::Prefixes;
 use crate::route::{refusal, TABLE_MAIN};
@@ -285,12 +285,13 @@ pub(crate) fn insert_via_in(
     route: Route,
     nh: TcbArc<Nexthop>,
     nlflags: u16,
-) -> Result<(), i32> {
+) -> Result<Added, i32> {
     static ADDED: AtomicU64 = AtomicU64::new(0);
     let entry = NamespacedRoute {
         kind: share.kind,
         weight: share.weight,
         metrics: share.metrics.into(),
+        prefsrc: share.prefsrc,
         nh: Some(nh),
         added: ADDED.fetch_add(1, Ordering::Relaxed) + 1,
         ..NamespacedRoute::new(net_ns_id, route, false)
@@ -339,7 +340,7 @@ pub(crate) fn forget_objects(net_ns_id: u64) {
 /// where they see routes with their next hops.
 pub(crate) fn tell_gone(net_ns_id: u64, gone: &[Group]) {
     if !gone.is_empty() && narf_lib::sysctl::multipath::nexthop_compat_mode(net_ns_id) {
-        crate::netlink_route::rtmsg_routes6(net_ns_id, RTM_DELROUTE, gone);
+        crate::netlink_route::rtmsg_routes6(net_ns_id, Told6::of(RTM_DELROUTE), gone);
     }
 }
 

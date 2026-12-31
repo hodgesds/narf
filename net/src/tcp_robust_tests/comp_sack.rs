@@ -87,16 +87,22 @@ fn smoke_one_sack_stands_for_several_segments() -> TestResult {
         check(held(id) == Some(3), "the ACKs that wait are not counted")?;
         let mut acks = Vec::new();
         let grown = counted([Mib::AckCompressed], || {
-            let end = monotonic_ns() + 1_000_000_000;
+            // However slowly the other tasks of a round run.
+            let end = monotonic_ns() + 20_000_000_000;
             while acks.is_empty() && monotonic_ns() < end {
                 let _ = narf_scheduler::poll_one_round();
                 acks = blocks(&drain());
                 core::hint::spin_loop();
             }
         });
+        check(!acks.is_empty(), "the timer sent no ACK")?;
         check(
-            acks == [vec![(100, 160)]] && grown == [2] && held(id) == Some(0),
+            acks == [vec![(100, 160)]],
             "the timer did not send one ACK for the segments that waited",
+        )?;
+        check(
+            grown == [2] && held(id) == Some(0),
+            "the ACKs that one stands for are not counted, or still wait",
         )?;
         check(
             arrive(peer, 0) == [vec![(100, 160)]],

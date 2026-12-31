@@ -15,7 +15,7 @@ use narf_lib::sysctl::ipv6::{self as sysctl, device_in, Key};
 use super::route::{self, Route};
 use super::slaac::SlaacConfig;
 use super::{addrs, conf, ndp};
-use crate::netlink_route::{inet6_link, nduseropt};
+use crate::netlink_route::{inet6_link, nduseropt, Told6};
 use crate::pkt_ipv6::{
     self, iter_nd_options, ICMPV6_ROUTER_ADVERTISEMENT, ND_OPT_PREFIX_INFORMATION,
     ND_OPT_SOURCE_LINK_LAYER_ADDR,
@@ -248,7 +248,14 @@ fn default_router(net_ns_id: u64, iface: &str, router: [u8; 16], body: &[u8], no
     } else {
         // RFC 4861 §6.3.4: it is a default router no longer.
         ndp::router_remove_in(net_ns_id, iface, &router);
-        route::forget_learned_in(net_ns_id, &[0u8; 16], 0, iface, Some(router));
+        route::forget_learned_in(
+            net_ns_id,
+            &[0u8; 16],
+            0,
+            iface,
+            Some(router),
+            Told6::withdrawn(),
+        );
     }
     let hops = i32::from(body[4]);
     let least = conf(Key::AcceptRaMinHopLimit);
@@ -299,7 +306,14 @@ fn prefix(
             },
         );
     } else if pio.on_link {
-        route::forget_learned_in(net_ns_id, &pio.prefix, pio.prefix_len, iface, None);
+        route::forget_learned_in(
+            net_ns_id,
+            &pio.prefix,
+            pio.prefix_len,
+            iface,
+            None,
+            Told6::withdrawn(),
+        );
     }
     let told = pio.clone();
     if flags & PREFERS_PD != 0 && device_in(net_ns_id, iface, Key::RaHonorPioPflag) != 0 {

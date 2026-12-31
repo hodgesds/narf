@@ -209,8 +209,10 @@ pub(crate) fn sys_mseal(ctx: &mut dyn TrapContext) {
         }
         Ok::<_, RangeMapFull>(refused)
     };
-    let refused = crate::mapped_file::with_unsplittable_lock(address_space_id, || {
-        as_ref.with_vma_transaction(seal)
+    let refused = with_shm_modify(&as_ref, start, end, || {
+        crate::mapped_file::with_unsplittable_lock(address_space_id, || {
+            as_ref.with_vma_transaction(seal)
+        })
     });
     ctx.set_return(match refused {
         // A split at the range's ends that cannot be made.

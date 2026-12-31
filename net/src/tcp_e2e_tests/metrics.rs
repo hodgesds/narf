@@ -51,10 +51,7 @@ fn metrics_of_the_route() -> Result<(), &'static str> {
         (Metric::CcAlgo, 1),
     ])?;
     let c = open()?;
-    let of_client = __with_tcb(c.client, |t| {
-        let mss = t.cong.mss.min(tcp_core::path_mss(t));
-        (t.cong.cwnd / mss, t.rtt.rto_min_ns, t.cc.name())
-    });
+    let of_client = __with_tcb(c.client, |t| (t.cong.cwnd, t.rtt.rto_min_ns, t.cc.name()));
     let peer_mss = __with_tcb(c.server, |t| t.opts.peer_mss);
     if of_client != Some((4, 50_000_000, "reno")) {
         return Err("a connection does not begin with the metrics of its route");
@@ -112,8 +109,8 @@ fn after_a_connection(
     __with_tcb_mut(first.client, |t| {
         t.rtt.valid = true;
         t.rtt.srtt_ns = 1_000_000_000;
-        t.cong.cwnd = 20 * t.cong.mss;
-        t.cong.ssthresh = 12 * t.cong.mss;
+        t.cong.cwnd = 20;
+        t.cong.ssthresh = 12;
     });
     close(first.client).map_err(|_| "client close failed")?;
     close(first.server).map_err(|_| "server close failed")?;
@@ -122,11 +119,7 @@ fn after_a_connection(
     tcp_core::remove_tcb(first.listener);
     let next = open()?;
     __with_tcb(next.client, |t| {
-        let threshold = match t.cong.ssthresh {
-            u32::MAX => u32::MAX,
-            bytes => bytes / t.cong.mss,
-        };
-        (threshold, t.cong.cwnd / t.cong.mss, t.rtt.rto_ns)
+        (t.cong.ssthresh, t.cong.cwnd, t.rtt.rto_ns)
     })
     .ok_or("no second connection")
 }

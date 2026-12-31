@@ -91,7 +91,7 @@ pub mod stream_socket;
 pub mod sync_wait;
 pub(crate) mod tcb_map;
 pub use super_active::{active_of, flush_deactivations, sync_filesystem, InodeHold, SuperActive};
-pub use sync_wait::{wait_sync, wait_sync_can_complete};
+pub use sync_wait::{wait_sync, wait_sync_boxed, wait_sync_can_complete};
 pub mod atime;
 pub mod block_node;
 #[cfg(feature = "cgroup")]
@@ -1210,7 +1210,7 @@ pub enum FsError {
     Interrupted,
     /// A signal of the calling task, or the freezer, ended an interruptible
     /// wait before the operation did anything: Linux's `-ERESTARTSYS`. The
-    /// `read(2)` family and `ioctl(2)` run the call again after the freeze and
+    /// `read(2)` and `write(2)` families and `ioctl(2)` run the call again after the freeze and
     /// after a handler with `SA_RESTART`; any other handler makes it `EINTR`. Maps
     /// to `EINTR` where a call cannot be run again, as in Linux's
     /// `aio_rw_done`.
@@ -1238,9 +1238,73 @@ pub enum FsError {
     /// (`bond_enslave`). Linux returns `-EADDRNOTAVAIL`. Maps to
     /// `EADDRNOTAVAIL`.
     AddressNotAvailable,
+    /// The errno that another part of the kernel answered with, and that has no name
+    /// here: [`FsError::from_errno`]. Maps to itself.
+    Other(i32),
 }
 
 impl FsError {
+    /// The error that the system call boundary turns back into `errno`, a positive one.
+    pub fn from_errno(errno: i32) -> FsError {
+        match errno {
+            1 => FsError::OperationNotPermitted,
+            2 => FsError::NotFound,
+            3 => FsError::NoSuchProcess,
+            4 => FsError::Interrupted,
+            5 => FsError::Io(BlockError::IOError),
+            6 => FsError::NoDeviceAddress,
+            7 => FsError::ArgumentListTooLong,
+            9 => FsError::BadFd,
+            11 => FsError::WouldBlock,
+            12 => FsError::OutOfMemory,
+            13 => FsError::PermissionDenied,
+            14 => FsError::BadAddress,
+            16 => FsError::Busy,
+            17 => FsError::AlreadyExists,
+            18 => FsError::CrossDevice,
+            19 => FsError::NoDevice,
+            20 => FsError::NotADirectory,
+            21 => FsError::IsADirectory,
+            22 => FsError::InvalidData,
+            24 => FsError::TooManyOpenFiles,
+            25 => FsError::NotATty,
+            27 => FsError::FileTooLarge,
+            28 => FsError::NoSpace,
+            30 => FsError::ReadOnly,
+            31 => FsError::TooManyLinks,
+            32 => FsError::BrokenPipe,
+            34 => FsError::OutOfRange,
+            35 => FsError::Deadlock,
+            36 => FsError::NameTooLong,
+            37 => FsError::NoLocks,
+            38 => FsError::NotImplemented,
+            40 => FsError::SymlinkLoop,
+            61 => FsError::NoData,
+            62 => FsError::TimedOut,
+            71 => FsError::Protocol,
+            74 => FsError::BadChecksum,
+            75 => FsError::Overflow,
+            77 => FsError::BadFileState,
+            86 => FsError::StreamSuspended,
+            90 => FsError::MessageTooLong,
+            95 => FsError::OperationNotSupported,
+            99 => FsError::AddressNotAvailable,
+            103 => FsError::ConnectionAborted,
+            104 => FsError::ConnectionReset,
+            107 => FsError::NotConnected,
+            110 => FsError::TransferTimedOut,
+            111 => FsError::ConnectionRefused,
+            113 => FsError::HostUnreachable,
+            114 => FsError::AlreadyStarted,
+            117 => FsError::Corrupted,
+            121 => FsError::RemoteIo,
+            122 => FsError::QuotaExceeded,
+            125 => FsError::Canceled,
+            126 => FsError::NoKey,
+            other => FsError::Other(other),
+        }
+    }
+
     /// Whether this error means the operation could not be carried out —
     /// the device failed, the caller was killed, memory ran out — rather
     /// than an answer about the namespace (`NotFound`, a type mismatch, a
@@ -2264,11 +2328,13 @@ pub struct ReadOptions {
     pub nonblocking: bool,
 }
 
-/// Per-write options (`kiocb` flags): RWF_DSYNC / RWF_SYNC.
+/// Per-write options (`kiocb` flags): RWF_DSYNC / RWF_SYNC, and O_NONBLOCK of the open
+/// description.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WriteOptions {
     pub sync_data: bool,
     pub sync_full: bool,
+    pub nonblocking: bool,
 }
 
 /// Per-file async op surface. Methods take `&self` because a file

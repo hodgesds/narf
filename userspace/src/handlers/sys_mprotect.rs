@@ -109,7 +109,9 @@ pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
         _ => as_ref.locked_read_only_parts(start, end),
     };
     let watched = crate::perf_event::ProtectionChange::begin(&as_ref, start, len);
-    let changed = change_in_order(&as_ref, start, end, prot, key);
+    let changed = with_shm_modify(&as_ref, start, end, || {
+        change_in_order(&as_ref, start, end, prot, key)
+    });
     if let Some(watched) = watched {
         // Also after an error, up to which mappings may have changed.
         watched.finish(&as_ref);
