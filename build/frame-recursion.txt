@@ -29,6 +29,7 @@
 <narf_filesystem::overlayfs::UpperDir as core::ops::drop::Drop>::drop # frees a chain of parents in a loop; depth is one, since each parent's place is taken before it drops
 <narf_filesystem::page_cache::CacheFolio as core::ops::drop::Drop>::drop # dropping a stale mapped-folio entry can release its owner's cache and that cache's folios; depth is the nesting of mapped-folio owners released together
 <narf_net::xfrm::ipcomp::TunnelRef as core::ops::drop::Drop>::drop # tunnel SA teardown re-entry via state_delete/delete_tunnel; depth is IPComp tunnel-SA nesting
+<narf_scheduler::deadline::task::DlTask as core::ops::drop::Drop>::drop # frees the deadline LEAVING chain in a loop; depth is one, since each task's link is taken before it drops
 <narf_userspace::keyring::key::Key as core::ops::drop::Drop>::drop # frees nested keyrings in a loop; depth is one, since the links of each are taken before it drops
 <narf_userspace::seccomp::SeccompFilter as core::ops::drop::Drop>::drop # drops a filter chain in a loop; depth is one, since each filter's parent is taken before it drops
 alloc::sync::Arc<T,A>::drop_slow # uniquely-owned Arc chain drop; depth is the chain length of nested Arc-owned values

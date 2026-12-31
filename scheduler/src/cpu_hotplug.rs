@@ -141,6 +141,7 @@ fn hooks_for(cpu: CpuId) -> Result<PhysicalHooks, HotPlugError> {
 /// Change every task's entry that `change` says it changed, and move the task
 /// where it may not stay. `change` has to leave alone what it changed before.
 /// Takes one lock at a time.
+#[inline(never)]
 fn change_affinities(change: impl Fn(&mut TaskAffinityEntry) -> bool) {
     for (shard, tasks) in TASK_AFFINITY.iter().enumerate() {
         loop {
