@@ -24,12 +24,16 @@ use crate::gs201::{
 
 #[derive(Debug)]
 struct Fixture {
-    regs: [u32; 0x400],
+    // Covers both windows the fixture is used for: controller
+    // registers (EINT pend at 0xa00 + per-bank offset) and the PMU
+    // wakeup-mask registers at 0x3a80/0x3a84/0x3a88
+    // (`WAKEUP_MASK_OFFSETS`), which index up to 0xea2.
+    regs: [u32; 0x1000],
 }
 
 impl Fixture {
     fn new() -> Self {
-        Self { regs: [0; 0x400] }
+        Self { regs: [0; 0x1000] }
     }
 }
 
