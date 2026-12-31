@@ -7929,6 +7929,13 @@ pub mod cow {
     /// stack buffer) — it must not take the zone/cache locks, which would
     /// invert the established lock order.
     /// Callers scrub/publish released frames after this returns.
+    ///
+    /// Out of line: inlined into `free_final_owner_window`, the counting
+    /// sort's shard tables and ordered window sat under that frame on the
+    /// frame gate's worst direct-call path (both arches, ci 52894117421),
+    /// even though this stage is finished before the released window is
+    /// published through the deep free chain.
+    #[inline(never)]
     pub(super) fn dec_ref_batch_each(frames: &[PhysAddr], mut on_release: impl FnMut(PhysAddr)) {
         assert!(
             frames.len() <= super::FREE_BATCH_WINDOW,
@@ -7959,14 +7966,17 @@ pub mod cow {
             }
             return;
         }
-        let mut counts = [0usize; REFCOUNT_SHARDS];
+        // The window is at most `FREE_BATCH_WINDOW` frames, so shard
+        // counts and offsets fit a `u16`; word-sized tables would double
+        // this frame for values that never reach three digits.
+        let mut counts = [0u16; REFCOUNT_SHARDS];
         for &phys in frames {
             if phys.raw() != 0 {
                 counts[ref_shard(phys.raw())] += 1;
             }
         }
-        let mut next = [0usize; REFCOUNT_SHARDS];
-        let mut total = 0usize;
+        let mut next = [0u16; REFCOUNT_SHARDS];
+        let mut total = 0u16;
         for (shard, count) in counts.iter().copied().enumerate() {
             next[shard] = total;
             total += count;
@@ -7977,12 +7987,13 @@ pub mod cow {
                 continue;
             }
             let shard = ref_shard(phys.raw());
-            ordered[next[shard]] = phys;
+            ordered[usize::from(next[shard])] = phys;
             next[shard] += 1;
         }
 
         let mut start = 0usize;
         for (shard, count) in counts.into_iter().enumerate() {
+            let count = usize::from(count);
             if count == 0 {
                 continue;
             }
@@ -8003,7 +8014,7 @@ pub mod cow {
             }
             start += count;
         }
-        debug_assert_eq!(start, total);
+        debug_assert_eq!(start, usize::from(total));
     }
 
     /// Read-only peek at a frame's refcount. Returns 0 if the
