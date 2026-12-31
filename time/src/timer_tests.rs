@@ -193,6 +193,84 @@ fn smoke_timer_wheel_dead_cpu_moves_timers() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("time/timer", smoke_timer_wheel_dead_cpu_moves_timers);
+
+/// A base whose softirq has not run for a long stretch has a lagging clock
+/// and an overdue bucket. Arming a near-term timer then must not index it
+/// by its distance from the lagging clock: at a 40 s lag a timer 5 jiffies
+/// out lands in a level-4 bucket and can fire seconds late (the NVMe mq
+/// timeout smoke, whose 20 ms timer missed a 2 s wait). The arm re-files
+/// the base against the present, so the overdue timer is due at once and
+/// the near-term one is filed at level 0 and fires on time.
+fn smoke_timer_wheel_lagging_base_refiles_on_arm() -> TestResult {
+    let ever = narf_lib::smp::ever_online_bitmap();
+    let Some(dead) = (1..narf_lib::percpu::MAX_CPUS)
+        .rev()
+        .find(|&c| !ever.contains(c))
+    else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    timer::timers_prepare_cpu(dead);
+    // BASE_GLOBAL is base 1 (see `timer::BASE_NAMES`); the re-file must be
+    // the only thing that touches it, so it has to start empty.
+    let mut snap = Vec::new();
+    if timer::snapshot_wheel(dead, 1, &mut snap).is_none_or(|(_, pending)| pending != 0) {
+        return TestResult::Skip("dead CPU global base is not empty");
+    }
+    const LAG: u64 = 40_960;
+    let overdue = counted(0);
+    let near = counted(0);
+    let start = jiffies();
+    if start <= 64 {
+        return TestResult::Skip("jiffies too small to simulate a lagging base");
+    }
+    // SAFETY: the Boxes outlive the timers; deleted below. Saturating: early
+    // in boot `start` may not have reached LAG yet, and the backdate below
+    // saturates the same way, leaving a lag of `start` — still far past the
+    // re-file threshold.
+    unsafe { add_timer_on(&overdue.timer, start.saturating_sub(LAG), dead) };
+    // As if the softirq last ran LAG jiffies ago, when this bucket came due.
+    timer::__backdate_global_for_test(dead, LAG);
+    let near_expires = jiffies() + 5;
+    // SAFETY: as above.
+    unsafe { add_timer_on(&near.timer, near_expires, dead) };
+    snap.clear();
+    let stats = timer::snapshot_wheel(dead, 1, &mut snap);
+    let near_addr = core::ptr::from_ref(&near.timer) as usize;
+    let filed_fine = snap
+        .iter()
+        .find(|s| s.addr == near_addr)
+        .is_some_and(|s| s.level == 0 && s.bucket_expiry <= near_expires + 1);
+    let clk_caught_up = stats.is_some_and(|(stats, _)| stats.clk >= start);
+    let end = crate::monotonic_ns() + 1_000_000_000;
+    while crate::monotonic_ns() < end
+        && (overdue.fired.load(Ordering::Acquire) == 0 || near.fired.load(Ordering::Acquire) == 0)
+    {
+        let _ = timer::__expire_global_for_test(dead);
+        core::hint::spin_loop();
+    }
+    let fired = (
+        overdue.fired.load(Ordering::Acquire),
+        near.fired.load(Ordering::Acquire),
+    );
+    let near_at = near.at.load(Ordering::Acquire);
+    del_timer_sync(&overdue.timer);
+    del_timer_sync(&near.timer);
+    if !filed_fine {
+        return TestResult::Fail("a near-term timer on a lagging base was filed coarse");
+    }
+    if !clk_caught_up {
+        return TestResult::Fail("arming on a lagging base did not catch its clock up");
+    }
+    if fired != (1, 1) {
+        return TestResult::Fail("re-filed timers did not both fire");
+    }
+    if near_at < near_expires {
+        return TestResult::Fail("a re-filed timer fired before its expiry");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("time/timer", smoke_timer_wheel_lagging_base_refiles_on_arm);
+
 /// The batch-delete repro: three timers due in the same bucket of one base;
 /// whichever callback runs first deletes B, which is collected for this
 /// expiry but has not run (another CPU dropping a coarse sleeper whose task
