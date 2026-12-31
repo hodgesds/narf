@@ -16,12 +16,12 @@
 extern crate alloc;
 
 use super::{
-    assess_start, authorize_dma, config_read32, config_write32, interrupt_plan, parse_node,
-    parse_sysmmu, BarWindow, Error, FailureClass, Host, InterruptPlan, Ledger, LinkMachine,
-    LinkObservation, LinkState, RestrictedPool, SeamVerdict, Seams, Supply, SysMmuUnit,
-    UnknownConfigSeam, UnprovidedSeams, WindowKind, PANTHER_CH1_ELBI, PANTHER_CH1_INTX_SPI,
-    PANTHER_CH1_RANGES_BASE, PANTHER_CH1_RANGES_SIZE, PANTHER_CH1_SYSMMU_BASE,
-    PANTHER_CH1_SYSMMU_SPI,
+    assess_start, authorize_dma, config_read32, config_write32, enumerate_endpoint, interrupt_plan,
+    parse_node, parse_sysmmu, BarWindow, Error, FailureClass, Host, InterruptPlan, Ledger,
+    LinkMachine, LinkObservation, LinkState, RestrictedPool, SeamVerdict, Seams, Supply,
+    SysMmuUnit, UnknownConfigSeam, UnprovidedSeams, WindowKind, PANTHER_CH1_ELBI,
+    PANTHER_CH1_INTX_SPI, PANTHER_CH1_RANGES_BASE, PANTHER_CH1_RANGES_SIZE,
+    PANTHER_CH1_SYSMMU_BASE, PANTHER_CH1_SYSMMU_SPI,
 };
 use alloc::vec::Vec;
 use narf_firmware_fdt::pci::tests::{build_rooted, TreeNode};
@@ -874,9 +874,202 @@ fn smoke_gs201_pcie_failure_classification() -> TestResult {
         || Error::RetrainNotWorthwhile.class() != FailureClass::PolicyRefused
         || Error::OutOfWindow.class() != FailureClass::UnsupportedShape
         || Error::BadAllocation.class() != FailureClass::ResourceExhausted
+        || Error::LinkNotUp.class() != FailureClass::LinkFailure
+        || Error::NoEndpoint.class() != FailureClass::UnsupportedShape
+        || Error::BadEndpointHeader.class() != FailureClass::UnsupportedShape
+        || Error::BadBar.class() != FailureClass::ResourceExhausted
+        || Error::BadCapabilityList.class() != FailureClass::UnsupportedShape
+        || Error::BusMasterNotAuthorised.class() != FailureClass::PolicyRefused
     {
         return TestResult::Fail("failure classification mismatch (tail)");
     }
     TestResult::Pass
 }
 kernel_test_in!("bus/gs201-pcie", smoke_gs201_pcie_failure_classification);
+
+/// BCM4389-shaped endpoint config image: 14e4:4441, class 0280,
+/// INTx pin 1, capability list PM(0x40) -> PCIe(0x50) -> MSI(0x70).
+fn endpoint_config() -> [u32; 64] {
+    let mut config = [0u32; 64];
+    config[0] = 0x4441_14e4;
+    config[1] = 0x0010_0000; // status CAP_LIST
+    config[2] = 0x0280_0001; // class 028000, revision 1
+    config[3] = 0; // header type 0, single function
+    config[13] = 0x40; // capabilities pointer
+    config[15] = 0x0000_0100; // interrupt pin 1
+    config[0x40 / 4] = 0x50_01; // PM, next 0x50
+    config[0x50 / 4] = 0x70_10; // PCIe, next 0x70
+    config[0x70 / 4] = 0x00_05; // MSI, end
+    config
+}
+
+fn link_up(host: &Host, unit: &SysMmuUnit) -> Result<LinkMachine, TestResult> {
+    let plan = assess_start(host, unit, &ReadySeams)
+        .map_err(|_| TestResult::Fail("start plan refused"))?;
+    let mut machine = drive_to_training(host, &plan)?;
+    machine
+        .poll(LinkObservation::Up { speed: 2, width: 1 })
+        .map_err(|_| TestResult::Fail("link did not train"))?;
+    Ok(machine)
+}
+
+fn smoke_gs201_pcie_enumerate_endpoint() -> TestResult {
+    let blob = panther_tree(Shape::default());
+    let host = match panther_host() {
+        Ok(h) => h,
+        Err(f) => return f,
+    };
+    let unit = match panther_unit(&blob) {
+        Ok(u) => u,
+        Err(f) => return f,
+    };
+    let config = endpoint_config();
+    // BAR0: 4 MiB mem32 (the BCM4389 BAR shape); BAR2: 64 KiB
+    // mem64 prefetchable; the rest unimplemented.
+    let masks = [0xffc0_0000, 0, 0xffff_000c, 0xffff_ffff, 0, 0];
+    let mut window = match BarWindow::new(host.outbound) {
+        Ok(w) => w,
+        Err(_) => return TestResult::Fail("bar window does not construct"),
+    };
+    // Enumeration before link-up refuses and allocates nothing.
+    let down = match LinkMachine::new(&host, 3) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("link machine does not construct"),
+    };
+    if enumerate_endpoint(&host, &down, &config, masks, &mut window) != Err(Error::LinkNotUp) {
+        return TestResult::Fail("enumeration without link must refuse");
+    }
+    let link = match link_up(&host, &unit) {
+        Ok(m) => m,
+        Err(f) => return f,
+    };
+    let mut plan = match enumerate_endpoint(&host, &link, &config, masks, &mut window) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("endpoint enumeration refused"),
+    };
+    if (plan.vendor, plan.device, plan.class, plan.revision) != (0x14e4, 0x4441, 0x028000, 1)
+        || plan.multifunction
+        || plan.interrupt_pin != 1
+        || plan.intx.map(|s| s.spi) != Some(PANTHER_CH1_INTX_SPI)
+        || plan.bars.len() != 2
+        || plan.bars[0].index != 0
+        || plan.bars[0].size != 0x40_0000
+        || plan.bars[0].pci != PANTHER_CH1_RANGES_BASE
+        || plan.bars[0].cpu != PANTHER_CH1_RANGES_BASE
+        || plan.bars[1].index != 2
+        || !plan.bars[1].mem64
+        || !plan.bars[1].prefetchable
+        || plan.bars[1].size != 0x1_0000
+        || plan.bars[1].pci != PANTHER_CH1_RANGES_BASE + 0x40_0000
+        || !plan.has_cap(0x10)
+        || !plan.has_cap(0x05)
+        || plan.has_cap(0x11)
+    {
+        return TestResult::Fail("enumerated endpoint plan differs");
+    }
+    // Bus mastering: off after enumeration, refused without a
+    // channel-matched DMA authorisation, on only with one.
+    if plan.bus_master()
+        || plan.enable_bus_master(&host, &link, None) != Err(Error::BusMasterNotAuthorised)
+        || plan.bus_master()
+    {
+        return TestResult::Fail("bus mastering granted without DMA authorisation");
+    }
+    let pool = match RestrictedPool::new(0x9000_0000, 0x40_0000) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("restricted pool does not construct"),
+    };
+    let auth = match authorize_dma(&host, &unit, &ReadySeams, IommuMode::PerDomain, Some(&pool)) {
+        Ok(a) => a,
+        Err(_) => return TestResult::Fail("DMA authorisation refused"),
+    };
+    if plan.enable_bus_master(&host, &link, Some(&auth)).is_err() || !plan.bus_master() {
+        return TestResult::Fail("bus mastering refused with authorisation");
+    }
+    plan.park_bus_master();
+    if plan.bus_master()
+        || plan.enable_bus_master(&host, &down, Some(&auth)) != Err(Error::LinkNotUp)
+    {
+        return TestResult::Fail("bus mastering must park and need a live link");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/gs201-pcie", smoke_gs201_pcie_enumerate_endpoint);
+
+fn smoke_gs201_pcie_enumerate_refusals() -> TestResult {
+    let blob = panther_tree(Shape::default());
+    let host = match panther_host() {
+        Ok(h) => h,
+        Err(f) => return f,
+    };
+    let unit = match panther_unit(&blob) {
+        Ok(u) => u,
+        Err(f) => return f,
+    };
+    let link = match link_up(&host, &unit) {
+        Ok(m) => m,
+        Err(f) => return f,
+    };
+    let good_masks = [0xffc0_0000, 0, 0, 0, 0, 0];
+    let mut window = match BarWindow::new(host.outbound) {
+        Ok(w) => w,
+        Err(_) => return TestResult::Fail("bar window does not construct"),
+    };
+    // Absent endpoint, bridge header, bad pin.
+    let mut config = endpoint_config();
+    config[0] = 0xffff_ffff;
+    if enumerate_endpoint(&host, &link, &config, good_masks, &mut window) != Err(Error::NoEndpoint)
+    {
+        return TestResult::Fail("absent endpoint must refuse");
+    }
+    let mut config = endpoint_config();
+    config[3] = 0x0001_0000; // header type 1 (bridge)
+    if enumerate_endpoint(&host, &link, &config, good_masks, &mut window)
+        != Err(Error::BadEndpointHeader)
+    {
+        return TestResult::Fail("bridge header must refuse");
+    }
+    let mut config = endpoint_config();
+    config[15] = 0x0000_0500; // pin 5
+    if enumerate_endpoint(&host, &link, &config, good_masks, &mut window)
+        != Err(Error::BadEndpointHeader)
+    {
+        return TestResult::Fail("bad interrupt pin must refuse");
+    }
+    // Capability loop and escape.
+    let mut config = endpoint_config();
+    config[0x70 / 4] = 0x40_05; // MSI next -> PM: loop
+    if enumerate_endpoint(&host, &link, &config, good_masks, &mut window)
+        != Err(Error::BadCapabilityList)
+    {
+        return TestResult::Fail("capability loop must refuse");
+    }
+    let mut config = endpoint_config();
+    config[13] = 0xfc; // pointer near end, next escapes below
+    config[0xfc / 4] = 0x04_01;
+    if enumerate_endpoint(&host, &link, &config, good_masks, &mut window)
+        != Err(Error::BadCapabilityList)
+    {
+        return TestResult::Fail("capability escape must refuse");
+    }
+    // I/O BAR, malformed mask, oversized BAR: refuse, and the
+    // window is left untouched (rollback) — proven by the good
+    // enumeration below landing at the window base.
+    let config = endpoint_config();
+    for masks in [
+        [0xffff_ff01, 0, 0, 0, 0, 0],           // I/O BAR
+        [0xff00_ff00, 0, 0, 0, 0, 0],           // non-contiguous mask
+        [0xf000_0000, 0, 0, 0, 0, 0],           // 256 MiB > window
+        [0xffc0_0000, 0, 0xf000_0000, 0, 0, 0], // second BAR oversized
+    ] {
+        if enumerate_endpoint(&host, &link, &config, masks, &mut window) != Err(Error::BadBar) {
+            return TestResult::Fail("bad BAR must refuse");
+        }
+    }
+    match enumerate_endpoint(&host, &link, &config, good_masks, &mut window) {
+        Ok(plan) if plan.bars[0].pci == PANTHER_CH1_RANGES_BASE => {}
+        _ => return TestResult::Fail("failed enumeration leaked BAR allocations"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/gs201-pcie", smoke_gs201_pcie_enumerate_refusals);

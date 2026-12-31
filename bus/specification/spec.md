@@ -1527,6 +1527,9 @@ pub fn gs201_pcie::assess_start<S: Seams>(host: &Host, unit: &SysMmuUnit,
 pub fn gs201_pcie::authorize_dma<S: Seams>(host: &Host, unit: &SysMmuUnit,
     seams: &S, iommu_mode: IommuMode, pool: Option<&RestrictedPool>)
     -> Result<DmaAuthorization, Error>;
+pub fn gs201_pcie::enumerate_endpoint(host: &Host, link: &LinkMachine,
+    config: &[u32], bar_masks: [u32; 6], window: &mut BarWindow)
+    -> Result<EndpointPlan, Error>;
 pub fn gs201_pcie::register_dt_driver();
 ```
 
@@ -1550,7 +1553,15 @@ identity-DMA path. Register semantics are not established by
 evidence, so the model never dereferences MMIO: config access
 goes through a bounds-checked seam whose default refuses, and
 the DT probe records the host and returns `NotDriven`
-fail-closed. Every refusal carries a `FailureClass`.
+fail-closed. Every refusal carries a `FailureClass`. Round-3 depth:
+`enumerate_endpoint` is the pure function-0 decode/allocation half —
+link-up gated, absent/non-type-0 header refused, BAR sizing masks
+decoded (32/64-bit, I/O BARs refused) and allocated from the outbound
+window with rollback on refusal, bounded standard-capability walk
+(loop/escape refused), INTx pin routed through the host map. Bus
+mastering starts off and `enable_bus_master` requires a live link
+plus a channel-matched `DmaAuthorization`, so enumeration alone never
+grants DMA.
 
 ## 4. Invariants & safety properties
 

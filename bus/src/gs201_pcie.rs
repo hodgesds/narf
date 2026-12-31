@@ -219,6 +219,20 @@ pub enum Error {
     OutOfWindow,
     Exhausted,
     BadAllocation,
+    /// Enumeration ran before the link was up.
+    LinkNotUp,
+    /// Config vendor id reads absent (`0xffff`/`0x0000`).
+    NoEndpoint,
+    /// Endpoint config header is malformed or not type-0.
+    BadEndpointHeader,
+    /// A BAR sizing mask is malformed, I/O-space, or does not
+    /// fit the outbound window.
+    BadBar,
+    /// The standard capability list loops or escapes config space.
+    BadCapabilityList,
+    /// Bus mastering was requested without a DMA authorisation
+    /// for this channel (#5680).
+    BusMasterNotAuthorised,
 }
 
 impl Error {
@@ -254,7 +268,14 @@ impl Error {
             Error::LinkTimeout | Error::LinkProtocolViolation | Error::LinkLost => {
                 FailureClass::LinkFailure
             }
-            Error::Exhausted | Error::BadAllocation => FailureClass::ResourceExhausted,
+            Error::Exhausted | Error::BadAllocation | Error::BadBar => {
+                FailureClass::ResourceExhausted
+            }
+            Error::NoEndpoint | Error::BadEndpointHeader | Error::BadCapabilityList => {
+                FailureClass::UnsupportedShape
+            }
+            Error::LinkNotUp => FailureClass::LinkFailure,
+            Error::BusMasterNotAuthorised => FailureClass::PolicyRefused,
         }
     }
 }
@@ -1534,6 +1555,245 @@ pub fn config_write32<S: ConfigSeam>(
         return Err(Error::OutOfWindow);
     }
     seam.write32(config_window(host, kind, offset)?, offset, value)
+}
+
+/// One BAR assignment from enumeration: the sizing-mask decode
+/// plus the outbound-window allocation. `pci` is what would be
+/// written to the BAR; `cpu` is where the CPU reaches it. The two
+/// are kept distinct even though panther's window is identity.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BarAssignment {
+    pub index: u8,
+    pub size: u64,
+    pub mem64: bool,
+    pub prefetchable: bool,
+    pub pci: u64,
+    pub cpu: u64,
+}
+
+/// One standard capability found by the bounded list walk.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CapInfo {
+    pub id: u8,
+    pub offset: u16,
+}
+
+/// The enumeration plan for the single endpoint behind this host.
+///
+/// Bus mastering starts **off** and enumeration never turns it
+/// on: [`EndpointPlan::enable_bus_master`] additionally requires
+/// a live link and a [`DmaAuthorization`] for this channel, so
+/// there is no path from "endpoint found" to "endpoint can DMA"
+/// that skips SysMMU translation (#5680). Only function 0 is
+/// enumerated; a multi-function header is recorded, and other
+/// functions are not probed by this model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointPlan {
+    pub vendor: u16,
+    pub device: u16,
+    pub class: u32,
+    pub revision: u8,
+    pub multifunction: bool,
+    /// INTx pin (1..=4), or 0 for none.
+    pub interrupt_pin: u8,
+    /// INTx route for the pin through the host's interrupt-map.
+    pub intx: Option<GicSpi>,
+    pub bars: Vec<BarAssignment>,
+    pub caps: Vec<CapInfo>,
+    bus_master: bool,
+}
+
+impl EndpointPlan {
+    pub const fn bus_master(&self) -> bool {
+        self.bus_master
+    }
+
+    /// Whether a standard capability id is present.
+    pub fn has_cap(&self, id: u8) -> bool {
+        self.caps.iter().any(|c| c.id == id)
+    }
+
+    /// Turn bus mastering on. Requires the link still up and a
+    /// DMA authorisation issued for this host's channel; anything
+    /// else refuses and leaves mastering off.
+    pub fn enable_bus_master(
+        &mut self,
+        host: &Host,
+        link: &LinkMachine,
+        auth: Option<&DmaAuthorization>,
+    ) -> Result<(), Error> {
+        if !link.usable() {
+            return Err(Error::LinkNotUp);
+        }
+        match auth {
+            Some(auth) if auth.channel == host.channel => {
+                self.bus_master = true;
+                Ok(())
+            }
+            _ => Err(Error::BusMasterNotAuthorised),
+        }
+    }
+
+    /// Park bus mastering (link loss, unload, sleep). Always
+    /// allowed; parking is the safe direction.
+    pub fn park_bus_master(&mut self) {
+        self.bus_master = false;
+    }
+}
+
+fn bar_size(mask: u64, flag_bits: u64) -> Option<u64> {
+    let addr_mask = mask & !flag_bits;
+    if addr_mask == 0 {
+        return None;
+    }
+    let size = (!addr_mask).checked_add(1)?;
+    // A real BAR mask is contiguous: size is a power of two and
+    // re-deriving the mask from it round-trips.
+    if !size.is_power_of_two() || size < 16 || addr_mask != !(size - 1) {
+        return None;
+    }
+    Some(size)
+}
+
+/// Enumerate function 0 from a config-space image.
+///
+/// `config` is the type-0 header (at least 16 dwords; up to 64
+/// for the capability walk) as read through the config seam once
+/// its semantics are established — this function is the pure
+/// decode/allocation half, fixture-driven until then.
+/// `bar_masks` are the write-all-ones sizing readbacks for BARs
+/// 0..6. BARs are allocated from `window` (the host's outbound
+/// `ranges`); on any refusal every allocation made so far is
+/// released, so a failed enumeration leaves the window untouched.
+///
+/// Refusals: link not up, absent vendor id, non-type-0 header,
+/// I/O-space or malformed BAR, BAR that does not fit the window,
+/// capability list that loops/escapes, INTx pin with no route.
+pub fn enumerate_endpoint(
+    host: &Host,
+    link: &LinkMachine,
+    config: &[u32],
+    bar_masks: [u32; 6],
+    window: &mut BarWindow,
+) -> Result<EndpointPlan, Error> {
+    if !link.usable() {
+        return Err(Error::LinkNotUp);
+    }
+    if config.len() < 16 {
+        return Err(Error::BadEndpointHeader);
+    }
+    let vendor = config[0] as u16;
+    if vendor == 0xffff || vendor == 0 {
+        return Err(Error::NoEndpoint);
+    }
+    let device = (config[0] >> 16) as u16;
+    let class = config[2] >> 8;
+    let revision = config[2] as u8;
+    if class == 0 {
+        return Err(Error::BadEndpointHeader);
+    }
+    let header_type = (config[3] >> 16) as u8;
+    if header_type & 0x7f != 0 {
+        return Err(Error::BadEndpointHeader);
+    }
+    let interrupt_pin = (config[15] >> 8) as u8;
+    if interrupt_pin > 4 {
+        return Err(Error::BadEndpointHeader);
+    }
+    let intx = if interrupt_pin == 0 {
+        None
+    } else {
+        Some(
+            host.intx_route(interrupt_pin)
+                .ok_or(Error::NoInterruptRoute)?,
+        )
+    };
+
+    // Capability walk: status CAP_LIST bit, pointer at 0x34.
+    let mut caps = Vec::new();
+    if (config[1] >> 16) as u16 & (1 << 4) != 0 {
+        let mut offset = (config[13] & 0xff) as usize;
+        let mut visited = [false; 64];
+        loop {
+            if offset == 0 {
+                break;
+            }
+            if offset < 0x40 || offset % 4 != 0 || offset / 4 >= config.len() || offset / 4 >= 64 {
+                return Err(Error::BadCapabilityList);
+            }
+            if visited[offset / 4] {
+                return Err(Error::BadCapabilityList);
+            }
+            visited[offset / 4] = true;
+            let word = config[offset / 4];
+            caps.push(CapInfo {
+                id: word as u8,
+                offset: offset as u16,
+            });
+            if caps.len() > 48 {
+                return Err(Error::BadCapabilityList);
+            }
+            offset = ((word >> 8) & 0xff) as usize;
+        }
+    }
+
+    // BAR decode + allocation, rolling back on refusal.
+    let mut bars: Vec<BarAssignment> = Vec::new();
+    let mut index = 0usize;
+    let result = (|| -> Result<(), Error> {
+        while index < 6 {
+            let mask = bar_masks[index];
+            if mask == 0 {
+                index += 1;
+                continue;
+            }
+            if mask & 1 != 0 {
+                // I/O-space BAR: no I/O window is described on
+                // this host (aarch64 has no I/O port space).
+                return Err(Error::BadBar);
+            }
+            let prefetchable = mask & (1 << 3) != 0;
+            let (size, mem64) = match (mask >> 1) & 0x3 {
+                0 => (bar_size(u64::from(mask), 0xf).ok_or(Error::BadBar)?, false),
+                2 => {
+                    let hi = *bar_masks.get(index + 1).ok_or(Error::BadBar)?;
+                    let combined = u64::from(mask) | (u64::from(hi) << 32);
+                    (bar_size(combined, 0xf).ok_or(Error::BadBar)?, true)
+                }
+                _ => return Err(Error::BadBar),
+            };
+            let (pci, cpu) = window.allocate(size, size).map_err(|_| Error::BadBar)?;
+            bars.push(BarAssignment {
+                index: index as u8,
+                size,
+                mem64,
+                prefetchable,
+                pci,
+                cpu,
+            });
+            index += if mem64 { 2 } else { 1 };
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for bar in &bars {
+            let _ = window.release(bar.pci, bar.size);
+        }
+        return Err(error);
+    }
+
+    Ok(EndpointPlan {
+        vendor,
+        device,
+        class,
+        revision,
+        multifunction: header_type & 0x80 != 0,
+        interrupt_pin,
+        intx,
+        bars,
+        caps,
+        bus_master: false,
+    })
 }
 
 /// Hosts the DT probe has parsed and recorded, by node path.
