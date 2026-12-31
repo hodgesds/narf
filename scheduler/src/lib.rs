@@ -14340,14 +14340,16 @@ fn try_steal_counted(
 /// permits `cpu` to steal, and lift it out. Returns the slot,
 /// how many of the queue's slots could be dispatched now
 /// (`None` when a lock was contended, so the queue was not
-/// examined), and how many tasks the victim had runnable.
+/// examined), how many tasks the victim had runnable, and the
+/// cache pull the scan judged refusals by, which the caller
+/// still needs for the staged wakes and the hand-over.
 #[inline(never)]
 fn steal_from_ready(
     victim: usize,
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
     mode: StealMode,
-) -> (Option<TaskSlot>, Option<usize>, usize) {
+) -> (Option<TaskSlot>, Option<usize>, usize, Option<cache_aware::Pull>) {
     let thief = crate::affinity::CpuId(cpu as u32);
     let victim_id = crate::affinity::CpuId(victim as u32);
     let mut ready_dispatchable = None;
@@ -14460,7 +14462,7 @@ fn steal_from_ready(
             None => None,
         }
     });
-    (stolen.flatten(), ready_dispatchable, ready_runnable)
+    (stolen.flatten(), ready_dispatchable, ready_runnable, pull)
 }
 
 fn try_steal_counted_mode(
@@ -14481,7 +14483,7 @@ fn try_steal_counted_mode(
     // state and the slot it lifts out) is finished before
     // `enqueue_on` runs, so it must not sit under it on the frame
     // gate's worst path.
-    let (stolen, ready_dispatchable, ready_runnable) =
+    let (stolen, ready_dispatchable, ready_runnable, pull) =
         steal_from_ready(victim, cpu, strategy, mode);
     // `try_with_scheduler` -> None means the victim's policy slot was contended
     // (skip it); the inner closure -> None means no dispatchable slot to steal.
