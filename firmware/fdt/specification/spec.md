@@ -250,6 +250,24 @@ pub enum NvmemError { NotFound, Invalid, ProviderUnavailable }
 pub struct RmemCell { pub base: u64, pub size: u64, pub offset: u32, pub bytes: u32, pub bits: Option<(u32, u32)> }
 pub fn rmem_cell(blob: &[u8], consumer: PropIter<'_>, id: &str) -> Result<RmemCell, NvmemError>;
 
+/// The `simple-framebuffer` node (Linux
+/// `Documentation/devicetree/bindings/display/simple-framebuffer.yaml`,
+/// #3681/#5683): selection fails closed because a bootloader-patched
+/// node is firmware's word, not proof. `Absent` (no enabled node)
+/// lets a consumer use another display source; `Refused` (enabled
+/// but incomplete, unpresentable format, bad geometry — whole-pixel
+/// stride, pixel-aligned base, window covering `stride * height`,
+/// scanout dimension limits — or straddling a `/reserved-memory`
+/// carve-out/initrd) registers nothing and must not fall back to
+/// allocating a second display. Wholly inside a carve-out or wholly
+/// outside one is accepted. The stated window of a geometrically
+/// sound node is reserved out of the allocator either way.
+pub enum SimpleFbSelection { Absent, Valid(SimpleFbNode),
+    Refused { node: Option<SimpleFbNode>, reason: SimpleFbRefusal } }
+pub fn simplefb::simple_framebuffer(blob: &[u8]) -> SimpleFbSelection;
+pub fn simplefb::simple_framebuffer_reservation(blob: &[u8])
+    -> Option<Reservation>;
+
 /// `#[doc(hidden)] pci::tests::{TreeNode, build_tree}`: the synthetic DTB
 /// builder used by this crate's and dependent crates' smokes.
 ```
@@ -278,6 +296,8 @@ pub fn rmem_cell(blob: &[u8], consumer: PropIter<'_>, id: &str) -> Result<RmemCe
 | `smoke_fdt_shared_dma_pool_and_memory_region` | pool acceptance, `linux,dma-default` last-wins, function `memory-region` |
 | `smoke_fdt_nvmem_rmem_fixed_layout_cells` | named cell through `#nvmem-cell-cells`, rmem region, `bits`, ENOENT/legacy/foreign/disabled/dynamic/other-layout/broken-sibling classification |
 | `smoke_fdt_nvmem_cell_with_two_arguments_is_invalid` | `#nvmem-cell-cells = <2>` is `-EINVAL` |
+| `smoke_simplefb_panther_selection` | 1080x2400 node in its carve-out valid + reserved; uncarved valid; absent/disabled/garbage absent |
+| `smoke_simplefb_refusals_fail_closed` | incomplete/unpresentable/bad-geometry/carve-out-and-initrd-straddle refusals; unpresentable window still reserved |
 
 ## 6. Out of scope (v0.1)
 

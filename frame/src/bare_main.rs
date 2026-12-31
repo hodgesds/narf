@@ -4694,18 +4694,21 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
             });
 
-            // Pi firmware framebuffer (Stage::Device, after the DT
-            // probe walk bound the mailbox): allocate over the
-            // VideoCore property interface and register as the
-            // generic scanout, so the fb console here and
-            // simpledrm at Stage::Late consume it exactly as a
-            // bootloader simplefb. No VC4/HVS driver exists yet;
-            // this is the firmware-display path Linux's
-            // bcm2708_fb uses. NotPresent wherever no mailbox
-            // bound (x86_64, QEMU virt) or a bootloader FB is
-            // already registered.
+            // Firmware framebuffer (Stage::Device, after the DT
+            // probe walk bound the mailbox): a bootloader-patched
+            // `simple-framebuffer` DT node (#3681, #5683) on any
+            // aarch64 board, or on the Pi an allocation over the
+            // VideoCore property interface, registered as the
+            // generic scanout so the fb console here and
+            // simpledrm at Stage::Late consume it. No VC4/HVS or
+            // DECON driver exists yet; this is the firmware-display
+            // path Linux's bcm2708_fb / simpledrm use. NotPresent
+            // wherever neither source exists (QEMU virt) or a
+            // bootloader FB is already registered. The early
+            // console is M1's (#5675); this is the Stage::Device
+            // console + DRM card path.
             #[cfg(target_arch = "aarch64")]
-            narf_init::register(narf_init::Stage::Device, "pi-firmware-fb", || {
+            narf_init::register(narf_init::Stage::Device, "firmware-fb", || {
                 use narf_graphics::{FbConsole, Pixel32};
                 if narf_fb::generic_phys().is_some() {
                     return narf_init::InitResult::Ok;
@@ -4731,49 +4734,56 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         Err(error) => {
                             let _ = writeln!(
                                 console::Writer,
-                                "  pi-firmware-fb: allocation failed: {error:?}"
+                                "  firmware-fb: mailbox allocation failed: {error:?}"
                             );
-                            Err(narf_init::InitResult::Error("pi firmware fb"))
+                            Err(narf_init::InitResult::Error("firmware fb mailbox"))
                         }
                     }
                 };
                 // A firmware-described simple-framebuffer node
-                // (#3681) wins over allocating a second display
-                // over the mailbox: firmware already owns that
-                // scanout. Only presentable formats with valid
-                // geometry register; anything else is named and
-                // the mailbox path decides.
-                let dt_fb = narf_bus::boot_dtb().and_then(|phys| {
+                // wins over allocating a second display over the
+                // mailbox: firmware already owns that scanout.
+                // Selection fails closed (#5683): an enabled node
+                // that is incomplete, unpresentable, or malformed
+                // registers nothing and does NOT fall back to the
+                // mailbox, which would fight the display firmware
+                // left scanning out. Only an absent node lets the
+                // mailbox path decide. The node's window was kept
+                // out of the allocator at boot
+                // (`simple_framebuffer_reservation`).
+                use narf_firmware_fdt::simplefb::SimpleFbSelection;
+                let dt_fb = narf_bus::boot_dtb().map_or(SimpleFbSelection::Absent, |phys| {
                     // SAFETY: boot DTB reserved in direct-mapped
                     // RAM; `discover` bounds by totalsize.
                     let blob = unsafe {
                         narf_firmware_fdt::discover(phys.raw() as usize, 4 * 1024 * 1024)
-                    }?;
-                    narf_firmware_fdt::simplefb::simple_framebuffer_node(blob)
+                    };
+                    blob.map_or(SimpleFbSelection::Absent, |blob| {
+                        narf_firmware_fdt::simplefb::simple_framebuffer(blob)
+                    })
                 });
                 let (fb_phys, fb_width, fb_height, fb_pitch, fb_bpp, fb_size, fb_source) =
                     match dt_fb {
-                        Some(node) if node.format.presentable() && node.geometry_valid() => (
+                        SimpleFbSelection::Valid(node) => (
                             node.base,
                             node.width,
                             node.height,
                             node.stride,
                             node.format.bpp(),
-                            node.size,
+                            // Map the scanout, not the whole stated
+                            // reg window: the window may carry a
+                            // carve-out far past stride * height.
+                            u64::from(node.stride) * u64::from(node.height),
                             "simple-framebuffer DT node",
                         ),
-                        Some(node) => {
+                        SimpleFbSelection::Refused { node, reason } => {
                             let _ = writeln!(
                                 console::Writer,
-                                "  pi-firmware-fb: simplefb {:?} {}x{} stride {} size {:#x} not presentable; mailbox decides",
-                                node.format, node.width, node.height, node.stride, node.size
+                                "  firmware-fb: simple-framebuffer refused ({reason:?} {node:?}); no console, no simpledrm card"
                             );
-                            match mailbox_fb() {
-                                Ok(fb) => fb,
-                                Err(result) => return result,
-                            }
+                            return narf_init::InitResult::NotPresent;
                         }
-                        None => match mailbox_fb() {
+                        SimpleFbSelection::Absent => match mailbox_fb() {
                             Ok(fb) => fb,
                             Err(result) => return result,
                         },
@@ -4795,10 +4805,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     Err(_) => {
                         let _ = writeln!(
                             console::Writer,
-                            "  pi-firmware-fb: could not map {:#x}",
+                            "  firmware-fb: could not map {:#x}",
                             fb_phys
                         );
-                        return narf_init::InitResult::Error("pi firmware fb map");
+                        return narf_init::InitResult::Error("firmware fb map");
                     }
                 };
                 narf_fb::register_generic(narf_graphics_driver::generic::GenericFb::new(
@@ -4810,7 +4820,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     // the scanout points at the WC mapping above.
                     let scanout = match narf_fb::select_active() {
                         Some(s) => s,
-                        None => return narf_init::InitResult::Error("pi firmware fb scanout"),
+                        None => return narf_init::InitResult::Error("firmware fb scanout"),
                     };
                     // SAFETY: as above; generic scanout over the
                     // mapped firmware allocation.
@@ -4821,7 +4831,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 }
                 let _ = writeln!(
                     console::Writer,
-                    "  pi-firmware-fb: {}x{} pitch {} at {:#x} ({})",
+                    "  firmware-fb: {}x{} pitch {} at {:#x} ({})",
                     fb_width,
                     fb_height,
                     fb_pitch,

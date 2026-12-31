@@ -825,6 +825,27 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
             };
             reservation_len += 1;
         }
+        // The firmware framebuffer (#5683): a bootloader-patched
+        // `simple-framebuffer` node may name plain RAM that no
+        // `/reserved-memory` carve-out covers. Firmware scans out
+        // of that window whether or not the console/simpledrm can
+        // present its format, so it leaves the allocator here,
+        // before any allocation can hand its pages out. A window
+        // already inside a reservation above (the normal
+        // carve-out shape) needs no second entry.
+        if let Some(fb) = narf_firmware_fdt::simplefb::simple_framebuffer_reservation(blob) {
+            let fb_end = fb.addr.saturating_add(fb.size);
+            let covered = reservations[..reservation_len]
+                .iter()
+                .any(|r| r.addr <= fb.addr && fb_end <= r.addr.saturating_add(r.size));
+            if !covered {
+                if reservation_len == reservations.len() {
+                    return Err(BootError::MemoryMapTooLarge);
+                }
+                reservations[reservation_len] = fb;
+                reservation_len += 1;
+            }
+        }
         if donate_low {
             // The 8-byte release word each parked secondary polls. The
             // buddy page-aligns donated pieces, so reserving the word

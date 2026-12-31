@@ -286,6 +286,7 @@ fn smoke_atomic_plane_has_required_props() -> TestResult {
         src_h: 480,
         in_fence_fd: None,
         props: None,
+        damage: Default::default(),
     };
 
     if ps.fb_id != Some(7) {
@@ -406,6 +407,7 @@ fn smoke_atomic_add_plane_with_fb() -> TestResult {
         src_h: 768,
         in_fence_fd: None,
         props: None,
+        damage: Default::default(),
     });
 
     if state.planes.len() != 1 {
