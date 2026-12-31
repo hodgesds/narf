@@ -7296,74 +7296,20 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
     // If the task is queued, update and (when its old CPU is no longer
     // allowed) move it before it can dispatch again. At most one READY lock is
     // held at a time; enqueue_on acquires the destination only after removal.
-    for (cpu, ready) in READY.iter().enumerate() {
-        let cpu_id = CpuId(cpu as u32);
-        let found = policy::with_scheduler(cpu_id, |scheduler| {
-            let mut queue = ready.lock();
-            let queue = queue.as_mut()?;
-            let pos = queue.iter().position(|slot| slot.id == id)?;
-            if !spread && affinity.allowed.contains(cpu_id) {
-                queue[pos].spec.affinity = affinity;
-                queue[pos].affinity_generation = affinity_generation;
-                return Some(None);
-            }
-            let mut slot = queue.remove(pos).expect("affinity slot disappeared");
-            slot.spec.affinity = affinity;
-            slot.affinity_generation = affinity_generation;
-            if let Some(scheduler) =
-                scheduler.filter(|policy| policy::observes_queue_events(*policy))
-            {
-                scheduler.on_task_queue_event(
-                    cpu_id,
-                    policy::TaskQueueEvent::Dequeued {
-                        task: policy::TaskMeta::from_slot(&slot),
-                        reason: policy::TaskDequeueReason::Migrated,
-                    },
-                );
-            }
-            Some(Some(slot))
-        });
-        if let Some(moved) = found {
-            let Some(moved) = moved else {
-                return;
-            };
-            let target = if spread {
-                target_cpu(&moved.spec)
-            } else {
-                requeue_cpu_for_affinity(affinity, cpu)
-            };
-            enqueue_on(target, moved, policy::TaskEnqueueReason::Migrated);
-            return;
-        }
-
-        let parked = {
-            let mut parked = PARKED[cpu].lock();
-            let slots = match parked.as_mut() {
-                Some(slots) => slots,
-                None => continue,
-            };
-            let Some(entry) = slots.get_mut(&id) else {
-                continue;
-            };
-            entry.slot.spec.affinity = affinity;
-            entry.slot.affinity_generation = affinity_generation;
-            if affinity.allowed.contains(cpu_id) {
-                return;
-            }
-            slots.remove(&id)
-        };
-        if let Some(entry) = parked {
-            // A wake may already have staged this task's activation node on
-            // the CPU it is leaving; take the node along.
-            unlink_parked_wake(cpu, &entry.slot.awake);
-            let target = requeue_cpu_for_affinity(affinity, cpu);
-            enqueue_on(target, entry.slot, policy::TaskEnqueueReason::Migrated);
+    // The queued and parked halves are separate frames: each holds a whole
+    // task slot while it migrates it, and keeping both slot locals (and the
+    // enqueue under them) in this frame made it several slots deep on every
+    // path that publishes an affinity.
+    for cpu in 0..READY.len() {
+        if publish_queued_affinity(cpu, id, affinity, affinity_generation, spread)
+            || publish_parked_affinity(cpu, id, affinity, affinity_generation)
+        {
             return;
         }
     }
 
     // The live slot is currently being polled (or is in the tiny
-    // poll-return→requeue interval). Its requeue path reads TASK_AFFINITY.
+    // poll-return to requeue interval). Its requeue path reads TASK_AFFINITY.
     // It may have no other reason to come back to its executor, so a CPU that
     // it has to leave is told to switch (`affine_move_task`). The fence pairs
     // with the one of the CPU that dispatches it: whoever comes second sees the
@@ -7374,6 +7320,90 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
             user_policy::request_resched(cpu);
         }
     }
+}
+
+/// The queued half of [`publish_task_affinity`] for one CPU: `true` when the
+/// task was there (updated in place, or removed and re-enqueued).
+#[inline(never)]
+fn publish_queued_affinity(
+    cpu: usize,
+    id: TaskId,
+    affinity: Affinity,
+    affinity_generation: u64,
+    spread: bool,
+) -> bool {
+    let cpu_id = CpuId(cpu as u32);
+    let ready = &READY[cpu];
+    let found = policy::with_scheduler(cpu_id, |scheduler| {
+        let mut queue = ready.lock();
+        let queue = queue.as_mut()?;
+        let pos = queue.iter().position(|slot| slot.id == id)?;
+        if !spread && affinity.allowed.contains(cpu_id) {
+            queue[pos].spec.affinity = affinity;
+            queue[pos].affinity_generation = affinity_generation;
+            return Some(None);
+        }
+        let mut slot = queue.remove(pos).expect("affinity slot disappeared");
+        slot.spec.affinity = affinity;
+        slot.affinity_generation = affinity_generation;
+        if let Some(scheduler) = scheduler.filter(|policy| policy::observes_queue_events(*policy)) {
+            scheduler.on_task_queue_event(
+                cpu_id,
+                policy::TaskQueueEvent::Dequeued {
+                    task: policy::TaskMeta::from_slot(&slot),
+                    reason: policy::TaskDequeueReason::Migrated,
+                },
+            );
+        }
+        Some(Some(slot))
+    });
+    let Some(moved) = found else {
+        return false;
+    };
+    if let Some(moved) = moved {
+        let target = if spread {
+            target_cpu(&moved.spec)
+        } else {
+            requeue_cpu_for_affinity(affinity, cpu)
+        };
+        enqueue_on(target, moved, policy::TaskEnqueueReason::Migrated);
+    }
+    true
+}
+
+/// The parked half of [`publish_task_affinity`] for one CPU.
+#[inline(never)]
+fn publish_parked_affinity(
+    cpu: usize,
+    id: TaskId,
+    affinity: Affinity,
+    affinity_generation: u64,
+) -> bool {
+    let cpu_id = CpuId(cpu as u32);
+    let parked = {
+        let mut parked = PARKED[cpu].lock();
+        let Some(slots) = parked.as_mut() else {
+            return false;
+        };
+        let Some(entry) = slots.get_mut(&id) else {
+            return false;
+        };
+        entry.slot.spec.affinity = affinity;
+        entry.slot.affinity_generation = affinity_generation;
+        if affinity.allowed.contains(cpu_id) {
+            return true;
+        }
+        slots.remove(&id)
+    };
+    let Some(entry) = parked else {
+        return false;
+    };
+    // A wake may already have staged this task's activation node on
+    // the CPU it is leaving; take the node along.
+    unlink_parked_wake(cpu, &entry.slot.awake);
+    let target = requeue_cpu_for_affinity(affinity, cpu);
+    enqueue_on(target, entry.slot, policy::TaskEnqueueReason::Migrated);
+    true
 }
 
 fn registered_affinity(id: TaskId) -> Option<Affinity> {
@@ -7934,7 +7964,7 @@ fn ensure_ready_capacity(cpu: usize, extra: usize) {
             if queue.len() + extra <= queue.capacity() || queue.len() > fresh.capacity() {
                 None
             } else {
-                fresh.extend(queue.drain(..));
+                fresh.take_from(queue);
                 Some(core::mem::replace(queue, fresh))
             }
         };
@@ -7966,7 +7996,7 @@ fn ensure_wake_capacity(cpu: usize, extra: usize) {
             if inbox.len() + extra <= inbox.capacity() || inbox.len() > fresh.capacity() {
                 None
             } else {
-                fresh.extend(inbox.drain(..));
+                fresh.take_from(&mut *inbox);
                 Some(core::mem::replace(&mut *inbox, fresh))
             }
         };
@@ -8338,7 +8368,8 @@ fn reset_parked_wakes(cpu: usize) {
 /// `true` when the inbox was empty before this push (mirrors `llist_add`'s
 /// "first entry" signal). Holds the inbox lock only for the `push_back`.
 fn wake_list_push(cpu: usize, slot: TaskSlot, reason: policy::TaskEnqueueReason) -> bool {
-    ensure_wake_capacity(cpu, 1);
+    // The caller made room first (`ensure_wake_capacity`), so the growth
+    // path is not nested under this frame's slot.
     let mut q = WAKE_INBOX[cpu].lock();
     let was_empty = q.is_empty();
     assert!(
@@ -8390,50 +8421,57 @@ fn activate_wake_list(cpu: usize) -> usize {
             WAKE_INBOX_LEN[cpu].store(q.len(), Ordering::Release);
             item
         };
-        let Some((mut slot, reason)) = item else {
+        let Some((slot, reason)) = item else {
             break;
         };
         activated += 1;
-        // Local enqueue: `cpu` is us, so `with_scheduler` takes only our own slot
-        // lock (the dispatch path already owns the round on this CPU) and
-        // attributes the Enqueued event to this CPU.
-        slot.awake.cpu.store(cpu as u32, Ordering::Relaxed);
-        if slot.awake.executor_runnable() {
-            note_runnable_peer(cpu as u32, slot.id.raw());
-        }
-        policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
-            let mut ready = READY[cpu].lock();
-            fold_before_queueing(&mut slot, cpu);
-            blocking::note_queued(cpu, &slot.awake);
-            push_ready_no_grow(
-                ready
-                    .as_mut()
-                    .expect("scheduler: wake-inbox drain before init"),
-                slot,
-            );
-            if let Some(scheduler) =
-                scheduler.filter(|policy| policy::observes_queue_events(*policy))
-            {
-                let slot = ready
-                    .as_ref()
-                    .and_then(|queue| queue.back())
-                    .expect("wake-inbox slot was just enqueued");
-                scheduler.on_task_queue_event(
-                    CpuId(cpu as u32),
-                    policy::TaskQueueEvent::Enqueued {
-                        task: policy::TaskMeta::from_slot(slot),
-                        reason,
-                    },
-                );
-            }
-        });
+        enqueue_activated_wake(cpu, slot, reason);
     }
     activated + drain_parked_wakes(cpu)
+}
+
+/// One staged wake folded into `READY[cpu]` by [`activate_wake_list`], in
+/// its own frame so the drain loop does not carry a task slot (and the
+/// policy event built from it) under every other call it makes.
+#[inline(never)]
+fn enqueue_activated_wake(cpu: usize, mut slot: TaskSlot, reason: policy::TaskEnqueueReason) {
+    // Local enqueue: `cpu` is us, so `with_scheduler` takes only our own slot
+    // lock (the dispatch path already owns the round on this CPU) and
+    // attributes the Enqueued event to this CPU.
+    slot.awake.cpu.store(cpu as u32, Ordering::Relaxed);
+    if slot.awake.executor_runnable() {
+        note_runnable_peer(cpu as u32, slot.id.raw());
+    }
+    policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
+        let mut ready = READY[cpu].lock();
+        fold_before_queueing(&mut slot, cpu);
+        blocking::note_queued(cpu, &slot.awake);
+        push_ready_no_grow(
+            ready
+                .as_mut()
+                .expect("scheduler: wake-inbox drain before init"),
+            slot,
+        );
+        if let Some(scheduler) = scheduler.filter(|policy| policy::observes_queue_events(*policy)) {
+            let slot = ready
+                .as_ref()
+                .and_then(|queue| queue.back())
+                .expect("wake-inbox slot was just enqueued");
+            scheduler.on_task_queue_event(
+                CpuId(cpu as u32),
+                policy::TaskQueueEvent::Enqueued {
+                    task: policy::TaskMeta::from_slot(slot),
+                    reason,
+                },
+            );
+        }
+    });
 }
 
 /// Sleeping tasks still observe capability revocation at an executor boundary,
 /// as they did when they lived in READY. The separate capped-slot index keeps
 /// the ordinary uncapped path O(1); teardown runs after the parked lock drops.
+#[inline(never)]
 fn reap_revoked_parked(cpu: usize) {
     if PARKED_CAPPED_COUNT[cpu].load(Ordering::Acquire) == 0 {
         return;
@@ -8834,6 +8872,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         // here the enqueuer does it, since the target's own tick may never
         // come. The target still gets its reschedule request (no IPI: it is
         // not halted), so this is still at most one IPI per enqueue.
+        ensure_wake_capacity(cpu, 1);
         wake_list_push(cpu, slot, reason);
         if fair {
             deadline::fair_queued(cpu);

@@ -206,7 +206,15 @@ pub(crate) fn can_do_without(cpu: usize) -> bool {
     if *tasks == 0 {
         return true;
     }
-    let rest = cpus().without(cpu);
+    let cpus = cpus();
+    if !cpus.contains(cpu) {
+        // It has no part in the bandwidth (already offline, or never online),
+        // so taking it offline takes nothing away. Refusing here would
+        // re-validate the promises of the CPUs that stay against a capacity
+        // this CPU never contributed to.
+        return true;
+    }
+    let rest = cpus.without(cpu);
     let (total, _, capacity) = total_of(*tasks, &rest);
     !rest.is_empty() && !Limits::now().overflows(capacity, total)
 }

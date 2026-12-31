@@ -434,6 +434,14 @@ impl Drop for DlTask {
         }
         self.replenish.cancel();
         self.inactive.cancel();
+        // Free the rest of the `LEAVING` chain one at a time, each unlinked
+        // before it drops, so dropping a chain is a loop and not a recursion
+        // as deep as the chain. (`retire` and `reset_for_test` already unlink
+        // before dropping; this keeps the bound wherever a task is dropped.)
+        let mut next = self.next.lock().take();
+        while let Some(task) = next {
+            next = task.next.lock().take();
+        }
     }
 }
 

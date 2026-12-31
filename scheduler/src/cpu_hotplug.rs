@@ -223,16 +223,44 @@ pub(crate) fn return_tasks() {
 /// Bind the kernel task `id` to `cpu`, which may be offline: then the task goes
 /// there when the CPU is back.
 pub(crate) fn bind_when_online(id: crate::TaskId, cpu: CpuId) {
-    {
-        let mut entries = TASK_AFFINITY[crate::task_affinity_shard(id)].lock();
+    let shard = crate::task_affinity_shard(id);
+    let returned = {
+        let mut entries = TASK_AFFINITY[shard].lock();
         let Some(entry) = entries.get_mut(&id) else {
             return;
         };
         entry.user_mask = CpuSet::single(cpu);
         entry.displaced = true;
+        // Only this task is moved, not every displaced task: this is called
+        // from worker creation on paths that must stay shallow, and a full
+        // `return_tasks` scan would publish (and possibly migrate) unrelated
+        // tasks from there.
+        let own = crate::effective_affinity(entry.user_mask, entry.cpuset_mask, None);
+        // It may have come back meanwhile: then it simply runs there. While
+        // it is gone the task works on the housekeeping CPUs, as a worker
+        // displaced by `cpu_down` does (`unbind_workers`), and returns with
+        // the CPU (`return_tasks` at `cpu_up`).
+        let (affinity, spread) = if crate::schedulable_cpu_bits(own.allowed).is_empty() {
+            (
+                Affinity {
+                    allowed: crate::isolation::housekeeping_cpus(),
+                    preferred: None,
+                },
+                true,
+            )
+        } else {
+            entry.displaced = false;
+            (own, false)
+        };
+        entry.affinity = affinity;
+        let generation = TASK_AFFINITY_GENERATION[shard]
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        Some((affinity, generation, spread))
+    };
+    if let Some((affinity, generation, spread)) = returned {
+        crate::publish_task_affinity(id, affinity, generation, spread);
     }
-    // It may have come back meanwhile.
-    return_tasks();
 }
 
 /// Whether an admitted realtime task is bound to `cpu`.

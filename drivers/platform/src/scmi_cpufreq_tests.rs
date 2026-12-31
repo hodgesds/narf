@@ -757,7 +757,8 @@ fn call_firmware(function: u32, arguments: [u64; 2]) -> u64 {
     for (at, value) in [u64::from(function), first, second].into_iter().enumerate() {
         LAST_CALL[at].store(value, Ordering::Relaxed);
     }
-    match CALLED.lock().clone() {
+    let called = CALLED.lock().clone();
+    match called {
         Some(peer) => PeerDoorbell(peer).ring(&[]).map_or(u64::MAX, |()| 0),
         None => u64::MAX,
     }

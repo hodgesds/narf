@@ -16,7 +16,7 @@ use narf_lib::cpumask::CpuMask;
 use crate::affinity::{Affinity, CpuId, CpuSet};
 use crate::budget::{CpuBudget, ResourceBudget};
 use crate::cpu_lifecycle::{
-    __test_reset_online_mask, cpu_bring_up, cpu_take_offline, CpuLifecycle,
+    __test_reset_online_mask, cpu_bring_up, cpu_take_offline, CpuLifecycle, HotPlugError,
 };
 use crate::policy::{cpu_state, CpuState, __test_set_cpu_state};
 use crate::{TaskId, TaskSpec, __with_kthreads_default_for_test as with_default};
@@ -311,11 +311,38 @@ fn smoke_offline_moves_default_tasks_on() -> TestResult {
 
     crate::__reset_queues_for_test();
     __test_reset_online_mask();
-    if up.is_err() || up_again.is_err() || up_at_last.is_err() {
-        return TestResult::Fail("the CPU did not come up");
-    }
-    if down.is_err() || down_again.is_err() {
-        return TestResult::Fail("a task kept its CPU online");
+    // Name the step and the error: a failed offline leaves the CPU recorded
+    // online, so the next bring-up reports `NoChange` and would otherwise
+    // mask which step actually refused.
+    let name = |step: &'static str, result: Result<(), HotPlugError>| match result {
+        Ok(()) => None,
+        Err(HotPlugError::NoChange) => Some(match step {
+            "up" => "up: NoChange",
+            "down" => "down: NoChange",
+            "up_again" => "up_again: NoChange",
+            "down_again" => "down_again: NoChange",
+            _ => "up_at_last: NoChange",
+        }),
+        Err(HotPlugError::Busy) => Some(match step {
+            "up" => "up: Busy",
+            "down" => "down: Busy",
+            "up_again" => "up_again: Busy",
+            "down_again" => "down_again: Busy",
+            _ => "up_at_last: Busy",
+        }),
+        Err(HotPlugError::AuthorityRevoked) => Some("authority revoked"),
+        Err(_) => Some("the CPU did not change state"),
+    };
+    for failure in [
+        name("up", up),
+        name("down", down),
+        name("up_again", up_again),
+        name("down_again", down_again),
+        name("up_at_last", up_at_last),
+    ] {
+        if let Some(failure) = failure {
+            return TestResult::Fail(failure);
+        }
     }
     if left || !RAN.load(Ordering::Acquire) {
         return TestResult::Fail("a default task was left on an offline CPU");

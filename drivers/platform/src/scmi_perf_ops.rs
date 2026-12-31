@@ -333,9 +333,11 @@ impl FastWindow for Registers {
 
 /// `devm_ioremap`: the [`MapWindow`] of this machine.
 pub(super) fn map_registers(phys: u64, size: usize) -> Option<Arc<dyn FastWindow>> {
-    use narf_memory::ioremap::{ioremap, MmioAttrs};
-    // SAFETY: the firmware says that these are for the kernel to use with it, and
-    // nobody else in the kernel does.
-    let mapping = unsafe { ioremap(phys, size as u64, MmioAttrs::Device) }.ok()?;
-    Some(Arc::new(Registers { va: mapping.va() }))
+    // SAFETY: the firmware says that these are for the kernel to use with it.
+    // It may name the same doorbell, or a window overlapping another domain's,
+    // for several fast channels, so the window is mapped shared rather than
+    // reserved: an exclusive claim would refuse the later channels and lose
+    // fast switching where the firmware offers it.
+    let region = unsafe { narf_bus::map_firmware_shared(phys, size as u64) }.ok()?;
+    Some(Arc::new(Registers { va: region.virt }))
 }
