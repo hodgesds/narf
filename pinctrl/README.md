@@ -24,16 +24,22 @@ enable/mask/type/polarity registers. The Qualcomm PMIC module handles that
 family's peripheral GPIO type registers (mode select, drive control, output
 value).
 
-The implementation is clean-room, built only from public documentation: the
-MIPI SPMI 2.0 specification, the publicly available DesignWare APB GPIO
+A fifth module, `gs201`, is a driver model rather than a codec: Samsung
+GS201 (Pixel 7) pinctrl/GPIO/wakeup-EINT, with device-tree-generic parsing
+of controllers, banks, pinmux states and `gpio-keys`, and register
+programming behind an `Mmio` trait so fixtures and (later) board glue share
+one code path. It is host/fixture-validated only; silicon validation is
+owed and its evidence/unknowns are stated in the module header.
+
+The codec implementation is clean-room, built only from public documentation:
+the MIPI SPMI 2.0 specification, the publicly available DesignWare APB GPIO
 databook material, and the Qualcomm PMIC peripheral register reference as it
-appears in public device headers. Those constants describe the device-side
-reality of the silicon, not any particular OS's interpretation of it; no GPL
-or Linux source was consulted.
+appears in public device headers. The `gs201` module's register geometry is
+evidence-grounded in the public Linux GS101 pinctrl driver and the stock
+GS201 device tree, cited in its header; no Linux code is copied.
 
 `narf-pinctrl` is `no_std`, `alloc`-backed, and carries strict lints
-(`forbid(unsafe_op_in_unsafe_fn)`, `deny(missing_debug_implementations)`). It
-has essentially no NARF dependencies beyond the kernel test harness, reflecting
-its role as a pure encoding layer other subsystems link against. The
-`kernel-test` feature compiles the in-kernel smoke suite that exercises the
-four codecs.
+(`forbid(unsafe_op_in_unsafe_fn)`, `deny(missing_debug_implementations)`). Its
+only NARF dependencies are the FDT parser (for `gs201` DT parsing) and the
+kernel test harness. The `kernel-test` feature compiles the in-kernel smoke
+suite that exercises the codecs and the GS201 fixtures.
