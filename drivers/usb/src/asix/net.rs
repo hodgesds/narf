@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use core::task::{Poll, Waker};
+use core::task::Poll;
 use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
 
 use narf_drivers_net_core::publish::{self, IfName, LinkSample};

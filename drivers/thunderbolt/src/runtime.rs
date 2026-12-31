@@ -111,7 +111,7 @@ pub(crate) fn start() -> narf_init::InitResult {
     super::pm::register();
     narf_power::system_pm::register_async_system_pm(
         super::pm::PM_NAME,
-        narf_lib::sync::shared_arc(super::sleep::CmSleep),
+        narf_lib::tcb_arena::TcbArc::new(super::sleep::CmSleep),
     );
     for (domain, pending) in native {
         // The registration acts for this function, so the PCI bus puts it

@@ -65,7 +65,6 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use narf_lib::tcb_arena::TcbArc;
 
 use crate::features::RegFile as _;

@@ -84,7 +84,6 @@
 //!   system resume publishes/unpublishes). An empty slot is never
 //!   idle-gated, so insertion into it stays detectable.
 
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;

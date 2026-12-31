@@ -3737,7 +3737,7 @@ pub(crate) fn start() -> bool {
     if family == Some(crate::amdgpu::Family::Phoenix) {
         narf_power::system_pm::register_async_system_pm(
             "amdgpu-phoenix-graphics",
-            narf_lib::sync::shared_arc(PhoenixSystemPm),
+            narf_lib::tcb_arena::TcbArc::new(PhoenixSystemPm),
         );
     }
     narf_scheduler::spawn(async {
