@@ -16,8 +16,8 @@ use narf_firmware_fdt::pci::tests::{build_rooted, TreeNode};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::{
-    parse_cpu_mask, parse_node, screen_temp_mc, AcpmTmuTransport, DtError, Gs201Tmu, NoTransport,
-    ThrottleState,
+    claimed_subwindow, parse_cpu_mask, parse_node, screen_temp_mc, AcpmTmuTransport, DtError,
+    Gs201Tmu, NoTransport, ThrottleState,
 };
 use crate::HwmonDevice;
 
@@ -299,4 +299,35 @@ fn smoke_gs201_thermal_throttle_model() -> TestResult {
 kernel_test_in!(
     "drivers/hwmon/gs201-thermal",
     smoke_gs201_thermal_throttle_model
+);
+
+/// Sibling sensors over one TMU-top window reuse the first sensor's
+/// claim whole or in part; a range escaping the claimed window, or
+/// naming another window, is not covered by it and must claim (and
+/// be refused busy on any overlap) rather than share unreserved
+/// bytes.
+fn smoke_gs201_thermal_claimed_window_reuse() -> TestResult {
+    let windows = [narf_bus::MmioRegion::over_memory(0x100a_0000, 0x800)];
+    let exact = claimed_subwindow(&windows, 0x100a_0000, 0x800);
+    let part = claimed_subwindow(&windows, 0x100a_0400, 0x400);
+    let exact_ok = matches!(exact, Some(w) if w.phys.raw() == 0x100a_0000 && w.len == 0x800);
+    let part_ok = matches!(part, Some(w) if w.phys.raw() == 0x100a_0400 && w.len == 0x400);
+    if !exact_ok || !part_ok {
+        return TestResult::Fail("a sibling sensor did not reuse the claimed window");
+    }
+    for (reg, size) in [
+        (0x100a_0000, 0x1000), // escapes past the end
+        (0x1009_f800, 0x800),  // ends where the window begins
+        (0x100b_0000, 0x800),  // the other TMU-top window
+        (0x100a_0000, 0),      // empty
+    ] {
+        if claimed_subwindow(&windows, reg, size).is_some() {
+            return TestResult::Fail("an uncovered range reused the claimed window");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/hwmon/gs201-thermal",
+    smoke_gs201_thermal_claimed_window_reuse
 );
