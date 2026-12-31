@@ -623,9 +623,8 @@ impl Player {
                 if now_ms >= ends_at_ms {
                     self.state = PlayState::Idle;
                 } else {
-                    bus.set_level(level).map_err(|e| {
+                    bus.set_level(level).inspect_err(|_| {
                         self.state = PlayState::Fault;
-                        e
                     })?;
                     self.state = PlayState::Playing { level, ends_at_ms };
                 }
