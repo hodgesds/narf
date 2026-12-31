@@ -1797,7 +1797,9 @@ fn register_inner(
     // the initial namespace's first: a listing of one namespace, and its
     // packets, look at no other namespace's devices.
     let at = v.partition_point(|i| i.net_ns_id <= net_ns_id);
-    let entry = NetIfaceEntry {
+    // Boxed while it is built: an entry by value is KiB of this frame,
+    // which is on the frame gate's worst path.
+    let entry = Box::new(NetIfaceEntry {
         name: name.clone(),
         ifname: Arc::from(ifname),
         mac,
@@ -1900,19 +1902,19 @@ fn register_inner(
         sw_netstats: false,
         requested: matches!(claim, Claim::User { .. }),
         _memory: None,
-    };
-    v.insert(at, entry);
+    });
+    v.insert(at, *entry);
     walk::changed(net_ns_id, walk::Counted::Devices);
     // `register_netdevice` → NETDEV_REGISTER for a new device (a re-probe
     // or rebind of a known one keeps its registration).
     let registered = if old.is_none() {
-        v.get(at).map(snapshot)
+        v.get(at).map(|entry| Box::new(snapshot(entry)))
     } else {
         None
     };
     drop(g);
     if let Some(old) = old.as_ref() {
-        monitor::invalidate(&snapshot(old));
+        monitor::invalidate(&Box::new(snapshot(old)));
     }
     drop(_capture);
     if let Some(retired) = retired_native {

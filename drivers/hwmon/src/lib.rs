@@ -32,6 +32,7 @@ pub mod bme280_tmp102;
 pub mod cooling;
 pub mod coretemp;
 pub mod dell_smm;
+pub mod gs201_thermal;
 pub mod ina219;
 pub mod ina226;
 pub mod isa;
@@ -359,6 +360,10 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "hwmon-bcm-thermal", || {
         bcm_thermal::register_dt_driver();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Subsys, "hwmon-gs201-thermal", || {
+        gs201_thermal::register_dt_driver();
         InitResult::Ok
     });
     // Stage::Late: sysfs bridge runs after all Stage::Subsys driver probes.

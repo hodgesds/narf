@@ -91,7 +91,7 @@ pub mod stream_socket;
 pub mod sync_wait;
 pub(crate) mod tcb_map;
 pub use super_active::{active_of, flush_deactivations, sync_filesystem, InodeHold, SuperActive};
-pub use sync_wait::{wait_sync, wait_sync_can_complete};
+pub use sync_wait::{wait_sync, wait_sync_boxed, wait_sync_can_complete};
 pub mod atime;
 pub mod block_node;
 #[cfg(feature = "cgroup")]

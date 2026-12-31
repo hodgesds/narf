@@ -2398,7 +2398,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             return Err(FsError::NoDeviceAddress);
         }
         if inode.is_some_and(|i| i.is_regular()) && self.is_encrypted() {
-            narf_filesystem::wait_sync(self.contents_key())?;
+            narf_filesystem::wait_sync_boxed(|| self.contents_key())?;
         }
         Ok(None)
     }
@@ -3000,8 +3000,10 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     /// The directory's `system.posix_acl_default` in uapi form, for the
     /// VFS's `posix_acl_create` at create time.
     fn default_acl(&self) -> Option<Vec<u8>> {
-        narf_filesystem::wait_sync(self.xattr_get(narf_filesystem::XATTR_NAME_POSIX_ACL_DEFAULT))
-            .ok()
+        narf_filesystem::wait_sync_boxed(|| {
+            self.xattr_get(narf_filesystem::XATTR_NAME_POSIX_ACL_DEFAULT)
+        })
+        .ok()
     }
 
     fn set_xattr<'a>(&'a self, name: &'a str, value: &'a [u8], flags: u32) -> FsFuture<'a, ()> {

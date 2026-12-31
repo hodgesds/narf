@@ -276,7 +276,7 @@ static DISCOVERING: SharedRegistryLock<BTreeMap<u16, u8>> =
 /// UNBLOCK_DEVICE 0x0027): `[address_type, bd_addr]` keys, the
 /// same peer key shape as [`PENDING_PAIR`]. Linux keeps this as
 /// the hdev reject list. The passive scan passes blocked peers
-/// over, a PAIR_DEVICE for one waits, and the pump ends the link of
+/// over, a PAIR_DEVICE for one is refused, and the pump ends the link of
 /// one that completes anyway (inbound or paged). A link from before
 /// stays.
 static BLOCKED: SharedRegistryLock<BTreeMap<u16, BTreeSet<[u8; 7]>>> =
@@ -1273,6 +1273,12 @@ fn pair_device_start(index: u16, from: MgmtSocket, params: &[u8]) -> Result<(), 
     }
     if current_settings(index) & SETTING_POWERED == 0 {
         return Err(STATUS_NOT_POWERED);
+    }
+    let mut blocked_key = [0u8; 7];
+    blocked_key[0] = addr_type;
+    blocked_key[1..].copy_from_slice(&params[..6]);
+    if is_blocked(index, &blocked_key) {
+        return Err(STATUS_REJECTED);
     }
     // An LE peer that is known here goes by its identity (Linux
     // `hci_bdaddr_is_paired`, `hci_connect_le`).
@@ -4768,6 +4774,7 @@ mod tests {
         let index =
             controller::register_ready_transport(transport, controller::ControllerInfo::default())
                 as u16;
+        facts::__test_set(index, facts::Facts::default());
 
         let cleanup = || {
             crate::transport::__test_reset();
@@ -4925,6 +4932,7 @@ mod tests {
         let index =
             controller::register_ready_transport(transport, controller::ControllerInfo::default())
                 as u16;
+        facts::__test_set(index, facts::Facts::default());
 
         let cleanup = || {
             crate::transport::__test_reset();
@@ -5010,6 +5018,7 @@ mod tests {
         let index =
             controller::register_ready_transport(transport, controller::ControllerInfo::default())
                 as u16;
+        facts::__test_set(index, facts::Facts::default());
         let saw_index_added = CAPTURED.lock().iter().any(|e| {
             e.len() >= 6
                 && u16::from_le_bytes([e[0], e[1]]) == EV_INDEX_ADDED
@@ -5946,9 +5955,10 @@ mod tests {
             peer,
             0,
         );
-        for status in [STATUS_SUCCESS, STATUS_FAILED] {
-            ok &= echoes(&add(peer, 0, 1), OP_ADD_DEVICE, status, peer, 0);
-        }
+        ok &= echoes(&add(peer, 0, 1), OP_ADD_DEVICE, STATUS_SUCCESS, peer, 0);
+        // A duplicate BR/EDR accept-list entry is EEXIST on the
+        // write, with no mgmt reply (see smoke_mgmt_add_device_bredr).
+        ok &= add(peer, 0, 1).is_empty();
         ok &= echoes(
             &add(rpa, 2, 2),
             OP_ADD_DEVICE,
@@ -6015,13 +6025,7 @@ mod tests {
             [0; 6],
             1,
         );
-        ok &= echoes(
-            &remove(peer, 0),
-            OP_REMOVE_DEVICE,
-            STATUS_INVALID_PARAMS,
-            peer,
-            0,
-        );
+        ok &= echoes(&remove(peer, 0), OP_REMOVE_DEVICE, STATUS_SUCCESS, peer, 0);
         ok &= echoes(&remove(peer, 1), OP_REMOVE_DEVICE, STATUS_SUCCESS, peer, 1);
         ok &= echoes(
             &remove(peer, 1),

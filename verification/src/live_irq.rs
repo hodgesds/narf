@@ -349,10 +349,30 @@ fn ioapic_level_line_delivers_after_each_eoi() -> TestResult {
         let ticks = (hpet::frequency_hz() / 1000).max(hpet::MIN_PROG_TICKS * 8);
         for round in 1..=3 {
             HPET_ARMED.fetch_add(1, Ordering::AcqRel);
-            let deadline = hpet::read_counter().wrapping_add(ticks);
-            // SAFETY: the test owns comparator `n`; vector and route are in
-            // place.
-            if unsafe { hpet::arm_oneshot_checked(n, gsi as u8, deadline) }.is_err() {
+            // `Expired` is the documented retryable outcome: the
+            // counter reached the deadline while the comparator was
+            // being programmed (several MMIO exits; under TCG that
+            // can exceed the 1 ms horizon), and a comparator matches
+            // on equality, so the arm must be retried further out —
+            // the same re-arm the timer pump does. Any other error
+            // is a real failure. Main CI 52852392234 failed here
+            // with the arm error collapsed into one message.
+            let mut horizon = ticks;
+            let mut armed = false;
+            for _ in 0..10 {
+                let deadline = hpet::read_counter().wrapping_add(horizon);
+                // SAFETY: the test owns comparator `n`; vector and
+                // route are in place.
+                match unsafe { hpet::arm_oneshot_checked(n, gsi as u8, deadline) } {
+                    Ok(()) => {
+                        armed = true;
+                        break;
+                    }
+                    Err(hpet::ArmError::Expired) => horizon = horizon.saturating_mul(2),
+                    Err(_) => break,
+                }
+            }
+            if !armed {
                 return Err(TestResult::Fail("could not arm the HPET comparator"));
             }
             let delivered = wait_with_irqs(DELIVERY_NS, || {

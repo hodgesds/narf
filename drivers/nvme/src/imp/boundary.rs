@@ -311,9 +311,24 @@ mod tests {
         let Some(word) = domain_heap::alloc(layout, DomainId::DRIVER_0) else {
             return TestResult::Fail("no page keyed to another domain");
         };
-        // Control: writable with every key open.
-        // SAFETY: eight aligned bytes just allocated.
-        unsafe { core::ptr::write_volatile(word.cast::<u64>(), 0xA5A5_A5A5_A5A5_A5A5) };
+        // Control: writable inside DRIVER_0's scope. Neutral FRAME
+        // rights deny every driver key, so the write must enter
+        // the domain scope explicitly; writing it from FRAME
+        // context took an unguarded PF_PK write fault and killed
+        // the kernel before the probe was even armed (main CI
+        // 52852392234, Fatal exception in this fixture).
+        {
+            use narf_arch::DomainPrimitive;
+            // SAFETY: widen to FRAME+TCB+DRIVER_0 to write the
+            // domain page from frame context; restored below.
+            let saved = unsafe { narf_arch::Domain::enter_irq_scope(DomainId::DRIVER_0.raw()) };
+            // SAFETY: eight aligned bytes just allocated.
+            unsafe { core::ptr::write_volatile(word.cast::<u64>(), 0xA5A5_A5A5_A5A5_A5A5) };
+            if let Some(saved) = saved {
+                // SAFETY: matching entry above.
+                unsafe { narf_arch::Domain::exit_domain(saved) };
+            }
+        }
         // The same scope with FRAME open, so that the fault can be taken.
         let scope_pkrs = closed_pkrs & !(KEY_MASK << frame);
         let recovery: u64;

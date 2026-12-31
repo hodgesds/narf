@@ -207,8 +207,13 @@ pub fn commit_limit() -> u64 {
         0 => {
             let huge = crate::hugetlb::hugetlb_total_bytes() / crate::PAGE_SIZE;
             let ram = (crate::frame::managed_pages()).saturating_sub(huge);
-            // An int among unsigned longs: one below 0 is no limit in effect.
-            ram.wrapping_mul(i64::from(overcommit_ratio()) as u64) / 100
+            // An int among unsigned longs: one below 0 is no limit in
+            // effect. Spell that out rather than relying on the
+            // wrapping product, which is 0 when no RAM is managed yet.
+            match overcommit_ratio() {
+                ratio if ratio < 0 => u64::MAX / 100,
+                ratio => ram.wrapping_mul(ratio as u64) / 100,
+            }
         }
         kbytes => kbytes >> KB_SHIFT,
     };

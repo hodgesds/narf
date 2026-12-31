@@ -683,6 +683,7 @@ pub unsafe fn new_user_ttbr0() -> Result<PhysAddr, PageTableAllocError> {
     }
     // Never refused, and the caller makes up for it.
     let _ = crate::kmem::charge_table(phys, false);
+    crate::frame::__pagetable_register(phys.raw());
     Ok(phys)
 }
 
@@ -798,6 +799,7 @@ pub(crate) unsafe fn free_user_ttbr0_tree_with_4kb_leaves(
 
     #[inline]
     fn queue_reclaimed(frames: &mut Vec<PhysFrame>, phys: PhysAddr) {
+        crate::frame::__pagetable_unregister(phys.raw());
         frames.push(PhysFrame::new(phys));
         if frames.len() == FREE_BATCH_FRAMES {
             flush_reclaimed(frames);
@@ -961,6 +963,7 @@ unsafe fn next_table_charged(
             core::mem::size_of::<PageTable>(),
         );
     }
+    crate::frame::__pagetable_register(next.raw());
     link_table(entry, next);
     Ok(next)
 }

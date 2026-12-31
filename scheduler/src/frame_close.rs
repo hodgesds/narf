@@ -246,9 +246,15 @@ fn run_unit(work: CopyIn<PilotWork>, grant: *mut u8, frame_closed: bool) -> Copy
         // Verification only: load a FRAME-keyed word. With FRAME
         // closed this is the contained PF_PK; in the ordinary
         // scope it simply reads. The address is a static in this
-        // crate (FRAME key 0).
+        // crate (FRAME key 0). The read is volatile: an unused
+        // relaxed atomic load is elided by the compiler, which
+        // left the closed scope unfaulted and the fixture
+        // reporting the fault uncontained (main CI 52852392234).
         static FRAME_WORD: AtomicU64 = AtomicU64::new(0xF12A_4E00);
-        let _ = FRAME_WORD.load(Ordering::Relaxed);
+        // SAFETY: FRAME_WORD is a live static; the volatile read
+        // is the deliberate fault in the closed scope and an
+        // ordinary read in the open scope.
+        let _ = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(FRAME_WORD).cast::<u64>()) };
     }
     let mut checksum = work.seed ^ u64::from(work.slot) ^ (u64::from(work.status) << 32);
     for i in 0..PATTERN_WORDS {

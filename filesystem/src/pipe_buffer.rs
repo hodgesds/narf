@@ -89,7 +89,9 @@ fn with_pinned_bytes<R>(
     len: usize,
     read: impl FnOnce(&[u8]) -> R,
 ) -> R {
-    let mut staging = [0u8; PIPE_BUF];
+    // On the heap: a page of staging in this frame headed the frame
+    // gate's worst direct-call path on both arches.
+    let mut staging = alloc::vec![0u8; len];
     pin.copy_into(offset, &mut staging[..len]);
     read(&staging[..len])
 }

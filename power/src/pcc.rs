@@ -40,7 +40,6 @@ use narf_acpi::{PccGas, PccReg, PccSubspace};
 use narf_aml::oregion::{FieldAccessError, OpRegionInfo};
 use narf_arch::mmio;
 use narf_bus::PortRegion;
-use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sync::SharedRegistryLock;
 
 /// Bytes of the shared-memory signature the OpRegion skips
