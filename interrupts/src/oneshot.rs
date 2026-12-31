@@ -54,8 +54,6 @@ struct State {
     /// never race a delivery that has just masked the line.
     masked: IrqSafeSpinLock<bool>,
     fires: AtomicU64,
-    /// Dispatch vector, for the wake-delivery check.
-    vector: u8,
     /// This owner armed the line for system wake ([`Line::set_wake`]).
     wake: AtomicBool,
 }
@@ -113,7 +111,6 @@ fn handler(cookie: u64) -> IrqStatus {
         *masked = true;
     }
     state.fires.fetch_add(1, Ordering::AcqRel);
-    crate::wake::note_delivery(state.vector);
     (state.notify)();
     IrqStatus::Handled
 }
@@ -185,7 +182,6 @@ impl Line {
                 notify,
                 masked: IrqSafeSpinLock::new(true),
                 fires: AtomicU64::new(0),
-                vector,
                 wake: AtomicBool::new(false),
             });
             let action = action(&state, name, domain);
@@ -260,7 +256,6 @@ impl Line {
                 notify,
                 masked: IrqSafeSpinLock::new(true),
                 fires: AtomicU64::new(0),
-                vector,
                 wake: AtomicBool::new(false),
             });
             let trigger = if level {

@@ -415,6 +415,10 @@ impl Ring {
         }
         decode(((flags >> 12) & 15) as u8, &bytes[..len]).map(Some)
     }
+    /// Whether the ring has MSI-X, rather than being polled.
+    pub(crate) fn has_irq(&self) -> bool {
+        self.irq.is_some()
+    }
     pub async fn wait(&self, millis: u64) {
         let deadline = narf_time::Deadline::after_ms(millis);
         if let Some(irq) = &self.irq {

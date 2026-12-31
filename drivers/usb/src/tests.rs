@@ -810,6 +810,7 @@ fn fake_hub_binding(slot_id: u8, num_ports: u8) -> crate::attach::HubBinding {
                 poweron_time_2ms: 0,
                 device_removable: 0,
                 controller_current: 0,
+                wakeup_delay_ns: 0,
             },
             speed: crate::xhci::PortSpeed::High,
             device_protocol: 1,
@@ -2835,8 +2836,9 @@ extern "C" fn module_usb_smoke_probe(_dev_token: u64, _reserved: u64) -> i32 {
 fn smoke_usb_class_registry_module_matches() -> TestResult {
     use crate::class_registry::{module_candidates, module_match_count, module_usb_token};
     use narf_bus::module_usb::{
-        register_module_usb_driver, unregister_module_usb_drivers, ModuleUsbMatch, MATCH_INT_CLASS,
-        MATCH_INT_PROTOCOL, MATCH_INT_SUBCLASS, MATCH_VENDOR_PRODUCT,
+        register_module_usb_driver, unregister_module_usb_drivers, ModuleUsbMatch,
+        DRIVER_RESET_RESUME, MATCH_INT_CLASS, MATCH_INT_PROTOCOL, MATCH_INT_SUBCLASS,
+        MATCH_VENDOR_PRODUCT,
     };
     const OWNER_A: u64 = 0x5A5A_0001;
     const OWNER_B: u64 = 0x5A5A_0002;
@@ -2868,6 +2870,42 @@ fn smoke_usb_class_registry_module_matches() -> TestResult {
     };
     if by_class.vendor_id != 0 || by_class.product_id != 0 {
         return TestResult::Fail("class-only module match kept a VID/PID");
+    }
+    // The reset-resume flag selects no device by itself.
+    let kept = ModuleUsbMatch::from_flags(flags | DRIVER_RESET_RESUME, 0, 0, 0x02, 0x0E, 0x00);
+    if by_class.reset_resume
+        || kept
+            != Ok(ModuleUsbMatch {
+                reset_resume: true,
+                ..by_class
+            })
+        || ModuleUsbMatch::from_flags(DRIVER_RESET_RESUME, 1, 1, 0, 0, 0) != Err(-22)
+    {
+        return TestResult::Fail("the reset-resume flag changed what a match selects");
+    }
+    let flag = narf_bus::module_usb::DRIVER_SUPPORTS_AUTOSUSPEND;
+    let sleepy = ModuleUsbMatch::from_flags(flags | flag, 0, 0, 0x02, 0x0E, 0x00);
+    if by_class.supports_autosuspend
+        || sleepy
+            != Ok(ModuleUsbMatch {
+                supports_autosuspend: true,
+                ..by_class
+            })
+        || ModuleUsbMatch::from_flags(flag, 1, 1, 0, 0, 0) != Err(-22)
+    {
+        return TestResult::Fail("the autosuspend flag changed what a match selects");
+    }
+    let flag = narf_bus::module_usb::DRIVER_DISABLE_HUB_INITIATED_LPM;
+    let awake = ModuleUsbMatch::from_flags(flags | flag, 0, 0, 0x02, 0x0E, 0x00);
+    if by_class.disable_hub_initiated_lpm
+        || awake
+            != Ok(ModuleUsbMatch {
+                disable_hub_initiated_lpm: true,
+                ..by_class
+            })
+        || ModuleUsbMatch::from_flags(flag, 1, 1, 0, 0, 0) != Err(-22)
+    {
+        return TestResult::Fail("the link power flag changed what a match selects");
     }
 
     // SAFETY: `probe` is a valid `ModuleProbeFn` for the program's lifetime.
@@ -3971,6 +4009,7 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
         hub_port: None,
         last_stream: None,
         suspended_stream: None,
+        resets: 0,
     };
     let config = device.decoder_config().bounds;
     if config != ReassemblyConfig::stream_based(16, 0) {
@@ -8313,6 +8352,7 @@ fn smoke_usb_hub_multi_tt_child_topology() -> TestResult {
             poweron_time_2ms: 50,
             device_removable: 0,
             controller_current: 100,
+            wakeup_delay_ns: 0,
         },
         speed: PortSpeed::High,
         device_protocol: HUB_PROTOCOL_MULTI_TT,
@@ -9357,6 +9397,20 @@ fn smoke_uac_bind_plan_uac2_clock_selector() -> TestResult {
 }
 kernel_test_in!("drivers/usb/uac", smoke_uac_bind_plan_uac2_clock_selector);
 
+/// After a reset only the clock selector is set at once. The interface, the rate
+/// and the mixer have their own time.
+fn smoke_uac_reset_sets_the_clock_selector() -> TestResult {
+    use crate::uac::{build_bind_plan, choose_stream_default, reset_steps, UacTopology};
+    let topo = UacTopology::parse(&uac2_selector_clock_mixer_config()).expect("topo");
+    let choice = choose_stream_default(&topo.streams[0], topo.version).expect("choice");
+    let plan = build_bind_plan(&topo, 1, &[choice]);
+    if reset_steps(plan.clone()) != plan[2..4] {
+        return TestResult::Fail("a reset sends more or less than the selector's requests");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/uac", smoke_uac_reset_sets_the_clock_selector);
+
 fn smoke_uac_selector_pin_switch_needed() -> TestResult {
     use crate::uac::{record_response, selector_pin_switch_needed, BindOutcome, ResponseSlot};
     let mut outcome = BindOutcome::default();
@@ -9597,6 +9651,8 @@ struct FakeControlTransport {
     mute: narf_lib::sync::IrqSafeSpinLock<u8>,
     volume: narf_lib::sync::IrqSafeSpinLock<[u8; 2]>,
     fail: core::sync::atomic::AtomicBool,
+    /// SET_INTERFACE requests seen.
+    interfaces: core::sync::atomic::AtomicU32,
 }
 
 impl FakeControlTransport {
@@ -9605,6 +9661,7 @@ impl FakeControlTransport {
             mute: narf_lib::sync::IrqSafeSpinLock::new(0),
             volume: narf_lib::sync::IrqSafeSpinLock::new([0, 0]),
             fail: core::sync::atomic::AtomicBool::new(false),
+            interfaces: core::sync::atomic::AtomicU32::new(0),
         }
     }
 }
@@ -9612,14 +9669,19 @@ impl FakeControlTransport {
 impl crate::uac_card::ControlTransport for FakeControlTransport {
     fn control_out(
         &self,
-        _rt: u8,
-        _req: u8,
+        rt: u8,
+        req: u8,
         value: u16,
         _index: u16,
         data: &[u8],
     ) -> Result<(), narf_drivers_sound::SoundError> {
         if self.fail.load(core::sync::atomic::Ordering::SeqCst) {
             return Err(narf_drivers_sound::SoundError::BadState);
+        }
+        if (rt, req) == (0x01, crate::control::REQ_SET_INTERFACE) {
+            self.interfaces
+                .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            return Ok(());
         }
         match (value >> 8) as u8 {
             crate::uac::FU_CS_MUTE => {
@@ -11905,6 +11967,75 @@ kernel_test_in!(
     smoke_uvc_v4l2_controls_from_descriptors_e2e
 );
 
+/// `uvc_resume` after a reset: the streaming interface gets
+/// SET_INTERFACE(0) before anything else, then the control that somebody
+/// changed gets its value again. The others are the camera's own.
+fn smoke_uvc_reset_resume_restores_the_controls() -> TestResult {
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    let transport = Arc::new(FixtureTransport::new(false, false, Vec::new()));
+    transport.set_control_table(uvc_fixture_control_table());
+    *UVC_FIXTURE_TRANSPORT.lock() = Some(transport.clone());
+    let bound = narf_scheduler::block_on(crate::uvc::try_bind_video_with_transport(
+        &*transport,
+        7,
+        &uvc_fixture_config_blob_with_controls(),
+        None,
+    ));
+    let Ok(idx) = bound else {
+        return TestResult::Fail("bind against the modelled controls camera failed");
+    };
+    let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
+    if !uvc_fixture_controls(node) {
+        return TestResult::Fail("the modelled camera's units should be installed");
+    }
+    let Some(dev) = narf_drivers_video::devfs_bridge::get_device(node) else {
+        return TestResult::Fail("registered video device missing");
+    };
+    let events: FixtureEvents = Arc::new(IrqSafeSpinLock::new(
+        narf_drivers_video::v4l2_ioctl::FdEvents::new(),
+    ));
+    let ctx = FixtureCtx::new();
+    // S_CTRL of the brightness.
+    ctx.put_u32(0, 0x0098_0900);
+    ctx.put_i32(4, 10);
+    if fixture_ioctl(&dev, &events, &ctx, fixture_ioc(3, 28, 8)) != Ok(0) {
+        return TestResult::Fail("setting the brightness failed");
+    }
+    let before = transport.log().len();
+    narf_scheduler::block_on(crate::uvc::reset_resume_with(&*transport, 7));
+    let sent = transport.log().split_off(before);
+    let resets = crate::uvc::UVC_DEVICES.lock()[idx].resets;
+    if resets != 1 {
+        return TestResult::Fail("the reset should be counted, for who listens to the camera");
+    }
+    if !matches!(
+        &sent[..],
+        [FixtureXfer::SetInterface { alt: 0, .. }, FixtureXfer::SetControl(2, 0x02, value)]
+            if value[..] == [10, 0]
+    ) {
+        return TestResult::Fail("wrong requests after the reset");
+    }
+    // A camera on another slot was not reset.
+    narf_scheduler::block_on(crate::uvc::reset_resume_with(&*transport, 8));
+    if transport.log().len() != before + sent.len() {
+        return TestResult::Fail("another device's reset reached the camera");
+    }
+    // After a reset of the controller it stays, if it goes on.
+    crate::uvc::detach_all_uvc(0, &[7]);
+    let kept = crate::uvc::is_bound(0, 7);
+    crate::uvc::detach_all_uvc(0, &[]);
+    *UVC_FIXTURE_TRANSPORT.lock() = None;
+    if !kept || crate::uvc::is_bound(0, 7) {
+        return TestResult::Fail("the wrong camera went with the reset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uvc",
+    smoke_uvc_reset_resume_restores_the_controls
+);
+
 /// `uvc_query_ctrl` and `uvc_set_video_ctrl`: each class request has a limit of its own,
 /// that for the settings of a stream by the parameter `timeout`.
 fn smoke_uvc_requests_have_a_time_limit() -> TestResult {
@@ -12879,7 +13010,7 @@ fn smoke_uvc_detach_drops_binding_and_node() -> TestResult {
     if crate::uvc::attached_uvc_count() != 1 {
         return TestResult::Fail("repeat/unknown detach must not change the registry");
     }
-    crate::uvc::detach_all_uvc(0);
+    crate::uvc::detach_all_uvc(0, &[]);
     if crate::uvc::attached_uvc_count() != 0 {
         return TestResult::Fail("wholesale detach must clear every binding");
     }
@@ -13040,8 +13171,95 @@ fn smoke_uac_dispatch_unbind_reaches_unbind() -> TestResult {
 }
 kernel_test_in!("drivers/usb/uac", smoke_uac_dispatch_unbind_reaches_unbind);
 
-fn smoke_uac_pm_suspend_refuses_live_lease() -> TestResult {
+/// A sound card stays awake while a stream is open, and may suspend after that.
+/// A suspend makes the next stream set the device up again.
+fn smoke_uac_open_stream_keeps_the_device_awake() -> TestResult {
     use crate::uac::{BindOutcome, UacTopology};
+    use crate::usbdev::{self, Owner, UsbDevSpec};
+    use crate::xhci::PortSpeed;
+    use core::sync::atomic::Ordering;
+    use narf_drivers_sound::hardware::PcmDevice;
+    // No controller has this number.
+    const CONTROLLER: u8 = 6;
+    let reset = || {
+        crate::uac::__reset_uac_for_test();
+        usbdev::__reset_for_test();
+        crate::usb_power::__reset_for_test();
+    };
+    let cfg = uac1_headset_config();
+    let topo = UacTopology::parse(&cfg).expect("topo");
+    let mut choices = alloc::vec::Vec::new();
+    for s in &topo.streams {
+        choices.push(crate::uac::choose_stream_default(s, topo.version).expect("choice"));
+    }
+    let state =
+        crate::uac_card::UacCardState::from_bind(9, &topo, &choices, &BindOutcome::default());
+    state.controller.store(CONTROLLER, Ordering::Release);
+    reset();
+    crate::uac::__push_uac_for_test(crate::uac::UacDevice {
+        controller: CONTROLLER,
+        slot_id: 9,
+        ac_iface: 0,
+        iso_out_dci: 0,
+        iso_in_dci: 0,
+        card: Some(state.clone()),
+        card_error: None,
+    });
+    let mut dev = usbdev::__spec_for_test(UsbDevSpec {
+        controller: CONTROLLER,
+        slot: 9,
+        busnum: 7,
+        devnum: 9,
+        root_port: 1,
+        route: 0x2,
+        devpath: alloc::string::String::from("1.2"),
+        speed: PortSpeed::Full,
+        descriptor: [18, 1, 0, 2, 0, 0, 0, 64, 1, 0, 1, 0, 0, 1, 0, 0, 0, 1],
+        configs: alloc::vec![cfg],
+        config: 1,
+    });
+    dev.parent_slot = Some(1);
+    let dev = usbdev::__insert_dev_for_test(dev);
+    crate::usb_power::track(&dev);
+    let _ = dev.claim(0, Owner::Driver("snd-usb-audio"));
+    let may_suspend = || crate::usb_power::wakeup_if_idle(&dev) == Some(false);
+    let before = may_suspend();
+    let stream = crate::uac_card::UsbAudioCard(state.clone()).open(false, 0);
+    let opened = stream.is_ok();
+    let during = may_suspend();
+    drop(stream);
+    let after = may_suspend();
+    crate::uac::autosuspended(CONTROLLER, 9);
+    let set_up = state
+        .playback
+        .as_ref()
+        .is_some_and(|dir| dir.need_setup.load(Ordering::SeqCst));
+    reset();
+    if !opened {
+        return TestResult::Fail("the stream did not open");
+    }
+    if (before, during, after) != (true, false, true) {
+        return TestResult::Fail("the device does not stay awake exactly for the stream");
+    }
+    if !set_up {
+        return TestResult::Fail("a stream after a suspend would not set the device up");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uac",
+    smoke_uac_open_stream_keeps_the_device_awake
+);
+
+/// An open stream does not keep the system awake. The sleep stops it, and
+/// the device is programmed again before it runs on. The mixer gets its values
+/// back.
+fn smoke_uac_stream_goes_on_after_a_system_sleep() -> TestResult {
+    use crate::uac::{BindOutcome, UacTopology};
+    use crate::uac_card::{UacStream, UsbAudioCard};
+    use core::sync::atomic::Ordering;
+    use narf_drivers_sound::hardware::{PcmDevice, PcmHardware};
+    use narf_drivers_sound::mixer::{ControlId, ControlKind, ControlValue};
     crate::uac::__reset_uac_for_test();
     let cfg = uac1_headset_config();
     let topo = UacTopology::parse(&cfg).expect("topo");
@@ -13051,6 +13269,8 @@ fn smoke_uac_pm_suspend_refuses_live_lease() -> TestResult {
     }
     let state =
         crate::uac_card::UacCardState::from_bind(9, &topo, &choices, &BindOutcome::default());
+    let transport = alloc::sync::Arc::new(FakeControlTransport::new());
+    state.__set_control_transport_for_test(transport.clone());
     let (out_dci, in_dci) = crate::uac::find_audio_streaming_iso_eps(&cfg);
     crate::uac::__push_uac_for_test(crate::uac::UacDevice {
         controller: 0,
@@ -13061,39 +13281,73 @@ fn smoke_uac_pm_suspend_refuses_live_lease() -> TestResult {
         card: Some(state.clone()),
         card_error: None,
     });
-    // Idle: no lease open, so suspend is Ok — even though the
-    // bind-time default alt is already non-zero, which is why the
-    // busy signal is the live lease and not `active_alt`.
-    if crate::uac::suspend_uac_devices().is_err() {
-        return TestResult::Fail("suspend idle UAC");
-    }
-    if crate::uac::resume_uac_devices().is_err() {
-        return TestResult::Fail("resume idle UAC");
-    }
-    // An open playback lease makes suspend Busy; dropping the
-    // lease clears the live pump and suspend is Ok again.
-    let lease = match crate::uac_card::UacStream::with_iso(
-        state.clone(),
-        false,
-        alloc::boxed::Box::new(FakeIso(FakeIsoState::new())),
-    ) {
-        Ok(s) => s,
-        Err(_) => return TestResult::Fail("playback lease"),
+    let card = UsbAudioCard(state.clone());
+    let mute = ControlId {
+        index: 0,
+        kind: ControlKind::MasterMute,
     };
-    if !matches!(
-        crate::uac::suspend_uac_devices(),
-        Err(narf_power::device_pm::DeviceSuspendError::Busy)
-    ) {
-        return TestResult::Fail("suspend must refuse a live lease");
-    }
-    drop(lease);
-    if crate::uac::suspend_uac_devices().is_err() {
-        return TestResult::Fail("suspend after lease drop");
-    }
+    let sleep = || {
+        narf_scheduler::block_on_spin(crate::uac::suspend_uac_devices());
+        narf_scheduler::block_on_spin(crate::uac::resume_uac_devices());
+    };
+    let result = (|| {
+        card.set_control(mute, ControlValue::Boolean(true))
+            .map_err(|_| "mute")?;
+        *transport.mute.lock() = 0;
+        // The lease of the sound layer, which programs the device.
+        let mut lease = card.open(false, 0).map_err(|_| "open")?;
+        lease
+            .configure(card.default_params(false))
+            .and_then(|()| lease.prepare())
+            .map_err(|_| "prepare")?;
+        let before = transport.interfaces.load(Ordering::SeqCst);
+        sleep();
+        if *transport.mute.lock() != 1 {
+            return Err("the mixer did not get its value back");
+        }
+        for (programmed, what) in [
+            (1, "the interface was not selected after the sleep"),
+            (1, "the interface is selected without a sleep"),
+        ] {
+            lease.prepare().map_err(|_| "prepare after the sleep")?;
+            if transport.interfaces.load(Ordering::SeqCst) != before + programmed {
+                return Err(what);
+            }
+        }
+        drop(lease);
+        // A stream that runs, stepped by hand.
+        let mut stream = UacStream::with_iso(
+            state.clone(),
+            false,
+            alloc::boxed::Box::new(FakeIso(FakeIsoState::new())),
+        )
+        .map_err(|_| "playback lease")?;
+        stream
+            .configure(card.default_params(false))
+            .and_then(|()| stream.prepare())
+            .and_then(|()| stream.start())
+            .and_then(|()| stream.pump_once())
+            .map_err(|_| "start")?;
+        let clocked = stream.pointer();
+        stream.pause(true).map_err(|_| "pause")?;
+        if clocked == 0 || stream.pump_once().is_ok() {
+            return Err("the stream ran on in the pause");
+        }
+        sleep();
+        stream.pause(false).map_err(|_| "the end of the pause")?;
+        if stream.pump_once().is_err() || stream.pointer() <= clocked {
+            return Err("the stream did not go on where it was");
+        }
+        Ok(())
+    })();
+    let _ = card.set_control(mute, ControlValue::Boolean(false));
     crate::uac::__reset_uac_for_test();
-    TestResult::Pass
+    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
-kernel_test_in!("drivers/usb/uac", smoke_uac_pm_suspend_refuses_live_lease);
+kernel_test_in!(
+    "drivers/usb/uac",
+    smoke_uac_stream_goes_on_after_a_system_sleep
+);
 
 fn smoke_uac_pump_generation_stop_start() -> TestResult {
     use crate::uac::{BindOutcome, UacTopology};
@@ -13936,6 +14190,12 @@ struct FakeLun {
     ua_pending: bool,
     /// Knows READ CAPACITY(16).
     capacity16: bool,
+    /// Its mode pages, if it answers MODE SENSE, and what it says to
+    /// SYNCHRONIZE CACHE.
+    mode: Option<Vec<u8>>,
+    sync_sense: Option<[u8; 18]>,
+    /// What it says to each TEST UNIT READY until it is ready.
+    not_ready: Vec<[u8; 18]>,
     sense: [u8; 18],
     written: BTreeMap<u64, Vec<u8>>,
 }
@@ -13948,6 +14208,9 @@ impl FakeLun {
             present: true,
             ua_pending: false,
             capacity16: true,
+            mode: None,
+            sync_sense: None,
+            not_ready: Vec::new(),
             sense: fake_sense(0, 0, 0),
             written: BTreeMap::new(),
         }
@@ -14006,6 +14269,8 @@ struct FakeState {
     host_resets: usize,
     clear_features: usize,
     max_data_stage: u32,
+    /// The longest that a flush was given, in cycles.
+    flush_patience: u64,
 }
 
 struct FakeBot {
@@ -14019,6 +14284,8 @@ struct FakeStats {
     host_resets: usize,
     clear_features: usize,
     max_data_stage: u32,
+    /// The longest that a flush was given, in cycles.
+    flush_patience: u64,
 }
 
 impl FakeStats {
@@ -14059,6 +14326,7 @@ impl FakeBot {
                 host_resets: 0,
                 clear_features: 0,
                 max_data_stage: 0,
+                flush_patience: 0,
             }),
         }
     }
@@ -14070,6 +14338,7 @@ impl FakeBot {
             host_resets: st.host_resets,
             clear_features: st.clear_features,
             max_data_stage: st.max_data_stage,
+            flush_patience: st.flush_patience,
         }
     }
     fn set_stall_data_in_once(&self) {
@@ -14130,6 +14399,17 @@ impl FakeBot {
             data_stall = data_len > 0;
         } else {
             match opcode {
+                0x1A if st.luns[lun].mode.is_some() => {
+                    staged = st.luns[lun].mode.clone();
+                }
+                0x35 if st.luns[lun].sync_sense.is_some() => {
+                    st.luns[lun].sense = st.luns[lun].sync_sense.unwrap_or_default();
+                    status = 1;
+                }
+                0x00 if !st.luns[lun].not_ready.is_empty() => {
+                    st.luns[lun].sense = st.luns[lun].not_ready.remove(0);
+                    status = 1;
+                }
                 0x00 | 0x1B | 0x35 => {}
                 0x25 => {
                     let l = &st.luns[lun];
@@ -14313,6 +14593,22 @@ impl BotTransport for FakeBot {
             }
             None => Err(MscError::Xhci(XhciError::CmdTimeout)),
         }
+    }
+
+    async fn bulk_in_by(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        out: &mut [u8],
+        deadline: narf_time::Deadline,
+    ) -> Result<usize, MscError> {
+        {
+            let mut st = self.state.lock();
+            if st.cbws.last().is_some_and(|cbw| cbw[15] == 0x35) {
+                st.flush_patience = st.flush_patience.max(deadline.remaining_cycles());
+            }
+        }
+        self.bulk_in(slot_id, dci, out).await
     }
 
     async fn bulk_out(&self, _slot_id: u8, _dci: u8, data: &[u8]) -> Result<usize, MscError> {
@@ -15107,6 +15403,153 @@ fn smoke_msc_fixture_scsi_command() -> TestResult {
     }
 }
 kernel_test_in!("drivers/usb/msc", smoke_msc_fixture_scsi_command);
+
+/// What a suspend asks of a disk with these mode pages, which says `sense` to
+/// a flush: whether the suspend goes on, the flushes, and whether the disk had
+/// the time that `sd_sync_cache` gives it.
+async fn msc_flush_for_sleep(
+    mode: Option<&[u8]>,
+    sense: Option<[u8; 18]>,
+) -> Result<(bool, usize, bool), &'static str> {
+    let mut lun = FakeLun::new(2048, 512);
+    lun.mode = mode.map(<[u8]>::to_vec);
+    lun.sync_sense = sense;
+    let fake = FakeBot::new(alloc::vec![lun]);
+    let mut devs = fake_attach(&fake).await.map_err(|_| "attach failed")?;
+    let ways = crate::msc::DeviceWays::default();
+    let done = devs.remove(0).flush_for_sleep(&fake, &ways).await;
+    let stats = fake.stats();
+    let patient = stats.flush_patience > narf_time::ns_to_cycles(50_000_000_000);
+    Ok((done, stats.cbw_opcode_count(0x35), patient))
+}
+
+/// `sd_suspend`: only a disk that has a write cache in use is flushed, with a
+/// minute for it, and one that cannot do it ends the suspend. A disk that does
+/// not know the command, or has no medium, does not.
+fn smoke_msc_flush_for_sleep() -> TestResult {
+    // A page of another kind, one with a subpage, then caching with its PS bit.
+    let mut cached = [0u8; 17];
+    cached[0] = 16;
+    cached[4..8].copy_from_slice(&[0x01, 2, 0, 0]);
+    cached[8..14].copy_from_slice(&[0x4a, 1, 0, 2, 0, 0]);
+    cached[14..17].copy_from_slice(&[0x88, 0x12, 0x04]);
+    let mut through = cached;
+    through[16] = 0;
+    let mut protected = cached;
+    protected[2] = 0x80;
+    let cases = [
+        (None, None, (true, 0, false), "no mode pages"),
+        (Some(&through), None, (true, 0, false), "write through"),
+        (Some(&protected), None, (true, 0, false), "write protected"),
+        (Some(&cached), None, (true, 1, true), "write back"),
+        (
+            Some(&cached),
+            Some(fake_sense(5, 0x20, 0)),
+            (true, 1, true),
+            "a disk that cannot flush",
+        ),
+        (
+            Some(&cached),
+            Some(fake_sense(3, 0x0c, 0)),
+            (false, 4, true),
+            "a disk that fails to write",
+        ),
+    ];
+    for (mode, sense, want, what) in cases {
+        let mode = mode.map(|page| &page[..]);
+        match narf_scheduler::block_on(msc_flush_for_sleep(mode, sense)) {
+            Ok(got) if got == want => {}
+            Ok(_) => return TestResult::Fail(what),
+            Err(m) => return TestResult::Fail(m),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/msc", smoke_msc_flush_for_sleep);
+
+/// How a disk that answers with `senses` comes out of a reset: whether it goes
+/// on, and how often it was asked.
+async fn msc_ready_after_reset(
+    senses: &[[u8; 18]],
+    removable: bool,
+    patience_ms: u64,
+) -> Result<(bool, usize), &'static str> {
+    let fake = FakeBot::new(alloc::vec![FakeLun::new(2048, 512)]);
+    let mut devs = fake_attach(&fake).await.map_err(|_| "attach failed")?;
+    fake.state.lock().luns[0].not_ready = senses.to_vec();
+    let before = fake.stats().cbw_opcode_count(0);
+    let ways = crate::msc::DeviceWays::default();
+    let ready_by = narf_time::Deadline::after_ms(patience_ms);
+    let ready = devs
+        .remove(0)
+        .ready_after_reset(&fake, &ways, removable, ready_by)
+        .await;
+    Ok((ready, fake.stats().cbw_opcode_count(0) - before))
+}
+
+/// A disk that goes on after a reset hides its unit attentions from its users
+/// and gets the time to spin up. One whose medium was changed does not go on.
+fn smoke_msc_ready_after_reset() -> TestResult {
+    let reset = fake_sense(6, 0x29, 0);
+    let mode_changed = fake_sense(6, 0x2a, 1);
+    let changed = fake_sense(6, 0x28, 0);
+    let spinning_up = fake_sense(2, 4, 1);
+    let empty = fake_sense(2, 0x3a, 0);
+    let cases = [
+        (Vec::new(), true, 5_000, (true, 1), "a ready disk"),
+        (
+            alloc::vec![reset, mode_changed],
+            true,
+            5_000,
+            (true, 3),
+            "a unit attention was left for the user",
+        ),
+        (
+            alloc::vec![reset, spinning_up],
+            false,
+            5_000,
+            (true, 3),
+            "a disk that spins up",
+        ),
+        (
+            alloc::vec![spinning_up, spinning_up],
+            false,
+            0,
+            (true, 1),
+            "the wait for a disk has no end",
+        ),
+        (
+            alloc::vec![reset; 40],
+            true,
+            5_000,
+            (true, 9),
+            "endless attentions",
+        ),
+        (
+            alloc::vec![reset, changed],
+            true,
+            5_000,
+            (false, 2),
+            "a changed medium kept its block device",
+        ),
+        (
+            alloc::vec![changed, empty],
+            false,
+            5_000,
+            (true, 2),
+            "a fixed disk",
+        ),
+    ];
+    for (senses, removable, patience_ms, want, what) in cases {
+        match narf_scheduler::block_on(msc_ready_after_reset(&senses, removable, patience_ms)) {
+            Ok(got) if got == want => {}
+            Ok(_) => return TestResult::Fail(what),
+            Err(m) => return TestResult::Fail(m),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/msc", smoke_msc_ready_after_reset);
 
 /// Two controllers number their slots independently: the same slot id
 /// on xhci0 and xhci1 names two different devices. Hub bookkeeping and

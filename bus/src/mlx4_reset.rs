@@ -180,7 +180,7 @@ mod tests {
         }
     }
     fn protocol() -> TestResult {
-        if crate::driver_match::module_mlx4_reset(u64::MAX, u64::MAX) != -19 {
+        if crate::driver_match::module_mlx4_reset(u64::MAX, u64::MAX, false) != -19 {
             return TestResult::Fail("mlx4 reset accepted an unknown module owner/token");
         }
         let mut model = Model::default();

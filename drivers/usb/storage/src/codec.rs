@@ -191,6 +191,23 @@ pub const fn decode_csw(buf: &[u8; CSW_LEN]) -> Option<Csw> {
     })
 }
 
+/// The sense key and the additional sense code with its qualifier, from
+/// fixed-format sense data; zeros if there are not enough of them.
+pub const fn decode_sense(buf: &[u8]) -> (u8, u8, u8) {
+    match *buf {
+        [_, _, key, _, _, _, _, _, _, _, _, _, asc, ascq, ..] => (key & 0x0F, asc, ascq),
+        _ => (0, 0, 0),
+    }
+}
+
+/// `sd_sync_cache`: whether a SYNCHRONIZE CACHE that failed with this sense data
+/// leaves nothing in the cache that the disk could still write: not a command
+/// for it; no medium; an unknown command; access not authorized; a format in
+/// progress.
+pub const fn cache_is_out(key: u8, asc: u8, ascq: u8) -> bool {
+    key == 5 || matches!(asc, 0x3A | 0x20) || matches!((asc, ascq), (0x74, 0x71) | (0x04, 0x04))
+}
+
 /// Decode READ CAPACITY(10) data: `(last_lba, block_len)`.
 pub const fn decode_read_capacity10(buf: &[u8; 8]) -> (u32, u32) {
     let [a, b, c, d, e, f, g, h] = *buf;

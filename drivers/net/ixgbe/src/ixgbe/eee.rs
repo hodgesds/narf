@@ -762,13 +762,13 @@ fn hic_deadline() -> narf_time::Deadline {
 
 /// ACI sync-phase deadline: a NARF wedge threshold (see
 /// `aci.rs`; Linux polls up to 100 s).
-fn aci_sync_deadline() -> narf_time::Deadline {
+pub(super) fn aci_sync_deadline() -> narf_time::Deadline {
     narf_time::Deadline::after_ms(10_000)
 }
 
 /// ACI async-phase deadline: a NARF wedge threshold (see
 /// `aci.rs`; Linux polls up to 150 s).
-fn aci_async_deadline() -> narf_time::Deadline {
+pub(super) fn aci_async_deadline() -> narf_time::Deadline {
     narf_time::Deadline::after_ms(30_000)
 }
 

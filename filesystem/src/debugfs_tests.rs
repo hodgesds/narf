@@ -687,6 +687,47 @@ kernel_test_in!(
     smoke_debugfs_tree_shared_dirs_and_refresh
 );
 
+/// A captured file: a read at offset 0 takes the content, and later offsets
+/// continue it, also in another open meanwhile.
+fn smoke_debugfs_capture_is_read_on_from_one_taking() -> TestResult {
+    use crate::debugfs::{DebugDir, DebugFile};
+    use core::sync::atomic::{AtomicU8, Ordering};
+    const NAME: &str = "narf-test-capture";
+    static TAKEN: AtomicU8 = AtomicU8::new(0);
+    TAKEN.store(0, Ordering::Release);
+    let file = DebugFile::capture(0o644, || {
+        let n = TAKEN.fetch_add(1, Ordering::AcqRel);
+        Box::pin(async move { Ok(vec![n, 0xff, n]) })
+    });
+    let root = DebugDir::root();
+    root.remove(NAME);
+    if root.create_file(NAME, file).is_err() {
+        return TestResult::Fail("create_file");
+    }
+    let open = || DebugFs::new().root().lookup(NAME);
+    let read = |file: &TcbArc<dyn FileOps>, offset: u64| {
+        let mut buf = [0u8; 4];
+        match poll_once(file.read(offset, &mut buf)) {
+            Some(Ok(n)) => buf[..n].to_vec(),
+            _ => vec![0xee],
+        }
+    };
+    let reads = open().zip(open()).map(|(a, b)| {
+        let whole = [read(&a, 0), read(&b, 0)];
+        (whole, [read(&a, 2), read(&a, 3), read(&b, 1)])
+    });
+    root.remove(NAME);
+    let whole = [vec![0, 0xff, 0], vec![1, 0xff, 1]];
+    if reads != Some((whole, [vec![0], vec![], vec![0xff, 1]])) {
+        return TestResult::Fail("an open did not read on in the content it took");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/debugfs",
+    smoke_debugfs_capture_is_read_on_from_one_taking
+);
+
 /// `register_dir` still places a hand-written directory at the root (here
 /// the `sched/` one under a second name), refuses a taken name and
 /// `sched`, and `unregister_dir` takes it away.

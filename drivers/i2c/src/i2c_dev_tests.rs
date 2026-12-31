@@ -776,7 +776,8 @@ fn free_acpi_device() -> Option<(String, String)> {
 /// A client enumerated from ACPI (`i2c_acpi_register_device`): named
 /// `i2c-<ACPI name>` (`i2c_dev_set_name`), the companion's modalias
 /// (`modalias_show`, `i2c_device_uevent`), and bound to it
-/// (`firmware_node` / `physical_node`) until it is unregistered. Without
+/// (`firmware_node` / `physical_node`) until it is unregistered. It has a
+/// `power/wakeup` file while its driver made it a wakeup device. Without
 /// an ACPI device on this machine, the name and the `i2c:` modalias.
 fn smoke_i2c_dev_acpi_client() -> TestResult {
     use narf_filesystem::sysfs::acpi_bus::{acpi_device_kobj, acpi_device_modalias};
@@ -835,6 +836,21 @@ fn smoke_i2c_dev_acpi_client() -> TestResult {
         if crate::client::find_client(adapter.bus(), 0x2c).is_none_or(|c| !Arc::ptr_eq(&c, &client))
         {
             return Err("find_client misses the ACPI client");
+        }
+        // `device_init_wakeup` by the driver's probe and remove.
+        let device = client.init_wakeup(true);
+        let shown = dir.get_child("power").and_then(|p| p.attr_show("wakeup"));
+        let source = narf_bus::wakeup::wakeup_source(device).map(|(_, name)| name);
+        client.init_wakeup(false);
+        let gone = dir
+            .get_child("power")
+            .and_then(|p| p.attr_show("wakeup"))
+            .is_none();
+        if shown.as_deref() != Some("enabled\n") || source.as_deref() != Some(dir_name.as_str()) {
+            return Err("a client that can wake the system has no power/wakeup or no source");
+        }
+        if !gone || narf_bus::wakeup::device_may_wakeup(device) {
+            return Err("the remove left the client a wakeup device");
         }
         crate::client::unregister_device(&client);
         if walk(&alloc::format!("devices/i2c-0/{dir_name}")).is_some()

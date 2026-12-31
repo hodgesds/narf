@@ -33,6 +33,9 @@ use crate::codec::{self, NcmFunction};
 const NAME: &[u8] = b"cdc_ncm-module";
 const MATCH_INT_CLASS: u16 = 1 << 1;
 const MATCH_INT_SUBCLASS: u16 = 1 << 2;
+/// The flag of `narf_register_usb_driver` for a driver whose device alone may
+/// move its link into U1 or U2 (`disable_hub_initiated_lpm`).
+const DRIVER_DISABLE_HUB_INITIATED_LPM: u16 = 1 << 6;
 
 const EAGAIN: i32 = -11;
 const ENODEV: i32 = -19;
@@ -907,7 +910,7 @@ pub fn register() {
         narf_register_usb_driver(
             NAME.as_ptr(),
             NAME.len(),
-            MATCH_INT_CLASS | MATCH_INT_SUBCLASS,
+            MATCH_INT_CLASS | MATCH_INT_SUBCLASS | DRIVER_DISABLE_HUB_INITIATED_LPM,
             0,
             0,
             codec::USB_CLASS_CDC_COMM,

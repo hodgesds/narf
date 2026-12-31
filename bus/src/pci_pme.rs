@@ -11,10 +11,13 @@
 //! `include/uapi/linux/pci_regs.h`.
 
 use narf_capabilities::{Cap, CapError, CapOp, Read, Write};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 use super::{cfg_read16, cfg_write16, pcie_cfg_phys, pmcsr_offset, PciError};
 use crate::device::BusDevice;
 use crate::registry::BusDeviceCap;
+use crate::BusAddr;
 
 #[cfg(feature = "kernel-test")]
 #[path = "pci_pme_fault.rs"]
@@ -112,6 +115,15 @@ pub fn status(cap: &Cap<BusDeviceCap, Read>, device: &BusDevice) -> Result<Statu
     cap.invoke(Query(device))?
 }
 
+/// The functions whose driver armed PME itself and looks at the status itself.
+static DRIVER_ARMED: IrqSafeSpinLock<TcbVec<BusAddr>> = IrqSafeSpinLock::new(TcbVec::new());
+
+/// Whether the driver of the function has its PME, from [`arm`] to [`disarm`]. The
+/// PCI core leaves the status alone then.
+pub fn armed_by_driver(device: &BusDevice) -> bool {
+    DRIVER_ARMED.lock().contains(&device.addr)
+}
+
 /// Clear a stale W1C PME_Status and enable the endpoint's PME source.
 /// Refuses an already-enabled source without writing it. Does not change
 /// D-state, auxiliary power, upstream bridges or interrupt routing.
@@ -151,7 +163,11 @@ pub fn arm(
             Ok(modify())
         }
     }
-    cap.invoke(Arm(device, state))?
+    let armed = cap.invoke(Arm(device, state))?;
+    if armed.is_ok() {
+        DRIVER_ARMED.lock().push(device.addr);
+    }
+    armed
 }
 
 /// The PM capability's PMC and PMCSR words (Linux
@@ -324,5 +340,9 @@ pub fn disarm_observed(
             Ok(modify())
         }
     }
-    cap.invoke(Disarm(device))?
+    let observed = cap.invoke(Disarm(device))?;
+    if observed.as_ref().is_ok_and(|o| o.terminal.is_ok()) {
+        DRIVER_ARMED.lock().retain(|addr| *addr != device.addr);
+    }
+    observed
 }

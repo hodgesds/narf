@@ -459,6 +459,14 @@ fn dmub_s0ix_resume_checks_hw_init_and_reboots_a_lost_dmcub() -> TestResult {
     {
         return TestResult::Fail("a running DMCUB not seen as initialized");
     }
+    // It asks for the DCN restore only after it saved DCN.
+    if engine.restore_required() != Ok(false) {
+        return TestResult::Fail("a restore that nothing asked for");
+    }
+    engine.io.regs[Regs::DCN314.status as usize] |= 1 << 3;
+    if engine.restore_required() != Ok(true) {
+        return TestResult::Fail("the DCN restore was missed");
+    }
     engine.io.regs[Regs::DCN314.cntl as usize] &= !ENABLE;
     engine.io.regs[Regs::DCN314.status as usize] = 0;
     if engine.is_hw_init() != Ok(false) {

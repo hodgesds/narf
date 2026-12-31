@@ -827,8 +827,9 @@ fn smoke_i801_plan_write_word_data() -> TestResult {
     // must program WORD_DATA with the word little-endian in
     // DAT0/DAT1 (Linux i801_access), not refuse it.
     use crate::i801::plan_write;
-    // I801_BYTE_DATA = 0x08, I801_WORD_DATA = 0x0c (SMBHSTCNT size).
-    if plan_write(&[0x10]) != Some((0x10, None, None, 0x08))
+    // I801_BYTE = 0x04, I801_BYTE_DATA = 0x08, I801_WORD_DATA = 0x0c
+    // (SMBHSTCNT size).
+    if plan_write(&[0x10]) != Some((0x10, None, None, 0x04))
         || plan_write(&[0x10, 0xab]) != Some((0x10, Some(0xab), None, 0x08))
         || plan_write(&[0x10, 0x34, 0x12]) != Some((0x10, Some(0x34), Some(0x12), 0x0c))
         || plan_write(&[]).is_some()

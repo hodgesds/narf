@@ -77,6 +77,9 @@ pub const PORTSC_OCC: u32 = 1 << 20; // Over-current Change (RW1C)
 pub const PORTSC_PRC: u32 = 1 << 21; // Port Reset Change (RW1C)
 pub const PORTSC_PLC: u32 = 1 << 22; // Port Link State Change (RW1C)
 pub const PORTSC_CEC: u32 = 1 << 23; // Port Config Error Change (RW1C)
+/// Cold Attach Status (Linux `PORT_CAS`, RO): a USB 3 device is there, but
+/// the port needs a warm reset to connect to it.
+pub const PORTSC_CAS: u32 = 1 << 24;
 /// Wake on Connect Enable (Linux `PORT_WCE`): a connect on this
 /// port wakes a suspended controller. Arming is the root-port
 /// suspend slice (#3747); the bit is named here so neutral
@@ -247,10 +250,7 @@ pub fn port_suspend_write_value(orig: u32) -> Option<u32> {
     if orig & PORTSC_CCS == 0 || orig & PORTSC_PED == 0 {
         return None;
     }
-    if !matches!(
-        PortLinkState::from_portsc(orig),
-        Some(PortLinkState::U0 | PortLinkState::U1 | PortLinkState::U2)
-    ) {
+    if !port_is_active(orig) {
         return None;
     }
     let neutral = PortStatus::clear_changes_value(orig, PORTSC_PLC) & !PORTSC_PLS_MASK;
@@ -270,10 +270,13 @@ pub fn port_suspend_write_value(orig: u32) -> Option<u32> {
 /// `XDEV_U0`); USB2 ports first take PLS=Resume (15) so the
 /// device sees resume signalling, then U0 after the resume
 /// interval — `resume_signalling` selects that first write.
-/// Wake enables stay armed. `None` when not in U3.
+/// Wake enables stay armed. `None` when not in U3, or in Resume
+/// for the second write.
 pub fn port_resume_write_value(orig: u32, usb3: bool, resume_signalling: bool) -> Option<u32> {
-    if PortLinkState::from_portsc(orig) != Some(PortLinkState::U3Suspended) {
-        return None;
+    match PortLinkState::from_portsc(orig) {
+        Some(PortLinkState::U3Suspended) => {}
+        Some(PortLinkState::Resume) if !resume_signalling => {}
+        _ => return None,
     }
     let target = if !usb3 && resume_signalling {
         PortLinkState::Resume
@@ -295,4 +298,13 @@ pub fn port_resume_write_value(orig: u32, usb3: bool, resume_signalling: bool) -
 /// Whether `portsc` shows a suspended root port (PLS=U3).
 pub fn port_is_suspended(portsc: u32) -> bool {
     PortLinkState::from_portsc(portsc) == Some(PortLinkState::U3Suspended)
+}
+
+/// Whether the link is in U0, or in U1 or U2, which it leaves by itself when
+/// there is something to transfer.
+pub(crate) fn port_is_active(portsc: u32) -> bool {
+    matches!(
+        PortLinkState::from_portsc(portsc),
+        Some(PortLinkState::U0 | PortLinkState::U1 | PortLinkState::U2)
+    )
 }

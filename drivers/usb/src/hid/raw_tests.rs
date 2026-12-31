@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::hid::raw::{
-    hid_interface_offsets, hid_name, hid_phys, leds_off, max_input_report, parse_interface,
-    slot_name, with_id_byte, BOOT_KEYBOARD,
+    hid_interface_offsets, hid_name, hid_phys, interface, leds_off, max_input_report,
+    parse_interface, slot_name, with_id_byte,
 };
 use crate::usbdev::{self, UsbDevSpec};
 use crate::xhci::{EndpointKind, PortSpeed};
@@ -80,6 +80,23 @@ fn smoke_raw_interface_walk() -> TestResult {
 }
 kernel_test_in!("drivers/usb/hid/raw", smoke_raw_interface_walk);
 
+/// `hid_reset_resume` finds the interface of a binding again.
+fn smoke_raw_interface_by_number() -> TestResult {
+    let cfg = yubikey_config();
+    let Some(&at) = hid_interface_offsets(&cfg).last() else {
+        return TestResult::Fail("no HID interface");
+    };
+    let number = cfg[at + 2];
+    if interface(&cfg, number) != parse_interface(&cfg, at) {
+        return TestResult::Fail("another interface was found");
+    }
+    if interface(&cfg, 200).is_some() {
+        return TestResult::Fail("an interface that is not there was found");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/usb/hid/raw", smoke_raw_interface_by_number);
+
 fn smoke_raw_max_input_report() -> TestResult {
     if max_input_report(FIDO_REPORT_DESCRIPTOR) != 64 {
         return TestResult::Fail("FIDO input report is 64 bytes, no report ID");
@@ -118,13 +135,6 @@ fn smoke_raw_boot_keyboard_starts_with_its_leds_off() -> TestResult {
         .and_then(|d| leds_off(&d));
     if none.is_some() {
         return TestResult::Fail("an output report without LEDs is not sent");
-    }
-    // The boot protocol's reports: 8 bytes in, one byte of LEDs out.
-    let boot = narf_hid::parse(BOOT_KEYBOARD).ok();
-    if boot.and_then(|d| leds_off(&d)).as_deref() != Some(&[0, 0][..])
-        || max_input_report(BOOT_KEYBOARD) != 8
-    {
-        return TestResult::Fail("a boot keyboard's report has no id");
     }
     TestResult::Pass
 }

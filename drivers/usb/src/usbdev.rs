@@ -37,7 +37,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::{shared_arc, SharedRegistryLock};
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::usb_quirks::flags as quirks;
 use crate::xhci::{route_port, PortSpeed, Route, Xhci};
@@ -71,6 +71,14 @@ struct DevState {
     alts: Vec<(u8, u8)>,
 }
 
+/// The link of a device: `udev->speed`, and its Rx and Tx lanes
+/// (`udev->rx_lanes`, `tx_lanes`). A reset may make a SuperSpeed one faster.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub speed: PortSpeed,
+    pub lanes: (u8, u8),
+}
+
 /// One addressed USB device.
 #[derive(Debug)]
 pub struct UsbDev {
@@ -85,19 +93,24 @@ pub struct UsbDev {
     pub route: Route,
     /// Linux `devpath`: root-hub port, then hub ports (`2.3`).
     pub devpath: String,
-    pub speed: PortSpeed,
+    link: IrqSafeSpinLock<Link>,
     /// Slot of the parent hub, `None` on a root port.
     pub parent_slot: Option<u8>,
     /// The 18-byte device descriptor.
     pub descriptor: [u8; 18],
     /// Every configuration descriptor, full length, in index order.
     pub configs: Vec<Vec<u8>>,
+    /// `configs` as `usb_parse_configuration` keeps them, if that leaves out
+    /// an endpoint ([`crate::usb_quirks::without_ignored_endpoints`]).
+    parsed: Option<Vec<Vec<u8>>>,
     /// The BOS descriptor set (`udev->bos`), read when bcdUSB is 0x0201
     /// or later.
     pub bos: Option<crate::bos::Bos>,
-    /// Lanes of the device's link (`udev->rx_lanes` / `tx_lanes`).
-    pub rx_lanes: u8,
-    pub tx_lanes: u8,
+    /// Link power management in L1, if the device and its port can do it.
+    pub(crate) usb2_lpm: Option<crate::usb2_lpm::Usb2Lpm>,
+    /// Link power management in U1 and U2, if the device and its controller can
+    /// do it.
+    pub(crate) usb3_lpm: Option<crate::usb3_lpm::Usb3Lpm>,
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial: Option<String>,
@@ -113,6 +126,19 @@ impl UsbDev {
     /// `dev_name(&udev->dev)`: `busnum-devpath`.
     pub fn name(&self) -> String {
         format!("{}-{}", self.busnum, self.devpath)
+    }
+
+    pub fn link(&self) -> Link {
+        *self.link.lock()
+    }
+
+    /// The link that the device has after a reset.
+    pub(crate) fn set_link(&self, link: Link) {
+        *self.link.lock() = link;
+    }
+
+    pub fn speed(&self) -> PortSpeed {
+        self.link().speed
     }
 
     pub fn vendor(&self) -> u16 {
@@ -219,10 +245,17 @@ impl UsbDev {
         find(self.controller, self.slot).is_some_and(|d| Arc::ptr_eq(&d, self))
     }
 
-    /// The active configuration's descriptor blob.
+    /// Every configuration descriptor (`udev->config`), without the endpoints
+    /// that a quirk says to ignore.
+    pub fn parsed_configs(&self) -> &[Vec<u8>] {
+        self.parsed.as_deref().unwrap_or(&self.configs)
+    }
+
+    /// The active configuration's descriptor blob, from
+    /// [`Self::parsed_configs`].
     pub fn active_config(&self) -> Option<&[u8]> {
         let value = self.config_value();
-        self.configs
+        self.parsed_configs()
             .iter()
             .find(|c| c.len() >= 9 && c[5] == value)
             .map(|c| c.as_slice())
@@ -377,7 +410,7 @@ fn usb3_port(xhci: &Xhci, port: u8) -> bool {
 static BUS_NUMBERS: SharedRegistryLock<Vec<(u8, bool)>> = SharedRegistryLock::new(Vec::new());
 
 /// The number of a controller's bus, given when it is first asked for.
-fn bus_number(controller: u8, usb3: bool) -> u8 {
+pub(crate) fn bus_number(controller: u8, usb3: bool) -> u8 {
     let mut buses = BUS_NUMBERS.lock();
     let known = buses.iter().position(|b| *b == (controller, usb3));
     let at = known.unwrap_or_else(|| {
@@ -570,13 +603,17 @@ pub fn root_hub_record(hub: &RootHub) -> UsbDev {
         root_port: 0,
         route: 0,
         devpath: String::from("0"),
-        speed: crate::usb_sysfs::hcd_of(hub.controller).root_hub_speed(hub.usb3),
+        link: IrqSafeSpinLock::new(Link {
+            speed: crate::usb_sysfs::hcd_of(hub.controller).root_hub_speed(hub.usb3),
+            lanes: (1, 1),
+        }),
         parent_slot: None,
         descriptor,
         configs: alloc::vec![blob[18..].to_vec()],
+        parsed: None,
         bos: None,
-        rx_lanes: 1,
-        tx_lanes: 1,
+        usb2_lpm: None,
+        usb3_lpm: None,
         manufacturer: None,
         product: None,
         serial: None,
@@ -673,6 +710,18 @@ pub async fn fetch_config(xhci: &Xhci, slot: u8, index: u8) -> Option<Vec<u8>> {
     Some(full)
 }
 
+/// [`UsbDev::parsed`] for a device with `quirks`.
+fn parse_configs(descriptor: &[u8; 18], quirks: u32, configs: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+    let vid = u16::from_le_bytes([descriptor[8], descriptor[9]]);
+    let pid = u16::from_le_bytes([descriptor[10], descriptor[11]]);
+    let parse = |c: &Vec<u8>| crate::usb_quirks::without_ignored_endpoints(vid, pid, quirks, c);
+    let parsed: Vec<Option<Vec<u8>>> = configs.iter().map(parse).collect();
+    parsed.iter().any(Option::is_some).then(|| {
+        let all = parsed.into_iter().zip(configs);
+        all.map(|(p, c)| p.unwrap_or_else(|| c.clone())).collect()
+    })
+}
+
 /// What [`register`] needs to know about where the device sits.
 #[derive(Copy, Clone, Debug)]
 pub struct Placement {
@@ -713,7 +762,7 @@ pub async fn register(
         bos = crate::bos::fetch(xhci, slot, q).await;
         if let Some(b) = bos.as_mut() {
             let parent_lpm = match at.parent_slot {
-                None => xhci.root_hub_lpm_capable(),
+                None => xhci.root_hub_exit_latency_us() != (0, 0),
                 Some(p) => find(xhci.id(), p)
                     .and_then(|h| h.bos.as_ref().map(|b| b.lpm_capable))
                     .unwrap_or(false),
@@ -721,6 +770,16 @@ pub async fn register(
             b.lpm_capable = crate::bos::supports_lpm(at.speed, q, Some(b), parent_lpm);
         }
     }
+    let usb2_lpm = crate::usb2_lpm::of_new_device(
+        xhci,
+        at.parent_slot.is_none(),
+        at.root_port,
+        at.speed,
+        descriptor[4],
+        bos.as_ref(),
+    );
+    let usb3_lpm = crate::usb3_lpm::of_new_device(xhci, &at, bos.as_ref());
+    crate::usb3_lpm::introduce(xhci, (slot, generation), usb3_lpm.as_ref()).await;
     // hub_port_connect: a DELAY_INIT device gets 2 s before usb_new_device.
     if q & quirks::DELAY_INIT != 0 {
         narf_time::sleep_ms(2000).await;
@@ -763,13 +822,17 @@ pub async fn register(
         root_port: at.root_port,
         route: at.route,
         devpath: devpath(rh_port(xhci, at.root_port), at.route),
-        speed: at.speed,
+        link: IrqSafeSpinLock::new(Link {
+            speed: at.speed,
+            lanes: at.lanes,
+        }),
         parent_slot: at.parent_slot,
         descriptor,
+        parsed: parse_configs(&descriptor, q, &configs),
         configs,
         bos,
-        rx_lanes: at.lanes.0,
-        tx_lanes: at.lanes.1,
+        usb2_lpm,
+        usb3_lpm,
         manufacturer,
         product,
         serial,
@@ -780,6 +843,8 @@ pub async fn register(
             alts: Vec::new(),
         }),
     });
+    // Without it the device works as well.
+    let _ = crate::usb2_lpm::enable(xhci, &dev).await;
     // The decision is final before anyone can see the device.
     crate::usb_authorization::confirm(&dev);
     DEVICES.lock().push(dev.clone());
@@ -833,13 +898,17 @@ pub(crate) async fn register_legacy(
         root_port: at.root_port,
         route: at.route,
         devpath: devpath(at.root_port, at.route),
-        speed: at.speed,
+        link: IrqSafeSpinLock::new(Link {
+            speed: at.speed,
+            lanes: at.lanes,
+        }),
         parent_slot: at.parent_slot,
         descriptor,
+        parsed: parse_configs(&descriptor, q, &configs),
         configs,
         bos,
-        rx_lanes: at.lanes.0,
-        tx_lanes: at.lanes.1,
+        usb2_lpm: None,
+        usb3_lpm: None,
         manufacturer,
         product,
         serial,
@@ -870,21 +939,24 @@ pub fn remove(controller: u8, slot: u8) -> Option<Arc<UsbDev>> {
             .position(|d| d.controller == controller && d.slot == slot)?;
         g.remove(i)
     };
+    crate::usb2_lpm::device_removed(&removed);
     free_devnum(removed.busnum, removed.devnum);
     crate::usbfs::device_removed(&removed);
     Some(removed)
 }
 
-/// Forget every device on `controller` (controller recovery).
-pub fn remove_controller(controller: u8) -> Vec<Arc<UsbDev>> {
+/// Forget every device on `controller` (controller recovery) but those in the
+/// slots `keep`.
+pub(crate) fn remove_controller(controller: u8, keep: &[u8]) -> Vec<Arc<UsbDev>> {
+    let goes = |d: &Arc<UsbDev>| d.controller == controller && !keep.contains(&d.slot);
     // Children attach after their hubs: unpublish newest first.
-    for dev in all().iter().rev().filter(|d| d.controller == controller) {
+    for dev in all().iter().rev().filter(|d| goes(d)) {
         crate::usb_sysfs::unpublish_device(dev);
     }
     let removed: Vec<Arc<UsbDev>> = {
         let mut g = DEVICES.lock();
-        let (gone, keep): (Vec<_>, Vec<_>) = g.drain(..).partition(|d| d.controller == controller);
-        *g = keep;
+        let (gone, stay): (Vec<_>, Vec<_>) = g.drain(..).partition(goes);
+        *g = stay;
         gone
     };
     for d in &removed {
@@ -901,6 +973,113 @@ pub fn find(controller: u8, slot: u8) -> Option<Arc<UsbDev>> {
         .iter()
         .find(|d| d.controller == controller && d.slot == slot)
         .cloned()
+}
+
+/// `USB_CTRL_GET_TIMEOUT`: how long a device may take to answer after a sleep.
+const ANSWER_MS: u64 = 5_000;
+/// `usb_get_descriptor` asks this often after an error.
+const DESCRIPTOR_TRIES: usize = 3;
+
+/// How the device in a slot answers when it is asked for its descriptor.
+enum Answer {
+    Descriptor([u8; 18]),
+    /// Somebody else uses its endpoint 0, so it is there.
+    Busy,
+    Nothing,
+}
+
+async fn ask(xhci: &Xhci, slot: u8) -> Answer {
+    let deadline = narf_time::Deadline::after_ms(ANSWER_MS);
+    // Another transfer on endpoint 0 (usbfs) goes first.
+    let patience = narf_time::Deadline::after_ms(2_000);
+    let mut errors = 0;
+    loop {
+        match xhci.get_device_descriptor(slot).await {
+            Ok(descriptor) => return Answer::Descriptor(descriptor),
+            Err(crate::xhci::XhciError::CmdTimeout) if !deadline.expired() => {}
+            Err(crate::xhci::XhciError::CmdTimeout) => return Answer::Nothing,
+            Err(crate::xhci::XhciError::NotReady) if !patience.expired() => {
+                narf_time::sleep_ms(5).await;
+            }
+            Err(crate::xhci::XhciError::NotReady) => return Answer::Busy,
+            Err(_) => {
+                errors += 1;
+                if errors >= DESCRIPTOR_TRIES {
+                    return Answer::Nothing;
+                }
+            }
+        }
+    }
+}
+
+/// Whether the device that was enumerated in `slot` is still there, as
+/// `finish_port_resume` asks after a sleep. A port with a new connection
+/// (`reconnected`) may have another device of the same kind, so there
+/// [`same_device`] compares the rest too.
+pub(crate) async fn still_there(xhci: &Xhci, slot: u8, reconnected: bool) -> bool {
+    let descriptor = match ask(xhci, slot).await {
+        Answer::Descriptor(descriptor) => descriptor,
+        Answer::Busy => return true,
+        Answer::Nothing => return false,
+    };
+    let Some(dev) = find(xhci.id(), slot) else {
+        return true;
+    };
+    if !reconnected {
+        return crate::usb_authorization::same_descriptor(&dev.descriptor, &descriptor);
+    }
+    same_device(xhci, &dev, &descriptor).await
+}
+
+/// Whether `dev`, which was just reset and addressed, is the device that it
+/// was before (`usb_reset_and_verify_device`).
+pub(crate) async fn unchanged(xhci: &Xhci, dev: &UsbDev) -> bool {
+    match ask(xhci, dev.slot).await {
+        Answer::Descriptor(descriptor) => same_device(xhci, dev, &descriptor).await,
+        Answer::Busy | Answer::Nothing => false,
+    }
+}
+
+/// `descriptors_changed`, the other way round: whether the device in the slot
+/// of `dev`, which gave `descriptor`, has all descriptors and the serial number
+/// of `dev`. Two devices of a kind without a serial number look the same.
+async fn same_device(xhci: &Xhci, dev: &UsbDev, descriptor: &[u8; 18]) -> bool {
+    if !crate::usb_authorization::same_descriptor(&dev.descriptor, descriptor) {
+        return false;
+    }
+    let slot = dev.slot;
+    let bos = if dev.bcd_usb() >= 0x0201 {
+        crate::bos::fetch(xhci, slot, crate::usb_quirks::of_dev(dev)).await
+    } else {
+        None
+    };
+    let mut configs = Vec::new();
+    for index in 0..dev.configs.len() {
+        configs.extend(fetch_config(xhci, slot, index as u8).await);
+    }
+    if !same_sets(dev, bos.as_ref(), &configs) {
+        return false;
+    }
+    let serial = crate::hid::identity::fetch_product_string(xhci, slot, descriptor[16]);
+    same_serial(dev.serial.as_deref(), serial).await
+}
+
+/// Whether `bos` and `configs` are the descriptor sets of `dev`.
+pub(crate) fn same_sets(dev: &UsbDev, bos: Option<&crate::bos::Bos>, configs: &[Vec<u8>]) -> bool {
+    bos.map(|b| &b.raw) == dev.bos.as_ref().map(|b| &b.raw) && configs == dev.configs
+}
+
+/// `descriptors_changed`: whether the serial number is the `known` one, by
+/// `read`ing it again. One that the enumeration could not read tells nothing,
+/// and is not read.
+pub(crate) async fn same_serial(
+    known: Option<&str>,
+    read: impl core::future::Future<Output = Option<String>>,
+) -> bool {
+    match known {
+        Some(known) => read.await.as_deref() == Some(known),
+        None => true,
+    }
 }
 
 /// The record named by bus and device number (usbfs's `BBB/DDD`).
@@ -935,13 +1114,21 @@ pub fn __spec_for_test(spec: UsbDevSpec) -> UsbDev {
         root_port: spec.root_port,
         route: spec.route,
         devpath: spec.devpath,
-        speed: spec.speed,
+        link: IrqSafeSpinLock::new(Link {
+            speed: spec.speed,
+            lanes: (1, 1),
+        }),
         parent_slot: None,
         descriptor: spec.descriptor,
+        parsed: parse_configs(
+            &spec.descriptor,
+            crate::usb_quirks::detect(&spec.descriptor, false),
+            &spec.configs,
+        ),
         configs: spec.configs,
         bos: None,
-        rx_lanes: 1,
-        tx_lanes: 1,
+        usb2_lpm: None,
+        usb3_lpm: None,
         manufacturer: None,
         product: None,
         serial: None,

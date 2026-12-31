@@ -187,6 +187,37 @@ fn smoke_usbdev_interfaces_and_claims() -> TestResult {
 }
 kernel_test_in!("drivers/usb/usbdev", smoke_usbdev_interfaces_and_claims);
 
+/// `descriptors_changed`: another serial number is another device, also one
+/// that cannot be read any more. A device whose number the enumeration did not
+/// get is not asked for it.
+fn smoke_usbdev_serial_number_after_a_reconnect() -> TestResult {
+    let same = |known: Option<&str>, now: Option<&str>| {
+        let mut asked = false;
+        let read = async {
+            asked = true;
+            now.map(String::from)
+        };
+        (
+            narf_scheduler::block_on(usbdev::same_serial(known, read)),
+            asked,
+        )
+    };
+    if same(None, Some("A1")) != (true, false) {
+        return TestResult::Fail("a serial number that was never read made a new device");
+    }
+    if same(Some("A1"), Some("A1")) != (true, true) {
+        return TestResult::Fail("the same serial number made a new device");
+    }
+    if same(Some("A1"), Some("A2")).0 || same(Some("A1"), None).0 {
+        return TestResult::Fail("another serial number passed for the same device");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/usbdev",
+    smoke_usbdev_serial_number_after_a_reconnect
+);
+
 /// `usb_register_bus`: a bus keeps its number, whatever appears later.
 fn a_bus_keeps_its_number() -> TestResult {
     // Ids that no controller has.

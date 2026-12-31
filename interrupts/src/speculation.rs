@@ -229,7 +229,7 @@ fn transition(policy: Policy, protected_only: bool, domain: CpuMask) -> Result<(
             return Err(Error::Unsupported);
         }
         if guard.is_none() {
-            let irq = crate::vector::alloc().map_err(|_| Error::Busy)?;
+            let irq = crate::vector::alloc_for_cpus().map_err(|_| Error::Busy)?;
             crate::install_handler_named(irq, "speculation-policy", 0, apply_on_interrupt);
             *guard = Some(irq);
         }

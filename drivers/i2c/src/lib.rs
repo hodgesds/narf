@@ -30,9 +30,11 @@ extern crate alloc;
 pub mod acpi;
 pub mod adapter_parent;
 pub mod amd_fch;
+pub(crate) mod amdpsp;
 pub mod bcm2835;
 pub mod client;
 pub mod dw;
+pub(crate) mod dw_pm;
 pub mod dw_speed;
 pub mod gsb;
 pub mod i2c_dev;
@@ -98,6 +100,9 @@ pub enum I2cError {
     /// The device broke the protocol — for example an SMBus block read
     /// whose count is 0 or over 32. Linux returns `-EPROTO`.
     Protocol,
+    /// The system sleeps, and the adapter with it. Linux returns
+    /// `-ESHUTDOWN`.
+    Suspended,
 }
 
 /// `I2C_M_*` message flags (include/uapi/linux/i2c.h).
@@ -220,6 +225,7 @@ pub trait I2cBus: Send + Sync + core::fmt::Debug {
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     narf_init::register(Stage::Device, "amd-fch-i2c", || {
+        narf_bus::register_deferred_probe("amd-fch-i2c", amd_fch::probe_deferred);
         let n = amd_fch::probe_all();
         if n == 0 {
             // No AMD FCH I2C controllers in the namespace — quiet

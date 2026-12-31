@@ -130,6 +130,7 @@ fn session_with_pool(mapping: narf_bus::MmioRegion, address: u64) -> (Pool, Sess
             fb_base: 0x8_0000_0000,
             fb_offset: 0x1_0000_0000,
             secure_dmub: None,
+            applications: Applications::default(),
         },
     )
 }

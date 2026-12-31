@@ -311,3 +311,59 @@ kernel_test_in!(
     "drivers/sdio/card",
     smoke_sdio_hw_reset_of_different_card_fails_closed
 );
+
+/// `sdhci_resume_host` for `SDHCI_QUIRK2_HOST_OFF_CARD_ON`: the card kept its power,
+/// the host lost its own with every register.
+fn smoke_sdio_host_off_card_on_resumes_from_nothing() -> TestResult {
+    use crate::sdhci::port::{Ported, ACPI_INT_SDIO, PCI_INTEL_BYT_SDIO};
+    let model = Model::new();
+    let shared = model.0.clone();
+    let host = Ported::new(model, ACPI_INT_SDIO, None);
+    let Ok(mut card) = Card::initialize(host, Config::default()) else {
+        return TestResult::Fail("no card behind the ACPI profile");
+    };
+    if card.enable_func(1).is_err() || card.suspend_host(PmFlags::KEEP_POWER).is_err() {
+        return TestResult::Fail("the card does not keep its power");
+    }
+    let control = shared.lock().registers[HOST_CONTROL as usize];
+    {
+        let mut s = shared.lock();
+        let capabilities = s.registers[CAPABILITIES as usize..][..8].to_vec();
+        let version = s.registers[HOST_VERSION as usize..][..2].to_vec();
+        s.registers.fill(0);
+        s.registers[CAPABILITIES as usize..][..8].copy_from_slice(&capabilities);
+        s.registers[HOST_VERSION as usize..][..2].copy_from_slice(&version);
+        s.resets.clear();
+    }
+    if card.resume_host().is_err() {
+        return TestResult::Fail("the host did not come back");
+    }
+    {
+        let s = shared.lock();
+        if s.resets != [RESET_ALL] {
+            return TestResult::Fail("not a full reset");
+        }
+        if s.registers[HOST_CONTROL as usize] != control
+            || s.registers[POWER_CONTROL as usize] & POWER_ON == 0
+            || s.get16(CLOCK_CONTROL) & CLK_CARD_EN == 0
+            || s.get32(INT_ENABLE) == 0
+        {
+            return TestResult::Fail("the host was not programmed again");
+        }
+    }
+    if card.cmd52_read(0, CCCR_IO_ENABLE) != Ok(0b10) {
+        return TestResult::Fail("the card was set up anew");
+    }
+    // A host that keeps its registers only gets its engines reset.
+    let kept = Ported::new(Model::new(), crate::sdhci::port::Profile::GENERIC, None);
+    if kept.host_off_card_on()
+        || !Ported::new(Model::new(), PCI_INTEL_BYT_SDIO, None).host_off_card_on()
+    {
+        return TestResult::Fail("the quirk is not that of Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/sdio/card",
+    smoke_sdio_host_off_card_on_resumes_from_nothing
+);

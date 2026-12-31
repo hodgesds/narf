@@ -108,6 +108,12 @@ pub struct GenericDevice {
 static GENERIC_DEVICES: crate::xhci::PerController<Vec<GenericDevice>> =
     crate::per_controller_vec!();
 
+/// Whether a generic HID device is bound on `slot_id`.
+pub(super) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    let bound = GENERIC_DEVICES.of(controller).lock();
+    bound.iter().any(|b| b.slot_id == slot_id)
+}
+
 /// Lock-free count.
 /// Hub contexts of every generic-HID binding on `controller`, so idle
 /// suspend spares them like the other HID classes.

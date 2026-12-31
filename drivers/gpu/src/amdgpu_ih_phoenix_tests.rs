@@ -607,3 +607,58 @@ kernel_test_in!(
     "drivers/gpu/ih-phoenix",
     ih_phoenix_accepts_live_wptr_status_and_self_clearing_commands
 );
+
+/// An s0ix cycle (`ih_v6_0_irq_disable`, `ih_v6_0_irq_init`): the ring stops
+/// with both pointers at 0, and starts again in the same memory from offset 0.
+fn ih_phoenix_s0ix_cycle_restarts_the_ring_from_zero() -> TestResult {
+    let framebuffer = 0x8_0000_0000..0xc_0000_0000;
+    let (_pool, mut e) = fixture();
+    e.layout.ring_count = 1;
+    e.initialize(framebuffer.clone()).unwrap();
+    let before = e.io.regs.clone();
+    for seq in 0..3 {
+        push(&mut e, 0, seq);
+    }
+    assert_eq!(e.drain().unwrap().events().count(), 3);
+    assert_eq!(e.rptr[0], 96);
+    // A ring that runs has nothing to resume.
+    let writes = e.io.writes.len();
+    assert_eq!(e.resume(framebuffer.clone()), Ok(()));
+    assert_eq!(e.io.writes.len(), writes);
+
+    e.suspend().unwrap();
+    let at = |index: u64| OSS + index * 4;
+    assert_eq!(
+        e.io.regs[&at(CNTL[0])] & (CNTL_RB_ENABLE | CNTL_ENABLE_INTR),
+        0
+    );
+    assert_eq!((e.io.regs[&at(RPTR[0])], e.io.regs[&at(WPTR[0])]), (0, 0));
+    assert_eq!((e.rptr[0], e.state), (0, State::Prepared));
+    assert_eq!(e.drain().unwrap_err(), Error::Busy);
+    let off = e.io.writes[writes..]
+        .iter()
+        .position(|&(a, v)| a == at(CNTL[0]) && v & CNTL_RB_ENABLE == 0);
+    let zeroed = e.io.writes[writes..]
+        .iter()
+        .position(|&(a, _)| a == at(RPTR[0]));
+    assert!(
+        off.is_some() && off < zeroed,
+        "pointers moved on a live ring"
+    );
+
+    e.resume(framebuffer).unwrap();
+    assert_eq!(e.state, State::Ready);
+    assert_eq!(e.io.regs, before);
+    push(&mut e, 0, 9);
+    let batch = e.drain().unwrap();
+    assert_eq!(
+        batch.events().next().map(|event| event.vector),
+        Some(Vector::decode(words(9)))
+    );
+    assert_eq!(e.consumed[0], 4);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/ih-phoenix",
+    ih_phoenix_s0ix_cycle_restarts_the_ring_from_zero
+);

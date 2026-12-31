@@ -330,7 +330,7 @@ which the wake trampoline already replays.
   saved `SPEC_CTRL` includes the suspending task's SSBD bit; the wake returns
   to that task, so the value agrees with the CPU's task-switch state.
 - **Restore**: `s3_resume::s3_wake_continuation`, after `IA32_PAT` and before
-  the device resume hook, for an S3 wake and for a restored hibernation
+  the resume hook, for an S3 wake and for a restored hibernation
   image alike (Linux `msr_restore_context`, the last step of
   `__restore_processor_state`).
 - **Read-back**: the published state of a CPU promises a read-back. If

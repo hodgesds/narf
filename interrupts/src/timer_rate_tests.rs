@@ -42,6 +42,9 @@ const WINDOW_NS: u64 = 3_000_000_000;
 fn spin_for(ns: u64) {
     let end = narf_time::monotonic_ns() + ns;
     while narf_time::monotonic_ns() < end {
+        // A CPU with objects that wait for a grace period keeps its tick, and
+        // the grace period waits for this CPU too.
+        narf_rcu::report_quiescent();
         core::hint::spin_loop();
     }
 }

@@ -702,6 +702,14 @@ pub fn set_controls_pending(index: usize) -> bool {
     }
 }
 
+/// The camera of a registered video device was reset: the controls that programs set, of
+/// all its chains, are set again (`uvc_ctrl_restore_values` in `uvc_reset_resume`).
+pub async fn restore_controls(index: usize) {
+    if let Some(dev) = get_device(index) {
+        crate::v4l2_ioctl::set_controls_again(&dev).await;
+    }
+}
+
 /// `usb_device::devpath` of the camera of a registered video device.
 pub fn path_of(index: usize) -> Option<String> {
     let dev = get_device(index)?;

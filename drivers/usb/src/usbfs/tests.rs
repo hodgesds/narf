@@ -798,8 +798,9 @@ fn smoke_usbfs_capabilities_speed_conninfo() -> TestResult {
                 | CAP_REAP_AFTER_DISCONNECT
                 | CAP_DROP_PRIVILEGES
                 | CAP_CONNINFO_EX
+                | CAP_SUSPEND
         {
-            return Err("GET_CAPABILITIES advertises what is implemented, no MMAP or SUSPEND");
+            return Err("GET_CAPABILITIES advertises what is implemented, no MMAP");
         }
         if fx.ioctl(USBDEVFS_GET_SPEED, 0) != Ok(3) {
             return Err("GET_SPEED returns USB_SPEED_HIGH for a high-speed device");

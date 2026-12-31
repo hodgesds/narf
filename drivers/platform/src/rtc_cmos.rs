@@ -30,7 +30,7 @@
 //! `cmos_now + (alarm − wall_now)`.
 
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_arch::x86_64::rtc as cmos;
@@ -43,7 +43,7 @@ use narf_filesystem::rtc_class::{
 };
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_power::device_pm::{self, DevicePmError, DevicePmOps};
-use narf_power::s2idle::{self, WakeSource};
+use narf_power::pm_trace::{self, MagicTime};
 
 const EIO: i32 = 5;
 const ETIMEDOUT: i32 = 110;
@@ -156,8 +156,12 @@ impl CmosRtc {
         }
     }
 
-    /// `cmos_read_time` in seconds of the CMOS calendar.
+    /// `cmos_read_time` in seconds of the CMOS calendar. EIO while the clock
+    /// holds a trace of a suspend (`pm_trace_rtc_valid`).
     fn read_time(&self) -> Result<i64, i32> {
+        if !pm_trace::rtc_valid() {
+            return Err(EIO);
+        }
         let _g = CMOS_LOCK.lock();
         // SAFETY: CMOS_LOCK serialises the index/data ports.
         unsafe { cmos::read_now_fadt(self.century) }
@@ -438,7 +442,44 @@ pub fn rtc_handler() {
     let device = WakeupDevice::Platform(DEVICE);
     if wakeup::device_may_wakeup(device) {
         wakeup::pm_wakeup_hard_event(device);
-        s2idle::note_wake_event(WakeSource::RtcAlarm);
+    }
+}
+
+/// The CMOS index of the century byte, for [`write_trace`].
+static CENTURY: AtomicU8 = AtomicU8::new(0);
+
+/// `mc146818_set_time` for `pm_trace`, also in the middle of a suspend.
+fn write_trace(at: &MagicTime) {
+    let time = cmos::RtcTime {
+        year: at.year,
+        month: at.month,
+        day: at.day,
+        hour: at.hour,
+        minute: at.minute,
+        second: 0,
+    };
+    let _g = CMOS_LOCK.lock();
+    // SAFETY: CMOS_LOCK serialises the index/data ports.
+    let _ = unsafe { cmos::set_fadt(&time, CENTURY.load(Ordering::Acquire)) };
+}
+
+/// Hand `pm_trace` the clock, and what it holds from before the boot.
+fn init_trace(century: u8) {
+    CENTURY.store(century, Ordering::Release);
+    let time = {
+        let _g = CMOS_LOCK.lock();
+        // SAFETY: CMOS_LOCK serialises the index/data ports.
+        unsafe { cmos::read_now_fadt(century) }
+    };
+    if let Ok(time) = time {
+        let time = MagicTime {
+            year: time.year,
+            month: time.month,
+            day: time.day,
+            hour: time.hour,
+            minute: time.minute,
+        };
+        pm_trace::init(&time, write_trace);
     }
 }
 
@@ -466,6 +507,7 @@ pub fn init() -> bool {
         return false;
     }
     ports.keep();
+    init_trace(fadt.century);
     {
         let _g = CMOS_LOCK.lock();
         // SAFETY: CMOS_LOCK serialises the index/data ports.

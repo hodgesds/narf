@@ -36,8 +36,8 @@ use narf_crypto::api::{self as capi, CryptoError, Imp};
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 
 use crate::amd_ccp::{
-    queue_reg, AesAction, AesMode, CcpError, ShaType, CCP_PCI_TABLE, ENGINE_AES,
-    ENGINE_XTS_AES_128, MEMTYPE_SB, Q_CONTROL, Q_HEAD_LO, Q_INT_ENABLE, Q_TAIL_LO,
+    queue_reg, AesAction, AesMode, CcpError, CcpMmio, ShaType, CCP_PCI_TABLE, ENGINE_AES,
+    ENGINE_XTS_AES_128, MEMTYPE_SB, PSP_PCI_TABLE, Q_CONTROL, Q_HEAD_LO, Q_INT_ENABLE, Q_TAIL_LO,
 };
 use crate::ccp::{self, CcpDevice, InitError, Variant};
 use crate::ccp_model::{CcpModel, ModelHandle};
@@ -114,12 +114,18 @@ fn smoke_ccp_pci_table_matches_linux() -> TestResult {
     kt_assert!(CCP_PCI_TABLE.iter().all(|&(v, _)| v == 0x1022));
     kt_assert_eq!(ids, alloc::vec![0x1456, 0x1468, 0x1486, 0x15DF]);
     // PSP-only functions (Cezanne, Phoenix / Hawk Point) and the v3
-    // CCP must not bind.
+    // CCP have no engine to drive.
     for d in [0x1537u16, 0x1649, 0x1134, 0x14CA, 0x15C7, 0x17E0] {
         kt_assert!(ccp::variant_for(d).is_none());
     }
     kt_assert_eq!(ccp::variant_for(0x1468), Some(Variant::V5b));
     kt_assert_eq!(ccp::variant_for(0x15DF), Some(Variant::V5a));
+    let psp: Vec<u16> = PSP_PCI_TABLE.iter().map(|&(_, d)| d).collect();
+    kt_assert_eq!(
+        psp,
+        alloc::vec![0x14CA, 0x15C7, 0x1649, 0x1134, 0x17E0, 0x156E, 0x17D8, 0x115A]
+    );
+    kt_assert!(psp.iter().all(|&d| ccp::variant_for(d).is_none()));
     TestResult::Pass
 }
 kernel_test_in!("drivers/crypto", smoke_ccp_pci_table_matches_linux);
@@ -167,6 +173,51 @@ fn smoke_ccp_init_programs_queues() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/crypto", smoke_ccp_init_programs_queues);
+
+/// `ccp_dev_suspend` and `ccp_dev_resume`: a request in the sleep waits, and
+/// the registers that D3 lost are there again before it runs.
+fn smoke_ccp_sleeps() -> TestResult {
+    if !identity_dma() {
+        return REMAPPED;
+    }
+    let Some((dev, h)) = model_dev(Q_MASK, LSB_MASK, Variant::V5a) else {
+        return TestResult::Fail("init failed on the model");
+    };
+    kt_assert!(dev.suspend());
+    kt_assert_eq!(dev.trng_word(), Some(0));
+    let waiting = dev.acquire(true);
+    kt_assert!(waiting.is_ok());
+    kt_assert_eq!(dev.queue_stats().waiting, 1);
+    kt_assert_eq!(dev.queue_stats().busy, 0);
+    {
+        let mut m = h.0.lock();
+        for q in dev.queues() {
+            for reg in [Q_CONTROL, Q_TAIL_LO, Q_HEAD_LO, Q_INT_ENABLE] {
+                m.write(queue_reg(q.id, reg), 0);
+            }
+        }
+        m.writes.clear();
+    }
+    dev.resume();
+    {
+        let m = h.0.lock();
+        for q in dev.queues() {
+            kt_assert_eq!(m.reg(queue_reg(q.id, Q_TAIL_LO)), q.ring as u32);
+            kt_assert_eq!(m.reg(queue_reg(q.id, Q_HEAD_LO)), q.ring as u32);
+            kt_assert_eq!(m.reg(queue_reg(q.id, Q_INT_ENABLE)), 3);
+        }
+    }
+    // The request has its queue now, and gives it back.
+    kt_assert_eq!(dev.queue_stats().busy, 1);
+    drop(waiting);
+    kt_assert!(dev.idle());
+    // Without a sleep nothing is programmed again.
+    h.0.lock().writes.clear();
+    dev.resume();
+    kt_assert!(h.0.lock().writes.is_empty());
+    TestResult::Pass
+}
+kernel_test_in!("drivers/crypto", smoke_ccp_sleeps);
 
 fn smoke_ccp_init_refusals() -> TestResult {
     if !identity_dma() {

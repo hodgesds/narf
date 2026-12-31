@@ -93,13 +93,30 @@ impl<F> Published<F> {
         &self,
         call: impl FnOnce(&F) -> FsFuture<'static, String>,
     ) -> FsFuture<'static, String> {
+        self.later(call, |text| shared_text(&text))
+    }
+
+    /// [`Self::text_async`] for a callback that gives bytes.
+    pub(crate) fn bytes_async(
+        &self,
+        call: impl FnOnce(&F) -> FsFuture<'static, Vec<u8>>,
+    ) -> FsFuture<'static, Vec<u8>> {
+        self.later(call, |bytes| with_shared_alloc(|| bytes.clone()))
+    }
+
+    /// What `call` gives later, copied by `share` into shared memory.
+    fn later<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&F) -> FsFuture<'static, T>,
+        share: fn(T) -> T,
+    ) -> FsFuture<'static, T> {
         let Some(publisher) = self.publisher else {
             return self.run(call);
         };
         self.run(|callback| {
-            let text = call(callback);
-            let text = Box::pin(async move { Ok::<_, FsError>(shared_text(&text.await?)) });
-            crate::ioctl_domain::scope_future(publisher, text)
+            let content = call(callback);
+            let content = Box::pin(async move { Ok::<_, FsError>(share(content.await?)) });
+            crate::ioctl_domain::scope_future(publisher, content)
         })
     }
 }

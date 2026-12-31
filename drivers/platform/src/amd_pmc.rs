@@ -41,15 +41,15 @@
 //! the hook itself took.
 //!
 //! The debugfs statistics (`/sys/kernel/debug/amd_pmc`) are in
-//! the `debugfs` child module (`amd_pmc_debugfs.rs`).
+//! the `debugfs` child module (`amd_pmc_debugfs.rs`), and the smart trace
+//! buffer is the `stb` one (`amd_pmc_stb.rs`). That of the boot before is the
+//! `mp2` one (`amd_pmc_mp2.rs`).
 //!
-//! Not done:
-//! - STB, off by default in Linux (`enable_stb`);
-//! - Cezanne's RTC wake programming beyond its version gate. NARF has no RTC
-//!   alarm API, so no alarm is ever pending, which is
-//!   `amd_pmc_verify_czn_rtc`'s "no alarm" path.
+//! Linux hands the RTC's alarm to Cezanne's PMFW on every suspend-to-idle. Here
+//! that is done when the SoC can reach S0i3 ([`State::reaches_s0i3`]).
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_filesystem::rtc_class::errno::EINVAL;
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
@@ -193,6 +193,8 @@ pub enum PmcError {
     Unknown,
     /// Any other failure response.
     Failed(u32),
+    /// The RTC alarm could not be handed over (an errno).
+    Rtc(i32),
     /// Not on this SoC (`-ENODEV`/`-EINVAL`: Picasso's SMU logging, an
     /// old Cezanne SMU's idle mask, a CPU without a scratch register).
     Unsupported,
@@ -239,6 +241,20 @@ pub trait Mailbox: SmuMailbox {
     /// `amd_pmc_skip_nvme_smi_handler`: bit 0 of the FCH PM scratch byte
     /// cleared.
     fn clear_fch_scratch_bit0(&mut self);
+    /// The seconds until `rtc_read_next_alarm`'s alarm, `None` without one.
+    fn rtc_alarm_in(&mut self) -> Result<Option<i64>, i32>;
+    /// `rtc_alarm_irq_enable(rtc0, 0)`.
+    fn rtc_alarm_off(&mut self) -> Result<(), i32>;
+    /// `amd_smn_write(0, address, value)`; false if there is no way to the SMN.
+    fn smn_write(&mut self, address: u32, value: u32) -> bool;
+    /// `amd_smn_read(0, address)`.
+    fn smn_read(&mut self, address: u32) -> Option<u32>;
+    /// `devm_ioremap` of the smart trace buffer's `len` bytes at `phys`; false
+    /// if it failed.
+    fn map_stb(&mut self, phys: u64, len: u64) -> bool;
+    /// `memcpy_fromio` from `offset` in the mapped buffer. The caller stays
+    /// inside it.
+    fn copy_stb(&mut self, offset: u64, out: &mut [u8]);
 }
 
 /// `amd_pmc_send_cmd` without a data reply, on this CPU's PMC mailbox
@@ -308,6 +324,13 @@ pub struct State {
     pub first_check: bool,
     pub quirk: crate::amd_pmc_quirks::Quirk,
     pub options: Options,
+    /// Whether this sleep can get the SoC into S0i3
+    /// (`narf_power::s2idle::can_reach_deepest_state`). The PMFW's timer wakes
+    /// the machine from S0i3 only. In a lighter sleep the alarm stays with the
+    /// RTC, whose own interrupt then wakes the machine.
+    pub reaches_s0i3: bool,
+    /// The smart trace buffer, when it is in DRAM and mapped.
+    pub stb: Option<stb::Spill>,
 }
 impl State {
     pub fn new(
@@ -325,6 +348,8 @@ impl State {
             first_check: false,
             quirk,
             options,
+            reaches_s0i3: false,
+            stb: None,
         }
     }
     fn picasso(&self) -> bool {
@@ -393,29 +418,86 @@ pub fn metrics(mb: &mut impl Mailbox, st: &mut State) -> Result<Metrics, PmcErro
     })
 }
 
-/// `amd_pmc_verify_czn_rtc`'s gate: from SMU 64.53 Cezanne's PMFW takes an
-/// RTC wake time in the hint's upper 16 bits. NARF has no RTC alarm API,
-/// so no alarm is pending: `arg` goes out unchanged, as Linux sends it with
-/// none armed.
+/// `amd_pmc_verify_czn_rtc`: from SMU 64.53 Cezanne's PMFW takes the seconds to
+/// the RTC's next alarm in the hint's upper 16 bits, and wakes the machine
+/// itself. The RTC's own interrupt is then off. An alarm it cannot take, one
+/// less than 5 seconds or more than 18 hours away, fails the hint. The PMFW's
+/// timer is one that wakes from S0i3, so [`prepare`] calls this only for a sleep
+/// that gets there. In any other the RTC's interrupt is what wakes the machine.
 pub fn czn_rtc_hint(mb: &mut impl Mailbox, st: &mut State, arg: u32) -> Result<u32, PmcError> {
     let [_, major, minor, _] = smu_version(mb, st)?;
     if major < 64 || (major == 64 && minor < 53) {
         return Ok(arg);
     }
-    Ok(arg)
+    let Some(seconds) = mb.rtc_alarm_in().map_err(PmcError::Rtc)? else {
+        return Ok(arg);
+    };
+    // In the past.
+    if seconds < 0 {
+        return Ok(arg);
+    }
+    let seconds = u16::try_from(seconds)
+        .ok()
+        .filter(|&seconds| seconds > 4)
+        .ok_or(PmcError::Rtc(EINVAL))?;
+    mb.rtc_alarm_off().map_err(PmcError::Rtc)?;
+    Ok(arg | u32::from(seconds) << 16)
+}
+
+/// `amd_pmc_wa_irq1`: the keyboard's interrupt line may not wake the machine.
+/// "IRQ1 may cause an interrupt during resume even without a keyboard press."
+fn wa_irq1() {
+    use narf_bus::wakeup::{device_may_wakeup, wakeup_store, WakeupDevice};
+    let keyboard = WakeupDevice::Platform("serio0");
+    if device_may_wakeup(keyboard) {
+        log(format_args!(
+            "Disabling IRQ1 wakeup source to avoid platform firmware bug"
+        ));
+        let _ = wakeup_store(keyboard, b"disabled");
+    }
+}
+
+/// `amd_pmc_pm`, on a machine whose IRQ1 must not wake it. Linux does this in
+/// the device's suspend and takes back what i8042's has armed; here it comes
+/// before any suspend, so nothing gets armed. Hibernation prepares the devices
+/// too, but it is no `.suspend`, and leaves the keyboard's setting alone.
+struct Irq1Pm;
+impl narf_power::device_pm::DevicePmOps for Irq1Pm {
+    fn prepare(&self) -> Result<bool, narf_power::device_pm::DevicePmError> {
+        use narf_power::suspend::{current_phase, SuspendPhase};
+        if current_phase() == SuspendPhase::QuiescingDrivers {
+            wa_irq1();
+        }
+        Ok(false)
+    }
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        Ok(())
+    }
+}
+
+/// `disable_8042_wakeup`: a listed machine's quirk says it, and an unlisted
+/// Renoir, Cezanne or Barcelo has the bug.
+fn disable_8042_wakeup(cpu: u16, quirk: Option<crate::amd_pmc_quirks::Quirk>) -> bool {
+    quirk.map_or(cpu == cpu_id::CZN, |quirk| quirk.spurious_8042)
 }
 
 /// `amd_pmc_s2idle_prepare`: the next check is the first of this suspend
 /// (`is_first_check_after_suspend = true`), SMU logging reset and started,
-/// then the OS hint with 1 (plus, on Cezanne, the RTC programming).
+/// then the OS hint with 1 (plus, on Cezanne on the way to S0i3, the RTC
+/// programming), and a mark in the smart trace buffer.
 pub fn prepare(mb: &mut impl Mailbox, st: &mut State) -> Result<(), PmcError> {
     st.first_check = true;
     let _ = setup_logging(mb, st);
     let mut arg = 1;
-    if st.cpu == cpu_id::CZN && !st.options.disable_workarounds {
+    if st.cpu == cpu_id::CZN && !st.options.disable_workarounds && st.reaches_s0i3 {
         arg = czn_rtc_hint(mb, st, arg)?;
     }
-    send(mb, &st.info, arg, st.info.os_hint)
+    send(mb, &st.info, arg, st.info.os_hint)?;
+    stb::mark(mb, stb::S2IDLE_PREPARE);
+    Ok(())
 }
 
 /// `amd_pmc_want_suspend_delay`: the `need_suspend_delay` quirk unless
@@ -452,10 +534,12 @@ pub struct Check {
 pub fn check_needs_delay(st: &State) -> bool {
     !st.first_check || want_suspend_delay(st)
 }
-/// `amd_pmc_s2idle_check`'s second half, after the delay: the idle mask,
-/// and the first check after this suspend is done.
+/// `amd_pmc_s2idle_check`'s second half, after the delay: the idle mask, the
+/// mark in the smart trace buffer, and the first check after this suspend is
+/// done.
 pub fn check_idle_mask(mb: &mut impl Mailbox, st: &mut State) -> Option<u32> {
     let mask = idle_mask(mb, st).ok();
+    stb::mark(mb, stb::S2IDLE_CHECK);
     st.first_check = false;
     mask
 }
@@ -472,13 +556,15 @@ pub fn check(mb: &mut impl Mailbox, st: &mut State) -> Check {
     Check { delayed, idle_mask }
 }
 /// `amd_pmc_s2idle_restore`. The OS hint with 0, then (except on Picasso)
-/// the log dump. Then `amd_pmc_validate_deepest`'s metrics, then the restore
+/// the log dump, and the mark in the smart trace buffer. Then
+/// `amd_pmc_validate_deepest`'s metrics, then the restore
 /// quirk. Returns the hint's result and the metrics read.
 pub fn restore(mb: &mut impl Mailbox, st: &mut State) -> (Result<(), PmcError>, Option<Metrics>) {
     let hint = send(mb, &st.info, 0, st.info.os_hint);
     if !st.picasso() {
         let _ = send(mb, &st.info, 0, SMU_MSG_LOG_DUMP_DATA);
     }
+    stb::mark(mb, stb::S2IDLE_RESTORE);
     let deepest = metrics(mb, st).ok();
     if st.quirk.s2idle_bug_mmio {
         mb.clear_fch_scratch_bit0();
@@ -495,6 +581,10 @@ struct Bound<M> {
 struct Mmio {
     regs: u64,
     table: Option<u64>,
+    /// The config space of the root complex, for the SMN.
+    root: narf_memory::PhysAddr,
+    /// The smart trace buffer and its length.
+    stb: Option<(u64, u64)>,
     wait: WaitMode,
 }
 impl SmuMailbox for Mmio {
@@ -558,6 +648,52 @@ impl Mailbox for Mmio {
             let scratch = claim.region();
             // SAFETY: the byte just claimed.
             unsafe { scratch.write8(0, scratch.read8(0) & !1) };
+        }
+    }
+    fn rtc_alarm_in(&mut self) -> Result<Option<i64>, i32> {
+        let Some(at) = narf_filesystem::rtc_class::read_next_alarm() else {
+            return Ok(None);
+        };
+        Ok(Some(at - narf_filesystem::rtc_class::read_time()?))
+    }
+    fn rtc_alarm_off(&mut self) -> Result<(), i32> {
+        narf_filesystem::rtc_class::alarm_irq_enable(false)
+    }
+    fn smn_write(&mut self, address: u32, value: u32) -> bool {
+        narf_bus::amd_smn::write(self.root, address, value)
+    }
+    fn smn_read(&mut self, address: u32) -> Option<u32> {
+        narf_bus::amd_smn::read(self.root, address)
+    }
+    fn map_stb(&mut self, phys: u64, len: u64) -> bool {
+        // Not reserved, as in Linux (`devm_ioremap`). An address that names
+        // memory the kernel uses is refused.
+        // SAFETY: the PMFW reserved this memory for the buffer and hands its
+        // address out for exactly this read-only use.
+        let region = unsafe { narf_bus::map_firmware_shared(phys, len) };
+        self.stb = region.ok().map(|region| (region.virt, len));
+        self.stb.is_some()
+    }
+    fn copy_stb(&mut self, offset: u64, out: &mut [u8]) {
+        let Some((va, len)) = self.stb else {
+            return;
+        };
+        let mut at = offset;
+        while let Some(rest) = out
+            .get_mut((at - offset) as usize..)
+            .filter(|r| !r.is_empty())
+        {
+            // The aligned word around `at`, and what of it is wanted.
+            let word_at = at & !3;
+            if word_at + 4 > len {
+                return;
+            }
+            // SAFETY: the word is inside the mapping, which stays for good.
+            let word = unsafe { core::ptr::read_volatile((va + word_at) as *const u32) };
+            let bytes = &word.to_le_bytes()[(at - word_at) as usize..];
+            let n = bytes.len().min(rest.len());
+            rest[..n].copy_from_slice(&bytes[..n]);
+            at += n as u64;
         }
     }
 }
@@ -645,9 +781,10 @@ pub fn bound() -> bool {
     BOUND.load(Ordering::Acquire)
 }
 
-/// `amd_pmc_s2idle_prepare` on `pmc`.
-fn lps0_prepare<M: Mailbox + Send + 'static>(pmc: &Pmc<M>) {
+/// `amd_pmc_s2idle_prepare` on `pmc`, for a sleep that can reach S0i3 or not.
+fn lps0_prepare<M: Mailbox + Send + 'static>(pmc: &Pmc<M>, reaches_s0i3: bool) {
     pmc.with_suspend(|Bound { mmio, state }| {
+        state.reaches_s0i3 = reaches_s0i3;
         if let Err(error) = prepare(mmio, state) {
             log(format_args!("suspend failed: {error:?}"));
         }
@@ -716,7 +853,7 @@ impl narf_power::lps0::Handler for Lps0Hooks {
         "amd_pmc"
     }
     fn prepare(&self) {
-        lps0_prepare(&PMC);
+        lps0_prepare(&PMC, narf_power::s2idle::can_reach_deepest_state());
     }
     fn check(&self) {
         lps0_check(&PMC, amd_smu::spin_us);
@@ -767,6 +904,7 @@ pub fn init() -> Result<(), PmcError> {
     if !present {
         return Err(PmcError::Absent);
     }
+    stb::install_params();
     let root = narf_bus::devices()
         .into_iter()
         .find(|d| {
@@ -793,22 +931,24 @@ pub fn init() -> Result<(), PmcError> {
     let quirk = if options.disable_workarounds {
         crate::amd_pmc_quirks::Quirk::default()
     } else {
-        match crate::amd_pmc_quirks::lookup(&crate::amd_pmc_quirks::read_dmi()) {
-            Some((ident, quirk)) => {
-                if quirk.s2idle_bug_mmio {
-                    log(format_args!(
-                        "Using s2idle quirk to avoid {ident} platform firmware bug"
-                    ));
-                }
-                quirk
-            }
-            None => crate::amd_pmc_quirks::Quirk::default(),
+        let listed = crate::amd_pmc_quirks::lookup(&crate::amd_pmc_quirks::read_dmi());
+        if let Some((ident, _)) = listed.filter(|(_, quirk)| quirk.s2idle_bug_mmio) {
+            log(format_args!(
+                "Using s2idle quirk to avoid {ident} platform firmware bug"
+            ));
         }
+        let quirk = listed.map(|(_, quirk)| quirk);
+        if disable_8042_wakeup(root.id.device, quirk) {
+            narf_power::device_pm::register_device_pm_ops("amd_pmc", TcbArc::new(Irq1Pm));
+        }
+        quirk.unwrap_or_default()
     };
     *amd_smu::lock(&PMC.lock, WaitMode::current()) = Some(Bound {
         mmio: Mmio {
             regs: mapping.virt,
             table: None,
+            root: cfg_phys,
+            stb: None,
             wait: WaitMode::Spin,
         },
         state: State::new(root.id.device, info, quirk, options),
@@ -816,7 +956,11 @@ pub fn init() -> Result<(), PmcError> {
     BOUND.store(true, Ordering::Release);
     narf_power::lps0::register(&HOOKS);
     narf_power::system_pm::register_async_system_pm("amd_pmc", TcbArc::new(SuspendHold));
-    debugfs::register(info.scratch.is_some());
+    debugfs::register(
+        info.scratch.is_some(),
+        stb::probe(&PMC, debugfs::boot_cpu()),
+        mp2::probe(),
+    );
     // amd_pmc_probe: the residency counter is 64 bits wide.
     narf_power::suspend_stats::pm_report_max_hw_sleep(u64::MAX);
     log(format_args!(
@@ -828,6 +972,10 @@ pub fn init() -> Result<(), PmcError> {
 
 #[path = "amd_pmc_debugfs.rs"]
 mod debugfs;
+#[path = "amd_pmc_mp2.rs"]
+mod mp2;
+#[path = "amd_pmc_stb.rs"]
+mod stb;
 
 #[cfg(feature = "kernel-test")]
 #[path = "amd_pmc_tests.rs"]

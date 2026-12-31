@@ -32,7 +32,7 @@ later RX refills and reset HMC allocations. i40e `LanHmc::alloc(&dma, ...)`
 and `QueuePair::alloc(dma, ...)` require that context. Owned TX frames are
 prepared for the destination requester before publishing addresses; pools
 reject foreign mappings. CPU-only RX fanout copies use staging pages.
-GENET `bring_up_for(dma, region, node)` uses the firmware-resolved platform
+GENET `bring_up_for(dma, region, node, clk)` uses the firmware-resolved platform
 context; its legacy `bring_up` cannot allocate under translated DMA.
 
 
@@ -641,11 +641,16 @@ program (runtime suspend arms link-change only, system suspend arms the
 caller's filters minus link-change when the link is up, an empty armed set
 powers the link down). The ethtool surface is a driver-local read struct
 (drvinfo, forced-link settings, ring parameters, EITR coalesce, pause
-parameters, WoL, RSS sizes, live RX/TX counters); set-side ops are absent
-except WoL (`set_wol_filters` stores the filters the suspend program arms).
+parameters, WoL, RSS sizes, live RX/TX counters). ethtool sets the WoL
+filters that the suspend program arms (`igb_set_wol`); the port-A-or-APME
+gate, the 82576 and I350 NVM words and the I350 boards that start with WoL
+off are `igb/nvm.rs`. `sleep.rs` holds the filters and the suspend program;
+`igb.ko` compiles both files too.
 Suspend masks interrupts, disables queue 0, and arms WoL or stops DMA and
-powers the PHY down; resume clears WUS, re-kicks the PHY, restores RCTL/TCTL,
-re-runs the ENABLE handshake, and unmasks MSI-X. Detach masks and disables,
+powers the PHY down; resume clears WUS, programs the station address, the
+link settings, the VLAN filter and the rings again, for D3 may have reset
+them, re-kicks the PHY, restores RCTL/TCTL, re-runs the ENABLE handshake, and
+unmasks MSI-X. Detach masks and disables,
 clears WoL, drops the ISR MMIO base, gates the datapath, publishes link down,
 clears the RX-mirror attach note, and unregisters the interface. Live
 bring-up still arms queue 0 only and programs neither MRQC nor VFTA: the
@@ -807,19 +812,34 @@ frame itself and builds its descriptors from the shared builders.
   bit 16 at ERI 0x0dc) and r8169 sets PME through Config2
   `PME_SIGNAL` (bit 5), as does the 8125 family (Linux
   `__rtl8169_set_wol`, VER_39..LAST). r8169 re-applies the saved
-  options on resume and applies Linux's D3 PLL rule. The other wired families
-  arm magic-packet WoL with their own driver-local surfaces
-  (issue #792): igb programs WUC/WUFC/WUS (`set_wol_filters` +
-  `suspend`); ixgbe arms WUC/WUFC/WUS plus IPv4/IPv6 wake
-  addresses, gated by the board-cap word; i40e programs
-  `PFPM_APM`/`PFPM_WUFC` plus the two `mac_address_write`
-  magic-wake steps, gated by the board record (controlling PF +
-  NVM WoL word + MC-magic-wake capability); forcedeth programs
-  `WakeUpFlags` (`0x1111`) with the `PFF_ALWAYS|MYADDR` + RX-start
-  suspend program; atl1c programs `WOL_CTRL` via
-  `atl1c_power_saving` (magic + link-change, with the AR8161 rev
-  0xc1 pattern quirk). e1000 WoL stays unimplemented — blocked on
-  the gap-4 PM/suspend contract + P5 scope call.
+  options on resume, applies Linux's D3 PLL rule, and lets the function wake
+  the system (`device_set_wakeup_enable`), so the bus arms PME in D3. The
+  RTL8126 and RTL8127 resume from a full reset (MAC address, PHY, rings,
+  receive filter, MTU). While a Realtek chip sleeps its pumps and its
+  transmit watchdog keep off the registers. From the RTL8168G on, a chip
+  that waits for a wake-up slows its link (`phy_speed_down`), receives what
+  the filters need, and advertises its full speeds again on resume. The other
+  wired families give ethtool the same get and set (`NicControl::wol`,
+  `set_wol`), with Linux's default at probe:
+  igb programs WUC/WUFC/WUS; `nvm.rs` asks the NVM and the board which ports
+  can wake, and those start with the magic packet. ixgbe arms WUC/WUFC/WUS,
+  gated by the board-cap word, magic packet at first; the E610 takes its
+  filters at once and gives up the wake by APM for them. i40e programs
+  `PFPM_APM`/`PFPM_WUFC` plus the two `mac_address_write` magic-wake steps
+  for the controlling PF of a board whose NVM allows it, magic packet at
+  first. forcedeth programs `WakeUpFlags` (`0x1111`) with the
+  `PFF_ALWAYS|MYADDR` + RX-start suspend program, off at first. atl1c
+  programs `WOL_CTRL` via `atl1c_power_saving` (magic + link-change, with the
+  AR8161 rev 0xc1 pattern quirk), off at first, and its resume powers the PHY
+  again. vmxnet3 hands the device a filter for its address, one for an ARP
+  request, and the magic packet (`Vmxnet3_PMConf`), off at first. tg3 has
+  the magic packet on a BCM5750, 5752, 5755 or 5787, as the board's
+  configuration says at first. The other Tigon3 chips have no Wake-on-LAN: the
+  driver brings them no further than their reset. The e1000e parts (82574L, I217, I218, I219) follow
+  `e1000_sleep.rs`, see 3.3. On a classic 8254x `e1000_wol.rs` reads the
+  serial EEPROM, whose wake bit chooses the magic packet at probe. It arms
+  WUC/WUFC for unicast, multicast, broadcast and magic frames. ethtool cannot
+  change it on the 82545EM (`e1000_wol_exclusion`).
 - **EEE.** Each driver exposes its LPI capabilities
   (`eee_caps`, Linux's `rtl8169_get_lpi_caps` shape: 100/1000FD
   everywhere EEE is supported, +2500FD from VER_63, +5000FD
@@ -971,6 +991,70 @@ Remainders: rtl8125/8126/8127 are still unwired (§3.2), and
 82574L may support a larger frame via e1000e's `DEFAULT_JUMBO`
 path — uncited in-tree, so it stays capped at the 9000 family
 envelope.
+
+### 3.3a System sleep of the wired drivers
+
+The bus puts a function into D3 after its driver's `suspend` and brings its
+configuration header, MSI and MSI-X back before `resume`
+(`narf_power::pci_bus_pm`). The registers behind the BARs may be at their
+reset defaults by then. So every wired driver programs the whole chip again
+on resume, with empty rings and from what it recorded: e1000, ixgbe and
+forcedeth through their transmit recovery, igc through `reset_and_start`,
+igb, the RTL8126 and RTL8127, r8169 and atl1c through their bring-up
+program, i40e through its recovery pump when the Admin Queue base is gone,
+the RTL8139 through `rtl8139_hw_start`, vmxnet3 by a reset and `ACTIVATE_DEV`,
+mlx4 by a reset of the function and its whole bring-up, mlx5 by its whole
+bring-up after a suspend that tore the HCA down. GENET is a platform device
+without a bus state of its own: `genet/src/engine.rs` stops the MAC and its DMA
+and powers the PHY down, and resume runs the bring-up program. After the
+interrupts are off, a PHY inside the chip (`phy-mode = "internal"`) loses its power
+down to `EXT_IDDQ_GLBL_PWR` (`internal_phy_power`, `GENET_POWER_PASSIVE`) and the
+main clock `enet` stops, if the node has one. They come back in that order's
+reverse before the first access to the MAC. It has no
+Wake-on-LAN, as in Linux on the BCM2711, whose node lacks the interrupt for it.
+Between the two callbacks the receive pumps, the link sampling and the
+transmit watchdogs touch no register.
+
+A driver that lets ethtool arm Wake-on-LAN also calls
+`device_set_wakeup_enable`, as Linux's `set_wol` does: the bus arms PME only
+with it. `core/src/wake.rs` holds that call (`WakeFunction`), the `WAKE_*`
+bits, and the whole control of a driver that has no other ethtool setting
+(`WolControl`, for atl1c, forcedeth and vmxnet3).
+
+`e1000/src/e1000_sleep.rs` is what e1000e adds to a sleep. With a filter to
+arm, the receiver stays on and the MAC or, where the NVM says so, the PHY
+looks for the frame; the PHY then holds a copy of the addresses, the hash table
+and the receive mode (`e1000_init_phy_wakeup`). With only the magic packet or
+the link change armed, the PHY goes to its ultra low power state
+(`e1000_enable_ulp_lpt_lp`). With no filter it is powered down. From the Cannon
+Point on, the S0ix flow then lets the MAC's clocks go
+(`e1000e_s0ix_entry_flow`); on an Alder Point or later with a management engine
+the driver asks the engine for it. Resume undoes the flow, brings the PHY back
+from ULP and from the SMBus, resets it together with the MAC, and loads its
+settings from the NVM where the hardware does not. A step that fails is left
+out: the function sleeps in any case, and the reset on resume builds the rest
+again. A watchdog recovery still resets the MAC alone. After every reset a
+Meteor Lake or later part gets its K1 settings
+(`e1000_reconfigure_k1_params`), and in the two machines of `disable_k1_list`
+K1 stays off.
+
+A loadable driver on the shared platform (`module_platform.rs`) answers
+`Nic::sleeps` and has `Nic::suspend` and `Nic::resume`. The platform registers
+the callback, waits for the passes that run, stops the transmit queue, and keeps
+polling, transmits and ethtool out until the device is back. A driver that
+answers `Nic::wake_on_lan` gets the two ethtool operations and the wake flag of
+its function (`module_wake.rs`). `atheros.ko`, `forcedeth.ko`, `genet.ko`
+(without Wake-on-LAN), `i40e.ko`, `igb.ko`, `mlx4_en.ko`, `mlx5_core.ko`,
+`rtl8139.ko`, `tg3.ko` and `vmxnet3.ko` do it. `aqc1xx.ko` registers the whole
+`aq_pm_ops` with `narf_pci_pm_register`. A driver with a datapath of its own, `e1000.ko`, `igc.ko` or `ixgbe.ko`,
+registers the callback itself (`module_sleep.rs`): it lets no new pass start,
+asks to be called again while one runs, and holds them all for the time of the
+call. When igc does not stop, both builds start the port again and refuse the
+sleep. Both start with the magic packet on, as `igc_probe` does. A directed
+packet that woke the system is not lost: the resume of both builds reads it from
+the wake packet memory and gives it to the stack (`hardware::wake_packet`,
+`igc_deliver_wake_packet`). `e1000.ko`
+asks the EEPROM of its 82540EM, as the built-in driver does.
 
 ### 3.4 Receive mode (`ndo_set_rx_mode`)
 
@@ -1147,9 +1231,12 @@ queue instead of failing the device. Unload stops the engines, restores
 the MAC and PHY, releases the semaphore, disables MSI and clears bus
 mastering; the receiver is not restarted (unlike `nv_close`), and DMA is
 released only when the engines are verifiably off and the management
-unit does not share the MAC. Not covered: checksum/TSO/VLAN offloads,
-statistics, WoL and power management, MSI-X, INTx, forced speed and
-ethtool paths, jumbo frames, the per-gear backoff seed tables and
+unit does not share the MAC. `nv_suspend` stops the device but leaves the
+receiver on with the station filter, saves the registers and `nv_resume`
+writes them back before it opens the device again; `nv_set_wol` arms the
+magic packet, with the words of `src/wol.rs`, which both builds compile. Not
+covered: checksum/TSO/VLAN offloads, statistics, MSI-X, INTx, forced speed
+and its ethtool paths, jumbo frames, the per-gear backoff seed tables and
 dynamic interrupt moderation. Host KABI-model coverage is
 `src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
 real `.ko`, checks its 40 match rows and probe rejection, and unloads it.
@@ -1171,7 +1258,11 @@ single-buffer descriptors with MTU 1500 (1522-byte frames). RX cleaning is
 serialized between the poller and the synchronous drain callback. A TX
 timeout resets the TX queue in place; a fatal cause, AQ timeout or failed
 queue reset rebuilds the PF, and only a failed rebuild marks the device
-dead. RSS/multi-queue, offloads, VLAN, MTU changes, SR-IOV, DCB, PTP and PM
+dead. A sleep tears the PF down as before a reset, arms the magic packet in
+the firmware (X722) and in the PFPM registers (`i40e_io_suspend`), and resume
+resets and rebuilds the PF; which port may wake comes from `i40e/nvm.rs`, the
+rest from `i40e/wol.rs`, both compiled from the built-in sources.
+RSS/multi-queue, offloads, VLAN, MTU changes, SR-IOV, DCB and PTP
 are built-in only. The module is licensed GPL-2.0-only because it compiles
 GPL-2.0-only built-in files.
 
@@ -1265,7 +1356,12 @@ ids (`BUILTIN_ONLY_DEV_IDS`) and leaves the 82599/X540 ids to the module.
 The two sets partition the built-in match table; the
 `smoke_ixgbe_link_mac_family_table` kernel test checks that no id is in both and
 none is in neither. The x86_64 release kernel selects the feature and
-`packaging/release-modules.toml` autoloads `ixgbe.ko`.
+`packaging/release-modules.toml` autoloads `ixgbe.ko`. The module sleeps with
+`ixgbe/pm.rs` and `ixgbe/wol.rs` of the built-in driver, the optics, link and
+PHY included. As `ixgbe_down` does, both builds stop the queues
+(`link::stop_queues`) and reset the MAC on the way into the sleep, before the
+wake-up filters are armed. On resume the module resets the MAC again and runs
+the program of its probe with empty rings.
 
 ### Wired module bring-up (atl1c)
 
@@ -1302,24 +1398,30 @@ TX ring stalled for 5 s rebuild the chip with TX admissions quiesced
 (`atl1c_common_task`). Unload disables interrupts, resets the MAC,
 restores the address, powers the PHY down, releases INTx and clears bus
 mastering; DMA retention is dropped only when the MAC and its queues are
-verifiably stopped. Checksum/TSO/VLAN offloads, multicast filter lists,
-jumbo frames, MSI, ASPM, WoL and PM are built-in only or not covered.
+verifiably stopped. A sleep follows `atl1c_suspend` and `atl1c_resume`, with the words of
+`src/wol.rs`, which both builds compile: without a filter the PHY loses its
+power; with the magic packet or the link change armed it takes the partner's
+slowest mode, and the receiver stays on. Checksum/TSO/VLAN offloads, multicast
+filter lists, jumbo frames, MSI and ASPM are built-in only or not covered.
 Host KABI-model coverage is `src/module_tests.rs`; the
 `modules/e2e/wired` kernel smoke loads the real `.ko`, checks its six
 match rows and probe rejection, and unloads it.
 
 ### Wired module bring-up (tg3)
 
-`narf-drivers-net-tg3` exposes `register() -> i32` and, under
-`--no-default-features --features module`, compiles
-`src/module_probe.rs` over `drivers/net/module_platform.rs`; the built-in
-`tg3.rs` path is unchanged. The facade feature `tg3-module-only`
-suppresses the built-in PCI registration. The module claims the 20
+`narf-drivers-net-tg3` exposes `register() -> i32`. Both builds run the chip
+code of `src/datapath.rs` and `src/power.rs`. What that needs of the system is
+`src/host_module.rs` in `tg3.ko`, over `drivers/net/module_platform.rs`, and
+`src/host_builtin.rs` in the kernel. `src/module_probe.rs` and `src/netdev.rs`
+are the interface, the interrupt and the probe of each. The facade feature
+`tg3-module-only` suppresses the built-in PCI registration. The code runs the 20
 `tg3_pci_tbl` rows of the BCM5750, 5752, 5755 and 5787 families and
 refuses, with `-ENODEV`, any other ASIC revision read from
 `MISC_HOST_CTRL`, the 5750 A0, and boards whose SRAM configuration names
-a SerDes PHY or APE firmware. Vendor config dwords (`MISC_HOST_CTRL`,
-`PCISTATE`) go through `narf_pci_config_read32`/`_write32`; PCI command
+a SerDes PHY or APE firmware. The built-in driver has `Tg3Nic` for those, and
+for the other chips of its table: it resets the chip and starts none of its
+engines, so a sleep finds nothing to stop. In the module, vendor config dwords
+(`MISC_HOST_CTRL`, `PCISTATE`) go through `narf_pci_config_read32`/`_write32`; PCI command
 bits through `narf_pci_command`. The PCI Express device control and
 status writes of `tg3_chip_reset` are not issued, because the kernel owns
 that capability. NIC SRAM (bootcode mailboxes, ring control blocks) is
@@ -1342,10 +1444,21 @@ chip and re-runs the bring-up with the KABI TX queue quiesced. ASF
 firmware gets the `tg3_timer` heartbeat and the driver-state mailbox
 signatures. Unload halts the chip, releases INTx and clears bus
 mastering; DMA buffers are released only when the DMA engines and bus
-mastering read back off. Offloads, jumbo frames, MSI, tagged status and
-power management are not covered. Host KABI-model coverage is
+mastering read back off.
+
+A system sleep (`power.rs`) follows `tg3_suspend` and
+`tg3_power_down_prepare`: the chip is halted, and the PHY offers no gigabit
+unless the board can feed it from the auxiliary supply. With Wake-on-LAN the MAC
+looks for a magic packet, the PHY stays on and an add-in card changes to the
+auxiliary supply. Without it the PHY is powered down. `tg3_resume` is the
+whole bring-up with empty rings. The board's `NIC_SRAM_DATA_CFG` says whether
+Wake-on-LAN starts on, and ethtool changes it (`tg3_get_wol`,
+`tg3_set_wol`). Offloads, jumbo frames, MSI, tagged status and runtime power
+management are not covered. Host KABI-model coverage is
 `src/module_tests.rs`; the `modules/e2e/wired` kernel smoke loads the
 real `.ko`, checks its match rows and probe rejection, and unloads it.
+`src/netdev_tests.rs` is a kernel test of the built-in driver over a register
+model.
 
 ### Wired module bring-up (mlx5)
 

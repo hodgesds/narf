@@ -61,6 +61,7 @@
 //! the NDP's offset so the receiver can find it without
 //! scanning.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::convert::TryInto;
 
@@ -1577,7 +1578,7 @@ pub mod tests {
             __reset_ncm_for_test();
             return TestResult::Fail("repeat/unknown detach must not change the registry");
         }
-        detach_all_ncm(0);
+        detach_all_ncm(0, &[]);
         if attached_ncm_count() != 0
             || tx_target(1).is_some()
             || narf_net::iface::lookup(&name9).is_some()
@@ -2225,6 +2226,7 @@ async fn fetch_mac_string(xhci_dev: &crate::xhci::Xhci, slot_id: u8, index: u8) 
 }
 
 /// Outcome of the bind-time class-request negotiation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Negotiated {
     ntb_in_max_size: u32,
     ntb_out_max_size: u32,
@@ -2325,6 +2327,96 @@ async fn negotiate_ncm(
     out
 }
 
+/// A device with its data interface, its endpoints and its frame format set.
+struct Started {
+    comm_iface: u8,
+    data_iface: u8,
+    bulk_in: crate::xhci::EndpointConfig,
+    bulk_out: crate::xhci::EndpointConfig,
+    caps: NetworkCapabilities,
+    eth_desc: Option<EthernetNetworkingDescriptor>,
+    negotiated: Negotiated,
+}
+
+/// Set up a device that has its configuration `cfg`, at the bind and after a
+/// reset.
+async fn start_device(
+    xhci_dev: &crate::xhci::Xhci,
+    slot_id: u8,
+    cfg: &[u8],
+) -> Result<Started, NcmError> {
+    let comm_iface = find_ncm_comm_interface(cfg).ok_or(NcmError::NotNcm)?;
+    // Find the CDC-Data interface + its bulk endpoint pair. Some
+    // composite devices interleave multiple interface descriptors;
+    // walking the cfg blob with `find_ncm_bulk_endpoints` handles
+    // that by accepting the first Data interface after the Comm
+    // interface number we resolved above.
+    let (data_iface, bulk_in, bulk_out) = find_ncm_bulk_endpoints(cfg).ok_or(NcmError::NotNcm)?;
+    // Activate the data interface's endpoint-bearing alt setting
+    // (commonly alt 1; alt 0 carries no endpoints and leaves the
+    // data pipe inert on real firmware).
+    if let Some((alt_iface, alt)) = find_ncm_data_alt_setting(cfg) {
+        if alt > 0 {
+            let _ = xhci_dev
+                .control_out(slot_id, 0x01, 0x0B, alt as u16, alt_iface as u16, &[])
+                .await;
+        }
+    }
+    // Configure the bulk pair so the controller wires up its
+    // Transfer Rings. Mirrors the MSC bind path.
+    xhci_dev
+        .configure_endpoints(slot_id, &[bulk_in, bulk_out])
+        .await
+        .map_err(|_| NcmError::SetConfigFailed)?;
+    // Functional descriptors drive negotiation + MAC acquisition.
+    let (ncm_desc, eth_desc) = find_ncm_functional_descriptors(cfg, comm_iface);
+    let caps = ncm_desc.map(|d| d.capabilities).unwrap_or_default();
+    let negotiated = negotiate_ncm(xhci_dev, slot_id, comm_iface, &caps).await;
+    // Normal receive filtering (directed + broadcast + multicast)
+    // when the device offers the request.
+    if caps.packet_filter {
+        let _ = xhci_dev
+            .control_out(
+                slot_id,
+                0x21,
+                REQ_SET_PACKET_FILTER,
+                PacketFilter::NORMAL.encode(),
+                comm_iface as u16,
+                &[],
+            )
+            .await;
+    }
+    Ok(Started {
+        comm_iface,
+        data_iface,
+        bulk_in,
+        bulk_out,
+        caps,
+        eth_desc,
+        negotiated,
+    })
+}
+
+/// The part of the sleep that is the driver's own.
+#[derive(Debug)]
+struct NcmChip {
+    /// The frame format that the tasks use.
+    negotiated: Negotiated,
+}
+
+#[async_trait::async_trait]
+impl crate::usbnet::Chip for NcmChip {
+    /// Linux has `usbnet_resume` alone here, since it stays with the format
+    /// that a device has after a reset.
+    async fn restart(&self, device: &crate::device::USBDevice, config: &[u8]) -> bool {
+        let Some(xhci) = device.controller() else {
+            return false;
+        };
+        let started = start_device(xhci, device.slot_id(), config).await;
+        started.is_ok_and(|started| started.negotiated == self.negotiated)
+    }
+}
+
 /// Bind to an already-addressed CDC-NCM device:
 /// SET_CONFIGURATION (+ SET_INTERFACE to the endpoint-bearing
 /// data alt setting), endpoint configuration, NTB negotiation,
@@ -2336,7 +2428,9 @@ pub async fn try_bind_ncm_already_addressed(
     cfg: &[u8],
     hub_port: Option<(u8, u8)>,
 ) -> Result<usize, NcmError> {
-    let comm_iface = find_ncm_comm_interface(cfg).ok_or(NcmError::NotNcm)?;
+    find_ncm_comm_interface(cfg).ok_or(NcmError::NotNcm)?;
+    let device =
+        crate::usbnet::device_in(xhci_dev.id(), slot_id).ok_or(NcmError::SetConfigFailed)?;
     let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
     if xhci_dev
         .control_out(
@@ -2352,41 +2446,17 @@ pub async fn try_bind_ncm_already_addressed(
     {
         return Err(NcmError::SetConfigFailed);
     }
-    // Find the CDC-Data interface + its bulk endpoint pair. Some
-    // composite devices interleave multiple interface descriptors;
-    // walking the cfg blob with `find_ncm_bulk_endpoints` handles
-    // that by accepting the first Data interface after the Comm
-    // interface number we resolved above.
-    let (data_iface, bulk_in_ep, bulk_out_ep) = match find_ncm_bulk_endpoints(cfg) {
-        Some(t) => t,
-        None => return Err(NcmError::NotNcm),
-    };
-    // Activate the data interface's endpoint-bearing alt setting
-    // (commonly alt 1; alt 0 carries no endpoints and leaves the
-    // data pipe inert on real firmware).
-    if let Some((alt_iface, alt)) = find_ncm_data_alt_setting(cfg) {
-        if alt > 0 {
-            let _ = xhci_dev
-                .control_out(slot_id, 0x01, 0x0B, alt as u16, alt_iface as u16, &[])
-                .await;
-        }
-    }
-    // Configure the bulk pair so the controller wires up its
-    // Transfer Rings. Mirrors the MSC bind path.
-    if xhci_dev
-        .configure_endpoints(slot_id, &[bulk_in_ep, bulk_out_ep])
-        .await
-        .is_err()
-    {
-        return Err(NcmError::SetConfigFailed);
-    }
-    let bulk_in_dci = ((bulk_in_ep.ep_addr & 0x0F) * 2) + 1;
-    let bulk_out_dci = (bulk_out_ep.ep_addr & 0x0F) * 2;
-
-    // Functional descriptors drive negotiation + MAC acquisition.
-    let (ncm_desc, eth_desc) = find_ncm_functional_descriptors(cfg, comm_iface);
-    let caps = ncm_desc.map(|d| d.capabilities).unwrap_or_default();
-    let negotiated = negotiate_ncm(xhci_dev, slot_id, comm_iface, &caps).await;
+    let Started {
+        comm_iface,
+        data_iface,
+        bulk_in,
+        bulk_out,
+        caps,
+        eth_desc,
+        negotiated,
+    } = start_device(xhci_dev, slot_id, cfg).await?;
+    let bulk_in_dci = crate::bulk::dci_for(bulk_in.ep_addr);
+    let bulk_out_dci = crate::bulk::dci_for(bulk_out.ep_addr);
 
     // Station address from the device itself: GET_NET_ADDRESS
     // when offered, else the iMACAddress string descriptor. No
@@ -2416,21 +2486,6 @@ pub async fn try_bind_ncm_already_addressed(
         }
     }
     let mac = mac.ok_or(NcmError::NoMacAddress)?;
-
-    // Normal receive filtering (directed + broadcast + multicast)
-    // when the device offers the request.
-    if caps.packet_filter {
-        let _ = xhci_dev
-            .control_out(
-                slot_id,
-                0x21,
-                REQ_SET_PACKET_FILTER,
-                PacketFilter::NORMAL.encode(),
-                comm_iface as u16,
-                &[],
-            )
-            .await;
-    }
 
     let idx = {
         let mut g = CDC_NCM_DEVICES.lock();
@@ -2466,8 +2521,9 @@ pub async fn try_bind_ncm_already_addressed(
         g[idx].iface_name = assigned;
         g[idx].pump_running = true;
     }
+    let adapter = crate::usbnet::attach(device, Box::new(NcmChip { negotiated }));
     crate::giveback::spawn_giveback(xhci_dev.id(), async move {
-        ncm_rx_pump(idx).await;
+        ncm_rx_pump(adapter, idx, bulk_in.ep_addr).await;
     });
     Ok(idx)
 }
@@ -2479,15 +2535,13 @@ pub async fn try_bind_ncm_already_addressed(
 /// frame. Stops after a bounded run of consecutive
 /// transfer errors (a removed device surfaces as persistent
 /// errors) or when the record vanishes.
-async fn ncm_rx_pump(idx: usize) {
-    let (slot_id, bulk_in_dci, name, buf_len, ntb32, hub_port, controller) = {
+async fn ncm_rx_pump(adapter: alloc::sync::Arc<crate::usbnet::Adapter>, idx: usize, bulk_in: u8) {
+    let (name, buf_len, ntb32, hub_port, controller) = {
         let g = CDC_NCM_DEVICES.lock();
         let Some(dev) = g.get(idx) else {
             return;
         };
         (
-            dev.slot_id,
-            dev.bulk_in_dci,
             dev.iface_name.clone(),
             (dev.ntb_out_max_size as usize).clamp(4096, 64 * 1024),
             dev.ntb32,
@@ -2495,71 +2549,29 @@ async fn ncm_rx_pump(idx: usize) {
             dev.controller,
         )
     };
-    let Some(c) = controller_of(idx) else {
-        let mut g = CDC_NCM_DEVICES.lock();
-        if let Some(dev) = g.get_mut(idx) {
-            dev.pump_running = false;
-        }
-        return;
+    // A parked pump (#1256) has no transfer on the endpoint and counts no
+    // errors. Detach dominates.
+    let action = || {
+        let g = CDC_NCM_DEVICES.lock();
+        g.get(idx).map_or(crate::attach::NicPumpAction::Exit, |d| {
+            crate::attach::nic_pump_action(d.detached, d.suspended, d.pump_running)
+        })
     };
-    let mut buf = alloc::vec![0u8; buf_len];
-    let mut errors = 0u32;
-    loop {
-        // Detach check first: a tombstoned record exits before
-        // posting another transfer or delivering another frame.
-        // An NTB already in flight when detach lands may still
-        // deliver once (same window as ECM); the loop never
-        // iterates past the tombstone.
-        {
-            let g = CDC_NCM_DEVICES.lock();
-            if g.get(idx).map(|d| d.detached).unwrap_or(true) {
-                break;
+    crate::usbnet::pump(&adapter, bulk_in, buf_len, action, |ntb| {
+        let delivered = for_each_frame_ntb(ntb, ntb32, &mut |frame| {
+            let mut owned = frame.to_vec();
+            narf_net::iface::on_rx_frame_from(&name, &mut owned);
+        })
+        .map_or(0, |(delivered, _)| delivered);
+        // Real traffic keeps the port's idle clock
+        // fresh (#1256); empty transfers never mark.
+        if delivered > 0 {
+            if let Some((hub_slot, port)) = hub_port {
+                crate::attach::mark_port_activity(controller, hub_slot, port);
             }
         }
-        // Park decision (#1256): same shape as r8152 — a
-        // parked pump yields without transfers, error counts,
-        // or delivery; detach (above) dominates.
-        let action = {
-            let g = CDC_NCM_DEVICES.lock();
-            g.get(idx)
-                .map(|d| crate::attach::nic_pump_action(d.detached, d.suspended, d.pump_running))
-                .unwrap_or(crate::attach::NicPumpAction::Exit)
-        };
-        match action {
-            crate::attach::NicPumpAction::Exit => break,
-            crate::attach::NicPumpAction::Park => {
-                narf_scheduler::yield_now().await;
-                continue;
-            }
-            crate::attach::NicPumpAction::Transfer => {}
-        }
-        match c.bulk_in(slot_id, bulk_in_dci, &mut buf).await {
-            Ok(n) if n > 0 => {
-                errors = 0;
-                let delivered = for_each_frame_ntb(&buf[..n], ntb32, &mut |frame| {
-                    let mut owned = frame.to_vec();
-                    narf_net::iface::on_rx_frame_from(&name, &mut owned);
-                })
-                .map(|(delivered, _)| delivered)
-                .unwrap_or(0);
-                // Real traffic keeps the port's idle clock
-                // fresh (#1256); empty polls never mark.
-                if delivered > 0 {
-                    if let Some((hub_slot, port)) = hub_port {
-                        crate::attach::mark_port_activity(controller, hub_slot, port);
-                    }
-                }
-            }
-            Ok(_) => narf_scheduler::yield_now().await,
-            Err(_) => {
-                errors += 1;
-                if errors >= 16 {
-                    break;
-                }
-                narf_scheduler::yield_now().await;
-            }
-        }
-    }
+    })
+    .await;
     let mut g = CDC_NCM_DEVICES.lock();
     if let Some(dev) = g.get_mut(idx) {
         dev.pump_running = false;
@@ -2634,6 +2646,15 @@ fn controller_of(idx: usize) -> Option<alloc::sync::Arc<crate::xhci::Xhci>> {
     crate::xhci::controller_by_id(controller)
 }
 
+/// Whether the device sleeps with the system, so that nothing may use it.
+fn is_asleep(idx: usize) -> bool {
+    let at = {
+        let g = CDC_NCM_DEVICES.lock();
+        g.get(idx).map(|d| (d.controller, d.slot_id))
+    };
+    at.is_some_and(|(controller, slot)| crate::usbnet::is_asleep(controller, slot))
+}
+
 /// Resolve a device-record index to its TX target
 /// `(slot_id, bulk_out_dci)`. A detached record resolves to
 /// `None`: a tombstoned index must never retarget a later
@@ -2692,7 +2713,7 @@ pub fn send_frame(idx: usize, eth_frame: &[u8]) -> Result<usize, NcmError> {
         })
     };
     if let Some(((hub_slot, port), controller)) = resume_needed {
-        let Some(c) = controller_of(idx) else {
+        let Some(c) = controller_of(idx).filter(|_| !is_asleep(idx)) else {
             return Err(NcmError::Truncated);
         };
         let resumed = narf_scheduler::block_on_any(resume_ncm_port(&c, hub_slot, port));
@@ -2718,18 +2739,10 @@ pub fn send_frame(idx: usize, eth_frame: &[u8]) -> Result<usize, NcmError> {
     if in_max > 0 && ntb.len() > in_max as usize {
         return Err(NcmError::NtbTooLarge);
     }
-    // The net stack's `SendFn` is sync — bridge to the async
-    // bulk_out. The caller may be a task's poll.
-    let c = match controller_of(idx) {
-        Some(c) => c,
-        None => return Err(NcmError::Truncated),
-    };
-    let outcome =
-        narf_scheduler::block_on_any(async move { c.bulk_out(slot_id, bulk_out_dci, &ntb).await });
-    match outcome {
-        Ok(n) => Ok(n),
-        Err(_) => Err(NcmError::Truncated),
-    }
+    // The net stack's `SendFn` is sync, and `usbnet::send` waits for the
+    // transfer. The caller may be a task's poll.
+    let controller = controller_of(idx).ok_or(NcmError::Truncated)?.id();
+    crate::usbnet::send(controller, slot_id, bulk_out_dci, &ntb).map_err(|_| NcmError::Truncated)
 }
 
 /// First deliverable datagram under the pump path's semantics:
@@ -2862,6 +2875,7 @@ pub fn detach_ncm_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
         }
         names
     };
+    crate::usbnet::detach(controller, slot_id);
     for name in ifaces {
         let _ = narf_net::iface::unregister(&name);
     }
@@ -2869,27 +2883,19 @@ pub fn detach_ncm_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
 }
 
 /// Wholesale variant of [`detach_ncm_slot`] for controller
-/// recovery (`attach::detach_all_bindings`): tombstone every
-/// NCM binding on `controller` and unregister its net iface,
-/// regardless of slot. Infallible and idempotent, same pump-exit and
-/// never-remove reasoning as [`detach_ncm_slot`], and the same
-/// #789 mirror verdict (no clear call owed).
-pub fn detach_all_ncm(controller: u8) {
-    let ifaces: Vec<alloc::string::String> = {
-        let mut g = CDC_NCM_DEVICES.lock();
-        let mut names = Vec::new();
-        for dev in g
-            .iter_mut()
-            .filter(|d| d.controller == controller && !d.detached)
-        {
-            dev.detached = true;
-            dev.pump_running = false;
-            names.push(dev.iface_name.clone());
-        }
-        names
+/// recovery (`attach::detach_all_bindings`): every NCM binding on
+/// `controller` goes, but for those of the devices in the slots `keep`, which
+/// go on after the reset.
+pub fn detach_all_ncm(controller: u8, keep: &[u8]) {
+    let slots: Vec<u8> = {
+        let g = CDC_NCM_DEVICES.lock();
+        let live = g
+            .iter()
+            .filter(|d| d.controller == controller && !d.detached);
+        live.map(|d| d.slot_id).collect()
     };
-    for name in ifaces {
-        let _ = narf_net::iface::unregister(&name);
+    for slot_id in slots.into_iter().filter(|slot| !keep.contains(slot)) {
+        let _ = detach_ncm_slot(controller, slot_id);
     }
 }
 
@@ -3058,20 +3064,21 @@ async fn suspend_ncm_port(
         )
         .await
         .is_ok();
-    let mut g = CDC_NCM_DEVICES.lock();
-    match g.iter_mut().find(|d| {
-        d.controller == controller
-            && !d.detached
-            && d.hub_port == Some((hub_slot, port))
-            && d.slot_id == slot_id
-    }) {
-        Some(rec) => {
-            rec.suspended = true;
-            rec.wakeup_armed = armed;
-            SuspendOutcome::Parked
-        }
-        None => SuspendOutcome::NotMine,
+    {
+        let mut g = CDC_NCM_DEVICES.lock();
+        let Some(rec) = g.iter_mut().find(|d| {
+            d.controller == controller
+                && !d.detached
+                && d.hub_port == Some((hub_slot, port))
+                && d.slot_id == slot_id
+        }) else {
+            return SuspendOutcome::NotMine;
+        };
+        rec.suspended = true;
+        rec.wakeup_armed = armed;
     }
+    crate::usbnet::park(controller, slot_id).await;
+    SuspendOutcome::Parked
 }
 
 /// Resume one parked NCM port: re-open the hub port, then clear
@@ -3098,6 +3105,7 @@ pub async fn resume_ncm_port(xhci_dev: &crate::xhci::Xhci, hub_slot: u8, port: u
     match g.get_mut(idx) {
         Some(rec) if !rec.detached && rec.suspended => {
             rec.suspended = false;
+            crate::usbnet::unpark(rec.controller, rec.slot_id);
             true
         }
         _ => false,
@@ -3118,7 +3126,7 @@ pub fn suspended_hub_ports(controller: u8) -> Vec<(u8, u8)> {
 /// observed remote-wakeup edge.
 pub async fn wake_suspended_ports(xhci_dev: &crate::xhci::Xhci) {
     for (hub_slot, port) in suspended_hub_ports(xhci_dev.id()) {
-        if crate::attach::hub_port_suspend_change(xhci_dev, hub_slot, port).await == Some(true) {
+        if crate::attach::parked_port_woke(xhci_dev, hub_slot, port).await {
             let _ = resume_ncm_port(xhci_dev, hub_slot, port).await;
         }
     }

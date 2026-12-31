@@ -29,8 +29,13 @@ command buffer, triggering the command id, and polling for the
 response bit. This mirrors Linux's `psp-dev.c` / `sp-pci.c` register
 definitions, cited under NARF's relicensing record.
 
+A second pair of channels, `platform_access`, carries messages of other
+drivers to the PSP: a mailbox at C2PMSG_28-30 and a doorbell at C2PMSG_73 and
+80. The driver of the I2C bus that the PSP shares uses it. `platform_access::open`
+finds the PSP and maps its registers.
+
 The crate is `no_std` with `alloc`, forbids unchecked `unsafe`, and
-depends only on `narf-lib` and the kernel test harness. It is a pure
+depends only on the bus, the scheduler, the clock and other base crates. It is a pure
 hardware driver — it talks to the PSP so that higher layers (TEE clients,
 attestation, firmware queries) have a transport, and does not itself
 define security policy.

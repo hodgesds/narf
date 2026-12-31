@@ -195,6 +195,16 @@ pub struct PciUart {
     pub uart_type: UartType,
     /// Quirks that apply to this port.
     pub quirks: UartQuirks,
+    uart: Uart8250,
+    /// The PCI function, for its power management.
+    function: BusDevice,
+}
+
+impl PciUart {
+    /// The port that [`probe`] programmed.
+    pub fn uart(&self) -> Uart8250 {
+        self.uart.clone()
+    }
 }
 
 /// Decode the prog-IF byte out of a device's packed class triple.
@@ -257,10 +267,31 @@ fn bring_up(device: &BusDevice) -> Result<PciUart, PciSerialError> {
         base,
         uart_type: uart.uart_type,
         quirks: quirks_for(device),
+        uart,
+        function: *device,
     })
 }
 
 // ── Driver-match registration ───────────────────────────────────────
+
+/// `pciserial_suspend_one` and `pciserial_resume_one` need `narf-power`, which
+/// this crate cannot depend on. It gives this function each port, with the PCI
+/// function that has it.
+pub type PortPm = fn(Uart8250, BusDevice);
+
+static PORT_PM: IrqSafeSpinLock<Option<PortPm>> = IrqSafeSpinLock::new(None);
+
+/// Call `register` for each port that was probed, and for each later one.
+pub fn set_port_pm(register: PortPm) {
+    let present: Vec<_> = {
+        let ports = PORTS.lock();
+        *PORT_PM.lock() = Some(register);
+        ports.iter().map(|p| (p.uart(), p.function)).collect()
+    };
+    for (uart, device) in present {
+        register(uart, device);
+    }
+}
 
 static PORTS: IrqSafeSpinLock<Vec<PciUart>> = IrqSafeSpinLock::new(Vec::new());
 
@@ -332,7 +363,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         domain: narf_drivers::BoundKind::Other.default_domain(),
     });
 
-    PORTS.lock().push(port);
+    let uart = port.uart();
+    let register = {
+        let mut ports = PORTS.lock();
+        ports.push(port);
+        *PORT_PM.lock()
+    };
+    if let Some(register) = register {
+        register(uart, device);
+    }
     Ok(())
 }
 

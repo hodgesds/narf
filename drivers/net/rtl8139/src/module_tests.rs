@@ -296,6 +296,38 @@ fn module_datapath_matches_8139too() {
         assert_eq!(m.speed, 10);
     }
 
+    // A system sleep: the chip stands still, loses its registers, and gets the
+    // same program again.
+    assert_eq!(hw::suspend(), 0);
+    assert_eq!(hw::transmit(1, &frame(64, 1)), -100);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.reg(BAR, 0x37) & 0x0c, 0, "the chip still runs");
+        assert_eq!(m.reg(BAR, 0x3c), 0);
+        assert!(!m.carrier && !m.intx_released);
+        m.regs.insert((BAR, 0x30), 0);
+        m.regs.insert((BAR, 0x44), 0);
+        m.rtl8139_rx_write = 0;
+    }
+    assert_eq!(hw::resume(), 0);
+    let after = frame(100, 0x55);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.reg(BAR, 0x44), LINUX_RX_CONFIG);
+        assert_eq!(m.reg(BAR, 0x3c), LINUX_INTR_MASK);
+        assert_eq!(m.reg(BAR, 0x37) & 0x0c, 0x0c);
+        m.rx.clear();
+        m.inject_rtl8139(&after);
+    }
+    assert_eq!(hw::transmit(1, &frame(72, 7)), 0);
+    assert_eq!(hw::poll(1), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert!(m.carrier);
+        assert_eq!(m.rx, [after]);
+        assert_eq!(m.sent.last(), Some(&frame(72, 7)));
+    }
+
     // Unload: chip stopped, line released, bus mastering off, and only
     // then is the DMA retain dropped.
     crate::module_probe::exit();

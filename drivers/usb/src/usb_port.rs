@@ -25,7 +25,9 @@
 //!   port, `SET` / `CLEAR_FEATURE(PORT_POWER)` on a hub).
 //! - `early_stop` (rw): after two failed enumeration attempts the port is
 //!   ignored until `early_stop` is cleared (`hub_port_stop_enumerate`).
-//! - `quirks` (rw), `usb3_lpm_permit` (rw, SuperSpeed hubs only).
+//! - `quirks` (rw).
+//! - `usb3_lpm_permit` (rw, SuperSpeed hubs only): whether the link of the
+//!   child may go into U1 and U2 ([`crate::usb3_lpm`]).
 //! - `peer`: the USB 2 / USB 3 port of the same connector. Without
 //!   location data Linux peers by default (`find_and_link_peer`): root
 //!   port N of a controller's USB 2 root hub with root port N of its USB 3
@@ -34,12 +36,12 @@
 //! - `device`: the child device, which links back with `port`.
 //!
 //! Gaps against Linux (each `// LINUX-GAP` below): `disable` and the power
-//! change it asks for take effect when the supervisor next runs, after the
-//! store returned; `quirks` and `usb3_lpm_permit` are stored but NARF has
-//! one enumeration scheme and enables no USB 3 link power management;
-//! ports have no `power/` group (no port runtime PM), and no hub is
-//! re-powered after an over-current event.
+//! change it asks for, and `usb3_lpm_permit`, take effect when the supervisor
+//! next runs, after the store returned; `quirks` is stored but NARF has
+//! one enumeration scheme; ports have no `power/` group (no port runtime PM),
+//! and no hub is re-powered after an over-current event.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -52,6 +54,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
 use narf_lib::sync::SharedRegistryLock;
+use narf_time::Deadline;
 
 use crate::usb_sysfs::{kobj_lookup, up_to_root};
 use crate::usb_sysfs_ext::kstrtobool;
@@ -95,6 +98,52 @@ impl HubId {
 pub const USB_PORT_QUIRK_OLD_SCHEME: u32 = 1 << 0;
 pub const USB_PORT_QUIRK_FAST_ENUM: u32 = 1 << 1;
 
+/// How long the ports may take to shut down. A controller or a device that does
+/// not answer must not keep the system on.
+const SHUTDOWN_MS: u64 = 10_000;
+
+/// The devices of `controller` whose ports have something to do in a shutdown.
+/// A port with a suspended device has nothing (`port_is_suspended`). Those far
+/// from the root hub come first, as `device_shutdown` has it.
+pub(crate) fn children_to_shut_down(
+    mut devices: Vec<Arc<UsbDev>>,
+    controller: u8,
+    suspended: &[u8],
+) -> Vec<Arc<UsbDev>> {
+    devices.retain(|dev| {
+        dev.controller == controller
+            && (dev.usb2_lpm.is_some() || dev.usb3_lpm.is_some())
+            && !suspended.contains(&dev.slot)
+    });
+    devices.sort_by_key(|dev| core::cmp::Reverse(crate::attach::route_tier(dev.route)));
+    devices
+}
+
+/// `usb_port_shutdown` for every port: the links stay active for whoever uses
+/// them next, the firmware or another kernel.
+fn shutdown() {
+    let limit = Deadline::after_ms(SHUTDOWN_MS);
+    for xhci in crate::xhci::controllers() {
+        let suspended: Vec<u8> = crate::usb_power::suspended_devices(xhci.id())
+            .iter()
+            .map(|dev| dev.slot)
+            .collect();
+        for dev in children_to_shut_down(crate::usbdev::all(), xhci.id(), &suspended) {
+            if limit.expired() || xhci.needs_recovery() {
+                break;
+            }
+            narf_scheduler::block_on_spin(Box::pin(async {
+                crate::usb2_lpm::disable(&xhci, &dev).await;
+                crate::usb3_lpm::stop(&xhci, &dev).await;
+            }));
+        }
+    }
+}
+
+pub(crate) fn register_shutdown() {
+    narf_power::system::register_shutdown_hook("usb-port", shutdown);
+}
+
 /// One port device (`struct usb_port`).
 #[derive(Debug)]
 struct Port {
@@ -114,6 +163,9 @@ struct Port {
     over_current_count: u32,
     u1_permit: bool,
     u2_permit: bool,
+    /// `usb3_lpm_permit` was written, and the supervisor has yet to carry it
+    /// out for the child.
+    lpm_changed: bool,
     /// An external hub's last reported `PORT_POWER` (a root port reads
     /// PORTSC instead).
     powered: bool,
@@ -282,6 +334,7 @@ fn create_port(
             // usb_hub_create_port_device: a SuperSpeed port permits both.
             u1_permit: superspeed,
             u2_permit: superspeed,
+            lpm_changed: false,
             // hub_power_on: every port starts powered.
             powered: true,
             disabled: false,
@@ -351,7 +404,7 @@ fn add_attrs(k: &TcbArc<Kobject>, hub: HubId, port1: u8, superspeed: bool) {
         disabled_now(hub, port1).map(|d| format!("{}\n", u32::from(d)))
     });
     if superspeed {
-        // LINUX-GAP: stored; NARF enables no U1/U2 link power management.
+        // LINUX-GAP: the supervisor acts after the store returns.
         kobject_add_writable_attr(
             k,
             "usb3_lpm_permit",
@@ -376,8 +429,11 @@ fn add_attrs(k: &TcbArc<Kobject>, hub: HubId, port1: u8, superspeed: bool) {
                 with_port(hub, port1, |p| {
                     p.u1_permit = u1;
                     p.u2_permit = u2;
+                    p.lpm_changed = true;
                 })
-                .ok_or(FsError::NoDevice)
+                .ok_or(FsError::NoDevice)?;
+                kick(hub.controller());
+                Ok(())
             },
         );
     }
@@ -501,7 +557,7 @@ pub(crate) fn publish_hub_ports(dev: &Arc<UsbDev>, desc: &crate::hub::HubDescrip
         return;
     };
     let superspeed = matches!(
-        dev.speed,
+        dev.speed(),
         crate::xhci::PortSpeed::Super | crate::xhci::PortSpeed::SuperPlus
     );
     // hub_power_on_good_delay: at least 100 ms below a root hub.
@@ -593,12 +649,35 @@ pub(crate) fn child_removed(dev: &UsbDev) {
 
 // ── Supervisor ──────────────────────────────────────────────────────
 
-/// Whether a `disable` power change is waiting on `controller`.
+/// Whether a `disable` power change or a written `usb3_lpm_permit` is waiting on
+/// `controller`.
 pub(crate) fn has_pending(controller: u8) -> bool {
     PORTS
         .lock()
         .iter()
-        .any(|p| p.hub.controller() == controller && p.power_request.is_some())
+        .any(|p| p.hub.controller() == controller && (p.power_request.is_some() || p.lpm_changed))
+}
+
+/// Whether the port of `dev` permits U1 and U2. A port that is not published yet
+/// permits both, as each does at the start.
+pub(crate) fn lpm_permit(dev: &UsbDev) -> (bool, bool) {
+    let (hub, port1) = port_of(dev);
+    with_port(hub, port1, |p| (p.u1_permit, p.u2_permit)).unwrap_or((true, true))
+}
+
+/// The devices of `controller` on the ports whose `usb3_lpm_permit` was written
+/// since the last call.
+pub(crate) fn take_lpm_changes(controller: u8) -> Vec<Arc<UsbDev>> {
+    let mut written = Vec::new();
+    for p in PORTS.lock().iter_mut() {
+        if p.hub.controller() == controller && core::mem::take(&mut p.lpm_changed) {
+            written.push((p.hub, p.port1));
+        }
+    }
+    written
+        .into_iter()
+        .filter_map(|(hub, port1)| child_device(hub, port1))
+        .collect()
 }
 
 /// Whether root-hub port `port1` of bus `busnum` is `disable`d.
@@ -768,6 +847,18 @@ pub(crate) fn note_hub_walk(controller: u8, slot: u8, walk: &crate::hub::PortWal
     // LINUX-GAP: no hub_power_on after the event.
     for port1 in over_current {
         over_current_notify(hub, port1);
+    }
+}
+
+/// `hub_power_on` after a reset of the hub in `slot`: every port got its power
+/// back, so the ones that `disable` had switched off go off again.
+pub(crate) fn hub_was_reset(controller: u8, slot: u8) {
+    let hub = HubId::Hub { controller, slot };
+    for p in PORTS.lock().iter_mut() {
+        if p.hub == hub && !p.powered {
+            p.disabled = true;
+            p.power_request = Some(false);
+        }
     }
 }
 

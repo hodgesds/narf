@@ -1135,6 +1135,12 @@ fn its_live_tables_and_lpi_delivery() -> TestResult {
         || crate::fire_count(vector) > before,
         narf_time::Deadline::after_ms(200),
     );
+    // The resume of a system sleep sends it once more.
+    let sent = its::retrigger_vector(vector);
+    let resent = narf_scheduler::responsive_spin_until(
+        || crate::fire_count(vector) > before + 1,
+        narf_time::Deadline::after_ms(200),
+    );
     if !was_on {
         // SAFETY: restoring the caller's state.
         unsafe { narf_arch::disable_interrupts() };
@@ -1146,6 +1152,9 @@ fn its_live_tables_and_lpi_delivery() -> TestResult {
     }
     if !fired {
         return finish(TestResult::Fail("LPI did not reach the BSP"));
+    }
+    if sent.is_err() || !resent {
+        return finish(TestResult::Fail("the LPI was not sent again"));
     }
     if freed.is_err() || its::device_info(dev).is_some() {
         return finish(TestResult::Fail("free_device"));

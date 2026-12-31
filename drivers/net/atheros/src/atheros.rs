@@ -204,25 +204,30 @@ pub const fn default_intr_mask() -> u32 {
 ///   (ISR = all-ones, write-1-to-clear — the same pair bring-up
 ///   writes), then stop the MAC by clearing MAC_CTRL TX_EN|RX_EN,
 ///   preserving the flow-control / duplex / speed / broadcast bits.
-///   The descriptor rings and their programmed bases persist — only
-///   the EN bits gate the MAC.
-/// * Resume: re-enable MAC TX/RX, preserving the rest of MAC_CTRL.
-///   The interrupt mask is NOT restored: `enable_irqs` is never
-///   called (the driver runs polled; bring-up leaves IMR = 0), so
-///   re-arming `default_intr_mask()` here would arm interrupts no
-///   handler is wired to.
+///   After it the PCI layer may put the function into D3.
+/// * Start, at bring-up and on resume: program the ring bases, counts
+///   and buffer size, then the MAC with TX and RX on, and leave the
+///   interrupts masked: `enable_irqs` is never called (the driver runs
+///   polled), so arming them here would arm interrupts no handler is
+///   wired to.
 ///
-/// PHY: no PHY power-down. The PHY stays powered, so its autoneg
-/// advertisement persists and the link re-establishes once the MAC
-/// re-enables; resume re-samples BMSR (double-read, the established
-/// `live_link_up` pattern — the link bit is latched-low) and
-/// republishes link. The plan itself performs no PHY write; the
-/// driver's live resume (issue #792) restarts autoneg via
-/// `write_phy`, the tree's MDIO write path.
+/// PHY: no PHY power-down of its own; the driver's live resume (issue
+/// #792) restarts autoneg via `write_phy`, the tree's MDIO write path.
 mod pm {
+    use super::{default_mac_ctrl_value, RFD_RING_LEN, RX_BUF_LEN, TPD_RING_LEN};
     use super::{MAC_CTRL_RX_EN, MAC_CTRL_TX_EN};
     use super::{REG_IMR, REG_ISR, REG_MAC_CTRL};
+    use super::{REG_RFD_BUFFER_SIZE, REG_RFD_RING_HEAD, REG_RFD_RING_HEAD_HI, REG_RING_COUNT};
+    use super::{REG_RRS_RING_HEAD, REG_TPD_RING_HEAD, REG_TPD_RING_HEAD_HI};
     use narf_bus::MmioRegion;
+
+    /// DMA addresses of the three rings.
+    #[derive(Copy, Clone, Debug)]
+    pub struct RingBases {
+        pub tpd: u64,
+        pub rfd: u64,
+        pub rrs: u64,
+    }
 
     /// Minimal register-bank abstraction so the register
     /// conversation can be exercised against a fake bank in
@@ -266,13 +271,29 @@ mod pm {
         bank.write32(REG_MAC_CTRL, mac_ctrl & !(MAC_CTRL_TX_EN | MAC_CTRL_RX_EN));
     }
 
-    /// Resume register program: re-enable MAC TX/RX, preserving
-    /// the rest of MAC_CTRL. Returns the live MAC_CTRL word so
-    /// the caller can confirm the MAC came back on.
-    pub fn resume_plan(bank: &impl RegBank) -> u32 {
-        let mac_ctrl = bank.read32(REG_MAC_CTRL) | MAC_CTRL_TX_EN | MAC_CTRL_RX_EN;
-        bank.write32(REG_MAC_CTRL, mac_ctrl);
-        mac_ctrl
+    /// Start register program after a reset. The low 32 bits of a ring
+    /// base land at the *HEAD offset; the high 32 bits at HEAD_HI. The
+    /// chip's high-32 of the RFD/RRS bases is shared (a single common
+    /// DMA window).
+    ///
+    /// MAC config: enable TX + RX, accept broadcast + multicast, append
+    /// CRC + pad shorts, default to 1G FD. The chip handles MAC-PHY
+    /// speed switch autonomously on the AR8131 family.
+    pub fn start_plan(bank: &impl RegBank, rings: RingBases) {
+        bank.write32(REG_TPD_RING_HEAD, rings.tpd as u32);
+        bank.write32(REG_TPD_RING_HEAD_HI, (rings.tpd >> 32) as u32);
+        bank.write32(REG_RFD_RING_HEAD, rings.rfd as u32);
+        bank.write32(REG_RFD_RING_HEAD_HI, (rings.rfd >> 32) as u32);
+        bank.write32(REG_RRS_RING_HEAD, rings.rrs as u32);
+        // Ring depth — packed: bits[31:16] = RFD len, bits[15:0] = TPD len.
+        let counts = ((RFD_RING_LEN as u32) << 16) | (TPD_RING_LEN as u32);
+        bank.write32(REG_RING_COUNT, counts);
+        // Per-slot RX buffer size (no per-descriptor field on this chip).
+        bank.write32(REG_RFD_BUFFER_SIZE, RX_BUF_LEN as u32);
+        bank.write32(REG_MAC_CTRL, default_mac_ctrl_value());
+        // Mask all IRQs at IMR for now; write-1-clear ISR.
+        bank.write32(REG_IMR, 0);
+        bank.write32(REG_ISR, 0xFFFF_FFFF);
     }
 
     #[cfg(any(test, feature = "builtin"))]
@@ -332,29 +353,38 @@ mod pm {
         }
         kernel_test_in!("drivers/net/atheros", smoke_atl_pm_suspend_stops_mac);
 
-        fn smoke_atl_pm_resume_restores_mac() -> TestResult {
+        fn smoke_atl_pm_start_after_reset() -> TestResult {
+            // Every register is at its reset value, as after D3.
             let bank = FakeBank::new();
-            bank.write32(
-                REG_MAC_CTRL,
-                MAC_CTRL_TX_EN | MAC_CTRL_RX_EN | super::super::MAC_CTRL_DUPLEX,
-            );
-            suspend_plan(&bank);
-            let mac_ctrl = resume_plan(&bank);
-            if mac_ctrl & (MAC_CTRL_TX_EN | MAC_CTRL_RX_EN) != MAC_CTRL_TX_EN | MAC_CTRL_RX_EN {
-                return TestResult::Fail("atl resume did not re-enable the MAC");
+            let rings = RingBases {
+                tpd: 0x1_2345_0000,
+                rfd: 0x1_2346_0000,
+                rrs: 0x1_2347_0000,
+            };
+            start_plan(&bank, rings);
+            if bank.get(REG_TPD_RING_HEAD) != 0x2345_0000
+                || bank.get(REG_TPD_RING_HEAD_HI) != 1
+                || bank.get(REG_RFD_RING_HEAD) != 0x2346_0000
+                || bank.get(REG_RFD_RING_HEAD_HI) != 1
+                || bank.get(REG_RRS_RING_HEAD) != 0x2347_0000
+            {
+                return TestResult::Fail("atl start left a ring base unprogrammed");
             }
-            // Polled device: the mask stays as suspend left it.
-            if bank.read32(REG_IMR) != 0 {
-                return TestResult::Fail("atl resume armed interrupts on a polled device");
+            if bank.get(REG_RING_COUNT) != ((RFD_RING_LEN << 16) | TPD_RING_LEN) as u32
+                || bank.get(REG_RFD_BUFFER_SIZE) != RX_BUF_LEN as u32
+            {
+                return TestResult::Fail("atl start left the ring sizes unprogrammed");
             }
-            // Suspend → resume → suspend is stable.
-            suspend_plan(&bank);
-            if bank.read32(REG_MAC_CTRL) & (MAC_CTRL_TX_EN | MAC_CTRL_RX_EN) != 0 {
-                return TestResult::Fail("atl second suspend drifted from the first");
+            if bank.get(REG_MAC_CTRL) != default_mac_ctrl_value() {
+                return TestResult::Fail("atl start did not enable the MAC");
+            }
+            // Polled device: the mask stays clear.
+            if bank.get(REG_IMR) != 0 {
+                return TestResult::Fail("atl start armed interrupts on a polled device");
             }
             TestResult::Pass
         }
-        kernel_test_in!("drivers/net/atheros", smoke_atl_pm_resume_restores_mac);
+        kernel_test_in!("drivers/net/atheros", smoke_atl_pm_start_after_reset);
     }
 }
 
@@ -478,6 +508,9 @@ pub struct AtlNic {
     pub duplex_full: bool,
     /// WoL filters the suspend sequence will arm (issue #792).
     wol_filters: IrqSafeSpinLock<crate::wol::WolFilters>,
+    /// `MII_ADVERTISE` and `MII_CTRL1000` from before the link was slowed
+    /// down for a sleep with Wake-on-LAN; `resume` writes them back.
+    slowed_from: IrqSafeSpinLock<Option<(u16, u16)>>,
     /// True while the device is suspended (datapath gate).
     suspended: AtomicBool,
     /// Keeps the receive pump off the device while `suspend`, `resume` and
@@ -560,18 +593,7 @@ impl AtlNic {
         // 1. Software reset. Linux pulls `MASTER_CTRL_SOFT_RST` and
         //    waits up to ~50 µs (`AT_HW_MAX_IDLE_DELAY = 10` * 50 µs);
         //    we use the responsive_spin_until pump with a 100 ms cap.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            mmio.write32(REG_MASTER_CTRL, MASTER_CTRL_SOFT_RST);
-        }
-        let cleared = narf_scheduler::responsive_spin_until(
-            // SAFETY: same.
-            || unsafe { mmio.read32(REG_MASTER_CTRL) } & MASTER_CTRL_SOFT_RST == 0,
-            narf_time::Deadline::after_ms(100),
-        );
-        if !cleared {
-            return Err(NicError::ResetTimeout);
-        }
+        Self::soft_reset(&mmio)?;
 
         // 2. Read MAC station address. The chip's loader populates
         //    these registers from EEPROM during PCIe bring-up;
@@ -646,52 +668,15 @@ impl AtlNic {
             }
         }
 
-        // 4b. Program ring bases. The low 32 bits land at the *HEAD
-        //     offset; the high 32 bits at HEAD_HI. The chip's high-32
-        //     of the RFD/RRS bases is shared (a single common DMA
-        //     window); we program it on TPD_RING_HEAD_HI.
-        let tpd_phys = tpd_ring.dma_addr().raw();
-        let rrs_phys = rrs_ring.dma_addr().raw();
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            mmio.write32(REG_TPD_RING_HEAD, tpd_phys as u32);
-            mmio.write32(REG_TPD_RING_HEAD_HI, (tpd_phys >> 32) as u32);
-            mmio.write32(REG_RFD_RING_HEAD, rfd_phys as u32);
-            mmio.write32(REG_RFD_RING_HEAD_HI, (rfd_phys >> 32) as u32);
-            mmio.write32(REG_RRS_RING_HEAD, rrs_phys as u32);
-            // Ring depth — packed: bits[31:16] = RFD len, bits[15:0] = TPD len.
-            let counts = ((RFD_RING_LEN as u32) << 16) | (TPD_RING_LEN as u32);
-            mmio.write32(REG_RING_COUNT, counts);
-            // Per-slot RX buffer size (no per-descriptor field on this chip).
-            mmio.write32(REG_RFD_BUFFER_SIZE, RX_BUF_LEN as u32);
-        }
-
-        // 5. MAC config: enable TX + RX, accept broadcast +
-        //    multicast, append CRC + pad shorts, default to 1G FD.
-        //    Speed bits are resolved against the PHY auto-neg state
-        //    in a follow-up; the chip handles MAC-PHY speed switch
-        //    autonomously on the AR8131 family.
-        // SAFETY: same.
-        unsafe {
-            mmio.write32(
-                REG_MAC_CTRL,
-                MAC_CTRL_TX_EN
-                    | MAC_CTRL_RX_EN
-                    | MAC_CTRL_DUPLEX
-                    | MAC_CTRL_ADD_CRC
-                    | MAC_CTRL_PAD
-                    | MAC_CTRL_BC_EN
-                    | MAC_CTRL_MC_EN
-                    | MAC_CTRL_SPEED_1000,
-            );
-        }
-
-        // 6. Mask all IRQs at IMR for now; write-1-clear ISR.
-        // SAFETY: same.
-        unsafe {
-            mmio.write32(REG_IMR, 0);
-            mmio.write32(REG_ISR, 0xFFFF_FFFF);
-        }
+        // 4b - 6. Ring bases and sizes, the MAC, and the interrupts masked.
+        pm::start_plan(
+            &pm::MmioBank::new(&mmio),
+            pm::RingBases {
+                tpd: tpd_ring.dma_addr().raw(),
+                rfd: rfd_phys,
+                rrs: rrs_ring.dma_addr().raw(),
+            },
+        );
 
         // 7. PHY snapshot — read BMSR. IEEE 802.3 §22.2.4.2 says the
         //    LinkStatus bit is *latched low* so the first read after
@@ -723,6 +708,7 @@ impl AtlNic {
             speed_1000: an_complete,
             duplex_full: true,
             wol_filters: IrqSafeSpinLock::new(crate::wol::WolFilters::default()),
+            slowed_from: IrqSafeSpinLock::new(None),
             suspended: AtomicBool::new(false),
             poll_gate: narf_net::napi::PollGate::new(),
             is_l2cb_v11,
@@ -1008,6 +994,17 @@ impl AtlNic {
         };
         let target = crate::wol::ps_link_target(link_up, lpa);
         if let Some(adv) = target.advertise {
+            if let (Ok(advertise), Ok(ctrl1000)) = (
+                self.phy_read(crate::wol::MII_ADVERTISE),
+                self.phy_read(crate::wol::MII_CTRL1000),
+            ) {
+                *self.slowed_from.lock() = Some((advertise, ctrl1000));
+                // `atl1c_phy_setup_adv`: none of the slow modes is a gigabit one.
+                let _ = self.phy_write(
+                    crate::wol::MII_CTRL1000,
+                    ctrl1000 & !crate::wol::ADVERTISE_1000_ALL,
+                );
+            }
             let _ = self.phy_write(crate::wol::MII_ADVERTISE, adv);
             let _ = self.phy_write(
                 MII_BMCR,
@@ -1029,10 +1026,10 @@ impl AtlNic {
     /// renegotiate the PHY down to the lowest partner mode when WoL
     /// is armed (`atl1c_phy_to_ps_link`), run the power-saving
     /// program (`atl1c_power_saving`), and publish link down.
-    /// Idempotent: a second suspend is a no-op success. The PCI PME
-    /// enable is the platform power layer's job
-    /// (`narf_bus::pci_pme`); this programs only the device-side
-    /// wake filtering.
+    /// Idempotent: a second suspend is a no-op success. The bus layer
+    /// arms PME, as [`crate::wake::WolControl`] marked the function as
+    /// one that may wake; this programs only the device-side wake
+    /// filtering.
     ///
     /// Issue #793: the `pm::suspend_plan` runs first — it masks
     /// IMR, acknowledges pending interrupt causes (ISR), and clears
@@ -1086,32 +1083,92 @@ impl AtlNic {
         Ok(())
     }
 
-    /// Resume a suspended device (Linux `atl1c_resume` order,
-    /// adapted, issue #792): clear WOL_CTRL, restart PHY autoneg,
-    /// restore the bring-up MAC_CTRL word, and republish link.
-    /// Resuming a running device is a no-op success.
-    ///
-    /// Deviation from Linux, documented: Linux resets the MAC and
-    /// re-initialises the PHY + rings (`reset_mac`, `phy_init`,
-    /// `atl1c_up`). NARF retains the rings across the sleep, so
-    /// resume restores the programmed MAC word instead of
-    /// resetting the MAC; the rings need no rebuild. Interrupt
-    /// re-enable stays the caller's job via [`Self::enable_irqs`]
-    /// — resume leaves IMR masked, the bring-up default.
-    ///
-    /// Issue #793: the `pm::resume_plan` (re-enable MAC TX/RX_EN)
-    /// is subsumed — the bring-up MAC_CTRL word restored here
-    /// already carries TX_EN | RX_EN — so the live path does not
-    /// call it; the plan stays fixture-tested in `mod pm`.
+    /// The software reset, with a limit of 100 ms.
+    fn soft_reset(mmio: &MmioRegion) -> Result<(), NicError> {
+        // SAFETY: identity-mapped MMIO of this driver's function.
+        unsafe {
+            mmio.write32(REG_MASTER_CTRL, MASTER_CTRL_SOFT_RST);
+        }
+        let cleared = narf_scheduler::responsive_spin_until(
+            // SAFETY: same.
+            || unsafe { mmio.read32(REG_MASTER_CTRL) } & MASTER_CTRL_SOFT_RST == 0,
+            narf_time::Deadline::after_ms(100),
+        );
+        if cleared {
+            Ok(())
+        } else {
+            Err(NicError::ResetTimeout)
+        }
+    }
+
+    /// Resume a suspended device (Linux `atl1c_resume`, issue #792):
+    /// the function comes out of D3 and may have lost every register,
+    /// so clear WOL_CTRL, reset the MAC, and program the station
+    /// address, the emptied rings and the MAC again (`reset_mac`,
+    /// `atl1c_up`), then restart PHY autoneg and republish link.
+    /// Resuming a running device is a no-op success. A MAC that does
+    /// not come out of its reset stays suspended.
     pub fn resume(&self) -> Result<(), NicError> {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
         let _stopped = self.poll_gate.stop();
         // SAFETY: identity-mapped MMIO.
+        unsafe { self.mmio.write32(crate::wol::REG_WOL_CTRL, 0) };
+        Self::soft_reset(&self.mmio)?;
+        let m = self.mac;
+        // SAFETY: identity-mapped MMIO.
         unsafe {
-            self.mmio.write32(crate::wol::REG_WOL_CTRL, 0);
-            self.mmio.write32(REG_MAC_CTRL, default_mac_ctrl_value());
+            self.mmio.write32(
+                REG_MAC_STA_ADDR_HI,
+                u32::from(u16::from_be_bytes([m[0], m[1]])),
+            );
+            self.mmio.write32(
+                REG_MAC_STA_ADDR_LO,
+                u32::from_be_bytes([m[2], m[3], m[4], m[5]]),
+            );
+        }
+        // Nothing the reset dropped may look posted or received. The
+        // receive buffers are all still in the RFD ring.
+        {
+            let mut tpd_head = self.tpd_head.lock();
+            let mut rrs_head = self.rrs_head.lock();
+            for (ring, len) in [
+                (&self.tpd_ring, TPD_RING_BYTES),
+                (&self.rrs_ring, RRS_RING_BYTES),
+            ] {
+                // SAFETY: coherent DMA ring of exactly `len` bytes, which the
+                // device no longer reads.
+                unsafe { core::ptr::write_bytes(ring.cpu_mut_ptr_at::<u8>(0), 0, len) };
+            }
+            *tpd_head = 0;
+            *rrs_head = 0;
+        }
+        dma_wmb();
+        pm::start_plan(
+            &pm::MmioBank::new(&self.mmio),
+            pm::RingBases {
+                tpd: self.tpd_ring.dma_addr().raw(),
+                rfd: self.rfd_ring.dma_addr().raw(),
+                rrs: self.rrs_ring.dma_addr().raw(),
+            },
+        );
+        // `atl1c_phy_reset`: the sleep powered the PHY down or left it
+        // hibernating, and D3hot may have kept it that way.
+        // SAFETY: identity-mapped MMIO.
+        let gphy = unsafe { self.mmio.read32(crate::wol::REG_GPHY_CTRL) };
+        let (hold, release) = crate::wol::phy_reset_words(gphy);
+        // SAFETY: as above.
+        unsafe { self.mmio.write32(crate::wol::REG_GPHY_CTRL, hold) };
+        delay_us(10);
+        // SAFETY: as above.
+        unsafe { self.mmio.write32(crate::wol::REG_GPHY_CTRL, release) };
+        delay_us(crate::wol::PHY_RESET_WAIT_US);
+        // `atl1c_phy_setup_adv`: the modes from before the slow link.
+        let slowed_from = self.slowed_from.lock().take();
+        if let Some((advertise, ctrl1000)) = slowed_from {
+            let _ = self.phy_write(crate::wol::MII_ADVERTISE, advertise);
+            let _ = self.phy_write(crate::wol::MII_CTRL1000, ctrl1000);
         }
         // PHY re-init: restart autoneg (Linux `phy_init` re-runs
         // it; the igb resume uses the same ANENABLE|ANRESTART word).
@@ -1126,6 +1183,11 @@ impl AtlNic {
         );
         Ok(())
     }
+}
+
+/// Busy-wait `us` microseconds; the sleep pumps keep running.
+fn delay_us(us: u64) {
+    let _ = narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_us(us));
 }
 
 // ── PHY MDIO helper ─────────────────────────────────────────────────
@@ -1265,6 +1327,17 @@ impl AtlNic {
     }
 }
 
+impl crate::wake::WakeOnLan for AtlNic {
+    fn wol(&self) -> (u32, u32) {
+        self.get_wol()
+    }
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        const EOPNOTSUPP: i32 = 95;
+        self.set_wol(wolopts).map_err(|_| EOPNOTSUPP)?;
+        Ok(self.wol_filters().to_wufc() != 0)
+    }
+}
+
 /// Arena-backed `DevicePmOps` handle; the NIC stays driver-private.
 struct AtlPm(TcbArc<AtlNic>);
 
@@ -1382,6 +1455,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // either, so the entry lives as long as the device does.
     narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(AtlPm(dev.clone())));
 
+    // `atl1c_sw_init`: Wake-on-LAN is off until ethtool asks for it.
+    let function = crate::wake::WakeFunction::new(cap, device);
+    function.set(false);
+    let _ = narf_net::iface::set_device_control(
+        dev.ifname(),
+        TcbArc::new(crate::wake::WolControl::new(dev.clone(), Some(function))),
+    );
+
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {
         Some(a) => a.derive().ok(),
@@ -1439,6 +1520,12 @@ async fn atheros_rx_pump(device: TcbArc<AtlNic>, mut rx_prod: Producer<Frame, RX
             narf_scheduler::yield_now().await;
             continue;
         };
+        if device.suspended.load(Ordering::Acquire) {
+            // The registers do not answer in D3.
+            drop(pass);
+            narf_time::sleep_ms(1).await;
+            continue;
+        }
         let up = device.live_link_up();
         let received = device.receive();
         drop(pass);

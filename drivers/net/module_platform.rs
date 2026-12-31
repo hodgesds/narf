@@ -75,6 +75,7 @@ mod module {
             pub fn narf_pci_register_shutdown(dev: u64, callback: usize, cookie: u64) -> i32;
             pub fn narf_pci_power(dev: u64, op: u32, arg: u32) -> i32;
             pub fn narf_device_pm_register(dev: u64, callback: usize) -> i32;
+            pub fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32;
             pub fn narf_mlx4_reset(dev: u64) -> i32;
             pub fn narf_pci_command(dev: u64, clear: u16, set: u16, out: *mut u16) -> i32;
             pub fn narf_bar_map_control(dev: u64, bar: u8) -> u64;
@@ -543,8 +544,12 @@ mod module {
 }
 
 #[cfg(feature = "module")]
+#[path = "module_wake.rs"]
+pub mod wake;
+
+#[cfg(feature = "module")]
 pub mod network {
-    use super::{ffi, result, BusDevice, Lock};
+    use super::{ffi, result, wake, BusDevice, Lock};
     use alloc::{sync::Arc, vec::Vec};
     use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -569,6 +574,23 @@ pub mod network {
         }
         fn power_event(&self, _event: u32) -> i32 {
             -95
+        }
+        /// The driver has `.suspend` and `.resume` callbacks, and no runtime
+        /// PM ([`Nic::supports_pm`] is for one that has).
+        fn sleeps(&self) -> bool {
+            false
+        }
+        /// Stop the device for a system sleep. The platform keeps every other
+        /// path but the interrupt out, from before this to after the resume.
+        fn suspend(&self) {}
+        /// Start it again with empty rings. Its registers may be gone. On an
+        /// error the device has to have [`Nic::failed`].
+        fn resume(&self) -> Result<(), i32> {
+            Ok(())
+        }
+        /// The driver has `ethtool_ops.get_wol` and `set_wol`.
+        fn wake_on_lan(&self) -> Option<&dyn wake::WakeOnLan> {
+            None
         }
         fn transmit(&self, frame: &[u8]) -> Result<(), i32>;
         fn poll(&self);
@@ -607,10 +629,18 @@ pub mod network {
         /// cache when it publishes a carrier-only update.
         reported_link: Lock<Option<(bool, u32, u32)>>,
         draining: AtomicBool,
+        /// From the suspend callback to the resume callback.
+        asleep: AtomicBool,
     }
     static DEVICES: Lock<Vec<Arc<Bound>>> = Lock::new(Vec::new());
     fn lookup(token: u64) -> Option<Arc<Bound>> {
         DEVICES.lock().iter().find(|d| d.token == token).cloned()
+    }
+
+    /// The interface that [`publish`] made.
+    #[allow(dead_code)] // Used by drivers with ethtool operations of their own.
+    pub fn ifindex(token: u64) -> Option<u32> {
+        lookup(token).map(|device| device.ifindex)
     }
 
     #[allow(dead_code)] // Used by drivers with a module-side detach callback.
@@ -655,6 +685,8 @@ pub mod network {
             }
         })?;
         let supports_pm = nic.supports_pm();
+        let sleeps = nic.sleeps();
+        let offered = nic.clone();
         let irq = nic.irq_vector();
         let ring_len = nic.tx_ring_len();
         if let Some(len) = ring_len {
@@ -673,6 +705,7 @@ pub mod network {
             carrier: AtomicBool::new(carrier),
             reported_link: Lock::new(None),
             draining: AtomicBool::new(false),
+            asleep: AtomicBool::new(false),
         }));
         if ring_len.is_some() {
             // SAFETY: drain only moves packets; firmware/recovery stay in poll.
@@ -685,6 +718,22 @@ pub mod network {
             result(unsafe {
                 ffi::narf_device_pm_register(device.token, pm as *const () as usize)
             })?;
+        }
+        if sleeps {
+            // SAFETY: as above; the cookie is the token itself.
+            result(unsafe {
+                ffi::narf_register_device_pm(
+                    device.token,
+                    sleep as *const () as usize,
+                    device.token,
+                )
+            })?;
+        }
+        if let Some(control) = offered.wake_on_lan() {
+            // The interface is of use without them.
+            if let Err(error) = wake::offer(device.token, ifindex, control, ethtool) {
+                narf_module_rt::printkln!("module-net: no ethtool operations ({error})");
+            }
         }
         if control_v1 {
             // SAFETY: control callback is pinned and withdrawn with the device.
@@ -722,10 +771,43 @@ pub mod network {
         let Some(_busy) = enter(&device.polling) else {
             return -16;
         };
+        if device.asleep.load(Ordering::Acquire) {
+            return -16;
+        }
         // SAFETY: kernel lends an exclusive in-bounds control buffer for this call.
         device
             .nic
             .control(op, unsafe { core::slice::from_raw_parts_mut(data, len) })
+    }
+    /// The ethtool operations: Wake-on-LAN alone.
+    extern "C" fn ethtool(
+        token: u64,
+        op: u32,
+        request: *const u8,
+        request_len: usize,
+        reply: *mut u8,
+        reply_cap: usize,
+        reply_len: *mut usize,
+    ) -> i32 {
+        let Some(device) = lookup(token) else {
+            return -19;
+        };
+        if device.asleep.load(Ordering::Acquire) {
+            return -16;
+        }
+        let Some(control) = device.nic.wake_on_lan() else {
+            return -95;
+        };
+        let call = wake::Call {
+            op,
+            request,
+            request_len,
+            reply,
+            reply_cap,
+            reply_len,
+        };
+        // SAFETY: the arguments of this very callback.
+        unsafe { wake::answer(token, control, &call) }
     }
     extern "C" fn tx_meta(token: u64, frame: *const u8, len: usize, bits: u64) -> i32 {
         if bits & !0x0000_ffff_ffff_001f != 0 || bits & 3 == 3 {
@@ -760,6 +842,57 @@ pub mod network {
         }
         rc
     }
+    /// `narf_register_device_pm`: suspend is event 1 and resume 2. The kernel
+    /// calls again in a millisecond when this answers 1.
+    extern "C" fn sleep(token: u64, event: u32, _arg: u32) -> i32 {
+        let Some(device) = lookup(token) else {
+            return -19;
+        };
+        if event != 1 && event != 2 {
+            return 0;
+        }
+        let (Some(_poll), Some(_drain), Some(_tx)) = (
+            enter(&device.polling),
+            enter(&device.draining),
+            enter(&device.transmitting),
+        ) else {
+            return 1;
+        };
+        let suspend = event == 1;
+        if device.asleep.load(Ordering::Acquire) == suspend {
+            return 0;
+        }
+        if device.nic.failed() {
+            // It has nothing to stop, and stays down.
+            device.asleep.store(false, Ordering::Release);
+            return 0;
+        }
+        let queued = device.nic.tx_ring_len().is_some();
+        let rc = if suspend {
+            if queued && tx_quiesce(token).is_err() {
+                return -5;
+            }
+            device.asleep.store(true, Ordering::Release);
+            device.nic.suspend();
+            // SAFETY: owner/device/ifindex are validated by the KABI.
+            let _ = unsafe { ffi::narf_netif_set_link(token, device.ifindex, 0) };
+            device.carrier.store(false, Ordering::Release);
+            if queued {
+                let _ = tx_suspend(token);
+            }
+            0
+        } else {
+            let resumed = device.nic.resume();
+            if queued {
+                let _ = tx_reset(token, resumed.is_ok());
+            }
+            device.asleep.store(false, Ordering::Release);
+            resumed.err().unwrap_or(0)
+        };
+        // The next poll reports the link anew.
+        *device.reported_link.lock() = None;
+        rc
+    }
     extern "C" fn tx(token: u64, frame: *const u8, len: usize) -> i32 {
         tx_inner(token, frame, len, super::net::TxMeta::plain())
     }
@@ -778,6 +911,9 @@ pub mod network {
         } else {
             None
         };
+        if device.asleep.load(Ordering::Acquire) {
+            return -100;
+        }
         if device.nic.failed() {
             return -5;
         }
@@ -801,6 +937,9 @@ pub mod network {
         let Some(_busy) = enter(&device.polling) else {
             return 0;
         };
+        if device.asleep.load(Ordering::Acquire) {
+            return 0;
+        }
         device.nic.mask_irq();
         if device.nic.failed() {
             if device.nic.tx_ring_len().is_some() {
@@ -845,7 +984,7 @@ pub mod network {
         let Some(_guard) = enter(&device.draining) else {
             return 0;
         };
-        if device.nic.failed() {
+        if device.asleep.load(Ordering::Acquire) || device.nic.failed() {
             return 0;
         }
         i32::from(device.nic.drain_rx())

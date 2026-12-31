@@ -571,21 +571,8 @@ pub async fn try_bind_cdc_acm_already_addressed(
     let ifaces = find_acm_interfaces(cfg).ok_or(CdcError::Truncated)?;
     let comm_iface = ifaces.comm_iface;
     let data_iface = ifaces.data_iface;
-    let bulk_in = ifaces.bulk_in;
-    let bulk_out = ifaces.bulk_out;
 
-    // Configure xHC-side endpoint contexts for the bulk pair,
-    // plus the notification endpoint when the device carries
-    // one — without a configured endpoint context the
-    // notification pipe can never be armed (#757).
-    let mut ep_list: Vec<EndpointConfig> = alloc::vec![bulk_in, bulk_out];
-    if let Some(notify) = ifaces.notify {
-        ep_list.push(notify);
-    }
-    xhci_dev
-        .configure_endpoints(slot_id, &ep_list)
-        .await
-        .map_err(|_| CdcError::Truncated)?;
+    configure_endpoints(xhci_dev, slot_id, &ifaces).await?;
 
     // SET_CONFIGURATION before any class request (USB 2.0 §9.4.7).
     if cfg.len() < 9 || cfg[1] != 2 {
@@ -634,30 +621,10 @@ pub async fn try_bind_cdc_acm_already_addressed(
         )
         .await;
 
-    // Pre-arm the bulk-IN endpoint so the controller starts polling
-    // the device for bytes. Same pattern as the persistent-arm
-    // interrupt-IN we use for HID kbd / mouse.
-    let bulk_in_ep = bulk_in.ep_addr & 0x0F;
-    let bulk_in_dci = (bulk_in_ep * 2) + 1;
-    let bulk_out_ep = bulk_out.ep_addr & 0x0F;
-    let bulk_out_dci = bulk_out_ep * 2;
-    xhci_dev
-        .arm_interrupt_in(slot_id, bulk_in_dci, bulk_in.max_packet.min(64) as u32)
-        .map_err(|_| CdcError::Truncated)?;
-
-    // Arm the notification endpoint the same way (#757): the
-    // device can now raise SerialState reports, which the pump
-    // decodes into the ttyACM node's modem state.
-    let notify_dci = match ifaces.notify {
-        Some(notify) => {
-            let dci = ((notify.ep_addr & 0x0F) * 2) + 1;
-            xhci_dev
-                .arm_interrupt_in(slot_id, dci, notify.max_packet.min(64) as u32)
-                .map_err(|_| CdcError::Truncated)?;
-            Some(dci)
-        }
-        None => None,
-    };
+    arm_endpoints(xhci_dev, slot_id, &ifaces)?;
+    let bulk_in_dci = crate::bulk::dci_for(ifaces.bulk_in.ep_addr);
+    let bulk_out_dci = crate::bulk::dci_for(ifaces.bulk_out.ep_addr);
+    let notify_dci = ifaces.notify.map(|ep| crate::bulk::dci_for(ep.ep_addr));
 
     // Publish the per-device /dev/ttyACM<N> node (#753). The
     // transport resolves the device lazily through this registry
@@ -694,6 +661,60 @@ pub async fn try_bind_cdc_acm_already_addressed(
     Ok(())
 }
 
+/// Configure xHC-side endpoint contexts for the bulk pair, plus the
+/// notification endpoint when the device carries one — without a configured
+/// endpoint context the notification pipe can never be armed (#757).
+async fn configure_endpoints(
+    xhci_dev: &Xhci,
+    slot_id: u8,
+    ifaces: &AcmInterfaces,
+) -> Result<(), CdcError> {
+    let mut eps: Vec<EndpointConfig> = alloc::vec![ifaces.bulk_in, ifaces.bulk_out];
+    eps.extend(ifaces.notify);
+    xhci_dev
+        .configure_endpoints(slot_id, &eps)
+        .await
+        .map_err(|_| CdcError::Truncated)
+}
+
+/// Pre-arm the bulk-IN endpoint so the controller starts polling the device for
+/// bytes. Same pattern as the persistent-arm interrupt-IN we use for HID kbd /
+/// mouse. The notification endpoint is armed the same way (#757): the device
+/// can now raise SerialState reports, which the pump decodes into the ttyACM
+/// node's modem state.
+fn arm_endpoints(xhci_dev: &Xhci, slot_id: u8, ifaces: &AcmInterfaces) -> Result<(), CdcError> {
+    for ep in core::iter::once(ifaces.bulk_in).chain(ifaces.notify) {
+        let len = u32::from(ep.max_packet.min(64));
+        xhci_dev
+            .arm_interrupt_in(slot_id, crate::bulk::dci_for(ep.ep_addr), len)
+            .map_err(|_| CdcError::Truncated)?;
+    }
+    Ok(())
+}
+
+/// Whether an ACM device is bound to `slot_id`.
+pub(crate) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    let devs = ACM_DEVICES.of(controller).lock();
+    devs.iter().any(|d| d.slot_id == slot_id)
+}
+
+/// `acm_reset_resume`: the device in `slot_id` was reset. Whoever has its tty
+/// open has to open it again. [`AcmSystemPm`] sends the line coding and the
+/// control lines, which the device may have lost.
+pub(crate) async fn reset_resume(xhci_dev: &Xhci, slot_id: u8, cfg: &[u8]) -> Result<(), CdcError> {
+    let ttys: Vec<usize> = {
+        let devs = ACM_DEVICES.of(xhci_dev.id()).lock();
+        let here = devs.iter().filter(|d| d.slot_id == slot_id);
+        here.filter_map(|d| d.tty_index).collect()
+    };
+    for tty in ttys {
+        crate::cdc_acm_bridge::hang_up(tty);
+    }
+    let ifaces = find_acm_interfaces(cfg).ok_or(CdcError::Truncated)?;
+    configure_endpoints(xhci_dev, slot_id, &ifaces).await?;
+    arm_endpoints(xhci_dev, slot_id, &ifaces)
+}
+
 /// Detach the ACM device bound to `slot_id` (unplugged or torn
 /// down by the supervisor): drop the binding so `pump_all` stops
 /// polling the dead slot, and withdraw its `/dev/ttyACM<N>`
@@ -716,17 +737,16 @@ pub fn detach_acm(controller: u8, slot_id: u8) -> bool {
     removed
 }
 
-/// Drop every ACM binding and ttyACM publication on `controller`.
-/// Called on a controller recovery epoch change.
-pub fn clear_acm(controller: u8) {
-    let indices: Vec<usize> = {
-        let mut g = ACM_DEVICES.of(controller).lock();
-        let v: Vec<usize> = g.iter().filter_map(|d| d.tty_index).collect();
-        g.clear();
-        v
+/// Drop every ACM binding and ttyACM publication on `controller`, but those of
+/// the devices in the slots `keep`. Called on a controller recovery epoch
+/// change.
+pub fn clear_acm(controller: u8, keep: &[u8]) {
+    let slots: Vec<u8> = {
+        let devs = ACM_DEVICES.of(controller).lock();
+        devs.iter().map(|d| d.slot_id).collect()
     };
-    for idx in indices {
-        crate::cdc_acm_bridge::unregister_tty_acm(idx);
+    for slot_id in slots.into_iter().filter(|slot| !keep.contains(slot)) {
+        detach_acm(controller, slot_id);
     }
 }
 

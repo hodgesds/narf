@@ -172,15 +172,15 @@ pub(crate) fn publish_device(k: &TcbArc<Kobject>, dev: &Arc<UsbDev>) {
     }
     // ltm_capable_show: usb_device_supports_ltm, from the BOS read at
     // enumeration.
-    let ltm = crate::bos::supports_ltm(dev.speed, dev.bos.as_ref());
+    let ltm = crate::bos::supports_ltm(dev.speed(), dev.bos.as_ref());
     kobject_add_attr(k, "ltm_capable", move || {
         String::from(if ltm { "yes\n" } else { "no\n" })
     });
     // rx_lanes_show / tx_lanes_show: "%d", one each unless a
     // SuperSpeedPlus port reported more (hub_port_wait_reset).
-    let (rx, tx) = (dev.rx_lanes, dev.tx_lanes);
-    kobject_add_attr(k, "rx_lanes", move || format!("{rx}\n"));
-    kobject_add_attr(k, "tx_lanes", move || format!("{tx}\n"));
+    let (rx, tx) = (dev.clone(), dev.clone());
+    kobject_add_attr(k, "rx_lanes", move || format!("{}\n", rx.link().lanes.0));
+    kobject_add_attr(k, "tx_lanes", move || format!("{}\n", tx.link().lanes.1));
     let removable = removable_text(parent_hub_descriptor(dev), port_on_parent(dev));
     kobject_add_attr(k, "removable", move || format!("{removable}\n"));
     crate::usb_power::publish_device(k, dev);
@@ -216,6 +216,7 @@ pub(crate) fn publish_root_hub(k: &TcbArc<Kobject>, hub: &RootHub) {
     kobject_add_attr(k, "tx_lanes", move || format!("{lanes}\n"));
     kobject_add_attr(k, "removable", || String::from("unknown\n"));
     crate::usb_authorization::publish_root_hub(k, hub);
+    crate::usb_power::publish_root_hub(k, hub);
 }
 
 /// A device's kobject went away: forget its quirks.

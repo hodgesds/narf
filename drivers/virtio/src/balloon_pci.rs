@@ -29,6 +29,7 @@ use crate::pci::{
     VirtioPciError, VirtioRegion, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout};
+use crate::sleep::{park, unpark, Calls, Parked, QueueSlot};
 
 pub const VIRTIO_BALLOON_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_BALLOON_PCI_DEVICE: u16 = 0x1045;
@@ -84,6 +85,7 @@ const CFG_ACTUAL: u64 = 4;
 
 pub struct VirtioBalloonPci {
     common: VirtioRegion,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     notify: VirtioRegion,
     pub negotiated: u64,
     pub irq_vector: Option<u8>,
@@ -292,6 +294,7 @@ impl VirtioBalloonPci {
             .unwrap_or(0);
         Ok(Self {
             common,
+            parked: IrqSafeSpinLock::new(None),
             notify,
             negotiated,
             irq_vector: None,
@@ -663,6 +666,43 @@ impl VirtioBalloonPci {
     }
 }
 
+impl VirtioBalloonPci {
+    /// Every queue with its index.
+    fn queues(&self) -> alloc::vec::Vec<(u16, &QueueSlot)> {
+        let mut queues = alloc::vec![(0, &self.inflate_q), (1, &self.deflate_q)];
+        queues.extend(self._stats_q.iter().map(|q| (self.stats_idx, q)));
+        queues.extend(self.free_page_q.iter().map(|q| (self.free_page_idx, q)));
+        queues.extend(self.reporting_q.iter().map(|q| (self.reporting_idx, q)));
+        queues
+    }
+
+    /// `virtballoon_freeze`: the guest gets every page back, and the device is
+    /// reset.
+    pub(crate) fn freeze(&self) -> Result<(), VirtioPciError> {
+        let pages: alloc::vec::Vec<u32> = self.inflated.lock().clone();
+        for chunk in pages.chunks(MAX_PFNS_PER_REQ) {
+            self.deflate(chunk)?;
+        }
+        // SAFETY: the driver owns the device. A caller that waits for it gets
+        // `NoQueues`.
+        let parked = unsafe { park(&self.common, &self.queues()) }?;
+        *self.parked.lock() = Some(parked);
+        Ok(())
+    }
+
+    /// `virtballoon_restore`.
+    pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
+        let Some(parked) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        // SAFETY: the driver owns the device and the queue memory.
+        unsafe { unpark(&self.common, self.negotiated, parked, &self.queues()) }?;
+        // update_balloon_size
+        self.note_actual(0);
+        Ok(())
+    }
+}
+
 /// Held across a request, which the device answers when it likes: so not a
 /// spin lock, which would keep interrupts off meanwhile.
 static CONTROLLER: DeviceLock<Option<VirtioBalloonPci>> = DeviceLock::new(None);
@@ -685,6 +725,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
     *CONTROLLER.lock() = Some(dev);
+    let sleep = Calls {
+        freeze: || with_controller(VirtioBalloonPci::freeze).unwrap_or(Ok(())),
+        restore: || with_controller(VirtioBalloonPci::restore).unwrap_or(Ok(())),
+    };
+    crate::sleep::register("vballoon0", cap, device, sleep);
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("vballoon0"),
         kind: narf_drivers::BoundKind::Balloon,

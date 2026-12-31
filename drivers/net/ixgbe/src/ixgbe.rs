@@ -32,6 +32,7 @@ use crate::ixgbe::rxdesc::{rx_accept, AdvRxDescRead, AdvRxDescWb, ADV_RXD_STAT_D
 
 pub mod aci;
 pub mod dcb;
+mod e610;
 pub mod eee;
 pub mod ethtool;
 pub mod fc;
@@ -217,6 +218,8 @@ pub(crate) const REG_LINKS: u64 = 0x042A4;
 
 // CTRL_EXT bits.
 pub(crate) const CTRL_EXT_DRV_LOAD: u32 = 1 << 28;
+/// The PF's reset is done, for its VFs (`IXGBE_CTRL_EXT_PFRSTD`).
+const CTRL_EXT_PFRSTD: u32 = 0x0000_4000;
 pub(crate) const CTRL_EXT_NS_DIS: u32 = 1 << 16;
 
 // FCTRL bits.
@@ -1033,6 +1036,9 @@ pub struct Ixgbe {
     pub(crate) atr_sample_rate: AtomicU32,
     /// Armed WoL config, if `configure_wol` ran and was not disarmed.
     pub wol_armed: IrqSafeSpinLock<Option<wol::WolConfig>>,
+    /// The filters that a system sleep arms (`adapter->wol`): what ethtool
+    /// asked for last, the magic packet before that.
+    pub wol: IrqSafeSpinLock<wol::WolConfig>,
     /// Programmed EEE state, if `configure_eee` ran. Always `None`
     /// on the non-capable in-tree device ids (82599EB, X540,
     /// X550, X550EM_X): Linux marks none of them
@@ -1215,6 +1221,12 @@ impl link::PciCfg for BusPciCfg<'_> {
         }
         Some((dword >> (u32::from(offset & 2) * 8)) as u16)
     }
+}
+
+/// The config space of the function, if the driver keeps the right to it.
+fn bus_pci_cfg(auth: &Option<(BusDevice, Cap<BusDeviceCap, Write>)>) -> Option<BusPciCfg<'_>> {
+    let (device, cap) = auth.as_ref()?;
+    Some(BusPciCfg { cap, device })
 }
 
 impl core::fmt::Debug for Ixgbe {
@@ -1637,6 +1649,7 @@ impl Ixgbe {
             fdir_state: IrqSafeSpinLock::new(fdir::FdirState::default()),
             atr_sample_rate: AtomicU32::new(fdir::ATR_SAMPLE_RATE),
             wol_armed: IrqSafeSpinLock::new(None),
+            wol: IrqSafeSpinLock::new(wol::WolConfig::default()),
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(wol_board_cap),
             quiesced: IrqSafeSpinLock::new(false),
@@ -3047,6 +3060,41 @@ impl Ixgbe {
         Ok(())
     }
 
+    /// `ixgbe_wol_supported` for this port.
+    pub fn wol_supported(&self) -> bool {
+        let board = *self.wol_board_cap.lock();
+        wol::wol_allowed(self.did, self.subsystem_id, self.lan_id, board)
+    }
+
+    /// Linux `ixgbe_set_wol` and, for the E610, `ixgbe_set_wol_e610`: keep the
+    /// filters for the next system sleep. Returns whether the port may wake
+    /// the system with them.
+    pub fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        const EOPNOTSUPP: i32 = 95;
+        let mut cfg = wol::WolConfig::from_wolopts(wolopts).ok_or(EOPNOTSUPP)?;
+        if !self.wol_supported() {
+            return if wolopts == 0 {
+                Ok(false)
+            } else {
+                Err(EOPNOTSUPP)
+            };
+        }
+        if wol::is_e610(self.did) && wolopts & !crate::wake::WAKE_MAGIC != 0 {
+            // `ixgbe_set_wol_acpi`: these filters exclude the wake by APM and
+            // the magic packet with it.
+            cfg.magic = false;
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            bank.clear_bits(wol::REG_GRC_X550EM_A, wol::GRC_APME);
+            bank.write32(wol::REG_WUFC, 0);
+            bank.write32(wol::REG_WUC, wol::WUC_PME_EN);
+            bank.write32(wol::REG_WUFC, cfg.wufc_word());
+        }
+        *self.wol.lock() = cfg;
+        let wake = cfg.wufc_word() != 0;
+        self.mac_info.lock().wol_enabled = wake;
+        Ok(wake)
+    }
+
     /// Whether this device is EEE-capable, exactly Linux's
     /// `ixgbe_set_eee_capable` switch (see `eee.rs`). False for
     /// every in-tree device id.
@@ -3158,32 +3206,53 @@ impl Ixgbe {
         Ok(eee::lpi_status_read(&bank))
     }
 
-    /// Suspend: quiesce the datapath (mask interrupts, RXEN off,
-    /// queue 0 disabled, wake status cleared) and arm WoL if
+    /// Suspend (`__ixgbe_shutdown`): stop the queues and reset the MAC, so
+    /// that no ring address stays in it (`ixgbe_down`), then arm WoL if
     /// given. The platform PM layer owns the PCI D-state step.
     pub fn suspend(&self, wol_cfg: Option<wol::WolConfig>) -> Result<(), IxgbeError> {
-        if let Some(cfg) = wol_cfg {
-            if !wol::wol_allowed(
+        if wol_cfg.is_some()
+            && !wol::wol_allowed(
                 self.did,
                 self.subsystem_id,
                 self.lan_id,
                 *self.wol_board_cap.lock(),
-            ) {
-                return Err(IxgbeError::UnsupportedDevice);
-            }
-            let mut bank = queues::MmioBank::new(&self.mmio);
-            pm::suspend_plan(&mut bank, Some(cfg));
-            *self.wol_armed.lock() = Some(cfg);
-        } else {
-            let mut bank = queues::MmioBank::new(&self.mmio);
-            pm::suspend_plan(&mut bank, None);
+            )
+        {
+            return Err(IxgbeError::UnsupportedDevice);
         }
         *self.quiesced.lock() = true;
+        // The link task may still be in a step; the registers do not
+        // answer in D3.
+        let _ = narf_scheduler::responsive_spin_until(
+            || !self.link_busy.load(Ordering::SeqCst),
+            narf_time::Deadline::after_ms(500),
+        );
+        self.vfs_down();
+        let auth = *self.sriov_auth.lock();
+        let mut bank = queues::MmioBank::new(&self.mmio);
+        link::run_sync(link::stop_queues(
+            &mut bank,
+            &mut link::BusyDelay,
+            &mut bus_pci_cfg(&auth),
+            &self.queue_config,
+        ));
+        // As in Linux, a reset that fails stops no sleep: the resume resets
+        // again.
+        if let Err(e) = self.reset_mac() {
+            narf_console::klog!("ixgbe {}: no reset for the sleep: {:?}", self.ifname(), e);
+        }
+        bank.write32(REG_EIMC, 0xFFFF_FFFF);
+        self.set_station_address();
+        pm::set_wake(&mut bank, wol_cfg);
+        if wol_cfg.is_some() {
+            *self.wol_armed.lock() = wol_cfg;
+        }
+        self.suspend_phy(wol_cfg.is_some());
         // The interrupt sources are masked: snapshot and mask the
         // link vector's MSI-X entry for the D-state change.
         let irq = self.link_irq.lock().take();
         if let Some(mut irq) = irq {
-            // SAFETY: suspend_plan masked every cause (EIMC); the
+            // SAFETY: every cause is masked (EIMC); the
             // table belongs to this function.
             irq.saved = unsafe { irq.table.save_power_state() }.ok();
             *self.link_irq.lock() = Some(irq);
@@ -3191,116 +3260,17 @@ impl Ixgbe {
         Ok(())
     }
 
-    /// Resume: REBUILD the DMA rings in place from the retained
-    /// host buffers, then unquiesce and refresh link state (spec
-    /// §13l decision — rebuild, not re-probe, following Linux's
-    /// resume shape of reset → reconfigure → open, minus the reset:
-    /// a reset would wipe RAR/RSS/VLAN/IVAR state this rebuild
-    /// does not restore, while the rebuild overwrites exactly the
-    /// datapath state it owns, so it is correct whether or not
-    /// the suspend actually lost device state). Step 3b rebuilds
-    /// the Flow Director tables from the recorded state (suspend
-    /// clears programmed filters).
+    /// Resume (Linux `ixgbe_resume`): the function comes out of D3 and
+    /// may have lost every register, so clear the wake status, then do
+    /// what a TX recovery does: reset the MAC and program the rings,
+    /// the station address and the recorded filters again. The link
+    /// task redoes the SFP+ / AUTOC / PHY setup.
     ///
-    /// Fail-closed: every validation runs before any register or
-    /// ring memory is touched. On `Err` the device stays quiesced
-    /// (pumps keep refusing work) and the caller may re-probe;
-    /// a half-rebuilt datapath is never re-enabled.
+    /// Fail-closed: on `Err` the device stays quiesced (pumps keep
+    /// refusing work); a half-rebuilt datapath is never re-enabled.
     pub fn resume(&self) -> Result<(), IxgbeError> {
-        let cfg = &self.queue_config;
-        cfg.validate()
-            .map_err(|_| IxgbeError::Other("invalid queue config"))?;
-        // The rebuild programs cfg.ring_len descriptors per queue
-        // into the rings bring-up allocated; a mismatch would
-        // over- or under-fill ring memory, so refuse rather than
-        // guess. Bring-up builds each queue's ring for exactly
-        // cfg.ring_len descriptors, so the per-queue state itself
-        // is the allocated length to check against — not the old
-        // single-ring constants (TX_RING_LEN/RX_RING_LEN were 32)
-        // and not TX_RING_N/RX_RING_N (1024: Frame channel
-        // capacities, a different quantity entirely).
-        if self.tx_queues.len() != cfg.num_tx || self.rx_queues.len() != cfg.num_rx {
-            return Err(IxgbeError::Other("queue count != configured queue count"));
-        }
-        for q in self.tx_queues.iter() {
-            if q.tx_pool.len() != cfg.ring_len {
-                return Err(IxgbeError::Other("tx pool size != ring length"));
-            }
-        }
-        // A slot-count mismatch means the ring and the slot table
-        // disagree; refuse before touching anything rather than
-        // arm a descriptor with no backing buffer.
-        for q in self.rx_queues.iter() {
-            if q.rx_slots.lock().len() != cfg.ring_len {
-                return Err(IxgbeError::Other("rx slot count != ring length"));
-            }
-        }
-        // 1. Zero each TX ring: stale descriptors must not reach
-        // the device after re-enable.
-        // SAFETY: identity-mapped DMA ring page.
-        unsafe {
-            for q in self.tx_queues.iter() {
-                for i in 0..(cfg.ring_len * 16) {
-                    core::ptr::write_volatile(q.tx_ring.cpu_mut_ptr_at::<u8>(i as u64), 0);
-                }
-            }
-        }
-        // 2. Re-arm every RX descriptor from the buffer its slot
-        // currently owns (slots rotate as frames are handed up, so
-        // the current contents — not the bring-up pool order — are
-        // the truth), one queue at a time.
-        for q in self.rx_queues.iter() {
-            let rx_phys = q.rx_ring.dma_addr().raw();
-            {
-                let slots = q.rx_slots.lock();
-                for (i, buf) in slots.iter().enumerate() {
-                    let desc = AdvRxDescRead::new(buf.dma_addr().raw());
-                    // SAFETY: identity-mapped DMA ring page.
-                    unsafe {
-                        core::ptr::write_volatile(
-                            (q.rx_ring).cpu_mut_ptr_at::<AdvRxDescRead>(
-                                (rx_phys + (i * 16) as u64) - (q.rx_ring).dma_addr().raw(),
-                            ),
-                            desc,
-                        );
-                    }
-                }
-            }
-        }
-        // Descriptor writes must be visible before the device
-        // reads the rebuilt rings (same fence discipline as the
-        // RX pump's re-arm path).
-        dma_wmb();
-        // 3. Reprogram rings + enables, one entry per queue.
-        // resume_rebuild_plan validates the base counts against
-        // cfg.num_tx / cfg.num_rx itself, so a vector/cfg skew
-        // fails here before any register is written.
-        {
-            let tx_bases: Vec<u64> = self
-                .tx_queues
-                .iter()
-                .map(|q| q.tx_ring.dma_addr().raw())
-                .collect();
-            let rx_bases: Vec<u64> = self
-                .rx_queues
-                .iter()
-                .map(|q| q.rx_ring.dma_addr().raw())
-                .collect();
-            let mut bank = queues::MmioBank::new(&self.mmio);
-            // Rebuild SRRCTL from the stored MTU (issue #802), then
-            // restore MAXFRS — the rebuild plan does not own it.
-            let program =
-                mtu::mtu_transition(*self.mtu.lock()).expect("stored MTU is always in range");
-            self.rebuild_rings(&mut bank, &tx_bases, &rx_bases, program.srrctl_bsize)?;
-            bank.write32(vmdq::REG_MAXFRS, program.maxfrs);
-            // A power transition can leave RXDCTL at its default,
-            // stripping off.
-            self.restore_vlan_strip(&mut bank);
-        }
-        // A power transition can return the MAC at its defaults:
-        // have the link task redo the SFP+ / AUTOC / PHY setup.
-        self.relink.store(true, Ordering::Release);
-        // Restore the link vector's MSI-X entry, then its causes.
+        wol::WolConfig::disarm(&mut queues::MmioBank::new(&self.mmio));
+        // Restore the link vector's MSI-X entry before its causes.
         let irq = self.link_irq.lock().take();
         if let Some(mut irq) = irq {
             if let Some(saved) = irq.saved.take() {
@@ -3316,28 +3286,54 @@ impl Ixgbe {
             }
             *self.link_irq.lock() = Some(irq);
         }
-        self.arm_link_irq();
-        // 3b. Rebuild the Flow Director tables from the recorded
-        // state (suspend / reset clears programmed filters). A
-        // failure returns Err here — before step 4 — so the device
-        // stays quiesced rather than resuming with a silently
-        // missing filter set.
-        self.fdir_restore()?;
-        // 3c. Reload the IPsec SA tables (`ixgbe_ipsec_restore`).
-        self.ipsec_restore();
-        // 4. Reset the pump cursors to the rebuilt state (no TX
-        // post outstanding on the zeroed rings), then unquiesce last,
-        // so no pump runs against a half-rebuilt ring.
-        self.clear_tx_rings();
-        for q in self.rx_queues.iter() {
-            *q.rx_head.lock() = 0;
-            q.rx_discard.store(false, Ordering::Relaxed);
-        }
-        // SAFETY: identity-mapped MMIO.
-        let links = unsafe { self.mmio.read32(REG_LINKS) };
-        self.note_links(links);
+        self.recover_inner()?;
+        self.resume_phy();
         *self.quiesced.lock() = false;
         Ok(())
+    }
+
+    /// The link's part of `__ixgbe_shutdown`. As in Linux, a PHY that does not
+    /// answer stops no sleep.
+    fn suspend_phy(&self, wake: bool) {
+        let info = *self.mac_info.lock();
+        let mut state = *self.link_state.lock();
+        let mut bank = queues::MmioBank::new(&self.mmio);
+        link::run_sync(pm::suspend_link(
+            &mut bank,
+            &mut link::BusyDelay,
+            &info,
+            &mut state,
+            wake,
+        ));
+        *self.link_state.lock() = state;
+        if wol::is_e610(self.did) {
+            if let Err(e) = e610::suspend_phy(&mut bank, self.lan_id, wake) {
+                narf_console::klog!(
+                    "ixgbe {}: PHY not ready for the sleep: {}",
+                    self.ifname(),
+                    e.as_str()
+                );
+            }
+        }
+    }
+
+    /// `set_phy_power(hw, true)` of `ixgbe_reset` on the parts without a link
+    /// service; the service does it for the X540.
+    fn resume_phy(&self) {
+        let info = *self.mac_info.lock();
+        let mut phy = self.link_state.lock().phy;
+        let mut bank = queues::MmioBank::new(&self.mmio);
+        let restarted = phy::restart_x550(&mut bank, &mut link::BusyDelay, &info, &mut phy);
+        self.link_state.lock().phy = phy;
+        let failed = if wol::is_e610(self.did) {
+            let powered = e610::set_phy_power(&mut bank, self.lan_id, true);
+            powered.err().map(aci::AciError::as_str)
+        } else {
+            restarted.err().map(link::LinkError::as_str)
+        };
+        if let Some(why) = failed {
+            narf_console::klog!("ixgbe {}: PHY not powered up: {}", self.ifname(), why);
+        }
     }
 
     /// TX stall recoveries (Linux `tx_timeout_count`).
@@ -3434,6 +3430,43 @@ impl Ixgbe {
         result
     }
 
+    /// Reset the MAC of a running port with what is known of its link. The
+    /// link task sets the link up again.
+    fn reset_mac(&self) -> Result<(), IxgbeError> {
+        let mut info = *self.mac_info.lock();
+        let args = {
+            let st = self.link_state.lock();
+            link::ResetArgs {
+                multispeed: st.sfp.is_some_and(|m| m.multispeed),
+                phy: st.phy,
+                reset_if_overtemp: false,
+            }
+        };
+        let auth = *self.sriov_auth.lock();
+        let result = link::run_sync(link::reset_mac_with(
+            &mut queues::MmioBank::new(&self.mmio),
+            &mut link::BusyDelay,
+            &mut bus_pci_cfg(&auth),
+            &mut info,
+            args,
+        ));
+        *self.mac_info.lock() = info;
+        self.relink.store(true, Ordering::Release);
+        result.map_err(link_reset_error)
+    }
+
+    /// Program the recorded MAC address (`ixgbe_mac_set_default_filter`).
+    fn set_station_address(&self) {
+        let mac = &self.mac;
+        let ral = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
+        let rah = u32::from(u16::from_le_bytes([mac[4], mac[5]])) | RAH_AV;
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            self.mmio.write32(REG_RAL0, ral);
+            self.mmio.write32(REG_RAH0, rah);
+        }
+    }
+
     fn recover_inner(&self) -> Result<(), IxgbeError> {
         // Fail-closed preamble (same as `resume`): every
         // validation runs before any register or ring memory is
@@ -3461,6 +3494,7 @@ impl Ixgbe {
         let vlan = self.vlan_filter.lock().clone();
         let dcb = self.dcb_cfg.lock().clone();
         let eee_enabled = self.eee_state.lock().as_ref().map(|s| s.enabled());
+        self.vfs_down();
         // 1. Mask interrupts, stop the receiver at the master
         // enable, and disable every TX/RX queue.
         {
@@ -3483,41 +3517,7 @@ impl Ixgbe {
         // with the saved-AUTOC restore, or LRST|RST for other MACs.
         // The SFP+ init sequence, laser, and PHY setup are gone after
         // it; `relink` has the link task redo them.
-        {
-            let mut info = *self.mac_info.lock();
-            let args = {
-                let st = self.link_state.lock();
-                link::ResetArgs {
-                    multispeed: st.sfp.is_some_and(|m| m.multispeed),
-                    phy: st.phy,
-                    reset_if_overtemp: false,
-                }
-            };
-            let auth = *self.sriov_auth.lock();
-            let mut bank = queues::MmioBank::new(&self.mmio);
-            let r = match auth {
-                Some((device, cap)) => link::run_sync(link::reset_mac_with(
-                    &mut bank,
-                    &mut link::BusyDelay,
-                    &mut BusPciCfg {
-                        cap: &cap,
-                        device: &device,
-                    },
-                    &mut info,
-                    args,
-                )),
-                None => link::run_sync(link::reset_mac_with(
-                    &mut bank,
-                    &mut link::BusyDelay,
-                    &mut link::NoPciCfg,
-                    &mut info,
-                    args,
-                )),
-            };
-            *self.mac_info.lock() = info;
-            self.relink.store(true, Ordering::Release);
-            r.map_err(link_reset_error)?;
-        }
+        self.reset_mac()?;
         // 3. Re-mask after reset, tell firmware the OS driver is
         // still loaded, and restore the datapath bits (bring-up steps
         // 3 + 5).
@@ -3568,16 +3568,7 @@ impl Ixgbe {
         // The reset may have cleared RAR0; the write is idempotent
         // either way (same encoding as `read_mac_from_rar` decodes,
         // plus the address-valid bit).
-        let ral = (self.mac[0] as u32)
-            | ((self.mac[1] as u32) << 8)
-            | ((self.mac[2] as u32) << 16)
-            | ((self.mac[3] as u32) << 24);
-        let rah = (self.mac[4] as u32) | ((self.mac[5] as u32) << 8) | RAH_AV;
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio.write32(REG_RAL0, ral);
-            self.mmio.write32(REG_RAH0, rah);
-        }
+        self.set_station_address();
         // 7. Reprogram rings + enables, one entry per queue, and
         // restore the bring-up receive filter + master enable
         // (resume step 3).
@@ -3701,6 +3692,8 @@ impl Ixgbe {
         // SAFETY: identity-mapped MMIO.
         let links = unsafe { self.mmio.read32(REG_LINKS) };
         self.note_links(links);
+        // 11. The VFs, whose drivers reset themselves now.
+        self.vfs_up();
         crate::publish::publish_link(self.ifname(), ixgbe_link_sample(links));
         Ok(())
     }
@@ -3758,6 +3751,36 @@ impl Ixgbe {
         state.need_link_update = false;
         let msix = self.link_vector.load(Ordering::Acquire) != 0;
         link::arm_other_causes(&mut queues::MmioBank::new(&self.mmio), &info, &state, msix);
+    }
+
+    /// The VFs stop before a reset or a sleep. Nothing without SR-IOV.
+    fn vfs_down(&self) {
+        let num_vfs = usize::from(self.sriov_num_vfs());
+        if num_vfs != 0 {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            vmdq::vfs_down(&mut bank, &mut self.vf_table.lock(), num_vfs);
+        }
+    }
+
+    /// The VFs come back after a reset (Linux `ixgbe_up_complete`). Nothing
+    /// without SR-IOV.
+    fn vfs_up(&self) {
+        let num_vfs = usize::from(self.sriov_num_vfs());
+        if num_vfs != 0 {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            bank.set_bits(REG_CTRL_EXT, CTRL_EXT_PFRSTD);
+            vmdq::vfs_up(&mut bank, &self.vf_table.lock(), num_vfs);
+        }
+    }
+
+    /// The VFs' drivers look at the link after it changed (Linux
+    /// `ixgbe_watchdog_link_is_up` and `ixgbe_watchdog_link_is_down`).
+    fn vfs_link_changed(&self) {
+        let num_vfs = usize::from(self.sriov_num_vfs());
+        if num_vfs != 0 {
+            let mut bank = queues::MmioBank::new(&self.mmio);
+            vmdq::ping_vfs(&mut bank, &self.vf_table.lock(), num_vfs);
+        }
     }
 
     /// Record a reset path's LINKS read as the current link, for
@@ -4064,12 +4087,9 @@ impl Ixgbe {
 
 impl narf_power::device_pm::DevicePmOps for Ixgbe {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
-        // System suspend with no WoL arming: the `suspend` plan
-        // disarms the wake filters. Arming a configured WoL policy
-        // on system suspend is a follow-up (e1000's gap-6 shape);
-        // the runtime `suspend(Some(cfg))` path stays for callers
-        // that already hold a `WolConfig`.
-        self.suspend(None)
+        // `__ixgbe_shutdown`: with no filter the plan disarms the wake-up.
+        let cfg = *self.wol.lock();
+        self.suspend((cfg.wufc_word() != 0).then_some(cfg))
             .map_err(|_| narf_power::device_pm::DevicePmError::DriverError)
     }
     fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -4119,6 +4139,7 @@ impl ipsec::IpsecPort for IxgbeIpsecPort {
 #[derive(Debug)]
 pub struct IxgbeMtuControl {
     controller: TcbArc<Ixgbe>,
+    wake: Option<crate::wake::WakeFunction>,
 }
 
 impl narf_net::iface::DeviceControl for IxgbeMtuControl {
@@ -4134,6 +4155,32 @@ impl narf_net::iface::DeviceControl for IxgbeMtuControl {
 /// EOPNOTSUPP, as it was with no `NicControl`: the trait's defaults,
 /// and the two defaults that would otherwise succeed.
 impl narf_net::nic::NicControl for IxgbeMtuControl {
+    /// Linux `ixgbe_get_wol`.
+    fn wol(&self) -> narf_net::nic::Result<narf_net::nic::WolInfo> {
+        let supported = if self.controller.wol_supported() {
+            wol::WAKE_MODES
+        } else {
+            0
+        };
+        let can_wake = self.wake.is_none_or(|function| function.can_wake());
+        Ok(narf_net::nic::WolInfo {
+            supported,
+            wolopts: if can_wake {
+                self.controller.wol.lock().wolopts() & supported
+            } else {
+                0
+            },
+            sopass: [0; 6],
+        })
+    }
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> narf_net::nic::Result<()> {
+        let wake = self.controller.set_wol(wol.wolopts)?;
+        if let Some(function) = &self.wake {
+            function.set(wake);
+        }
+        Ok(())
+    }
+
     /// Only the ESP offload bits toggle (`esp-hw-offload`,
     /// `esp-tx-csum-hw-offload`): the xfrm layer reads them per packet,
     /// so the device needs no reprogramming (Linux `ixgbe_set_features`
@@ -4703,10 +4750,20 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         narf_bus::BusAddr::Mmio(_) => alloc::string::String::new(),
     };
     narf_net::iface::set_driver_info(&name, "ixgbe", Some("0.1.0"), bus_info);
+    // `ixgbe_probe`: a port that can wake does so by the magic packet until
+    // ethtool says otherwise.
+    let wake = crate::wake::WakeFunction::new(cap, device);
+    let magic = if dev.wol_supported() {
+        crate::wake::WAKE_MAGIC
+    } else {
+        0
+    };
+    wake.set(dev.set_wol(magic).unwrap_or(false));
     narf_net::iface::set_device_control(
         &name,
         TcbArc::new(IxgbeMtuControl {
             controller: dev.clone(),
+            wake: Some(wake),
         }),
     );
     narf_net::iface::set_offloads(
@@ -4732,7 +4789,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     dev.init_ipsec_offload();
 
     // Device-PM registration (#793): system suspend fans out
-    // through `Ixgbe::suspend(None)` / `Ixgbe::resume` via the
+    // through `Ixgbe::suspend` / `Ixgbe::resume` via the
     // `DevicePmOps` impl above. The registry is idempotent on the
     // interface name; detach withdraws the entry. The suspend/resume
     // register plans are fixture-pinned in `ixgbe::pm` (`tests.rs`).
@@ -4842,7 +4899,7 @@ async fn ixgbe_link_task(device: TcbArc<Ixgbe>) {
             continue;
         }
         device.link_busy.store(true, Ordering::SeqCst);
-        if device.recovering.load(Ordering::SeqCst) {
+        if device.recovering.load(Ordering::SeqCst) || *device.quiesced.lock() {
             device.link_busy.store(false, Ordering::Release);
             continue;
         }
@@ -4918,6 +4975,7 @@ async fn ixgbe_link_task(device: TcbArc<Ixgbe>) {
                 device.ifname(),
                 link_sample(state.link_up, state.link_speed),
             );
+            device.vfs_link_changed();
         }
         if irq.reset_requested {
             narf_console::klog!("ixgbe {}: {}", device.ifname(), link::ECC_RESET_MSG);
@@ -5020,11 +5078,12 @@ async fn ixgbe_rx_pump(device: TcbArc<Ixgbe>, q: usize, observe_link: bool) {
     // probe-time sample so a steady link publishes nothing.
     let mut last_sample = ixgbe_link_sample(device.read_links());
     loop {
-        if observe_link {
+        if observe_link && !*device.quiesced.lock() {
             let sample = ixgbe_link_sample(device.read_links());
             if sample != last_sample {
                 last_sample = sample;
                 crate::publish::publish_link(device.ifname(), sample);
+                device.vfs_link_changed();
             }
         }
         match device.rx_recv_frame_xfrm_on_queue(q) {

@@ -333,6 +333,12 @@ pub fn button_byte_to_buttons(byte: u8) -> PointerButtons {
 /// by `enumerate_and_attach_mice`; consumed by `pump_all`.
 static MICE: crate::xhci::PerController<Vec<BootMouse>> = crate::per_controller_vec!();
 
+/// Whether a mouse is bound on `slot_id`.
+pub(super) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    let bound = MICE.of(controller).lock();
+    bound.iter().any(|b| b.slot_id == slot_id)
+}
+
 /// Walk every connected port and try to bring up a HID Boot Mouse
 /// interface. Same flow as the keyboard counterpart in `hid::mod`.
 pub async fn enumerate_and_attach_mice(xhci_dev: &Xhci) -> usize {

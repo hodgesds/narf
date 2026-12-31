@@ -63,9 +63,12 @@
 //! first, then CR (TE|RE), then the rest. RST is self-clearing.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use alloc::boxed::Box;
 use narf_lib::tcb_arena::TcbArc;
 
 use crate::features::RegFile as _;
+use narf_clk::Clock;
 use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
@@ -443,7 +446,7 @@ pub struct RtlNic {
     /// as a wedged ring. Stamped by `transmit` /
     /// `transmit_irq_async` after the doorbell, cleared when the
     /// slot's OWN bit clears.
-    tx_posted_at: IrqSafeSpinLock<[u64; RING_LEN]>,
+    tx_posted_at: IrqSafeSpinLock<Box<[u64; RING_LEN]>>,
     /// TX stall recoveries (Linux `tx_timeout_count`): incremented
     /// by the watchdog supervisor when it fires `recover()` on a
     /// ring stalled 5 s, mirroring igc's `tx_timeouts`.
@@ -500,6 +503,8 @@ pub struct RtlNic {
     /// `tp->aspm_manageable`: the OS disabled link L1 (or the vendor
     /// flagged ASPM safe), so chip-side ASPM may be enabled.
     aspm_manageable: AtomicBool,
+    /// `tp->clk`: the clock that some boards give the chip from outside.
+    clk: IrqSafeSpinLock<Option<Clock>>,
     /// The receive filter `rtl_set_rx_mode` programs.
     rx_mode: IrqSafeSpinLock<crate::rtl8168::mac::RxMode>,
     /// Set once the asynchronous open (`rtl8169_up`) has completed.
@@ -707,7 +712,7 @@ impl RtlNic {
             tx_ring,
             tx_pool,
             tx_head: IrqSafeSpinLock::new(TxCursor::default()),
-            tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
+            tx_posted_at: IrqSafeSpinLock::new(Box::new([0; RING_LEN])),
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
             rx_errors: AtomicU64::new(0),
@@ -727,6 +732,7 @@ impl RtlNic {
             dash_type,
             dash_enabled,
             aspm_manageable: AtomicBool::new(aspm_manageable),
+            clk: IrqSafeSpinLock::new(None),
             rx_mode: IrqSafeSpinLock::new(default_rx_mode(ver)),
             up: AtomicBool::new(false),
             counters_inited: AtomicBool::new(false),
@@ -1953,8 +1959,17 @@ impl RtlNic {
             let _stopped = self.poll_gate.stop();
             narf_scheduler::block_on_any(self.down());
         }
+        if let Some(clk) = self.clk_of_sleep() {
+            clk.disable_unprepare();
+        }
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
+    }
+
+    /// The outside clock, if it stops in a sleep: a chip that may wake the
+    /// system needs it.
+    fn clk_of_sleep(&self) -> Option<Clock> {
+        self.clk.lock().clone().filter(|_| self.wol_opts().0 == 0)
     }
 
     /// System resume (Linux `rtl8169_resume`, r8169_main.c:5207):
@@ -1966,6 +1981,9 @@ impl RtlNic {
     pub fn resume(&self) -> Result<(), NicError> {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
+        }
+        if let Some(clk) = self.clk_of_sleep() {
+            let _ = clk.prepare_enable();
         }
         let _stopped = self.poll_gate.stop();
         let ver = self.ver();
@@ -1989,8 +2007,8 @@ impl RtlNic {
     /// `rtl_wol_enable_rx`), and tell the OOB firmware the driver
     /// stopped unless WoL needs it (`rtl8168_driver_stop`).
     ///
-    /// LINUX-GAP: `phy_speed_down` (renegotiating the slowest speed
-    /// for WoL) and the tally-counter dump are not done.
+    /// LINUX-GAP: the tally-counter dump is not done, nor
+    /// `phy_speed_down` before the RTL8168G.
     pub async fn down(&self) {
         let ver = self.ver();
         self.up.store(false, Ordering::Release);
@@ -2005,18 +2023,11 @@ impl RtlNic {
             let _ = crate::rtl8168::mac::cleanup(&mut regs, ver);
             crate::rtl8168::mac::disable_exit_l1(&mut regs, ver);
             if wol {
-                use crate::rtl8168::mac;
-                if ver >= 25 {
-                    mac::mod32(
-                        &mut regs,
-                        mac::RX_CONFIG,
-                        0,
-                        mac::ACCEPT_BROADCAST | mac::ACCEPT_MULTICAST | mac::ACCEPT_MY_PHYS,
-                    );
-                }
                 if ver >= 40 {
-                    mac::disable_rxdvgate(&mut regs);
+                    // `config_aneg` of `up_path` is the way back.
+                    let _ = crate::rtl8168::gphy::speed_down(&mut regs, false);
                 }
+                crate::rtl8168::mac::wol_enable_rx(&mut regs, ver);
             }
         }
         if self.dash_type != crate::rtl8168::mac::DashType::None && !wol {
@@ -2154,6 +2165,28 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
         return Ok(());
     }
+    // "Get the *optional* external "ether_clk" used on some boards". The chip
+    // needs it before the first access.
+    let clk = narf_clk::lookup_named("ether_clk").ok();
+    if clk
+        .as_ref()
+        .is_some_and(|clk| clk.prepare_enable().is_err())
+    {
+        return Err(narf_bus::ProbeError::BadDevice);
+    }
+    let result = probe_clocked(device, cap, clk.clone());
+    if let (Err(_), Some(clk)) = (&result, clk) {
+        clk.disable_unprepare();
+    }
+    result
+}
+
+/// [`probe`], once `clk` runs.
+fn probe_clocked(
+    device: BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+    clk: Option<Clock>,
+) -> Result<(), narf_bus::ProbeError> {
     narf_bus::pci::prepare_memory_probe(&cap, &device)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // MEM_SPACE to map BAR2; INTX_DISABLE silences the legacy line.
@@ -2177,6 +2210,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    *dev.clk.lock() = clk;
 
     // Retain before any ring DMA address reaches the device; the
     // index is this instance's send-path cookie (see `CONTROLLERS`).
@@ -2448,6 +2482,19 @@ async fn r8169_napi_pump(device: TcbArc<RtlNic>, mut rx_prod: Producer<Frame, RX
             narf_time::sleep_ms(1).await;
             continue;
         };
+        if device.suspended.load(Ordering::Acquire) {
+            // Asleep: the registers do not answer until the resume, whose
+            // first interrupt ends this wait.
+            drop(pass);
+            match waiter {
+                Some(w) => {
+                    let _ = w.await;
+                }
+                None => narf_time::sleep_ms(1).await,
+            }
+            resample = true;
+            continue;
+        }
         let status = device.ack_isr();
         if status == 0xffff {
             // `(status & 0xffff) == 0xffff` -> IRQ_NONE: not our chip
@@ -2554,7 +2601,7 @@ impl narf_net::watchdog::NetdevWatchdog for RtlNic {
     /// A TX descriptor waited past `TX_TIMEOUT_NS` with carrier up and no
     /// recovery in progress.
     fn tx_timed_out(&self, now: u64) -> bool {
-        if self.recovering.load(Ordering::Acquire) {
+        if self.recovering.load(Ordering::Acquire) || !self.is_up() {
             return false;
         }
         if !r8169_link_sample(self.phy_status()).carrier {
@@ -2811,7 +2858,7 @@ fn r8169_ethtool_bounds() -> narf_net::nic::SettingsBounds {
 
 /// SWOL `wolopts` validation: only the `WAKE_ANY` set Linux
 /// `rtl8169_set_wol` accepts (no WAKE_MAGICSECURE/SecureOn).
-fn wol_opts_from_ethtool(wolopts: u32) -> Option<crate::features::WolOpts> {
+pub(crate) fn wol_opts_from_ethtool(wolopts: u32) -> Option<crate::features::WolOpts> {
     if wolopts & !u32::from(crate::features::WolOpts::ANY.0) != 0 {
         return None;
     }
@@ -2914,10 +2961,12 @@ impl narf_net::nic::NicControl for RtlMtuControl {
     }
     fn set_wol(&self, wol: narf_net::nic::WolInfo) -> Result<(), i32> {
         let opts = wol_opts_from_ethtool(wol.wolopts).ok_or(22)?;
-        self.controller
-            .set_wol_opts(opts)
-            .map(|_| ())
-            .map_err(|_| 5)
+        self.controller.set_wol_opts(opts).map_err(|_| 5)?;
+        // `__rtl8169_set_wol`: with it the bus arms PME in D3.
+        if let Some((cap, device)) = &self.controller.bus {
+            let _ = narf_bus::wakeup::device_set_wakeup_enable(cap, device, wol.wolopts != 0);
+        }
+        Ok(())
     }
 }
 
@@ -3283,7 +3332,7 @@ mod tests {
                 tx_ring,
                 tx_pool,
                 tx_head: IrqSafeSpinLock::new(super::TxCursor::default()),
-                tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
+                tx_posted_at: IrqSafeSpinLock::new(alloc::boxed::Box::new([0; RING_LEN])),
                 tx_timeouts: AtomicU64::new(0),
                 tx_resets: AtomicU64::new(0),
                 rx_errors: AtomicU64::new(0),
@@ -3303,6 +3352,7 @@ mod tests {
                 dash_type: crate::rtl8168::mac::DashType::None,
                 dash_enabled: false,
                 aspm_manageable: AtomicBool::new(false),
+                clk: IrqSafeSpinLock::new(None),
                 rx_mode: IrqSafeSpinLock::new(super::default_rx_mode(17)),
                 up: AtomicBool::new(true),
                 counters_inited: AtomicBool::new(false),
@@ -3591,17 +3641,27 @@ mod tests {
     fn smoke_r8169_suspend_resume_reprograms() -> TestResult {
         let fixture = TxTimeoutFixture::new();
         let d = &fixture.device;
+        // The clock from outside, which the probe turned on.
+        let rate = alloc::sync::Arc::new(narf_clk::FixedClock::new(25_000_000));
+        let clk = narf_clk::Clock::from_provider(rate, alloc::vec::Vec::new());
+        let _ = clk.prepare_enable();
+        *d.clk.lock() = Some(clk.clone());
         // A posted frame and an RX ring the chip owns.
         if d.transmit(&[0u8; 60], &TxMeta::plain()).is_err() {
             return TestResult::Fail("r8169 fixture post failed");
         }
         // Suspend = rtl8169_down: the datapath stops and the chip is
         // reset (cleanup); TX/RX are refused while suspended.
-        if d.suspend().is_err() || d.is_up() {
+        if d.suspend().is_err() || d.is_up() || clk.is_enabled() {
             return TestResult::Fail("r8169 suspend did not take the device down");
         }
         if d.transmit(&[0u8; 60], &TxMeta::plain()) != Err(super::NicError::Suspended) {
             return TestResult::Fail("r8169 accepted TX while suspended");
+        }
+        // `dev_watchdog` leaves a stopped device alone, whatever is posted.
+        d.tx_posted_at.lock().fill(1);
+        if narf_net::watchdog::NetdevWatchdog::tx_timed_out(d, u64::MAX) {
+            return TestResult::Fail("r8169 watchdog fired while suspended");
         }
         // Simulate D3cold: the ring bases and RxConfig are lost.
         // SAFETY: fixture-owned fake MMIO.
@@ -3612,7 +3672,7 @@ mod tests {
         }
         // Resume = rtl_init_rxcfg + rtl_rar_set + rtl8169_up: everything
         // is programmed again and the datapath comes back.
-        if d.resume().is_err() || !d.is_up() || d.tx_in_flight() != 0 {
+        if d.resume().is_err() || !d.is_up() || d.tx_in_flight() != 0 || !clk.is_enabled() {
             return TestResult::Fail("r8169 resume did not bring the device back up");
         }
         // SAFETY: as above.

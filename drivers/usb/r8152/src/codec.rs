@@ -79,6 +79,11 @@ pub const PHYSTAT_100M: u8 = 0x08;
 pub const PHYSTAT_10M: u8 = 0x04;
 pub const PHYSTAT_LINK: u8 = 0x02;
 pub const PHYSTAT_FULL_DUP: u8 = 0x01;
+/// The length of a report of the interrupt endpoint (`INTBUFSIZE`).
+pub const INTR_LEN: usize = 2;
+const INTR_LINK: u16 = 0x0004;
+/// Failed reports in a row after which a driver stops to ask for more.
+pub const MAX_INTR_ERRORS: u32 = 16;
 /// RX VLAN enable registers (Linux `rtl_rx_vlan_en`).
 pub const PLA_CPCR: u16 = 0xE854;
 pub const CPCR_RX_VLAN: u16 = 0x0040;
@@ -271,6 +276,16 @@ pub fn rcr_with_accept_filters(old: u32) -> u32 {
 /// `PLA_CR` with receiver + transmitter enabled.
 pub fn cr_with_datapath_enabled(old: u8) -> u8 {
     (old & !CR_RST) | CR_RE | CR_TE
+}
+
+/// Whether a report of the interrupt endpoint says something new to a driver
+/// whose last `PLA_PHYSTATUS` was `last`, `None` before the first
+/// (`intr_callback`).
+pub fn link_changed(report: &[u8], last: Option<u8>) -> bool {
+    let carrier = last.is_some_and(|byte| decode_link_status(byte).0);
+    report
+        .first_chunk()
+        .is_some_and(|&word| (u16::from_le_bytes(word) & INTR_LINK != 0) != carrier)
 }
 
 /// Decode `PLA_PHYSTATUS` → (carrier, speed Mbps, full duplex).
@@ -565,13 +580,14 @@ pub fn push_vlan_tag(buf: &mut [u8], offset: usize, len: usize, tag: u16) -> Opt
 
 // ── Descriptor walk ────────────────────────────────────────────
 
-/// Vendor-interface (0xFF) bulk pair (built-in finder rule,
-/// last descriptor wins per slot).
+/// Vendor-interface (0xFF) bulk pair and interrupt endpoint
+/// (built-in finder rule, last descriptor wins per slot).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Function {
     pub config_value: u8,
     pub bulk_in_ep: u8,
     pub bulk_out_ep: u8,
+    pub intr_ep: u8,
 }
 
 pub fn find_function(cfg: &[u8]) -> Option<Function> {
@@ -583,6 +599,7 @@ pub fn find_function(cfg: &[u8]) -> Option<Function> {
     let mut in_vendor = false;
     let mut bulk_in = 0u8;
     let mut bulk_out = 0u8;
+    let mut intr = 0u8;
     let mut i = 0usize;
     while i + 2 <= cfg.len() {
         let len = cfg[i] as usize;
@@ -599,17 +616,21 @@ pub fn find_function(cfg: &[u8]) -> Option<Function> {
                     bulk_out = desc[2];
                 }
             }
+            0x05 if in_vendor && len >= 7 && desc[3] & 0x03 == 3 && desc[2] & 0x80 != 0 => {
+                intr = desc[2];
+            }
             _ => {}
         }
         i += len;
     }
-    if bulk_in == 0 || bulk_out == 0 {
+    if bulk_in == 0 || bulk_out == 0 || intr == 0 {
         return None;
     }
     Some(Function {
         config_value,
         bulk_in_ep: bulk_in,
         bulk_out_ep: bulk_out,
+        intr_ep: intr,
     })
 }
 
@@ -737,12 +758,14 @@ mod tests {
         #[rustfmt::skip]
         let cfg: &[u8] = &[
             9, 2, 0, 0, 1, 1, 0, 0x80, 0x32,
-            9, 4, 0, 0, 2, 0xFF, 0xFF, 0, 0,
+            9, 4, 0, 0, 3, 0xFF, 0xFF, 0, 0,
             7, 5, 0x81, 2, 0, 4, 0,
             7, 5, 0x02, 2, 0, 4, 0,
+            7, 5, 0x83, 3, 2, 0, 8,
         ];
         let f = find_function(cfg).expect("function");
-        assert_eq!((f.bulk_in_ep, f.bulk_out_ep), (0x81, 0x02));
+        assert_eq!((f.bulk_in_ep, f.bulk_out_ep, f.intr_ep), (0x81, 0x02, 0x83));
+        assert_eq!(find_function(&cfg[..cfg.len() - 7]), None);
         assert_eq!(
             rx_csum_result(RD_IPV4_CS | RD_TCP_CS, RX_TCPF),
             RxCsumResult::Bad {

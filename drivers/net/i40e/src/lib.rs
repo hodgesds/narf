@@ -8,8 +8,9 @@
 //! [`i40e`] compiles only for the built-in build. The `module` build
 //! (`module_probe`) brings a PF up over the device KABI on the shared module
 //! platform: its admin queue lives in `module_hw`, which also compiles the
-//! built-in LAN HMC, interrupt-register and switch/VSI files (`i40e/hmc.rs`,
-//! `i40e/irq.rs`, `i40e/vsi.rs`) into the module.
+//! built-in LAN HMC, interrupt-register, switch/VSI, NVM and Wake-on-LAN files
+//! (`i40e/hmc.rs`, `i40e/irq.rs`, `i40e/vsi.rs`, `i40e/nvm.rs`, `i40e/wol.rs`)
+//! into the module.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
@@ -40,8 +41,8 @@ narf_driver! {
     name: "i40e",
     module: {
         version: "0.1.0",
-        // The module links the GPL-2.0-only `i40e/hmc.rs`, `i40e/irq.rs`
-        // and `i40e/vsi.rs` (see `module_hw`).
+        // The module links the GPL-2.0-only `i40e/hmc.rs`, `i40e/irq.rs`,
+        // `i40e/nvm.rs` and `i40e/vsi.rs` (see `module_hw`).
         license: "GPL-2.0-only",
         author: "narf",
         description: "Intel X710/XL710 40GbE NIC",

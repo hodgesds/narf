@@ -202,6 +202,13 @@ impl<I: SmuMmio> Engine<I> {
         self.driver_table = Some(addr);
         Ok(())
     }
+    async fn resume(&mut self) -> Result<(), Error> {
+        self.start().await?;
+        match self.driver_table {
+            Some(addr) => self.set_driver_table(addr).await,
+            None => Ok(()),
+        }
+    }
     /// One message of the perf-level owner (`smu_cmn_send_smc_msg_with_param`
     /// in this PMFW lifetime): the response argument.
     async fn dpm(&mut self, message: u32, argument: u32) -> Result<u32, Error> {
@@ -276,6 +283,12 @@ impl Smu {
     }
     pub fn versions(&self) -> Option<Versions> {
         self.0.versions
+    }
+    /// `smu_resume` after an s0ix sleep: PMFW answers with its versions
+    /// (`smu_start_smc_engine`), then gets the driver table it had
+    /// (`smu_set_driver_table_location`).
+    pub(crate) async fn resume(&mut self) -> Result<(), Error> {
+        self.0.resume().await
     }
     /// smu_set_gfx_imu_enable -> smu_v13_0_set_gfx_power_up_by_imu.
     /// Cold PSP boot only; Linux skips this on reset and s0ix resume.

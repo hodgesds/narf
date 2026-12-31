@@ -30,8 +30,10 @@
 //! 8-byte reports.
 //!
 //! Pipeline:
-//!   1. The USB supervisor addresses/configures a device and binds its
-//!      selected keyboard interface through `try_bind_kbd_already_addressed`.
+//!   1. A caller binds the keyboard interface of an addressed device through
+//!      `try_bind_kbd_already_addressed`. The USB supervisor does not: it
+//!      gives every keyboard to usbhid ([`raw`]), or to usbkbd (`usbkbd`) if
+//!      the report descriptor cannot be used.
 //!   2. `pump_all` — polls each bound keyboard once, diffs the new
 //!      report against the previous one, and emits press/release
 //!      events to both the console input ring and its evdev node.
@@ -48,6 +50,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub mod usage;
+mod usbkbd;
 pub use usage::usage_to_keycode;
 
 /// USB Interface Class for HID.
@@ -977,6 +980,20 @@ pub fn hub_ports(controller: u8) -> alloc::vec::Vec<(u8, u8)> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+/// Whether one of narf's own HID drivers that Linux has no counterpart for
+/// drives `slot_id`: those take what usbhid cannot use.
+pub(crate) fn has_boot_driver(controller: u8, slot_id: u8) -> bool {
+    let keyboard = {
+        let keyboards = KEYBOARDS.of(controller).lock();
+        keyboards.iter().any(|k| k.slot_id == slot_id)
+    };
+    keyboard
+        || keyboard::is_bound(controller, slot_id)
+        || mouse::is_bound(controller, slot_id)
+        || consumer::is_bound(controller, slot_id)
+        || generic::is_bound(controller, slot_id)
 }
 
 /// Supervisor wake step for hub-attached HID, run immediately

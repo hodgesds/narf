@@ -151,6 +151,22 @@ pub const HUB_DESC_TYPE: u8 = 0x29;
 const SS_HUB_DESC_TYPE: u8 = 0x2a;
 const SS_HUB_DESC_LEN: usize = 12;
 const REQ_SET_HUB_DEPTH: u8 = 12;
+/// `USB_PORT_FEAT_LINK_STATE`, with the state in the high byte of the index.
+const PORT_LINK_STATE: u16 = 5;
+/// `USB_PORT_FEAT_REMOTE_WAKE_MASK`, with the events in the high byte of the
+/// index: connect, disconnect and over-current.
+const PORT_REMOTE_WAKE_MASK: u16 = 27;
+const WAKE_ON_EVERYTHING: u16 = 0b111 << 8;
+/// `USB_SS_PORT_LS_U0` and `USB_SS_PORT_LS_U3`, and their place in the port
+/// status.
+const LINK_U0: u16 = 0;
+const LINK_U3: u16 = 3;
+/// `USB_SS_PORT_LS_SS_INACTIVE` and `USB_SS_PORT_LS_COMP_MOD`: the link
+/// hangs, and only a warm reset frees it.
+const LINK_INACTIVE: u16 = 6;
+const LINK_COMPLIANCE: u16 = 10;
+const PSTAT_LINK_SHIFT: u32 = 5;
+const PSTAT_LINK_MASK: u32 = 0xf;
 
 // `bmRequestType` discriminators.
 pub const RT_HOST_TO_DEV_CLASS_OTHER: u8 = 0x23;
@@ -180,6 +196,27 @@ pub const C_PORT_RESET: u16 = 20;
 /// a compliance test mode; wIndex carries the port in the low
 /// byte and the test selector in the high byte.
 pub const PORT_TEST: u16 = 21;
+/// `USB_PORT_FEAT_BH_PORT_RESET`, a warm reset, and the changes of a
+/// SuperSpeed port.
+const BH_PORT_RESET: u16 = 28;
+const C_BH_PORT_RESET: u16 = 29;
+const C_PORT_LINK_STATE: u16 = 25;
+const C_PORT_CONFIG_ERROR: u16 = 26;
+
+/// `PORT_RESET_TRIES`, `HUB_SHORT_RESET_TIME`, `HUB_BH_RESET_TIME`,
+/// `HUB_LONG_RESET_TIME` and `HUB_RESET_TIMEOUT`.
+const RESET_TRIES: usize = 5;
+const SHORT_RESET_MS: u64 = 10;
+const BH_RESET_MS: u64 = 50;
+const LONG_RESET_MS: u64 = 200;
+const RESET_TIMEOUT_MS: u64 = 800;
+/// `DETECT_DISCONNECT_TRIES`, 20 ms apart: a hanging link may only be a device
+/// that is being unplugged.
+const DETECT_DISCONNECT_TRIES: usize = 5;
+const DETECT_DISCONNECT_MS: u64 = 20;
+
+/// How long a request to a port waits for the control endpoint.
+const PORT_REQUEST_MS: u64 = 2_000;
 
 /// Compliance test selector for [`PORT_TEST`] (USB 2.0
 /// §11.24.2.13 Table 11-24; Linux `include/linux/usb/ch11.h`
@@ -304,9 +341,14 @@ pub struct PortWalk {
     pub powered: u64,
     /// Ports reporting `C_PORT_OVER_CURRENT`.
     pub over_current: u64,
-    /// Ports reporting `C_PORT_CONNECTION`, and those that are enabled.
-    pub reconnected: u64,
+    /// Ports that are on (`PORT_ENABLE`).
     pub enabled: u64,
+    /// Connected ports that went off since the last walk. The device there
+    /// was replaced, or lost its power.
+    pub dropped: u64,
+    /// Ports reporting `C_PORT_CONNECTION`. A USB 3 port turns itself on, so
+    /// the device there may be another one, or need a new address.
+    pub reconnected: u64,
 }
 
 /// Port change bits (status word bits 16..) the walk acknowledges, with
@@ -320,9 +362,9 @@ const WALK_ACKED_CHANGES: [(u32, u16); 7] = [
     (1 << 17, C_PORT_ENABLE),
     (1 << 19, C_PORT_OVER_CURRENT),
     (1 << 20, C_PORT_RESET),
-    (1 << 21, 29), // C_BH_PORT_RESET
-    (1 << 22, 25), // C_PORT_LINK_STATE
-    (1 << 23, 26), // C_PORT_CONFIG_ERROR
+    (1 << 21, C_BH_PORT_RESET),
+    (1 << 22, C_PORT_LINK_STATE),
+    (1 << 23, C_PORT_CONFIG_ERROR),
 ];
 /// Hub features C_HUB_LOCAL_POWER / C_HUB_OVER_CURRENT (§11.24.2,
 /// Table 11-17) and the hub-recipient request type.
@@ -376,6 +418,10 @@ pub struct HubDescriptor {
     /// removable (USB 2.0 §11.23.2.1, USB 3.2 §10.15.2.1). Bit 0 is
     /// reserved.
     pub device_removable: u32,
+    /// What a SuperSpeed hub adds to the time that a wakeup from U1 or U2 takes
+    /// to the device and back (`usb_set_lpm_mel`), in nanoseconds:
+    /// bHubHdrDecLat, and twice wHubDelay.
+    pub wakeup_delay_ns: u32,
 }
 
 impl HubDescriptor {
@@ -404,12 +450,18 @@ impl HubDescriptor {
                 .enumerate()
                 .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (8 * i)))
         };
+        let wakeup_delay_ns = if descriptor_type == SS_HUB_DESC_TYPE {
+            u32::from(buf[7]) * 100 + u32::from(u16::from_le_bytes([buf[8], buf[9]])) * 2
+        } else {
+            0
+        };
         Some(Self {
             num_ports: buf[2],
             characteristics: u16::from_le_bytes([buf[3], buf[4]]),
             poweron_time_2ms: buf[5],
             controller_current: buf[6],
             device_removable,
+            wakeup_delay_ns,
         })
     }
 
@@ -889,71 +941,200 @@ impl UsbHub {
         Ok(u32::from_le_bytes(buf))
     }
 
-    /// Drive a per-port reset on a downstream port. Sets
-    /// PORT_RESET, polls PORT_STATUS until RESET clears + ENABLE
-    /// asserts, then clears the C_PORT_RESET change bit.
+    /// `hub_port_reset` for the device on `port`, then the time that it needs
+    /// before it is addressed.
     pub async fn port_reset(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
-        let _ = xhci_dev
-            .control_out(
-                self.slot_id,
-                RT_HOST_TO_DEV_CLASS_OTHER,
-                REQ_SET_FEATURE,
-                PORT_RESET,
-                port as u16,
-                &[],
-            )
+        self.port_reset_transport(xhci_dev, port, SHORT_RESET_MS, false)
             .await?;
-        // hub_port_wait_reset: sleep before the first status read so it
-        // cannot observe the pre-reset (still enabled) port, then poll
-        // within HUB_RESET_TIMEOUT (800 ms).
-        narf_time::sleep_ms(10).await;
-        let deadline = narf_time::Deadline::after_ms(800);
-        let mut got_reset = false;
-        loop {
-            match self.port_status(xhci_dev, port).await {
-                Ok(s) => {
-                    let lo = s as u16;
-                    if lo & PSTAT_RESET == 0 && lo & PSTAT_ENABLE != 0 {
-                        got_reset = true;
-                        break;
-                    }
+        // hub_port_reset: TRSTRCY (10 ms) plus Linux's extra 40 ms
+        // before the device is addressed; full-speed devices often
+        // ignore SET_ADDRESS inside the recovery window. A hub with
+        // USB_QUIRK_HUB_SLOW_RESET needs 100 ms more.
+        let mut recovery_ms = 10 + 40;
+        if crate::usb_quirks::of_live(xhci_dev, self.slot_id)
+            & crate::usb_quirks::flags::HUB_SLOW_RESET
+            != 0
+        {
+            recovery_ms += 100;
+        }
+        narf_time::sleep_ms(recovery_ms).await;
+        Ok(())
+    }
+
+    /// `hub_port_warm_reset_required`: whether `status` shows a SuperSpeed port
+    /// that hangs.
+    pub(crate) fn needs_warm_reset(&self, status: u32) -> bool {
+        self.is_super_speed()
+            && [LINK_INACTIVE, LINK_COMPLIANCE]
+                .map(u32::from)
+                .contains(&link_state(status))
+    }
+
+    /// `hub_port_reset`, up to the recovery time. A SuperSpeed port that hangs
+    /// gets a warm reset, also if the hot one left it so. `port_only` asks for
+    /// one, for a port whose device is gone.
+    async fn port_reset_transport(
+        &self,
+        transport: &impl HubTransport,
+        port: u8,
+        mut poll_ms: u64,
+        port_only: bool,
+    ) -> Result<(), HubError> {
+        let mut warm = port_only
+            || self
+                .port_status_transport(transport, port)
+                .await
+                .is_ok_and(|status| self.needs_warm_reset(status));
+        let mut result = Err(HubError::PortResetTimeout);
+        for tries_left in (0..RESET_TRIES).rev() {
+            let feature = if warm { BH_PORT_RESET } else { PORT_RESET };
+            self.port_feature(transport, REQ_SET_FEATURE, feature, port)
+                .await?;
+            result = match self.wait_port_reset(transport, port, poll_ms).await? {
+                PortReset::Enabled => Ok(()),
+                PortReset::Disconnected => Err(xhci::XhciError::BadPort.into()),
+                PortReset::Bounced => {
+                    // The next reset has to see a stable connection.
+                    let _ = self
+                        .port_feature(transport, REQ_CLEAR_FEATURE, C_PORT_CONNECTION, port)
+                        .await;
+                    poll_ms = LONG_RESET_MS;
+                    continue;
                 }
-                Err(e) => return Err(e),
+                PortReset::Disabled if tries_left > 0 => {
+                    poll_ms = LONG_RESET_MS;
+                    continue;
+                }
+                PortReset::Disabled => Err(HubError::PortResetTimeout),
+            };
+            let changes = [
+                C_PORT_RESET,
+                C_BH_PORT_RESET,
+                C_PORT_LINK_STATE,
+                C_PORT_CONNECTION,
+            ];
+            let changes = match (self.is_super_speed(), port_only) {
+                (false, _) => &changes[..1],
+                // The walk over the ports has to see a new device.
+                (true, true) => &changes[..3],
+                (true, false) => &changes[..],
+            };
+            for &change in changes {
+                let _ = self
+                    .port_feature(transport, REQ_CLEAR_FEATURE, change, port)
+                    .await;
             }
-            if deadline.expired() {
-                break;
+            // "If a USB 3.0 device migrates from reset to an error state,
+            // re-issue the warm reset."
+            let hangs = self.is_super_speed()
+                && self
+                    .port_status_transport(transport, port)
+                    .await
+                    .is_ok_and(|status| self.needs_warm_reset(status));
+            if !hangs {
+                return result;
             }
-            // HUB_SHORT_RESET_TIME between polls.
-            narf_time::sleep_ms(10).await;
+            result = Err(HubError::PortResetTimeout);
+            warm = true;
+            poll_ms = LONG_RESET_MS;
         }
-        if got_reset {
-            // Clear the change bit so the next reset returns a
-            // fresh edge.
-            let _ = xhci_dev
-                .control_out(
-                    self.slot_id,
-                    RT_HOST_TO_DEV_CLASS_OTHER,
-                    REQ_CLEAR_FEATURE,
-                    C_PORT_RESET,
-                    port as u16,
-                    &[],
-                )
-                .await;
-            // hub_port_reset: TRSTRCY (10 ms) plus Linux's extra 40 ms
-            // before the device is addressed; full-speed devices often
-            // ignore SET_ADDRESS inside the recovery window. A hub with
-            // USB_QUIRK_HUB_SLOW_RESET needs 100 ms more.
-            let mut recovery_ms = 10 + 40;
-            if crate::usb_quirks::of_live(xhci_dev, self.slot_id)
-                & crate::usb_quirks::flags::HUB_SLOW_RESET
-                != 0
-            {
-                recovery_ms += 100;
+        result
+    }
+
+    /// `hub_port_wait_reset`.
+    async fn wait_port_reset(
+        &self,
+        transport: &impl HubTransport,
+        port: u8,
+        mut poll_ms: u64,
+    ) -> Result<PortReset, HubError> {
+        let mut waited = 0;
+        loop {
+            // First, so that the status is not the one before the reset.
+            narf_time::sleep_ms(poll_ms).await;
+            waited += poll_ms;
+            let status = self.port_status_transport(transport, port).await?;
+            let has = |bit: u16| status & u32::from(bit) != 0;
+            // "some chips may require additional time to re-establish a
+            // connection after the reset is complete"
+            let settled = !has(PSTAT_RESET) && has(PSTAT_CONNECTION);
+            if !settled && waited < RESET_TIMEOUT_MS {
+                if waited > 2 * SHORT_RESET_MS {
+                    poll_ms = LONG_RESET_MS;
+                }
+                continue;
             }
-            narf_time::sleep_ms(recovery_ms).await;
-            return Ok(());
+            return Ok(if has(PSTAT_RESET) {
+                PortReset::Disabled
+            } else if self.needs_warm_reset(status) || !has(PSTAT_CONNECTION) {
+                PortReset::Disconnected
+            } else if !self.is_super_speed() && status & (1 << 16) != 0 {
+                PortReset::Bounced
+            } else if has(PSTAT_ENABLE) {
+                PortReset::Enabled
+            } else {
+                PortReset::Disabled
+            });
         }
-        Err(HubError::PortResetTimeout)
+    }
+
+    /// `set_port_feature` and `usb_clear_port_feature`.
+    async fn port_feature(
+        &self,
+        transport: &impl HubTransport,
+        code: u8,
+        feature: u16,
+        port: u8,
+    ) -> Result<(), HubError> {
+        let request = HubRequest {
+            kind: RT_HOST_TO_DEV_CLASS_OTHER,
+            code,
+            value: feature,
+            index: u16::from(port),
+        };
+        transport.write(self.slot_id, request).await?;
+        Ok(())
+    }
+
+    /// The part of `port_event` for a port that hangs: a warm reset, unless its
+    /// device turns out to be unplugged. Gives the status of the port then.
+    /// One that still has a device is left to a new enumeration, which resets
+    /// it.
+    async fn free_hanging_port(
+        &self,
+        transport: &impl HubTransport,
+        port: u8,
+        mut status: u32,
+    ) -> u32 {
+        for _ in 0..DETECT_DISCONNECT_TRIES {
+            narf_time::sleep_ms(DETECT_DISCONNECT_MS).await;
+            let Ok(now) = self.port_status_transport(transport, port).await else {
+                return status;
+            };
+            status = now;
+            if !self.needs_warm_reset(status) {
+                return status;
+            }
+        }
+        if status & u32::from(PSTAT_CONNECTION) != 0 {
+            return status;
+        }
+        let reset = self
+            .port_reset_transport(transport, port, BH_RESET_MS, true)
+            .await;
+        if reset == Err(HubError::PortResetTimeout) {
+            // hub_port_disable
+            let request = HubRequest {
+                kind: RT_HOST_TO_DEV_CLASS_OTHER,
+                code: REQ_SET_FEATURE,
+                value: PORT_LINK_STATE,
+                index: link_state_index(port, LINK_U3),
+            };
+            let _ = transport.write(self.slot_id, request).await;
+        }
+        self.port_status_transport(transport, port)
+            .await
+            .unwrap_or(status)
     }
 
     /// Suspend a downstream port — host issues
@@ -963,12 +1144,22 @@ impl UsbHub {
     /// goes into Suspend within 3 ms of seeing the J/K bus state.
     /// Re-issue [`port_resume`] to wake it.
     pub async fn port_suspend(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
+        if self.is_super_speed() {
+            return self.enter_u3(xhci_dev, port).await;
+        }
+        self.port_request(xhci_dev, REQ_SET_FEATURE, PORT_SUSPEND, u16::from(port))
+            .await
+    }
+
+    /// `hub_port_disable` for a USB 2 port: the device behind it is cut off
+    /// until the port is reset.
+    pub(crate) async fn port_disable(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
         let _ = xhci_dev
             .control_out(
                 self.slot_id,
                 RT_HOST_TO_DEV_CLASS_OTHER,
-                REQ_SET_FEATURE,
-                PORT_SUSPEND,
+                REQ_CLEAR_FEATURE,
+                PORT_ENABLE,
                 port as u16,
                 &[],
             )
@@ -976,34 +1167,111 @@ impl UsbHub {
         Ok(())
     }
 
-    /// Resume a previously suspended downstream port. Clears
-    /// `PORT_SUSPEND` so the hub un-gates D+/D-; the device sees
-    /// the resume signaling and exits Suspend after T_RSMRCY
-    /// (~10 ms). Then acks the change bit via
-    /// `CLEAR_FEATURE(C_PORT_SUSPEND)` so the next suspend cycle
-    /// observes a fresh edge.
+    /// `usb_port_resume`: wake the device on `port`, and give it the time that
+    /// it needs before the next request. The change bit of a USB 2 port is
+    /// cleared, so that the next one is a wakeup of the device.
     pub async fn port_resume(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
-        let _ = xhci_dev
-            .control_out(
-                self.slot_id,
-                RT_HOST_TO_DEV_CLASS_OTHER,
-                REQ_CLEAR_FEATURE,
-                PORT_SUSPEND,
-                port as u16,
-                &[],
-            )
-            .await?;
-        let _ = xhci_dev
-            .control_out(
-                self.slot_id,
-                RT_HOST_TO_DEV_CLASS_OTHER,
-                REQ_CLEAR_FEATURE,
-                C_PORT_SUSPEND,
-                port as u16,
-                &[],
-            )
-            .await;
+        let super_speed = self.is_super_speed();
+        let index = u16::from(port);
+        let signals = if super_speed {
+            self.leave_u3(xhci_dev, port).await?
+        } else {
+            self.port_request(xhci_dev, REQ_CLEAR_FEATURE, PORT_SUSPEND, index)
+                .await?;
+            true
+        };
+        if signals {
+            // USB_RESUME_TIMEOUT.
+            narf_time::sleep_ms(40).await;
+        }
+        if !super_speed {
+            // The walk over the ports does it if this fails.
+            let _ = self
+                .port_request(xhci_dev, REQ_CLEAR_FEATURE, C_PORT_SUSPEND, index)
+                .await;
+        }
+        // TRSMRCY.
+        narf_time::sleep_ms(10).await;
         Ok(())
+    }
+
+    /// `check_ports_changed`.
+    pub(crate) async fn has_port_change(&self, xhci_dev: &Xhci) -> bool {
+        for port in 1..=self.descriptor.num_ports {
+            let status = self.port_status(xhci_dev, port).await;
+            if status.is_ok_and(|status| status >> 16 != 0) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn is_super_speed(&self) -> bool {
+        matches!(self.speed, PortSpeed::Super | PortSpeed::SuperPlus)
+    }
+
+    async fn set_port_feature(
+        &self,
+        xhci_dev: &Xhci,
+        feature: u16,
+        index: u16,
+    ) -> Result<(), HubError> {
+        self.port_request(xhci_dev, REQ_SET_FEATURE, feature, index)
+            .await
+    }
+
+    /// Set or clear a feature of a port. Another task may use the control
+    /// endpoint of the hub, so this waits for it for a while.
+    async fn port_request(
+        &self,
+        xhci_dev: &Xhci,
+        code: u8,
+        feature: u16,
+        index: u16,
+    ) -> Result<(), HubError> {
+        let patience = narf_time::Deadline::after_ms(PORT_REQUEST_MS);
+        let kind = RT_HOST_TO_DEV_CLASS_OTHER;
+        loop {
+            let result = xhci_dev
+                .control_out(self.slot_id, kind, code, feature, index, &[])
+                .await;
+            let Err(error) = result else {
+                return Ok(());
+            };
+            if !xhci_dev.try_again(error, &patience).await {
+                return Err(error.into());
+            }
+        }
+    }
+
+    /// `usb_port_suspend` on a SuperSpeed hub: the link of `port` goes to U3.
+    pub(crate) async fn enter_u3(&self, xhci_dev: &Xhci, port: u8) -> Result<(), HubError> {
+        self.set_port_feature(xhci_dev, PORT_LINK_STATE, link_state_index(port, LINK_U3))
+            .await
+    }
+
+    /// `usb_port_resume` on a SuperSpeed hub. Whether the link had to be
+    /// brought back to U0: the device may have done that. The change bit of the
+    /// link state is left to the walk over the ports.
+    pub(crate) async fn leave_u3(&self, xhci_dev: &Xhci, port: u8) -> Result<bool, HubError> {
+        if !link_in_u3(self.port_status(xhci_dev, port).await?) {
+            return Ok(false);
+        }
+        self.set_port_feature(xhci_dev, PORT_LINK_STATE, link_state_index(port, LINK_U0))
+            .await?;
+        Ok(true)
+    }
+
+    /// `hub_suspend` of a SuperSpeed hub that may wake the system: it does so
+    /// for a connect, a disconnect and an over-current on every port.
+    pub(crate) async fn wake_from_ports(&self, xhci_dev: &Xhci) {
+        for port in 1..=self.descriptor.num_ports {
+            let index = u16::from(port) | WAKE_ON_EVERYTHING;
+            // One that refuses does not prevent the suspend.
+            let _ = self
+                .set_port_feature(xhci_dev, PORT_REMOTE_WAKE_MASK, index)
+                .await;
+        }
     }
 
     /// Put a downstream port into a compliance test mode
@@ -1090,10 +1358,13 @@ impl UsbHub {
             1 << 8
         };
         for p in 1..=self.descriptor.num_ports {
-            let Ok(s) = self.port_status_transport(transport, p).await else {
+            let Ok(mut s) = self.port_status_transport(transport, p).await else {
                 continue;
             };
             let bit = 1u64 << (p & 63);
+            if self.needs_warm_reset(s) {
+                s = self.free_hanging_port(transport, p, s).await;
+            }
             walk.read |= bit;
             if s & power_bit != 0 {
                 walk.powered |= bit;
@@ -1132,6 +1403,12 @@ impl UsbHub {
             }
             if (s as u16) & PSTAT_CONNECTION != 0 {
                 walk.connected.push(p);
+                // hub_port_connect_change, port_event. A device whose link
+                // hangs needs a reset, as if it were a new one.
+                if (s as u16) & PSTAT_ENABLE == 0 && s & (3 << 16) != 0 || self.needs_warm_reset(s)
+                {
+                    walk.dropped |= bit;
+                }
             }
         }
         walk
@@ -1184,6 +1461,34 @@ impl UsbHub {
             Ok((PortSpeed::Full, (1, 1)))
         }
     }
+}
+
+/// The index of SET_FEATURE(PORT_LINK_STATE) (`hub_set_port_link_state`).
+const fn link_state_index(port: u8, state: u16) -> u16 {
+    port as u16 | state << 8
+}
+
+/// `USB_PORT_STAT_LINK_STATE` of the port status of a SuperSpeed hub.
+const fn link_state(status: u32) -> u32 {
+    status >> PSTAT_LINK_SHIFT & PSTAT_LINK_MASK
+}
+
+/// `port_is_suspended` for a port of a SuperSpeed hub.
+pub(crate) const fn link_in_u3(status: u32) -> bool {
+    link_state(status) == LINK_U3 as u32
+}
+
+/// What `hub_port_wait_reset` found.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PortReset {
+    /// The device can be addressed.
+    Enabled,
+    /// -ENOTCONN: no device is there, or its link hangs.
+    Disconnected,
+    /// -EAGAIN: the connection changed meanwhile.
+    Bounced,
+    /// -EBUSY: the port did not switch on.
+    Disabled,
 }
 
 /// Hub transaction-translator recovery for split-transaction errors (census

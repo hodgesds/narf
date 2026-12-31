@@ -385,30 +385,12 @@ impl<R: DmaRegs> SdwDma<R> {
             }
         }
     }
-}
 
-impl<R: DmaRegs> PayloadEngine for SdwDma<R> {
-    fn configure(&mut self, params: HwParams) -> Result<(), SoundError> {
-        if self.ring.as_ref().is_some_and(|ring| ring.running) {
-            return Err(SoundError::BadState);
-        }
-        let ring = Ring::new_for(&self.regs.dma(), params, u64::MAX)?;
-        self.ring = Some(ring);
-        self.baseline = 0;
-        Ok(())
-    }
-
-    fn prepare(&mut self) -> Result<(), SoundError> {
-        // Stop first (idempotent when already stopped); a failed stop
-        // retains the old stream and fails the prepare (acp63).
-        self.stop()?;
-        // Hoisted above the ring borrow: `stream_regs()` takes `&self`,
-        // which would overlap the live `&mut` ring borrow below (E0502).
-        // The register block depends only on the stream id, so reading
-        // it here changes no behaviour.
+    /// Program the stopped stream's channel: its ring behind the ATU, the
+    /// FIFO and the watermark.
+    fn program(&mut self) -> Result<(), SoundError> {
         let regs = self.stream_regs();
-        let ring = self.ring.as_mut().ok_or(SoundError::BadState)?;
-        ring.reset();
+        let ring = self.ring.as_ref().ok_or(SoundError::BadState)?;
         // ATU group 2 (SDW), Linux `acp63_config_dma`: base and
         // page size, then this stream's PTE slice in scratch SRAM
         // (PTE pairs per 4 KiB page: low word = address low, high
@@ -448,6 +430,26 @@ impl<R: DmaRegs> PayloadEngine for SdwDma<R> {
         self.regs
             .write(regs.watermark, ring.params.period_bytes() as u32);
         Ok(())
+    }
+}
+
+impl<R: DmaRegs> PayloadEngine for SdwDma<R> {
+    fn configure(&mut self, params: HwParams) -> Result<(), SoundError> {
+        if self.ring.as_ref().is_some_and(|ring| ring.running) {
+            return Err(SoundError::BadState);
+        }
+        let ring = Ring::new_for(&self.regs.dma(), params, u64::MAX)?;
+        self.ring = Some(ring);
+        self.baseline = 0;
+        Ok(())
+    }
+
+    fn prepare(&mut self) -> Result<(), SoundError> {
+        // Stop first (idempotent when already stopped); a failed stop
+        // retains the old stream and fails the prepare (acp63).
+        self.stop()?;
+        self.ring.as_mut().ok_or(SoundError::BadState)?.reset();
+        self.program()
     }
 
     fn start(&mut self) -> Result<(), SoundError> {
@@ -510,6 +512,13 @@ impl<R: DmaRegs> PayloadEngine for SdwDma<R> {
         }
         ring.prepared = true;
         Ok(())
+    }
+
+    fn restore(&mut self) -> Result<(), SoundError> {
+        if self.ring.as_ref().is_some_and(|ring| ring.running) {
+            return Err(SoundError::BadState);
+        }
+        self.program()
     }
 
     fn pointer(&mut self) -> u64 {
@@ -664,6 +673,22 @@ impl FakeRegs {
         let mut inner = self.inner.lock();
         inner.regs.insert(regs.pos_high, (bytes >> 32) as u32);
         inner.regs.insert(regs.pos_low, bytes as u32);
+    }
+
+    /// What is programmed, without the enables, statuses and counters.
+    pub(crate) fn layout(&self) -> BTreeMap<u64, u32> {
+        let mut layout = self.inner.lock().regs.clone();
+        for regs in SDW0_STREAM_REGS {
+            for at in [regs.enable, regs.enable + 4, regs.pos_high, regs.pos_low] {
+                layout.remove(&at);
+            }
+        }
+        layout
+    }
+
+    /// The function was in D3: every register is lost.
+    pub(crate) fn clear(&self) {
+        self.inner.lock().regs.clear();
     }
 
     /// Arm (or clear) the stop-failure mode: with it armed, a

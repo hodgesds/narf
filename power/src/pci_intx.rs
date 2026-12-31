@@ -9,8 +9,11 @@
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_interrupts::dispatch::{self, IrqAction};
+use narf_interrupts::dispatch::{self, IrqAction, SyncHandler};
 use narf_interrupts::shared_intx::{SharedLine, Trigger};
+use narf_lib::id::DomainId;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// A handler on a function's INTx line; dropping it is `free_irq`.
 #[derive(Debug)]
@@ -81,6 +84,34 @@ impl Drop for Intx {
             }
         }
     }
+}
+
+/// The lines of the PCIe ports, which keep their services for good.
+static PORTS: IrqSafeSpinLock<TcbVec<Intx>> = IrqSafeSpinLock::new(TcbVec::new());
+
+/// Let the PCIe ports use INTx where they cannot send messages. Before they are
+/// probed.
+pub fn serve_ports() {
+    narf_bus::pcie_port::set_intx_request(request_port);
+}
+
+fn request_port(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    cookie: u64,
+    handler: SyncHandler,
+) -> Option<u8> {
+    let action = IrqAction {
+        name: "pcieport",
+        cookie,
+        handler,
+        // The port services are the bus core's own state.
+        domain: DomainId::FRAME,
+    };
+    let intx = Intx::request(cap, device, action)?;
+    let vector = intx.vector();
+    PORTS.lock().push(intx);
+    Some(vector)
 }
 
 /// The line `pin` is wired to, or the vector of a line that another driver

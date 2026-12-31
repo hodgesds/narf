@@ -112,6 +112,17 @@ pub trait AcpiFirmware: Send + Sync {
     fn evaluate(&self, path: &str) -> Result<Option<Value>, ()>;
     /// Run method `path` with `args`: `Ok(false)` for `AE_NOT_FOUND`.
     fn execute(&self, path: &str, args: &[Value]) -> Result<bool, ()>;
+    /// `acpi_evaluate_dsm(device, guid, revision, function, NULL)`; `None`
+    /// without the method, or when it fails.
+    fn evaluate_dsm(
+        &self,
+        _device: &str,
+        _guid: [u8; 16],
+        _revision: u64,
+        _function: u64,
+    ) -> Option<Value> {
+        None
+    }
     /// `PowerResource(…, SystemLevel, ResourceOrder)` of `path`; `None`
     /// when `path` is not a power resource.
     fn power_resource(&self, path: &str) -> Option<(u8, u16)>;
@@ -163,11 +174,22 @@ impl AcpiFirmware for Firmware {
             .map(|_| true)
             .map_err(|_| ())
     }
+    fn evaluate_dsm(
+        &self,
+        device: &str,
+        guid: [u8; 16],
+        revision: u64,
+        function: u64,
+    ) -> Option<Value> {
+        narf_aml::find_node(&alloc::format!("{device}._DSM"))?;
+        let none = Value::Package(narf_aml::shared_vec());
+        narf_aml::eval::evaluate_dsm(device, guid, revision, function, none).ok()
+    }
     fn power_resource(&self, path: &str) -> Option<(u8, u16)> {
         narf_aml::power_resource_info(path)
     }
     fn setup_gpe_for_wake(&self, gpe: u32) -> bool {
-        narf_acpi::gpe_wake::supported(gpe)
+        narf_acpi::gpe_wake::acpi_mark_gpe_for_wake(gpe).is_ok()
     }
     fn enable_gpe(&self, gpe: u32) -> bool {
         narf_acpi::gpe_wake::acpi_enable_gpe(gpe).is_ok()
@@ -356,6 +378,28 @@ static TARGET_SLEEP_STATE: AtomicU8 = AtomicU8::new(ACPI_STATE_S0);
 /// `acpi_target_system_state()`.
 pub fn acpi_target_system_state() -> u8 {
     TARGET_SLEEP_STATE.load(Ordering::Acquire)
+}
+
+/// `acpi_dev_suspend(dev, false)` for the platform device whose companion is
+/// `path`: put it into the deepest state that the sleep allows. 0, or a
+/// negative errno; 0 for a device whose power ACPI does not control.
+pub fn acpi_dev_suspend(path: &str) -> i32 {
+    let pm = AcpiPm::firmware();
+    let Some(device) = pm.device(path).filter(|d| d.power_manageable()) else {
+        return 0;
+    };
+    match pm.acpi_dev_pm_get_state(&device, false, acpi_target_system_state()) {
+        Ok((_, deepest)) => pm.acpi_device_set_power(&device, deepest),
+        Err(error) => error,
+    }
+}
+
+/// `acpi_dev_resume`: the counterpart of [`acpi_dev_suspend`].
+pub fn acpi_dev_resume(path: &str) -> i32 {
+    let pm = AcpiPm::firmware();
+    pm.device(path)
+        .filter(|d| d.power_manageable())
+        .map_or(0, |device| pm.acpi_device_set_power(&device, ACPI_STATE_D0))
 }
 
 /// `acpi_pm_start(acpi_state)` / `acpi_hibernation_begin`: the platform
@@ -1164,6 +1208,16 @@ impl AcpiPm {
         result
     }
 
+    /// `acpi_device_fix_up_power`: a device without `_PSC` and power resources counts
+    /// as being in D0. Run its `_PS0`, for a firmware that left it off.
+    pub fn acpi_device_fix_up_power(&self, dev: &AcpiDevice) -> i32 {
+        let s = dev.state.lock().clone();
+        if s.power_resources || s.explicit_get || s.state != ACPI_STATE_D0 {
+            return 0;
+        }
+        self.acpi_dev_pm_explicit_set(dev, ACPI_STATE_D0)
+    }
+
     /// `acpi_device_init_power`.
     fn acpi_device_init_power(&self, dev: &AcpiDevice) -> i32 {
         let mut state = match self.acpi_device_get_power(dev) {
@@ -1243,6 +1297,16 @@ impl AcpiPm {
         }
         dev.state.lock().state = state;
         0
+    }
+
+    /// `acpi_dev_power_state_for_wake(adev)`: the deepest state from which the
+    /// device can wake the running system (`_S0W`). `None` without an answer
+    /// (`ACPI_STATE_UNKNOWN`).
+    pub fn acpi_dev_power_state_for_wake(&self, dev: &AcpiDevice) -> Option<u8> {
+        match self.fw.evaluate(&dev.method("_S0W")) {
+            Ok(Some(Value::Integer(state))) => u8::try_from(state).ok(),
+            _ => None,
+        }
     }
 
     /// `acpi_dev_pm_get_state(dev, adev, target_state, &d_min, &d_max)`:

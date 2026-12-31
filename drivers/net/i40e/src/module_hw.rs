@@ -11,11 +11,12 @@
 //! packer), `i40e/irq.rs` (the interrupt register map and the
 //! `QINT_*CTL` / `PFINT_LNKLST*` encoders) and `i40e/vsi.rs` (switch
 //! configuration and VSI context decode, `update_vsi_parameters`,
-//! `add_macvlan`, `set_link_restart_an`). This file compiles those three
-//! files into the `module` build and gives `vsi.rs` the parent items it
-//! uses: a [`Hardware`] with the same `vsi` / `vsi_seid` fields and the same
-//! `aq_send` signature as the built-in one, [`AqOpcode`], [`I40eError`] and
-//! [`MAX_QUEUE_PAIRS`]. The built-in-only half of `hmc.rs` (the
+//! `add_macvlan`, `set_link_restart_an`), nor do `i40e/nvm.rs` (NVM reads,
+//! which ports may wake the system) and `i40e/wol.rs` (Wake-on-LAN). This file
+//! compiles those five files into the `module` build and gives them the parent
+//! items they use: a [`Hardware`] with the same fields and the same `aq_send`
+//! and `aq_exchange` signatures as the built-in one, [`AqOpcode`],
+//! [`I40eError`] and [`MAX_QUEUE_PAIRS`]. The built-in-only half of `hmc.rs` (the
 //! `narf_io`-backed `LanHmc`) is `cfg`'d out of the module build; nothing
 //! else in the shared files changes.
 //!
@@ -33,8 +34,12 @@
 pub mod hmc;
 #[path = "i40e/irq.rs"]
 pub mod irq;
+#[path = "i40e/nvm.rs"]
+mod nvm;
 #[path = "i40e/vsi.rs"]
 pub mod vsi;
+#[path = "i40e/wol.rs"]
+pub mod wol;
 
 use crate::platform::{alloc_dma, scheduler, time::Deadline, BusDevice, DmaBuffer, MmioRegion};
 use alloc::{sync::Arc, vec::Vec};
@@ -193,7 +198,10 @@ pub enum AqOpcode {
     GetVersion = 0x0001,
     DriverVersion = 0x0002,
     QueueShutdown = 0x0003,
+    RequestResource = 0x0008,
+    ReleaseResource = 0x0009,
     MacAddressRead = 0x0107,
+    MacAddressWrite = 0x0108,
     ClearPxeMode = 0x0110,
     GetSwitchConfig = 0x0200,
     UpdateVsiParameters = 0x0211,
@@ -201,6 +209,8 @@ pub enum AqOpcode {
     AddMacvlan = 0x0250,
     SetLinkRestartAn = 0x0605,
     GetLinkStatus = 0x0607,
+    NvmRead = 0x0701,
+    DebugReadReg = 0xFF03,
 }
 
 /// `LIBIE_AQ_RC_ESRCH`: the firmware does not know the opcode.
@@ -239,6 +249,11 @@ pub enum I40eError {
 }
 
 impl I40eError {
+    /// The error of a command that firmware completed with `retval`.
+    pub const fn from_retval(retval: u16) -> Self {
+        Self::AdminQueue(retval)
+    }
+
     /// The errno a probe reports for this error.
     pub const fn errno(self) -> i32 {
         match self {
@@ -453,7 +468,7 @@ pub fn pf_reset(mmio: &MmioRegion, revision: u8) -> Result<(), I40eError> {
 /// the slot cursors are plain cells: one transaction at a time.
 #[derive(Debug)]
 pub struct Hardware {
-    mmio: Arc<MmioRegion>,
+    csr: Arc<MmioRegion>,
     atq: DmaBuffer,
     /// One data buffer serves every ATQ slot: commands never overlap.
     atq_buf: DmaBuffer,
@@ -465,6 +480,13 @@ pub struct Hardware {
     /// firmware, so no further command is posted until the AQ is
     /// reprogrammed (after a reset).
     stalled: Cell<bool>,
+    /// PCI device id and PF number (`nvm.rs`).
+    pub device_id: u16,
+    pub pf_id: u8,
+    /// What `init_aq` learned.
+    pub fw: FirmwareVersion,
+    /// The port MAC, once it is read (`wol.rs`).
+    pub mac: [u8; 6],
     /// Main VSI switch element id (`vsi.rs`).
     pub vsi_seid: u16,
     /// Main VSI context (`vsi.rs`).
@@ -474,7 +496,7 @@ pub struct Hardware {
 impl Hardware {
     /// Allocate both rings and their buffers. Nothing is published to the
     /// device until [`Self::init_aq`].
-    pub fn alloc(device: &BusDevice, mmio: Arc<MmioRegion>) -> Result<Self, I40eError> {
+    pub fn alloc(device: &BusDevice, csr: Arc<MmioRegion>, pf_id: u8) -> Result<Self, I40eError> {
         let page = |len| alloc_dma(device, len).map_err(|()| I40eError::NoMemory);
         // Rings are page aligned, which meets `I40E_ADMINQ_DESC_ALIGNMENT`.
         let atq = page(4096)?;
@@ -488,7 +510,11 @@ impl Hardware {
             arq_bufs.push(page(AQ_BUF_BYTES)?);
         }
         Ok(Self {
-            mmio,
+            csr,
+            device_id: device.device,
+            pf_id,
+            fw: FirmwareVersion::default(),
+            mac: [0; 6],
             atq,
             atq_buf,
             arq,
@@ -539,7 +565,7 @@ impl Hardware {
         self.arq_ntc.set(0);
         self.stalled.set(false);
         dma_barrier();
-        let mmio = &*self.mmio;
+        let mmio = &*self.csr;
         let atq = self.atq.dma_addr().raw();
         wr(mmio, REG_PF_ATQH, 0);
         wr(mmio, REG_PF_ATQT, 0);
@@ -566,7 +592,7 @@ impl Hardware {
     /// `i40e_init_adminq` after a PF reset: program both rings, then ask
     /// for the firmware version, retrying ten times 100 ms apart while
     /// the firmware is not yet answering, and refuse a newer major API.
-    pub fn init_aq(&self) -> Result<FirmwareVersion, I40eError> {
+    pub fn init_aq(&mut self) -> Result<FirmwareVersion, I40eError> {
         self.program_rings()?;
         let mut attempt = 0;
         let fw = loop {
@@ -585,6 +611,7 @@ impl Hardware {
         if fw.api_major > FW_API_VERSION_MAJOR {
             return Err(I40eError::FirmwareApiTooNew);
         }
+        self.fw = fw;
         Ok(fw)
     }
 
@@ -600,7 +627,22 @@ impl Hardware {
         buf_in: Option<&[u8]>,
         buf_len: u16,
     ) -> Result<(Vec<u8>, AqDesc), I40eError> {
-        if self.mmio.failed() {
+        let (out, wb) = self.aq_exchange(opcode, params, buf_in, buf_len)?;
+        if wb.retval != 0 {
+            return Err(I40eError::from_retval(wb.retval));
+        }
+        Ok((out, wb))
+    }
+
+    /// [`Self::aq_send`] that leaves the firmware's `retval` to the caller.
+    fn aq_exchange(
+        &self,
+        opcode: AqOpcode,
+        params: [u8; 16],
+        buf_in: Option<&[u8]>,
+        buf_len: u16,
+    ) -> Result<(Vec<u8>, AqDesc), I40eError> {
+        if self.csr.failed() {
             return Err(I40eError::Mmio);
         }
         if self.stalled.get() {
@@ -639,8 +681,8 @@ impl Hardware {
         Self::write_desc(&self.atq, usize::from(slot), desc);
         self.atq_next.set(next);
         dma_barrier();
-        wr(&self.mmio, REG_PF_ATQT, u32::from(next));
-        let done = wait_ms(&self.mmio, AQ_CMD_TIMEOUT_MS, || {
+        wr(&self.csr, REG_PF_ATQT, u32::from(next));
+        let done = wait_ms(&self.csr, AQ_CMD_TIMEOUT_MS, || {
             Self::read_desc(&self.atq, usize::from(slot)).flags & AQ_FLAG_DD != 0
         });
         if !done {
@@ -649,9 +691,6 @@ impl Hardware {
         }
         dma_barrier();
         let wb = Self::read_desc(&self.atq, usize::from(slot));
-        if wb.retval != 0 {
-            return Err(I40eError::AdminQueue(wb.retval));
-        }
         let len = usize::from(buf_len.min(wb.datalen));
         let mut out = Vec::new();
         out.try_reserve_exact(len)
@@ -670,7 +709,7 @@ impl Hardware {
     /// event descriptor. Clears the ARQ error latches as Linux
     /// `i40e_clean_adminq_subtask` does.
     pub fn clean_arq(&self) -> Option<AqDesc> {
-        let mmio = &*self.mmio;
+        let mmio = &*self.csr;
         let len = rd(mmio, REG_PF_ARQLEN);
         if len & AQLEN_ERRORS != 0 && !mmio.failed() {
             wr(mmio, REG_PF_ARQLEN, len & !AQLEN_ERRORS);
@@ -695,8 +734,8 @@ impl Hardware {
 
     /// `true` while firmware has posted an event not yet cleaned.
     pub fn arq_pending(&self) -> bool {
-        let head = rd(&self.mmio, REG_PF_ARQH) & ARQH_MASK;
-        !self.mmio.failed() && head != u32::from(self.arq_ntc.get())
+        let head = rd(&self.csr, REG_PF_ARQH) & ARQH_MASK;
+        !self.csr.failed() && head != u32::from(self.arq_ntc.get())
     }
 
     /// `get_version` (0x0001), direct. i40e's `struct i40e_aqc_get_version`
@@ -784,7 +823,7 @@ impl Hardware {
         let mut params = [0u8; 16];
         params[0] = 1;
         let _ = self.aq_send(AqOpcode::QueueShutdown, params, None, 0);
-        let mmio = &*self.mmio;
+        let mmio = &*self.csr;
         for reg in [
             REG_PF_ATQH,
             REG_PF_ATQT,

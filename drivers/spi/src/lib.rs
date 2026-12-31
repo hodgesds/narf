@@ -145,6 +145,9 @@ pub enum SpiError {
     /// Transfer buffer length exceeded the FIFO depth after chunking
     /// — caller must reduce transfer size or enable DMA mode.
     BufferTooLarge,
+    /// The system sleeps, and the controller with it. Linux returns
+    /// `-ESHUTDOWN`.
+    Suspended,
     /// Generic hardware-reported error. The inner `u32` carries a
     /// controller-specific status register value for diagnostics.
     HwError(u32),

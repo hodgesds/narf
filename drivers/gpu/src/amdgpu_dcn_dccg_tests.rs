@@ -449,3 +449,21 @@ kernel_test_in!(
     "drivers/gpu/dcn-dccg",
     dccg_dp_dto_clocks_the_otg_from_dprefclk
 );
+
+/// A panel gets back the very ratio firmware chose, whatever its units.
+fn dccg_restores_a_dp_dto_as_it_was() -> TestResult {
+    let mut dccg = dccg();
+    if dccg.write_dp_dto(1, 0x1234_5678, 0x2345_6789).is_err()
+        || (dccg.io.values[0x85], dccg.io.values[0x86]) != (0x1234_5678, 0x2345_6789)
+        || dccg.io.values[0x84] & 0x1010 != 0x1010
+    {
+        return TestResult::Fail("the ratio or its enable");
+    }
+    for (otg, phase, modulo) in [(4, 1, 2), (1, 0, 2), (1, 3, 2)] {
+        if dccg.write_dp_dto(otg, phase, modulo) != Err(Error::Invalid) {
+            return TestResult::Fail("an impossible ratio");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/dcn-dccg", dccg_restores_a_dp_dto_as_it_was);

@@ -2583,3 +2583,156 @@ fn smoke_mlx5_datapath_setup_params() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/mlx5", smoke_mlx5_datapath_setup_params);
+
+// ── System sleep ───────────────────────────────────────────────────
+
+/// The init segment and the command entry of a firmware that answers every
+/// command with success and a new object number.
+static FIRMWARE: narf_lib::sync::IrqSafeSpinLock<Option<(usize, usize)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+/// `(opcode, input modifier)`.
+static COMMANDS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u16, u32)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+fn firmware() {
+    use super::cmd::{
+        CQE_OFF_INPUT_MOD, CQE_OFF_OPCODE, CQE_OFF_OUTPUT_MOD, CQE_OFF_STATUS, CQE_OFF_STATUS_OWN,
+    };
+    let Some((segment, entry)) = *FIRMWARE.lock() else {
+        return;
+    };
+    let doorbell = (segment + super::ISEG_CMD_DBELL) as *mut u32;
+    let entry = entry as *mut u8;
+    // SAFETY: the test owns the segment and the entry until it clears
+    // `FIRMWARE`.
+    unsafe {
+        if doorbell.read_volatile() == 0 {
+            return;
+        }
+        doorbell.write_volatile(0);
+        let byte = |at: usize| entry.add(at).read_volatile();
+        let opcode = u16::from_be_bytes([byte(CQE_OFF_OPCODE), byte(CQE_OFF_OPCODE + 1)]);
+        let modifier = u32::from_be_bytes([
+            byte(CQE_OFF_INPUT_MOD),
+            byte(CQE_OFF_INPUT_MOD + 1),
+            byte(CQE_OFF_INPUT_MOD + 2),
+            byte(CQE_OFF_INPUT_MOD + 3),
+        ]);
+        let number = {
+            let mut commands = COMMANDS.lock();
+            commands.push((opcode, modifier));
+            commands.len() as u8
+        };
+        for at in CQE_OFF_STATUS..CQE_OFF_STATUS + 8 {
+            entry.add(at).write_volatile(0);
+        }
+        entry.add(CQE_OFF_OUTPUT_MOD + 3).write_volatile(number);
+        entry.add(CQE_OFF_STATUS_OWN).write_volatile(0);
+    }
+}
+
+/// A sleep destroys every object that the bring-up created, users first, and
+/// a resume creates them again. A sleeping device takes no frame.
+fn smoke_mlx5_sleep_gives_the_objects_back() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use narf_bus::{BarKind, BusAddr, BusDevice, BusKind, DeviceId, MmioRegion, PcieAddr};
+    use narf_memory::PhysAddr;
+
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    let pci = PcieAddr::new(0, 0, 0, 0);
+    let device = BusDevice {
+        addr: BusAddr::Pcie(pci),
+        id: DeviceId {
+            vendor: MLX5_VENDOR,
+            device: MLX5_DEV_CX5,
+            class: 0x02_0000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: BusKind::Pcie {
+            addr: pci,
+            cfg_phys: PhysAddr::new(0),
+        },
+    };
+    let Ok(dma) = narf_bus::dma::configure_masked(&device, u64::MAX) else {
+        return TestResult::Fail("no DMA for the test device");
+    };
+    let Ok(cmdq) = dma.alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0) else {
+        return TestResult::Fail("no command queue");
+    };
+    let mut segment = alloc::vec![0u32; INIT_SEGMENT_LEN / 4];
+    let bar = segment.as_mut_ptr() as usize;
+    let mmio = MmioRegion {
+        phys: PhysAddr::new(0),
+        virt: bar as u64,
+        len: INIT_SEGMENT_LEN as u64,
+        kind: BarKind::Mmio32 {
+            prefetchable: false,
+        },
+    };
+    let entry = cmdq.cpu_mut_ptr_at::<u8>(0) as usize;
+    let decoded = decode_init_segment(&[0; INIT_SEGMENT_LEN]);
+    let (hca, _tx) = super::Mlx5Hca::assemble(dma, mmio, decoded, cmdq, device.addr);
+    COMMANDS.lock().clear();
+    *FIRMWARE.lock() = Some((bar, entry));
+    if !REGISTERED.swap(true, Ordering::AcqRel) {
+        narf_scheduler::sleep_pumps::register(firmware);
+    }
+    let result = (|| {
+        if hca.setup_datapath().is_err() {
+            return TestResult::Fail("the model did not bring the datapath up");
+        }
+        let created = core::mem::take(&mut *COMMANDS.lock());
+        if hca.suspend().is_err() || hca.datapath_ready() {
+            return TestResult::Fail("the device did not suspend");
+        }
+        let destroyed = core::mem::take(&mut *COMMANDS.lock());
+        // The model numbers objects by the command that made them: UAR 1,
+        // PD 2, EQ 3, CQ 4, QP 5, then three transitions, TIS 9, TIR 10 and
+        // the two memory keys.
+        let want = [
+            (0x902, 10),
+            (0x914, 9),
+            (0x501, 5),
+            (0x401, 4),
+            (0x302, 3),
+            (0x202, 11),
+            (0x202, 12),
+            (0x801, 2),
+            (0x803, 1),
+        ];
+        if created.len() != 12 || destroyed != want {
+            return TestResult::Fail("the objects were not given back in order");
+        }
+        if hca.transmit(&[0; 60]).is_ok() || hca.drain_datapath(1) != 0 {
+            return TestResult::Fail("a sleeping device was used");
+        }
+        if !COMMANDS.lock().is_empty() {
+            return TestResult::Fail("a sleeping device got a command");
+        }
+        let address = super::ISEG_CMDQ_ADDR_LO_SZ as u64;
+        // SAFETY: the register lies in the segment, which outlives the region.
+        unsafe { mmio.write32(address, 0) };
+        if hca.resume().is_err() || !hca.datapath_ready() {
+            return TestResult::Fail("the device did not resume");
+        }
+        // SAFETY: as above.
+        if unsafe { mmio.read32(address) } == 0 {
+            return TestResult::Fail("the command queue was not handed over again");
+        }
+        if COMMANDS
+            .lock()
+            .iter()
+            .map(|c| c.0)
+            .ne(created.iter().map(|c| c.0))
+        {
+            return TestResult::Fail("resume did not build the same datapath");
+        }
+        TestResult::Pass
+    })();
+    let _ = hca.suspend();
+    *FIRMWARE.lock() = None;
+    drop(segment);
+    result
+}
+kernel_test_in!("drivers/net/mlx5", smoke_mlx5_sleep_gives_the_objects_back);

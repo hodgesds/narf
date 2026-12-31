@@ -164,6 +164,12 @@ pub struct ConsumerDevice {
 static CONSUMER_DEVICES: crate::xhci::PerController<Vec<ConsumerDevice>> =
     crate::per_controller_vec!();
 
+/// Whether a consumer-control interface is bound on `slot_id`.
+pub(super) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    let bound = CONSUMER_DEVICES.of(controller).lock();
+    bound.iter().any(|b| b.slot_id == slot_id)
+}
+
 // ── Usage-page detection in Report Descriptor ─────────────────────
 
 /// Walk a raw HID Report Descriptor blob and return `true` if it

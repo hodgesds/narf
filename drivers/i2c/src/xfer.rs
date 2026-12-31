@@ -43,6 +43,7 @@ pub mod errno {
     pub const EPROTO: i32 = 71;
     pub const EBADMSG: i32 = 74;
     pub const EOPNOTSUPP: i32 = 95;
+    pub const ESHUTDOWN: i32 = 108;
     pub const ETIMEDOUT: i32 = 110;
     pub const EREMOTEIO: i32 = 121;
 }
@@ -88,6 +89,7 @@ pub fn default_errno(func: I2cFunc, e: I2cError) -> i32 {
         I2cError::Unsupported => EOPNOTSUPP,
         I2cError::InvalidArgs => EINVAL,
         I2cError::Protocol => EPROTO,
+        I2cError::Suspended => ESHUTDOWN,
     }
 }
 

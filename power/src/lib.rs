@@ -29,8 +29,11 @@ use narf_lib::tcb_arena::TcbArc;
 
 pub mod ac;
 pub mod acpi_device_pm;
+pub mod acpi_lpss;
+pub mod acpi_pm_domain;
 mod acpi_supply_glue;
 pub mod acpi_thermal;
+pub mod acpi_work;
 pub mod acpm_cpufreq;
 pub mod alarmtimer;
 #[cfg(target_arch = "x86_64")]
@@ -46,6 +49,7 @@ pub mod cpu_frequency;
 pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
+mod cpu_latency_dev;
 pub mod cpufreq_drivers;
 pub mod cpufreq_module_packaging;
 pub mod cpufreq_pss_fallback;
@@ -58,22 +62,30 @@ pub mod freezer;
 #[cfg(target_arch = "x86_64")]
 pub mod freq_invariance;
 pub mod hibernate;
+pub mod iosf_mbi;
 pub mod laptop_state;
 pub mod lps0;
+pub mod lpss_iosf;
 pub mod max77759;
 pub mod mem_sleep;
 pub mod monitor;
 pub mod nonboot_cpu;
 pub mod orderly;
 pub mod pci_acpi;
+mod pci_bridge_d3;
+pub mod pci_bus_pm;
 pub mod pci_firmware;
+mod pci_fixup;
 pub mod pci_intx;
 pub mod pci_pm;
 pub mod pci_sysfs_acpi;
 pub mod pci_wake;
 pub mod pcie_aspm_param;
+mod pcie_pme;
 pub mod pm_debug;
 pub mod pm_sync;
+pub mod pm_trace;
+pub mod pmc_atom;
 pub mod power_supply_ext;
 pub mod psci;
 #[cfg(target_arch = "aarch64")]
@@ -85,6 +97,9 @@ pub mod runtime_pm;
 pub mod runtime_pm_pci;
 pub mod runtime_pm_sysfs;
 pub mod s2idle;
+pub mod sdhci_acpi;
+#[cfg(target_arch = "x86_64")]
+pub mod serial_pm;
 pub mod service;
 mod sleep_clock;
 pub mod sleep_request;
@@ -98,6 +113,7 @@ pub mod sysfs_power;
 pub mod system;
 pub mod system_pm;
 pub mod thermal;
+pub mod vmd_pm;
 pub mod wakeup_count;
 pub mod watchdog;
 
@@ -211,17 +227,15 @@ pub fn cpu_status_line() -> Option<alloc::string::String> {
 
 /// Force-link hook.
 /// Resume hook the wake trampoline calls after CR3/GDT/IDT are
-/// restored. Runs the device-PM fan-out so drivers can re-arm
-/// their controllers before control returns to the suspending
-/// thread. Registered with the arch crate at boot so arch doesn't
-/// need a power dependency.
+/// restored: what Linux does in `syscore_resume`. Registered with the
+/// arch crate at boot so arch doesn't need a power dependency.
 ///
 /// Order matters: LAPIC LVTs restored first (so the timer / IPIs
-/// can dispatch when interrupts come back), then the clock, which stopped
-/// before the sleep and which drivers wait on, then device_pm fan-
-/// out (drivers re-program their controllers, MSI-X tables, etc.),
-/// then IRQ mask restore (re-apply pre-suspend masks for each
-/// vector), then the FB resume hook (repaint the framebuffer).
+/// can dispatch when interrupts come back), then interrupt remapping and
+/// the IOAPICs, then the clock, which stopped before the sleep and which
+/// drivers wait on. The devices resume after it, in the suspending thread
+/// (`suspend::suspend_devices_and_enter`), once the firmware has left the
+/// sleep state and the other CPUs run, as after a suspend that failed.
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 extern "C" fn s3_resume_hook_entry() {
     // SAFETY: wake continuation runs at CPL=0 on the boot CPU with
@@ -261,9 +275,6 @@ extern "C" fn s3_resume_hook_entry() {
     // next event is in the resumed clock.
     #[cfg(target_arch = "x86_64")]
     narf_interrupts::x86_64::timer_pump::resume();
-    let _ = device_pm::resume_all_devices();
-    suspend::restore_irq_masks();
-    suspend::invoke_fb_resume();
     // Check for TSC backwards-jump and latch the diagnostic flag.
     #[cfg(target_arch = "x86_64")]
     {
@@ -279,9 +290,31 @@ pub fn register_initcalls() {
         devfreq::init();
         InitResult::Ok
     });
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "pci-serial-pm", || {
+        serial_pm::start();
+        InitResult::Ok
+    });
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "serial-lpss", || {
+        serial_pm::probe_lpss();
+        InitResult::Ok
+    });
+    // `pci_pm_init` and `pci_acpi_setup` of the functions no driver did it
+    // for. The platform's initcalls run before these and let the firmware's
+    // power methods run.
+    narf_init::register(Stage::Late, "pci-bus-pm", || {
+        pci_bus_pm::start();
+        InitResult::Ok
+    });
     // `pm_debugfs_init`: /sys/kernel/debug/suspend_stats.
     narf_init::register(Stage::Late, "suspend-stats-debugfs", || {
         suspend_stats::debugfs::register();
+        InitResult::Ok
+    });
+    // `late_resume_init`, once the drivers have registered their devices.
+    narf_init::register(Stage::Late, "pm-trace", || {
+        pm_trace::report();
         InitResult::Ok
     });
     narf_init::register(Stage::PostCore, "cpu-idle", || {
@@ -334,8 +367,8 @@ pub fn register_initcalls() {
     // first and every registration fails NotInitialised (the registry
     // was previously created only from tests, so the whole
     // sense→decide→actuate loop could never run in production).
-    // Syscore ops (#4086): the phase both suspend cores run
-    // after platform prepare. Registration only.
+    // Syscore ops (#4086): the phase that the S3 core runs after platform
+    // prepare. Registration only.
     narf_init::register(Stage::PostCore, "syscore-ops", || {
         syscore::register_builtin_ops();
         InitResult::Ok
@@ -357,6 +390,22 @@ pub fn register_initcalls() {
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "lps0", || {
         lps0::setup();
+        InitResult::Ok
+    });
+    // `pmc_atom_init`, before a driver asks for one of its clocks.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "pmc-atom", || {
+        pmc_atom::init();
+        InitResult::Ok
+    });
+    // `clk_disable_unused`, once the drivers have taken their clocks. A driver
+    // that comes later turns its clock on again.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Late, "clk-disable-unused", || {
+        let mut words = narf_boot::cmdline().split_ascii_whitespace();
+        if !words.any(|word| word == "clk_ignore_unused") {
+            narf_clk::disable_unused_named();
+        }
         InitResult::Ok
     });
     // `software_resume`: once the block and TPM drivers are up, before
@@ -588,6 +637,7 @@ pub fn register_initcalls() {
     //            thermal_sysfs.c:thermal_zone_device_register (6.9 line 344)
     narf_init::register(Stage::Late, "power-sysfs-bridge", || {
         sysfs_bridge::populate_power_supply_and_thermal();
+        cpu_latency_dev::install();
         InitResult::Ok
     });
     // Every PCI function's power/ runtime-PM group (dpm_sysfs_add).

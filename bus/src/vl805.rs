@@ -62,11 +62,6 @@
 //! downstream if the firmware really is missing.
 //!
 //! Deliberately not in this slice (remainder on #3565):
-//! - `XHCI_LPM_SUPPORT`, the other VL805 quirk in
-//!   `xhci_pci_quirks`: NARF programs no U1/U2 LPM state
-//!   (no PORTPMSC writes) on any controller, so there is
-//!   nothing for the flag to enable yet; ports work without
-//!   it, as they do in Linux with LPM disabled.
 //! - `XHCI_TRB_OVERFETCH` needs no dummy page here: Linux
 //!   segments are a full 4 KiB page of TRBs ending on a page
 //!   boundary, while NARF transfer rings are 64 TRBs in a

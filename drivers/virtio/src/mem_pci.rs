@@ -19,6 +19,7 @@ use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{MemoryHotplugError, PhysAddr};
+use narf_power::device_pm::DevicePmError;
 use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
@@ -28,6 +29,7 @@ use crate::pci::{
 use crate::queue::{
     settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
 };
+use crate::sleep::{park, pm_error, unpark, Parked, VirtioSleep};
 
 pub const VIRTIO_MEM_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_MEM_PCI_DEVICE: u16 = 0x1058;
@@ -48,6 +50,8 @@ const STATE_PLUGGED: u16 = 0;
 const STATE_UNPLUGGED: u16 = 1;
 const VIRTIO_MEM_F_ACPI_PXM: u64 = 1 << 0;
 const VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE: u64 = 1 << 1;
+/// The device keeps plugged memory when the machine sleeps without power.
+const VIRTIO_MEM_F_PERSISTENT_SUSPEND: u64 = 1 << 2;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct VirtioMemConfig {
@@ -82,6 +86,8 @@ impl From<MemoryHotplugError> for VirtioMemError {
 
 pub struct VirtioMemPci {
     common: VirtioRegion,
+    negotiated: u64,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     device_cfg: VirtioRegion,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
@@ -146,14 +152,16 @@ impl VirtioMemPci {
         // Shared transport bring-up (#4102): reset+wait, ACK/DRIVER,
         // VERSION_1 + ACCESS_PLATFORM + EVENT_IDX when offered,
         // FEATURES_OK verified, FAILED on rejection. The class
-        // want-mask is the two virtio-mem semantics we implement;
+        // want-mask is the three virtio-mem semantics we implement;
         // QEMU requires acknowledgement of UNPLUGGED_INACCESSIBLE
         // when that backend mode is enabled.
         // SAFETY: caller-owned device.
         let negotiated = unsafe {
             bring_up(
                 &common,
-                VIRTIO_MEM_F_ACPI_PXM | VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE,
+                VIRTIO_MEM_F_ACPI_PXM
+                    | VIRTIO_MEM_F_UNPLUGGED_INACCESSIBLE
+                    | VIRTIO_MEM_F_PERSISTENT_SUSPEND,
             )
         }?;
 
@@ -188,6 +196,8 @@ impl VirtioMemPci {
         queue.set_event_idx(negotiated & (1u64 << VIRTIO_RING_F_EVENT_IDX) != 0);
         Ok(Self {
             common,
+            negotiated,
+            parked: IrqSafeSpinLock::new(None),
             device_cfg,
             notify,
             notify_off_multiplier: caps.notify.notify_off_multiplier,
@@ -470,6 +480,45 @@ impl VirtioMemPci {
     }
 }
 
+impl VirtioSleep for Arc<VirtioMemPci> {
+    /// Linux refuses to lose the memory of a machine that will go on using it.
+    fn check(&self, to_idle: bool) -> Result<(), DevicePmError> {
+        if !to_idle
+            && !self.online_blocks.lock().is_empty()
+            && self.negotiated & VIRTIO_MEM_F_PERSISTENT_SUSPEND == 0
+        {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "virtio-mem: suspending with plugged memory is not supported"
+            );
+            return Err(DevicePmError::NotImplemented);
+        }
+        Ok(())
+    }
+
+    /// `virtio_mem_freeze`, after the reconcile in progress. The next one gets an
+    /// error until the restore.
+    fn freeze(&self) -> Result<(), DevicePmError> {
+        let _gate = self.req_gate.lock();
+        // SAFETY: the driver owns the device, and the gate keeps requests out.
+        let parked = unsafe { park(&self.common, &[(0, &self.queue)]) }.map_err(pm_error)?;
+        *self.parked.lock() = Some(parked);
+        Ok(())
+    }
+
+    /// `virtio_mem_restore`. The config pump sees whether anything changed.
+    fn restore(&self) -> Result<(), DevicePmError> {
+        let _gate = self.req_gate.lock();
+        let Some(parked) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        // SAFETY: the driver owns the device and the queue memory.
+        unsafe { unpark(&self.common, self.negotiated, parked, &[(0, &self.queue)]) }
+            .map_err(pm_error)
+    }
+}
+
 /// The probed controller, behind an `Arc` so `poll_config` can snapshot
 /// the handle under a brief lock hold and release `CONTROLLER` BEFORE
 /// `reconcile`'s device round-trips (the same clone-and-release pattern
@@ -495,7 +544,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     controller
         .reconcile()
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    *CONTROLLER.lock() = Some(Arc::new(controller));
+    let controller = Arc::new(controller);
+    *CONTROLLER.lock() = Some(controller.clone());
+    crate::sleep::register("virtio-mem", cap, device, controller);
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("vmem0"),
         kind: narf_drivers::BoundKind::Other,

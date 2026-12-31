@@ -30,7 +30,7 @@ use crate::pci_wake::{self, Aml, Namespace, PowerOp};
 
 /// `pci_acpi_dsm_guid` (E5C937D0-3553-4D7A-9117-EA4D19C3434D) in `_DSM`
 /// buffer byte order.
-const PCI_ACPI_DSM_GUID: [u8; 16] = [
+pub(crate) const PCI_ACPI_DSM_GUID: [u8; 16] = [
     0xd0, 0x37, 0xc9, 0xe5, 0x53, 0x35, 0x7a, 0x4d, 0x91, 0x17, 0xea, 0x4d, 0x19, 0xc3, 0x43, 0x4d,
 ];
 /// `DSM_PCI_DEVICE_NAME`.

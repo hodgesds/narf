@@ -13,8 +13,9 @@
 //! registration bound to a bus device, the parent is the registration of
 //! the nearest PCI bridge above that device. For a second registration of
 //! one device (a class device its probe created), the parent is the
-//! device's first registration. For a named one, it is the parent
-//! [`super::set_device_pm_parent`] gave. The suppliers come from the
+//! device's first registration, whose parent in turn is the bus's own
+//! registration of the function, if there is one. For a named one, it is the
+//! parent [`super::set_device_pm_parent`] gave. The suppliers come from the
 //! device links of [`narf_bus::device_link`].
 //!
 //! LINUX-GAP: a registration with no device and no named parent has no
@@ -54,9 +55,9 @@ use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use super::{
     callback_failed, complete_prepared, device_async_suspend_enabled, hibernate_is_recovering,
-    note, prepare_transition, set_hibernate_recovering, stat_step, DevicePmEntry,
-    DeviceSuspendError, FanoutReport, Phase, Transition, DIRECT, LATE, NOIRQ, PREPARED, REGISTRY,
-    SUSPENDED,
+    note, platform_prepare_noirq, platform_restore_noirq, prepare_transition,
+    set_hibernate_recovering, stat_step, DevicePmEntry, DeviceSuspendError, FanoutReport, Phase,
+    Transition, DIRECT, LATE, NOIRQ, PREPARED, REGISTRY, SUSPENDED,
 };
 
 /// Most helper tasks one phase starts.
@@ -74,9 +75,18 @@ pub(super) struct Graph {
     pub(super) is_async: TcbVec<bool>,
 }
 
-/// The registration naming `addr` first: the device's own `dev_pm_ops`.
+/// The bus's own registration of `addr` ([`crate::pci_bus_pm`]).
+fn bus_of(snap: &[DevicePmEntry], addr: BusAddr) -> Option<usize> {
+    snap.iter()
+        .position(|e| e.topo.bus && e.topo.devices.contains(&addr))
+}
+
+/// The registration naming `addr` first: the device's own `dev_pm_ops`. For a
+/// device without a driver, that of its bus.
 fn primary_of(snap: &[DevicePmEntry], addr: BusAddr) -> Option<usize> {
-    snap.iter().position(|e| e.topo.devices.contains(&addr))
+    snap.iter()
+        .position(|e| !e.topo.bus && e.topo.devices.contains(&addr))
+        .or_else(|| bus_of(snap, addr))
 }
 
 /// The registration of `addr` (with `include_self`) or of the nearest PCI
@@ -132,8 +142,12 @@ pub(super) fn build(snap: &[DevicePmEntry]) -> Graph {
             known[i] = true;
             match primary_of(snap, addr) {
                 // Another registration of the same device: its child.
-                Some(p) if p != i => push_unique(&mut sup[i], p, i),
+                Some(p) if p != i && !e.topo.bus => push_unique(&mut sup[i], p, i),
                 _ => {
+                    // The driver's half of a device goes with the bus's.
+                    if let Some(bus) = bus_of(snap, addr) {
+                        push_unique(&mut sup[i], bus, i);
+                    }
                     // dev->parent: the bridge above it.
                     if let Some(j) = nearest_registered(snap, &devices, addr, false) {
                         push_unique(&mut sup[i], j, i);
@@ -180,10 +194,10 @@ pub(super) fn build(snap: &[DevicePmEntry]) -> Graph {
             if e.topo.devices.is_empty() {
                 known[i] && e.topo.async_opt_in
             } else {
-                e.topo
-                    .devices
-                    .iter()
-                    .all(|&a| primary_of(snap, a) == Some(i) && device_async_suspend_enabled(a))
+                e.topo.devices.iter().all(|&a| {
+                    (e.topo.bus || primary_of(snap, a) == Some(i))
+                        && device_async_suspend_enabled(a)
+                })
             }
         })
         .collect();
@@ -528,7 +542,7 @@ fn async_graph() -> Option<(Vec<DevicePmEntry>, Arc<Graph>)> {
 }
 
 /// `dpm_suspend` + `dpm_suspend_end` with async devices.
-pub(super) fn suspend_transition(t: Transition) -> Option<FanoutReport> {
+pub(super) fn suspend_transition(t: Transition, end: bool) -> Option<FanoutReport> {
     let (_, graph) = async_graph()?;
     let mut report = FanoutReport {
         outcomes: Vec::with_capacity(graph.entries.len()),
@@ -543,7 +557,7 @@ pub(super) fn suspend_transition(t: Transition) -> Option<FanoutReport> {
         return Some(report);
     }
     // dpm_suspend.
-    if !phase(&graph, t.suspend[0], SUSPENDED, true, 0, true, &mut report) {
+    if !phase(&graph, t.suspend[0], SUSPENDED, true, 0, true, &mut report) || !end {
         return Some(report);
     }
     // The late / noirq unwinds run as resume_event(state): PMSG_RECOVER for
@@ -556,6 +570,7 @@ pub(super) fn suspend_transition(t: Transition) -> Option<FanoutReport> {
         }
         if noirq {
             resume_phase(&graph, t.resume[0], NOIRQ, report);
+            platform_restore_noirq();
             narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
         }
         resume_phase(&graph, t.resume[1], LATE, report);
@@ -577,6 +592,8 @@ pub(super) fn suspend_transition(t: Transition) -> Option<FanoutReport> {
         return Some(report);
     }
     narf_bus::wakeup::device_wakeup_arm_wake_irqs();
+    platform_prepare_noirq();
+    narf_bus::wakeup::device_wakeup_enable_wake_irqs();
     if !phase(&graph, t.suspend[2], NOIRQ, true, LATE, false, &mut report) {
         unwind(&mut report, true);
         return Some(report);
@@ -594,6 +611,7 @@ pub(super) fn resume_transition(t: Transition) -> Option<FanoutReport> {
         wakeup_pending: false,
     };
     resume_phase(&graph, t.resume[0], NOIRQ, &mut report);
+    platform_restore_noirq();
     narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
     resume_phase(&graph, t.resume[1], LATE, &mut report);
     resume_phase(&graph, t.resume[2], SUSPENDED, &mut report);

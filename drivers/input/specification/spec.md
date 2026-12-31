@@ -69,6 +69,12 @@ next wait at once. The AMD SFH and Intel ISH report pumps sleep 5 ms between
 two passes, as `amd_sfh_work_buffer` queues itself again with a delay. These
 pumps run on any CPU.
 
+In a system sleep the PCI layer puts the function of a sensor hub into D3, and
+the pumps keep off its registers from the suspend to the resume. AMD SFH waits
+for the answer to each stop and start command. Intel ISH follows `ish_suspend`:
+in suspend-to-idle a firmware that answers the notification keeps its function
+in D0 and uses D0i3; otherwise the session ends, and the pump builds it again.
+
 The PS/2 mouse recovery task is an irq thread of IRQ 12's vector: it runs on
 the CPU that takes the interrupt and moves with it. A re-probe of a PS/2 port
 unpublishes the evdev nodes and waits for the handlers of both port interrupts
@@ -152,20 +158,29 @@ Explorer and TrackPoint mice keep the psmouse-base middle
 button. The v1 Elantech axis minimum stays 0 by design
 (decoders do not subtract the 32-unit edge fuzz).
 
-Wakeup sources (issue #2823, Linux v7.4-rc5 `i2c_device_probe` /
-`i2c_hid_core_suspend` / `i2c_hid_get_input`): at bind time the `_CRS`
-GpioInt wake bit (SharedAndWake/ExclusiveAndWake) with a registered IRQ
-configures the device's wakeup source — `may_wakeup` plus the GPIO
-controller's shared interrupt vector — recorded in the PM snapshot. Suspend
-arms that vector (`enable_irq_wake`) after a successful SET_POWER(SLEEP)
-when the device may wake, and never arms it otherwise; resume disarms it
-before the RESET. An input report on a started non-RMI device — or an RMI
-ATTN report — records a wakeup event on the device's source; without a
-configured source the event is a no-op. There is no regulator/GPIO
-power-down step for i2c-hid yet (Linux powers down when
-`!device_may_wakeup`), and the bus crate's wakeup-source table is not
-used: ACPI I2C devices have no `BusDevice`, so the source record lives
-in the i2c-hid PM snapshot.
+Wakeup sources (issue #2823, Linux v7.4 `i2c_device_probe` /
+`i2c_hid_core_suspend` / `i2c_hid_get_input`): the `_CRS` GpioInt wake bit
+(SharedAndWake/ExclusiveAndWake) with a registered IRQ makes the I2C client a
+wakeup device, `enabled` in its `power/wakeup` file, with the pin as its wake IRQ
+(`bus/` §3.16). Suspend sends SET_POWER(SLEEP) and leaves the pin alone. The PM
+core arms it in the noirq phase, if the device may wake the system then, and
+disarms it before the resume. An input report on a started non-RMI device, or an
+RMI ATTN report, is a wakeup event of the client.
+
+Power of an I2C-HID device (`i2c_hid_acpi`, Linux v7.4
+`drivers/hid/i2c-hid/i2c-hid-acpi.c` in the ACPI PM domain): the probe powers the
+ACPI device on, reads the descriptor address by `_DSM`, and runs `_PS0`
+(`acpi_device_fix_up_power`). After SET_POWER(SLEEP) the late suspend puts the
+device into the deepest state that its wakeup setting allows. The normal resume
+phase powers it on again, before SET_POWER(ON). A restore from hibernation runs
+the `_DSM` once more first. An unbound device is powered off. The shutdown hook
+sends SET_POWER(SLEEP), 500 ms at most for a device, and then puts it into
+D3cold. On the HP boards 8D9F, 8DA0 and 8DA1 an `ELAN2514` gets its interrupt
+route back by `\_SB.SGRA` after each power-on (`i2c_hid_acpi_restore_irq_route`).
+SET_POWER(ON) of a resume is sent a second time after 400 us if the device did not
+acknowledge it. A device without its adapter is offered again when one more
+adapter registered. A touchscreen that follows a panel (`drm_panel_follower`)
+is not handled: nothing here has panel followers.
 
 Device matching (issue #2813) keys on the HID descriptor VID:PID and the
 report descriptor, never on an ACPI `_HID` prefix. `i2c_hid_quirks::quirks_for`
@@ -176,9 +191,9 @@ applies `NO_IRQ_AFTER_RESET` (100 ms sleep instead of the reset-IRQ wait),
 `DELAY_WAKEUP_AFTER_RESUME` (1500 ms before the resume wakeup) on the PM
 path. `NO_WAKEUP_AFTER_RESET` needs no separate consumer: `reset()` powers
 on before RESET and the same-state short-circuit in `set_power` means no
-second wakeup is ever sent. `RESET_ON_RESUME`, `NO_SLEEP_ON_SUSPEND` and
-`RE_POWER_ON` rows are present in the table but their behaviour lives on
-the suspend/resume/probe paths (issues #2815/#2816).
+second wakeup is ever sent. `RESET_ON_RESUME` and `NO_SLEEP_ON_SUSPEND` act in
+the resume and the suspend (`i2c_hid_pm`), `RE_POWER_ON` at the end of the probe
+(`power_on_after_probe`).
 `i2c_hid_quirks::is_acpi_blacklisted` is Linux `i2c_hid_acpi_blacklist[]`
 (`CHPN0001`, `IDEA5002`); `bind_one` refuses those `_HID`s before any bus
 work. Goodix touchscreen `_HID`s (`GDIX1001`, `GDIX1002`, `GDIX1003`,
@@ -361,12 +376,21 @@ N24 cycle: on a reconnect whose SMBIOS Type-1 vendor/product
 matches LENOVO/81AF, an Elantech pad gets the disable (0xF5) /
 enable (0xF4) cycle after its info queries and before its
 absolute-mode writes; a plain probe never runs the cycle.
-Wakeup source: the AUX port is wakeup-capable once IRQ 12 is
-routed (the vector stashed in `I8042_MOUSE_IRQ_VECTOR` is the
-record); suspend arms it (`enable_irq_wake`) when the port may
-wake, resume disarms it before any channel bring-up, and
-each AUX byte delivered on IRQ 12 records a wakeup event. The
-keyboard port's wakeup marking is out of scope (atkbd item).
+Wakeup (`i8042_pm`): the keyboard port `serio0` and the AUX port
+`serio1` are wakeup devices, below `/sys/devices/platform/i8042`,
+each with a `power/wakeup` file. The keyboard's is `enabled` from
+the start where `mem` means suspend-to-idle
+(`pm_suspend_default_s2idle`), the mouse's is `disabled`. Suspend
+arms the interrupt line of a port that may wake the system
+(`enable_irq_wake`) and resume disarms it before any channel
+bring-up. Both channels are turned off when the firmware takes over.
+In suspend-to-idle the keyboard's stays on, and the mouse's only if
+it may wake the system: the controller holds one byte for both, and
+an unfetched one of the mouse's would block every key. From the suspend on, a byte
+is a wakeup event and is dropped, also the one that woke the
+machine (`i8042_pm_resume_noirq`), and the keys that were down are
+released first (`input_dev_release_keys`). While the resume talks
+to the devices the interrupt handlers do not read the port.
 
 Elan vendor-format caps (issue #2850, Linux v7.4-rc5
 `drivers/hid/hid-elan.c`): `build_elan_caps` publishes the

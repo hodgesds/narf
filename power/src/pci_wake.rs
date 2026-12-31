@@ -4,8 +4,9 @@
 
 //! Firmware-owned PCI PME -> fixed ACPI GPE -> SCI wake ownership.
 //!
-//! This module never claims native Root Port PME service or manufactures a
-//! wake GPE. Only exact AML PCI topology and the endpoint PM capability can
+//! This module never manufactures a wake GPE. Where the firmware gave PME to the
+//! system, the message also raises the interrupt of the root port
+//! (`narf_bus::pcie_pme`), which wakes the system while a route is armed. Only exact AML PCI topology and the endpoint PM capability can
 //! establish a route. Platform composition delegates the Power grant;
 //! drivers supply their existing endpoint Write capability.
 
@@ -687,12 +688,12 @@ impl Drop for PciWake {
 pub fn note_gpe_irq(number: u32) {
     if narf_acpi::gpe_wake::armed(number) {
         GPE_HITS[number as usize / 64].fetch_or(1 << (number % 64), Ordering::Release);
-        crate::s2idle::note_wake_event(crate::s2idle::WakeSource::Other);
+        narf_bus::wakeup_count::pm_system_wakeup();
     }
 }
 
-/// A physical event on a still-owned wake route survives the park entry's
-/// generic-latch clear. SCI already acknowledged its W1C status, so another
+/// A physical event on a still-owned wake route survives a clear of the
+/// wakeups counted so far. SCI already acknowledged its W1C status, so another
 /// hardware interrupt cannot be assumed to reassert that event.
 pub fn wake_event_pending() -> bool {
     narf_acpi::gpe_wake::any_armed([

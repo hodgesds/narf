@@ -49,7 +49,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
 use narf_drivers_i2c::{I2cBus, I2cError, I2cOp};
@@ -784,6 +784,29 @@ impl I2cHidDriver {
         Ok(())
     }
 
+    /// SET_POWER(ON) for a device that may be in a deep sleep. As in Linux
+    /// `i2c_hid_set_power`, it gets a second one after 400 us: some devices wake up
+    /// at the first and do not acknowledge it.
+    pub async fn wake_up(&self) -> Result<(), I2cHidError> {
+        if self.set_power(POWER_ON).await.is_ok() {
+            return Ok(());
+        }
+        narf_time::usleep_range(400, 500).await;
+        self.set_power(POWER_ON).await
+    }
+
+    /// The end of `i2c_hid_core_register_hid`: a device with
+    /// `I2C_HID_QUIRK_RE_POWER_ON` gets another SET_POWER(ON) once it is set up.
+    /// "At least some QTEC devices need this after initialization".
+    pub async fn power_on_after_probe(&self) -> Result<(), I2cHidError> {
+        if !self.quirks().contains(I2cHidQuirks::RE_POWER_ON) {
+            return Ok(());
+        }
+        // Send it, though the device is on.
+        self.power_state.store(POWER_UNKNOWN, Ordering::Release);
+        self.wake_up().await
+    }
+
     /// `i2c_hid_get_report` (`drivers/hid/i2c-hid/i2c-hid-core.c:257`):
     /// GET_REPORT of `report_type` (1 Input, 3 Feature) for `report_id`
     /// as ONE transaction — [command register][encoded command][data
@@ -1087,6 +1110,14 @@ impl Driver for I2cHidDriver {
 
 // ── Discovery / logging ────────────────────────────────────────────
 
+/// How many I2C adapters there were at the last look for devices.
+static ADAPTERS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+fn bind_devices() -> usize {
+    ADAPTERS_SEEN.store(narf_drivers_i2c::registered_bus_count(), Ordering::Release);
+    crate::i2c_hid_bind::bind_all()
+}
+
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     // AML walks for PNP0C50 + vendor _CID matches across a real-HW
@@ -1134,7 +1165,7 @@ pub fn register_initcalls() {
         Stage::Device,
         "i2c-hid-bind",
         || {
-            let n = crate::i2c_hid_bind::bind_all();
+            let n = bind_devices();
             let _ = writeln!(
                 narf_console::Writer,
                 "  i2c-hid-bind: {} HID-over-I2C device(s) bound",
@@ -1148,6 +1179,13 @@ pub fn register_initcalls() {
         },
         3000,
     );
+    // A device whose adapter comes later waits for it (-EPROBE_DEFER).
+    narf_bus::register_deferred_probe("i2c-hid", || {
+        if narf_drivers_i2c::registered_bus_count() == ADAPTERS_SEEN.load(Ordering::Acquire) {
+            return 0;
+        }
+        bind_devices()
+    });
     // System-PM hook for the devices the bind pass records
     // (SET_POWER SLEEP on prepare; on resume POWER_ON — RESET
     // first only for RESET_ON_RESUME devices — + PTP mode

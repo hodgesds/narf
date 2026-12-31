@@ -21,6 +21,7 @@ use crate::pci::{
     VirtioPciError, VirtioRegion, VIRTIO_RING_F_EVENT_IDX,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::sleep::{park, unpark, Calls, Parked};
 
 pub const VIRTIO_RNG_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_RNG_PCI_DEVICE: u16 = 0x1044;
@@ -38,7 +39,8 @@ const LOST_IRQ_MS: u64 = 1_000;
 /// buffer lives as long as the controller: the device always has a request for
 /// it, or its bytes wait there for whoever reads next.
 pub(crate) struct EntropyQueue {
-    queue: Virtqueue,
+    /// `None` in a system sleep.
+    queue: Option<Virtqueue>,
     buf: DmaBuffer,
     /// The descriptor of the request that the device has.
     posted: Option<u16>,
@@ -50,7 +52,7 @@ impl EntropyQueue {
     /// `buf` is at least [`REQUEST_LEN`] bytes.
     pub(crate) fn new(queue: Virtqueue, buf: DmaBuffer) -> Self {
         Self {
-            queue,
+            queue: Some(queue),
             buf,
             posted: None,
             unread: 0..0,
@@ -65,8 +67,8 @@ impl EntropyQueue {
             // request that names it.
             unsafe { core::ptr::write_volatile(self.buf.cpu_mut_ptr_at::<u8>(i as u64), 0) };
         }
-        let head = self
-            .queue
+        let queue = self.queue.as_mut().ok_or(VirtioPciError::NoQueues)?;
+        let head = queue
             .add_buffer(&[VirtqDesc {
                 addr: self.buf.dma_addr().raw(),
                 len: REQUEST_LEN as u32,
@@ -82,10 +84,13 @@ impl EntropyQueue {
     /// has a request on return, a new one if it answered the last with nothing;
     /// `notify` tells it of one.
     pub(crate) fn ready(&mut self, notify: impl FnOnce()) -> Result<bool, VirtioPciError> {
+        let Some(queue) = &mut self.queue else {
+            return Ok(false);
+        };
         if let Some(head) = self.posted {
-            match self.queue.poll_used() {
+            match queue.poll_used() {
                 Some((id, written)) if id == u32::from(head) => {
-                    self.queue.free_chain(id);
+                    queue.free_chain(id);
                     self.posted = None;
                     self.unread = 0..REQUEST_LEN.min(written as usize);
                 }
@@ -125,6 +130,8 @@ impl EntropyQueue {
 
 pub struct VirtioRngPci {
     common: VirtioRegion,
+    negotiated: u64,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     pub irq_vector: Option<u8>,
     msix: Option<narf_bus::MsixTable>,
     _dma: DmaDevice,
@@ -210,6 +217,8 @@ impl VirtioRngPci {
         queue.set_event_idx(negotiated & (1u64 << VIRTIO_RING_F_EVENT_IDX) != 0);
         Ok(Self {
             common,
+            negotiated,
+            parked: IrqSafeSpinLock::new(None),
             irq_vector: None,
             msix: None,
             _dma: dma,
@@ -242,7 +251,8 @@ impl VirtioRngPci {
     /// completion-timeout is suspected, to see whether the device
     /// has bumped used at all.
     pub fn diag_used_idx(&self) -> u16 {
-        self.queue.lock().queue.used_idx_snapshot()
+        let entropy = self.queue.lock();
+        entropy.queue.as_ref().map_or(0, |q| q.used_idx_snapshot())
     }
 
     /// Tell the device of a request.
@@ -262,6 +272,34 @@ impl VirtioRngPci {
     /// without waiting for more; returns the count, 0 if there is none.
     pub fn read_bytes(&self, out: &mut [u8]) -> Result<usize, VirtioPciError> {
         self.queue.lock().read(out, || self.kick())
+    }
+}
+
+impl VirtioRngPci {
+    /// `virtrng_freeze`: the device answers no more, and what it had delivered is
+    /// gone. A reader waits.
+    pub(crate) fn freeze(&self) -> Result<(), VirtioPciError> {
+        let mut entropy = self.queue.lock();
+        let slot = IrqSafeSpinLock::new(entropy.queue.take());
+        // SAFETY: the driver owns the device, and its users wait for `queue`.
+        let parked = unsafe { park(&self.common, &[(0, &slot)]) };
+        entropy.queue = slot.into_inner();
+        *self.parked.lock() = Some(parked?);
+        entropy.posted = None;
+        entropy.unread = 0..0;
+        Ok(())
+    }
+
+    /// `virtrng_restore`: the device gets a request again.
+    pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
+        let Some(parked) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        let slot = IrqSafeSpinLock::new(None);
+        // SAFETY: the driver owns the device and the queue memory.
+        unsafe { unpark(&self.common, self.negotiated, parked, &[(0, &slot)]) }?;
+        self.queue.lock().queue = slot.into_inner();
+        self.data_ready().map(|_| ())
     }
 }
 
@@ -376,6 +414,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // pool, which seeds from them as the labelled HwRng class only
     // when no architectural source exists (issue #1074), and
     // /dev/hwrng serves them while this source is current.
+    let sleep = Calls {
+        freeze: || with_controller(VirtioRngPci::freeze).unwrap_or(Ok(())),
+        restore: || with_controller(VirtioRngPci::restore).unwrap_or(Ok(())),
+    };
+    crate::sleep::register(HWRNG_NAME, cap, device, sleep);
     let _ = narf_crypto::hwrng::register(HWRNG_NAME, 0, narf_lib::sync::shared_arc(VirtioHwRng));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("vrng0"),

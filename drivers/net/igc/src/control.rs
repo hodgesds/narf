@@ -72,6 +72,7 @@ impl Igc {
             self.queues.replace(q);
         }
         self.queues.set_rss(&settings.rss);
+        let wake = settings.wake != 0;
         *self.settings.lock() = settings;
         let result = self.reset_and_start();
         if result.is_err() {
@@ -96,6 +97,10 @@ impl Igc {
                 }
             }
             self.publish_pools();
+        }
+        // `igc_ethtool_set_wol`: with it the bus arms PME in D3.
+        if wake != (old.wake != 0) {
+            let _ = narf_bus::wakeup::device_set_wakeup_enable(&self.hw.cap, &self.device, wake);
         }
         if !running {
             self.stop().map_err(|_| 5)?;

@@ -42,6 +42,7 @@ use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::mutex::Mutex as AsyncMutex;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::device_pm::DevicePmError;
 
 use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
@@ -51,6 +52,7 @@ use crate::pci::{
 use crate::queue::{
     keepable, settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE,
 };
+use crate::sleep::{park, pm_error, unpark, Parked, Users, VirtioSleep};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -102,6 +104,9 @@ pub fn encode_out_hdr(addr: u8, read: bool, fail_next: bool) -> [u8; 8] {
 pub struct VirtioI2cPci {
     dma: DmaDevice,
     common: VirtioRegion,
+    negotiated: u64,
+    users: Users,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
     /// One transfer at a time, as [`I2cBus`] promises: a transfer takes every
@@ -216,6 +221,9 @@ impl VirtioI2cPci {
         Ok(Self {
             dma,
             common,
+            negotiated,
+            users: Users::new(),
+            parked: IrqSafeSpinLock::new(None),
             notify,
             notify_off_multiplier,
             queue: IrqSafeSpinLock::new(Some(queue)),
@@ -279,6 +287,7 @@ impl Drop for Chains<'_> {
 #[async_trait]
 impl I2cBus for VirtioI2cPci {
     async fn transfer(&self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
+        let _user = self.users.enter().ok_or(I2cError::Suspended)?;
         if addr > 0x7F || ops.is_empty() || ops.len() > MAX_MSGS {
             return Err(I2cError::InvalidArgs);
         }
@@ -466,6 +475,43 @@ impl I2cBus for VirtioI2cPci {
     }
 }
 
+/// Longer than a transfer may take before it gives up.
+const TRANSFER_MS: u64 = 2_000;
+
+impl VirtioSleep for Arc<VirtioI2cPci> {
+    /// `virtio_i2c_freeze`, after the transfers in progress.
+    fn freeze(&self) -> Result<(), DevicePmError> {
+        if !self.users.close(TRANSFER_MS) {
+            return Err(DevicePmError::Busy);
+        }
+        // SAFETY: the driver owns the device, and nobody uses it.
+        match unsafe { park(&self.common, &[(0, &self.queue)]) } {
+            Ok(parked) => {
+                *self.parked.lock() = Some(parked);
+                Ok(())
+            }
+            Err(error) => {
+                self.users.open();
+                Err(pm_error(error))
+            }
+        }
+    }
+
+    /// `virtio_i2c_restore`. The adapter gets its queue back after a transfer
+    /// that had to reset the device, too.
+    fn restore(&self) -> Result<(), DevicePmError> {
+        let parked = self.parked.lock().take();
+        if let Some(parked) = parked {
+            // SAFETY: the driver owns the device and the queue memory.
+            unsafe { unpark(&self.common, self.negotiated, parked, &[(0, &self.queue)]) }
+                .map_err(pm_error)?;
+            self.ready.store(true, Ordering::Release);
+        }
+        self.users.open();
+        Ok(())
+    }
+}
+
 static CONTROLLER: IrqSafeSpinLock<Option<Arc<VirtioI2cPci>>> = IrqSafeSpinLock::new(None);
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
@@ -486,6 +532,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
     *CONTROLLER.lock() = Some(dev.clone());
+    crate::sleep::register("virtio-i2c", cap, device, dev.clone());
     narf_drivers_i2c::registry::register_unique(dev);
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("virtio-i2c"),

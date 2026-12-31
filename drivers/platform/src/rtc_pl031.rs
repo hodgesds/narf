@@ -48,7 +48,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::rtc_class::{self, errno::ERANGE, RtcHardware};
@@ -152,9 +152,6 @@ pub struct Pl031 {
     io: Box<dyn Pl031Io>,
     /// `dev_name(&adev->dev)`.
     bus_id: String,
-    /// Dispatch vector of the requested interrupt + 1 (0 = none), for the
-    /// wake-delivery check.
-    vector: AtomicU16,
 }
 
 impl core::fmt::Debug for Pl031 {
@@ -171,7 +168,6 @@ impl Pl031 {
         Self {
             io,
             bus_id: String::from(bus_id),
-            vector: AtomicU16::new(0),
         }
     }
 
@@ -196,9 +192,6 @@ impl Pl031 {
         }
         self.io.write(RTCICR, RTC_BIT_AI);
         IRQS.fetch_add(1, Ordering::AcqRel);
-        if let Some(v) = self.vector.load(Ordering::Acquire).checked_sub(1) {
-            narf_interrupts::wake::note_delivery(v as u8);
-        }
         rtc_class::hw_alarm_irq();
         IrqStatus::Handled
     }
@@ -508,8 +501,6 @@ pub fn probe(node: &Pl031Node) -> Result<(), ProbeError> {
         return Err(ProbeError::Irq(e.errno()));
     }
     claim.keep();
-    dev.vector
-        .store(u16::from(line.vector()) + 1, Ordering::Release);
     // `devm_pm_set_wake_irq` on a wakeup-enabled device.
     let _ = narf_interrupts::wake::enable_irq_wake(line.vector());
     *LINE.lock() = Some(line);

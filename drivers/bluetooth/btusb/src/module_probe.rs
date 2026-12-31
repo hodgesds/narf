@@ -55,6 +55,9 @@ const NAME: &[u8] = b"btusb-module";
 /// subclass and protocol — Linux `btusb_table`'s `USB_DEVICE_INFO(0xe0,
 /// 0x01, 0x01)` row.
 const MATCH_INTERFACE: u16 = (1 << 1) | (1 << 2) | (1 << 3);
+/// The flag of `narf_register_usb_driver` for a driver whose device alone may
+/// move its link into U1 or U2 (`disable_hub_initiated_lpm`).
+const DRIVER_DISABLE_HUB_INITIATED_LPM: u16 = 1 << 6;
 
 /// Standard requests.
 const STD_REQ_GET_DESCRIPTOR: u8 = 0x06;
@@ -852,7 +855,7 @@ pub(crate) fn register() -> i32 {
         narf_register_usb_driver(
             NAME.as_ptr(),
             NAME.len(),
-            MATCH_INTERFACE,
+            MATCH_INTERFACE | DRIVER_DISABLE_HUB_INITIATED_LPM,
             0,
             0,
             hci_usb::CLASS_WIRELESS,

@@ -21,7 +21,9 @@ narf-time         = { path = "../time" }
 narf-init         = { path = "../init" }
 narf-console      = { path = "../console" }
 narf-scheduler    = { path = "../scheduler" }
+narf-rcu          = { path = "../rcu" }
 narf-capabilities = { path = "../capabilities" }
+narf-clk          = { path = "../clk" }
 narf-bus          = { path = "../bus" }
 narf-acpi         = { path = "../acpi" }
 narf-aml          = { path = "../aml" }
@@ -37,6 +39,7 @@ narf-block        = { path = "../block" }
 narf-boot         = { path = "../boot" }
 narf-efi          = { path = "../efi" }
 narf-drivers-tpm  = { path = "../drivers/tpm" }
+narf-drivers-serial = { path = "../drivers/serial" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 zeroize           = { version = "1", default-features = false, features = ["alloc"] }
 argon2            = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }

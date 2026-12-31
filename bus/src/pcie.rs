@@ -117,6 +117,9 @@ pub(crate) unsafe fn enumerate_bus_range(
                 continue;
             }
 
+            // Early and header fixups: one may add functions to the slot.
+            crate::pci_fixup::run_header(addr0, cfg0);
+
             // SAFETY: same as above; offset 0x0C holds header/class.
             let hdr_word = unsafe { ecam_read32(PhysAddr::new(cfg0.raw() + 0x0C)) };
             let header_type = ((hdr_word >> 16) & 0xFF) as u8;
@@ -133,6 +136,10 @@ pub(crate) unsafe fn enumerate_bus_range(
                 // Same empty-slot test as the function-0 probe above.
                 if vendor == 0xFFFF || vendor == 0x0000 {
                     continue;
+                }
+
+                if fn_ != 0 {
+                    crate::pci_fixup::run_header(addr, cfg);
                 }
 
                 // Offset 0x08: rev (0..=7), class_prog_if (8..=15),

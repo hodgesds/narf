@@ -27,8 +27,8 @@ use crate::platform::{map_bar, BusDevice, MmioRegion};
 use core::mem::ManuallyDrop;
 
 // Firmware can retain these addresses after any command, including a timeout.
-// Releasing them requires a device reset/drain proof that this driver does not
-// yet have. Pin both built-in and module DMA; only completed mailboxes free.
+// Pin both built-in and module DMA. Completed mailboxes free, and the reset of
+// the function that a resume begins with frees the rest.
 struct DmaBuffer(ManuallyDrop<crate::platform::DmaBuffer>);
 impl core::ops::Deref for DmaBuffer {
     type Target = crate::platform::DmaBuffer;
@@ -330,6 +330,16 @@ impl DatapathState {
 
 // ── The controller ──────────────────────────────────────────────────
 
+/// What the firmware tells while it starts.
+struct Hca {
+    fw_info: fw::FwInfo,
+    dev_cap: fw::DevCap,
+    layout: icm::IcmLayout,
+    log_mc_hash_sz: u8,
+    uar_index: u32,
+    eq_number: u32,
+}
+
 pub struct Mlx4Eth {
     device: BusDevice,
     bringup_deadline: Option<narf_time::Deadline>,
@@ -337,6 +347,10 @@ pub struct Mlx4Eth {
     command_busy: core::sync::atomic::AtomicBool,
     tx_busy: core::sync::atomic::AtomicBool,
     drain_busy: core::sync::atomic::AtomicBool,
+    link_busy: core::sync::atomic::AtomicBool,
+    /// Set from [`Mlx4Eth::suspend`] to [`Mlx4Eth::resume`]: the firmware
+    /// does not run.
+    suspended: core::sync::atomic::AtomicBool,
     next_link_poll: IrqSafeSpinLock<Option<narf_time::Deadline>>,
     /// BAR0 — init registers, HCR, clear-int.
     mmio: MmioRegion,
@@ -354,6 +368,10 @@ pub struct Mlx4Eth {
     fw_info: fw::FwInfo,
     mtt_entry_sz: u16,
     mtt_pages: IrqSafeSpinLock<Vec<DmaBuffer>>,
+    /// The buffers of a datapath that was taken down.
+    retired: IrqSafeSpinLock<Vec<DmaBuffer>>,
+    layout: icm::IcmLayout,
+    log_mc_hash_sz: u8,
     /// BAR2 UAR page index for CQ and send doorbells, past both the
     /// firmware reservation and the first 128 EQ-only hardware pages.
     uar_index: u32,
@@ -715,6 +733,8 @@ impl Mlx4Eth {
             command_busy: core::sync::atomic::AtomicBool::new(false),
             tx_busy: core::sync::atomic::AtomicBool::new(false),
             drain_busy: core::sync::atomic::AtomicBool::new(false),
+            link_busy: core::sync::atomic::AtomicBool::new(false),
+            suspended: core::sync::atomic::AtomicBool::new(false),
             next_link_poll: IrqSafeSpinLock::new(None),
             mmio,
             uar,
@@ -726,6 +746,9 @@ impl Mlx4Eth {
             fw_info: fw::FwInfo::default(),
             mtt_entry_sz: 8,
             mtt_pages: IrqSafeSpinLock::new(Vec::new()),
+            retired: IrqSafeSpinLock::new(Vec::new()),
+            layout: icm::IcmLayout::default(),
+            log_mc_hash_sz: 0,
             uar_index: 0,
             eq_number: 0,
             #[cfg(feature = "builtin")]
@@ -760,12 +783,62 @@ impl Mlx4Eth {
         }
     }
 
-    /// The firmware handshake + ICM + port + datapath sequence. Split
-    /// out so `bring_up` stays readable. Consumes and returns the
-    /// `Arc` so caps gathered here can be re-folded via a rebuild when
-    /// interior mutability would otherwise be required.
-    fn run_bringup(dev: TcbArc<Self>) -> Result<TcbArc<Self>, Mlx4Error> {
+    /// Bring the HCA and the port up for the first time. What the firmware
+    /// tells on the way goes into the new controller, which nobody else has
+    /// yet: the pumps start after this.
+    fn run_bringup(mut dev: TcbArc<Self>) -> Result<TcbArc<Self>, Mlx4Error> {
         use core::fmt::Write as _;
+        let hca = dev.start_hca()?;
+        {
+            let d = TcbArc::get_mut(&mut dev)
+                .ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?;
+            #[cfg(feature = "builtin")]
+            {
+                let dma = narf_bus::dma::configure_masked(&d.device, u64::MAX)
+                    .map_err(|_| Mlx4Error::Other("DMA configuration failed"))?;
+                d.tx_dma_pool = TcbArc::new(narf_io::pool::DmaPool::new_for(
+                    dma,
+                    if hca.dev_cap.eth_lso {
+                        MAX_TSO_BYTES
+                    } else {
+                        TX_SLOT_LEN
+                    },
+                    DomainId::DRIVER_0,
+                    TX_POOL_CAPACITY,
+                ));
+            }
+            d.adopt(&hca);
+        }
+        dev.start_port()?;
+        TcbArc::get_mut(&mut dev)
+            .ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?
+            .bringup_deadline = None;
+        dev.refresh_link()?;
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: datapath and initial link query complete ({} steering)",
+            if dev.dev_cap.b0_steering { "B0" } else { "A0" }
+        );
+        Ok(dev)
+    }
+
+    /// Take over what the firmware told.
+    fn adopt(&mut self, hca: &Hca) {
+        self.fw_info = hca.fw_info;
+        self.dev_cap = hca.dev_cap;
+        self.layout = hca.layout;
+        self.log_mc_hash_sz = hca.log_mc_hash_sz;
+        self.mtt_entry_sz = hca.dev_cap.mtt_entry_sz.max(8);
+        self.uar_index = hca.uar_index;
+        self.eq_number = hca.eq_number;
+    }
+
+    /// Run the firmware of a function that was just reset, give it its
+    /// context memory, and initialize the HCA (`mlx4_init_fw`,
+    /// `mlx4_init_hca`). The pages stay with the controller.
+    fn start_hca(&self) -> Result<Hca, Mlx4Error> {
+        use core::fmt::Write as _;
+        let dev = self;
         let _ = writeln!(narf_console::Writer, "mlx4: firmware handshake starting");
         // 1. QUERY_FW — firmware version + ICM firmware-area size.
         let fw_mb = dev.cmd_out_mailbox(CmdOp::QueryFw, 0, 0, 0x100)?;
@@ -783,6 +856,7 @@ impl Mlx4Eth {
         // 2. MAP_FA — map the firmware area's ICM pages.
         let fw_pages = fw_info.fw_pages.max(1);
         let fw_area = dev.map_icm_pages(CmdOp::MapFa, fw_pages, &mut 0, false)?;
+        dev._fw_area.lock().extend(fw_area);
         let _ = writeln!(
             narf_console::Writer,
             "mlx4: firmware pages mapped; RUN_FW starting"
@@ -832,18 +906,18 @@ impl Mlx4Eth {
             .map_err(|_| Mlx4Error::Other("invalid auxiliary page count"))?
             .max(1);
         let icm_aux = dev.map_icm_pages(CmdOp::MapIcmAux, aux_pages as u32, &mut 0, false)?;
+        dev._icm.lock().extend(icm_aux);
 
-        let mut icm_pages: Vec<DmaBuffer> = Vec::new();
-        let mut mtt_pages = Vec::new();
         for (virt, size) in layout.regions() {
             let pages = (size / icm::ICM_PAGE_SIZE).max(1) as u32;
             let mut v = virt;
-            let mut chunk = dev.map_icm_pages(CmdOp::MapIcm, pages, &mut v, true)?;
-            if virt == layout.mtt.base {
-                mtt_pages.append(&mut chunk);
+            let chunk = dev.map_icm_pages(CmdOp::MapIcm, pages, &mut v, true)?;
+            let table = if virt == layout.mtt.base {
+                &dev.mtt_pages
             } else {
-                icm_pages.append(&mut chunk);
-            }
+                &dev._icm
+            };
+            table.lock().extend(chunk);
         }
 
         // 6. INIT_HCA. UAR region holds `num_uars = uar_bytes / 4 KiB`
@@ -884,75 +958,168 @@ impl Mlx4Eth {
         // 7. QUERY_ADAPTER (board id / inta pin — informational).
         dev.cmd_out_mailbox(CmdOp::QueryAdapter, 0, 0, 0x100)?;
 
-        // Fold the gathered caps in. Interior-mutability-free: rebuild
-        // a fresh `Arc` carrying the caps, moving the resident DMA +
-        // ring state across. The old `Arc` has no other strong refs
-        // yet (pumps spawn after this returns).
-        let mut dev = dev;
-        {
-            let d = TcbArc::get_mut(&mut dev)
-                .ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?;
-            d.fw_info = fw_info;
-            d.dev_cap = dev_cap;
-            #[cfg(feature = "builtin")]
-            {
-                let dma = narf_bus::dma::configure_masked(&d.device, u64::MAX)
-                    .map_err(|_| Mlx4Error::Other("DMA configuration failed"))?;
-                d.tx_dma_pool = TcbArc::new(narf_io::pool::DmaPool::new_for(
-                    dma,
-                    if dev_cap.eth_lso {
-                        MAX_TSO_BYTES
-                    } else {
-                        TX_SLOT_LEN
-                    },
-                    DomainId::DRIVER_0,
-                    TX_POOL_CAPACITY,
-                ));
-            }
-            d.mtt_entry_sz = dev_cap.mtt_entry_sz.max(8);
-            // Linux mlx4_get_num_reserved_uar / mlx4_set_num_reserved_uars:
-            // hardware UAR pages 0..128 hold EQ doorbells, independently of
-            // QUERY_DEV_CAP's firmware reservation. We always configure
-            // 4-KiB UAR pages, so the first CQ/send page is at least 128.
-            d.uar_index = reserved_uars.max(128);
-            d.eq_number = eq_number;
-            // MTT bump base lives past the firmware-reserved entries.
-            // Linux aligns firmware-owned MTT bytes to the DMA cache line
-            // before the first entry the driver can update directly.
-            let reserved = (1u64 << dev_cap.log2_rsvd_mtts) * u64::from(d.mtt_entry_sz);
-            *d.next_mtt.lock() = reserved.div_ceil(64) * 64 / u64::from(d.mtt_entry_sz);
-            *d.mtt_pages.lock() = mtt_pages;
-            d._fw_area.lock().extend(fw_area);
-            d._icm.lock().extend(icm_aux);
-            d._icm.lock().extend(icm_pages);
-        }
+        // MTT bump base lives past the firmware-reserved entries.
+        // Linux aligns firmware-owned MTT bytes to the DMA cache line
+        // before the first entry the driver can update directly.
+        let mtt_entry_sz = u64::from(dev_cap.mtt_entry_sz.max(8));
+        let reserved = (1u64 << dev_cap.log2_rsvd_mtts) * mtt_entry_sz;
+        *dev.next_mtt.lock() = reserved.div_ceil(64) * 64 / mtt_entry_sz;
 
         let _ = writeln!(
             narf_console::Writer,
             "mlx4: HCA initialized; datapath setup starting"
         );
-        dev.setup_datapath(&layout)?;
-        dev.cmd(0, 1, 0, CmdOp::InitPort, 0, false)?;
-        if dev_cap.b0_steering {
-            let mac = dev.nic_state().mac;
-            let qpn = 1u32 << dev_cap.log2_rsvd_qps;
-            if let Err(error) = dev.attach_b0_steering(mac, qpn, counts.log_mc_hash_sz) {
+        Ok(Hca {
+            fw_info,
+            dev_cap,
+            layout,
+            log_mc_hash_sz: counts.log_mc_hash_sz,
+            // Linux mlx4_get_num_reserved_uar / mlx4_set_num_reserved_uars:
+            // hardware UAR pages 0..128 hold EQ doorbells, independently of
+            // QUERY_DEV_CAP's firmware reservation. We always configure
+            // 4-KiB UAR pages, so the first CQ/send page is at least 128.
+            uar_index: reserved_uars.max(128),
+            eq_number,
+        })
+    }
+
+    /// The queues, the port and its receive steering (`mlx4_en_start_port`).
+    fn start_port(&self) -> Result<(), Mlx4Error> {
+        self.setup_datapath(&self.layout)?;
+        self.cmd(0, 1, 0, CmdOp::InitPort, 0, false)?;
+        if self.dev_cap.b0_steering {
+            let mac = self.nic_state().mac;
+            let qpn = 1u32 << self.dev_cap.log2_rsvd_qps;
+            if let Err(error) = self.attach_b0_steering(mac, qpn, self.log_mc_hash_sz) {
                 // The port was initialized but has only partial receive
                 // steering. cmd() suppresses MMIO after an HCR timeout.
-                let _ = dev.cmd(0, 1, 0, CmdOp::ClosePort, 0, false);
+                let _ = self.cmd(0, 1, 0, CmdOp::ClosePort, 0, false);
                 return Err(error);
             }
         }
-        TcbArc::get_mut(&mut dev)
-            .ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?
-            .bringup_deadline = None;
-        dev.refresh_link()?;
-        let _ = writeln!(
-            narf_console::Writer,
-            "mlx4: datapath and initial link query complete ({} steering)",
-            if dev_cap.b0_steering { "B0" } else { "A0" }
-        );
-        Ok(dev)
+        Ok(())
+    }
+
+    // ── System sleep ─────────────────────────────────────────────────
+
+    /// `mlx4_suspend`: take the queues, the HCA and the firmware down
+    /// (`mlx4_unload_one`). Fails if the datapath does not come to rest.
+    pub fn suspend(&self) -> Result<(), Mlx4Error> {
+        if self.suspended.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        // Whoever posts, reaps or asks for the link is out while these are
+        // held, and finds no datapath afterwards.
+        let gates = [&self.tx_busy, &self.drain_busy, &self.link_busy].map(|flag| {
+            let mut gate = None;
+            let _ = narf_scheduler::responsive_spin_until(
+                || {
+                    gate = Busy::enter(flag);
+                    gate.is_some()
+                },
+                narf_time::Deadline::after_ms(CMD_DEADLINE_MS),
+            );
+            gate
+        });
+        if gates.iter().any(Option::is_none) {
+            self.suspended.store(false, Ordering::SeqCst);
+            return Err(Mlx4Error::Other("datapath busy"));
+        }
+        self.unload();
+        {
+            let mut nic = self.nic_state.lock();
+            nic.link_up = false;
+            nic.speed_mbps = None;
+        }
+        #[cfg(feature = "builtin")]
+        {
+            self.tx_queue.stop();
+            crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
+        }
+        Ok(())
+    }
+
+    /// Give every object back to the software and unmap the context memory,
+    /// in Linux's order. A command that fails is left out, as there: the
+    /// function is reset before it runs again.
+    fn unload(&self) {
+        let close = |op, in_param, in_modifier, op_modifier| {
+            let _ = self.cmd(in_param, in_modifier, op_modifier, op, 0, false);
+        };
+        close(CmdOp::ClosePort, 0, 1, 0);
+        let datapath = self.datapath.lock().take();
+        if let Some(dp) = &datapath {
+            // `MLX4_CMD_2RST_QP`, from any state.
+            close(CmdOp::Err2rstQp, 0, dp.qp_number, 2);
+            close(CmdOp::Hw2swCq, 0, dp.cq_number, 1);
+            close(CmdOp::Hw2swEq, 0, self.eq_number, 1);
+            close(CmdOp::Hw2swMpt, 0, 1 << self.dev_cap.log2_rsvd_mrws, 1);
+        }
+        close(CmdOp::CloseHca, 0, 0, 0);
+        for (virt, size) in self.layout.regions() {
+            let pages = (size / icm::ICM_PAGE_SIZE).max(1) as u32;
+            close(CmdOp::UnmapIcm, virt, pages, 0);
+        }
+        close(CmdOp::UnmapIcmAux, 0, 0, 0);
+        close(CmdOp::UnmapFa, 0, 0, 0);
+        if let Some(dp) = datapath {
+            #[cfg(feature = "builtin")]
+            for frame in dp.tx_frames.into_iter().flatten() {
+                self.recycle_tx_frame(frame);
+            }
+            let buffers = [dp.wq, dp.cq_buf, dp._eq, dp.db_rec, dp.rx_pool, dp.tx_pool];
+            self.retired.lock().extend(buffers);
+        }
+    }
+
+    /// `mlx4_resume`: load the HCA from scratch (`mlx4_load_one`) and start
+    /// the port again. One that does not come up stays down.
+    ///
+    /// # Safety
+    /// The function was reset since [`Mlx4Eth::suspend`], so that the HCA has
+    /// none of the old buffers any more.
+    pub unsafe fn resume(&self) -> Result<(), Mlx4Error> {
+        if !self.suspended.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        for old in [&self._fw_area, &self._icm, &self.mtt_pages, &self.retired] {
+            let pages = core::mem::take(&mut *old.lock());
+            pages.into_iter().for_each(DmaBuffer::free_completed);
+        }
+        *self.cmd_toggle.lock() = false;
+        self.controller_failed.store(false, Ordering::Release);
+        let result = self.reload();
+        if result.is_err() {
+            *self.datapath.lock() = None;
+            self.controller_failed.store(true, Ordering::Release);
+            return result;
+        }
+        self.suspended.store(false, Ordering::SeqCst);
+        #[cfg(feature = "builtin")]
+        {
+            self.tx_queue.reset();
+            let state = self.nic_state();
+            let link = crate::publish::LinkSample::carrier_only(state.link_up);
+            crate::publish::publish_link(self.ifname(), link);
+            self.tx_queue.run_wakeups();
+        }
+        Ok(())
+    }
+
+    /// The function did not come out of its reset.
+    pub fn abandon(&self) {
+        self.controller_failed.store(true, Ordering::Release);
+    }
+
+    fn reload(&self) -> Result<(), Mlx4Error> {
+        let hca = self.start_hca()?;
+        if hca.dev_cap != self.dev_cap
+            || (hca.eq_number, hca.uar_index) != (self.eq_number, self.uar_index)
+        {
+            return Err(Mlx4Error::Other("firmware changed over the sleep"));
+        }
+        self.start_port()?;
+        self.refresh_link()
     }
 
     /// Allocate `npages` 4-KiB ICM pages and map them with a VPM
@@ -1314,7 +1481,10 @@ impl Mlx4Eth {
     }
     /// At most one bounded link query per second; permanently stop after HCR timeout.
     pub fn poll_link(&self) {
-        if self.controller_failed.load(Ordering::Acquire) {
+        let Some(_busy) = Busy::enter(&self.link_busy) else {
+            return;
+        };
+        if self.controller_failed.load(Ordering::Acquire) || self.suspended.load(Ordering::SeqCst) {
             return;
         }
         {
@@ -1995,6 +2165,42 @@ pub fn is_probed() -> bool {
     !CONTROLLERS.lock().is_empty()
 }
 
+/// `mlx4_pm_ops`. The reset on resume needs the function itself.
+#[cfg(feature = "builtin")]
+struct Sleep {
+    nic: TcbArc<Mlx4Eth>,
+    device: BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+}
+
+#[cfg(feature = "builtin")]
+impl narf_power::device_pm::DevicePmOps for Sleep {
+    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        self.nic
+            .suspend()
+            .map_err(|_| narf_power::device_pm::DevicePmError::Busy)
+    }
+    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
+        let failed = narf_power::device_pm::DevicePmError::DriverError;
+        reset_function(&self.cap, &self.device).map_err(|_| failed)?;
+        // SAFETY: the function was reset just now.
+        unsafe { self.nic.resume() }.map_err(|_| failed)
+    }
+}
+
+/// `mlx4_reset`, then let the function answer and master the bus.
+#[cfg(feature = "builtin")]
+fn reset_function(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<(), narf_bus::pci::PciError> {
+    narf_bus::mlx4_reset::reset_pf(cap, device)?;
+    let enable = narf_bus::pci::cmd::MEM_SPACE
+        | narf_bus::pci::cmd::BUS_MASTER
+        | narf_bus::pci::cmd::INTX_DISABLE;
+    narf_bus::pci::set_command(cap, device, enable).map(|_| ())
+}
+
 #[cfg(feature = "builtin")]
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
@@ -2071,6 +2277,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         },
     );
     dev.ifname.set(name.clone());
+    let sleep = Sleep {
+        nic: dev.clone(),
+        device,
+        cap,
+    };
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), TcbArc::new(sleep));
     narf_net::iface::install_rx_drain(mlx4_rx_pump_step);
     let _ = narf_net::iface::set_software_gro(&name, true);
 

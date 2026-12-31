@@ -18,10 +18,11 @@
 //! (`PLA_BACKUP`/`PLA_IDR` order by generation, never
 //! invented) → multicast table open → RCR accept filters →
 //! `PLA_RMS` → RX VLAN enable → CR receiver/transmitter
-//! enable → publish netif, post bulk-IN. A 1 s poller tick
-//! samples `PLA_PHYSTATUS` while running; link state is
-//! tracked/logged, not published (no carrier setter export
-//! for module netifs yet).
+//! enable → publish netif, post bulk-IN and the interrupt
+//! endpoint. If a report of that endpoint says that the link
+//! changed (`intr_callback`), `PLA_PHYSTATUS` is read; link
+//! state is tracked/logged, not published (no carrier setter
+//! export for module netifs yet).
 //!
 //! Lifecycle identity: monotonic generation in every
 //! completion/poller cookie; stale generations dropped.
@@ -32,6 +33,9 @@ use crate::codec::{self, RtlGen, RtlVersion};
 
 const NAME: &[u8] = b"r8152-module";
 const MATCH_VENDOR_PRODUCT: u16 = 1 << 0;
+/// The flag of `narf_register_usb_driver` for a driver whose device alone may
+/// move its link into U1 or U2 (`disable_hub_initiated_lpm`).
+const DRIVER_DISABLE_HUB_INITIATED_LPM: u16 = 1 << 6;
 const MAX_DEVICES: usize = 4;
 const CONFIG_BUF: usize = 1024;
 const CTRL_BUF: usize = 64;
@@ -48,6 +52,7 @@ const EV_RX: u64 = 2;
 const EV_TX: u64 = 3;
 const EV_TICK: u64 = 5;
 const EV_LINK: u64 = 6;
+const EV_INTR: u64 = 7;
 
 const ST_CONFIGURE: u32 = 1;
 const ST_SET_CONFIG: u32 = 2;
@@ -133,11 +138,12 @@ struct Device {
     generation: AtomicU64,
     busy: AtomicBool,
     stage: AtomicU32,
-    ticks: AtomicU32,
+    intr_errors: AtomicU32,
     poll_tries: AtomicU32,
     config_value: AtomicU32,
     bulk_in: AtomicU32,
     bulk_out: AtomicU32,
+    intr: AtomicU32,
     version: AtomicU32,
     fe: AtomicBool,
     mac: [AtomicU32; 2],
@@ -146,6 +152,7 @@ struct Device {
     scratch: AtomicU32,
     setup_urb: AtomicU64,
     link_urb: AtomicU64,
+    intr_urb: AtomicU64,
     rx_urb: AtomicU64,
     tx_urb: AtomicU64,
     ctrl_buf: AtomicUsize,
@@ -185,11 +192,12 @@ impl Device {
             generation: AtomicU64::new(0),
             busy: AtomicBool::new(false),
             stage: AtomicU32::new(0),
-            ticks: AtomicU32::new(0),
+            intr_errors: AtomicU32::new(0),
             poll_tries: AtomicU32::new(0),
             config_value: AtomicU32::new(0),
             bulk_in: AtomicU32::new(0),
             bulk_out: AtomicU32::new(0),
+            intr: AtomicU32::new(0),
             version: AtomicU32::new(0),
             fe: AtomicBool::new(false),
             mac: [AtomicU32::new(0), AtomicU32::new(0)],
@@ -198,6 +206,7 @@ impl Device {
             scratch: AtomicU32::new(0),
             setup_urb: AtomicU64::new(0),
             link_urb: AtomicU64::new(0),
+            intr_urb: AtomicU64::new(0),
             rx_urb: AtomicU64::new(0),
             tx_urb: AtomicU64::new(0),
             ctrl_buf: AtomicUsize::new(0),
@@ -347,11 +356,12 @@ extern "C" fn probe_c(dev_token: u64) -> i32 {
         .store(u32::from(f.bulk_in_ep), Ordering::Relaxed);
     dev.bulk_out
         .store(u32::from(f.bulk_out_ep), Ordering::Relaxed);
+    dev.intr.store(u32::from(f.intr_ep), Ordering::Relaxed);
     dev.ifindex.store(0, Ordering::Relaxed);
     dev.link_byte.store(0xFF, Ordering::Relaxed);
-    dev.ticks.store(0, Ordering::Relaxed);
+    dev.intr_errors.store(0, Ordering::Relaxed);
     dev.poll_tries.store(0, Ordering::Relaxed);
-    // 1 ms poller: reset poll pacing + 1 s link sampling.
+    // 1 ms poller: reset poll pacing.
     // Under the lock: the poller may run on another CPU before the first
     // request is out, and a tick that finds stage 0 retires it.
     dev.lock();
@@ -442,6 +452,7 @@ fn submit_setup(dev: &Device, slot: usize, stage: u32) -> i32 {
             let endpoints = [
                 dev.bulk_in.load(Ordering::Relaxed) as u8,
                 dev.bulk_out.load(Ordering::Relaxed) as u8,
+                dev.intr.load(Ordering::Relaxed) as u8,
             ];
             let mut urb = 0u64;
             // SAFETY: endpoints readable; urb writable.
@@ -449,7 +460,7 @@ fn submit_setup(dev: &Device, slot: usize, stage: u32) -> i32 {
                 narf_usb_configure(
                     token,
                     endpoints.as_ptr(),
-                    2,
+                    endpoints.len(),
                     on_event as usize,
                     cookie(dev, slot, EV_SETUP),
                     &mut urb,
@@ -562,22 +573,71 @@ fn on_tick(dev: &Device, slot: usize) -> i32 {
             advance(dev, slot, ST_CR_POLL);
             0
         }
-        ST_RUNNING => {
-            if dev.ticks.fetch_add(1, Ordering::AcqRel) + 1 >= 1000 {
-                dev.ticks.store(0, Ordering::Release);
-                if dev.link_urb.load(Ordering::Acquire) == 0 {
-                    let (rt, req, value, index) =
-                        codec::ocp_read_setup(codec::MCU_TYPE_PLA, codec::PLA_PHYSTATUS & !3);
-                    if let Ok(urb) = control(dev, slot, EV_LINK, rt, req, value, index, None, 4) {
-                        dev.link_urb.store(urb, Ordering::Release);
-                    }
-                }
-            }
-            0
-        }
-        ST_STOPPED | ST_FAILED | 0 => 1,
+        ST_RUNNING | ST_STOPPED | ST_FAILED | 0 => 1,
         _ => 0,
     }
+}
+
+fn submit_intr(dev: &Device, slot: usize) {
+    let mut urb = 0u64;
+    // SAFETY: IN transfer; urb writable; callback mapped.
+    let rc = unsafe {
+        narf_usb_submit(
+            dev.token.load(Ordering::Acquire),
+            dev.intr.load(Ordering::Relaxed) as u8,
+            core::ptr::null(),
+            codec::INTR_LEN,
+            on_event as usize,
+            cookie(dev, slot, EV_INTR),
+            &mut urb,
+        )
+    };
+    dev.intr_urb
+        .store(if rc == 0 { urb } else { 0 }, Ordering::Release);
+}
+
+/// `intr_callback`.
+fn on_intr(dev: &Device, slot: usize) {
+    let urb = dev.intr_urb.load(Ordering::Acquire);
+    if urb == 0 {
+        return;
+    }
+    let mut report = [0u8; codec::INTR_LEN];
+    let mut n = 0usize;
+    // SAFETY: report writable for its length; n writable.
+    let status = unsafe {
+        narf_usb_poll(
+            dev.token.load(Ordering::Acquire),
+            urb,
+            report.as_mut_ptr(),
+            report.len(),
+            &mut n,
+        )
+    };
+    if status == EAGAIN {
+        return;
+    }
+    dev.intr_urb.store(0, Ordering::Release);
+    if status == ENODEV || dev.stage.load(Ordering::Acquire) != ST_RUNNING {
+        return;
+    }
+    if status == 0 {
+        dev.intr_errors.store(0, Ordering::Relaxed);
+        let last = u8::try_from(dev.link_byte.load(Ordering::Acquire));
+        let last = last.ok().filter(|&byte| byte != 0xFF);
+        let report = &report[..n.min(codec::INTR_LEN)];
+        if codec::link_changed(report, last) && dev.link_urb.load(Ordering::Acquire) == 0 {
+            let (rt, req, value, index) =
+                codec::ocp_read_setup(codec::MCU_TYPE_PLA, codec::PLA_PHYSTATUS & !3);
+            if let Ok(urb) = control(dev, slot, EV_LINK, rt, req, value, index, None, 4) {
+                dev.link_urb.store(urb, Ordering::Release);
+            }
+        }
+    } else if dev.intr_errors.fetch_add(1, Ordering::Relaxed) + 1 >= codec::MAX_INTR_ERRORS {
+        log(b"r8152: no more link reports\n");
+        return;
+    }
+    submit_intr(dev, slot);
 }
 
 fn on_link(dev: &Device) {
@@ -758,7 +818,6 @@ fn publish(dev: &Device, slot: usize) {
         return;
     }
     dev.ifindex.store(ifindex, Ordering::Release);
-    dev.ticks.store(0, Ordering::Release);
     dev.stage.store(ST_RUNNING, Ordering::Release);
     log_num(
         b"r8152: module driver bound ifindex ",
@@ -766,6 +825,7 @@ fn publish(dev: &Device, slot: usize) {
         b"\n",
     );
     submit_rx(dev, slot);
+    submit_intr(dev, slot);
 }
 
 fn submit_rx(dev: &Device, slot: usize) {
@@ -996,6 +1056,10 @@ extern "C" fn on_event(cookie_value: u64) -> i32 {
             on_link(dev);
             0
         }
+        EV_INTR => {
+            on_intr(dev, slot);
+            0
+        }
         _ => 0,
     };
     dev.unlock();
@@ -1010,7 +1074,7 @@ pub fn register() {
             narf_register_usb_driver(
                 NAME.as_ptr(),
                 NAME.len(),
-                MATCH_VENDOR_PRODUCT,
+                MATCH_VENDOR_PRODUCT | DRIVER_DISABLE_HUB_INITIATED_LPM,
                 vendor,
                 product,
                 0,
@@ -1041,6 +1105,7 @@ pub fn exit() {
         for urb in [
             dev.setup_urb.swap(0, Ordering::AcqRel),
             dev.link_urb.swap(0, Ordering::AcqRel),
+            dev.intr_urb.swap(0, Ordering::AcqRel),
             dev.rx_urb.swap(0, Ordering::AcqRel),
             dev.tx_urb.swap(0, Ordering::AcqRel),
         ] {

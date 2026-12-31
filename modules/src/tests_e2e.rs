@@ -2806,7 +2806,11 @@ kernel_test_in!("modules/e2e/amdgpu", e2e_amdgpu_module_registration);
 fn e2e_ccp_module_registration() -> TestResult {
     use narf_bus::driver_match::{__module_thunk_for_test, count, registered};
 
-    const CCP_IDS: [u16; 4] = [0x1456, 0x1468, 0x1486, 0x15df];
+    // Four functions with a CCP, and eight with a PSP alone.
+    const CCP_IDS: [u16; 12] = [
+        0x1456, 0x1468, 0x1486, 0x15df, 0x14ca, 0x15c7, 0x1649, 0x1134, 0x17e0, 0x156e, 0x17d8,
+        0x115a,
+    ];
     let Some(initramfs) = narf_initramfs::staged() else {
         return TestResult::Skip("kernel booted without a test initramfs");
     };
@@ -2866,8 +2870,8 @@ fn e2e_ccp_module_registration() -> TestResult {
     let ids_ok = CCP_IDS
         .iter()
         .all(|&id| __module_thunk_for_test(0x1022, id).is_some())
-        // PSP-only functions and the v3 CCP must not be claimed.
-        && [0x1537u16, 0x1649, 0x14ca, 0x15c7, 0xffff]
+        // The v3 CCP must not be claimed.
+        && [0x1537u16, 0xffff]
             .iter()
             .all(|&id| __module_thunk_for_test(0x1022, id).is_none());
     // No device context: refused before any device access.
