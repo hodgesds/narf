@@ -14,6 +14,16 @@ rearms it after servicing the device.
 
 ## 3. Public interface
 
+FocalTech FT3658 touch (`focaltech_ft3658`, issue #5685) and the
+`gpio-keys` consumer (`gpio_keys`) are host/fixture driver models:
+DT admission is fail-closed and DT-generic (no hard-coded banks,
+pins, or chip ID; firmware/calibration blobs are refused), SPI
+framing/CRC and report decoding reject malformed input atomically,
+MT slots render Linux protocol-B evdev, and gpio-keys buttons
+resolve against the GS201 pinctrl parse with debounce before any
+evdev event. Hardware access goes through SPI/GPIO seams the
+wiring slice supplies; silicon validation is owed and disclosed.
+
 AMD SFH `DmaReportBuffers::new_for(dma, domain)` retains the probed MP2
 requester for every later report allocation. The legacy `new(domain)` is a
 direct-DMA fixture provider and refuses allocation under PerDomain mode.

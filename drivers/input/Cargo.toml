@@ -40,6 +40,7 @@ narf-driver-runtime = { path = "../runtime" }
 narf-power          = { path = "../../power" }
 narf-io             = { path = "../../io" }
 narf-memory         = { path = "../../memory" }
+narf-pinctrl        = { path = "../../pinctrl" }
 async-trait         = "0.1"
 
 [features]
