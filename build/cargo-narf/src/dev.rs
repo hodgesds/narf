@@ -4639,15 +4639,74 @@ fn effective_qemu_queues() -> usize {
 }
 
 fn workspace_root() -> Result<PathBuf> {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR")
-        .context("CARGO_MANIFEST_DIR not set — run via `cargo narf`")?;
-    let root = Path::new(&manifest)
-        .parent()
-        .ok_or_else(|| anyhow!("manifest dir has no parent"))?
-        .parent()
-        .ok_or_else(|| anyhow!("manifest dir has no grandparent"))?
-        .to_path_buf();
-    Ok(root)
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        if !manifest.is_empty() {
+            let root = Path::new(&manifest)
+                .parent()
+                .ok_or_else(|| anyhow!("manifest dir has no parent"))?
+                .parent()
+                .ok_or_else(|| anyhow!("manifest dir has no grandparent"))?
+                .to_path_buf();
+            return Ok(root);
+        }
+    }
+    // The prebuilt CI binary is invoked directly as `cargo-narf`, not
+    // through cargo, so CARGO_MANIFEST_DIR is unset. It still runs inside
+    // a checkout: find the root from GITHUB_WORKSPACE or the cwd.
+    if let Ok(github_workspace) = std::env::var("GITHUB_WORKSPACE") {
+        if let Some(root) = workspace_root_from(Path::new(&github_workspace)) {
+            return Ok(root);
+        }
+    }
+    let cwd = std::env::current_dir().context("cannot read current directory")?;
+    workspace_root_from(&cwd).ok_or_else(|| {
+        anyhow!(
+            "CARGO_MANIFEST_DIR not set and no NARF checkout found from {} — \
+             run via `cargo narf` or from inside the checkout",
+            cwd.display()
+        )
+    })
+}
+
+/// The checkout root at or above `start`, identified by the cargo-narf
+/// manifest under it. `None` when `start` is outside a checkout.
+fn workspace_root_from(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| {
+            dir.join("Cargo.toml").is_file() && dir.join("build/cargo-narf/Cargo.toml").is_file()
+        })
+        .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod workspace_root_tests {
+    use super::*;
+
+    #[test]
+    fn finds_root_from_nested_dir_and_rejects_outside() {
+        let base = std::env::temp_dir().join(format!(
+            "narf-workspace-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let nested = base.join("build/cargo-narf/src");
+        std::fs::create_dir_all(&nested).expect("create nested");
+        std::fs::write(base.join("Cargo.toml"), "").expect("root manifest");
+        std::fs::write(base.join("build/cargo-narf/Cargo.toml"), "").expect("tool manifest");
+        assert_eq!(workspace_root_from(&nested), Some(base.clone()));
+        assert_eq!(workspace_root_from(&base), Some(base.clone()));
+        let outside = base.join("elsewhere");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        // A lone Cargo.toml without the cargo-narf manifest is no checkout:
+        // remove the markers and the same tree no longer resolves.
+        std::fs::remove_file(base.join("build/cargo-narf/Cargo.toml")).expect("remove marker");
+        assert_eq!(workspace_root_from(&nested), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 /// Args for `cargo narf build build-module`.
