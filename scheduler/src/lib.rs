@@ -8606,7 +8606,7 @@ fn enqueue_retarget(
         && STEAL_ENABLED.load(Ordering::Acquire)
         && slot.awake.executor_runnable()
         && (!slot.awake.mm.is_user() || user_task_smp_enabled())
-        && slot_is_dispatchable(&slot, narf_time::now_cycles())
+        && slot_is_dispatchable(slot, narf_time::now_cycles())
     {
         refresh_slot_affinity(slot);
         let allowed = slot.spec.affinity.allowed.mask();
@@ -8628,8 +8628,8 @@ fn enqueue_retarget(
                 return Some((target, Some(cell)));
             }
         }
-        if slot_is_dispatchable(&slot, narf_time::now_cycles()) {
-            deadline::queued(cpu, &slot);
+        if slot_is_dispatchable(slot, narf_time::now_cycles()) {
+            deadline::queued(cpu, slot);
         }
     }
     // And for a task whose wake did not look for the CPU that costs the least.
