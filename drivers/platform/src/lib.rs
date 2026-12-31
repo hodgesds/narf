@@ -95,6 +95,10 @@ pub mod ec_hotkeys;
 pub mod edac;
 pub mod fan;
 pub mod gpio_dt;
+/// BCM4775 GNSS model for panther (Pixel 7 D4, #5729):
+/// DT admission, GPIO handshake, opaque-SSP fail-closed
+/// gate, NMEA GGA/RMC fix decode.
+pub mod bcm4775_gnss;
 /// GS201 clock providers (CMU_TOP/APM/MISC + stock vendor
 /// node, Pixel 7 Wave A #5677): DT-bound, ignore-unused by
 /// default; binds nothing where the nodes are absent.
