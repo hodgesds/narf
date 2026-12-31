@@ -24,6 +24,18 @@ resolve against the GS201 pinctrl parse with debounce before any
 evdev event. Hardware access goes through SPI/GPIO seams the
 wiring slice supplies; silicon validation is owed and disclosed.
 
+Cirrus CS40L26A haptics (`cirrus_cs40l26a`, issue #5738) is the
+same shape: DT admission requires the described protection
+ceilings and raw LRA tuning cells and refuses firmware blobs,
+FF admission takes rumble and sine-periodic effects only within
+a stated playback policy cap, and the playback state machine
+refuses to drive the LRA until the wiring slice has applied the
+DT ceilings unchanged through the abstract bus seam. Register
+map, DSP firmware, and IRQ encoding are unknown and not
+invented; any IRQ latches a fault until bring-up. Exynos HSI2C
+transport, evdev FF registration, and silicon validation are
+the wiring/silicon remainder.
+
 AMD SFH `DmaReportBuffers::new_for(dma, domain)` retains the probed MP2
 requester for every later report allocation. The legacy `new(domain)` is a
 direct-DMA fixture provider and refuses allocation under PerDomain mode.
