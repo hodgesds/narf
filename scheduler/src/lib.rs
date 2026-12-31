@@ -7174,14 +7174,20 @@ fn publish_task_affinity(id: TaskId, affinity: Affinity, affinity_generation: u6
     if let AffinitySlot::Moved(target, slot) =
         take_affinity_slot(id, affinity, affinity_generation, spread)
     {
-        enqueue_on(target, slot, policy::TaskEnqueueReason::Migrated);
+        enqueue_on(
+            target,
+            slot.into_inner(),
+            policy::TaskEnqueueReason::Migrated,
+        );
     }
 }
 
 /// What [`take_affinity_slot`] found.
 enum AffinitySlot {
-    /// Lifted out of its queue, for this CPU.
-    Moved(usize, TaskSlot),
+    /// Lifted out of its queue, for this CPU. Boxed: a `TaskSlot`
+    /// is over a kilobyte, and carrying it inline made every
+    /// `AffinitySlot` that large.
+    Moved(usize, TcbBox<TaskSlot>),
     /// Updated in place, or running: nothing to enqueue.
     Settled,
 }
@@ -7232,7 +7238,7 @@ fn take_affinity_slot(
             } else {
                 requeue_cpu_for_affinity(affinity, cpu)
             };
-            return AffinitySlot::Moved(target, moved);
+            return AffinitySlot::Moved(target, TcbBox::new(moved));
         }
 
         let parked = {
@@ -7256,7 +7262,7 @@ fn take_affinity_slot(
             // the CPU it is leaving; take the node along.
             unlink_parked_wake(cpu, &entry.slot.awake);
             let target = requeue_cpu_for_affinity(affinity, cpu);
-            return AffinitySlot::Moved(target, entry.slot);
+            return AffinitySlot::Moved(target, TcbBox::new(entry.slot));
         }
     }
 
