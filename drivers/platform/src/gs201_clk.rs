@@ -449,7 +449,7 @@ impl<I: CmuIo> CmuProvider<I> {
                 // pll_0517x/pll_0518x (clk-pll.c).
                 let mdiv = u64::from((val >> 16) & 0x3ff);
                 let pdiv = u64::from((val >> 8) & 0x3f);
-                let sdiv = (val & 0x7) as u32;
+                let sdiv = val & 0x7;
                 if mdiv == 0 || pdiv == 0 {
                     return Err(ClockError::RateUnknown);
                 }
