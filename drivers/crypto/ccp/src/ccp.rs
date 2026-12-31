@@ -99,7 +99,7 @@ use narf_bus::{BusDevice, BusDeviceCap, MatchKind, MmioRegion, PciMatch, ProbeEr
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::{shared_arc, SharedRegistryLock};
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::tcb_map::TcbQueue;
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
 
