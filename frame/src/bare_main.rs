@@ -836,6 +836,91 @@ fn try_install_early_fb_console(fb_info: narf_boot::info::FramebufferInfo) {
     );
 }
 
+/// Banner + bootloader handoff dump for a framebuffer-only
+/// board (Pixel 7/panther, #5675): with no UART, the first
+/// thing the screen must answer is what ABL actually handed
+/// over — `/memory`, `/reserved-memory`, `/chosen` bootargs,
+/// and the simple-framebuffer node — because every one of
+/// those is a runtime patch the stock DTB does not contain.
+/// Called right after the early FB console installs, so the
+/// dump paints through the console hook (and reaches serial
+/// too where one exists). Panics after this point take the
+/// same hook via the panic sink.
+#[cfg(target_arch = "aarch64")]
+fn dump_boot_handoff(info: &narf_boot::info::BootInfo) {
+    let _ = writeln!(console::Writer, "NARF panther M1: framebuffer console up");
+    let Some(dtb_phys) = info.dtb_phys else {
+        let _ = writeln!(console::Writer, "  handoff: no DTB");
+        return;
+    };
+    let _ = writeln!(console::Writer, "  handoff: DTB at {:#x}", dtb_phys.raw());
+    // SAFETY: the DTB is in DRAM the TTBR1 linear map covers
+    // (boot.S maps the RAM GiB and, on panther, the rest of
+    // DRAM); discover caps the size and checks the magic.
+    let blob = unsafe {
+        narf_firmware_fdt::discover(dtb_phys.kernel_ptr::<u8>() as usize, 4 * 1024 * 1024)
+    };
+    let Some(blob) = blob else {
+        let _ = writeln!(console::Writer, "  handoff: DTB does not parse");
+        return;
+    };
+    let mut ranges = [narf_firmware_fdt::Reservation::default(); 16];
+    let n = narf_firmware_fdt::copy_memory_ranges(blob, &mut ranges);
+    for r in &ranges[..n] {
+        let _ = writeln!(console::Writer, "  /memory {:#x} + {:#x}", r.addr, r.size);
+    }
+    if n == 0 {
+        let _ = writeln!(console::Writer, "  /memory: absent");
+    }
+    let mut reserved = [narf_firmware_fdt::ReservedRegion::default(); 64];
+    let n = narf_firmware_fdt::copy_reserved_memory_ranges(blob, &mut reserved);
+    for r in &reserved[..n] {
+        let _ = writeln!(
+            console::Writer,
+            "  /reserved-memory {:#x} + {:#x}{}",
+            r.addr,
+            r.size,
+            if r.no_map { " no-map" } else { "" }
+        );
+    }
+    match narf_firmware_fdt::chosen_bootargs(blob) {
+        Some(args) => {
+            let args = args.as_str();
+            let shown = args.get(..args.len().min(240)).unwrap_or(args);
+            let _ = writeln!(console::Writer, "  /chosen bootargs: {shown}");
+        }
+        None => {
+            let _ = writeln!(console::Writer, "  /chosen bootargs: absent");
+        }
+    }
+    match narf_firmware_fdt::simplefb::simple_framebuffer_node(blob) {
+        Some(node) => {
+            let _ = writeln!(
+                console::Writer,
+                "  simple-framebuffer {:#x} + {:#x} {}x{} stride {} format {:?}",
+                node.base,
+                node.size,
+                node.width,
+                node.height,
+                node.stride,
+                node.format
+            );
+        }
+        None => {
+            let _ = writeln!(console::Writer, "  simple-framebuffer: absent");
+        }
+    }
+    for region in info.memory_map {
+        let _ = writeln!(
+            console::Writer,
+            "  usable {:#x} + {:#x} {:?}",
+            region.start.raw(),
+            region.len,
+            region.kind
+        );
+    }
+}
+
 /// The git commit this kernel was built from, NUL-padded, for the boot
 /// header. `cargo narf` writes it into the linked image
 /// (`build/cargo-narf/src/dev/build_commit.rs`); a plain `cargo build`
@@ -1277,6 +1362,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         let uart_kind = match console_kind {
             narf_firmware_fdt::console::ConsoleKind::Pl011 => UartKind::Pl011,
             narf_firmware_fdt::console::ConsoleKind::Bcm2835Aux => UartKind::Bcm2835Aux,
+            narf_firmware_fdt::console::ConsoleKind::None => UartKind::None,
         };
         console::early_init_with_clock(console_base, uart_kind, console_clock_hz);
 
@@ -3905,6 +3991,18 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         // (`smoke_zone_isolation`). Same release the x86_64
                         // arm makes after `init_mmu`.
                         narf_memory::release_early_ceiling();
+
+                        // Framebuffer-only board (panther, #5675):
+                        // install the early FB console as soon as
+                        // ioremap can map the scanout, then dump
+                        // the bootloader handoff to it. The
+                        // generic scanout was registered from
+                        // BootInfo earlier; Stage::Device's
+                        // simplefb consumer then sees it taken.
+                        if let Some(fb_info) = info.framebuffer {
+                            try_install_early_fb_console(fb_info);
+                            dump_boot_handoff(&info);
+                        }
 
                         let s = narf_memory::frame_stats();
                         let _ = writeln!(

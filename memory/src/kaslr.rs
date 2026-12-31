@@ -108,7 +108,16 @@ pub const KERNEL_LINK_BASE: u64 = if cfg!(target_arch = "aarch64") {
     // Linux keeps the same two: `kimage_voffset` for `__pa_symbol()` and
     // `PAGE_OFFSET` for the linear map, with `__virt_to_phys` dispatching on
     // which range an address is in.
-    0xFFFF_FF7F_8000_0000
+    // Panther (#5675) links 0x4000_0000 higher (DRAM at
+    // 0x8000_0000) and shifts the voffset down by the same
+    // amount, so the image VA window is unchanged and only this
+    // conversion base moves. `cargo narf --board panther` sets
+    // the cfg and the matching linker defsym together.
+    if cfg!(narf_board_panther) {
+        0xFFFF_FF7F_4000_0000
+    } else {
+        0xFFFF_FF7F_8000_0000
+    }
 } else {
     0xFFFF_FFFF_8000_0000
 };

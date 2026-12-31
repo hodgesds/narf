@@ -11,7 +11,8 @@
 use narf_memory::{PhysAddr, VirtAddr};
 
 use crate::info::{
-    validate_memory_map, BootError, BootInfo, MemRegion, MemRegionKind, RawBootInfo,
+    validate_memory_map, BootError, BootInfo, FramebufferInfo, MemRegion, MemRegionKind,
+    RawBootInfo,
 };
 use narf_firmware_fdt::{Reservation, ReservedRegion};
 
@@ -60,6 +61,12 @@ static CONSOLE_CLOCK_HZ: core::sync::atomic::AtomicU32 =
 /// boot warnings use the right register model).
 static CONSOLE_IS_AUX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Whether there is no boot UART at all ([`select_console`]
+/// found a devicetree describing none the early console can
+/// drive — Pixel 7/GS201, #5675). [`uart_putc`] is then a
+/// no-op: the QEMU PL011 address is some other device there.
+static CONSOLE_NONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Whether the boot page tables map `base` as Device memory. QEMU virt's
 /// layout maps the first GiB Device; a board the loader put below 1 GiB
 /// (`low_board`, see `frame::aarch64::loaded_low`) has RAM there and its
@@ -106,6 +113,17 @@ pub unsafe fn select_console(
         .filter(|node| boot_device_window(node.base, low_board));
     let (base, clock_hz, kind) = match node {
         Some(node) => (node.base, node.clock_hz, node.kind),
+        // A devicetree that describes no usable UART is a board
+        // fact, not a missing handoff: GS201's Exynos UARTs are
+        // disabled and there is no PL011, so falling back to
+        // QEMU virt's PL011 address would poke an unrelated
+        // device (#5675). The framebuffer console is the output.
+        // An EFI handoff is the exception: SPCR may still name
+        // the console UART, and the fallback stands until it
+        // does. No devicetree at all keeps the QEMU fallback.
+        None if blob.is_some_and(|b| narf_firmware_fdt::chosen_efi_params(b).is_none()) => {
+            (0, None, narf_firmware_fdt::console::ConsoleKind::None)
+        }
         None => (
             PL011_QEMU_VIRT,
             Some(24_000_000),
@@ -116,6 +134,10 @@ pub unsafe fn select_console(
     CONSOLE_CLOCK_HZ.store(clock_hz.unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
     CONSOLE_IS_AUX.store(
         kind == narf_firmware_fdt::console::ConsoleKind::Bcm2835Aux,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    CONSOLE_NONE.store(
+        kind == narf_firmware_fdt::console::ConsoleKind::None,
         core::sync::atomic::Ordering::Relaxed,
     );
     (PhysAddr::new(base), clock_hz, kind)
@@ -169,6 +191,7 @@ pub fn select_spcr_console(base: u64, low_board: bool) -> bool {
     // SPCR states no UARTCLK; none is invented (firmware baud stands).
     CONSOLE_CLOCK_HZ.store(0, core::sync::atomic::Ordering::Relaxed);
     CONSOLE_IS_AUX.store(false, core::sync::atomic::Ordering::Relaxed);
+    CONSOLE_NONE.store(false, core::sync::atomic::Ordering::Relaxed);
     true
 }
 
@@ -212,14 +235,17 @@ pub const MAX_MEM_REGIONS: usize = 64;
 const MAX_EFI_RAM_RANGES: usize = 48;
 
 /// Most pieces one RAM range may fall into, and most entries read from
-/// each devicetree list of ranges.
-const MAX_DT_RANGES: usize = 16;
+/// each devicetree list of ranges. 64 because panther's static
+/// `/reserved-memory` alone has 23 regions inside the first RAM
+/// GiB (#5675); truncating that list would donate modem/TEE/
+/// bootloader carveouts to the allocator.
+const MAX_DT_RANGES: usize = 64;
 
 /// RAM before the reservations are cut out: the EFI memory map's usable
 /// ranges, or the devicetree's `/memory`. Static, as it is too large for
 /// the boot path's stack frames.
-static mut RAM_RANGES: [Reservation; MAX_EFI_RAM_RANGES] =
-    [Reservation { addr: 0, size: 0 }; MAX_EFI_RAM_RANGES];
+static mut RAM_RANGES: [Reservation; MAX_DT_RANGES] =
+    [Reservation { addr: 0, size: 0 }; MAX_DT_RANGES];
 
 static mut MEMORY_MAP: [MemRegion; MAX_MEM_REGIONS] = [MemRegion {
     start: PhysAddr::new(0),
@@ -382,6 +408,9 @@ const AUX_LSR_TX_EMPTY: u32 = 1 << 5;
 /// boot forever to deliver a warning — dropping the tail of the
 /// warning beats never booting.
 fn uart_putc(byte: u8) {
+    if CONSOLE_NONE.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     // Reach the UART through the high-VA device window
     // (`KERNEL_PHYS_OFFSET | phys`) — the same alias `parse_raw`
     // publishes as `BootInfo::uart_virt` and the console uses after
@@ -767,6 +796,25 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
             kind: MemRegionKind::Reserved,
         });
 
+    // Bootloader-patched simple-framebuffer (#5675): ABL on
+    // panther is expected to describe the scanout it left up
+    // this way (the stock DTB has no such node — it is a
+    // runtime patch, unverified until hardware). Only a
+    // presentable, geometry-valid node becomes the generic
+    // framebuffer; anything else is left for the Stage::Device
+    // consumer to name. The region is reserved below so the
+    // allocator cannot hand the scanout to the buddy.
+    let simplefb = dtb
+        .and_then(narf_firmware_fdt::simplefb::simple_framebuffer_node)
+        .filter(|node| node.format.presentable() && node.geometry_valid());
+    let framebuffer = simplefb.map(|node| FramebufferInfo {
+        addr: PhysAddr::new(node.base),
+        width: node.width,
+        height: node.height,
+        pitch: node.stride,
+        bpp: node.format.bpp(),
+    });
+
     let regions = if let Some(blob) = dtb {
         // Linux-compatible early scan: obtain RAM from the EFI memory map
         // (efi_init → reserve_regions), or from `/memory` on a boot without
@@ -782,7 +830,7 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
                 let soft_reserve = bootargs
                     .as_ref()
                     .is_none_or(|args| efi_soft_reserve(args.as_bytes()));
-                efi_ram_ranges(map, soft_reserve, memory)
+                efi_ram_ranges(map, soft_reserve, &mut memory[..MAX_EFI_RAM_RANGES])
             }
             None => narf_firmware_fdt::copy_memory_ranges(blob, &mut memory[..MAX_DT_RANGES]),
         };
@@ -845,6 +893,16 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
             size: blob.len() as u64,
         };
         reservation_len += 1;
+        if let Some(node) = simplefb {
+            if reservation_len == reservations.len() {
+                return Err(BootError::MemoryMapTooLarge);
+            }
+            reservations[reservation_len] = Reservation {
+                addr: node.base,
+                size: node.size,
+            };
+            reservation_len += 1;
+        }
         // efi_esrt_init → efi_mem_reserve: an ESRT in boot-services data
         // stays out of the allocator. Optional: a full table skips it.
         if let Some((lo, hi)) = esrt_reservation() {
@@ -1046,7 +1104,7 @@ pub unsafe fn parse_raw(raw: &RawBootInfo, low_board: bool) -> Result<BootInfo, 
             .and_then(|tables| tables.acpi_rsdp())
             .map(PhysAddr::new),
         initramfs,
-        framebuffer: None,
+        framebuffer,
     })
 }
 
