@@ -47,7 +47,19 @@ gles_target = "3.1"
 [firmware]
 # Redistributable linux-firmware blob; installed into the rootfs by
 # the rootfs lane, never committed to this repo.
-path = "arm/mali/arch10.8/mali_csffw.bin"
+# CORRECTION (#5737, supersedes the arch10.8 path pinned in #5716):
+# arm/mali/arch10.8/mali_csffw.bin is the G610 generation, not G710.
+# G710/G510/G310 arrived with arch10.10 and arch10.12 declarations;
+# which minor panther's G710 reports is unread GPU_ID fact [unknown
+# until silicon]. The rootfs therefore installs BOTH candidates and
+# the Panthor probe selects by the reported arch, refusing any
+# other minor (including 10.8) fail-closed.
+paths = [
+  "arm/mali/arch10.10/mali_csffw.bin",
+  "arm/mali/arch10.12/mali_csffw.bin",
+]
+selected_by = "GPU_ID arch minor read at probe (10.10 or 10.12); unknown/mismatch refuses"
+excluded_path = "arm/mali/arch10.8/mali_csffw.bin (G610 generation; never load on G710)"
 source = "linux-firmware (LICENCE.mali_csffw, redistributable)"
 committed = false
 
@@ -104,7 +116,7 @@ host_checks = [
   "python3 -m pytest packaging/panther-gpu/test_panther_gpu.py (or plain python3 run)",
 ]
 silicon_checks = [
-  "dmesg: panthor probes, mali_csffw.bin loads, no firmware-missing error",
+  "dmesg: panthor probes, GPU_ID arch minor recorded (10.10 or 10.12), matching mali_csffw.bin loads, no firmware-missing error; arch10.8 must never be requested on G710",
   "ls -l /dev/dri/by-path/ -- record DECON and Panthor card/render nodes",
   "eglinfo -B: renderer Mali-G710, OpenGL ES 3.1 (llvmpipe/softpipe = FAIL)",
   "kmscube on DECON card renders via GBM/EGL",

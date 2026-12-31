@@ -36,7 +36,16 @@ REQUIRED_ROOTFS_FILES = {
     "EGL library": ("libEGL.so.1",),
     "GLESv2 library": ("libGLESv2.so.2",),
 }
-FIRMWARE_REL = "arm/mali/arch10.8/mali_csffw.bin"
+# G710 CSF firmware candidates. arch10.8 is the G610 generation
+# (the path #5716 pinned in error; corrected in #5737): it must
+# never satisfy a G710 rootfs check. Which of 10.10/10.12 panther
+# reports is unread GPU_ID fact, so until silicon reads it the
+# rootfs carries both and the probe selects.
+FIRMWARE_CANDIDATES = {
+    10: "arm/mali/arch10.10/mali_csffw.bin",
+    12: "arm/mali/arch10.12/mali_csffw.bin",
+}
+FIRMWARE_EXCLUDED = "arm/mali/arch10.8/mali_csffw.bin"
 
 
 def parse_version(text):
@@ -60,8 +69,13 @@ def check_manifest(manifest):
     if mesa.get("g710_patch_required") is not True:
         problems.append("manifest: g710_patch_required must stay true until upstream lists G710")
     firmware = manifest.get("firmware", {})
-    if firmware.get("path") != FIRMWARE_REL:
-        problems.append(f"manifest: firmware path must be {FIRMWARE_REL}")
+    if firmware.get("paths") != [FIRMWARE_CANDIDATES[m] for m in sorted(FIRMWARE_CANDIDATES)]:
+        problems.append(
+            "manifest: firmware paths must be the G710 candidates "
+            f"{sorted(FIRMWARE_CANDIDATES.values())} (arch10.8 is G610, not G710)"
+        )
+    if "path" in firmware:
+        problems.append("manifest: firmware.path is the pre-#5737 single-path schema; use paths")
     if firmware.get("committed") is not False:
         problems.append("manifest: firmware must never be committed")
     if manifest.get("compositor", {}).get("cpu_fallback_allowed") is not False:
@@ -94,7 +108,7 @@ def check_renderer(renderer):
     return []
 
 
-def check_rootfs(rootfs):
+def check_rootfs(rootfs, gpu_arch_minor=None):
     problems = []
     rootfs = Path(rootfs)
     if not rootfs.is_dir():
@@ -103,12 +117,37 @@ def check_rootfs(rootfs):
         found = any((rootfs / lib / rel).exists() for lib in LIB_DIRS for rel in rels)
         if not found:
             problems.append(f"rootfs: missing {label} ({', '.join(rels)})")
-    firmware = any(
-        (rootfs / base / FIRMWARE_REL).exists()
-        for base in ("usr/lib/firmware", "lib/firmware")
-    )
-    if not firmware:
-        problems.append(f"rootfs: missing CSF firmware {FIRMWARE_REL} (install from linux-firmware, never commit)")
+    def firmware_present(rel):
+        return any(
+            (rootfs / base / rel).exists()
+            for base in ("usr/lib/firmware", "lib/firmware")
+        )
+
+    if gpu_arch_minor is not None:
+        # GPU_ID has been read: exactly that arch's firmware
+        # is required, and an unknown minor fails closed.
+        rel = FIRMWARE_CANDIDATES.get(gpu_arch_minor)
+        if rel is None:
+            problems.append(
+                f"gpu arch10.{gpu_arch_minor} is not a declared G710 CSF "
+                f"firmware arch {sorted(FIRMWARE_CANDIDATES)}; refusing to guess"
+            )
+        elif not firmware_present(rel):
+            problems.append(
+                f"rootfs: missing CSF firmware {rel} for GPU_ID arch10.{gpu_arch_minor} "
+                "(install from linux-firmware, never commit)"
+            )
+    else:
+        # GPU_ID unread: both candidates must be installed so
+        # whichever arch silicon reports is present. The G610
+        # arch10.8 file satisfies neither.
+        for minor, rel in sorted(FIRMWARE_CANDIDATES.items()):
+            if not firmware_present(rel):
+                problems.append(
+                    f"rootfs: missing CSF firmware {rel} (GPU_ID arch unread; "
+                    "both arch10.10 and arch10.12 candidates required, "
+                    "arch10.8 is G610 and does not count)"
+                )
     return problems
 
 
@@ -140,6 +179,9 @@ def main(argv=None):
     parser.add_argument("--patched-g710", action="store_true",
                         help="confirm the packaged Mesa carries the G710 model entry")
     parser.add_argument("--renderer", help="EGL renderer string from eglinfo, if known")
+    parser.add_argument("--gpu-arch-minor", type=int,
+                        help="GPU_ID arch minor read from silicon (10 or 12); "
+                             "omit while unread and both candidates are required")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
@@ -153,7 +195,7 @@ def main(argv=None):
             manifest["mesa"]["minimum_version"],
         )
     if args.rootfs:
-        problems += check_rootfs(args.rootfs)
+        problems += check_rootfs(args.rootfs, gpu_arch_minor=args.gpu_arch_minor)
         if not args.mesa_version:
             problems.append("rootfs check needs --mesa-version (and --patched-g710 if applicable)")
     if args.renderer:

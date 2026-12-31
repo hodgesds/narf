@@ -19,7 +19,7 @@ packaging must carry a patched Mesa. Evidence, checked 2026-12-31:
 | G710 still needs its ID added to Mesa as of Dec 2026 | lore.kernel.org, 2026-12-13 MT6983 (Dimensity 9000, Mali-G710) series: "Tested with panthor on the OnePlus Pad (Mesa needs the G710 id)" |
 | Patched Mesa works on GS201/G710 silicon | Omamobile: cheetah GPU "works — Mali-G710 on Panthor, with Mesa patched for G710"; panther GPU "testing — Panthor on the Mali-G710; Hyprland renders on it"; signed repo ships "Mesa for the Mali-G710" (release 2026.11.24, Arch Linux ARM + Hyprland) — https://omamobile.org/devices/cheetah/ , https://omamobile.org/devices/panther/ |
 | Packaged versions are new enough, just unpatched | Arch mesa `1:26.3.2-1`; Arch Linux ARM mesa-docs `1:26.3.3-1` (armv7h, built 2026-12-22), hyprland `0.57.2-6` (ALARM extra); Debian trixie arm64 mesa `25.0.7-2+deb13u1`. Exact ALARM aarch64 pkgrels are [unknown] until rootfs build |
-| CSF firmware is redistributable, path fixed | linux-firmware `arm/mali/arch10.8/mali_csffw.bin`, `LICENCE.mali_csffw` redistributable. Installed by rootfs lane, never committed here |
+| CSF firmware is redistributable; G710 arch is 10.10/10.12, not 10.8 | linux-firmware `arm/mali/arch10.10/mali_csffw.bin` + `arch10.12` candidates, `LICENCE.mali_csffw` redistributable. `arch10.8` is the G610 generation (pinned in error by #5716, corrected in #5737); which minor panther reports is unread GPU_ID fact, so the rootfs installs both candidates and the Panthor probe selects, refusing any other minor. Never committed here |
 | kmsro is mandatory | Mesa Panfrost docs: Mali is render-only, Mesa uses kmsro to pair it with the display controller. Gallium drivers required: `panfrost,kmsro` |
 
 So the D3 packaging problem is small and specific: one model entry
@@ -34,7 +34,7 @@ config that refuses CPU fallback. It is not a driver port.
 - `check-mesa-g710.py` — fail-closed host checker: manifest
   invariants, overlay CPU-fallback/blob scan, optional rootfs
   inspection (panfrost + kmsro DRI drivers, libgbm/libEGL/libGLESv2,
-  CSF firmware presence), Mesa version + G710-patch gate, renderer
+  CSF firmware candidates — both arch10.10+arch10.12 while GPU_ID is unread, or the exact one with `--gpu-arch-minor`; an arch10.8-only rootfs FAILs), Mesa version + G710-patch gate, renderer
   string gate (llvmpipe/softpipe = FAIL).
 - `test_panther_gpu.py` — fixture tests (disposable rootfs trees).
 - `overlay/etc/environment.d/50-panther-gpu.conf` — session env:
