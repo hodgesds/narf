@@ -389,7 +389,7 @@ fn install_net_stack() {
     // configured interface would be adopted as "externally" managed and
     // never DHCP'd. Opt-in feature: distro boots leave it off.
     #[cfg(feature = "qemu-net")]
-    {
+    if !narf_boot::args().has_flag("no_qemu_net") {
         let vnet = narf_drivers_virtio::net_pci::primary_iface_name();
         narf_net::iface::set_link_state(vnet, true);
         narf_net::iface::add_addr(vnet, [10, 0, 2, 15], 24);

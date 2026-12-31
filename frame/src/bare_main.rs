@@ -8586,7 +8586,7 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
     // host port to guest :7777, so the host-side `cargo narf smoke net-smoke`
     // harness can connect and round-trip without driving the console.
     #[cfg(feature = "qemu-net")]
-    {
+    if !narf_boot::args().has_flag("no_qemu_net") {
         if !narf_verification::NARF_NETSERVE_SMOKE_ELF.is_empty() {
             spawn_one("netserve", narf_verification::NARF_NETSERVE_SMOKE_ELF);
         }
