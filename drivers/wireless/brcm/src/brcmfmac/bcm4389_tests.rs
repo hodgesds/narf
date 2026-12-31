@@ -5,6 +5,9 @@
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+/// One guarded-start refusal case: corrupt one fact, expect its refusal.
+type RefusalCase = (fn(&mut StartFacts), Refusal);
+
 fn ready() -> StartFacts {
     StartFacts {
         chip: CHIP,
@@ -105,7 +108,7 @@ fn smoke_brcmf_bcm4389_guarded_start_refusals() -> TestResult {
     {
         return TestResult::Fail("start plan differs from the profile");
     }
-    let cases: [(fn(&mut StartFacts), Refusal); 11] = [
+    let cases: [RefusalCase; 11] = [
         (
             |f| f.previous_attempt_incomplete = true,
             Refusal::PreviousAttemptIncomplete,
