@@ -268,9 +268,8 @@ impl Line {
             } else {
                 SpiTrigger::Edge
             };
-            // configure_spi enables the line; mask before the handler exists.
-            if gic::configure_spi(intid, trigger).is_err() || gic::mask_spi(intid).is_err() {
-                let _ = gic::mask_spi(intid);
+            // Masked until its handler exists and the owner unmasks it.
+            if gic::activate_spi(intid, trigger, false).is_err() {
                 crate::shared_intx::release_exclusive(intid);
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);

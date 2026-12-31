@@ -5,19 +5,13 @@
 //! Live Linux-compatible user-thread scheduling controls.
 //!
 //! Callers retain Linux credential/rlimit validation. This module owns the
-//! executor configuration, the shared RT bandwidth pool (the
-//! `sched_rt_period_us` / `sched_rt_runtime_us` sysctls, `-1` disabling
-//! throttling) and per-task SCHED_DEADLINE CBS state; its authority is
-//! explicitly delegated by the frame at boot, never minted by a
-//! scheduling syscall.
+//! executor configuration; its authority is explicitly delegated by the
+//! frame at boot, never minted by a scheduling syscall.
 //!
-//! SCHED_DEADLINE here is EDF above the RT class with a constant
-//! bandwidth server per task: runtime is charged as it runs, exhausting
-//! it throttles the task until its absolute deadline, and crossing the
-//! deadline replenishes runtime and advances the deadline by whole
-//! periods. There is no GRUB reclaim of unused runtime and no
-//! push/pull migration; admission bandwidth is validated by the
-//! syscall layer against the same RT runtime/period ratio.
+//! A SCHED_DEADLINE task has its reservation in [`crate::deadline`]. A
+//! SCHED_FIFO or SCHED_RR task runs until it blocks, yields or something
+//! more important comes; what ordinary tasks are left with is up to the
+//! deadline server ([`crate::deadline::fair_server_params`]).
 
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::{TcbArc, TcbVec};
@@ -29,6 +23,8 @@ use narf_capabilities::{Cap, Spend};
 use narf_lib::sync::{IrqsEnabled, SharedRegistryLock, SpinLock};
 
 use crate::core_sched::CoreCookie;
+use crate::deadline::{DeadlineLoan, DlTask, Params};
+use crate::uclamp::TaskClamps;
 use crate::{BudgetEligibility, BudgetView, CpuBudget, Priority, SchedClass, TaskId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,6 +67,9 @@ pub struct DeadlineParams {
     /// [`take_dl_overrun`]) when runtime is exhausted before the
     /// absolute deadline.
     pub overrun: bool,
+    /// `SCHED_FLAG_RECLAIM`: use up less of the runtime while others on the CPU
+    /// do not use theirs (GRUB).
+    pub reclaim: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,23 +79,26 @@ pub struct UserScheduling {
     pub rt_priority: u8,
     /// Zero retains the ordinary executor slice. RR uses its CPU-time quantum.
     pub slice_cycles: u64,
-    /// The DL reservation; zero unless `policy` is `Deadline`.
+    /// The DL reservation; zero unless `policy` is `Deadline`, and also for a task
+    /// that is one only because a waiter for a PI futex lends it a deadline
+    /// ([`set_user_scheduling_lent`]).
     pub deadline: DeadlineParams,
 }
 
 impl UserScheduling {
-    fn valid(self) -> bool {
+    /// `lent`: with a [`DeadlineLoan`].
+    fn valid(self, lent: bool) -> bool {
         if !(-20..=19).contains(&self.nice) {
             return false;
         }
         if self.policy.is_deadline() {
             let dl = self.deadline;
-            return self.rt_priority == 0
-                && dl.runtime_cycles != 0
+            let own = dl.runtime_cycles != 0
                 && dl.runtime_cycles <= dl.deadline_cycles
                 && dl.deadline_cycles <= dl.period_cycles;
+            return self.rt_priority == 0 && (own || (lent && dl == DeadlineParams::default()));
         }
-        if self.deadline != DeadlineParams::default() {
+        if lent || self.deadline != DeadlineParams::default() {
             return false;
         }
         if self.policy.is_realtime() {
@@ -104,6 +106,20 @@ impl UserScheduling {
                 && (self.policy != UserPolicy::RoundRobin || self.slice_cycles != 0)
         } else {
             self.rt_priority == 0
+        }
+    }
+
+    /// A deadline task that has another policy, and runs on what it was lent.
+    fn runs_on_loan(&self) -> bool {
+        self.policy.is_deadline() && self.deadline.runtime_cycles == 0
+    }
+
+    /// How big a CPU a deadline task needs. Never 0, which is what others have:
+    /// one that runs on a loan is content with any (`dl_density` is its own).
+    fn deadline_capacity(&self) -> u32 {
+        match self.policy {
+            UserPolicy::Deadline => self.deadline.needed_capacity().max(1),
+            _ => 0,
         }
     }
 
@@ -200,10 +216,11 @@ pub(crate) struct UserControl {
     pub(crate) blocked: AtomicBool,
     yielded: AtomicBool,
     waking: AtomicBool,
-    /// Charged RT CPU time since the last genuine blocking operation.
+    /// Charged CPU time as an RT task since the last genuine blocking operation
+    /// (`rt.timeout`). A deadline task has its runtime instead.
     pub(crate) continuous_cycles: AtomicU64,
-    /// SCHED_DEADLINE CBS state (inert for every other policy).
-    dl: SharedRegistryLock<DlState>,
+    /// The reservation, from the first time that the task is a deadline task.
+    dl: SharedRegistryLock<Option<TcbArc<DlTask>>>,
     /// The task's core scheduling cookie. Its number is also in the wake cell,
     /// where the dispatch reads it; both change under this lock.
     core_cookie: SharedRegistryLock<CookieState>,
@@ -227,14 +244,13 @@ enum CookieSource {
     Thread,
 }
 
-/// One task's constant-bandwidth-server state. `abs_deadline == 0`
-/// means unarmed: the first budget view arms it at `now + deadline`.
-#[derive(Clone, Copy, Debug, Default)]
-struct DlState {
-    params: DeadlineParams,
-    remaining_cycles: u64,
-    abs_deadline_cycles: u64,
-    overrun_pending: bool,
+impl Drop for UserControl {
+    fn drop(&mut self) {
+        let dl = self.dl.lock().take();
+        if let Some(dl) = dl {
+            crate::deadline::retire(dl);
+        }
+    }
 }
 
 impl UserControl {
@@ -259,9 +275,25 @@ impl UserControl {
             yielded: AtomicBool::new(false),
             waking: AtomicBool::new(false),
             continuous_cycles: AtomicU64::new(0),
-            dl: SharedRegistryLock::new(DlState::default()),
+            dl: SharedRegistryLock::new(None),
             core_cookie: SharedRegistryLock::new(CookieState::default()),
         }
+    }
+
+    /// Linux `rt_task(p)`, of the policy that was last published.
+    fn is_realtime(&self) -> bool {
+        self.desired.lock().config.policy.is_realtime()
+    }
+
+    /// The parameters of a deadline task as they were last published
+    /// (`p->dl.pi_se`).
+    fn deadline_params(&self) -> Option<Params> {
+        let config = self.desired.lock().config;
+        if !config.policy.is_deadline() {
+            return None;
+        }
+        let loan = self.dl.lock().as_ref().and_then(|dl| dl.loan());
+        Some(loan.map_or_else(|| Params::from(&config.deadline), |loan| loan.params()))
     }
 
     /// Linux `sched_core_clone_cookie`.
@@ -296,7 +328,7 @@ impl UserControl {
         (old, changed)
     }
 
-    /// RT or DL: the policies whose dispatch is budget-gated and whose
+    /// RT or DL: the policies whose dispatch spends a CPU grant and whose
     /// wake preempts lower classes. `Deadline` sorts after the RT
     /// policies in `UserPolicy`, so the range test covers both.
     pub(crate) fn is_rt_or_dl(&self) -> bool {
@@ -329,6 +361,8 @@ pub(crate) struct UserSlot {
     config: UserScheduling,
     authority: Option<TcbArc<UserSchedulingAuthority>>,
     base_cap: Option<Cap<CpuBudget, Spend>>,
+    /// That of the control, once this slot is one of a deadline task.
+    dl: Option<TcbArc<DlTask>>,
 }
 
 static CONTROLS: SharedRegistryLock<ArenaMap<TaskId, TcbArc<UserControl>>> =
@@ -373,6 +407,48 @@ pub(crate) fn with_task_cputime<R>(
     Some(read(&control.cputime))
 }
 
+/// Run `read` on the clamps of `id` and on whether it is realtime now, with the
+/// priority that a PI futex lends it (`rt_task`). Nothing without such a task.
+pub(crate) fn with_clamps(id: TaskId, read: impl FnOnce(&TaskClamps, bool)) {
+    let control = CONTROLS.lock().get(&id).cloned();
+    if let Some(control) = control {
+        read(&control.cputime.clamps, control.is_realtime());
+    }
+}
+
+/// [`with_clamps`] for two tasks, of which `realtime` is about the second.
+pub(crate) fn with_two_clamps(
+    first: TaskId,
+    second: TaskId,
+    read: impl FnOnce(&TaskClamps, &TaskClamps, bool),
+) {
+    let (first, second) = {
+        let controls = CONTROLS.lock();
+        (
+            controls.get(&first).cloned(),
+            controls.get(&second).cloned(),
+        )
+    };
+    if let (Some(first), Some(second)) = (first, second) {
+        let realtime = second.is_realtime();
+        read(&first.cputime.clamps, &second.cputime.clamps, realtime);
+    }
+}
+
+/// [`with_clamps`] for every user task there is (`for_each_process_thread`). One
+/// that is made meanwhile copies the clamps of a task that is here, or starts
+/// with what whoever calls this has published before.
+pub(crate) fn for_each_task(mut visit: impl FnMut(TaskId, &TaskClamps, bool)) {
+    let tasks: TcbVec<(TaskId, TcbArc<UserControl>)> = {
+        let controls = CONTROLS.lock();
+        let all = controls.iter();
+        all.map(|(id, control)| (*id, control.clone())).collect()
+    };
+    for (id, control) in &tasks {
+        visit(*id, &control.cputime.clamps, control.is_realtime());
+    }
+}
+
 pub fn user_scheduling(id: TaskId) -> Option<UserScheduling> {
     let control = CONTROLS.lock().get(&id).cloned()?;
     let config = control.desired.lock().config;
@@ -386,7 +462,28 @@ pub fn set_user_scheduling(
     config: UserScheduling,
     authority: Option<TcbArc<UserSchedulingAuthority>>,
 ) -> Result<(), UserSchedulingError> {
-    publish(id, config, authority, true, None)
+    set_user_scheduling_lent(id, config, authority, None)
+}
+
+/// `rt_mutex_setprio`: [`set_user_scheduling`] for a task that runs as `config`
+/// says by itself and by what waiters for its PI futexes lend it. `loan` is what
+/// a deadline task lends it. A task of another policy is a deadline task with
+/// that, without a reservation of its own.
+pub fn set_user_scheduling_lent(
+    id: TaskId,
+    config: UserScheduling,
+    authority: Option<TcbArc<UserSchedulingAuthority>>,
+    loan: Option<DeadlineLoan>,
+) -> Result<(), UserSchedulingError> {
+    if !config.valid(loan.is_some()) {
+        return Err(UserSchedulingError::InvalidParameters);
+    }
+    let control = CONTROLS
+        .lock()
+        .get(&id)
+        .cloned()
+        .ok_or(UserSchedulingError::TaskNotFound)?;
+    publish_with_control(id, control, config, authority, loan, None)
 }
 
 /// Inherit a parent's existing authority before making a child runnable.
@@ -429,46 +526,22 @@ pub fn inherit_user_scheduling(
         child_control,
         config,
         authority,
-        false,
+        None,
         Some(crate::inheritable_task_affinity(parent).is_some()),
     )
 }
 
-fn publish(
-    id: TaskId,
-    config: UserScheduling,
-    authority: Option<TcbArc<UserSchedulingAuthority>>,
-    validate_grants: bool,
-    inherited_affinity: Option<bool>,
-) -> Result<(), UserSchedulingError> {
-    if !config.valid() {
-        return Err(UserSchedulingError::InvalidParameters);
-    }
-    let control = CONTROLS
-        .lock()
-        .get(&id)
-        .cloned()
-        .ok_or(UserSchedulingError::TaskNotFound)?;
-    publish_with_control(
-        id,
-        control,
-        config,
-        authority,
-        validate_grants,
-        inherited_affinity,
-    )
-}
-
-/// The body of `publish` once the target's control is in hand. Split out
-/// so `inherit_user_scheduling` can fetch the parent's and the child's
-/// controls under a single CONTROLS acquisition instead of taking the lock
-/// once per control.
+/// The body of `set_user_scheduling_lent` once the target's control is in hand.
+/// Split out so `inherit_user_scheduling` can fetch the parent's and the
+/// child's controls under a single CONTROLS acquisition instead of taking the
+/// lock once per control. A fork, which says whether the affinity is
+/// inherited, takes the grants of the parent as they are.
 fn publish_with_control(
     id: TaskId,
     control: TcbArc<UserControl>,
     config: UserScheduling,
     authority: Option<TcbArc<UserSchedulingAuthority>>,
-    validate_grants: bool,
+    loan: Option<DeadlineLoan>,
     inherited_affinity: Option<bool>,
 ) -> Result<(), UserSchedulingError> {
     if config.policy.needs_authority() {
@@ -481,12 +554,20 @@ fn publish_with_control(
         if cpus.is_empty() {
             return Err(UserSchedulingError::NoOnlineCpu);
         }
-        if validate_grants {
+        if inherited_affinity.is_none() {
             for cpu in 0..narf_lib::percpu::MAX_CPUS {
                 if cpus.contains(crate::CpuId(cpu as u32)) {
                     grant.budget(cpu)?;
                 }
             }
+        }
+    }
+    if config.policy.is_deadline() && control.dl.lock().is_none() {
+        // Nothing can be allocated where the slot takes the policy over.
+        let fresh = TcbArc::new(DlTask::new());
+        let mut dl = control.dl.lock();
+        if dl.is_none() {
+            *dl = Some(fresh);
         }
     }
     {
@@ -501,15 +582,23 @@ fn publish_with_control(
             (None, None) => true,
             _ => false,
         };
+        let lent = {
+            let dl = control.dl.lock();
+            dl.as_ref()
+                .is_some_and(|dl| dl.lend(loan, config.policy.is_deadline()))
+        };
         if desired.config == config
             && same_authority
+            && !lent
             && control.generation.load(Ordering::Relaxed) != 1
         {
             return Ok(());
         }
-        let lowered = desired.config.policy.is_realtime()
-            && config.policy.is_realtime()
-            && config.rt_priority < desired.config.rt_priority;
+        // Also one that is no deadline task any more (`oldprio < prio`).
+        let lowered = config.policy.is_realtime()
+            && (desired.config.policy.is_deadline()
+                || (desired.config.policy.is_realtime()
+                    && config.rt_priority < desired.config.rt_priority));
         let same_rt_priority = desired.config.policy.is_realtime()
             && config.policy.is_realtime()
             && desired.config.rt_priority == config.rt_priority;
@@ -526,6 +615,10 @@ fn publish_with_control(
             order,
         };
         control.cputime.set_fair(!config.policy.needs_authority());
+        crate::uclamp::note_deadline(
+            &control.cputime.clamps,
+            config.policy == UserPolicy::Deadline,
+        );
         control.cputime.set_weight(match config.policy {
             UserPolicy::Idle => crate::pelt::IDLE_POLICY_WEIGHT,
             _ => crate::pelt::nice_weight(config.nice),
@@ -558,6 +651,8 @@ fn publish_with_control(
             },
             Ordering::Release,
         );
+        cell.dl_capacity
+            .store(config.deadline_capacity(), Ordering::Release);
         cell.direct_eligible.store(false, Ordering::Release);
     }
     GENERATION.fetch_add(1, Ordering::Release);
@@ -580,15 +675,65 @@ pub(crate) fn request_resched(cpu: usize) {
 }
 
 /// Take a pending SCHED_FLAG_DL_OVERRUN notification for `id`: its
-/// runtime was exhausted before its absolute deadline. The scheduler
-/// records the overrun; delivering SIGXCPU to the task is the process
-/// layer's half and is not wired yet (Refs #3711 remainder).
+/// runtime was exhausted before its absolute deadline. The process layer
+/// sends SIGXCPU for it (`check_dl_overrun`).
 pub fn take_dl_overrun(id: TaskId) -> bool {
-    let Some(control) = CONTROLS.lock().get(&id).cloned() else {
-        return false;
+    deadline_task(id).is_some_and(|dl| dl.take_overrun())
+}
+
+/// Whether the task that runs on this CPU is a deadline task: one load for the
+/// tick of every other one.
+pub fn current_is_deadline() -> bool {
+    let current = crate::CURRENT_SCHED.get(narf_lib::percpu::current_cpu());
+    current.is_some_and(|current| {
+        current.class_rank.load(Ordering::Relaxed) == SchedClass::Deadline.rank()
+    })
+}
+
+/// The reservation of the task `id`, if it was ever a deadline task.
+pub(crate) fn deadline_task(id: TaskId) -> Option<TcbArc<DlTask>> {
+    let control = CONTROLS.lock().get(&id).cloned()?;
+    let dl = control.dl.lock().clone();
+    dl
+}
+
+/// The parameters with which `id` runs as a deadline task, its own or lent ones,
+/// as they were last published.
+pub(crate) fn deadline_params(id: TaskId) -> Option<Params> {
+    CONTROLS.lock().get(&id)?.deadline_params()
+}
+
+/// See [`crate::deadline::last_deadline`].
+pub(crate) fn last_deadline(id: TaskId) -> u64 {
+    let controls = CONTROLS.lock();
+    let Some(control) = controls.get(&id) else {
+        return 0;
     };
-    let mut dl = control.dl.lock();
-    core::mem::take(&mut dl.overrun_pending)
+    if !control.is_deadline() && id == crate::current_task_id() {
+        if let Some(params) = control.deadline_params() {
+            // It became one while it runs, and its CPU begins its first period
+            // when it gets to that.
+            return narf_time::now_cycles().saturating_add(params.deadline);
+        }
+    }
+    let dl = control.dl.lock();
+    dl.as_ref().map_or(0, |dl| dl.last_deadline())
+}
+
+/// See [`crate::deadline::instance`]: the runtime that is left, the absolute
+/// deadline, and the time of the answer.
+pub(crate) fn deadline_instance(id: TaskId) -> Option<(i64, u64, u64)> {
+    let control = CONTROLS.lock().get(&id).cloned()?;
+    let now = narf_time::now_cycles();
+    if !control.is_deadline() && id == crate::current_task_id() {
+        // As in `last_deadline`.
+        let params = control.deadline_params()?;
+        let runtime = i64::try_from(params.runtime).unwrap_or(i64::MAX);
+        return Some((runtime, now.saturating_add(params.deadline), now));
+    }
+    let dl = control.dl.lock().clone()?;
+    let (runtime, deadline) = dl.instance(id, now);
+    Some((runtime, deadline, now))
 }
 
 pub fn yield_user_scheduling(id: TaskId) {
@@ -631,6 +776,7 @@ pub(crate) fn attach(id: TaskId, base_cap: Option<Cap<CpuBudget, Spend>>) -> Use
         config: UserScheduling::default(),
         authority: None,
         base_cap,
+        dl: None,
     }
 }
 
@@ -646,6 +792,8 @@ pub(crate) fn bind(user: &UserSlot, cell: &crate::WakeRef) {
         },
         Ordering::Release,
     );
+    cell.dl_capacity
+        .store(desired.config.deadline_capacity(), Ordering::Release);
     *user.control.cell.lock() = cell.downgrade();
     // Given at fork, or since: `UserControl::set_core_cookie` holds this lock
     // while it looks for the cell.
@@ -822,7 +970,10 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
             (snapshot, user.control.generation.load(Ordering::Relaxed))
         };
         let slice_changed = user.config.slice_cycles != desired.config.slice_cycles;
-        let changed = user.config.policy != desired.config.policy;
+        // What it was lent leaves the task's own policy alone, and its quantum.
+        let changed = user.config.policy != desired.config.policy
+            && !user.config.runs_on_loan()
+            && !desired.config.runs_on_loan();
         // A nice/policy change reweights the entity preserving its lag in
         // real time (Linux `reweight_entity` + `place_entity`), against
         // this CPU's floor: the virtual lag scales by old/new weight, so
@@ -878,23 +1029,16 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
             !user.config.policy.needs_authority() || slot.spec.budget_cap.is_some(),
             "RT/DL without delegated CPU grant"
         );
-        // (Re)arm the CBS server on entering DL or changing the
-        // reservation; an unchanged reservation keeps its remaining
-        // runtime and absolute deadline across refreshes.
-        {
-            let mut dl = user.control.dl.lock();
-            if user.config.policy.is_deadline() {
-                if dl.params != user.config.deadline {
-                    *dl = DlState {
-                        params: user.config.deadline,
-                        remaining_cycles: user.config.deadline.runtime_cycles,
-                        abs_deadline_cycles: 0,
-                        overrun_pending: false,
-                    };
-                }
-            } else if dl.params != DeadlineParams::default() {
-                *dl = DlState::default();
+        if user.config.policy.is_deadline() {
+            if user.dl.is_none() {
+                user.dl = user.control.dl.lock().clone();
             }
+            if let Some(dl) = user.dl.as_ref() {
+                let slept = slot.awake.slept.load(Ordering::Relaxed);
+                dl.configure(&user.config.deadline, slept);
+            }
+        } else if let Some(dl) = user.dl.as_ref() {
+            dl.leave();
         }
         user.control
             .policy
@@ -902,11 +1046,14 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
         user.control
             .slice
             .store(user.config.slice_cycles, Ordering::Release);
-        if changed {
+        let round_robin = user.config.policy == UserPolicy::RoundRobin;
+        // It may have become one while it ran on a loan.
+        let no_quantum = round_robin && user.control.rr_remaining.load(Ordering::Relaxed) == 0;
+        if changed || no_quantum {
             user.control
                 .rr_remaining
                 .store(user.config.slice_cycles, Ordering::Release);
-        } else if slice_changed && user.config.policy == UserPolicy::RoundRobin {
+        } else if slice_changed && round_robin {
             let left = user.control.rr_remaining.load(Ordering::Relaxed);
             user.control
                 .rr_remaining
@@ -915,7 +1062,7 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
         user.generation = generation;
         let ordinary = slot.spec.class == SchedClass::Default
             && slot.spec.priority == Priority::NORMAL
-            && slot.spec.cgroup.is_default()
+            && slot.spec.cgroup.runs_as_default()
             && slot.spec.budget == crate::ResourceBudget::unthrottled()
             && slot.spec.budget_cap.is_none();
         slot.awake
@@ -935,6 +1082,11 @@ pub(crate) fn refresh(slot: &mut crate::TaskSlot, cpu: usize) {
             && ((previous != u32::MAX && previous != cpu as u32) || waking)
         {
             user.control.rotate();
+        }
+    }
+    if user.config.policy.is_deadline() {
+        if let Some(dl) = user.dl.as_ref() {
+            dl.settle(cpu, slot.awake.executor_runnable());
         }
     }
     if refreshed {
@@ -1002,14 +1154,7 @@ pub(crate) fn after_dispatch(slot: &crate::TaskSlot, cycles: u64) {
     let yielded = control.yielded.swap(false, Ordering::AcqRel);
     let blocked = control.blocked.swap(false, Ordering::AcqRel);
     if user.config.policy.is_deadline() {
-        control
-            .continuous_cycles
-            .fetch_add(cycles, Ordering::Relaxed);
-        if yielded {
-            // `yield_task_dl`: give up the rest of this period's
-            // runtime; the task throttles until its absolute deadline.
-            control.dl.lock().remaining_cycles = 0;
-        }
+        // `charge` has dealt with a yield.
         if blocked {
             control.waking.store(true, Ordering::Release);
             control.continuous_cycles.store(0, Ordering::Release);
@@ -1043,157 +1188,38 @@ pub(crate) fn after_dispatch(slot: &crate::TaskSlot, cycles: u64) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RtAccount {
-    end: u64,
-    spent: u64,
-}
-#[repr(align(64))]
-struct RtCpu(SharedRegistryLock<RtAccount>);
-static RT_CPU: [RtCpu; narf_lib::percpu::MAX_CPUS] =
-    [const { RtCpu(SharedRegistryLock::new(RtAccount { end: 0, spent: 0 })) };
-        narf_lib::percpu::MAX_CPUS];
-
-fn projected(account: RtAccount, cpu: usize, now: u64) -> (RtAccount, u64) {
-    // `sched_rt_period_us` / `sched_rt_runtime_us`: the pool grants
-    // runtime/period of each period, less native RT reservations
-    // already subtracted from the same CPU. `-1` runtime disables
-    // throttling (capacity = the whole period; `begin`/`budget_view`
-    // short-circuit before a window is published). A period write
-    // takes effect from the next window boundary: the live window
-    // keeps the end it was armed with.
-    let period_us = crate::tunables::rt_period_us().max(1);
-    let period = narf_time::ns_to_cycles(period_us.saturating_mul(1000)).max(1);
-    let runtime_us = crate::tunables::rt_runtime_us();
-    let capacity = if runtime_us < 0 {
-        period
-    } else {
-        let runtime_ppm = (runtime_us as u128 * 1_000_000) / period_us as u128;
-        let available = runtime_ppm.saturating_sub(u128::from(
-            crate::realtime_bandwidth(crate::CpuId(cpu as u32)).cpu_reserved_ppm,
-        ));
-        ((period as u128 * available) / 1_000_000) as u64
-    };
-    let mut account = account;
-    if account.end == 0 {
-        account.end = (now / period).saturating_add(1).saturating_mul(period);
-    } else if now >= account.end {
-        let periods = (now - account.end) / period + 1;
-        account.spent = account
-            .spent
-            .saturating_sub(capacity.saturating_mul(periods));
-        account.end = account.end.saturating_add(period.saturating_mul(periods));
-    }
-    (account, capacity)
-}
-
-pub(crate) fn rt_view(cpu: usize, now: u64) -> BudgetView {
-    let (account, capacity) = projected(*RT_CPU[cpu].0.lock(), cpu, now);
-    let remaining = capacity.saturating_sub(account.spent);
-    BudgetView {
-        eligibility: if remaining == 0 {
-            BudgetEligibility::Throttled
-        } else {
-            BudgetEligibility::Eligible
-        },
-        remaining_cycles: remaining,
-        replenish_at_cycles: Some(account.end),
-        borrowed_cycles: 0,
-        debt_cycles: account.spent.saturating_sub(capacity),
-    }
-}
-
-/// The task's absolute DL deadline in cycles, once armed. EDF order
-/// within the deadline class; `None` for non-DL tasks and for a DL
-/// task no budget view has armed yet (it arms on first view, which
-/// dispatch-tier evaluation performs before ordering candidates).
+/// The task's absolute DL deadline in cycles, while it is queued or waits
+/// for its runtime. EDF order within the deadline class; `None` for non-DL
+/// tasks.
 pub(crate) fn dl_abs_deadline(slot: &crate::TaskSlot) -> Option<u64> {
+    reservation(slot)?.deadline()
+}
+
+/// The reservation of `slot` if that is a deadline task's.
+fn reservation(slot: &crate::TaskSlot) -> Option<&DlTask> {
     let user = slot.user_scheduling.as_ref()?;
-    if !user.config.policy.is_deadline() {
-        return None;
-    }
-    match user.control.dl.lock().abs_deadline_cycles {
-        0 => None,
-        deadline => Some(deadline),
+    match user.config.policy.is_deadline() {
+        true => user.dl.as_deref(),
+        false => None,
     }
 }
 
-/// CBS budget view at `now`, arming/replenishing the server as needed:
-/// crossing the absolute deadline refills runtime and advances the
-/// deadline by whole periods (no reclaim of unused runtime).
-fn dl_view(control: &UserControl, now: u64) -> BudgetView {
-    let mut dl = control.dl.lock();
-    let params = dl.params;
-    if dl.abs_deadline_cycles == 0 {
-        dl.abs_deadline_cycles = now.saturating_add(params.deadline_cycles);
-        dl.remaining_cycles = params.runtime_cycles;
-    } else if now >= dl.abs_deadline_cycles && params.period_cycles != 0 {
-        let periods = (now - dl.abs_deadline_cycles) / params.period_cycles + 1;
-        dl.abs_deadline_cycles = dl
-            .abs_deadline_cycles
-            .saturating_add(params.period_cycles.saturating_mul(periods));
-        dl.remaining_cycles = params.runtime_cycles;
-    }
-    BudgetView {
-        eligibility: if dl.remaining_cycles == 0 {
-            BudgetEligibility::Throttled
-        } else {
-            BudgetEligibility::Eligible
-        },
-        remaining_cycles: dl.remaining_cycles,
-        replenish_at_cycles: Some(dl.abs_deadline_cycles),
-        borrowed_cycles: 0,
-        debt_cycles: 0,
-    }
-}
-
-/// Charge a DL dispatch against its CBS runtime. Exhausting runtime
-/// before the absolute deadline throttles the task until that
-/// deadline and, with `SCHED_FLAG_DL_OVERRUN`, records the overrun.
-fn dl_charge(control: &UserControl, cycles: u64) {
-    if cycles == 0 {
-        return;
-    }
-    let mut dl = control.dl.lock();
-    let was = dl.remaining_cycles;
-    dl.remaining_cycles = was.saturating_sub(cycles);
-    if was != 0
-        && dl.remaining_cycles == 0
-        && dl.params.overrun
-        && narf_time::now_cycles() < dl.abs_deadline_cycles
-    {
-        dl.overrun_pending = true;
-    }
-}
-
+/// `slot` is about to run on `cpu`. Returns for how long it may at most.
 pub(crate) fn begin(slot: &crate::TaskSlot, cpu: usize, now: u64) -> Option<BudgetView> {
-    let user = slot.user_scheduling.as_ref()?;
-    if user.config.policy.is_deadline() {
-        // The executor window ends at runtime exhaustion, so a DL
-        // task is preempted into its throttle instead of overrunning
-        // into lower classes' time.
-        return Some(dl_view(&user.control, now));
-    }
-    if !user.config.policy.is_realtime() || crate::tunables::rt_runtime_us() < 0 {
-        // No RT window when throttling is disabled (`-1`): a FIFO task
-        // runs until it blocks, yields, or a DL/higher task preempts.
-        return None;
-    }
-    let mut account = RT_CPU[cpu].0.lock();
-    *account = projected(*account, cpu, now).0;
-    drop(account);
-    Some(rt_view(cpu, now))
+    let dl = reservation(slot)?;
+    dl.settle(cpu, true);
+    dl.begin(cpu, now);
+    // The executor window ends at runtime exhaustion, so a DL
+    // task is preempted into its throttle instead of overrunning
+    // into lower classes' time.
+    Some(dl.view(cpu, now))
 }
 
 pub(crate) fn charge(slot: &crate::TaskSlot, cpu: usize, cycles: u64) {
     if let Some(user) = slot.user_scheduling.as_ref() {
-        if user.config.policy.is_deadline() {
-            dl_charge(&user.control, cycles);
-        } else if user.config.policy.is_realtime() && crate::tunables::rt_runtime_us() >= 0 {
-            // While throttling is disabled the pool is not charged, so
-            // re-enabling it does not inherit an unbounded debt.
-            let mut account = RT_CPU[cpu].0.lock();
-            account.spent = account.spent.saturating_add(cycles);
+        if let Some(dl) = reservation(slot) {
+            let yielded = user.control.yielded.swap(false, Ordering::AcqRel);
+            dl.charge(cpu, cycles, yielded);
         }
     }
     after_dispatch(slot, cycles);
@@ -1226,33 +1252,22 @@ pub(crate) fn throttled_hint(slot: &crate::TaskSlot, now: u64) -> bool {
 /// [`budget_view`] without the `cpu.max` groups.
 fn own_budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
     let native = slot.account.view(now, &slot.spec.budget);
-    let mut view = native;
-    if let Some(user) = slot.user_scheduling.as_ref() {
-        // DL tasks throttle on their own CBS runtime, never the RT
-        // pool; RT tasks on the shared pool unless it is disabled.
-        let class_view = if user.config.policy.is_deadline() {
-            Some(dl_view(&user.control, now))
-        } else if user.config.policy.is_realtime() && crate::tunables::rt_runtime_us() >= 0 {
-            let cpu = slot.awake.cpu.load(Ordering::Acquire) as usize;
-            Some(rt_view(cpu.min(RT_CPU.len() - 1), now))
-        } else {
-            None
-        };
-        if let Some(class_view) = class_view {
-            if class_view.eligibility == BudgetEligibility::Throttled
-                || class_view.remaining_cycles < view.remaining_cycles
-            {
-                view = class_view;
-            }
+    if let Some(dl) = reservation(slot) {
+        let cpu = slot.awake.cpu.load(Ordering::Acquire) as usize;
+        let own = dl.view(cpu, now);
+        if own.eligibility == BudgetEligibility::Throttled
+            || own.remaining_cycles < native.remaining_cycles
+        {
+            return own;
         }
     }
-    view
+    native
 }
 
 pub(crate) fn budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
     let view = own_budget_view(slot, now);
     // cpu.max quota groups: the shared cgroup cap binds on top of the
-    // per-task budget and the RT bandwidth, whichever is tightest.
+    // per-task budget, whichever is tightest.
     #[cfg(feature = "cgroup")]
     if let Some(quota) = crate::cgroup::cgroup_quota_view(slot, now) {
         if quota.eligibility == BudgetEligibility::Throttled
@@ -1264,11 +1279,32 @@ pub(crate) fn budget_view(slot: &crate::TaskSlot, now: u64) -> BudgetView {
     view
 }
 
+/// What [`refresh`] does with the reservation of a task that has no slot.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn settle_for_test(id: TaskId, awake: bool) {
+    let control = CONTROLS.lock().get(&id).cloned();
+    let Some(control) = control else {
+        return;
+    };
+    let config = control.desired.lock().config;
+    control.policy.store(config.policy as u8, Ordering::Release);
+    let dl = control.dl.lock().clone();
+    let Some(dl) = dl else {
+        return;
+    };
+    if config.policy.is_deadline() {
+        dl.configure(&config.deadline, false);
+        dl.settle(narf_lib::percpu::current_cpu(), awake);
+    } else {
+        dl.leave();
+    }
+}
+
 pub(crate) fn reset_for_test() {
-    crate::tunables::__reset_rt_throttle();
+    crate::tunables::__reset_rt_limits();
     CONTROLS.lock().clear();
-    for cpu in 0..RT_CPU.len() {
-        *RT_CPU[cpu].0.lock() = RtAccount { end: 0, spent: 0 };
+    crate::deadline::reset_for_test();
+    for cpu in 0..SEEN.len() {
         SEEN[cpu].store(0, Ordering::Relaxed);
         REQUEST[cpu].store(false, Ordering::Relaxed);
     }
@@ -1490,35 +1526,30 @@ pub(crate) mod tests {
         smoke_user_rt_priority_change_and_external_policy_guard
     );
 
-    fn smoke_user_rt_shared_throttle_survives_thread_churn() -> TestResult {
+    /// Nothing limits a realtime task but what is more important, whatever
+    /// `sched_rt_runtime_us` says: the deadline server is there for the rest.
+    fn smoke_user_rt_is_never_throttled() -> TestResult {
         crate::__reset_queues_for_test();
         let grant = authority();
+        let cpu = narf_lib::percpu::current_cpu();
         let mut a = slot();
         configure(&a, UserPolicy::Fifo, 60, &grant);
-        let cpu = narf_lib::percpu::current_cpu();
         refresh(&mut a, cpu);
-        let now = narf_time::now_cycles();
-        let initial = begin(&a, cpu, now).unwrap();
-        charge(&a, cpu, initial.remaining_cycles.saturating_add(7));
-        drop(a);
-        let mut b = slot();
-        configure(&b, UserPolicy::Fifo, 60, &grant);
-        refresh(&mut b, cpu);
-        if budget_view(&b, now).eligibility != BudgetEligibility::Throttled {
-            return TestResult::Fail("thread churn refilled the shared RT pool");
+        let mut free = true;
+        for runtime_us in [950_000, 100_000, -1] {
+            free &= crate::tunables::set_rt_runtime_us(runtime_us).is_ok();
+            let now = narf_time::now_cycles();
+            free &= begin(&a, cpu, now).is_none();
+            charge(&a, cpu, narf_time::ns_to_cycles(10_000_000_000));
+            free &= budget_view(&a, now).eligibility == BudgetEligibility::Eligible;
         }
-        let next = rt_view(cpu, initial.replenish_at_cycles.unwrap());
-        if next.remaining_cycles != initial.remaining_cycles.saturating_sub(7)
-            || next.debt_cycles != 0
-        {
-            return TestResult::Fail("RT replenishment lost overshoot debt");
+        crate::tunables::__reset_rt_limits();
+        match free {
+            true => TestResult::Pass,
+            false => TestResult::Fail("a realtime task was throttled"),
         }
-        TestResult::Pass
     }
-    kernel_test_in!(
-        "scheduler/user_policy",
-        smoke_user_rt_shared_throttle_survives_thread_churn
-    );
+    kernel_test_in!("scheduler/user_policy", smoke_user_rt_is_never_throttled);
 
     // A low-nice Linux batch worker must receive fair CPU service when the
     // normal thread waiting for it has already consumed more virtual time.
@@ -1917,6 +1948,7 @@ pub(crate) mod tests {
                     deadline_cycles: deadline,
                     period_cycles: period,
                     overrun: true,
+                    reclaim: false,
                 },
                 ..Default::default()
             },
@@ -1927,21 +1959,31 @@ pub(crate) mod tests {
 
     // SCHED_DEADLINE sits above SCHED_FIFO 99, orders by earliest
     // absolute deadline, throttles on CBS runtime exhaustion (with an
-    // overrun record), and replenishes at the absolute deadline. The
-    // reservations are in billions of cycles: the CBS server arms
-    // against the real clock, so a deadline a few million cycles out
-    // has already replenished by the time the fixture asserts the
+    // overrun record), and replenishes at the start of its next period.
+    // The reservations are long: a period that begins a few million cycles after
+    // the real clock's present time has begun by the time the fixture asserts the
     // throttle on a slow or emulated CPU.
     fn smoke_user_deadline_preempts_fifo99_throttles_and_replenishes() -> TestResult {
         crate::__reset_queues_for_test();
+        let result = deadline_after_fifo99();
+        // The timers of the tasks are seconds ahead.
+        crate::__reset_queues_for_test();
+        result
+    }
+
+    fn deadline_after_fifo99() -> TestResult {
         let grant = authority();
         let cpu = narf_lib::percpu::current_cpu();
         let fifo = slot();
         let late = slot();
         let early = slot();
         configure(&fifo, UserPolicy::Fifo, 99, &grant);
-        configure_dl(&late, 1_000_000_000, 9_000_000_000, 10_000_000_000, &grant);
-        configure_dl(&early, 1_000_000_000, 2_000_000_000, 10_000_000_000, &grant);
+        // A task whose deadline comes before its period is over does not run in
+        // the time between the two, as if it had run at cycle 0
+        // (`dl_check_constrained_dl`). That time is over by now with this.
+        let unit = (narf_time::now_cycles() / 16).min(1_000_000_000);
+        configure_dl(&late, unit, 9 * unit, 10 * unit, &grant);
+        configure_dl(&early, unit, 2 * unit, 10 * unit, &grant);
         let fifo_id = fifo.id;
         let late_id = late.id;
         let early_id = early.id;
@@ -1952,9 +1994,12 @@ pub(crate) mod tests {
         }
         let abs_deadline = match dl_abs_deadline(&early) {
             Some(deadline) => deadline,
-            None => return TestResult::Fail("DL server did not arm on dispatch view"),
+            None => return TestResult::Fail("a DL task was picked before it was enqueued"),
         };
-        charge(&early, cpu, 1_000_000_000);
+        // The runtime, or more where the CPU gets less done.
+        let whole =
+            |slot: &crate::TaskSlot| budget_view(slot, narf_time::now_cycles()).remaining_cycles;
+        charge(&early, cpu, whole(&early).saturating_mul(2));
         if budget_view(&early, narf_time::now_cycles()).eligibility != BudgetEligibility::Throttled
         {
             return TestResult::Fail("exhausted DL runtime did not throttle");
@@ -1967,22 +2012,26 @@ pub(crate) mod tests {
         if late.id != late_id {
             return TestResult::Fail("throttled DL task blocked the next DL task");
         }
-        charge(&late, cpu, 1_000_000_000);
+        charge(&late, cpu, whole(&late).saturating_mul(2));
         q.push_back(late);
         let fifo = pick(&mut q);
         if fifo.id != fifo_id {
             return TestResult::Fail("FIFO99 did not run once every DL task throttled");
         }
         q.push_back(fifo);
-        // At the absolute deadline the server replenishes: full runtime,
-        // deadline advanced by one period.
+        // The deadline comes before the period is over. Then there is runtime
+        // again.
         let early = q.iter().find(|slot| slot.id == early_id).unwrap();
+        let period_ends = abs_deadline + 8 * unit;
         let view = budget_view(early, abs_deadline);
-        if view.eligibility != BudgetEligibility::Eligible
-            || view.remaining_cycles != 1_000_000_000
-            || view.replenish_at_cycles != Some(abs_deadline + 10_000_000_000)
+        if view.eligibility != BudgetEligibility::Throttled
+            || view.replenish_at_cycles != Some(period_ends)
         {
-            return TestResult::Fail("DL runtime did not replenish at its deadline");
+            return TestResult::Fail("DL runtime did replenish before the next period");
+        }
+        let view = budget_view(early, period_ends);
+        if view.eligibility != BudgetEligibility::Eligible || view.remaining_cycles < unit / 2 {
+            return TestResult::Fail("DL runtime did not replenish in the next period");
         }
         TestResult::Pass
     }
@@ -1991,53 +2040,149 @@ pub(crate) mod tests {
         smoke_user_deadline_preempts_fifo99_throttles_and_replenishes
     );
 
-    // The RT pool follows sched_rt_period_us/sched_rt_runtime_us, and
-    // runtime -1 disables throttling entirely.
-    fn smoke_user_rt_throttle_follows_sysctls_and_minus_one_disables() -> TestResult {
+    /// Run `slot` as `config` with what the sleeping task `lender` lends it.
+    fn lend(
+        slot: &crate::TaskSlot,
+        lender: TaskId,
+        grant: &TcbArc<UserSchedulingAuthority>,
+    ) -> Result<(), &'static str> {
+        let loan = DeadlineLoan::from_task(lender).ok_or("a deadline task has nothing to lend")?;
+        let config = UserScheduling {
+            policy: UserPolicy::Deadline,
+            slice_cycles: 1000,
+            ..Default::default()
+        };
+        if set_user_scheduling(slot.id, config, Some(grant.clone()))
+            != Err(UserSchedulingError::InvalidParameters)
+        {
+            return Err("a task is a deadline task without a reservation and without a loan");
+        }
+        set_user_scheduling_lent(slot.id, config, Some(grant.clone()), Some(loan))
+            .map_err(|_| "a loan was refused")
+    }
+
+    /// `rt_mutex_setprio` as the queue sees it: a task on a loan runs before
+    /// realtime tasks and deadline tasks with a later deadline, is not throttled,
+    /// and has its old place back afterwards.
+    fn smoke_user_deadline_loan_moves_a_task_up_and_back() -> TestResult {
         crate::__reset_queues_for_test();
+        let result = loan_moves_a_task_up_and_back();
+        // The timers of the tasks are seconds ahead.
+        crate::__reset_queues_for_test();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(reason) => TestResult::Fail(reason),
+        }
+    }
+
+    fn loan_moves_a_task_up_and_back() -> Result<(), &'static str> {
         let grant = authority();
         let cpu = narf_lib::percpu::current_cpu();
-        let mut a = slot();
-        configure(&a, UserPolicy::Fifo, 60, &grant);
-        refresh(&mut a, cpu);
-        // 1 ms of RT runtime per 100 ms period. Runtime first: the
-        // default runtime (950 ms) exceeds the new period, and the
-        // period setter rightly refuses to drop below a finite
-        // runtime already set (Linux `sched_rt_period_handler`).
-        if !crate::tunables::set_rt_runtime_us(1_000)
-            || !crate::tunables::set_rt_period_us(100_000)
-            || crate::tunables::set_rt_runtime_us(100_001)
-            || crate::tunables::set_rt_runtime_us(-2)
-            || crate::tunables::set_rt_period_us(0)
+        let (owner, fifo, late) = (slot(), slot(), slot());
+        configure(&fifo, UserPolicy::Fifo, 99, &grant);
+        configure_dl(&late, 1_000_000_000, 9_000_000_000, 9_000_000_000, &grant);
+        // It waits for the lock of the owner.
+        let mut lender = slot();
+        configure_dl(&lender, 1_000_000_000, 2_000_000_000, 2_000_000_000, &grant);
+        refresh(&mut lender, cpu);
+        lender.awake.flag.store(false, Ordering::Release);
+        refresh(&mut lender, cpu);
+        let (owner_id, late_id) = (owner.id, late.id);
+        let mut q = ArenaDeque::from([fifo, late, owner]);
+        lend(&q[2], lender.id, &grant)?;
+        let owner = pick(&mut q);
+        if owner.id != owner_id || owner.spec.class != SchedClass::Deadline {
+            return Err("a task on a loan did not run first");
+        }
+        let deadline = dl_abs_deadline(&owner).ok_or("a task on a loan has no deadline")?;
+        let left = budget_view(&owner, narf_time::now_cycles()).remaining_cycles;
+        if left < 1_000_000_000 {
+            return Err("a task on a loan does not have its runtime");
+        }
+        // More than that, in case the CPU gets slower meanwhile.
+        charge(&owner, cpu, left.saturating_mul(4));
+        if budget_view(&owner, narf_time::now_cycles()).eligibility != BudgetEligibility::Eligible
+            || dl_abs_deadline(&owner) < Some(deadline)
+            || take_dl_overrun(owner_id)
         {
-            return TestResult::Fail("RT sysctl validation accepted an invalid value");
+            return Err("a task on a loan was throttled, or told of an overrun");
         }
-        let now = narf_time::now_cycles();
-        let view = match begin(&a, cpu, now) {
-            Some(view) => view,
-            None => return TestResult::Fail("finite RT runtime published no window"),
-        };
-        let period_cycles = narf_time::ns_to_cycles(100_000_000).max(1);
-        if view.remaining_cycles == 0 || view.remaining_cycles > period_cycles / 50 {
-            return TestResult::Fail("RT capacity ignored sched_rt_runtime_us");
+        set_user_scheduling(owner_id, UserScheduling::default(), None)
+            .map_err(|_| "the end of a loan was refused")?;
+        q.push_back(owner);
+        let late = pick(&mut q);
+        if late.id != late_id {
+            return Err("a task ran on a loan that was over");
         }
-        charge(&a, cpu, view.remaining_cycles.saturating_add(1));
-        if budget_view(&a, now).eligibility != BudgetEligibility::Throttled {
-            return TestResult::Fail("RT pool did not throttle at the sysctl runtime");
+        let owner = q.iter().find(|slot| slot.id == owner_id);
+        if owner.is_none_or(|owner| owner.spec.class != SchedClass::Default) {
+            return Err("a task did not get its class back");
         }
-        if !crate::tunables::set_rt_runtime_us(-1) {
-            return TestResult::Fail("sched_rt_runtime_us=-1 was refused");
-        }
-        if begin(&a, cpu, now).is_some()
-            || budget_view(&a, now).eligibility == BudgetEligibility::Throttled
-        {
-            return TestResult::Fail("sched_rt_runtime_us=-1 did not disable throttling");
-        }
-        crate::tunables::__reset_rt_throttle();
-        TestResult::Pass
+        Ok(())
     }
     kernel_test_in!(
         "scheduler/user_policy",
-        smoke_user_rt_throttle_follows_sysctls_and_minus_one_disables
+        smoke_user_deadline_loan_moves_a_task_up_and_back
+    );
+
+    /// A loan does not touch what a `SCHED_RR` task has left of its quantum, and
+    /// ends at the head of its queue (`oldprio < prio`). It needs no big CPU.
+    fn smoke_user_deadline_loan_keeps_the_quantum() -> TestResult {
+        crate::__reset_queues_for_test();
+        let result = loan_keeps_the_quantum();
+        crate::__reset_queues_for_test();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(reason) => TestResult::Fail(reason),
+        }
+    }
+
+    fn loan_keeps_the_quantum() -> Result<(), &'static str> {
+        let grant = authority();
+        let cpu = narf_lib::percpu::current_cpu();
+        let mut other = slot();
+        configure(&other, UserPolicy::RoundRobin, 50, &grant);
+        refresh(&mut other, cpu);
+        let mut owner = slot();
+        bind(
+            owner.user_scheduling.as_ref().ok_or("no user slot")?,
+            &owner.awake,
+        );
+        configure(&owner, UserPolicy::RoundRobin, 50, &grant);
+        refresh(&mut owner, cpu);
+        after_dispatch(&owner, 400);
+        let mut lender = slot();
+        configure_dl(&lender, 1_000_000_000, 2_000_000_000, 2_000_000_000, &grant);
+        refresh(&mut lender, cpu);
+        lend(&owner, lender.id, &grant)?;
+        refresh(&mut owner, cpu);
+        if owner.spec.class != SchedClass::Deadline
+            || owner.awake.dl_capacity.load(Ordering::Acquire) != 1
+        {
+            return Err("a task on a loan is no deadline task to a wake");
+        }
+        after_dispatch(&owner, 300);
+        configure(&owner, UserPolicy::RoundRobin, 50, &grant);
+        refresh(&mut owner, cpu);
+        let control = owner
+            .user_scheduling
+            .as_ref()
+            .map(|user| user.control.clone());
+        let control = control.ok_or("no user slot")?;
+        if control.continuous_cycles.load(Ordering::Relaxed) != 400 {
+            return Err("RLIMIT_RTTIME counts what a task ran on a loan");
+        }
+        let left = control.rr_remaining.load(Ordering::Acquire);
+        if left != 600 || owner.awake.dl_capacity.load(Ordering::Acquire) != 0 {
+            return Err("a loan changed the quantum of a round robin task");
+        }
+        if order(&owner) >= order(&other) {
+            return Err("a realtime task went to the tail of its queue after a loan");
+        }
+        Ok(())
+    }
+    kernel_test_in!(
+        "scheduler/user_policy",
+        smoke_user_deadline_loan_keeps_the_quantum
     );
 }

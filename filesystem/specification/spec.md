@@ -87,6 +87,12 @@ bool`). They parse as the `u32` files do, but a value outside the file's range
 fails with `EINVAL` and changes nothing: none is truncated or clamped. The files
 exist under every policy, and only the boost policy uses them. What each does is
 in `scheduler/specification/scheduling-policies.md` §5.1.
+`sched/fair_server/cpu<N>/runtime` and `period` (0644, for each online CPU) are the
+parameters of the CPU's deadline server in ns
+(`narf_scheduler::deadline::set_fair_server_params`). A write is a decimal number;
+`EINVAL` for more runtime than period or a period outside of 100 us to 4.194304 s,
+`EBUSY` when the CPUs have promised too much or the CPU is offline, and a runtime
+of 0 switches the server off.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 
@@ -2332,7 +2338,7 @@ The legacy cgroup-v1 `cpuset.memory_migrate` file is not exposed on the
 cgroup-v2 mount. Effective-memory-mask changes affect subsequent placement;
 they do not implicitly migrate already-resident pages.
 
-### 3.3.1.1 cgroup-v2 cpu weight/bandwidth/idle
+### 3.3.1.1 cgroup-v2 cpu weight/bandwidth/idle/uclamp
 
 `cpu.weight` is hierarchical: a member's effective weight is the
 normalised product `100 * Π (w_level / 100)` down its ancestor chain
@@ -2350,7 +2356,13 @@ write are those of `tg_set_cfs_bandwidth`. Every `cpu.stat` has Linux's
 `core_sched.force_idle_usec`: the time that core scheduling kept SMT siblings
 idle while the members ran, with the same best effort as `usage_usec`.
 `cpu.idle` on any ancestor demotes
-fair-class picks below non-idle fair peers. Detach restores the default
+fair-class picks below non-idle fair peers.
+`cpu.uclamp.min` and `cpu.uclamp.max` take a percentage of a CPU with two
+decimals, or `max`, and start as `0.00` and `max`; a value above 100 or below 0
+is `ERANGE`, and text `EINVAL` (`cpu_uclamp_write`). Each level is held below the
+effective values of the one above it, and its minimum below its maximum
+(`cpu_util_update_eff`), and members follow a write at once. Tasks in the root
+have the limits of the system alone. Detach restores the default
 config; a member's nice/RT priority is never rewritten by cpu policy.
 
 ### 3.3.2 cgroup-v2 compatibility surface
@@ -3496,6 +3508,8 @@ CPU sysfs exposes the online logical CPU list and, for each CPU, its
 package-relative core ID, physical package ID and sibling masks in Linux
 hexadecimal and CPU-list formats. `thread_siblings` aliases `core_cpus`;
 `core_siblings` aliases `package_cpus`. Both include online members only.
+A CPU that can be taken offline has a writable `online` (scheduler §3.5), and a
+CPU that cannot, such as the boot CPU, has none.
 On x86 with extended CPUID topology and a complete MADT logical CPU map,
 socket, die and SMT membership follow the hardware APIC address layout.
 `die_id` is the system-wide APIC die ID. `die_cpus` and `die_cpus_list`
@@ -3579,11 +3593,17 @@ because uaccess does no pointer masking, and the x86-only issues read
 from the CPU's CLIDR plus DT-only unified levels; geometry, `id` and sharing
 from the DT `next-level-cache` chain; and the `use_arch_info` fallback
 (no geometry, L1 private, other levels shared by all online CPUs) when that
-description is missing or incomplete. `cpu<N>/cpu_capacity` is
-`capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
-else 1024. `cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
+description is missing or incomplete. `cpu<N>/cpu_capacity`, on both
+architectures, is the capacity that the scheduler uses
+(`narf_scheduler::cpu_capacity`), 1024 for the best CPU and for equal ones. On
+arm64 it is `capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to
+1024 after each value is multiplied by the highest frequency of its CPU, or with
+ACPI the highest performance in the CPUs' `_CPC`, scaled alike.
+`cpu<N>/regs/identification/{midr_el1,revidr_el1,aidr_el1}` are the
 registers the CPU recorded, by the first of which perf finds its event tables;
-`smidr_el1` is absent. The global `cpufreq/` exists with no driver.
+`regs/` is there while the CPU is online, and `smidr_el1` is absent. The global
+`cpufreq/` exists without a driver too, and is empty then; `power/` §3.2 has the
+files of the policies.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
@@ -5199,7 +5219,8 @@ and announced (`add`), a removed one announced (`remove`) and unpublished
 with its links, and bind / unbind update the `driver` links and announce
 `bind` (with `DRIVER=`) / `unbind` (without `DRIVER=` or `MODALIAS=`,
 `zap_modalias_env`) — `uevent::UeventAction::{Bind, Unbind}`, Linux
-`KOBJ_BIND` / `KOBJ_UNBIND`, which a `uevent` write also names. Bind,
+`KOBJ_BIND` / `KOBJ_UNBIND`, which a `uevent` write also names, as it does `Online`
+and `Offline` (`KOBJ_ONLINE`, `KOBJ_OFFLINE`, sent when a CPU comes and goes). Bind,
 unbind, driver-set and MSI-vector changes arrive from driver paths
 (possibly under a driver's spinlock), so they are queued and applied in
 order by a `system_wq` work, by every PCI sysfs write once its bus
@@ -5278,6 +5299,8 @@ with the types, limits and modes of `kernel/rcu/tree.c`.
 vector that has `/proc/irq/<n>/` and is added and removed with it, from
 interrupts §3's `irq_desc::describe`. `/proc/interrupts` prints the same
 chip, hwirq, flow and actions after each line's counts (`irq_seq_show`).
+Intel's thermal interrupt has no such line there, but is counted in `TRM`
+(`arch_show_interrupts`).
 `/sys/devices/system/clocksource/clocksource0/` carries `current_clocksource`
 (0644; a store is `sysfs_get_uname`, `EINVAL` when empty or ≥ 32 bytes, then
 records the override), `available_clocksource` (names each followed by a
@@ -5964,10 +5987,20 @@ are installed it reads `0` and refuses writes.
 besides, `kernel.panic_sys_info` the same mask as Linux's names, and
 `kernel.kernel_sys_info` the mask that counts while that one is 0.
 
+`kernel.sched_energy_aware` (0644) turns energy aware scheduling off and on
+(`narf_scheduler::energy`, `sched_energy_aware_handler`). On a machine that cannot
+do it, because its CPUs are equal, it has SMT, or a governor is not `schedutil`,
+the file is empty and a write is `EOPNOTSUPP`. A write needs `CAP_SYS_ADMIN`
+(`EPERM`) and is 0 or 1.
+
 The files of the lockup detectors (`kernel.watchdog`, `nmi_watchdog`,
 `soft_watchdog`, `watchdog_thresh`, `softlockup_panic`, `hardlockup_panic`)
 exist only in a kernel built with the detectors (`observability/` §3.5), as in
 Linux without `CONFIG_LOCKUP_DETECTOR`.
+
+`kernel.sched_util_clamp_min`, `_max` and `_min_rt_default` (0644) are the
+scheduler's utilisation clamps of the system (`scheduler/` §3.2): 0 to 1024,
+1024 at boot, `EINVAL` for anything else and for a minimum above the maximum.
 
 ### 3.14 Kernel symbols: `/proc/kallsyms` and `kernel.kptr_restrict`
 

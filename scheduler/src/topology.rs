@@ -36,9 +36,11 @@
 //!   the steal policies already use;
 //! - its **NUMA node** span, from the ACPI SRAT.
 //!
-//! And one number per CPU: its **core priority** (Linux
+//! And two numbers per CPU: its **core priority** (Linux
 //! `sched_core_priority`, `arch_asym_cpu_priority`), which the cpufreq
-//! driver sets from the platform's preferred-core ranking.
+//! driver sets from the platform's preferred-core ranking, and its
+//! **capacity** (Linux `cpu_scale`), of which [`crate::cpu_capacity`] tells
+//! what it is for.
 //!
 //! Placement reads them the way Linux's fair class does:
 //!
@@ -111,6 +113,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, 
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 
 use crate::affinity::CpuId;
+use crate::cpu_capacity::CpuCapacities;
 
 /// The number of CPUs a topology mask can name (`narf_lib`'s `MAX_CPUS`).
 /// Masks never hold CPUs at or above this bound.
@@ -162,10 +165,15 @@ const CAPACITY_SCALE: u64 = 1024;
 /// Linux `sd->imbalance_pct` of an LLC domain (`sd_init`, `SD_SHARE_LLC`).
 const LLC_IMBALANCE_PCT: u64 = 117;
 
+/// In `update_idle_cpu_scan`, `max(llc_weight, 32)`: a scan of a few CPUs costs
+/// little, so it is only cut short when hardly one of them can be idle.
+const SCAN_WEIGHT_MIN: u32 = 32;
+
 /// Linux `update_idle_cpu_scan`: how many of an LLC's `weight` CPUs a scan may
 /// look at when they were busy for `busy` of `total` accounted time. It falls
 /// with the square of the utilisation, to zero at 100/117 (85%), where an LLC
-/// counts as overloaded. The equation numbers are Linux's.
+/// counts as overloaded. A small LLC is taken for one of [`SCAN_WEIGHT_MIN`]
+/// CPUs. The equation numbers are Linux's.
 fn sis_util_nr_scan(weight: u32, busy: u64, total: u64) -> u32 {
     if weight == 0 || total == 0 {
         return NOT_MEASURED;
@@ -177,7 +185,8 @@ fn sis_util_nr_scan(weight: u32, busy: u64, total: u64) -> u32 {
     let tmp = (x * x * pct * pct / (10_000 * CAPACITY_SCALE)).min(CAPACITY_SCALE);
     let y = CAPACITY_SCALE - tmp;
     // [2]
-    (y * u64::from(weight) / CAPACITY_SCALE) as u32
+    let nr = y * u64::from(weight.max(SCAN_WEIGHT_MIN)) / CAPACITY_SCALE;
+    nr.min(u64::from(weight)) as u32
 }
 
 /// What a placement decision needs to know about the other CPUs, as the
@@ -279,6 +288,8 @@ pub struct SchedTopology {
     registered: AtomicCpuMask,
     /// Linux `sched_core_priority`.
     priority: [AtomicI32; MAX_CPUS],
+    /// Linux `cpu_scale`, see [`crate::cpu_capacity`].
+    pub(crate) capacities: CpuCapacities,
     /// Indexed by the lowest CPU of the LLC.
     shared: [LlcShared; MAX_CPUS],
     /// Linux `sched_smt_present`: some core has more than one thread.
@@ -326,6 +337,8 @@ pub(crate) fn register_current_cpu(llc: Option<u64>) {
             narf_memory::reclaim::set_node_reclaim_distance(32);
         }
     }
+    TOPOLOGY.rebuild_capacity_domains();
+    crate::energy::cpus_changed();
 }
 
 /// Record one identity and link the CPUs that share it. Concurrent
@@ -381,6 +394,7 @@ impl SchedTopology {
             with_node: AtomicCpuMask::new(),
             registered: AtomicCpuMask::new(),
             priority: [const { AtomicI32::new(0) }; MAX_CPUS],
+            capacities: CpuCapacities::new(),
             shared: [const {
                 LlcShared {
                     has_idle_cores: AtomicBool::new(false),
@@ -632,14 +646,20 @@ impl SchedTopology {
         }
     }
 
+    /// Every CPU that ever registered.
+    #[inline]
+    pub(crate) fn registered_cpus(&self) -> CpuMask {
+        self.registered.load(Ordering::Relaxed)
+    }
+
     /// The CPU ids worth scanning when no span narrows a search: every CPU
     /// that registered, plus every id below `cpu_id_bound` (Linux
     /// `nr_cpu_ids`: each id the firmware reported or that was ever marked
     /// online). Walking the complement of a span over all `MAX_CPUS` ids
     /// instead would cost a closure call per absent CPU on a wake.
     #[inline]
-    fn present_ids(&self) -> CpuMask {
-        self.registered.load(Ordering::Relaxed) | CpuMask::first_n(narf_lib::smp::cpu_id_bound())
+    pub(crate) fn present_ids(&self) -> CpuMask {
+        self.registered_cpus() | CpuMask::first_n(narf_lib::smp::cpu_id_bound())
     }
 
     /// Linux `sched_smt_active()`.
@@ -700,7 +720,7 @@ impl SchedTopology {
 
     /// The scan bound of `cpu`'s LLC, [`NOT_MEASURED`] without one.
     #[inline]
-    fn nr_idle_scan(&self, cpu: usize) -> u32 {
+    pub(crate) fn nr_idle_scan(&self, cpu: usize) -> u32 {
         self.llc_shared(cpu).map_or(NOT_MEASURED, |shared| {
             shared.nr_idle_scan.load(Ordering::Relaxed)
         })
@@ -1216,6 +1236,7 @@ impl SchedTopology {
         for priority in &self.priority {
             priority.store(0, Ordering::SeqCst);
         }
+        self.capacities.reset();
         for shared in &self.shared {
             shared.has_idle_cores.store(false, Ordering::SeqCst);
             shared.nr_idle_scan.store(NOT_MEASURED, Ordering::SeqCst);
@@ -1389,8 +1410,19 @@ mod tests {
     /// `SIS_UTIL`), and at none in an LLC busy beyond 85%.
     fn smoke_sched_wake_scan_bounded_by_llc_utilisation() -> TestResult {
         use super::{sis_util_nr_scan, NOT_MEASURED};
-        for (pct, nr) in [(0, 12), (25, 10), (50, 7), (85, 0), (100, 0)] {
-            if sis_util_nr_scan(12, pct, 100) != nr {
+        for (weight, pct, nr) in [
+            (12, 0, 12),
+            (12, 50, 12),
+            (12, 70, 10),
+            (12, 75, 7),
+            (12, 85, 0),
+            (12, 100, 0),
+            (64, 0, 64),
+            (64, 50, 42),
+            (64, 75, 14),
+            (64, 85, 0),
+        ] {
+            if sis_util_nr_scan(weight, pct, 100) != nr {
                 return TestResult::Fail("the scan bound is not Linux's");
             }
         }
@@ -1408,10 +1440,10 @@ mod tests {
         if topology.idle_scan_due(3, 1_499) || !topology.idle_scan_due(3, 1_500) {
             return TestResult::Fail("the next refresh is not due one interval later");
         }
-        // Busy for 50 of the 100 ns since.
-        topology.update_idle_scan(3, 1_500, 500, &|_| Some((60, 200)));
+        // Busy for 75 of the 100 ns since.
+        topology.update_idle_scan(3, 1_500, 500, &|_| Some((85, 200)));
         if topology.nr_idle_scan(0) != 7 {
-            return TestResult::Fail("a half-busy LLC of twelve CPUs is not bounded to seven");
+            return TestResult::Fail("an LLC of twelve CPUs busy for 75% is not bounded to seven");
         }
         if wake(&topology, 0, busy, ONLINE).is_some() {
             return TestResult::Fail("the scan went past its bound");

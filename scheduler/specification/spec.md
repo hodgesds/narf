@@ -285,9 +285,9 @@ pub fn run_after_initcalls(start: impl FnOnce() + Send + 'static);
 /// Samples allowed, online run queues without blocking; `first` breaks ties.
 pub fn select_fork_cpu(allowed: CpuSet, first: CpuId) -> Option<CpuId>;
 /// The same for a child of the running user task, whose memory NUMA balancing
-/// found on `node`.
-pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>)
-    -> Option<CpuId>;
+/// found on `node`. With `reset` it does not get the parent's utilisation clamps.
+pub fn select_fork_cpu_near(allowed: CpuSet, first: CpuId, node: Option<u32>,
+    reset: bool) -> Option<CpuId>;
 /// Move the running task, which is about to exec, to the best CPU for it.
 pub fn sched_exec(node: Option<u32>) -> bool;
 pub fn task_affinity(task: TaskId) -> Option<CpuSet>;
@@ -428,7 +428,8 @@ keyed by the outer userspace ProcessId, never by a numerically coincident task
 id. Kernel tasks and unmapped bootstrap tasks remain unattributed.
 The cgroup-v2 `cpu` controller publishes each member's effective config
 (hierarchical `cpu.weight`, any-ancestor `cpu.idle`, the quota group of the
-nearest `cpu.max`) keyed by outer pid — or Linux tid for a threaded
+nearest `cpu.max`, and the clamps that all levels of `cpu.uclamp.min` and
+`cpu.uclamp.max` leave, §3.2) keyed by outer pid — or Linux tid for a threaded
 override, resolved through `install_task_tid_resolver` — and every thread
 folds it into `TaskSpec.cgroup` at enqueue/dispatch/charge boundaries,
 separately from nice and the `Priority(-rt_priority)` encoding, which a
@@ -588,20 +589,24 @@ IPI. The conditions are those of Linux `select_task_rq_fair` and
 - neither CPU is isolated, their nodes are no further apart than
   `node_reclaim_distance` (beyond it Linux clears `SD_WAKE_AFFINE`), the waker's
   CPU is online and `Active` or `Idle`, and it is inside the wakee's live
-  hard-affinity mask.
+  hard-affinity mask;
+- where CPUs are of unequal capacity, the waker's CPU is big enough for the
+  wakee (`task_fits_cpu`).
 
 As in Linux, that only chooses the side; `select_idle_sibling` then chooses the
 CPU. The wakee stays on its own CPU if that is idle and shares the waker's
 cache, else it goes to an idle CPU of the waker's cache (`select_idle_in_cache`:
 the search of §3.3 within that cache, under the same `SIS_UTIL` bound), and only
-if there is none does it queue on the waker's CPU. One difference is deliberate:
-a waker that is about to block and switches to the wakee directly takes it to its
-own CPU without looking for an idle one, because that switch costs no IPI and no
-idle exit. Such a waker is itself direct-eligible on a uniform queue, and the
-last time it woke a partner synchronously it slept within 100 µs
-(`WakeeFlips::sleeps_soon`). One that ran on for longer is treated as in Linux
-until it sleeps soon after such a wake again. Linux's per-task `recent_used_cpu`
-does not exist here.
+if there is none does it queue on the waker's CPU. On CPUs of unequal capacity
+the first of these has to be big enough, and the second is the one that
+`select_idle_capacity` finds from the waker's CPU on. One difference is
+deliberate: a waker that is about to block and switches to the wakee directly
+takes it to its own CPU without looking for an idle one, because that switch
+costs no IPI and no idle exit. Such a waker is itself direct-eligible on a
+uniform queue, and the last time it woke a partner synchronously it slept within
+100 µs (`WakeeFlips::sleeps_soon`). One that ran on for longer is treated as in
+Linux until it sleeps soon after such a wake again. Linux's per-task
+`recent_used_cpu` does not exist here.
 
 The source policy and ready-queue locks must also be immediately available, and
 both CPUs must use built-in direct-handoff policies. The slot is
@@ -1475,13 +1480,204 @@ pub fn sched_clear_itmt_support();
 The cpufreq driver is the caller: `power/`'s amd-pstate path passes each
 CPU's CPPC highest performance (the preferred-core ranking) and enables
 support once every online CPU has reported and the rankings differ (Linux
-`amd_pstate_init_prefcore`, `amd_pstate_register_driver`). Priorities are
+`amd_pstate_init_prefcore`, `amd_pstate_register_driver`). On Intel it is the
+highest performance of `_CPC` or HWP (`intel_pstate_set_itmt_prio`), except
+where capacities take the place of the ranking (below). Priorities are
 plain per-CPU values read on demand; nothing caches a "preferred CPU", so a
 ranking the platform changes at run time takes effect at the next pass.
 Priorities are compared across the CPUs of one NUMA node (Linux: the
 levels up to the package carry `SD_ASYM_PACKING`), and with SMT a CPU's
 priority counts only while the rest of its core is idle
 (`sched_use_asym_prio`).
+
+**CPUs of unequal capacity (`scheduler/src/cpu_capacity.rs`).** Big and LITTLE
+cores, or P and E cores: each CPU has a capacity from 1 to 1024, the best CPU's
+(Linux `arch_scale_cpu_capacity`).
+
+```rust
+/// Linux `topology_set_cpu_scale`, `arch_set_cpu_capacity`: in any unit.
+pub fn set_cpu_capacity(cpu: u32, capacity: u64, max_capacity: u64);
+/// Linux `arch_rebuild_sched_domains`: call it when all CPUs are set.
+pub fn rebuild_sched_domains();
+/// Linux `arch_scale_cpu_capacity`; sysfs `cpu<N>/cpu_capacity`.
+pub fn cpu_capacity(cpu: u32) -> u32;
+```
+
+The callers are the devicetree's `capacity-dmips-mhz` on aarch64
+(`filesystem/src/sysfs/arch_topology.rs`), the `_CPC` of an aarch64 machine with
+ACPI (`power/src/cppc_cpufreq.rs`) and Intel's HWP on hybrid parts without
+SMT (`power/src/hybrid_capacity.rs`). `SchedTopology::asym_capacity()`
+(Linux `sched_asym_cpucap_active`) is true once two CPUs differ. A machine of
+equal CPUs pays for one relaxed load of it at each decision and each time a CPU
+turns to something else, and its placement is the one described below,
+unchanged. Where the flag is up, the domain of a CPU (`sd_asym_cpucapacity`) is
+the smallest of its last-level cache, its node and the machine that has a CPU of
+every capacity.
+A task's size is its PELT utilisation (`task_util_est`), and the PELT clock of a
+CPU runs slower by its capacity, so that the same work is the same size on every
+CPU. What a CPU has left (`capacity_of`) is its capacity less the PELT averages
+of its realtime and deadline tasks, and of interrupt and stolen time
+(`scale_rt_capacity`), and less what a frequency limit takes (`set_cpu_limit`,
+Linux `cpufreq_update_pressure`; the HWP driver and the policies of `narf_power::cpufreq_policy` report it). A task fits when a
+fifth of that stays free (`fits_capacity`), or by its utilisation clamps
+(`util_fits_cpu`, below). No PMU counter is used.
+A realtime task needs a CPU as big as its effective minimum clamp
+(`rt_task_fits_capacity`), which is the biggest one if nobody has asked for less.
+When it wakes up on a smaller one it goes to a CPU that is big enough, busy ones
+included, where the weakest task runs (`cpupri_find_fitness`). If there is none
+its size does not count. The enqueue looks at that again, as for a deadline task.
+Deadline admission counts a CPU for its capacity (`total_capacity`, Linux
+`dl_bw_capacity`). A deadline task needs a CPU of `runtime * 1024 / deadline`
+(`dl_task_fits_capacity`). When it wakes up on a smaller one, or has outgrown
+the one that it runs on, it goes to a CPU that is big enough and runs no deadline
+task, idle ones first, or else to the biggest such CPU (`cpudl_find`). Its runtime
+is used up slower the less its CPU gets done (`dl_scaled_delta_exec`), also on a
+CPU that is too small for it, and the window of a dispatch is longer by the same
+factor. See "`SCHED_DEADLINE` and the deadline server" in §3.
+
+**Utilisation clamps (`scheduler/src/uclamp.rs`, Linux `CONFIG_UCLAMP_TASK` and
+`CONFIG_UCLAMP_TASK_GROUP`).** A task, a cgroup and the whole system each have a
+minimum and a maximum from 0 to 1024 of the utilisation that a task counts for.
+
+```rust
+pub enum Clamp { Min, Max }
+/// The highest value among the tasks that are runnable on `cpu`.
+pub fn rq(cpu: usize, clamp: Clamp) -> u32;
+pub fn rq_is_idle(cpu: usize) -> bool;
+pub fn rq_is_capped(cpu: usize) -> bool;
+/// Linux `util_fits_cpu`: 0, -1 and 1.
+pub enum Fit { No, MinMissed, Yes }
+pub fn fits_cpu(util: u64, min: u32, max: u32, cpu: usize) -> Fit;
+
+/// `sched_setattr`: `None` without the flag, -1 to go back to the default.
+pub struct ClampRequest { pub min: Option<i32>, pub max: Option<i32> }
+pub fn validate(task: TaskId, asked: &ClampRequest) -> Result<(), InvalidClamps>;
+/// After the policy of `task` is published, with or without clamps.
+pub fn set_scheduler(task: TaskId, asked: &ClampRequest);
+/// What the task asked for, and what is left of that: the minimum first.
+pub fn requested(task: TaskId) -> (u32, u32);
+pub fn effective(task: TaskId) -> (u32, u32);
+pub fn fork(parent: TaskId, child: TaskId, reset: bool);
+
+/// `kernel.sched_util_clamp_{min,max,min_rt_default}`.
+pub enum ClampSysctl { Min, Max, MinRtDefault }
+pub fn sysctl(which: ClampSysctl) -> u32;
+pub fn set_sysctl(which: ClampSysctl, value: u32) -> bool;
+
+/// A cgroup's clamps; `below` gives the effective ones under a parent's.
+pub struct Limits { pub min: u16, pub max: u16 }
+pub fn enable_for_group();
+
+/// For the governor.
+pub fn perf_request(cpu: usize, wanted: u16) -> u16;
+pub fn set_change_hook(f: fn(CpuId));
+pub fn exempt_current();
+```
+
+What counts is the effective value (`uclamp_eff_value`): what the task asked for,
+held between the two of its cgroup and below the one of the system. A realtime
+task that asked for nothing asks for `kernel.sched_util_clamp_min_rt_default`,
+which starts at 1024. A child gets the clamps of its parent, or none with
+`sched_reset_on_fork`. A change by any of the three reaches the user tasks that
+are runnable at once and all others at their next wake.
+
+Each CPU counts its runnable tasks in five buckets per clamp, from the wake to
+the sleep, and has the highest value of them. An idle CPU keeps the maximum of
+its last task. Until somebody sets a clamp nothing is counted, and wakes, sleeps
+and ticks pay for one relaxed load (`sched_uclamp_used`). Deadline tasks have no
+clamps, and what they use of their reservations counts instead (`cpu_bw_dl`).
+
+A task fits a CPU also when its maximum is not above the CPU's capacity, however
+much it uses, and does not when its minimum is above what the CPU has under its
+frequency limit. The wake, the misfit check, fork and exec go by that. Among idle
+CPUs that all miss the minimum the wake takes the one that comes closest
+(`select_idle_capacity`). On equal CPUs the clamps change no placement.
+`perf_request` holds what the governor asks for between the clamps of the CPU,
+above what interrupts and deadline tasks need (`sugov_effective_cpu_perf`). When
+a clamp of a CPU changes, its next tick calls the change hook.
+
+**What a cpufreq governor gets (`scheduler/src/cpufreq.rs`).** For `schedutil` of
+`narf_power::cpufreq_policy`, which chooses the frequency of CPUs that do not do it
+by themselves.
+
+```rust
+/// Linux `cpufreq_update_util`: called for a CPU whose utilisation may have changed.
+pub fn set_update_hook(f: Option<fn(CpuId)>);
+pub struct CpuNeed { pub perf: u64, pub min: u64 }
+/// Linux `sugov_get_util`. `target`: what the policy asks for in place of the load.
+pub fn cpu_need(cpu: usize, target: Option<u64>, boost: u64) -> CpuNeed;
+/// Linux `cpu_bw_dl`.
+pub fn deadline_bandwidth(cpu: usize) -> u64;
+```
+
+The hook is called in the tick of a CPU, as a task is put into its queue, and as
+another task comes to run on it. It runs in any context, also under locks of the
+scheduler, so it may not wake a task, allocate, or take a lock under which one of
+those happens. What a CPU needs is the load of its fair tasks with an estimate for
+those that slept (`util_est`), or how long tasks waited if that is more, then what
+its realtime and deadline tasks and interrupts take, held between the clamps of its
+tasks and with a quarter in reserve. While the hook is set the queues also keep the
+runnable time and the interrupt time, which they otherwise do only on CPUs of
+unequal capacity. Without one each of these places pays for one relaxed load.
+
+**Energy aware scheduling (`scheduler/src/energy.rs`).** Linux
+`find_energy_efficient_cpu` and what belongs to it, as of v7.4. A performance
+domain is the CPUs whose frequency changes together, with a table of what a unit
+of work costs at each frequency. `narf_power::energy_model` makes the tables.
+
+```rust
+pub struct PerfState { performance, frequency, power, cost: u64, inefficient: bool }
+pub struct PerfDomain { cpus: CpuMask, states: TcbVec<PerfState>, min_state, max_state: usize, skip_inefficient: bool }
+/// Replaces all domains. No CPU in two of them.
+pub fn set_perf_domains(domains: TcbVec<PerfDomain>);
+/// Linux `arch_scale_freq_invariant`, `cpufreq_ready_for_eas`.
+pub fn set_frequency_invariant(invariant: bool);
+pub fn set_frequency_follows_load(cpu: u32, follows: bool);
+/// Linux `build_perf_domains`: look at the conditions again.
+pub fn rebuild();
+/// `kernel.sched_energy_aware`. None, an error: this machine cannot do it.
+pub fn energy_aware() -> Option<bool>;
+pub fn set_energy_aware(aware: bool) -> Result<(), EnergyAwareImpossible>;
+```
+
+It is on while all of this holds (`sched_is_eas_possible`): the CPUs are of
+unequal capacity, there is no SMT, the load averages know the frequency, every
+CPU's governor is `schedutil`, every CPU has a table, and the administrator has
+not turned it off. The CPUs in question are the online ones that are not
+isolated. Everywhere else a wake, an enqueue and a tick pay for one relaxed load
+of a flag.
+
+- *Overutilized.* A CPU whose fair tasks use more than 80% of what it has left is
+  overutilized (`cpu_overutilized`), and then so is the machine. An enqueue and
+  the tick of a fair task find that out. A balance pass, once a millisecond per
+  CPU at most, looks at all CPUs and ends the state. While the machine is
+  overutilized, everything goes on as described in the rest of this chapter.
+- *A wake* of a fair task goes to the CPU where it adds the least energy, whether
+  that CPU is idle or not, before anything else is asked: neither a synchronous
+  wake nor an idle CPU nearby counts. Of each domain two CPUs are candidates, the
+  one with the most spare capacity and the one where the task was. Only CPUs
+  count that the task fits, that its affinity and cpuset allow, and whose core
+  runs its core scheduling cookie. The energy of a domain comes from its busiest
+  CPU, which sets the frequency with the reserve that schedutil adds, and from
+  what all its CPUs do. The task stays where it was unless another CPU costs less.
+  A search reads each CPU's averages once, takes no lock and allocates nothing. A
+  wake with interrupts masked is not placed; there the enqueue sends the task on
+  when its CPU activates it. A CPU that does not get to its queue keeps no task
+  for energy's sake.
+- *Balance.* An idle CPU takes no fair task from another CPU, and is not asked to,
+  except from one that does not get to its queue or is forced idle by core
+  scheduling (`sched_balance_find_src_group`, `sched_core_balance`). A running
+  task moves only if it has outgrown its CPU. Realtime and deadline tasks are
+  balanced as always.
+- *A fork or an exec* is placed as on any machine of unequal CPUs. A CPU counts as
+  overloaded by its utilisation only while tasks are placed by energy
+  (`group_is_overloaded`).
+
+For this each CPU also keeps how long its fair tasks were runnable
+(`runnable_avg`, on CPUs of unequal capacity), and, while tasks are placed by
+energy, what the tasks that are runnable now ask for: the sum of their estimates
+(`util_est`) and the number of realtime tasks. What deadline tasks need
+(`cpu_bw_dl`) and the utilisation clamps come from their own modules.
 
 **Extensibility by default (sched_ext posture).** The scheduler is
 extensible by default, in the shape of Linux `sched_ext`: a
@@ -1558,9 +1754,10 @@ pub fn set_freq_hint_hook(f: fn(CpuId, FreqHint));
 The hint is advisory to the governor, not a hardware program: the
 cpufreq side translates it per backend — the governor worker
 replaces its sampled utilisation under the schedutil-shaped
-policies on HWP / `_PSS`, and amd-pstate's setpolicy driver (which
-has no governor to steer) turns it into a minimum-frequency
-request — and the thermal ceiling still binds. A hint is sticky
+policies on HWP / `_PSS`, `schedutil` of `cpufreq_policy` takes it
+in place of the load of the fair tasks, and amd-pstate's setpolicy
+driver (which has no governor to steer) turns it into a
+minimum-frequency request — and the thermal ceiling still binds. A hint is sticky
 until replaced or cleared. The transport follows the CPU-state
 edge hook's shape (a static hook, no `power` dependency in the
 scheduler crate), and the hook itself only stores atomics and wakes
@@ -1721,6 +1918,25 @@ pub struct TaskSpec {
     non-default class or priority, a budget, a donation), the waker IPIs that
     idle CPU and its steal pass pulls the wake under the rules above.
 
+  While tasks are placed by energy (§3.2) the wake of a fair task looks for the
+  CPU that costs the least, and none of the rules here apply to it.
+
+  On CPUs of unequal capacity the core first looks at the size of the wakee
+  (`wake_by_capacity`; Linux `asym_fits_cpu`, `select_idle_capacity`). An idle
+  `home` keeps it only if it is big enough. Otherwise, and when `home` is busy,
+  the wakee goes to the first idle CPU of the asymmetric domain that is big
+  enough; if none is, to one on an idle core, then to a thread that is big
+  enough beside a busy one, then to any, and among equals to the one with the
+  most capacity. When no other CPU is better, the rules here go on. The
+  built-in policies are not asked, because `select_task_rq` does not say how big
+  the task is. Any other policy is asked as on equal CPUs, and finds the sizes in
+  `SchedTopology::cpu_capacity`. With SMT a CPU keeps or gets the wakee at once
+  only on an idle core. A synchronous wake brings the wakee to the
+  waker's CPU, or keeps it there, only if that CPU is big enough for it.
+  `home` is told of a parked wakee before this (`parked_wake_push`), so a halted
+  `home` may run it once although it is too small; if the task stays busy there,
+  the misfit balance below moves it.
+
   A wake whose `home` is the waker's own CPU, and a self-wake, keep `home`.
   An idle sibling is a halted, online, `Active`/`Idle` CPU inside the task's
   hard affinity: the policy's `select_task_rq` chooses it, and when the
@@ -1738,12 +1954,14 @@ pub struct TaskSpec {
   Linux's `select_idle_sibling` does not either, and the ranking acts through
   asym packing below. The scan for an idle CPU is bounded as Linux's
   `SIS_UTIL` bounds it (`nr_idle_scan`, `update_idle_cpu_scan`): it looks at
-  no more than `llc_weight × (1 − (1.17 u)²)` CPUs of the LLC, `u` being the
-  mean utilisation of its CPUs, and from 85% the LLC is searched neither for
+  no more than `max(llc_weight, 32) × (1 − (1.17 u)²)` CPUs of the LLC, `u`
+  being the mean utilisation of its CPUs, so an LLC of a few CPUs is scanned
+  whole until it is nearly full, and from 85% the LLC is searched neither for
   an idle CPU nor for an idle core. One CPU of the LLC refreshes the bound
   once per balance interval (one millisecond per CPU of the LLC), from its
   tick or on its way to idle. `u` is not from `pelt`: it is the busy share of the
-  CPUs' `cputime` since the last refresh, without steal time. An LLC not yet
+  CPUs' `cputime` since the last refresh, without steal time, and a smaller CPU
+  counts for its capacity. An LLC not yet
   measured has no bound, and neither do the searches outside the LLC.
   A cross-CPU enqueue onto a CPU that is not rescheduling stages the slot in
   that CPU's wake inbox as before and IPIs one halted, schedulable, allowed CPU
@@ -1870,7 +2088,11 @@ pub struct TaskSpec {
   random; here the caller's rotation does (per parent for user forks), which
   keeps a burst of siblings spread when earlier children park during setup.
   Core priorities are not read (`update_pick_idlest`: `group_asym_packing` is
-  "not used in the slow wakeup path"). A CPU of an isolated partition has no
+  "not used in the slow wakeup path"). On CPUs of unequal capacity a group
+  counts for the sum of what its CPUs have left, and one with no CPU that is big
+  enough for the task (`group_misfit_task`) comes after one that is merely busy.
+  That is for an exec: a fork has used nothing yet and fits everywhere, so the
+  number of idle CPUs decides, as in Linux. A CPU of an isolated partition has no
   domain: what is forked there starts there. Kernel tasks spawned there start
   from the rotation's CPU instead, as Linux forks them from `kthreadd`.
   The result is only an `Affinity.preferred` hint; admission, hard affinity,
@@ -1896,7 +2118,15 @@ pub struct TaskSpec {
   with a task staged in its wake inbox does not count as an idle core. Under
   asym packing it is the most preferred idle core of the node. Without SMT
   and without a ranking the choice is unchanged (the nearest halted CPU
-  above the victim).
+  above the victim). On CPUs of unequal capacity one that is not smaller than
+  the victim comes first, and a smaller one is asked when no such CPU is idle:
+  queued work never waits for a big CPU while another one idles. Linux v7.4 lets
+  it wait until the big CPU is overloaded by the averages
+  (`update_sd_pick_busiest`, `sgc->min_capacity`). A thief leaves
+  a deadline task that gets more done on the victim, but only if the victim gets
+  to it soon (`deadline::kept_by`): not when the victim runs one with an earlier
+  deadline (`find_later_rq` takes a smaller CPU that is free then) or does not
+  reschedule, as in a long system call.
 - **A task running alone is moved when a better core is idle** (active
   balance; Linux `need_active_balance` → `active_load_balance_cpu_stop`). A
   running task is in no queue, so no idle CPU can pull it. Its own CPU's tick
@@ -1916,14 +2146,38 @@ pub struct TaskSpec {
     happens on the fourth consecutive pass that finds the same imbalance
     (`imbalanced_active_balance`: `nr_balance_failed > cache_nice_tries + 2`).
 
-  Nothing moves when every core is busy: siblings stay paired, and a task is
-  never moved to a lower ranked core except to leave a shared one. The tick
+  On CPUs of unequal capacity the tick also looks after a *misfit*
+  (`scheduler/src/cpu_capacity/misfit.rs`; Linux `update_misfit_status`,
+  `group_misfit_task`), whether or not other tasks are queued beside it: a task
+  that no longer fits its CPU and may use a bigger one. The idle CPUs balance for
+  it in the order of `_nohz_idle_balance`: the first CPU on an idle core of the
+  machine, or without one the first idle CPU (`find_new_ilb`),
+  looks after all of them, from the one after itself on, and itself last. Each
+  goes up its domains (threads, cache, node, nodes) until in one of them another
+  CPU of its group is the one to balance (`should_we_balance`). In a domain
+  whose CPUs differ it takes the misfit with the most load from the group with
+  the biggest one, if its own core is idle (`dst_core_idle`) and its own group has
+  spare capacity, it has more than about
+  5% more left than any CPU of that group, and no group is overloaded. In a
+  domain of equal CPUs it takes a task that is alone on a CPU which has lost more
+  than a seventh of its capacity (`sched_reduced_capacity`), if it has as much
+  more left. The first CPU whose pass ends at this task is the destination, at
+  once (`migrate_misfit`). It is not always the biggest one, and in a domain of
+  equal CPUs it may be the other thread of a busy core. A CPU that runs out of
+  work and finds none queued
+  makes the same pass for itself (`sched_balance_newidle`), without
+  `should_we_balance`, and leaves its number with the CPU that has the task,
+  whose next tick answers.
+
+  Otherwise nothing moves when every core is busy: siblings stay paired, and a
+  task is never moved to a lower ranked core except to leave a shared one. The tick
   records the destination in its CPU's own state (`rq->active_balance`,
   `rq->push_cpu`) and requests a reschedule; the executor carries the move
   out where it owns the slot again, at poll return (or, for a task a direct
   handoff ran, at the top of its next round), through the ordinary
   `enqueue_on(.., Migrated)` path, after re-checking that the destination is
-  still an idle CPU on an idle core, that the task's current affinity and the
+  still an idle CPU on an idle core (for a misfit, an idle CPU whose core takes
+  the task's cookie), that the task's current affinity and the
   steal strategy's `allow_steal` admit it, and that the slot is dispatchable.
   The cache-hot window does not apply (`LBF_ACTIVE_LB`). A task that slept,
   exited or was pulled in between is not moved. The state is written only by
@@ -2032,7 +2286,12 @@ them, as Linux's kernel threads are.
   (`MIN_NR_TASKS_DURING_FORCEIDLE`), and every 100 ms. It needs no tick of the
   sibling, so a sibling without a tick starves nobody.
 - **Balancing** (`sched_core_cookie_match`): a CPU steals, and an idle CPU is
-  woken for, only a task that its core lets it run. Fork and exec placement
+  woken for, only a task that its core lets it run: by the enqueuer or waker
+  (`kick_idle_puller`) and by the tick (`idle_pull_mask`) alike. On CPUs of unequal
+  capacity a wakee goes only to an idle CPU that it fits by its cookie too
+  (`select_idle_by_capacity`). A packed task is pushed to an idle core, which
+  takes any cookie, and a misfit to an idle CPU whose core takes its own. A
+  deadline task goes by capacity and deadline alone, as in Linux, for it takes the core from every other class. Fork and exec placement
   skips groups and CPUs that the task does not fit (`sched_group_cookie_match`,
   `fork_balance::Request::fits`). A kernel task is placed without a cookie,
   whoever spawns it, as Linux forks it from `kthreadd`. A forced idle CPU is not an
@@ -2296,11 +2555,16 @@ pub fn cputime::cputime_adjust(stime: u64, utime: u64, rtime: u64,
   clock falls behind by is made up when the CPU becomes idle, unless it was fully
   used (`lost_idle_time`). A task's run loses its share of that, its wait is
   scaled by the current frequency, and its sleep gets back what the CPU made up.
-  Without a hook, and on aarch64, nothing is scaled.
+  Without a hook, and on aarch64, the frequency always counts as the highest. A
+  hook that cannot tell in one tick leaves the last one in force. The capacity of
+  the CPU comes on top (§3, "CPUs of unequal capacity").
 - A new task starts with its full load and, once it comes to a CPU, with the use
   that the tasks there have for its weight, but at most half of what they leave
-  (`post_init_entity_util_avg`). `/proc/<pid>/sched` shows a task's averages, and
-  no scheduling decision reads them.
+  (`post_init_entity_util_avg`). `/proc/<pid>/sched` shows a task's averages.
+  Fork and exec placement read those of the CPUs, and on CPUs of unequal capacity
+  so does every placement.
+- A kernel task with a realtime reservation is no fair task, like one with
+  `SCHED_FIFO`: it is in the CPU's realtime average, not in its load.
 - Writers are the owning CPU only, with interrupts masked, inside a
   sequence-count section; a transition costs one TSC read and stores to the
   CPU's own cache lines — no lock, allocation or I/O. Readers on other CPUs
@@ -2346,14 +2610,47 @@ pub fn cpu_bring_up(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
     -> Result<(), HotPlugError>;
 pub fn cpu_take_offline(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
     -> Result<(), HotPlugError>;
+
+// scheduler::cpu_hotplug, Linux kernel/cpu.c
+pub fn hotpluggable(id: CpuId) -> bool;
+pub fn cpu_down(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
+pub fn cpu_up(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
+pub struct Step { pub online: fn(CpuId), pub offline: fn(CpuId), pub dead: fn(CpuId) }
+pub fn register_step(step: Step);
 ```
 
+- `cpu_down` unplugs a CPU from the running system and `cpu_up` starts it again:
+  a write to `/sys/devices/system/cpu/cpu<N>/online` (`power/src/cpu_online.rs`).
+  The boot CPU stays, as does every CPU that the architecture cannot stop
+  (`hotpluggable`, `PhysicalHooks::disable`). `Busy` means that a realtime
+  reservation is bound to the CPU, that every other CPU is isolated, that the
+  other CPUs have too little bandwidth for the deadline tasks
+  (`dl_bw_deactivate`), or that the CPU's executor stayed in one poll for 2 s;
+  then the CPU goes on as before.
+- The order is Linux's. The steps' `offline` runs while the CPU still runs tasks
+  (cpufreq). The caller leaves the CPU, whose executor then stops between two
+  polls. Its tasks move, its device interrupts move (`PhysicalHooks::dying`), and
+  it leaves the online CPUs. After a grace period of RCU nobody waits for it for a
+  call or a TLB flush any more. It gives back its slab magazines, masks its
+  interrupts for good and says so (`cpuhp_report_idle_dead`, for which the caller
+  waits up to 10 s); it turns itself off (`PhysicalHooks::die`) or is stopped, its
+  timers and RCU callbacks go to the caller, and the page caches are drained. The
+  steps' `dead` is last. `cpu_up` starts the CPU, takes its managed interrupts
+  back and calls the steps' `online`.
+- A task that may run on no other CPU still leaves (`select_fallback_rq`). A user
+  task gets its cpuset's CPUs, or all where those are offline too, and loses what
+  it asked for with `sched_setaffinity`. A bound kernel task, such as a worker of
+  the CPU's workqueue pools, runs on the housekeeping CPUs until the CPU is back
+  and then returns to it (`unbind_worker`, `rebind_workers`). So does a task whose
+  cpuset has no other CPU.
+- `cpu_bring_up` and `cpu_take_offline` change the scheduler's view alone. The CPU
+  halts between two polls, is not stopped and still takes interrupts.
 - The implementation publishes `Draining` and waits for a target-CPU
   between-polls acknowledgement before inspecting its queue. The target's
   run loop cannot overwrite a lifecycle state with a late Active/Idle edge and
   remains logically parked while Draining/Offline. A bounded acknowledgement
-  timeout or a pinned task returns `HotPlugError::Busy`; otherwise the core
-  migrates the queue without holding source and destination locks together
+  timeout, a realtime reservation or too little deadline bandwidth on the other
+  CPUs returns `HotPlugError::Busy`; otherwise the core migrates the queue without holding source and destination locks together
   before publishing `Offline`. Its hrtimers, its timer-wheel timers and the
   objects it retired to RCU (`rcu::migrate_callbacks`) move to the calling CPU.
   The target sees to those objects before it acknowledges, and takes no RCU
@@ -2363,11 +2660,6 @@ pub fn cpu_take_offline(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>)
   perf counters (`narf_lib::perf::cpu_down`); once it runs again its events go
   back on them (`cpu_up`). Going offline also ends the perf events of that CPU
   (Linux `perf_event_exit_cpu`); parking and stopping alone does not.
-- Architecture startup (`INIT-SIPI-SIPI` / `PSCI CPU_ON`) and physical park are
-  integration gates. Logical queue drain completion is not proof firmware has
-  powered the CPU down.
-- Used by `power/` (when that lands) for suspend/resume and by
-  stress testing in `verification/`.
 
 Frequency control is deliberately not part of `Scheduler`. Scheduling classes
 express ordering, deadlines, and latency intent; the core publishes CPU/load
@@ -2412,10 +2704,19 @@ control callback.
 ```rust
 pub fn cpu_park(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
 pub fn cpu_unpark(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
-pub struct PhysicalHooks { pub stop: unsafe fn(u32), pub restart: unsafe fn(u32) -> bool }
+pub struct PhysicalHooks {
+    pub disable: fn(u32) -> Result<(), HotPlugError>,  // op_cpu_disable: can it be stopped?
+    pub die: Option<fn(u32)>,                          // cpu_die: the CPU turns itself off
+    pub stop: unsafe fn(u32),                          // arch_cpuhp_cleanup_dead_cpu
+    pub restart: unsafe fn(u32) -> Result<(), HotPlugError>,  // __cpu_up
+    pub dying: fn(u32), pub starting: fn(u32),         // cpu_down and cpu_up alone
+    pub stuck: fn() -> bool,                           // cpus_stuck_in_kernel
+}
 pub fn set_physical_hooks(hooks: PhysicalHooks);       // installed by frame/ after start_aps
-pub unsafe fn stop_parked(id: CpuId) -> bool;          // x86_64: INIT, then smp::mark_offline
-pub unsafe fn restart_parked(id: CpuId) -> bool;       // x86_64: trampoline again, INIT-SIPI-SIPI
+pub fn can_stop(id: CpuId) -> bool;
+pub fn cpus_are_stuck() -> bool;                       // cpus_are_stuck_in_kernel
+pub unsafe fn stop_parked(id: CpuId) -> bool;          // smp::mark_offline, die, stop
+pub unsafe fn restart_parked(id: CpuId) -> bool;
 ```
 
 This is hibernation's `freeze_secondary_cpus`, without a hot-unplug.
@@ -2428,11 +2729,27 @@ callback. The online mask is untouched.
 A CPU does the `deferred_wake` work that is left to it before it acknowledges
 (`smpcfd_dying_cpu`), and again when it is offline, but not in between, where
 it may be stopped. So a parked CPU holds no lock and runs no task.
-`stop_parked` INITs it there, and `restart_parked` starts it from the top.
+`stop_parked` takes it offline there, waits for a grace period, since another CPU
+may have seen it online and be about to wait for it, and stops it as `cpu_down`
+does. `restart_parked` starts it from the top.
 `run_forever` clears the park's idle marks (`CPU_HALTED`, the TLB-shootdown
 idle bit) on entry, and the restarted executor picks up its queue. A restart
-works in a restored hibernation image too: the trampoline is reinstalled
-first, because low memory may hold the boot kernel's copy.
+works in a restored hibernation image too: on x86_64 the trampoline is
+reinstalled first, because low memory may hold the boot kernel's copy, and on
+aarch64 the entry code is cleaned to memory, where a CPU without caches reads it.
+
+How a CPU stops and starts is up to the architecture. On x86_64 every CPU can:
+another one stops it with INIT and starts it with INIT-SIPI-SIPI. On aarch64
+(`frame/src/aarch64/cpu_hotplug.rs`) a CPU that PSCI started turns itself off with
+`CPU_OFF`, after it has disabled its timer, its PMU interrupt and its SGIs. The one
+that asked polls `AFFINITY_INFO` for up to 100 ms, and `CPU_ON` starts it, for
+which a CPU that is still on its way off gets another 5 s. The firmware's refusals
+are `HotPlugError::Denied` (`-EPERM`), `Unsupported` (`-EOPNOTSUPP`) and `Firmware`
+(`-EINVAL`); a CPU that does not come online in 5 s is `DidNotStart` (`-EIO`). A CPU
+that came out of a spin table cannot go back into it, and the one that a trusted OS
+is resident on may not go off, so these two stay. One that was started, at boot too,
+did not come online and is not known to be off is stuck: it may still run kernel
+code, so there is no hibernation.
 
 ### 3.6 Workqueues (`narf_scheduler::workqueue`, Linux `kernel/workqueue.c`)
 
@@ -2519,12 +2836,18 @@ last check for work; the CPU then does not halt.
 ### Live Linux user-thread policies
 
 ```rust
-pub enum UserPolicy { Normal, Batch, Idle, Fifo, RoundRobin }
+pub enum UserPolicy { Normal, Batch, Idle, Fifo, RoundRobin, Deadline }
 pub struct UserScheduling {
     pub policy: UserPolicy,
     pub nice: i8,
     pub rt_priority: u8,       // 1..=99 for FIFO/RR; zero otherwise
     pub slice_cycles: u64,    // RR CPU quantum; zero = default fair slice
+    pub deadline: DeadlineParams, // zero unless policy is Deadline, and on a loan
+}
+pub struct DeadlineParams {
+    pub runtime_cycles: u64, pub deadline_cycles: u64, pub period_cycles: u64,
+    pub overrun: bool,        // SCHED_FLAG_DL_OVERRUN
+    pub reclaim: bool,        // SCHED_FLAG_RECLAIM
 }
 pub struct UserSchedulingAuthority { /* explicit per-CPU Cap<CpuBudget, Spend> grants */ }
 pub fn UserSchedulingAuthority::new(budgets: Vec<Cap<CpuBudget, Spend>>) -> Self; // budgets[cpu]; a CPU past the end has no grant
@@ -2534,10 +2857,27 @@ pub fn task_last_cpu(id: TaskId) -> Option<u32>;
 pub fn user_scheduling(id: TaskId) -> Option<UserScheduling>;
 pub fn set_user_scheduling(id: TaskId, config: UserScheduling,
     authority: Option<TcbArc<UserSchedulingAuthority>>) -> Result<(), UserSchedulingError>;
+pub fn set_user_scheduling_lent(id: TaskId, config: UserScheduling,
+    authority: Option<TcbArc<UserSchedulingAuthority>>,
+    loan: Option<deadline::DeadlineLoan>) -> Result<(), UserSchedulingError>;
 pub fn inherit_user_scheduling(parent: TaskId, child: TaskId, config: UserScheduling)
     -> Result<(), UserSchedulingError>;
 pub fn yield_user_scheduling(id: TaskId);
 pub fn release_user_scheduling(id: TaskId);
+pub fn take_dl_overrun(id: TaskId) -> bool;
+pub fn current_is_deadline() -> bool;
+pub fn deadline::to_ratio(period: u64, runtime: u64) -> u64;   // of 1 << 20
+pub fn deadline::admit(id: TaskId, old: u64, new: u64) -> bool; // false: -EBUSY
+pub fn deadline::leave(id: TaskId, bandwidth: u64);            // at the 0-lag time
+pub fn deadline::exchange(old: u64, new: u64);
+pub fn deadline::give_back(bandwidth: u64);
+pub fn deadline::last_deadline(task: TaskId) -> u64;           // p->dl.deadline
+pub fn deadline::instance(id: TaskId) -> Option<(i64, u64)>;   // runtime left and deadline, ns
+pub fn deadline::DeadlineLoan::from_task(lender: TaskId) -> Option<DeadlineLoan>;
+pub fn deadline::DeadlineLoan::follow(self, lender: TaskId) -> DeadlineLoan;
+pub fn deadline::fair_server_params(cpu: usize) -> Option<(u64, u64)>; // ns
+pub fn deadline::set_fair_server_params(cpu: usize, runtime: Option<u64>,
+    period: Option<u64>) -> Result<(), ParamError>;
 pub fn stackful::current_realtime_runtime_ns() -> u64;
 pub fn stackful::realtime_irq_pending() -> bool;
 ```
@@ -2561,11 +2901,9 @@ RT IRQ returns may switch only after EOI/accounting, with existing own-stack,
 privilege and preemption guards. Kernel-mode user continuations defer to a safe
 completed syscall exit.
 
-Linux FIFO/RR threads share one strict per-CPU 1 s runtime pool. Its capacity
-is 95% minus native admitted RT reservations on that CPU. Pools survive thread
-exit and policy changes, retain overshoot debt, and never accumulate unused
-credit. Migration spends the destination pool and its delegated CPU grant.
-Revocation is checked at dispatch and parked maintenance; inherited grants
+Linux FIFO/RR threads have no runtime limit. The deadline server keeps time for
+ordinary tasks (below). Migration spends the delegated CPU grant of the
+destination. Revocation is checked at dispatch and parked maintenance; inherited grants
 retain revocation state. Any original per-task budget capability remains an
 additional revocation gate across policy changes, including RT promotion.
 Native admitted RT tasks retain their existing pinned reservation contract.
@@ -2573,10 +2911,86 @@ The frame delegates grants at boot; a scheduling setter cannot mint one.
 Explicit affinity requests and their descendants inherit the requested mask.
 Native boot-init/getty/shell placement pins stay per-task and do not restrict
 their workload descendants to the BSP.
-`SCHED_DEADLINE` requires separate EDF/CBS implementation and is unsupported.
 The priority that a waiter for a PI futex lends the owner comes in through the
-same setter (`userspace` `rt_mutex_setprio`); RT mutex inheritance is a separate
-contract.
+same setter (`userspace` `rt_mutex_setprio`), and with it the deadline
+parameters (`set_user_scheduling_lent`; "Inheritance" below).
+
+### `SCHED_DEADLINE` and the deadline server
+
+`scheduler/src/deadline.rs` and its submodules, after Linux
+`kernel/sched/deadline.c` and `cpudeadline.c`.
+
+- **Order.** The earliest absolute deadline runs first, before every realtime
+  task. A task that asks for `runtime` in each `period`, to be had by `deadline`,
+  has a reservation (`deadline::entity`, `struct sched_dl_entity`): what it runs
+  is taken from the runtime, scaled by the CPU's frequency and capacity
+  (`dl_scaled_delta_exec`); without runtime it waits for its next period, which a
+  hard hrtimer begins (`dl_task_timer`); one that ran too long pays with whole
+  periods; one that wakes up keeps its runtime and deadline only if that is no
+  more than its share (`dl_entity_overflow`, and `update_dl_revised_wakeup` for a
+  deadline before the end of the period). `sched_yield` gives up the rest of the
+  runtime. The window of a dispatch ends with the runtime. `deadline::instance`
+  tells what is left of it and the deadline, with the run in progress counted
+  (`__getparam_dl`).
+- **`SCHED_FLAG_DL_OVERRUN`** sends `SIGXCPU` at the next tick of the task
+  (`check_dl_overrun`).
+- **Bandwidth** (`deadline::bandwidth`). What is promised to tasks and servers is
+  at most `sched_rt_runtime_us` / `sched_rt_period_us` of the CPUs' capacity
+  (all of it by default, `-1`: no limit). Bandwidth is given back when a task leaves the class or ends,
+  at its 0-lag time (`inactive_task_timer`). A CPU goes offline only if the others
+  have enough for the deadline tasks (`dl_bw_deactivate`). Each CPU also counts
+  what its tasks and its server have reserved (`this_bw`) and what of it is in use
+  (`running_bw`). A task with `SCHED_FLAG_RECLAIM` uses its runtime up slower by
+  the rest (`grub_reclaim`).
+- **Placement** (`deadline::balance`). With N CPUs those with the N earliest
+  deadlines run. Every CPU publishes the deadline that it runs and the earliest one
+  that waits there. A task that would wait claims a CPU without a deadline task,
+  or the one with the latest deadline if that is later than its own: when it is
+  queued (`select_task_rq_dl`, `task_woken_dl`), and when its CPU goes on with
+  another one (`push_dl_tasks`). A claim that loses against an earlier deadline is
+  tried again elsewhere, three times (`DL_MAX_TRIES`). A CPU whose deadline task
+  sleeps or waits for runtime pulls one that waits elsewhere (`pull_dl_task`). An
+  isolated CPU takes no part. A wake with interrupts masked, such as a timer's, is
+  placed when its CPU activates it.
+- **The deadline server** (`deadline::server`, Linux `rq->fair_server`) keeps
+  realtime and deadline tasks from starving the others: every CPU reserves 50 ms
+  in 1000 ms for its tasks below the realtime class, kernel tasks included. It is
+  deferred: from when an ordinary task waits behind a realtime or deadline one it
+  waits for its laxity to be zero, 950 ms later, less what ordinary tasks get to run
+  meanwhile. Then it takes part among the deadline tasks with its own deadline and
+  comes before every realtime task, until its runtime is used up. The policy picks
+  the task that it runs, from a queue without the realtime and deadline ones. Such
+  a task counts as a deadline task to placement and to core scheduling. The server
+  is active only while there is such a contention: it is stopped when the CPU idles,
+  when nobody waits, and when ordinary tasks had a whole runtime with nothing before
+  them. A CPU that runs no realtime or deadline task pays a relaxed load of a word of
+  its own for a pick, for the start and the end of a run, and for a wake.
+- `/sys/kernel/debug/sched/fair_server/cpu<N>/{runtime,period}` are its parameters
+  in ns. A runtime of 0 switches it off, and those of a CPU that is offline cannot
+  be set (`-EBUSY`). There is no other guard against realtime
+  starvation.
+- **Inheritance** (`deadline::inherit`, Linux `rt_mutex_setprio`). A deadline task
+  that waits for a PI futex lends the owner its runtime, deadline and period
+  (`DeadlineLoan`, `dl.pi_se`), which are those that it was lent itself if it was
+  (`pi_task->dl.pi_se`). Whoever keeps the waiters in order decides to whom: an
+  owner of any other class, or a deadline task whose absolute deadline is later
+  than the waiter's (`last_deadline`).
+  - An owner of another class is a deadline task as long as it has the loan. It
+    begins with all of the runtime and the relative deadline of the loan, and again
+    each time the runtime is used up (`replenish_dl_entity` with no parameters of
+    its own). Any CPU is big enough for it. Its own policy, and what is left of a
+    `SCHED_RR` quantum, stay.
+  - A deadline task keeps its present runtime and deadline, and goes on with the
+    runtime and the period of the loan when the runtime is used up or the deadline
+    has passed. When the loan is over its own ones count again.
+  - Nobody on a loan is throttled, and a task that is throttled when it gets one
+    can run at once (`enqueue_task_dl`, `update_curr_dl_se`, `dl_task_timer`).
+  - No bandwidth moves. An owner without a reservation has none on its CPU either.
+    A deadline task that gets another policy meanwhile keeps its bandwidth until
+    the loan is over (`switched_from_dl`).
+  - A loan is published with the policy, and the slot takes it over with that. It
+    is a copy: when the parameters of the lender change, whoever lent them
+    publishes them again (`DeadlineLoan::follow`), which begins no new period.
 
 ## 4. Invariants & safety properties
 
@@ -2868,12 +3282,24 @@ contract.
   IPIs disabled for park.
 
 ### aarch64
+- User tasks run on every CPU (`enable_user_task_smp`), as on x86_64. What a task
+  has in registers moves with it: general and FP/SIMD registers in its trap frame,
+  `TPIDR_EL0` and the debug registers at the switch. EL1's control registers
+  (`SCTLR_EL1`, `TCR_EL1`, `CPACR_EL1`) hold the same on every CPU, because a
+  kernel context can carry `SCTLR_EL1` along. `kernel_switch` waits with a
+  `DSB ISH` for the TLB and cache maintenance that the outgoing task issued.
+- A system call runs with interrupts on. An abort is handled with them masked
+  until it waits.
+- Programs are told what all CPUs have in common (`AT_HWCAP`, and `CTR_EL0`, which
+  traps and is emulated where the CPUs differ). It is settled when the last CPU
+  of the boot is up, and no CPU runs a task before. A CPU that comes later and
+  lacks any of it, or has fewer ASID bits, does not come online.
 - Preemption via the generic timer.
 - `WFI` in idle, `SEV` to wake remote CPUs.
 - Topology discovery: `MPIDR_EL1` + ACPI PPTT / devicetree
   `cpu-map` nodes.
-- Hot-plug: PSCI `CPU_ON` / `CPU_OFF` where firmware supports it;
-  otherwise fall back to parked-with-SGI wake.
+- Hot-plug: PSCI `CPU_ON` / `CPU_OFF` for the CPUs that PSCI starts
+  (§3.5.1). A CPU that cannot be stopped is only parked for a system sleep.
 
 ## 6. Dependencies
 
@@ -2948,19 +3374,11 @@ Default budgets:
 
 ### 8.4 E-core / P-core (resolved)
 
-**Decision:** **`CpuInfo::class` enumerates {`Performance`,
-`Efficient`, `Mixed`}**, populated by `bus/` from CPUID +
-ACPI on x86_64 / DT `cpu-capacity` on aarch64. Tasks declare
-`pref: Option<CpuClass>` in `TaskSpec`; default is `None` =
-"don't care."
-
-Scheduler policy:
-- Realtime tasks → P cores when available.
-- Interactive tasks → P cores preferred, E cores acceptable
-  when P cores are saturated.
-- Batch / Idle tasks → E cores preferred.
-- Driver tasks → P core, can be relocated under thermal
-  pressure (signalled by `power/`).
+**Decision:** as Linux. CPUs have no class and tasks declare no
+preference. A CPU has a capacity (§3, "CPUs of unequal capacity") or, on
+parts with SMT, a core priority, and a task has the size that its load
+average shows. An earlier version of this section planned a `CpuClass` in
+`TaskSpec`. It was never built.
 
 ### 8.5 Gang scheduling (resolved)
 
@@ -2994,10 +3412,10 @@ against CPU, online-system, and capability-object-domain ceilings before the
 task becomes visible. The admitted task is CPU-pinned and retains an RAII
 reservation until its slot is destroyed. A label supplied through a generic
 spawn path is demoted to `Default`; native service requires successful
-admission. Linux FIFO/RR uses the separately delegated shared-pool interface
-in §3, with its own migration and queue-position rules. This provides bounded fixed-priority periodic service, but does not
-yet promise Linux `SCHED_DEADLINE`-style deadline-miss guarantees or
-transactional RT migration.
+admission. Linux FIFO/RR and `SCHED_DEADLINE` use the interface of §3, with
+migration and queue-position rules of their own. This provides bounded
+fixed-priority periodic service. A native task that needs the guarantees of
+`SCHED_DEADLINE` does not get them from this class.
 
 ### 8.7 CPU hot-plug PKS coherence (resolved)
 

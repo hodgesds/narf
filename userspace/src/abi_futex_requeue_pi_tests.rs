@@ -831,8 +831,9 @@ fn smoke_abi_futex_requeue_pi_priorities() -> TestResult {
                 .position(|(thread, _)| thread.tid == next.tid);
             let (_, waiter) = waiting.remove(at.ok_or("a waiter was lost")?);
             check(end(next, waiter) == LOCKED, "the mutex was not received")?;
+            let boost = futex_pi::boost_of(next.id());
             check(
-                crate::futex_pi::boost_of(next.id()) == lent,
+                boost.map_or(0, |boost| boost.priority()) == lent,
                 "the owner must run at the priority of those that wait",
             )?;
             last = next;

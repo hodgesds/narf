@@ -50,6 +50,13 @@ const AP_EXECUTOR_STACK_BYTES: usize = 128 * 1024;
 /// nothing below this call ever returns to it. Falls back to the current
 /// stack if no guarded stack can be had.
 pub fn run_executor_on_guarded_stack() -> ! {
+    use narf_memory::kstack::{cpu_stack, CpuStack};
+    if let Some((_, top)) = cpu_stack(CpuStack::Executor, 0) {
+        // This CPU was off, and nothing goes on there.
+        // SAFETY: the top of the stack that this CPU got below when it first
+        // started, and has for itself.
+        unsafe { switch_stack_and_run(top) }
+    }
     match narf_memory::kstack::KernelStack::alloc(AP_EXECUTOR_STACK_BYTES) {
         Ok(stack) => {
             let base = stack.base();

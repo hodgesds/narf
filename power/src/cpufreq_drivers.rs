@@ -19,7 +19,9 @@
 //! * **SCMI for aarch64.** `scmi-cpufreq` binds the SCMI
 //!   performance protocol; admitted domains
 //!   ([`ScmiPolicy`]) become policies. There is no MSR/CPUID
-//!   path on that arch and none is offered.
+//!   path on that arch and none is offered. The drivers of
+//!   that arch themselves, and the order in which they come,
+//!   are in [`crate::cpufreq_policy`].
 //!
 //! One driver owns the policy at a time, as in Linux:
 //! `cpufreq_register_driver()` returns `-EEXIST` when
@@ -651,16 +653,19 @@ mod tests {
                     level: 200,
                     freq_khz: 600_000,
                     latency_us: 50,
+                    power: 0,
                 },
                 ScmiLevel {
                     level: 800,
                     freq_khz: 1_800_000,
                     latency_us: 50,
+                    power: 0,
                 },
                 ScmiLevel {
                     level: 1600,
                     freq_khz: 3_000_000,
                     latency_us: 50,
+                    power: 0,
                 },
             ],
         )

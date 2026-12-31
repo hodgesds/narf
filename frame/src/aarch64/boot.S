@@ -283,26 +283,13 @@ _start:
      * Kernel-mode SIMD use still requires lazy FPU-state save/restore
      * at the trap prologue once Stage 3 adds context switches; Stage 2
      * single-task just needs the access to not trap.
+     *
+     * The whole register is written: SVE and SME (ZEN, SMEN) and the trace
+     * registers (TTA) have UNKNOWN reset values, and a user task that moves
+     * must find the same traps on every CPU. smp_entry.S writes the same.
      */
-    mrs  x0, cpacr_el1
-    orr  x0, x0, #(3 << 20)
+    mov  x0, #(3 << 20)
     msr  cpacr_el1, x0
-    isb
-
-    /* Enable Allocation Tag Access at EL1 (SCTLR_EL1.ATA, bit 43).
-     *
-     * ATA=1 makes `GCR_EL1`, `TFSR_EL1`, and the MTE tag-memory
-     * instructions (STG/LDG/IRG/...) accessible at EL1; without it
-     * they #UD. Only takes effect on CPUs that actually support MTE
-     * L2 — gated at boot by the feature probe below.
-     *
-     * Does NOT enable tag checking itself (SCTLR_EL1.TCF stays at
-     * its reset value = Ignore). Actual check-mode enable pairs
-     * with tag storage in Stage 3.
-     */
-    mrs  x0, sctlr_el1
-    orr  x0, x0, #(1 << 43)
-    msr  sctlr_el1, x0
     isb
 
     /* Paint the boot stack and the guard below it, so the kernel can tell how
@@ -446,7 +433,7 @@ _start:
     mov  x1, #0
 1:  str  xzr, [x0, x1]
     add  x1, x1, #8
-    cmp  x1, #(4096 * 8)    /* + l1_img, l2_img for the image window */
+    cmp  x1, #(4096 * 9)    /* l0_lo .. ap_idmap */
     b.ne 1b
 
     /* lo_L0[0] -> lo_L1 */
@@ -456,6 +443,9 @@ _start:
     mov  x2, #0x3           /* Table descriptor */
     orr  x1, x1, x2
     str  x1, [x0, #0]
+    /* The same map for a CPU that starts after this one has been dropped. */
+    adrp x3, ap_idmap
+    str  x1, [x3, #:lo12:ap_idmap]
     
     /* lo_L1[0] = 0x0 (Device: AttrIndx=0), lo_L1[1] = 0x4000_0000 (Normal: AttrIndx=1)
      *
@@ -695,6 +685,41 @@ _start:
 
     dsb sy
 
+    /* ── Caches, before SCTLR_EL1.C turns the data cache on ──
+     *
+     * With the MMU off every store above went to memory, and a line some
+     * firmware left in the cache, or this CPU fetched speculatively, would hide
+     * it as soon as accesses are cacheable. So the whole running image is
+     * invalidated to the PoC once the last store is done (Linux
+     * `primary_entry` does it for the tables head.S wrote).
+     *
+     * Entered with the MMU on (UEFI) it is the other way round: the stores
+     * are in the cache and must stay. There `.boot` is cleaned to the PoC,
+     * because every AP runs it with its MMU off. */
+    mrs  x5, ctr_el0
+    ubfx x5, x5, #16, #4
+    mov  x6, #4
+    lsl  x6, x6, x5                     /* smallest D-cache line in bytes */
+    sub  x7, x6, #1
+    ldr  x3, =__kernel_start
+    add  x3, x3, x21
+    bic  x3, x3, x7
+    mrs  x0, sctlr_el1
+    tbnz x0, #0, 2f
+    ldr  x4, =__kernel_end
+    add  x4, x4, x21
+1:  dc   ivac, x3
+    add  x3, x3, x6
+    cmp  x3, x4
+    b.lo 1b
+    b    3f
+2:  ldr  x4, =__boot_end                /* x21 is 0 on this path */
+1:  dc   civac, x3
+    add  x3, x3, x6
+    cmp  x3, x4
+    b.lo 1b
+3:  dsb  sy
+
     /* MAIR_EL1: Attr0 = Normal WB (0xFF), Attr1 = Device nGnRE (0x04),
      * Attr2 = Normal WB Tagged (0xF0), Attr3 = Normal Non-cacheable (0x44,
      * Linux MAIR_ATTR_NORMAL_NC, the pgprot_writecombine target), Attr4 =
@@ -731,7 +756,8 @@ _start:
     orr  x0, x0, #(1 << 8)      /* IRGN0 */
     orr  x0, x0, #(1 << 24)     /* IRGN1 */
     orr  x0, x0, #(2 << 30)     /* TG1=4KB */
-    mov  x1, #0x72              /* IPS=40-bit, AS=16-bit ASID, TBI0=1, TBI1=1 */
+    mov  x1, #0x72              /* IPS=40-bit, AS=1 (16-bit ASIDs, ignored
+                                 * by a CPU with 8), TBI0=1, TBI1=1 */
     orr  x0, x0, x1, lsl #32
     /* AS: without it the CPU takes 8 bits of an ASID, and
      * `memory::asid_alloc` gives out as many as ID_AA64MMFR0_EL1.ASIDBits says.
@@ -765,12 +791,22 @@ _start:
     dsb  nsh
     isb
 
-    /* Enable MMU */
-    mrs  x0, sctlr_el1
-    orr  x0, x0, #0x1           /* M=1 */
-    orr  x0, x0, #0x1000        /* I=1 */
+    /* Enable the MMU and both caches: NARF_SCTLR_EL1_MMU_OFF (el2.S) with M,
+     * C, I and ATA (0x80030d5183d, `sysreg::SCTLR_EL1_BOOT`). The whole
+     * register is written, not or-ed into what firmware left: a kernel
+     * context carries its SCTLR_EL1 from CPU to CPU, so all CPUs must hold the
+     * same value, as Linux's INIT_SCTLR_EL1_MMU_ON gives them.
+     *
+     * ATA (bit 43) makes GCR_EL1, TFSR_EL1 and the tag instructions work at
+     * EL1 on a CPU with MTE. Tag checking itself stays off (TCF = 0). */
+    movz x0, #0x183d
+    movk x0, #0x30d5, lsl #16
+    movk x0, #0x0800, lsl #32
     msr  sctlr_el1, x0
-    dsb  sy
+    isb
+    /* Drop instructions fetched from the PoC before this (Linux `set_sctlr`). */
+    ic   iallu
+    dsb  nsh
     isb
 
     /* Jump to Virtual.
@@ -1418,6 +1454,7 @@ stack_bottom:
 stack_top:
 
 .align 12
+.global l0_lo
 l0_lo:
     .skip 4096
 l1_lo:
@@ -1427,7 +1464,7 @@ l0_hi:
 l1_hi:
     .skip 4096
 /* L2 demotions of the two 1 GiB RAM blocks. Zeroed by the same loop at
- * the top of `_start`, which is why its bound says `4096 * 6`. */
+ * the top of `_start`, which counts the pages up to `ap_idmap`. */
 l2_lo_1:
     .skip 4096
 l2_hi_1:
@@ -1439,6 +1476,12 @@ l2_hi_1:
 l1_img:
     .skip 4096
 l2_img:
+    .skip 4096
+/* Linux `idmap_pg_dir`: the identity map that an AP turns its MMU on with
+ * (`_ap_start`). `mmu::drop_boot_identity_map` empties `l0_lo` after boot, and a
+ * CPU that comes back from CPU_OFF starts with its MMU off again. */
+.global ap_idmap
+ap_idmap:
     .skip 4096
 
 .align 4

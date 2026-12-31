@@ -112,8 +112,9 @@ allocation can reissue a tag while
 stale translations remain. Pool exhaustion returns tag 0. A tag-0 root switch
 does not use NOFLUSH and therefore retires the previous tag-0 context.
 
-`allocator_init` is one-shot in production and allocation lazily invokes it, so
-a later explicit call cannot reset live tag ownership. The kernel-test reset
+`allocator_init` is one-shot in production: allocation invokes it lazily, and
+aarch64 boot calls it before it starts the other CPUs. So a later explicit call
+cannot reset live tag ownership. The kernel-test reset
 hook clears only the domain-generation cache; it deliberately preserves process
 ownership so test ordering cannot reissue a still-live process tag.
 
@@ -261,7 +262,11 @@ pub unsafe fn tlbi_asid_inner_shareable(asid: u16);
 pub unsafe fn tlbi_va_asid_inner_shareable(asid: u16, va: u64);
 ```
 
-Each wraps `DSB ISH; ISB` for ordering.
+Each ends with `arch::aarch64::cpu_errata::tlbi_sync_inner_shareable`, as every
+broadcast `TLBI` does: `DSB ISH; ISB`, and between them `TLBI VALE1IS, XZR; DSB ISH`
+once a CPU is up on which a `DSB` alone does not wait for the accesses that still
+use the old translation (`ARM64_WORKAROUND_REPEAT_TLBI_SYNC` of Linux v7.4, by
+`MIDR_EL1`: `needs_repeated_tlbi`).
 
 Address-space page-table mutation uses `VAAE1IS` (or last-level
 `VAALE1IS`) because the modified root may not be active on the issuing CPU, and

@@ -779,6 +779,9 @@ fn with_current(f: impl FnOnce(&PsiTask)) {
 fn iowait_hook(on: bool) {
     crate::task_trace::note_iowait(on);
     with_current(|t| t.mark_iowait(on));
+    if !on {
+        crate::note_io_wait_end();
+    }
 }
 
 /// Create the system group and install the I/O-wait hook, which the scheduler's

@@ -12349,7 +12349,16 @@ fn proc_sched_snapshot_for_task(task: u64) -> narf_filesystem::procfs::ProcSched
     let (load, numa) = crate::task::with_task_ref(task, |t| (t.cputime.load(), t.numa.summary()))
         .unwrap_or_default();
     let space = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task));
+    let (min, max) = narf_scheduler::uclamp::requested(narf_scheduler::TaskId(task));
+    let (effective_min, effective_max) =
+        narf_scheduler::uclamp::effective(narf_scheduler::TaskId(task));
     narf_filesystem::procfs::ProcSchedSnapshot {
+        clamps: narf_filesystem::procfs::ProcClamps {
+            min,
+            max,
+            effective_min,
+            effective_max,
+        },
         load: narf_filesystem::procfs::ProcLoad {
             load_sum: load.load_sum,
             runnable_sum: load.runnable_sum,
@@ -15632,6 +15641,16 @@ fn futex_ns_is_mm_scoped(namespace: u64) -> bool {
     namespace & FUTEX_NS_KIND_MASK <= FUTEX_NS_MMSHARED
 }
 
+/// `p->mm != key->private.mm`: `key` is that of a private futex, and `task` lives
+/// in another address space, where the word is another one.
+pub(crate) fn futex_key_is_foreign_to(key: FutexKey, task: u64) -> bool {
+    if key.namespace & FUTEX_NS_KIND_MASK != 0 || same_thread_group(current_task_id(), task) {
+        return false;
+    }
+    let space = narf_scheduler::address_space_of_live(narf_scheduler::TaskId(task));
+    space.is_some_and(|space| futex_namespace_for_address_space(&space) != key.namespace)
+}
+
 /// Publish a FUTEX_WAIT park target: the word to re-read (`uaddr`, in the
 /// waiter's own mm), the key to queue on, and the waiter's bitset.
 /// `futex_uaddr` is stored LAST — it is the "parked" flag the park loop
@@ -16060,8 +16079,8 @@ enum FutexPi {
 struct FutexWaiter {
     key: FutexKey,
     /// The `prio` of `futex_q::list`, the other way round: the real-time
-    /// priority of the task when it began to wait, 0 for none
-    /// ([`crate::futex_pi::normal_priority`]).
+    /// priority of the task when it began to wait, more than that for a deadline
+    /// task, 0 for none ([`crate::futex_pi::normal_priority`]).
     priority: u8,
     tid: u64,
     slot: u32,

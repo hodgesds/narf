@@ -4,10 +4,10 @@
 // Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
 // Linux sources for portions of this file:
 // - kernel/sched/fair.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/sched/fair.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/fair.c
 //   Original authors: Ingo Molnar, Peter Zijlstra
 // - kernel/sched/topology.c (GPL-2.0)
-//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/kernel/sched/topology.c
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4/kernel/sched/topology.c
 // Modified for NARF, 2026-12-24. sched_balance_find_dst_cpu,
 // sched_balance_find_dst_group, sched_balance_find_dst_group_cpu,
 // update_sg_wakeup_stats, update_pick_idlest, group_classify,
@@ -30,10 +30,13 @@
 
 use narf_lib::cpumask::CpuMask;
 
+use crate::cpu_capacity::{Need, SCHED_CAPACITY_SCALE};
 use crate::topology::SchedTopology;
+use crate::uclamp::Fit;
 
-/// Linux `SCHED_CAPACITY_SCALE`, the capacity of every CPU here.
-const CAPACITY: u64 = 1024;
+/// Linux `SCHED_CAPACITY_SCALE`, the capacity of every CPU of a machine whose
+/// CPUs are equal.
+const CAPACITY: u64 = SCHED_CAPACITY_SCALE as u64;
 
 /// Linux `NUMA_IMBALANCE_MIN`.
 const NUMA_IMBALANCE_MIN: u32 = 2;
@@ -78,11 +81,20 @@ pub(crate) struct Request<'a> {
     /// the core of a CPU runs.
     pub fits: &'a dyn Fn(usize) -> bool,
     pub run_queue: &'a dyn Fn(usize) -> RunQueue,
+    /// `None` on a machine whose CPUs are equal.
+    pub capacities: Option<Capacities<'a>>,
+}
+
+/// CPUs of unequal capacity, and what the task needs of one.
+pub(crate) struct Capacities<'a> {
+    pub need: Need,
+    /// Linux `capacity_of(cpu)`.
+    pub capacity_of: &'a dyn Fn(usize) -> u64,
 }
 
 /// The levels of the scheduling domains, lowest first.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Level {
+pub(crate) enum Level {
     /// The threads of a core.
     Smt,
     /// The CPUs of a last-level cache.
@@ -93,12 +105,13 @@ enum Level {
     Numa(u32),
 }
 
-/// Linux `enum group_type`, those that the slow wakeup path knows on CPUs of
-/// equal capacity.
+/// Linux `enum group_type`, those that the slow wakeup path knows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum GroupType {
+pub(crate) enum GroupType {
     HasSpare,
     FullyBusy,
+    /// The task fits none of the group's CPUs.
+    MisfitTask,
     Overloaded,
 }
 
@@ -111,17 +124,47 @@ struct Group {
     idle_cpus: u32,
     util: u64,
     avg_load: u64,
+    /// `sgc->max_capacity`.
+    max_capacity: u64,
 }
 
-/// Linux `group_classify`, `group_is_overloaded` and `group_has_capacity`.
-/// The runnable average is not kept per CPU here; the tasks that are runnable
-/// now stand for it.
-fn group_classify(imbalance_pct: u64, weight: u32, nr_running: u32, util: u64) -> GroupType {
-    let capacity = u64::from(weight) * CAPACITY;
-    let runnable = u64::from(nr_running) * CAPACITY;
+/// What [`group_classify`] looks at.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct Sums {
+    pub weight: u32,
+    pub nr_running: u32,
+    pub util: u64,
+    /// The runnable average is not kept per CPU here; the tasks that are
+    /// runnable now stand for it, each for the capacity of its CPU.
+    pub runnable: u64,
+    pub capacity: u64,
+    /// `sgs->group_misfit_task_load`.
+    pub misfit: bool,
+    /// Linux `sched_energy_enabled() && !sgs->group_overutilized`.
+    pub not_overutilized: bool,
+}
+
+/// Linux `group_classify`, `group_is_overloaded` and `group_has_capacity`. Where
+/// tasks are placed by energy, a group is overloaded only with an overutilized
+/// CPU, and the slow wakeup path does not look for one
+/// (`update_sg_wakeup_stats`).
+pub(crate) fn group_classify(imbalance_pct: u64, sums: &Sums) -> GroupType {
+    let Sums {
+        weight,
+        nr_running,
+        util,
+        runnable,
+        capacity,
+        misfit,
+        not_overutilized,
+    } = *sums;
     let queues = capacity * imbalance_pct < runnable * 100;
-    if nr_running > weight && (capacity * 100 < util * imbalance_pct || queues) {
+    let overloaded = nr_running > weight && (capacity * 100 < util * imbalance_pct || queues);
+    if overloaded && !not_overutilized {
         return GroupType::Overloaded;
+    }
+    if misfit {
+        return GroupType::MisfitTask;
     }
     if nr_running < weight || (!queues && capacity * 100 > util * imbalance_pct) {
         GroupType::HasSpare
@@ -138,6 +181,7 @@ fn idler(group: &Group, idlest: &Group) -> bool {
     }
     match group.kind {
         GroupType::Overloaded | GroupType::FullyBusy => group.avg_load < idlest.avg_load,
+        GroupType::MisfitTask => group.max_capacity > idlest.max_capacity,
         GroupType::HasSpare => {
             group.idle_cpus > idlest.idle_cpus
                 || (group.idle_cpus == idlest.idle_cpus && group.util < idlest.util)
@@ -156,7 +200,7 @@ fn adjust_numa_imbalance(imbalance: u32, dst_running: u32, imb_numa_nr: u32) -> 
 }
 
 /// `sd->imbalance_pct` (`sd_init`).
-const fn imbalance_pct(level: Level) -> u64 {
+pub(crate) const fn imbalance_pct(level: Level) -> u64 {
     match level {
         Level::Smt => 110,
         Level::Llc | Level::Node | Level::Numa(_) => 117,
@@ -166,7 +210,7 @@ const fn imbalance_pct(level: Level) -> u64 {
 impl Request<'_> {
     /// Call `f` with one CPU of each NUMA node in the domains and that node's
     /// span.
-    fn each_node(&self, f: &mut dyn FnMut(usize, &CpuMask)) {
+    pub(crate) fn each_node(&self, f: &mut dyn FnMut(usize, &CpuMask)) {
         let mut rest = self.domain;
         while let Some(cpu) = rest.first() {
             let node = self.topology.node_peers(cpu).with(cpu);
@@ -201,7 +245,7 @@ impl Request<'_> {
     }
 
     /// Linux `sched_domain_span(sd)`.
-    fn span(&self, cpu: usize, level: Level) -> CpuMask {
+    pub(crate) fn span(&self, cpu: usize, level: Level) -> CpuMask {
         let mut span = self.topology.smt_mask(cpu);
         if level != Level::Smt {
             span |= self.topology.llc_peers(cpu);
@@ -216,7 +260,7 @@ impl Request<'_> {
     }
 
     /// Linux `sched_group_span`: the span of `cpu`'s domain below `level`.
-    fn group_span(&self, cpu: usize, level: Level) -> CpuMask {
+    pub(crate) fn group_span(&self, cpu: usize, level: Level) -> CpuMask {
         match level {
             Level::Smt => CpuMask::single(cpu),
             Level::Llc => self.span(cpu, Level::Smt),
@@ -275,27 +319,57 @@ impl Request<'_> {
         imbalance.saturating_mul((weight / first.max(1)).max(1))
     }
 
-    /// Linux `update_sg_wakeup_stats`.
+    /// Linux `update_sg_wakeup_stats`. `asym` is `SD_ASYM_CPUCAPACITY` of the
+    /// domain that the group is one of.
     #[inline(never)]
-    fn stats(&self, span: CpuMask, level: Level) -> Group {
-        let weight = span.count() as u32;
-        let (mut nr_running, mut idle_cpus) = (0u32, 0u32);
-        let (mut load, mut util) = (0u64, 0u64);
+    fn stats(&self, span: CpuMask, level: Level, asym: bool) -> Group {
+        let mut sums = Sums {
+            weight: span.count() as u32,
+            // "Assume that task can't fit any CPU of the group".
+            misfit: asym,
+            not_overutilized: self.capacities.is_some() && crate::energy::enabled(),
+            ..Sums::default()
+        };
+        // `update_group_capacity`.
+        let mut max_capacity = CAPACITY;
+        match &self.capacities {
+            None => sums.capacity = u64::from(sums.weight) * CAPACITY,
+            Some(capacities) => {
+                max_capacity = 0;
+                for cpu in span.iter() {
+                    let capacity = (capacities.capacity_of)(cpu);
+                    sums.capacity += capacity;
+                    max_capacity = max_capacity.max(capacity);
+                }
+            }
+        }
+        let (mut idle_cpus, mut load) = (0u32, 0u64);
         for cpu in (span & self.allowed).iter() {
             let queue = (self.run_queue)(cpu);
-            nr_running = nr_running.saturating_add(queue.nr_running);
+            let mut most = CAPACITY;
+            if let Some(capacities) = &self.capacities {
+                most = u64::from(self.topology.cpu_capacity(cpu));
+                // `task_fits_cpu`.
+                sums.misfit = sums.misfit
+                    && self
+                        .topology
+                        .fits(cpu, &capacities.need, (capacities.capacity_of)(cpu))
+                        != Fit::Yes;
+            }
+            sums.nr_running = sums.nr_running.saturating_add(queue.nr_running);
+            sums.runnable += u64::from(queue.nr_running) * most;
+            sums.util += queue.util.min(most);
             idle_cpus += u32::from(queue.nr_running == 0);
             load = load.saturating_add(queue.load);
-            util += queue.util.min(CAPACITY);
         }
-        let kind = group_classify(imbalance_pct(level), weight, nr_running, util);
         Group {
             span,
-            kind,
-            nr_running,
+            kind: group_classify(imbalance_pct(level), &sums),
+            nr_running: sums.nr_running,
             idle_cpus,
-            util,
-            avg_load: load / u64::from(weight.max(1)),
+            util: sums.util,
+            avg_load: load.saturating_mul(CAPACITY) / sums.capacity.max(1),
+            max_capacity,
         }
     }
 
@@ -308,6 +382,7 @@ impl Request<'_> {
         if self.group_span(cpu, level) & span == *span {
             return None;
         }
+        let asym = self.capacities.is_some() && self.topology.capacities_differ(span);
         let (mut local, mut idlest): (Option<Group>, Option<Group>) = (None, None);
         let mut covered = CpuMask::EMPTY;
         // The groups of a NUMA domain may overlap and are built from the
@@ -327,7 +402,7 @@ impl Request<'_> {
             if !(group & self.allowed).iter().any(self.fits) {
                 continue;
             }
-            let group = self.stats(group, level);
+            let group = self.stats(group, level, asym);
             if group.span.contains(cpu) {
                 local = Some(group);
             } else if idlest.as_ref().is_none_or(|idlest| idler(&group, idlest)) {
@@ -353,6 +428,7 @@ impl Request<'_> {
                     && idlest.avg_load < local.avg_load + imbalance
                     && 100 * local.avg_load > pct * idlest.avg_load
             }
+            GroupType::MisfitTask => local.max_capacity < idlest.max_capacity,
             GroupType::HasSpare => self
                 .numa_choice(cpu, level, span, &local, &idlest)
                 .unwrap_or(local.idle_cpus < idlest.idle_cpus),
@@ -489,7 +565,7 @@ pub(crate) fn fallback_cpu(
 mod tests {
     use core::cell::Cell;
 
-    use super::{fallback_cpu, find_dst_cpu, group_classify, GroupType, Request, RunQueue};
+    use super::{fallback_cpu, find_dst_cpu, group_classify, GroupType, Request, RunQueue, Sums};
     use crate::topology::SchedTopology;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::cpumask::CpuMask;
@@ -540,6 +616,7 @@ mod tests {
             numa_preferred: node,
             fits: &|_| true,
             run_queue: &queues,
+            capacities: None,
         })
     }
 
@@ -558,6 +635,7 @@ mod tests {
                 numa_preferred: None,
                 fits,
                 run_queue: &|_| RunQueue::default(),
+                capacities: None,
             })
         };
         if place(&|cpu| cpu == 6) != 6 {
@@ -654,6 +732,7 @@ mod tests {
                 reads.set(reads.get() + 1);
                 RunQueue::default()
             },
+            capacities: None,
         });
         if at != 0 {
             return TestResult::Fail("a task left an idle CPU");
@@ -777,6 +856,7 @@ mod tests {
                 numa_preferred: None,
                 fits: &|_| true,
                 run_queue: &|cpu| queues[cpu],
+                capacities: None,
             }
             .find_cpu(0, &group)
         };
@@ -814,10 +894,33 @@ mod tests {
         if place(0, 0xfff & !(1 << 3), CpuMask::FULL, 0xfff) != 3 {
             return TestResult::Fail("the last idle thread was not found");
         }
-        if group_classify(117, 4, 3, 4096) != GroupType::HasSpare
-            || group_classify(117, 4, 4, 4096) != GroupType::FullyBusy
-            || group_classify(117, 4, 4, 400) != GroupType::HasSpare
-            || group_classify(117, 4, 5, 4096) != GroupType::Overloaded
+        let classify = |nr_running: u32, util: u64, misfit: bool| {
+            let sums = Sums {
+                weight: 4,
+                nr_running,
+                util,
+                runnable: u64::from(nr_running) * 1024,
+                capacity: 4096,
+                misfit,
+                not_overutilized: false,
+            };
+            let no_short_cpu = Sums {
+                not_overutilized: true,
+                ..sums
+            };
+            (
+                group_classify(117, &sums),
+                group_classify(117, &no_short_cpu),
+            )
+        };
+        let same = |kind: GroupType| (kind, kind);
+        // No group is overloaded where tasks are placed by energy.
+        if classify(3, 4096, false) != same(GroupType::HasSpare)
+            || classify(4, 4096, false) != same(GroupType::FullyBusy)
+            || classify(4, 400, false) != same(GroupType::HasSpare)
+            || classify(5, 4096, false) != (GroupType::Overloaded, GroupType::FullyBusy)
+            || classify(3, 400, true) != same(GroupType::MisfitTask)
+            || classify(5, 4096, true) != (GroupType::Overloaded, GroupType::MisfitTask)
         {
             return TestResult::Fail("group_classify differs from Linux");
         }

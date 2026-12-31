@@ -4202,8 +4202,7 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 - Direct (inline) reclaim is context-gated
   (`context::inline_reclaim_unsafe`: IRQ context, a spinlock held — plain
   locks counted, since they leave IRQs on — or, on x86_64, IRQs masked;
-  aarch64 system calls mask IRQs by entry design, so there the lock counts
-  decide). Returning a domain slab page unmaps it under `pt_lock`, so
+  aarch64 handles aborts with IRQs masked, so there the lock counts decide). Returning a domain slab page unmaps it under `pt_lock`, so
   reclaim entered under `pt_lock` deadlocks against itself
   (`pt_lock` → `alloc_frame` → reclaim → domain unmap → `pt_lock`); gated
   callers publish a bounded background reclaim request and return 0 instead.

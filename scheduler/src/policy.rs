@@ -501,12 +501,14 @@ pub struct RunQueue<'a> {
     /// A runnable task of this CPU that is in no queue; see
     /// [`RunQueue::with_waiting`].
     pub(crate) waiting: Option<SchedRow>,
+    /// Only the tasks that the deadline server is for.
+    fair: bool,
 }
 
 impl<'a> fmt::Debug for RunQueue<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunQueue")
-            .field("len", &self.inner.len())
+            .field("len", &self.len())
             .finish()
     }
 }
@@ -520,7 +522,24 @@ impl<'a> RunQueue<'a> {
         Self {
             inner: q,
             waiting: None,
+            fair: false,
         }
+    }
+
+    /// [`projected`](Self::projected) without the realtime and deadline tasks,
+    /// for a pick on behalf of the deadline server.
+    fn fair(q: &'a ArenaDeque<crate::TaskSlot>) -> Self {
+        Self {
+            fair: true,
+            ..Self::projected(q)
+        }
+    }
+
+    fn slots(&self) -> impl Iterator<Item = &'a crate::TaskSlot> + 'a {
+        let fair = self.fair;
+        self.inner
+            .iter()
+            .filter(move |slot| !fair || slot.spec.class.rank() < SchedClass::Realtime.rank())
     }
 
     /// [`projected`](Self::projected) for a wake-preemption decision, plus
@@ -535,19 +554,25 @@ impl<'a> RunQueue<'a> {
         q: &'a ArenaDeque<crate::TaskSlot>,
         waiting: Option<SchedRow>,
     ) -> Self {
-        Self { inner: q, waiting }
+        Self {
+            waiting,
+            ..Self::projected(q)
+        }
     }
 
     /// Number of slots currently on the queue.
     #[inline]
     pub fn len(&self) -> usize {
-        self.inner.len()
+        match self.fair {
+            true => self.slots().count(),
+            false => self.inner.len(),
+        }
     }
 
     /// True iff the queue has no slots.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.slots().next().is_none()
     }
 
     /// Iterate metadata for every queued slot in queue order. Does
@@ -557,12 +582,18 @@ impl<'a> RunQueue<'a> {
         // `pick_next` walks every queued slot, so this turns N rdtsc reads per
         // dispatch into one and evaluates all slots at a single instant.
         let now = narf_time::now_cycles();
-        self.inner.iter().map(move |slot| {
+        self.slots().map(move |slot| {
             (
                 TaskHandle::from_id(slot.id),
                 TaskMeta::from_slot_at(slot, now),
             )
         })
+    }
+
+    /// How big a CPU the queued realtime task `handle` needs, 0 for any.
+    pub(crate) fn realtime_capacity(&self, handle: TaskHandle) -> u32 {
+        let task = self.inner.iter().find(|slot| slot.id.raw() == handle.0);
+        task.map_or(0, |slot| crate::uclamp::realtime_capacity(&slot.awake))
     }
 
     /// Lean projection for eligibility policies (see [`SchedRow`]). Like
@@ -576,8 +607,7 @@ impl<'a> RunQueue<'a> {
     /// A pick never sees that row.
     pub fn iter_sched(&self) -> impl Iterator<Item = SchedRow> + '_ {
         let now = narf_time::now_cycles();
-        self.inner
-            .iter()
+        self.slots()
             .map(move |slot| SchedRow {
                 wake_reason: slot
                     .awake
@@ -603,7 +633,7 @@ impl<'a> RunQueue<'a> {
     /// Handle for the front-most candidate, without detaching it.
     #[inline]
     pub fn front(&self) -> Option<TaskHandle> {
-        self.inner.front().map(|slot| TaskHandle::from_id(slot.id))
+        self.slots().next().map(|slot| TaskHandle::from_id(slot.id))
     }
 }
 
@@ -747,6 +777,11 @@ pub trait Scheduler: Any + Send + Sync + 'static {
     /// wakee on `prev_cpu`, but for a `prev_cpu` that is running another task
     /// or not rescheduling it applies `select_idle_sibling` itself, so a
     /// policy cannot strand a wake. `waker_cpu` is the CPU issuing the wake.
+    ///
+    /// On CPUs of unequal capacity ([`SchedTopology::asym_capacity`]) the core
+    /// places the wakees of the built-in policies by their size, also those
+    /// whose `prev_cpu` is idle but too small. Any other policy places its own:
+    /// it finds each CPU's size in [`SchedTopology::cpu_capacity`].
     ///
     /// The core supplies `is_online`, `is_idle`, and an affinity predicate.
     /// Implementations must honor `allowed`; the core still validates affinity
@@ -1202,12 +1237,10 @@ fn periodic_balance_pass(ctx: &CpuSchedContext, queue: &RunQueue<'_>) {
             }
         }
         if let Some((handle, priority, _, allowed)) = blocked {
-            if let Some(target) = crate::lowest_priority_allowed(
-                cpu.0 as usize,
-                allowed,
-                SchedClass::Realtime,
-                priority,
-            ) {
+            let needed = queue.realtime_capacity(handle);
+            if let Some(target) =
+                crate::lowest_priority_allowed(cpu.0 as usize, allowed, priority, needed)
+            {
                 crate::migrate_task(handle, CpuId(target as u32));
                 return;
             }
@@ -1395,6 +1428,8 @@ pub(crate) fn notify_cpu_state(cpu: CpuId, current: CpuState, idle: Option<CpuId
     if let Some(hook) = crate::cpu_state_hook() {
         hook(cpu, previous, current);
     }
+    // `cpuset_cpu_active` and `cpuset_cpu_inactive` build the domains again.
+    crate::energy::cpus_changed();
 }
 
 /// Publish an executor-owned Active/Idle edge without racing a lifecycle
@@ -1864,6 +1899,17 @@ pub(crate) fn with_scheduler<R>(cpu: CpuId, f: impl FnOnce(Option<&dyn Scheduler
 /// `BoostScheduler` is admitted on the same terms; a block or a yield goes
 /// through the executor while a boosted task waits (`crate::boost::wants_pick`).
 pub(crate) fn policy_allows_direct_handoff(scheduler: Option<&dyn Scheduler>) -> bool {
+    is_built_in(scheduler)
+}
+
+/// Whether [`Scheduler::select_task_rq`] of this policy is [`select_idle_sibling`]
+/// or nothing, so that the core may place a wakee without asking it. So it is
+/// for the built-in policies. Of another one the core does not know.
+pub(crate) fn uses_core_placement(scheduler: Option<&dyn Scheduler>) -> bool {
+    is_built_in(scheduler)
+}
+
+fn is_built_in(scheduler: Option<&dyn Scheduler>) -> bool {
     scheduler.is_none_or(|scheduler| {
         scheduler.type_id() == TypeId::of::<ClassScheduler>()
             || scheduler.type_id() == TypeId::of::<FifoScheduler>()
@@ -2262,6 +2308,8 @@ fn pick_slot(
     let mut class_weight_sum = [[0u128; SchedClass::COUNT]; 3];
     let floors = crate::vfloors(cpu.0 as usize);
     let mut class_pick: Option<(usize, u8, SchedClass, Priority, Option<u64>, i64)> = None;
+    let mut deadlines = crate::deadline::Waiting::default();
+    let mut fair_waits = false;
     // Clear before scanning. A wake that races after this store raises the
     // hint and is never overwritten; a wake that completed before the store
     // has already made its slot awake and is counted by the scan below.
@@ -2283,6 +2331,7 @@ fn pick_slot(
                     w,
                 ));
             class_weight_sum[tier as usize][rank as usize] += u128::from(w);
+            fair_waits |= rank < SchedClass::Realtime.rank();
         }
         // `best_tier` only ever rises, so the index at which it reaches its
         // final value is the earliest top-tier slot — identical to the old
@@ -2345,12 +2394,30 @@ fn pick_slot(
             if replace {
                 class_pick = Some(candidate);
             }
+            if slot.spec.class == SchedClass::Deadline {
+                deadlines.note(candidate.4);
+            }
         }
     }
     if let Some((index, tier, ..)) = class_pick.filter(|(_, _, class, ..)| {
         builtin_class || matches!(class, SchedClass::Realtime | SchedClass::Deadline)
     }) {
         requested_hit = Some((index, tier));
+    }
+    let server = if crate::deadline::server_competes(cpu.0 as usize) {
+        crate::deadline::pick_server(cpu.0 as usize, deadlines.first(), fair_waits)
+    } else {
+        None
+    };
+    if enforce_rt || server.is_some() {
+        deadlines.publish(cpu.0 as usize, server);
+    }
+    if server.is_some() {
+        // The realtime and deadline tasks that are left wait for this one.
+        crate::publish_runnable_peer(cpu.0 as usize, true);
+        if let Some(index) = pick_served(scheduler, cpu, q) {
+            return detach(scheduler, cpu, q, index, DispatchReason::Policy);
+        }
     }
     // One that waits for the time of its `cpu.max` is a peer when that comes, and
     // nothing says so here at that moment.
@@ -2435,14 +2502,63 @@ fn pick_slot(
         },
     };
     let pos = preferred.map_or(ordinary_pos, |(pos, _)| pos);
-    let mut slot = q.remove(pos)?;
     // Charge every granted dispatch, including an ordinary-order winner, so
     // repeated wake/selection pairs cannot obtain unaccounted preference.
-    if preferred.is_some() {
-        slot.dispatch_reason = DispatchReason::Wakeup;
-    } else if boosted.is_some_and(|handle| handle.task_id() == slot.id) {
-        slot.dispatch_reason = DispatchReason::Boost;
+    let reason = if preferred.is_some() {
+        DispatchReason::Wakeup
+    } else if boosted.is_some_and(|handle| handle.task_id() == q[pos].id) {
+        DispatchReason::Boost
+    } else {
+        DispatchReason::Policy
+    };
+    detach(scheduler, cpu, q, pos, reason)
+}
+
+/// `__pick_task_fair` for the deadline server: where the ordinary task is that
+/// the policy would run if there were no others. `None` if none can run.
+#[cold]
+#[inline(never)]
+fn pick_served(
+    scheduler: Option<&dyn Scheduler>,
+    cpu: CpuId,
+    q: &ArenaDeque<crate::TaskSlot>,
+) -> Option<usize> {
+    let rq = RunQueue::fair(q);
+    let wanted = match scheduler {
+        Some(policy) => policy.pick_next(cpu, &rq),
+        None => FifoScheduler.pick_next(cpu, &rq),
+    };
+    let now = narf_time::now_cycles();
+    let mut best: Option<(usize, bool, bool, u8)> = None;
+    for (index, slot) in q.iter().enumerate() {
+        let rank = slot.spec.class.rank();
+        if rank >= SchedClass::Realtime.rank() || !slot.awake.executor_runnable() {
+            continue;
+        }
+        // As in every pick: nobody before one that may run without borrowing.
+        let regular = match crate::user_policy::budget_view(slot, now).eligibility {
+            BudgetEligibility::Throttled => continue,
+            eligibility => eligibility == BudgetEligibility::Eligible,
+        };
+        let asked = wanted.is_some_and(|handle| handle.task_id() == slot.id);
+        let key = (regular, asked, rank);
+        if best.is_none_or(|(_, regular, asked, rank)| key > (regular, asked, rank)) {
+            best = Some((index, regular, asked, rank));
+        }
     }
+    best.map(|(index, ..)| index)
+}
+
+/// Take the slot at `index` out of `q` to run it.
+fn detach(
+    scheduler: Option<&dyn Scheduler>,
+    cpu: CpuId,
+    q: &mut ArenaDeque<crate::TaskSlot>,
+    index: usize,
+    reason: DispatchReason,
+) -> Option<(TaskHandle, crate::TaskSlot)> {
+    let mut slot = q.remove(index)?;
+    slot.dispatch_reason = reason;
     let handle = TaskHandle::from_id(slot.id);
     if let Some(scheduler) = scheduler.filter(|policy| observes_queue_events(*policy)) {
         scheduler.on_task_queue_event(

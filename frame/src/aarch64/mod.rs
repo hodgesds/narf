@@ -21,6 +21,7 @@ core::arch::global_asm!(
 );
 
 pub mod boot_stack;
+mod cpu_hotplug;
 pub mod psci;
 mod signal;
 pub mod smp;
@@ -77,6 +78,8 @@ pub unsafe fn init_traps() {
     }
     // SAFETY: EL1 on the boot CPU, before any user task.
     unsafe { narf_arch::aarch64::el0_access::init_current_cpu() };
+    // The first, so what it has is what there is.
+    let _ = narf_arch::aarch64::cpufeature::add_current_cpu();
     // The boot CPU decides what the others are measured by.
     let _ = narf_arch::aarch64::cache::record_current_cpu();
     let _ = narf_memory::aarch64::cnp::start_cpu();

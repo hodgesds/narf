@@ -2868,7 +2868,11 @@ ran, goes on to its first expiry.
 The scheduling-policy syscalls (`sched_setscheduler`, `sched_setparam`,
 `sched_setattr`, getters and `sched_rr_get_interval`) publish accepted policy,
 nice, RT priority and custom fair slice to the live scheduler before committing
-the ABI record. Credential and rlimit validation retains Linux error ordering:
+the ABI record. `struct sched_attr` has Linux's `SCHED_ATTR_SIZE_VER1`, 56 bytes:
+`SCHED_FLAG_UTIL_CLAMP_MIN` and `_MAX` set the utilisation clamps of the task,
+which are the scheduler's (`scheduler/` §3.2), and need no privilege on tasks of
+the caller's own. `sched_getattr` shows what was asked for, and
+`/proc/<pid>/sched` also what is left of it. Credential and rlimit validation retains Linux error ordering:
 `EINVAL` for invalid arguments, `ESRCH` for absent tasks, `EFAULT` for bad
 buffers, and `EPERM` for denied ownership, `CAP_SYS_NICE`, `RLIMIT_RTPRIO` or
 `RLIMIT_NICE` checks. `RLIMIT_RTPRIO` defaults to `{0, 0}`. FIFO and RR use
@@ -2887,13 +2891,18 @@ Fork/clone inherit actual policy, authority and explicit affinity requests
 before making the child runnable; native bootstrap placement pins remain local.
 `SCHED_RESET_ON_FORK` resets policy, negative nice and custom slice as required.
 Exec retains scheduling state; exit releases its control. `RLIMIT_RTTIME` counts
-RT CPU service in microseconds since actual blocking, sends `SIGXCPU` at its
+the CPU service of a task as a FIFO or RR one in microseconds since actual blocking, sends `SIGXCPU` at its
 soft limit (re-armed every second), and `SIGKILL` at its hard limit. Preemption
 and `sched_yield` do not reset the watchdog. Limits remain process-shared and
 service accounting thread-local.
-Valid privileged `SCHED_DEADLINE` requests return `EOPNOTSUPP` after parameter,
-credential and bandwidth validation: EDF/CBS execution is not implemented.
-Util-clamp also returns `EOPNOTSUPP`; `sched_attr` remains VER0. `SCHED_EXT` is
+A privileged `SCHED_DEADLINE` request is admitted (`EBUSY` when the CPUs have no
+bandwidth left for it) and runs as the scheduler's specification says
+(`scheduler/specification/spec.md` §3, "`SCHED_DEADLINE` and the deadline
+server"). `SCHED_FLAG_DL_OVERRUN` sends `SIGXCPU` to the process, and
+`SCHED_FLAG_RECLAIM` lets the task use what others leave. For a deadline task
+`sched_getattr` takes `SCHED_GETATTR_FLAG_DL_DYNAMIC` (1): then `sched_runtime` is
+what is left of the runtime, below zero after an overrun, and `sched_deadline` the
+absolute deadline in ns of `CLOCK_MONOTONIC`. `SCHED_EXT` is
 recognised by priority-range queries and rejected as a settable policy.
 `ioprio_set(2)` rejects undefined classes and `IOPRIO_CLASS_NONE` with a
 level (`EINVAL`), and applies `set_task_ioprio`'s owner check (`EPERM`).
@@ -7001,17 +7010,19 @@ that only if somebody else uses the address space. All of it comes before a
 vfork parent resumes.
 
 A contended PI futex has a state in the kernel (`futex_pi`, Linux
-`kernel/futex/pi.c`): its owner, and its waiters by priority and then by
-arrival. The owner runs at least at the real-time priority of its first waiter
-(`futex_pi::boost_of`), and so does whoever that owner waits for.
-`SCHED_DEADLINE` has no part in this, because no task can have that policy:
-`sched_setattr` refuses it (`EOPNOTSUPP`). Linux ranks such waiters in front of
-all real-time ones, by absolute deadline, and lends the owner the waiter's
-deadline entity (`dl.pi_se` in `rt_mutex_setprio`). For that the scheduler would
-need a deadline class for user tasks, runtime, period and current absolute
-deadline per task, their replenishment and throttling (CBS), and a pick by
-earliest deadline. A lock request
-that would close a circle of owners and waiters is `EDEADLK`. The word names the
+`kernel/futex/pi.c`): its owner, and its waiters by rank and then by arrival
+(`rt_waiter_node_less`): deadline tasks by absolute deadline, realtime tasks by
+priority, and all others. What a waiter was lent itself counts. The owner runs at
+least at the real-time priority of its first waiter (`futex_pi::boost_of`), and so
+does whoever that owner waits for. A first waiter that is a deadline task lends the
+owner its reservation instead, unless the owner is a deadline task with an earlier
+deadline (`futex_pi::Boost`; `scheduler/specification/spec.md` §3, "Inheritance").
+The owner's policy, as system calls report it, stays its own, and one that is set
+meanwhile counts when the loan is over; `/proc/<pid>/stat` has the priority that
+the owner runs at. A child inherits nothing that was lent. All futex waits are
+queued by the waiter's own policy, with deadline tasks in front. A lock request
+that would close a circle of owners and waiters is `EDEADLK`, and one for a private
+futex whose word names a task of another address space `EPERM`. The word names the
 owner whenever the state does: both change under a mutex of this one futex,
 because a user access may sleep here, where Linux holds spinlocks with page
 faults disabled. `FUTEX_WAKE`, `FUTEX_WAKE_OP` and the plain requeue operations,

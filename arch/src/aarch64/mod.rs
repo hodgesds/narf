@@ -4,13 +4,16 @@
 
 //! aarch64 arch backend.
 
+pub mod amu;
 pub mod asm;
 pub mod brbe;
 pub mod bti;
 pub mod cache;
 pub mod cache_topology;
 pub mod cpu;
+pub mod cpu_errata;
 pub mod cpu_facts;
+pub mod cpufeature;
 pub mod cpuid;
 pub mod debug;
 pub mod domain_fault;

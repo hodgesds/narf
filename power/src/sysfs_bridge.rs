@@ -1449,35 +1449,30 @@ fn parse_u64_store(data: &[u8]) -> Result<u64, narf_filesystem::FsError> {
     text.trim().parse::<u64>().map_err(|_| FsError::InvalidData)
 }
 
-/// The errno of a refused cpufreq store: `-EBUSY`, `-EOPNOTSUPP`, `-EIO`
-/// for an MSR access that failed on the policy's CPU, else `-EINVAL`.
-#[cfg(target_arch = "x86_64")]
-fn cpufreq_store_error(e: crate::cpufreq::CpuFreqError) -> narf_filesystem::FsError {
-    use crate::cpufreq::CpuFreqError;
-    use narf_filesystem::FsError;
-    match e {
-        CpuFreqError::Busy => FsError::Busy,
-        CpuFreqError::Unsupported => FsError::OperationNotSupported,
-        CpuFreqError::RequestGp | CpuFreqError::EnableGp | CpuFreqError::CapabilitiesGp => {
-            FsError::Io(narf_block::BlockError::IOError)
-        }
-        _ => FsError::InvalidData,
-    }
-}
-
-/// NARF has one frequency policy per logical CPU. Both telemetry and
+/// On x86 each logical CPU has a policy of its own. Both telemetry and
 /// governor controls use the policy object, regardless of initcall order.
-/// Linux drivers/cpufreq/cpufreq.c exposes the per-CPU path as a symlink.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn cpufreq_policy(
     cpu_dir: &TcbArc<narf_filesystem::sysfs::Kobject>,
     cpu: u32,
 ) -> TcbArc<narf_filesystem::sysfs::Kobject> {
+    cpufreq_policy_dir(cpu_dir, cpu, core::iter::once(cpu))
+}
+
+/// The directory of policy `number`, and the symlink to it from each of `cpus`, the
+/// CPUs that it governs (`add_cpu_dev_symlink` of drivers/cpufreq/cpufreq.c).
+pub(crate) fn cpufreq_policy_dir(
+    cpu_dir: &TcbArc<narf_filesystem::sysfs::Kobject>,
+    number: u32,
+    cpus: impl Iterator<Item = u32>,
+) -> TcbArc<narf_filesystem::sysfs::Kobject> {
     let policies = get_or_create_child(cpu_dir, "cpufreq");
-    let name = alloc::format!("policy{cpu}");
+    let name = alloc::format!("policy{number}");
     let policy = get_or_create_child(&policies, &name);
-    let device = get_or_create_child(cpu_dir, &alloc::format!("cpu{cpu}"));
-    device.add_symlink("cpufreq", alloc::format!("../cpufreq/{name}"));
+    for cpu in cpus {
+        let device = get_or_create_child(cpu_dir, &alloc::format!("cpu{cpu}"));
+        device.add_symlink("cpufreq", alloc::format!("../cpufreq/{name}"));
+    }
     policy
 }
 
@@ -1501,7 +1496,8 @@ pub fn register_cpufreq_cpu(cpu_dir: &TcbArc<narf_filesystem::sysfs::Kobject>, c
         },
         move |data: &[u8]| {
             let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
-            crate::cpufreq::store_governor(cpu, text.trim()).map_err(cpufreq_store_error)
+            crate::cpufreq::store_governor(cpu, text.trim())
+                .map_err(crate::cpufreq_common::store_error)
         },
     );
 
@@ -1601,7 +1597,7 @@ pub fn register_cpufreq_cpu(cpu_dir: &TcbArc<narf_filesystem::sysfs::Kobject>, c
         },
         move |data: &[u8]| {
             crate::cpufreq::store_scaling_min_khz(cpu, parse_u64_store(data)?)
-                .map_err(cpufreq_store_error)
+                .map_err(crate::cpufreq_common::store_error)
         },
     );
     kobject_add_writable_attr(
@@ -1614,7 +1610,7 @@ pub fn register_cpufreq_cpu(cpu_dir: &TcbArc<narf_filesystem::sysfs::Kobject>, c
         },
         move |data: &[u8]| {
             crate::cpufreq::store_scaling_max_khz(cpu, parse_u64_store(data)?)
-                .map_err(cpufreq_store_error)
+                .map_err(crate::cpufreq_common::store_error)
         },
     );
 
@@ -1647,7 +1643,8 @@ pub fn register_cpufreq_cpu(cpu_dir: &TcbArc<narf_filesystem::sysfs::Kobject>, c
             String::new,
             move |data: &[u8]| {
                 let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
-                crate::cpufreq::store_epp(cpu, text.trim()).map_err(cpufreq_store_error)
+                crate::cpufreq::store_epp(cpu, text.trim())
+                    .map_err(crate::cpufreq_common::store_error)
             },
         );
         narf_filesystem::sysfs::kobject_add_fallible_attr(
@@ -1657,7 +1654,7 @@ pub fn register_cpufreq_cpu(cpu_dir: &TcbArc<narf_filesystem::sysfs::Kobject>, c
                 Ok(epp) => Ok(alloc::format!("{epp}\n")),
                 // No policy yet: empty, as the other policy files read.
                 Err(crate::cpufreq::CpuFreqError::NotEnabled) => Ok(String::new()),
-                Err(e) => Err(cpufreq_store_error(e)),
+                Err(e) => Err(crate::cpufreq_common::store_error(e)),
             },
         );
         kobject_add_attr(
@@ -1672,6 +1669,13 @@ pub fn register_cpufreq_cpu(cpu_dir: &TcbArc<narf_filesystem::sysfs::Kobject>, c
     kobject_add_attr(&policy, "affected_cpus", move || alloc::format!("{cpu}\n"));
     kobject_add_attr(&policy, "related_cpus", move || alloc::format!("{cpu}\n"));
     crate::cpufreq_boost::register_policy(&policy, cpu);
+    // `show` and `store` of cpufreq.c: `-EBUSY` for an inactive policy.
+    narf_filesystem::sysfs::kobject_guard_attrs(&policy, move || match crate::cpufreq::is_offline(
+        cpu,
+    ) {
+        true => Err(FsError::Busy),
+        false => Ok(()),
+    });
 }
 
 /// Register the cpufreq policy attributes for every CPU online at

@@ -5002,9 +5002,7 @@ fn note_masked_alloc_failure(zone: buddy::Zone, order: u8) {
 /// allocation — for compaction), so running either under a metadata
 /// lock is a lock-order inversion waiting for the right peer. This is
 /// the `GFP_ATOMIC` boundary: gated allocations fail fast instead.
-/// `may_hold_spinlock` is the precise predicate where locks are
-/// counted (aarch64) and the IRQ-mask approximation where they are
-/// not (x86_64: IRQs off means a lock may be held).
+/// `may_hold_spinlock` goes by the locks that a CPU counts.
 fn drain_compaction_gate_open() -> bool {
     let open = !crate::context::inline_reclaim_unsafe() && !narf_lib::context::in_trap_handler();
     if !open {

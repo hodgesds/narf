@@ -11,6 +11,7 @@ pub mod pmu_probe;
 mod pmu_probe_tests;
 pub mod sgi;
 pub mod timer;
+mod tlb_smp_tests;
 
 pub use gic::init_bsp;
 pub use timer::{on_timer_tick, start_timer, stop_timer, timer_ticks};

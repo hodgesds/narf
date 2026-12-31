@@ -3931,6 +3931,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                         let _ = writeln!(console::Writer, "  acpi: MCFG parse skipped: {e:?}");
                     }
                 }
+                // PCCT: PCC subspaces, for the PCC OpRegion handler and the
+                // registers of the CPPC (Linux `acpi_pcc_probe`).
+                // SAFETY: same validated RSDP.
+                if let Ok(n) = unsafe { narf_acpi::parse_pcct(p) } {
+                    let _ = writeln!(console::Writer, "  acpi: PCCT parsed, {n} subspaces");
+                }
                 let _ = writeln!(console::Writer, "  aml: parsing namespace...");
                 // SAFETY: same validated RSDP.
                 match unsafe { narf_aml::parse_namespace(p) } {
@@ -4376,6 +4382,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // Each secondary starts the way its `/cpus` node says: PSCI
                 // CPU_ON, or (the Raspberry Pi 4, which has no PSCI) a
                 // release from the firmware's spin table.
+                //
+                // First the number of ASIDs, which each CPU is checked against.
+                narf_memory::asid_alloc::allocator_init();
                 // SAFETY: memory, GIC and the boot identity map are up; the
                 // DTB was validated by boot/aarch64.
                 let started = unsafe {
@@ -4437,6 +4446,15 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 if started > 0 {
                     narf_scheduler::enable_work_stealing();
                     let _ = writeln!(console::Writer, "  smp: work-stealing enabled");
+                    // As on x86_64. `TLBI` reaches every CPU by itself.
+                    #[cfg(feature = "user-task-smp")]
+                    {
+                        narf_scheduler::enable_user_task_smp();
+                        let _ = writeln!(
+                            console::Writer,
+                            "  smp: user-task SMP enabled (TLBI broadcast)"
+                        );
+                    }
                 }
 
                 // Promote bump arena to slab allocator so allocations/deallocations

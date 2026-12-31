@@ -560,6 +560,13 @@ impl FirmwareClockTransport for ScriptedFirmware {
         }
         Ok(rate_hz)
     }
+
+    fn clock_rate_range(&self, clock: ClockId) -> Result<(u32, u32), Error> {
+        match clock {
+            ClockId::Arm => Ok((600_000_000, 1_500_000_000)),
+            _ => Err(Error::FirmwareError),
+        }
+    }
 }
 
 fn smoke_mbox_firmware_clock_provider() -> TestResult {
@@ -578,6 +585,21 @@ fn smoke_mbox_firmware_clock_provider() -> TestResult {
     uart.disable_unprepare();
     if uart.set_rate(48_000_000) != Ok(48_000_000) || uart.rate() != Ok(48_000_000) {
         return TestResult::Fail("firmware clock set_rate must reach the transport");
+    }
+    // The firmware moves the clock of the CPUs anywhere in its
+    // range. Nothing is known of the others.
+    let arm = narf_clk::Clock::from_provider(
+        Arc::new(FirmwareClockProvider::new(ScriptedFirmware {
+            rates: IrqSafeSpinLock::new(alloc::vec![(ClockId::Arm, 1_000_000_000)]),
+        })),
+        alloc::vec![ClockId::Arm.raw()],
+    );
+    if arm.round_rate(0) != Ok(600_000_000)
+        || arm.round_rate(700_000_001) != Ok(700_000_001)
+        || arm.round_rate(u64::MAX) != Ok(1_500_000_000)
+        || uart.round_rate(1) != Ok(48_000_000)
+    {
+        return TestResult::Fail("firmware clock rounds outside its range");
     }
     // A specifier that is not a modelled clock id is refused,
     // not sent to the firmware.

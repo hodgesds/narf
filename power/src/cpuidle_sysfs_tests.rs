@@ -8,7 +8,6 @@
 
 #[cfg(target_arch = "x86_64")]
 use alloc::string::String;
-#[cfg(target_arch = "x86_64")]
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};

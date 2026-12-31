@@ -31,8 +31,8 @@
 //! `__setparam_fair` allows a custom slice), and the file reads back the
 //! effective (scaled, clamped) value the executor runs: Linux stores
 //! any `u32` and reads back the unscaled base. `verbose`, `preempt`,
-//! `latency_warn_*`, `domains/`, `debug`, `fair_server/` and
-//! `numa_balancing/` are not exposed.
+//! `latency_warn_*`, `domains/`, `debug` and `numa_balancing/` are not
+//! exposed.
 
 use alloc::string::String;
 
@@ -168,6 +168,17 @@ fn kstrtoull0(buf: &[u8]) -> Result<u64, FsError> {
         [b'0', ..] => (8, s),
         _ => (10, s),
     };
+    parse_integer(digits, base)
+}
+
+/// `kstrtoull_from_user(.., 10, ..)`, which copies this many bytes at most.
+pub(super) fn kstrtoull10(buf: &[u8]) -> Result<u64, FsError> {
+    let buf = &buf[..buf.len().min(66)];
+    parse_integer(buf.strip_prefix(b"+").unwrap_or(buf), 10)
+}
+
+/// `_parse_integer` and the checks of `_kstrtoull`.
+fn parse_integer(digits: &[u8], base: u64) -> Result<u64, FsError> {
     let mut value: u64 = 0;
     let mut overflow = false;
     let mut n = 0;

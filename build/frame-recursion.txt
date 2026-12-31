@@ -29,6 +29,7 @@
 <narf_filesystem::overlayfs::UpperDir as core::ops::drop::Drop>::drop # frees a chain of parents in a loop; depth is one, since each parent's place is taken before it drops
 <narf_filesystem::page_cache::CacheFolio as core::ops::drop::Drop>::drop # dropping a stale mapped-folio entry can release its owner's cache and that cache's folios; depth is the nesting of mapped-folio owners released together
 <narf_net::xfrm::ipcomp::TunnelRef as core::ops::drop::Drop>::drop # tunnel SA teardown re-entry via state_delete/delete_tunnel; depth is IPComp tunnel-SA nesting
+<narf_scheduler::deadline::task::DlTask as core::ops::drop::Drop>::drop # frees the deadline LEAVING chain in a loop; depth is one, since each task's link is taken before it drops
 <narf_userspace::keyring::key::Key as core::ops::drop::Drop>::drop # frees nested keyrings in a loop; depth is one, since the links of each are taken before it drops
 <narf_userspace::seccomp::SeccompFilter as core::ops::drop::Drop>::drop # drops a filter chain in a loop; depth is one, since each filter's parent is taken before it drops
 alloc::sync::Arc<T,A>::drop_slow # uniquely-owned Arc chain drop; depth is the chain length of nested Arc-owned values
@@ -53,11 +54,13 @@ core::ptr::drop_in_place<narf_aml::eval::objects::Object> # drop glue for nested
 core::ptr::drop_in_place<narf_drivers_gpu::intel_gpu_gem::GemObject> # a VRAM object drops the system-memory objects that hold its backup; depth is two, as those have no backup
 core::ptr::drop_in_place<narf_drivers_thunderbolt::xdomain::PropDir> # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
 core::ptr::drop_in_place<narf_drivers_wireless_iwlwifi::iwlwifi::security::Session> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<narf_filesystem::cgroupfs::cpu::CpuState> # frees a chain of cgroup parents in a loop; depth is one, since each parent's link is taken before it drops
 core::ptr::drop_in_place<narf_filesystem::cgroupfs::memory::MemoryState> # frees a chain of cgroup parents in a loop; depth is one, since each parent's link is taken before it drops
 core::ptr::drop_in_place<narf_filesystem::fuse_conn::FuseInode> # its page-cache mapping and writeback host can release further FUSE inodes; depth is the nesting of inodes released through one cache
 core::ptr::drop_in_place<narf_filesystem::overlayfs::UpperDir> # frees a chain of parents in a loop; depth is one, since each parent's place is taken before it drops
 core::ptr::drop_in_place<narf_filesystem::pathwalk::Dentry> # frees a chain of dentry parents in a loop; depth is one, since each parent's link is taken before it drops
 core::ptr::drop_in_place<narf_filesystem::sysfs::Kobject> # a kobject owns its children and links its parent; depth is sysfs directory nesting
+core::ptr::drop_in_place<narf_lib::sync::SharedRegistryLock<core::option::Option<narf_lib::tcb_arena::TcbArc<narf_scheduler::deadline::task::DlTask>>>> # frees the deadline LEAVING chain in a loop; depth is one, since each task's link is taken before it drops
 core::ptr::drop_in_place<narf_power::runtime_pm::RuntimePmDevice> # a runtime-PM device links its parent; depth is device hierarchy nesting
 core::ptr::drop_in_place<narf_userspace::seccomp::SeccompFilter> # drops a filter chain in a loop; depth is one, since each filter's parent is taken before it drops
 core::ptr::drop_in_place<narf_wireless::association::JoinPlan> # drop glue for nested owned values; depth is the nesting depth of the contained type

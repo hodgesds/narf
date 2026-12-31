@@ -30,9 +30,11 @@ use narf_scheduler::{CpuTimes, TaskTimes};
 use narf_userspace::{install_core_syscalls, install_global, Syscall, SyscallTable, UserProcess};
 
 const CODE_VADDR: u64 = 0x0040_0000;
-const STACK_VADDR: u64 = 0x0041_0000;
+pub(crate) const STACK_VADDR: u64 = 0x0041_0000;
 const PAGE_BYTES: u64 = 4096;
 const MS: u64 = 1_000_000;
+/// How long a program that runs on another CPU may take, far more than any does.
+const EXIT_WAIT_NS: u64 = 60_000 * MS;
 
 /// What one program's run accounted.
 pub(crate) struct Run {
@@ -47,9 +49,9 @@ pub(crate) struct Run {
     wall_ns: u64,
     switches: u64,
     pid: u64,
-    tid: u64,
+    pub(crate) tid: u64,
     /// What its parent's wait would report, if it has a parent.
-    wait_status: Option<i32>,
+    pub(crate) wait_status: Option<i32>,
 }
 
 impl Run {
@@ -233,7 +235,7 @@ fn run_program(code: &[u8], fast_timer: bool, parent: Option<u64>) -> Result<Run
 
 /// [`run_program`], with `before_spawn` called with the task's id when the task
 /// exists and cannot run yet.
-fn run_program_with(
+pub(crate) fn run_program_with(
     code: &[u8],
     fast_timer: bool,
     parent: Option<u64>,
@@ -297,6 +299,16 @@ pub(crate) fn run_process_with(
         let _timer = fast_timer.then(FastTimer::start);
         pending.spawn();
         narf_scheduler::run_until_empty();
+        // A program that bound itself to another CPU left the queue here, and
+        // may come back.
+        let deadline = t0 + EXIT_WAIT_NS;
+        while !narf_userspace::task::task_has_exited(id.raw())
+            && narf_time::monotonic_ns() < deadline
+        {
+            narf_lib::sync::service_masked_spin();
+            core::hint::spin_loop();
+            narf_scheduler::run_until_empty();
+        }
     }
     let wall_ns = narf_time::monotonic_ns() - t0;
     let after = per_cpu();

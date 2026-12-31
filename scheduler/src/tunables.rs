@@ -50,6 +50,7 @@
 
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use crate::deadline::ParamError;
 use crate::priority::SchedClass;
 
 /// `sysctl_sched_migration_cost`'s default, ns.
@@ -216,54 +217,62 @@ pub fn __reset_base_slice() {
 
 /// `sysctl_sched_rt_period_us` default (Linux `kernel/sched/rt.c`).
 pub const DEFAULT_RT_PERIOD_US: u64 = 1_000_000;
-/// `sysctl_sched_rt_runtime_us` default: 95% of the period, leaving 5%
-/// for non-RT progress. `-1` disables RT throttling entirely.
-pub const DEFAULT_RT_RUNTIME_US: i64 = 950_000;
+/// `sysctl_sched_rt_runtime_us` default: all of the period. The deadline servers
+/// keep time for the ordinary tasks.
+pub const DEFAULT_RT_RUNTIME_US: i64 = 1_000_000;
 
 static RT_PERIOD_US: AtomicU64 = AtomicU64::new(DEFAULT_RT_PERIOD_US);
 static RT_RUNTIME_US: AtomicI64 = AtomicI64::new(DEFAULT_RT_RUNTIME_US);
 
-/// `kernel.sched_rt_period_us`: the RT bandwidth accounting period.
+/// `kernel.sched_rt_period_us`: the period of `sched_rt_runtime_us`.
 pub fn rt_period_us() -> u64 {
     RT_PERIOD_US.load(Ordering::Relaxed)
 }
 
-/// `kernel.sched_rt_runtime_us`: RT runtime per period, or `-1` for
-/// unlimited (no RT throttling, Linux `RUNTIME_INF`). The same ratio
-/// caps SCHED_DEADLINE admission bandwidth (`dl_b->bw`).
+/// `kernel.sched_rt_runtime_us`: how much of each CPU SCHED_DEADLINE tasks and
+/// the deadline servers may reserve per period (`dl_b->bw`), or `-1` for any
+/// amount. SCHED_FIFO and SCHED_RR tasks are not limited by it: the server keeps
+/// time for the ordinary ones ([`crate::deadline`]). Linux has it so too, unless
+/// it is built with `CONFIG_RT_GROUP_SCHED`.
 pub fn rt_runtime_us() -> i64 {
     RT_RUNTIME_US.load(Ordering::Relaxed)
 }
 
-/// Store `sched_rt_period_us`. Zero is refused (`false`, no state
-/// change), as is a period below a finite runtime already set —
-/// Linux's `sched_rt_period_handler` keeps `runtime <= period`.
-pub fn set_rt_period_us(us: u64) -> bool {
-    let runtime = rt_runtime_us();
-    if us == 0 || (runtime >= 0 && us < runtime as u64) {
-        return false;
-    }
-    RT_PERIOD_US.store(us, Ordering::Relaxed);
-    true
+/// Store `sched_rt_period_us`, from 1 to `INT_MAX` and not below a runtime that
+/// is set (`sched_rt_handler`).
+pub fn set_rt_period_us(us: u64) -> Result<(), ParamError> {
+    set_rt_limits(us, rt_runtime_us())
 }
 
-/// Store `sched_rt_runtime_us`: `-1` (unlimited) or `1..=period`.
-/// Anything else is refused (`false`, no state change), matching
-/// Linux's `sched_rt_runtime_handler` bounds as NARF's procfs has
-/// always presented them.
-pub fn set_rt_runtime_us(us: i64) -> bool {
-    if us != -1 && (us < 1 || us as u64 > rt_period_us()) {
-        return false;
-    }
-    RT_RUNTIME_US.store(us, Ordering::Relaxed);
-    true
+/// Store `sched_rt_runtime_us`: `-1` for no limit, or up to the period.
+pub fn set_rt_runtime_us(us: i64) -> Result<(), ParamError> {
+    set_rt_limits(rt_period_us(), us)
 }
 
-/// Restore the RT throttle defaults (smokes that wrote the sysctls).
+/// `sched_rt_global_validate` and `sched_dl_global_validate`. A refused value
+/// changes nothing.
+fn set_rt_limits(period: u64, runtime: i64) -> Result<(), ParamError> {
+    let valid = period != 0
+        && i32::try_from(period).is_ok()
+        && (runtime == -1 || u64::try_from(runtime).is_ok_and(|runtime| runtime <= period));
+    if !valid {
+        return Err(ParamError::Invalid);
+    }
+    if !crate::deadline::within(period, runtime) {
+        return Err(ParamError::Busy);
+    }
+    RT_PERIOD_US.store(period, Ordering::Relaxed);
+    RT_RUNTIME_US.store(runtime, Ordering::Relaxed);
+    crate::deadline::refresh_bandwidth();
+    Ok(())
+}
+
+/// Restore the defaults (smokes that wrote the sysctls).
 #[doc(hidden)]
-pub fn __reset_rt_throttle() {
+pub fn __reset_rt_limits() {
     RT_PERIOD_US.store(DEFAULT_RT_PERIOD_US, Ordering::Relaxed);
     RT_RUNTIME_US.store(DEFAULT_RT_RUNTIME_US, Ordering::Relaxed);
+    crate::deadline::refresh_bandwidth();
 }
 
 /// `sysctl_sched_cfs_bandwidth_slice` default (Linux `kernel/sched/fair.c`).

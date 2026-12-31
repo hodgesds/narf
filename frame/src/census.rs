@@ -589,6 +589,12 @@ pub fn capture() {
 // `usb-lan95xx` in `drivers/usb/src/lib.rs`.
 // DELTA (2026-12-25, hid-apple): Subsys gains `hid-apple-params` (before
 // `goodix-berlin-dt`, their order in `drivers/input/src/lib.rs`).
+// DELTA (2026-12-28, energy model): Subsys gains `energy-model` (after
+// `devfreq`).
+// DELTA (2026-12-28, CPU hotplug): Late gains `cpu-hotplug-sysfs` (after
+// `cpufreq-init`).
+// DELTA (2026-12-28, Intel thermal events): Late gains `thermal-throttle` (before
+// `cpufreq-init`).
 // DELTA (2026-12-30, main CI 52852392234): Subsys gains
 // `hwmon-gs201-thermal` (after `hwmon-bcm-thermal`, its registration
 // order in `drivers/hwmon/src/lib.rs`, merged in #5695) and Late gains
@@ -844,6 +850,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         #[cfg(not(feature = "btintel-pcie-no-builtin"))]
         "btintel-pcie",
         "devfreq",
+        "energy-model",
         "lps0",
         "s3-resume-hook",
         "cpu-pstate",
@@ -1013,7 +1020,9 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "pcie-aspm-param",
         "powercap-intel-rapl",
         "cpu-frequency-telemetry",
+        "thermal-throttle",
         "cpufreq-init",
+        "cpu-hotplug-sysfs",
         "freq-invariance",
         "initramfs-mount-at-boot",
         "perf-pmus",
@@ -1045,7 +1054,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 110
+    ], // late: 112
 ];
 
 /// The recorded baseline for the running arch, if one has been

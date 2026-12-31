@@ -83,10 +83,11 @@
 //! exports exist with the same signatures and CRCs — the table is
 //! arch-uniform — but `narf_register_cpufreq_driver`,
 //! `narf_rdmsr_safe`, `narf_wrmsr_safe` and `narf_cpuid` answer
-//! `-ENODEV`: there is no cpufreq core on this arch and no MSR/CPUID
-//! to read. `narf_cpu_current` works on both arches. An ARM driver
-//! (SCMI/OPP) needs a different export set, designed when a backend
-//! exists (tracker #2932, Q7).
+//! `-ENODEV`: every backend kind is one of x86's, and there is no
+//! MSR/CPUID to read. `narf_cpu_current` works on both arches. The
+//! drivers of aarch64 are built in and set a frequency of a policy
+//! (`narf_power::cpufreq_policy`), which these callbacks cannot say
+//! (tracker #2932, Q7).
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -135,8 +136,8 @@ static CPUFREQ_DRIVER: IrqSafeSpinLock<Option<CpufreqDriverEntry>> = IrqSafeSpin
 /// kernel-owned storage; the six callback addresses must stay mapped
 /// for as long as the driver is registered. Returns `0`, `-EINVAL`
 /// for an unknown kind or a null required callback, `-EBUSY` when a
-/// driver is already registered, `-ENODEV` on aarch64 (no cpufreq
-/// core on this arch).
+/// driver is already registered, `-ENODEV` on aarch64 (the kinds are
+/// x86's).
 //
 // Nine flat arguments mirror the `narf_register_cpufreq_driver` KABI
 // export in `kabi.rs`: flat C arguments, one per field, so the
@@ -158,7 +159,7 @@ pub fn register_cpufreq_driver(
         return -22; // -EINVAL
     }
     if cfg!(target_arch = "aarch64") {
-        return -19; // -ENODEV: no cpufreq core on this arch.
+        return -19; // -ENODEV: the kinds are x86's.
     }
     let mut g = CPUFREQ_DRIVER.lock();
     if g.is_some() {

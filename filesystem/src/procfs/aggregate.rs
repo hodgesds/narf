@@ -213,6 +213,12 @@ pub(crate) fn gen_diskstats() -> Vec<u8> {
 // Header:       "           CPU0       CPU1\n"
 // Body lines:   "   0:        123          0   IO-APIC   2-edge   timer\n"
 
+/// Whether `vector` is no interrupt with a number in Linux, but has a line of its
+/// own (`arch_show_interrupts`): `TRM`.
+fn has_named_line(vector: u8) -> bool {
+    cfg!(target_arch = "x86_64") && vector == narf_interrupts::VECTOR_THERMAL
+}
+
 fn gen_interrupts() -> Vec<u8> {
     let mut s = String::new();
     let ncpus = cpu_count().max(1) as usize;
@@ -227,7 +233,8 @@ fn gen_interrupts() -> Vec<u8> {
 
     // One line per non-empty vector; the chip part is what
     // /sys/kernel/irq/<n>/ shows (`irq_seq_show`).
-    let snaps = snapshot_counters();
+    let mut snaps = snapshot_counters();
+    snaps.retain(|snap| !has_named_line(snap.vector));
     let descs: Vec<_> = snaps
         .iter()
         .map(|snap| narf_interrupts::irq_desc::describe(snap.vector))
@@ -265,6 +272,17 @@ fn gen_interrupts() -> Vec<u8> {
         let _ = write!(s, " {:>10}", n);
     }
     let _ = writeln!(s, "   Local timer interrupts");
+
+    // `irq_stat.irq_thermal_count`.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = write!(s, "TRM:");
+        for cpu in 0..per_cpu {
+            let n = narf_interrupts::fire_count_on_cpu(narf_interrupts::VECTOR_THERMAL, cpu);
+            let _ = write!(s, " {:>10}", n);
+        }
+        let _ = writeln!(s, "   Thermal event interrupts");
+    }
 
     let _ = write!(s, "SPU:");
     for _ in 0..per_cpu {
@@ -1351,6 +1369,46 @@ fn smoke_interrupts_header_matches_cpu_count() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/aggregate",
     smoke_interrupts_header_matches_cpu_count
+);
+
+/// A thermal interrupt counts in `TRM`, for its CPU, and nowhere else.
+#[cfg(target_arch = "x86_64")]
+fn smoke_interrupts_counts_thermal_events() -> TestResult {
+    use narf_interrupts::dispatch::{
+        install_handler_named, installed_handler_names, on_irq, remove_handler,
+    };
+    use narf_interrupts::{IrqStatus, VECTOR_THERMAL};
+    const NAME: &str = "thermal-test";
+    if !installed_handler_names(VECTOR_THERMAL).is_empty() {
+        return TestResult::Skip("the thermal monitor of this CPU is in use");
+    }
+    let text = || String::from_utf8(gen_interrupts()).unwrap_or_default();
+    let counted = |cpu: usize| {
+        text()
+            .lines()
+            .find(|line| line.starts_with("TRM:") && line.ends_with("Thermal event interrupts"))
+            .and_then(|line| line.split_ascii_whitespace().nth(1 + cpu))
+            .and_then(|count| count.parse::<u64>().ok())
+    };
+    install_handler_named(VECTOR_THERMAL, NAME, 0, |_| IrqStatus::Handled);
+    let cpu = narf_lib::percpu::current_cpu();
+    let before = counted(cpu);
+    on_irq(VECTOR_THERMAL);
+    let after = counted(cpu);
+    let numbered = text().contains("\n250:");
+    let removed = remove_handler(VECTOR_THERMAL, NAME, 0);
+    if before.is_none() || after != before.map(|count| count + 1) {
+        return TestResult::Fail("TRM does not count a thermal interrupt");
+    }
+    if numbered || !removed {
+        return TestResult::Fail("the thermal interrupt has a line with a number as well");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "filesystem/procfs/aggregate",
+    smoke_interrupts_counts_thermal_events
 );
 
 /// /proc/numastat: standard rows are present and reflect live allocation

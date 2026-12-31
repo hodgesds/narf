@@ -21408,7 +21408,7 @@ mod dma_addr_source_guard {
     /// The drivers whose registers lie in a range that another driver holds
     /// or maps as well, so that they may not reserve it. Each says at the
     /// call who the others are.
-    const MAPS_REGISTERS_UNRESERVED: [&str; 10] = [
+    const MAPS_REGISTERS_UNRESERVED: [&str; 9] = [
         "drivers/gpu/src/amdgpu_cp_navi22.rs",
         "drivers/gpu/src/amdgpu_mes12_hw.rs",
         "drivers/gpu/src/intel_gpu_lt_phy.rs",
@@ -21417,7 +21417,6 @@ mod dma_addr_source_guard {
         "drivers/platform/src/amd_smu.rs",
         "drivers/platform/src/edac/igen6.rs",
         "drivers/platform/src/intel_pmc_core.rs",
-        "drivers/platform/src/pcc.rs",
         "drivers/soc/qcom/src/io.rs",
     ];
 
@@ -21483,12 +21482,11 @@ mod dma_addr_source_guard {
 
     /// The drivers that use I/O ports which somebody else reserved. The two of
     /// the PC keyboard controller: the kernel reserves its ports as
-    /// `keyboard`, as Linux does. PCC: two channels may ring one doorbell. The
+    /// `keyboard`, as Linux does. The
     /// 8250: its probes claim the ports, and handles are made over them later.
-    const USES_PORTS_UNRESERVED: [&str; 4] = [
+    const USES_PORTS_UNRESERVED: [&str; 3] = [
         "drivers/input/src/i8042.rs",
         "drivers/input/src/i8042_mouse.rs",
-        "drivers/platform/src/pcc.rs",
         "drivers/serial/src/uart_8250.rs",
     ];
 

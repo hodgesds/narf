@@ -5674,8 +5674,8 @@ kernel_abi! {
     /// implemented). One driver at a time: a second registration
     /// fails `-EBUSY`, as Linux's `-EEXIST`. Returns `0`, `-EINVAL`
     /// for a null/empty/non-UTF-8 name, an unknown kind, or a null
-    /// required callback, `-ENODEV` on aarch64 (no cpufreq core on
-    /// this arch). The kind-vs-hardware match is phase-2 work: until
+    /// required callback, `-ENODEV` on aarch64 (the kinds are
+    /// x86's). The kind-vs-hardware match is phase-2 work: until
     /// then the module self-checks in `narf_module_init` (Linux's
     /// `x86_match_cpu` pattern).
     ///
@@ -7988,7 +7988,7 @@ kernel_test_in!(
 /// Registration is single-driver and owner-tracked: a second
 /// registration is `-EBUSY`, unregistering twice is `-ENODEV` the
 /// second time, and the slot is free again afterwards. On aarch64
-/// there is no cpufreq core, so registration itself is `-ENODEV`
+/// no kind of driver fits, so registration itself is `-ENODEV`
 /// and this test asserts that instead. The test always unregisters
 /// on every exit path — a leaked registration would poison the
 /// single-driver slot for the rest of the boot.

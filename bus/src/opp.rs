@@ -35,11 +35,12 @@
 //!   `dev_pm_opp_xlate_required_opp`).
 //!
 //! Not modelled: the clock, regulator, genpd and interconnect programming
-//! that `dev_pm_opp_set_rate` / `dev_pm_opp_set_opp` do. NARF has no common
-//! clock or regulator framework, so a driver applies the point it looked up
-//! itself, as a Linux driver with a custom `config_clks` does. The
-//! regulator-support check of `_opp_add` (`_opp_supported_by_regulators`)
-//! therefore never marks a point unavailable. No OPP debugfs.
+//! that `dev_pm_opp_set_rate` / `dev_pm_opp_set_opp` do. The clock and regulator
+//! frameworks are in crates above this one, so a driver applies the point it
+//! looked up itself, as a Linux driver with a custom `config_clks` does, and as
+//! `cpufreq_dt` of `drivers/platform` does for CPUs. The regulator-support check
+//! of `_opp_add` (`_opp_supported_by_regulators`) is up to that driver too. No
+//! OPP debugfs.
 
 extern crate alloc;
 

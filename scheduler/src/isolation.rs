@@ -40,6 +40,7 @@ pub fn set_isolated_cpus(mask: &CpuMask) {
     }
     ANY.store(!mask.is_empty(), Ordering::Release);
     if changed {
+        crate::energy::cpus_changed();
         crate::update_unbound_kernel_tasks();
     }
 }
