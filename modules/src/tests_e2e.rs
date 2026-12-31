@@ -3836,10 +3836,23 @@ fn e2e_uvcvideo_module_registration() -> TestResult {
     let Some(image) = stamp_fixture_abi(staged, abi) else {
         return TestResult::Fail("uvcvideo module has no ABI placeholder");
     };
+    // The built-in camera driver published its parameters under this
+    // name, which takes it (`mod_sysfs_init`): a guest with the driver
+    // built in refuses the loadable twin, as Linux does. This test is
+    // of the twin, so the name is lent to it and taken back after.
+    let builtin = narf_filesystem::sysfs::is_builtin_module("uvcvideo");
+    if builtin {
+        narf_filesystem::sysfs::__forget_builtin_module_for_test("uvcvideo");
+    }
     let before = module_match_count();
     let module = match sys_init_module_with_params(&image, "") {
         Ok(module) => module,
-        Err(_) => return TestResult::Fail("uvcvideo.ko failed to load or run init"),
+        Err(_) => {
+            if builtin {
+                narf_filesystem::sysfs::__remember_builtin_module_for_test("uvcvideo");
+            }
+            return TestResult::Fail("uvcvideo.ko failed to load or run init");
+        }
     };
     let video_control = usb_config(0x0e, 0x01, 0x00);
     let probe = __module_probe_for_test(0x046d, 0x0825, &video_control);
@@ -3854,7 +3867,11 @@ fn e2e_uvcvideo_module_registration() -> TestResult {
     // module's heap, and then the configuration read fails.
     let refused = probe.is_some_and(|(_, probe)| probe_like_the_bus(&module, probe) == -19);
     drop(module);
-    if sys_delete_module("uvcvideo").is_err() {
+    let unloaded = sys_delete_module("uvcvideo").is_ok();
+    if builtin {
+        narf_filesystem::sysfs::__remember_builtin_module_for_test("uvcvideo");
+    }
+    if !unloaded {
         return TestResult::Fail("could not unload uvcvideo.ko");
     }
     if !live {

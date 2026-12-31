@@ -66,20 +66,21 @@ int main() {
                        PERF_FORMAT_ID;
     attr.flags = 1; // disabled
 
-    // Exercise the scheduler-virtualized current-task backend. Per-CPU
-    // hardware events on an SMP guest intentionally return EOPNOTSUPP until
-    // NARF has synchronous remote-CPU PMU rendezvous support.
+    // Exercise the scheduler-virtualized current-task backend.
     long fd = perf_event_open(&attr, 0, -1, -1, 0);
     if (fd < 0) {
-        if (errno != ENODEV) {
+        if (errno != ENOENT) {
             printf("perf_smoke: ERROR - perf_event_open failed with %ld errno %d\n",
                    fd, errno);
             return 1;
         }
-        // The CI qemu64 CPU does not advertise a hardware PMU. Requiring a
-        // fabricated count here would defeat the backend contract: verify the
-        // honest error and continue with the architecture-independent ABI.
-        printf("perf_smoke: hardware PMU unavailable (ENODEV)\n");
+        // The CI qemu64 CPU does not advertise a hardware PMU, so no PMU
+        // takes the event: Linux perf_init_event ends with ENOENT, which
+        // perf's evsel fallback turns into a cpu-clock retry. Requiring a
+        // fabricated count here would defeat the backend contract: verify
+        // the honest error and continue with the architecture-independent
+        // ABI.
+        printf("perf_smoke: hardware PMU unavailable (ENOENT)\n");
         goto software_abi;
     }
 
@@ -205,16 +206,18 @@ software_abi:
     close(exec_pipe[1]);
     close(exec_fd);
 
-    // Unsupported software events must fail instead of returning global,
-    // non-target-attributed approximations.
+    // A software event past PERF_COUNT_SW_MAX does not exist: Linux
+    // perf_swevent_init refuses it with ENOENT, as perf_init_event ends
+    // when no PMU takes an event. It must not be admitted as a global,
+    // non-target-attributed approximation.
     struct perf_event_attr sw_attr;
     memset(&sw_attr, 0, sizeof(sw_attr));
     sw_attr.type = 1; // PERF_TYPE_SOFTWARE
     sw_attr.size = sizeof(sw_attr);
-    sw_attr.config = 12;
+    sw_attr.config = 12; // PERF_COUNT_SW_MAX
 
     long fd_sw = perf_event_open(&sw_attr, 0, -1, -1, 0);
-    if (fd_sw != -1 || errno != EOPNOTSUPP) {
+    if (fd_sw != -1 || errno != ENOENT) {
         printf("perf_smoke: ERROR - unsupported software event was admitted\n");
         return 1;
     }

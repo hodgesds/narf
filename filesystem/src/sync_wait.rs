@@ -30,6 +30,7 @@
 //! the CPU runs its other kernel tasks between polls
 //! ([`narf_scheduler::poll_one_round_nested`]), one level deep.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::future::Future;
 use core::panic::Location;
@@ -99,12 +100,64 @@ pub fn wait_sync_can_complete() -> bool {
     !in_plain_task_poll()
 }
 
+/// Wait for a large future from a synchronous filesystem entry point,
+/// without the future's state ever living on a stack frame.
+///
+/// [`wait_sync`] takes its future by value, so the caller's frame
+/// reserves the future's full size and the wait's own frame holds it
+/// again: that pair headed the frame gate's worst direct-call path.
+/// Here `make` is a small closure (the captures, not the future); the
+/// future is built straight into a heap allocation in a frame of its
+/// own and polled through a `dyn` pointer, so neither the caller, the
+/// wait, nor the direct-call worst path carries the child's state
+/// machine. Cancellation semantics are [`wait_sync`]'s: the future is
+/// driven to completion, never dropped mid-wait.
+#[track_caller]
+pub fn wait_sync_boxed<'a, T, F: Future<Output = T> + 'a>(make: impl FnOnce() -> F) -> T {
+    let caller = core::panic::Location::caller();
+    wait_erased(box_future(make), caller)
+}
+
+/// Build `make`'s future straight into its heap allocation, in a frame
+/// of its own, and erase its type. Evaluating `make()` into a stack
+/// temporary first would put the future's full size back on this frame.
+#[inline(never)]
+fn box_future<'a, T, F: Future<Output = T> + 'a>(
+    make: impl FnOnce() -> F,
+) -> Pin<Box<dyn Future<Output = T> + 'a>> {
+    let mut slot = Box::<F>::new_uninit();
+    slot.write(make());
+    // SAFETY: `slot` was initialised by the `write` just above.
+    Box::into_pin(unsafe { slot.assume_init() })
+}
+
 /// Wait for `future` from a synchronous filesystem entry point: parked on
 /// a user task, spinning only where there is no task to park.
+///
+/// The future lives on this frame (and, by value, on the caller's):
+/// prefer [`wait_sync_boxed`] when the future is large.
 #[track_caller]
 pub fn wait_sync<F: Future>(future: F) -> F::Output {
     let caller = core::panic::Location::caller();
     let mut future = core::pin::pin!(future);
+    wait_pinned(Pin::as_mut(&mut future), caller)
+}
+
+/// [`wait_sync_boxed`]'s wait: the future is already heap-pinned and
+/// type-erased, so this frame is the same small size for every caller.
+fn wait_erased<T>(
+    mut future: Pin<Box<dyn Future<Output = T> + '_>>,
+    caller: &'static Location<'static>,
+) -> T {
+    wait_pinned(future.as_mut(), caller)
+}
+
+/// The shared wait loop, over a type-erased pinned future: polling is
+/// an indirect call, so no child's poll state machine inlines here.
+fn wait_pinned<T>(
+    mut future: Pin<&mut (dyn Future<Output = T> + '_)>,
+    caller: &'static Location<'static>,
+) -> T {
     let hooks = hooks();
     let user = hooks.is_some_and(|h| (h.in_user_task)());
     if let Some(waker) = narf_scheduler::stackful::current_stackful_waker() {
@@ -131,11 +184,11 @@ pub fn wait_sync<F: Future>(future: F) -> F::Output {
         }
     }
     if user {
-        note_spin(core::panic::Location::caller());
+        note_spin(caller);
     } else if in_plain_task_poll() {
-        return wait_in_task_poll(Pin::as_mut(&mut future), caller);
+        return wait_in_task_poll(future, caller);
     }
-    narf_scheduler::block_on_spin(Pin::as_mut(&mut future))
+    narf_scheduler::block_on_spin(future)
 }
 
 /// `mutex_lock`: take a lock that sleeps, from a synchronous path. The caller
@@ -237,10 +290,10 @@ impl alloc::task::Wake for Flag {
 /// place), its deferred wakes and its timers, so the task the wait depends on
 /// gets the CPU — the closest a task that cannot sleep comes to Linux's
 /// `schedule()`. User tasks are not run nested; an idle CPU can take them.
-fn wait_in_task_poll<F: Future>(
-    mut future: Pin<&mut F>,
+fn wait_in_task_poll<T>(
+    mut future: Pin<&mut (dyn Future<Output = T> + '_)>,
     caller: &'static Location<'static>,
-) -> F::Output {
+) -> T {
     note_task_poll_wait(caller);
     // The task cannot migrate during its own poll: this stays its CPU.
     let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);

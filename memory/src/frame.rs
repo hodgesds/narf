@@ -809,10 +809,15 @@ pub(crate) fn report_allocation_failure(layout: Layout, block: *mut u8) {
 struct PendingConsoleReport {
     bytes: [u8; REPORT_BYTES],
     len: usize,
+    occupied: bool,
 }
 
-static PENDING_CONSOLE_REPORT: narf_lib::sync::IrqSafeSpinLock<Option<PendingConsoleReport>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static PENDING_CONSOLE_REPORT: narf_lib::sync::IrqSafeSpinLock<PendingConsoleReport> =
+    narf_lib::sync::IrqSafeSpinLock::new(PendingConsoleReport {
+        bytes: [0; REPORT_BYTES],
+        len: 0,
+        occupied: false,
+    });
 static CONSOLE_REPORTS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Reports dropped because the console stayed busy and the pending
@@ -838,13 +843,16 @@ fn console_write(bytes: &[u8]) {
     if bytes.is_empty() || console_try_write(bytes) {
         return;
     }
-    let mut pending = PendingConsoleReport {
-        bytes: [0; REPORT_BYTES],
-        len: bytes.len().min(REPORT_BYTES),
-    };
-    pending.bytes[..pending.len].copy_from_slice(&bytes[..pending.len]);
+    // Straight into the pending slot: a second report-sized buffer in
+    // this frame counted in full on the frame gate's worst path,
+    // under the caller's own report buffer.
     match PENDING_CONSOLE_REPORT.try_lock() {
-        Some(mut slot) if slot.is_none() => *slot = Some(pending),
+        Some(mut slot) if !slot.occupied => {
+            let len = bytes.len().min(REPORT_BYTES);
+            slot.bytes[..len].copy_from_slice(&bytes[..len]);
+            slot.len = len;
+            slot.occupied = true;
+        }
         _ => {
             CONSOLE_REPORTS_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
@@ -857,14 +865,17 @@ fn console_write(bytes: &[u8]) {
 /// drain instead of waiting behind whoever holds it.
 pub fn flush_pending_console_report() {
     let pending = match PENDING_CONSOLE_REPORT.try_lock() {
-        Some(mut slot) => slot.take(),
-        None => return,
+        Some(mut slot) if slot.occupied => {
+            slot.occupied = false;
+            *slot
+        }
+        _ => return,
     };
-    let Some(pending) = pending else { return };
     if !console_try_write(&pending.bytes[..pending.len]) {
         if let Some(mut slot) = PENDING_CONSOLE_REPORT.try_lock() {
-            if slot.is_none() {
-                *slot = Some(pending);
+            if !slot.occupied {
+                *slot = pending;
+                slot.occupied = true;
                 return;
             }
         }
@@ -11280,24 +11291,33 @@ pub(crate) fn known_boot_ram_for_test() -> Vec<(u64, u64)> {
 pub fn is_system_ram(phys: PhysAddr) -> bool {
     let page = phys.raw() & !(PAGE_SIZE - 1);
     let in_range = |start: u64, len: u64| page >= start && page - start < len;
-    if BOOT_KNOWN_RAM
-        .lock()
-        .iter()
-        .any(|&(start, len)| in_range(start, len))
+    // These registries hold `TcbVec`s: growing one under its lock takes
+    // the TCB arena lock, whose growth takes page-table locks, and this
+    // is asked under page-table locks. Never wait for a registry lock
+    // here; on contention answer conservatively that it is RAM, which
+    // is the safe side for every caller (a non-WB alias is refused, a
+    // stolen-memory placement avoids it, an icache sync proceeds).
+    let known = BOOT_KNOWN_RAM.try_lock();
+    let boot = BOOT_MEMORY_RANGES.try_lock();
+    let hotplug = HOTPLUG_RANGES.try_lock();
+    if known.is_none() || boot.is_none() || hotplug.is_none() {
+        return true;
+    }
+    if known
+        .as_ref()
+        .is_some_and(|ranges| ranges.iter().any(|&(start, len)| in_range(start, len)))
     {
         return true;
     }
-    if BOOT_MEMORY_RANGES
-        .lock()
-        .iter()
-        .any(|&(start, len)| in_range(start, len))
+    if boot
+        .as_ref()
+        .is_some_and(|ranges| ranges.iter().any(|&(start, len)| in_range(start, len)))
     {
         return true;
     }
-    HOTPLUG_RANGES
-        .lock()
-        .iter()
-        .any(|range| in_range(range.start, range.len))
+    hotplug
+        .as_ref()
+        .is_some_and(|ranges| ranges.iter().any(|range| in_range(range.start, range.len)))
 }
 
 /// Whether any known System RAM intersects `[start, start + len)`.
@@ -11310,18 +11330,26 @@ pub(crate) fn system_ram_intersects(start: u64, len: u64) -> bool {
     let overlaps = |range_start: u64, range_len: u64| {
         range_start < end && start < range_start.saturating_add(range_len)
     };
-    if BOOT_KNOWN_RAM.lock().iter().any(|&(s, n)| overlaps(s, n))
-        || BOOT_MEMORY_RANGES
-            .lock()
-            .iter()
-            .any(|&(s, n)| overlaps(s, n))
+    // As in [`is_system_ram`]: never wait for a registry lock that a
+    // `TcbVec` growth may hold on the way to a page-table lock.
+    let known = BOOT_KNOWN_RAM.try_lock();
+    let boot = BOOT_MEMORY_RANGES.try_lock();
+    let hotplug = HOTPLUG_RANGES.try_lock();
+    if known.is_none() || boot.is_none() || hotplug.is_none() {
+        return true;
+    }
+    if known
+        .as_ref()
+        .is_some_and(|ranges| ranges.iter().any(|&(s, n)| overlaps(s, n)))
+        || boot
+            .as_ref()
+            .is_some_and(|ranges| ranges.iter().any(|&(s, n)| overlaps(s, n)))
     {
         return true;
     }
-    HOTPLUG_RANGES
-        .lock()
-        .iter()
-        .any(|r| overlaps(r.start, r.len))
+    hotplug
+        .as_ref()
+        .is_some_and(|ranges| ranges.iter().any(|r| overlaps(r.start, r.len)))
 }
 
 /// Whether `[start, start + len)` touches RAM the kernel uses: its image,

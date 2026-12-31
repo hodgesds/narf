@@ -6,8 +6,9 @@ The watchdog class owns the kernel side of hardware watchdogs:
 a device registry (`WatchdogDevice` trait + global registry), its
 userspace surface (`/dev/watchdog`, `/dev/watchdog<N>`,
 `/sys/class/watchdog`), and the drivers: Intel TCO (iTCO) probed
-from the ACPI WDDT, Intel 6300ESB (PCI), and the BCM2835 PM
-watchdog (devicetree). In scope: timer programming, pet
+from the ACPI WDDT, Intel 6300ESB (PCI), the BCM2835 PM
+watchdog (devicetree), and the Google GS201 cluster watchdogs
+(devicetree, Pixel 7). In scope: timer programming, pet
 (keepalive), halt, status, and the iTCO's NO_REBOOT flag. Out of
 scope: SMI routing, the PCI TCOBASE probe route, pretimeouts and
 their governors, and probing SBSA/SP805 watchdogs (see §8).
@@ -49,8 +50,30 @@ their governors, and probing SBSA/SP805 watchdogs (see §8).
   `"bcm2835-wdt"`.
 - `WatchdogStatus { armed, timed_out, second_timeout,
   timeleft_secs, no_reboot_control }`; `WatchdogError {
-  InvalidTimeout, NoReset, NotPresent }`; `NoReset`: hardware or
-  firmware keeps an expiry from resetting the machine.
+  InvalidTimeout, NoReset, NotPresent, ClockRateUnknown }`;
+  `NoReset`: hardware or firmware keeps an expiry from resetting
+  the machine; `ClockRateUnknown`: timeout programming refused
+  for want of an explicit source-clock rate (GS201, #5677).
+- `gs201` — `google,gs201-cl0/cl1-wdt` (panther: reg
+  `0x10060000`/`0x10070000`, INTID 797/798, `timeout-sec = <30>`,
+  PMU syscon `0x18060000` via `samsung,syscon-phandle`, cluster
+  index cross-checked against the compatible), registered as
+  `"gs201-wdt-cl0"`/`"gs201-wdt-cl1"`. `parse_node` decodes the
+  node; `ArmedState::{Disarmed, ArmedReset, ArmedInterrupt,
+  ArmedResetAndInterrupt, EnabledNoOutput}` is decoded from
+  WTCON alone; `snapshot()` is the read-only probe (WTCON/WTDAT/
+  WTCNT, never WTCLRINT). `try_pet()` reloads WTCNT and refuses
+  disarmed/zero-reload; `handle_irq()` pets then writes
+  WTCLRINT. `disable()` refuses under production policy and
+  needs `with_disable_opt_in()`; `program_timeout(secs)` needs
+  an explicit clock rate (`with_clock_hz`, #5677) and follows
+  Linux `s3c2410wdt_set_heartbeat` + start arithmetic
+  (`plan_timeout`, 16-bit counter). PMU mask/counter-enable/
+  reset-status bits are the gs101 variant's, labelled inference
+  (`GS101_PMU_INFERENCE`, `pmu_enable_plan`) and written only
+  under `with_pmu_inference(backend)`; production probe claims
+  neither the PMU syscon nor the clocks, and reports
+  `no_reboot_control = true`.
 - `itco::PortIo` trait (`read_u8/write_u8/read_u16/write_u16`
   over I/O ports); `RealPortIo` (x86_64, via
   `narf_arch::x86_64::io_port`).
@@ -65,8 +88,8 @@ their governors, and probing SBSA/SP805 watchdogs (see §8).
 - `register_initcalls()` — Stage::Device `"watchdog/itco"`
   initcall on x86_64 (no-op elsewhere); `NotPresent` when no
   usable WDDT is present.
-- `register_initcalls()` also registers `"watchdog-bcm2835"` and
-  `"watchdog-i6300esb"` at Stage::Subsys.
+- `register_initcalls()` also registers `"watchdog-bcm2835"`,
+  `"watchdog-i6300esb"` and `"watchdog-gs201"` at Stage::Subsys.
 - Boot wiring (frame, TCB-touch — see the safety argument):
   `parse_wddt` runs best-effort alongside the other ACPI table
   parses, and the enumeration calls
@@ -139,6 +162,12 @@ TIMEOUT. `stop` sets halt only.
 - A requested timeout is never silently replaced by a
   different one: out-of-range requests fail.
 - The driver never touches SMI_EN/TCO_EN or the message registers.
+- GS201 probe writes no register and never stops a bootloader
+  watchdog: an armed timer is registered for class keepalive
+  petting, production `stop()`/`disable()` refuse without
+  writing, `set_timeout` refuses without an explicit clock rate,
+  and the inferred gs101 PMU bits are written only under their
+  explicit opt-in. Every GS201 refusal writes nothing.
 - The registry holds at most one device per name; unregister
   removes exactly that name.
 
@@ -148,7 +177,9 @@ TIMEOUT. `stop` sets halt only.
   is I/O space; only GCS, for NO_REBOOT on version 2, is mapped.
 - aarch64: no iTCO device registers (there is no iTCO block on ARM
   platforms; SBSA/SP805 are a separate embedded lane). The i6300ESB
-  binds wherever PCI does.
+  binds wherever PCI does. The GS201 watchdogs bind from DT
+  wherever the panther nodes appear; GIC routing of their
+  interrupts is board wiring (M1), not yet registered.
 
 ## 6. Dependencies
 
@@ -179,6 +210,12 @@ tables like the other platform devices.
 - AMD FCH (`sp5100_tco`): `narf_power::watchdog` has the register
   codec; a probe and a `WatchdogDevice` over it are missing.
 - SBSA generic + SP805 watchdogs: embedded programme scope.
+- GS201 remainder (#5681): M1 board wiring (GIC routing of INTID
+  797/798 to `handle_irq`), the explicit clock rate from #5677
+  that unlocks timeout programming, whether gs201 kept the
+  gs101 PMU bits and the 16-bit counter, DBGACK masking, the
+  vendor windowed-watchdog mode, and silicon validation. No
+  device interaction has happened yet.
 - WDDT `period_us` semantics: if a citable source pins its
   unit, the tick conversion can consume it instead of the
   fixed 0.6s EDC tick.

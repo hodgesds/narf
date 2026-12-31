@@ -4486,6 +4486,7 @@ dependencies = [
 name = "narf-pinctrl"
 version = "7.0.0"
 dependencies = [
+ "narf-firmware-fdt",
  "narf-kernel-test",
 ]
 

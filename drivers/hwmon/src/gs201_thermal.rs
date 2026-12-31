@@ -70,8 +70,11 @@
 //!   polling, sustainable power, PI gains) — nothing panther-
 //!   hardcoded beyond the compatible string.
 //! - The shared-window claim: several logical sensors share one
-//!   TMU-top window, so the window is mapped shared
-//!   (`map_mmio_shared`), never exclusively claimed per sensor.
+//!   TMU-top window, so the first sensor to probe claims and
+//!   reserves that window for this driver (`claim_mmio`, held for
+//!   good) and its siblings reuse the claimed region. The window
+//!   is never mapped unreserved, and no other driver can claim
+//!   any part of it meanwhile.
 //! - Trip/threshold evaluation with hysteresis over the parsed
 //!   vendor thresholds ([`Gs201Tmu::evaluate`]): the throttling
 //!   model the cpufreq ceiling consumes. Policy, not hardware
@@ -452,6 +455,56 @@ impl<T: AcpmTmuTransport> crate::HwmonDevice for Gs201Tmu<T> {
     }
 }
 
+/// TMU-top windows this driver has claimed, one entry per distinct
+/// window. The claim behind each entry is held for good
+/// ([`narf_bus::MmioClaim::keep`]): the sensors bound over a window
+/// never unbind, so the reservation outlives every probe and no
+/// other driver can claim any part of the window meanwhile.
+static CLAIMED_WINDOWS: narf_lib::sync::IrqSafeSpinLock<Vec<narf_bus::MmioRegion>> =
+    narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+
+/// The part of an already-claimed window that `reg..reg + size`
+/// names, when a claimed window covers it whole. A range that only
+/// partly overlaps a claimed window is not covered: it is a
+/// different window shape than the tree describes, and the claim
+/// below refuses it as busy rather than sharing bytes nobody
+/// reserved.
+fn claimed_subwindow(
+    windows: &[narf_bus::MmioRegion],
+    reg: u64,
+    size: u64,
+) -> Option<narf_bus::MmioRegion> {
+    windows.iter().find_map(|window| {
+        let offset = reg.checked_sub(window.phys.raw())?;
+        window.subregion(offset, size)
+    })
+}
+
+/// Claim the TMU-top window `reg..reg + size` for this driver, or
+/// reuse the claim a sibling sensor already made over it. Several
+/// logical sensors share one window (BIG/MID/LITTLE/ISP at
+/// `0x100a0000` on the stock tree), so the window is reserved once,
+/// under the driver's name, and every sensor over it maps through
+/// that one reservation — never mapped unreserved, and never
+/// claimed per sensor, which the second sensor would lose as busy.
+fn claim_window(reg: u64, size: u64) -> Result<narf_bus::MmioRegion, narf_bus::ProbeError> {
+    let claimed = {
+        let windows = CLAIMED_WINDOWS.lock();
+        claimed_subwindow(&windows, reg, size)
+    };
+    if let Some(window) = claimed {
+        return Ok(window);
+    }
+    // SAFETY: the DT node describes this sensor's window, and the
+    // claim refuses a window over System RAM or one another driver
+    // holds. Nothing is read through the mapping yet.
+    let window = unsafe { narf_bus::claim_mmio(reg, size, "gs201-thermal") }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
+    CLAIMED_WINDOWS.lock().push(window);
+    Ok(window)
+}
+
 /// Register the DT match. Called from the hwmon crate's
 /// `hwmon-gs201-thermal` `Stage::Subsys` initcall; the
 /// `Stage::Device` `probe_all_dt` walk binds enabled nodes.
@@ -470,16 +523,14 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         _ => narf_bus::ProbeError::BadDevice,
     })?;
     // Several logical sensors share one TMU-top window (BIG/MID/
-    // LITTLE/ISP at 0x100a0000 on the stock tree), so the window
-    // is mapped shared, never exclusively claimed per sensor.
-    // Nothing is read from it yet: on the GS101 evidence the AP
-    // may touch only interrupt-pending registers, and the GS201
-    // offsets are unproven. Mapping now reserves the binding
-    // shape for the IRQ lane without inventing registers.
-    // SAFETY: the DT node describes this sensor's window; the
-    // shared mapping touches no register.
-    let _window = unsafe { narf_bus::map_mmio_shared(dt.reg, dt.reg_size) }
-        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    // LITTLE/ISP at 0x100a0000 on the stock tree): the first of
+    // them claims and reserves the window for this driver, and
+    // the rest reuse that claim (see `claim_window`). Nothing is
+    // read from it yet: on the GS101 evidence the AP may touch
+    // only interrupt-pending registers, and the GS201 offsets are
+    // unproven. Claiming now reserves the binding shape for the
+    // IRQ lane without inventing registers.
+    let _window = claim_window(dt.reg, dt.reg_size)?;
     // Zone trip span for screening, when a zone references us.
     let (cold, hot) = match dt.phandle {
         Some(ph) => match crate::thermal_of::thermal_of_zone_find(blob, ph, 0) {
