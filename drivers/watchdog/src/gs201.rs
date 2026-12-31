@@ -701,8 +701,9 @@ impl<I: Mmio32, P: Mmio32> Gs201Watchdog<I, P> {
         if !self.armed_state().is_armed() {
             return Err(Gs201Error::Disarmed);
         }
-        let count = match *self.programmed.lock() {
-            Some(p) => p.count,
+        let programmed_count = self.programmed.lock().as_ref().map(|p| p.count);
+        let count = match programmed_count {
+            Some(count) => count,
             None => self.io.read32(WTDAT) & MAX_COUNT,
         };
         if count == 0 {
@@ -856,10 +857,11 @@ impl<I: Mmio32, P: Mmio32> WatchdogDevice for Gs201Watchdog<I, P> {
     fn status(&self) -> WatchdogStatus {
         let snap = self.snapshot();
         let armed = snap.state.is_armed();
-        let timeleft_secs = match (*self.programmed.lock(), armed) {
-            (Some(p), true) => {
-                let ticks = u64::from(snap.wtcnt & MAX_COUNT) * u64::from(p.plan.divisor);
-                (ticks / p.plan.freq_div128).min(u64::from(u32::MAX)) as u32
+        let programmed_plan = self.programmed.lock().as_ref().map(|p| p.plan);
+        let timeleft_secs = match (programmed_plan, armed) {
+            (Some(plan), true) => {
+                let ticks = u64::from(snap.wtcnt & MAX_COUNT) * u64::from(plan.divisor);
+                (ticks / plan.freq_div128).min(u64::from(u32::MAX)) as u32
             }
             _ => 0,
         };
