@@ -517,7 +517,7 @@ pub fn capture() {
 // `bcm2835-gpio` (after `amd-fch-gpio`), `bcm2835-i2c` (after
 // `lpss-i2c`), `bcm2835-spi` / `bcm2835-aux-spi` (after
 // `cadence-spi`), and `brcmstb-pcie` (before `pci-probe-all`).
-// The aarch64-only `pi-firmware-fb` is NOT added. Cross-check:
+// The aarch64-only `firmware-fb` (then `pi-firmware-fb`) is NOT added. Cross-check:
 // main run 49295142881's kernel-test (gpu) x86_64 boot at
 // 3165bfba executed early 3 / core 3 / postcore 2 / arch 1 /
 // subsys 184 / fs 10 / device 43 / late 101, exactly this

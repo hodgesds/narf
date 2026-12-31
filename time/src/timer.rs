@@ -567,17 +567,89 @@ fn detach_timer(w: &mut WheelInner, t: &TimerList) -> bool {
     true
 }
 
-/// `forward_timer_base`: a base whose softirq has not run lately has a
-/// lagging clock; bring it up to now (never past a pending bucket) so a new
-/// timer is indexed against the present, not filed at a coarse level.
-fn forward_timer_base(w: &mut WheelInner) {
-    let now = jiffies();
-    if now > w.clk {
-        w.clk = if w.next_expiry > now {
-            now
-        } else {
-            w.next_expiry
+/// How far (jiffies) a base clock may lag behind an overdue bucket before
+/// arming re-files the base (see [`forward_timer_base`]). A lag at or under
+/// this files a near-term timer at most one level-2 granularity (64 jiffies)
+/// late; past it the level grows with the lag, so the re-file is owed.
+const REFILE_LAG: u64 = 64;
+
+/// Re-file every bucketed timer of a lagging base against `now`: the base
+/// clock jumps to the present and each timer is indexed by its true delta
+/// from it, so overdue timers become due at once and near-term timers land
+/// at fine granularity instead of the coarse level the lag implied. Timers
+/// already collected for expiry (the expiry list) are left where they are:
+/// they are due and their expiry is already running. No callbacks run and
+/// nothing allocates; the caller holds the base lock.
+fn refile_timers(base: &TimerBase, w: &mut WheelInner, now: u64) {
+    // Gather the bucketed timers onto a local list first: re-enqueueing in
+    // place would walk buckets it is rewriting.
+    let mut head: *mut TimerList = ptr::null_mut();
+    for bucket in w.vectors.iter_mut() {
+        let mut n = *bucket;
+        *bucket = ptr::null_mut();
+        while !n.is_null() {
+            // SAFETY: linked under this lock ⇒ live (mod_timer contract);
+            // `next` is read before the link is rewritten.
+            unsafe {
+                let next = *(*n).next.get();
+                *(*n).next.get() = head;
+                *(*n).prev.get() = ptr::null_mut();
+                if !head.is_null() {
+                    *(*head).prev.get() = n;
+                }
+                // Not in a bucket while gathered, like a collected timer.
+                *(*n).idx.get() = EXPIRING;
+                head = n;
+                n = next;
+            }
+        }
+    }
+    w.pending_map = [0; LVL_DEPTH];
+    w.clk = now;
+    w.next_expiry = now + NEXT_TIMER_MAX_DELTA;
+    w.timers_pending = false;
+    base.next_expiry.store(u64::MAX, Ordering::Release);
+    while !head.is_null() {
+        // SAFETY: gathered above under this lock ⇒ live; `next` is read
+        // before `enqueue_timer` rewrites the links. The timer stays put
+        // while linked (mod_timer contract), as it did in its old bucket.
+        let next = unsafe {
+            let t = &*head;
+            let next = *t.next.get();
+            *t.next.get() = ptr::null_mut();
+            *t.prev.get() = ptr::null_mut();
+            enqueue_timer(base, w, t);
+            next
         };
+        head = next;
+    }
+}
+
+/// `forward_timer_base`: a base whose softirq has not run lately has a
+/// lagging clock; bring it up to now so a new timer is indexed against the
+/// present, not filed at a coarse level. Linux never advances the clock
+/// past a pending bucket, which keeps an overdue bucket collectable but
+/// leaves the clock lagging by the overdue amount — and a timer armed then
+/// is indexed by `expires - lagging_clk`, so a 20 ms timeout can land in a
+/// level-4 bucket and fire seconds late (the NVMe mq timeout smoke: a
+/// 20 ms timer arriving after the test's 2 s wait). Past [`REFILE_LAG`]
+/// the pending timers are therefore re-filed against the present first;
+/// their overdue buckets stay collectable because re-filing makes them due
+/// at `now` instead.
+fn forward_timer_base(base: &TimerBase, w: &mut WheelInner) {
+    let now = jiffies();
+    if now <= w.clk {
+        return;
+    }
+    if w.next_expiry > now {
+        w.clk = now;
+        if !w.timers_pending {
+            w.next_expiry = w.clk + NEXT_TIMER_MAX_DELTA;
+        }
+    } else if w.timers_pending && now - w.clk > REFILE_LAG {
+        refile_timers(base, w, now);
+    } else {
+        w.clk = w.next_expiry;
         if !w.timers_pending {
             w.next_expiry = w.clk + NEXT_TIMER_MAX_DELTA;
         }
@@ -768,7 +840,7 @@ unsafe fn mod_timer_on(t: &TimerList, expires: u64, reduce: bool, target: Option
         };
         // SAFETY: unlinked and owned under `guard`.
         unsafe { *t.expires.get() = expires };
-        forward_timer_base(&mut guard);
+        forward_timer_base(base, &mut guard);
         // SAFETY: caller contract keeps `t` in place.
         let first = unsafe { enqueue_timer(base, &mut guard, t) };
         drop(guard);
@@ -909,7 +981,10 @@ fn run_base(base: &'static TimerBase) -> u64 {
         return 0;
     }
     g.expiry_active = true;
-    while now >= g.clk && now >= g.next_expiry {
+    // Re-read the clock each round, as Linux's `__run_timers` does: timers
+    // that come due while a long batch of callbacks runs expire in this
+    // pass, not whenever the softirq next happens to be raised.
+    while jiffies() >= g.clk && jiffies() >= g.next_expiry {
         // Jump an idle stretch straight to the next pending bucket.
         if g.next_expiry > g.clk {
             g.clk = g.next_expiry;
@@ -987,6 +1062,24 @@ pub fn __expire_global_for_test(cpu: usize) -> u64 {
 #[doc(hidden)]
 pub fn __global_next_for_test(cpu: usize) -> u64 {
     global_next(cpu)
+}
+
+/// Test-only: backdate `cpu`'s GLOBAL base clock and next expiry by `lag`
+/// jiffies, as if its softirq had not run for that long and a bucket came
+/// overdue meanwhile. The pending timers keep their expiries, so a timer
+/// armed to expire `lag` ago reads exactly as it would after the stall.
+#[doc(hidden)]
+pub fn __backdate_global_for_test(cpu: usize, lag: u64) {
+    let Some(b) = cpu_bases(cpu) else {
+        return;
+    };
+    let base = &b.bases[BASE_GLOBAL];
+    narf_lib::sync::without_interrupts(|| {
+        let mut g = base.inner.lock();
+        g.clk = g.clk.saturating_sub(lag);
+        g.next_expiry = g.next_expiry.saturating_sub(lag);
+        base.next_expiry.store(g.next_expiry, Ordering::Release);
+    });
 }
 
 /// `run_local_timers` from the tick: raise the softirq when a base is due,
@@ -1083,7 +1176,7 @@ pub fn timers_dead_cpu(dead: usize) -> usize {
                 drop(og);
                 let nb = &new.bases[index];
                 let mut ng = nb.inner.lock();
-                forward_timer_base(&mut ng);
+                forward_timer_base(nb, &mut ng);
                 t.cpu.store(nb.cpu, Ordering::Release);
                 // SAFETY: still owned by its arming code.
                 unsafe { enqueue_timer(nb, &mut ng, t) };

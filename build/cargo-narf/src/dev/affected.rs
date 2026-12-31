@@ -507,6 +507,12 @@ pub struct Plan {
     pub changed_crates: BTreeSet<String>,
     pub clippy_crates: BTreeSet<String>,
     pub host_clippy_crates: BTreeSet<String>,
+    /// Host-test packages a diff can affect: suite packages in the
+    /// reverse-dependency closure of the change, plus `cargo-narf`
+    /// on any non-doc change (its guards scan the whole tree).
+    /// Empty with `run_host_tests` set means the whole suite.
+    pub host_test_packages: BTreeSet<String>,
+    pub run_host_tests: bool,
     pub run_uefi: bool,
     pub run_large_memory: bool,
     pub run_xapic: bool,
@@ -529,7 +535,7 @@ impl Plan {
     /// always-on ones.
     pub fn jobs(&self) -> Vec<String> {
         let mut jobs = vec!["fmt".to_string()];
-        if !self.docs_only && !self.module_only && !self.packaging_only {
+        if self.run_host_tests {
             jobs.push("host-tests".to_string());
         }
         let mut push = |cond: bool, name: &str| {
@@ -1737,6 +1743,28 @@ pub fn plan_with_modules(
         .collect();
     p.clippy_crates = lint.difference(&p.host_clippy_crates).cloned().collect();
     p.run_clippy = !p.clippy_crates.is_empty();
+    // Host-test package selection: a suite package runs when it is in
+    // the change's reverse-dependency closure (it depends, directly
+    // or not, on changed code). `cargo-narf` also runs on any non-doc
+    // change: its source guards (dma-addr, lock-heads, census) scan
+    // crates far outside its own dependency graph. The isolated
+    // login-core workspace is not in the crate graph, so its path
+    // selects it directly.
+    p.host_test_packages = crate::dev::HOST_TEST_PACKAGES
+        .iter()
+        .filter(|package| closure.contains(**package))
+        .map(|package| package.to_string())
+        .collect();
+    if changed_files.iter().any(|f| !is_ignorable_path(f)) {
+        p.host_test_packages.insert("cargo-narf".to_string());
+    }
+    if changed_files
+        .iter()
+        .any(|f| f.starts_with("userspace/login-core/"))
+    {
+        p.host_test_packages.insert("narf-login-core".to_string());
+    }
+    p.run_host_tests = !p.host_test_packages.is_empty();
     // Any kernel crate can contain architecture-specific code. Lint both
     // targets; package selection, rather than path guesses, reduces lint work.
     p.clippy_arches = vec!["x86_64".into(), "aarch64".into()];
@@ -1843,6 +1871,8 @@ pub fn plan_with_modules(
     p.docs_only =
         !p.full && !changed_files.is_empty() && changed_files.iter().all(|f| is_ignorable_path(f));
     if p.docs_only {
+        p.run_host_tests = false;
+        p.host_test_packages.clear();
         p.reasons.push("docs-only change — no test jobs run".into());
     }
 
@@ -1939,6 +1969,8 @@ pub fn plan_with_modules(
         p.run_musl_demo = false;
         p.run_net_smoke = false;
         p.run_feature_matrix = false;
+        p.run_host_tests = false;
+        p.host_test_packages.clear();
         p.run_kernel_test = fixture_changed;
         p.subsystems = if fixture_changed {
             subsystems
@@ -1989,11 +2021,15 @@ pub fn plan_with_modules(
         p.run_musl_demo = false;
         p.run_net_smoke = false;
         p.run_feature_matrix = false;
+        p.run_host_tests = false;
+        p.host_test_packages.clear();
         p.subsystems.clear();
         return p;
     }
 
     if p.full {
+        p.run_host_tests = true;
+        p.host_test_packages.clear();
         p.crates = crates.iter().map(|c| c.name.clone()).collect();
         p.run_boot_smoke = true;
         p.run_kernel_test = true;
@@ -3245,6 +3281,7 @@ fn plan_value(p: &Plan) -> serde_json::Value {
         "reasons": p.reasons, "jobs": p.jobs(),
         "crates": p.crates, "changed_crates": p.changed_crates,
         "clippy_crates": p.clippy_crates, "host_clippy_crates": p.host_clippy_crates,
+        "host_test_packages": p.host_test_packages, "run_host_tests": p.run_host_tests,
         "subsystems": p.subsystems, "clippy_arches": p.clippy_arches,
         "run_clippy": p.run_clippy, "run_boot_smoke": p.run_boot_smoke,
         "run_kernel_test": p.run_kernel_test, "run_musl_demo": p.run_musl_demo,
@@ -3279,6 +3316,13 @@ fn plan_to_github(p: &Plan) -> String {
         .join(",")
         .into();
     fields["jobs"] = p.jobs().join(" ").into();
+    fields["host_test_packages"] = p
+        .host_test_packages
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(",")
+        .into();
     fields
         .as_object()
         .unwrap()
@@ -3705,6 +3749,41 @@ mod tests {
         assert!(!docs.full, "doc-only change is not full");
         assert!(!docs.run_boot_smoke && !docs.run_musl_demo && !docs.run_net_smoke);
         assert!(!docs.run_clippy, "doc-only change skips clippy");
+    }
+
+    #[test]
+    fn host_test_packages_follow_the_closure_plus_cargo_narf_guards() {
+        let cr = fixture();
+        let plan_for = |files: &[&str]| {
+            plan(
+                &files.iter().map(|f| f.to_string()).collect::<Vec<_>>(),
+                &cr,
+                &tags(),
+                &BTreeMap::new(),
+                &LeafDriverMap::default(),
+                "pull_request",
+                false,
+            )
+        };
+        // narf-lib is a hub crate: the plan is full, and an empty
+        // selection with run_host_tests set means the whole suite.
+        let lib = plan_for(&["lib/src/lib.rs"]);
+        assert!(lib.full && lib.run_host_tests);
+        assert!(lib.host_test_packages.is_empty());
+        // A crate no host suite depends on still runs cargo-narf: its
+        // source guards scan the whole tree.
+        let net = plan_for(&["drivers/net/src/lib.rs"]);
+        assert_eq!(net.host_test_packages, strings(&["cargo-narf"]));
+        // The isolated login-core workspace is outside the crate
+        // graph, so its path selects it directly, plus cargo-narf.
+        let login = plan_for(&["userspace/login-core/src/lib.rs"]);
+        assert_eq!(
+            login.host_test_packages,
+            strings(&["cargo-narf", "narf-login-core"])
+        );
+        // Docs select nothing.
+        let docs = plan_for(&["README.md"]);
+        assert!(!docs.run_host_tests && docs.host_test_packages.is_empty());
     }
 
     #[test]

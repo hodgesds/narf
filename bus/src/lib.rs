@@ -74,6 +74,7 @@ pub mod dma;
 pub mod driver_match;
 pub mod dt_match;
 pub mod ecam;
+pub mod gs201_pcie;
 pub mod hotplug;
 pub mod iommu_group;
 pub mod mlx4_reset;

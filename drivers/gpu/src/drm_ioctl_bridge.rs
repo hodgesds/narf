@@ -3330,12 +3330,13 @@ fn handle_getcrtc(
 /// DRM_IOCTL_SET_CLIENT_CAP — `struct drm_set_client_cap { __u64
 /// capability; __u64 value; }` (16 bytes).
 ///
-/// We mirror Linux `drm_setclientcap` for a driver WITHOUT `DRIVER_ATOMIC`:
-/// the pure client opt-in flags that need no driver support are accepted
-/// (STEREO_3D, UNIVERSAL_PLANES, ASPECT_RATIO), with `value > 1` rejected
-/// as EINVAL exactly as Linux does. ATOMIC and WRITEBACK_CONNECTORS require
-/// atomic modeset, which narf-drm lacks, so they're rejected — weston then
-/// drives modeset through the legacy SETCRTC path. UNIVERSAL_PLANES is the
+/// We mirror Linux `drm_setclientcap`: the pure client opt-in flags
+/// that need no driver support are accepted (STEREO_3D,
+/// UNIVERSAL_PLANES, ASPECT_RATIO), with `value > 1` rejected as
+/// EINVAL exactly as Linux does. ATOMIC requires a `DRIVER_ATOMIC`
+/// card (`atomic_card`: virtio-gpu, simpledrm, native atomic
+/// backends) and is EOPNOTSUPP without one — weston then drives
+/// modeset through the legacy SETCRTC path. UNIVERSAL_PLANES is the
 /// one weston hard-requires (it enumerates the primary plane through it).
 ///
 /// Linux ref: `drivers/gpu/drm/drm_ioctl.c::drm_setclientcap`.
@@ -5626,13 +5627,19 @@ fn object_property_values(
                 (-1i64) as u64,
             ],
         );
-        #[cfg(any(feature = "amdgpu", feature = "intel"))]
         let (mut props, mut values) = (props, values);
         // skl_universal_plane_create: display 12+ planes carry
-        // FB_DAMAGE_CLIPS. It reads back 0: the blob is per commit, and
-        // this driver keeps no committed plane state holding it.
+        // FB_DAMAGE_CLIPS, as does simpledrm's primary
+        // (drm_plane_enable_fb_damage_clips in simpledrm_device_create,
+        // #5683): a software compositor then names the changed region
+        // instead of the kernel copying the whole 1080x2400 frame.
+        // It reads back 0: the blob is per commit, and no committed
+        // plane state holds it.
         #[cfg(feature = "intel")]
-        if fixed_intel_view {
+        let damage_clips = fixed_intel_view || card.driver_name == crate::sysfb::DRIVER_NAME;
+        #[cfg(not(feature = "intel"))]
+        let damage_clips = card.driver_name == crate::sysfb::DRIVER_NAME;
+        if damage_clips {
             props.push(PLANE_FB_DAMAGE_CLIPS_PROP_ID);
             values.push(0);
         }
@@ -5951,10 +5958,14 @@ pub(crate) fn wait_atomic_in_fences(arg: u64, context: &dyn IoctlContext) -> Res
     Ok(())
 }
 
-/// DRIVER_ATOMIC: VirtGPU, or a native display backend that published
-/// itself as atomic (Navi48). Navi22's native card still takes legacy KMS.
+/// DRIVER_ATOMIC: VirtGPU, simpledrm (Linux's simpledrm is
+/// `DRIVER_ATOMIC | DRIVER_GEM | DRIVER_MODESET`, #5683), or a native
+/// display backend that published itself as atomic (Navi48).
+/// Navi22's native card still takes legacy KMS.
 fn atomic_card(card: &crate::drm::card::Card) -> bool {
-    card.driver_name == "virtio_gpu" || card.native_atomic
+    card.driver_name == "virtio_gpu"
+        || card.driver_name == crate::sysfb::DRIVER_NAME
+        || card.native_atomic
 }
 
 /// DRM_IOCTL_MODE_ATOMIC — decode objs/props/values arrays, build
@@ -6596,6 +6607,7 @@ fn atomic_commit(
                     src_h: src.3,
                     in_fence_fd: None,
                     props: None,
+                    damage: crate::drm::fb_cmd::Damage::Full,
                 };
                 for (&prop, &value) in object_props.iter().zip(object_values) {
                     match prop {
@@ -6619,6 +6631,26 @@ fn atomic_commit(
                                 return Err(invalid_at(line!()));
                             }
                             plane.in_fence_fd = (fd >= 0).then_some(fd as i32);
+                        }
+                        // FB_DAMAGE_CLIPS, on the planes that carry it
+                        // (simpledrm's primary here; Intel's takes its
+                        // own path). drm_atomic_set_property: the blob
+                        // id is looked up as u32 (-EINVAL when absent),
+                        // then the length must be a whole number of
+                        // drm_mode_rect. 0 clears it: a full update.
+                        PLANE_FB_DAMAGE_CLIPS_PROP_ID
+                            if card.driver_name == crate::sysfb::DRIVER_NAME =>
+                        {
+                            let blob = value as u32;
+                            plane.damage = if blob == 0 {
+                                crate::drm::fb_cmd::Damage::Full
+                            } else {
+                                crate::drm::fb_cmd::Damage::from_shared(
+                                    card.shared_property_blob(blob)
+                                        .ok_or_else(|| invalid_at(line!()))?,
+                                )
+                                .map_err(|()| invalid_at(line!()))?
+                            };
                         }
                         _ => return Err(invalid_at(line!())),
                     }
@@ -7423,6 +7455,33 @@ fn atomic_commit(
                     let placement = amdgpu
                         .then(|| synthesized_primary_placement(&card, &state, crtc_id, fb_id))
                         .flatten();
+                    // simpledrm's damage (#5683): a full-screen,
+                    // unscaled primary copies only the merged
+                    // FB_DAMAGE_CLIPS rectangle (an empty one copies
+                    // nothing); anything else presents whole, as a
+                    // positioned/scaled plane's stale destination
+                    // is not described by framebuffer damage.
+                    let damage_rect = (card.driver_name == crate::sysfb::DRIVER_NAME
+                        && fb.bo.is_none()
+                        && matches!(fb.format as u32, DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888))
+                    .then(|| {
+                        let plane = state
+                            .planes
+                            .iter()
+                            .find(|p| p.crtc_id == Some(crtc_id) && p.fb_id == Some(fb_id))?;
+                        let mode = card.crtc(crtc_id).ok()?.mode?;
+                        let full = (plane.src_x, plane.src_y, plane.src_w, plane.src_h)
+                            == (0, 0, fb.width, fb.height)
+                            && (plane.crtc_x, plane.crtc_y, plane.crtc_w, plane.crtc_h)
+                                == (0, 0, mode.width, mode.height);
+                        if !full || matches!(plane.damage, crate::drm::fb_cmd::Damage::Full) {
+                            return None;
+                        }
+                        let src =
+                            crate::drm::fb_cmd::Rect::new(0, 0, fb.width as i32, fb.height as i32);
+                        Some(plane.damage.merged(&src, &src).unwrap_or_default())
+                    })
+                    .flatten();
                     Some((
                         crtc_id,
                         card.virtgpu_import(gem_handle).cloned(),
@@ -7439,6 +7498,7 @@ fn atomic_commit(
                             .find(|(id, _)| *id == crtc_id)
                             .map(|(_, t)| *t),
                         placement,
+                        damage_rect,
                     ))
                 })
                 .collect();
@@ -7532,6 +7592,7 @@ fn atomic_commit(
         intel,
         flip_ticket,
         placement,
+        damage_rect,
     ) in presentation.into_iter().flatten()
     {
         dispatched_crtcs.push(crtc_id);
@@ -7542,16 +7603,24 @@ fn atomic_commit(
         } else if let Some(frame) = intel {
             present_intel_frame(card_index, &frame)?;
         } else if let Some(src_phys) = src_phys {
-            present_frame_as(
-                card_index,
-                crtc_id,
-                crate::drm::card::PlaneFrame {
-                    placement,
-                    ..crate::drm::card::PlaneFrame::linear(src_phys, pitch, width, height, format)
-                },
-                flip_ticket,
-                async_flip,
-            );
+            if let Some(rect) = damage_rect {
+                // The merged damage only; the flip event was queued
+                // with the commit's vblank like a whole-frame copy.
+                blit_dumb_rect(card_index, src_phys, pitch, width, height, rect);
+            } else {
+                present_frame_as(
+                    card_index,
+                    crtc_id,
+                    crate::drm::card::PlaneFrame {
+                        placement,
+                        ..crate::drm::card::PlaneFrame::linear(
+                            src_phys, pitch, width, height, format,
+                        )
+                    },
+                    flip_ticket,
+                    async_flip,
+                );
+            }
         } else {
             note_missing_backing("ATOMIC", fb_id);
             #[cfg(feature = "amdgpu")]
@@ -7768,6 +7837,7 @@ fn cursor_universal_native(
             src_h: h,
             in_fence_fd: None,
             props: Some(cursor.props),
+            damage: Default::default(),
         };
         match commit_cursor_plane(card_index, &mut card, plane, false) {
             Ok(requests) => {
@@ -8978,25 +9048,31 @@ fn handle_dirty_fb(
         return Ok(0);
     }
     let rows = frame.as_ref().map_or(0..0, |f| cmd.rows(&clips, f.height));
+    let rect = frame
+        .as_ref()
+        .and_then(|f| cmd.rect(&clips, f.width, f.height));
     // A request whose clips cover no row changes nothing on screen.
     if let Some(f) = frame.filter(|_| !rows.is_empty()) {
         for crtc in crtcs {
-            present_dirty(card_index, crtc, f.clone(), rows.clone());
+            present_dirty(card_index, crtc, f.clone(), rows.clone(), rect);
         }
     }
     Ok(0)
 }
 
-/// Present dumb framebuffer `f` on `crtc_id` after DIRTYFB damaged `rows`:
-/// a native amdgpu display copies just those rows (and what its back
-/// buffer missed), simpledrm copies just those rows; anything else
-/// presents the whole frame.
+/// Present dumb framebuffer `f` on `crtc_id` after DIRTYFB damaged
+/// `rows`/`rect`: a native amdgpu display copies just those rows (and
+/// what its back buffer missed), simpledrm copies just the damaged
+/// rectangle; anything else presents the whole frame.
 fn present_dirty(
     card_index: u32,
     crtc_id: u32,
     f: crate::drm::card::PlaneFrame,
     rows: core::ops::Range<u32>,
+    rect: Option<crate::drm::fb_cmd::Rect>,
 ) {
+    #[cfg(not(feature = "amdgpu"))]
+    let _ = &rows;
     #[cfg(feature = "amdgpu")]
     if crate::drm_registry::driver_name(card_index) == Some("amdgpu")
         && f.bo.is_none()
@@ -9012,16 +9088,19 @@ fn present_dirty(
             }
         }
     }
-    // simpledrm copies only the damaged rows of a linear 32-bit frame
-    // (drm_atomic_helper_dirtyfb → the plane's FB_DAMAGE_CLIPS).
+    // simpledrm copies only the damaged rectangle of a linear 32-bit
+    // frame (drm_atomic_helper_dirtyfb → the plane's FB_DAMAGE_CLIPS
+    // → drm_fb_blit over the merged damage).
     if crate::drm_registry::driver_name(card_index) == Some(crate::sysfb::DRIVER_NAME)
         && f.bo.is_none()
         && f.offsets == [0; 2]
         && f.placement.is_none()
         && matches!(f.format, DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888)
     {
-        blit_dumb_rows(card_index, f.phys, f.pitch, f.width, f.height, rows);
-        return;
+        if let Some(rect) = rect {
+            blit_dumb_rect(card_index, f.phys, f.pitch, f.width, f.height, rect);
+            return;
+        }
     }
     present_frame(card_index, crtc_id, f, None);
 }
@@ -9950,20 +10029,43 @@ fn blit_dumb_rows(
     src_h: u32,
     rows: core::ops::Range<u32>,
 ) {
+    blit_dumb_rect(
+        card_index,
+        src_phys,
+        src_pitch,
+        src_w,
+        src_h,
+        crate::drm::fb_cmd::Rect::new(0, rows.start as i32, src_w as i32, rows.end as i32),
+    );
+}
+
+/// [`blit_to_scanout`] for the damaged rectangle `rect` only:
+/// simpledrm's atomic/DIRTYFB update (`drm_fb_blit` over the merged
+/// FB_DAMAGE_CLIPS). Pixels outside the rectangle are left as they
+/// are; an empty rectangle copies nothing but still hands the
+/// framebuffer to the client and flushes.
+fn blit_dumb_rect(
+    card_index: u32,
+    src_phys: u64,
+    src_pitch: u32,
+    src_w: u32,
+    src_h: u32,
+    rect: crate::drm::fb_cmd::Rect,
+) {
     #[cfg(feature = "kernel-test")]
     if let Some(mode) = crate::drm_registry::mode_state(card_index) {
         let card = mode.lock();
         let source = card.dumb_backings.iter().find(|b| b.phys == src_phys);
         COPIED_DUMB_REFS.store(source.map_or(0, |b| b.refcount), Ordering::Relaxed);
     }
-    blit_row_range_to_scanout(
+    blit_rect_to_scanout(
         card_index,
         src_w,
         src_h,
         src_pitch,
-        rows,
-        |row, dst, len| {
-            let src_row = src_phys + u64::from(row) * u64::from(src_pitch);
+        rect,
+        |row, x, dst, len| {
+            let src_row = src_phys + u64::from(row) * u64::from(src_pitch) + u64::from(x) * 4;
             // SAFETY: src is an identity-mapped dumb buffer validated by its
             // allocator; `len` is within its row (blit_rows_to_scanout's
             // contract: at most `src_w` pixels).
@@ -9989,18 +10091,37 @@ fn blit_rows_to_scanout(
     src_pitch: u32,
     copy_row: impl FnMut(u32, *mut u8, usize),
 ) {
-    blit_row_range_to_scanout(card_index, src_w, src_h, src_pitch, 0..src_h, copy_row);
+    let mut copy_row = copy_row;
+    blit_rect_to_scanout(
+        card_index,
+        src_w,
+        src_h,
+        src_pitch,
+        crate::drm::fb_cmd::Rect::new(0, 0, src_w as i32, src_h as i32),
+        |row, _x, dst, len| copy_row(row, dst, len),
+    );
 }
 
-/// Copy source rows `rows` (clamped to the copied height) into the live
-/// scanout; rows outside the range are not written.
-fn blit_row_range_to_scanout(
+/// Copy the damaged rectangle `rect` of a `src_w` x `src_h` source
+/// (clamped to the source and the scanout) into the live scanout;
+/// pixels outside it are not written. This is the flush model for a
+/// firmware scanout (#5683): the copy lands in the bootloader's
+/// linear framebuffer through its write-combining mapping, then
+/// `flush_scanout` runs the scanout owner's hook (virtio-gpu's
+/// TRANSFER+FLUSH, a native driver's frontbuffer tracking). A plain
+/// DT simple-framebuffer has no flush hook and needs none the
+/// kernel knows of: the bootloader left the display controller
+/// scanning the buffer out. No display-controller trigger register
+/// is written — community claims about one on GS201/DECON are
+/// unverified, and inventing it here would be a silicon guess;
+/// DECON KMS (#5684) owns that when it replaces simpledrm.
+fn blit_rect_to_scanout(
     card_index: u32,
     src_w: u32,
     src_h: u32,
     src_pitch: u32,
-    rows: core::ops::Range<u32>,
-    mut copy_row: impl FnMut(u32, *mut u8, usize),
+    rect: crate::drm::fb_cmd::Rect,
+    mut copy_row: impl FnMut(u32, u32, *mut u8, usize),
 ) {
     let target =
         crate::drm_registry::mode_state(card_index).and_then(|card| card.lock().firmware_scanout);
@@ -10044,9 +10165,18 @@ fn blit_row_range_to_scanout(
     narf_console::fb_take_for_user();
     let dst_w = info.width.min(src_w);
     let dst_h = info.height.min(src_h);
-    let row_bytes = (dst_w as usize) * 4;
-    for row in rows.start.min(dst_h) as usize..rows.end.min(dst_h) as usize {
-        let offset = (row * info.stride_bytes as usize) as u64;
+    let x1 = rect.x1.clamp(0, dst_w as i32) as u32;
+    let x2 = rect.x2.clamp(0, dst_w as i32) as u32;
+    let y1 = rect.y1.clamp(0, dst_h as i32) as u32;
+    let y2 = rect.y2.clamp(0, dst_h as i32) as u32;
+    if x2 <= x1 || y2 <= y1 {
+        drop(view);
+        crate::drm_fb_hook::flush_scanout();
+        return;
+    }
+    let row_bytes = ((x2 - x1) as usize) * 4;
+    for row in y1 as usize..y2 as usize {
+        let offset = (row * info.stride_bytes as usize + x1 as usize * 4) as u64;
         // A device-memory scanout is reached through its kernel mapping; a
         // RAM-backed one through the physical map.
         let dst = if info.virt != 0 {
@@ -10055,8 +10185,8 @@ fn blit_row_range_to_scanout(
             narf_memory::PhysAddr::new(info.phys + offset).kernel_mut_ptr::<u8>()
         };
         // dst is the scanout's mapping or physical-map address with
-        // `row_bytes` available (row < dst_h, dst_w <= the scanout width).
-        copy_row(row as u32, dst, row_bytes);
+        // `row_bytes` available (row < dst_h, x2 <= the scanout width).
+        copy_row(row as u32, x1, dst, row_bytes);
     }
     drop(view);
     // Tell the FB cursor renderer the frame was fully repainted so it drops

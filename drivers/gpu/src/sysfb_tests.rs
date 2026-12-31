@@ -122,6 +122,55 @@ fn smoke_simpledrm_fixed_mode() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/simpledrm", smoke_simpledrm_fixed_mode);
 
+/// The Pixel 7 panel shape (#5683): 1080x2400 portrait, padded
+/// stride. The card DECON KMS later replaces carries exactly one
+/// CRTC/encoder/connector and the fixed mode as its only mode, so a
+/// compositor's output configuration survives the swap; the mode
+/// clock is the DRM_MODE_INIT(60) product, not a panel timing.
+fn smoke_simpledrm_panther_1080x2400_mode() -> TestResult {
+    // Stride padded to a 64-byte boundary past the 4320-byte row.
+    let panel = fb(0x9000_0000, 1080, 2400, 4352, 32);
+    if decide(Some(&panel), false, 0) != Decision::Publish || !usable(&panel) {
+        return TestResult::Fail("1080x2400 panel not publishable");
+    }
+    let card = fixed_mode_card(panel);
+    let t = fixed_timing(&panel);
+    if (t.clock, t.hdisplay, t.htotal, t.vdisplay, t.vtotal, t.vrefresh)
+        != (155_520, 1080, 1080, 2400, 2400, 60)
+        || card.crtcs.len() != 1
+        || card.encoders.len() != 1
+        || card.connectors.len() != 1
+        || (card.crtcs[0].id, card.encoders[0].id, card.connectors[0].id)
+            != (CRTC_ID, ENCODER_ID, CONNECTOR_ID)
+        || card.connectors[0].modes.len() != 1
+        || !card.accepts_mode(&t)
+        // The transposed mode and a 120 Hz guess are not the panel's:
+        // simpledrm publishes the bootloader geometry at 60 Hz only.
+        || card.accepts_mode(&fixed_timing(&fb(0x9000_0000, 2400, 1080, 9600, 32)))
+        || card.firmware_scanout.map(|f| (f.width, f.height, f.pitch))
+            != Some((1080, 2400, 4352))
+    {
+        return TestResult::Fail("1080x2400 fixed mode/card shape");
+    }
+    // A stride that is not a whole pixel count, or dimensions past
+    // the mode fields, never publish.
+    for bad in [
+        fb(0x9000_0000, 1080, 2400, 4350, 32),
+        fb(0x9000_0000, 1080, 2400, 4096, 32),
+        fb(0x9000_0000, 70_000, 2400, 280_000, 32),
+        fb(0x9000_0000, 1080, 70_000, 4352, 32),
+    ] {
+        if decide(Some(&bad), false, 0) != Decision::Unusable {
+            return TestResult::Fail("malformed panel geometry published");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/simpledrm",
+    smoke_simpledrm_panther_1080x2400_mode
+);
+
 /// `resource` listings: only a memory resource holding the whole range is
 /// the framebuffer's parent.
 fn smoke_simpledrm_parent_resource_match() -> TestResult {
@@ -226,7 +275,8 @@ mod live {
         DrmModePageFlipUapi, DrmVersionUapi, DRM_IOCTL_BASE, DRM_IOCTL_MODE_CREATE_DUMB,
         DRM_IOCTL_MODE_GETCRTC, DRM_IOCTL_MODE_GETENCODER, DRM_IOCTL_MODE_GETPLANE,
         DRM_IOCTL_MODE_GETPLANERESOURCES, DRM_IOCTL_MODE_GETRESOURCES, DRM_IOCTL_MODE_MAP_DUMB,
-        DRM_IOCTL_MODE_PAGE_FLIP, DRM_IOCTL_MODE_SETCRTC, DRM_IOCTL_VERSION,
+        DRM_IOCTL_MODE_PAGE_FLIP, DRM_IOCTL_MODE_SETCRTC, DRM_IOCTL_SET_CLIENT_CAP,
+        DRM_IOCTL_VERSION,
     };
     use narf_filesystem::{DirOps, FileOps, FsError};
 
@@ -443,6 +493,28 @@ mod live {
                 || formats[0] != XR24
             {
                 return TestResult::Fail("the primary plane does not take exactly XRGB8888");
+            }
+            // DRIVER_ATOMIC (#5683): DRM_CLIENT_CAP_ATOMIC is taken,
+            // and the primary plane carries FB_DAMAGE_CLIPS (0x74)
+            // for a software compositor's damage.
+            let mut cap = [0u8; 16];
+            cap[0..8].copy_from_slice(&3u64.to_le_bytes());
+            cap[8..16].copy_from_slice(&1u64.to_le_bytes());
+            if ioctl(&file, DRM_IOCTL_SET_CLIENT_CAP, &mut cap) != Ok(0) {
+                return TestResult::Fail("simpledrm refused DRM_CLIENT_CAP_ATOMIC");
+            }
+            let mut prop_ids = [0u32; 16];
+            let mut prop_values = [0u64; 16];
+            let mut obj = [0u8; 28];
+            obj[0..8].copy_from_slice(&(prop_ids.as_mut_ptr() as u64).to_le_bytes());
+            obj[8..16].copy_from_slice(&(prop_values.as_mut_ptr() as u64).to_le_bytes());
+            obj[16..20].copy_from_slice(&16u32.to_le_bytes());
+            obj[20..24].copy_from_slice(&planes[0].to_le_bytes());
+            obj[24..28].copy_from_slice(&0xeeee_eeeeu32.to_le_bytes());
+            if ioctl(&file, iowr(DRM_IOCTL_BASE, 0xB9, 28), &mut obj) != Ok(0)
+                || !prop_ids[..word(&obj, 16) as usize].contains(&0x74)
+            {
+                return TestResult::Fail("simpledrm primary has no FB_DAMAGE_CLIPS");
             }
             TestResult::Pass
         })

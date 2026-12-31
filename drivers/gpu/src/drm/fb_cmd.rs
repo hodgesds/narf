@@ -167,6 +167,47 @@ impl DirtyCmd {
         }
         span.unwrap_or(0..0)
     }
+    /// The bounding box of the damaged clips, clamped to a
+    /// `width` x `height` framebuffer: what a CPU-copy presenter
+    /// (simpledrm's `drm_fb_blit` over the damage) must copy.
+    /// No clips damage the whole frame; clips covering nothing
+    /// damage nothing (`None`). Copy annotations count only
+    /// their destinations, as in [`DirtyCmd::rows`].
+    pub fn rect(&self, clips: &[u8], width: u32, height: u32) -> Option<Rect> {
+        if self.num_clips == 0 {
+            return Some(Rect::new(0, 0, width as i32, height as i32));
+        }
+        let step = if self.flags & DIRTY_ANNOTATE_COPY != 0 {
+            2
+        } else {
+            1
+        };
+        let h = |c: &[u8], at: usize| u32::from(u16::from_le_bytes([c[at], c[at + 1]]));
+        let mut span: Option<Rect> = None;
+        for clip in clips
+            .chunks_exact(CLIP_RECT_BYTES)
+            .take(self.num_clips as usize)
+            .step_by(step)
+        {
+            let (x1, y1, x2, y2) = (h(clip, 0), h(clip, 2), h(clip, 4), h(clip, 6));
+            let (x1, y1) = (x1.min(width), y1.min(height));
+            let (x2, y2) = (x2.min(width), y2.min(height));
+            if x2 <= x1 || y2 <= y1 {
+                continue;
+            }
+            let clip = Rect::new(x1 as i32, y1 as i32, x2 as i32, y2 as i32);
+            span = Some(match span {
+                Some(s) => Rect::new(
+                    s.x1.min(clip.x1),
+                    s.y1.min(clip.y1),
+                    s.x2.max(clip.x2),
+                    s.y2.max(clip.y2),
+                ),
+                None => clip,
+            });
+        }
+        span
+    }
 }
 
 /// `struct drm_mode_rect` / `struct drm_rect`: integer corners, `x2`/`y2`

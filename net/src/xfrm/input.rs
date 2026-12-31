@@ -111,6 +111,21 @@ pub(crate) fn with_sec_path<R>(mut sp: Box<SecPath>, receive: impl FnOnce() -> R
     receive()
 }
 
+/// [`current`], copied straight into its heap box: a `SecPath` is six
+/// `SpEntry`s, and holding it by value in `rcv` put most of a KiB under
+/// the whole reinjected receive chain on the frame gate's worst
+/// direct-call path (x86_64, ci 52894117421).
+fn current_boxed() -> Box<SecPath> {
+    let mut sp = Box::new(SecPath::default());
+    let cpu = current_cpu().min(MAX_CPUS - 1);
+    let p = CURRENT[cpu].load(Ordering::Relaxed);
+    if !p.is_null() {
+        // SAFETY: as in `current`.
+        *sp = unsafe { *p };
+    }
+    sp
+}
+
 /// The security path of the packet being received on this CPU.
 pub fn current() -> SecPath {
     let cpu = current_cpu().min(MAX_CPUS - 1);
@@ -459,7 +474,7 @@ fn rcv(
     if let Some(e) = encap {
         mapping_check(n, &x, &e);
     }
-    let mut sp = current();
+    let mut sp = current_boxed();
     if sp.len >= XFRM_MAX_DEPTH {
         n.inc(Mib::InBufferError);
         return;
@@ -488,7 +503,7 @@ fn rcv(
 fn rcv_xfrmi(
     n: &NetXfrm,
     d: &super::dev::RxDev,
-    mut sp: SecPath,
+    mut sp: Box<SecPath>,
     inner: Vec<u8>,
     csum_unnecessary: bool,
 ) {

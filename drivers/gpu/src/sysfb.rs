@@ -7,13 +7,16 @@
 //!
 //! The card has one CRTC, one primary plane, one encoder (`NONE`) and one
 //! connector (`Unknown`), the boot geometry at 60 Hz as its only mode and the
-//! framebuffer's own format, XRGB8888, as its only plane format. A client's
-//! dumb buffer reaches the screen by a CPU copy into the boot framebuffer
-//! (SETCRTC, PAGE_FLIP, and DIRTYFB limited to the damaged rows), through the
-//! same scanout lease the console draws under (`drm_fb_hook`), so the console
-//! hands the framebuffer over to a DRM client and gets it back when the last
-//! open closes. There is no render minor: Mesa finds no hardware driver for
-//! `simpledrm`, so userspace uses a software rendering path over this card.
+//! framebuffer's own format, XRGB8888, as its only plane format — the shape
+//! a native driver (DECON KMS on panther, #5684) later replaces under the
+//! same userspace ABI. A client's dumb buffer reaches the screen by a CPU
+//! copy into the boot framebuffer (SETCRTC, PAGE_FLIP, DIRTYFB and atomic
+//! commits limited to the merged FB_DAMAGE_CLIPS rectangle, #5683), through
+//! the same scanout lease the console draws under (`drm_fb_hook`), so the
+//! console hands the framebuffer over to a DRM client and gets it back when
+//! the last open closes. There is no render minor: Mesa finds no hardware
+//! driver for `simpledrm`, so userspace uses a software rendering path over
+//! this card. The card is atomic (`DRIVER_ATOMIC`), as Linux's is.
 //!
 //! The card is published at `Stage::Late`, after every native display card,
 //! and only when no DRM card was registered: a native driver for the boot

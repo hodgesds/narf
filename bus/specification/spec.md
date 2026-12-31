@@ -1516,6 +1516,42 @@ consumer, PWM controller, serial publish) lives in
 `modules/src/kabi_dt.rs`; provider/controller identity is always
 the node's own phandle, never module-supplied.
 
+### 3.23 GS201 PCIe host model (`bus::gs201_pcie`)
+
+```rust
+pub fn gs201_pcie::parse_node(blob: &[u8], path: &str) -> Result<Host, Error>;
+pub fn gs201_pcie::parse_sysmmu(blob: &[u8], channel: u32)
+    -> Result<SysMmuUnit, Error>;
+pub fn gs201_pcie::assess_start<S: Seams>(host: &Host, unit: &SysMmuUnit,
+    seams: &S) -> Result<StartPlan, Error>;
+pub fn gs201_pcie::authorize_dma<S: Seams>(host: &Host, unit: &SysMmuUnit,
+    seams: &S, iommu_mode: IommuMode, pool: Option<&RestrictedPool>)
+    -> Result<DmaAuthorization, Error>;
+pub fn gs201_pcie::register_dt_driver();
+```
+
+The Pixel 7 (panther) `samsung,exynos-pcie-rc` channel 1
+(`0x14520000`, Gen2 x1 after the board overlay) host model
+(#5689): DT-generic parsing of the eight named `reg` windows,
+`ranges`, vendor `use-*` string booleans, `*-supply` regulators,
+PERST#/WLAN GPIOs, `interrupt-map` INTx routing and raw
+`clocks`/`power-domains`/`phys`/`resets` specifiers (all absent
+on panther, recorded as absent). The per-channel
+`samsung,pcie-sysmmu` unit is associated by `ch-num` /
+`pcie-vid-num`, not by phandle. Link start is seam-gated
+(supplies, clocks, power domains, PHY, GPIO, SysMMU domain,
+interrupt plan — in that order, first blocker named) and the
+link-training state machine enforces ordering, a caller-supplied
+poll budget, DT speed/width caps and the core one-retrain
+downgrade policy. DMA authorisation requires `use-sysmmu`, a
+channel-matched unit, a ready SysMMU seam, per-domain IOMMU
+translation and a non-overlapping restricted pool; there is no
+identity-DMA path. Register semantics are not established by
+evidence, so the model never dereferences MMIO: config access
+goes through a bounds-checked seam whose default refuses, and
+the DT probe records the host and returns `NotDriven`
+fail-closed. Every refusal carries a `FailureClass`.
+
 ## 4. Invariants & safety properties
 
 - The device registry is read-mostly and uses RCU for lookups.
