@@ -8966,6 +8966,12 @@ fn enqueue_finish(cpu: usize, mut slot: TaskSlot, reason: policy::TaskEnqueueRea
 }
 
 /// Push `slot` onto `cpu`'s ready queue. Panics if `init()` hasn't run.
+///
+/// Out of line: the slot it carries by value is over a kilobyte, and
+/// inlining this body into its callers (the steal path above all)
+/// charged that slot, plus each caller's own, to one frame on the
+/// frame gate's worst path.
+#[inline(never)]
 fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueReason) {
     // A [`wake_on`] destination: one relaxed load unless one is pending.
     let explicit_wake_cpu = slot.awake.wake_cpu.load(Ordering::Relaxed) != NO_WAKE_CPU;
@@ -14337,24 +14343,21 @@ fn try_steal_counted(
 }
 
 /// Scan `victim`'s ready queue for the best slot `strategy`
-/// permits `cpu` to steal, and lift it out. Returns the slot,
-/// how many of the queue's slots could be dispatched now
-/// (`None` when a lock was contended, so the queue was not
-/// examined), how many tasks the victim had runnable, and the
-/// cache pull the scan judged refusals by, which the caller
-/// still needs for the staged wakes and the hand-over.
+/// permits `cpu` to steal, lift it out and queue it on `cpu`.
+/// Returns whether one moved, how many of the queue's slots
+/// could be dispatched now (`None` when a lock was contended,
+/// so the queue was not examined), how many tasks the victim
+/// had runnable, and the cache pull the scan judged refusals
+/// by, which the caller still needs for the staged wakes and
+/// the hand-over. The slot is queued here rather than returned
+/// so it never sits in the caller's frame beside the pull.
 #[inline(never)]
 fn steal_from_ready(
     victim: usize,
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
     mode: StealMode,
-) -> (
-    Option<TaskSlot>,
-    Option<usize>,
-    usize,
-    Option<cache_aware::Pull>,
-) {
+) -> (bool, Option<usize>, usize, Option<cache_aware::Pull>) {
     let thief = crate::affinity::CpuId(cpu as u32);
     let victim_id = crate::affinity::CpuId(victim as u32);
     let mut ready_dispatchable = None;
@@ -14467,9 +14470,34 @@ fn steal_from_ready(
             None => None,
         }
     });
-    (stolen.flatten(), ready_dispatchable, ready_runnable, pull)
+    // ── BUG FIX (intermittent permanent SMP wedge) ──
+    // Re-home the stolen slot to the THIEF before it lands on the
+    // thief's queue. `awake.cpu` is the CPU a cross-core waker will
+    // resched-IPI (see `resched_remote` / `enqueue_on`'s comment),
+    // and it is otherwise only refreshed when the slot is POLLED. The
+    // steal moved the slot from `victim`'s queue to `cpu`'s queue but
+    // left `awake.cpu == victim` (stale). A waker that fires before the
+    // thief first polls the slot would then read the stale victim id,
+    // check `CPU_HALTED[victim]`, and IPI VICTIM — while the slot
+    // actually sits in `READY[thief]` and the thief is the CPU that
+    // needs waking. If the thief has halted, that wake is lost and the
+    // task strands with awake=true → the connection it serves stalls
+    // (the intermittent 200-conn livelock; worse under affinity
+    // restriction, which forces more cross-core placement/stealing).
+    // Route the steal through `enqueue_on` as well so re-homing, policy
+    // lifecycle notification, and the remote reschedule handshake remain
+    // one ordered operation.
+    let moved = match stolen.flatten() {
+        Some(slot) => {
+            enqueue_on(cpu, slot, policy::TaskEnqueueReason::Migrated);
+            true
+        }
+        None => false,
+    };
+    (moved, ready_dispatchable, ready_runnable, pull)
 }
 
+#[inline(never)]
 fn try_steal_counted_mode(
     victim: usize,
     cpu: usize,
@@ -14484,34 +14512,15 @@ fn try_steal_counted_mode(
     // holder or another thief. `None` (slot contended) => this victim yields
     // nothing, same as an empty/contended queue.
     //
-    // The ready-queue scan runs out of line: its frame (the scan
-    // state and the slot it lifts out) is finished before
-    // `enqueue_on` runs, so it must not sit under it on the frame
-    // gate's worst path.
-    let (stolen, ready_dispatchable, ready_runnable, pull) =
+    // The ready-queue scan runs out of line and queues what it
+    // lifts out itself: this frame holds only the pull, never a
+    // slot beside the staged scan's own.
+    let (moved, ready_dispatchable, ready_runnable, pull) =
         steal_from_ready(victim, cpu, strategy, mode);
     // `try_with_scheduler` -> None means the victim's policy slot was contended
     // (skip it); the inner closure -> None means no dispatchable slot to steal.
     // Both collapse to "this victim yielded nothing".
-    if let Some(slot) = stolen {
-        // ── BUG FIX (intermittent permanent SMP wedge) ──
-        // Re-home the stolen slot to the THIEF before it lands on the
-        // thief's queue. `awake.cpu` is the CPU a cross-core waker will
-        // resched-IPI (see `resched_remote` / `enqueue_on`'s comment),
-        // and it is otherwise only refreshed when the slot is POLLED. The
-        // steal moved the slot from `victim`'s queue to `cpu`'s queue but
-        // left `awake.cpu == victim` (stale). A waker that fires before the
-        // thief first polls the slot would then read the stale victim id,
-        // check `CPU_HALTED[victim]`, and IPI VICTIM — while the slot
-        // actually sits in `READY[thief]` and the thief is the CPU that
-        // needs waking. If the thief has halted, that wake is lost and the
-        // task strands with awake=true → the connection it serves stalls
-        // (the intermittent 200-conn livelock; worse under affinity
-        // restriction, which forces more cross-core placement/stealing).
-        // Route the steal through `enqueue_on` as well so re-homing, policy
-        // lifecycle notification, and the remote reschedule handshake remain
-        // one ordered operation.
-        enqueue_on(cpu, slot, policy::TaskEnqueueReason::Migrated);
+    if moved {
         if let Some(pull) = &pull {
             pull.hand_over();
         }
@@ -14615,6 +14624,146 @@ impl StagedWatch {
     }
 }
 
+/// Judge one window of `victim`'s woken parked tasks and lift out
+/// the best stealable one. `None` ends the staged attempt (a lock
+/// was contended, or the floor allows no take); `Some(None)` took
+/// nothing and the wake inbox may still offer a task. Out of line:
+/// the pinned window and the judged slot must not sit in
+/// [`try_steal_staged`]'s frame under its enqueue.
+#[inline(never)]
+fn take_staged_parked(
+    victim: usize,
+    woken: usize,
+    enqueued: usize,
+    ready_dispatchable: usize,
+    pull: Option<&cache_aware::Pull>,
+    floor_allows: &dyn Fn(usize) -> bool,
+    stealable: &dyn Fn(&TaskSlot) -> Option<StealKey>,
+) -> Option<Option<TaskSlot>> {
+    // Woken parked tasks first, found through their activation nodes: judging
+    // them is also what turns the node count into a task count, which the
+    // floor needs before anything is taken from either place.
+    let watch = &STAGED_WATCH[victim];
+    let mut pinned = [core::ptr::null::<WakeCell>(); STAGED_STEAL_SCAN];
+    let mut count = 0;
+    let start = staged_window_start(&watch.parked_skip, woken, STAGED_PARKED_REACH);
+    {
+        let inbox = &PARKED_WAKE_INBOX[victim];
+        // Like every other lock on the victim, the gate is only tried: a
+        // waker or another thief is at this inbox right now, and an idle
+        // CPU never spins on a victim.
+        let Some(_gate) = inbox.gate.try_lock() else {
+            return None;
+        };
+        let mut node = inbox.head.load(Ordering::Relaxed).cast_const();
+        // Walk to the window. `woken` was read before the gate, so the
+        // list may have become shorter; then the window is empty and the
+        // cursor goes back to the front below.
+        for _ in 0..start {
+            if node.is_null() {
+                break;
+            }
+            // SAFETY: linked under the gate, hence kept alive by the
+            // inbox's reference; links change only under the gate.
+            node = unsafe { (*node).wake_next.load(Ordering::Relaxed) };
+        }
+        while !node.is_null() && count < STAGED_STEAL_SCAN {
+            // SAFETY: a node linked under the gate is kept alive by the
+            // inbox's reference; this takes one more for the thief, so
+            // the cell outlives the gate whatever the owner's drain does
+            // next. Links change only under the gate.
+            unsafe {
+                WakeRef::increment_strong_count(node);
+                pinned[count] = node;
+                node = (*node).wake_next.load(Ordering::Relaxed);
+            }
+            count += 1;
+        }
+    }
+    // `None`: the parked set is contended and nothing could be counted.
+    // Otherwise whether the floor allows a take, and the slot taken.
+    let judged = PARKED[victim].try_lock().map(|mut parked| {
+        let Some(slots) = parked.as_mut() else {
+            return (false, None);
+        };
+        let mut real = 0usize;
+        let mut candidate = None;
+        for node in &pinned[..count] {
+            // SAFETY: pinned above until the loop after this lock scope.
+            let cell = unsafe { &**node };
+            // `for_cell` matches the token, the task id and the cell
+            // itself, so a node whose task has left selects nothing.
+            let Some((index, entry)) = slots.for_cell(victim, cell) else {
+                continue;
+            };
+            // A node can outlive its wake: the task ran under a direct
+            // handoff and sleeps again, or is being run that way now.
+            if !entry.slot.awake.executor_runnable() {
+                continue;
+            }
+            real += 1;
+            if let Some(key) = stealable(&entry.slot) {
+                let better = candidate
+                    .as_ref()
+                    .is_none_or(|(_, _, _, best)| steal_better(key, *best));
+                if better {
+                    candidate = Some((index, entry.slot.id, *node, key));
+                }
+            }
+        }
+        // Nodes outside this window are taken at face value.
+        let runnable = ready_dispatchable
+            .saturating_add(enqueued)
+            .saturating_add(real)
+            .saturating_add(woken.saturating_sub(count));
+        if !floor_allows(runnable) {
+            if let Some(pull) = pull {
+                pull.forget_refused();
+            }
+            return (false, None);
+        }
+        let taken =
+            candidate.and_then(|(index, id, node, _)| Some((slots.take(index, id)?.slot, node)));
+        (true, taken)
+    });
+    // The slot is the thief's now and its parked token is clear, so
+    // nothing can link the node again; take it off the victim's list
+    // before the task goes anywhere. This is the one acquisition on the
+    // victim that waits. By now it cannot be skipped — the task must not
+    // run with its node left behind — and what it waits for is a leaf:
+    // whoever holds the gate links or unlinks a node, or pins a window,
+    // and lets go without taking another lock or calling out.
+    // `PARKED[victim]` is no longer held while it waits.
+    let judged = judged.map(|(allowed, taken)| {
+        let slot = taken.map(|(slot, node)| {
+            // SAFETY: still pinned; the pins are dropped just below.
+            unlink_parked_wake(victim, unsafe { &*node });
+            slot
+        });
+        (allowed, slot)
+    });
+    // Outside every lock: a pin can be the last reference to a cell whose
+    // task exited after the gate was released.
+    for node in &pinned[..count] {
+        // SAFETY: each entry holds the reference taken under the gate.
+        unsafe { WakeRef::decrement_strong_count(*node) };
+    }
+    let (allowed, taken) = judged?;
+    if !allowed {
+        return None;
+    }
+    // An empty window means the list ended before it; count it as the end.
+    let seen_len = if count == 0 { 0 } else { woken };
+    staged_window_advance(
+        &watch.parked_skip,
+        start,
+        seen_len,
+        STAGED_PARKED_REACH,
+        taken.is_some(),
+    );
+    Some(taken)
+}
+
 /// Idle balance over woken tasks `victim` has not activated yet (Linux
 /// `sched_balance_newidle`, extended to what Linux would already have on the
 /// run queue).
@@ -14658,6 +14807,7 @@ impl StagedWatch {
 /// (budget view, steal strategy) run under the inbox lock, as the ready-queue
 /// steal runs them under the ready-queue lock. No scheduler ownership lock is
 /// taken while it is held.
+#[inline(never)]
 fn try_steal_staged(
     victim: usize,
     cpu: usize,
@@ -14733,129 +14883,22 @@ fn try_steal_staged(
     // them is also what turns the node count into a task count, which the
     // floor needs before anything is taken from either place.
     if woken != 0 {
-        let mut pinned = [core::ptr::null::<WakeCell>(); STAGED_STEAL_SCAN];
-        let mut count = 0;
-        let start = staged_window_start(&watch.parked_skip, woken, STAGED_PARKED_REACH);
-        {
-            let inbox = &PARKED_WAKE_INBOX[victim];
-            // Like every other lock on the victim, the gate is only tried: a
-            // waker or another thief is at this inbox right now, and an idle
-            // CPU never spins on a victim.
-            let Some(_gate) = inbox.gate.try_lock() else {
-                return false;
-            };
-            let mut node = inbox.head.load(Ordering::Relaxed).cast_const();
-            // Walk to the window. `woken` was read before the gate, so the
-            // list may have become shorter; then the window is empty and the
-            // cursor goes back to the front below.
-            for _ in 0..start {
-                if node.is_null() {
-                    break;
-                }
-                // SAFETY: linked under the gate, hence kept alive by the
-                // inbox's reference; links change only under the gate.
-                node = unsafe { (*node).wake_next.load(Ordering::Relaxed) };
+        match take_staged_parked(
+            victim,
+            woken,
+            enqueued,
+            ready_dispatchable,
+            pull,
+            &floor_allows,
+            &stealable,
+        ) {
+            None => return false,
+            Some(Some(slot)) => {
+                note_staged_pull();
+                enqueue_on(cpu, slot, policy::TaskEnqueueReason::Migrated);
+                return true;
             }
-            while !node.is_null() && count < STAGED_STEAL_SCAN {
-                // SAFETY: a node linked under the gate is kept alive by the
-                // inbox's reference; this takes one more for the thief, so
-                // the cell outlives the gate whatever the owner's drain does
-                // next. Links change only under the gate.
-                unsafe {
-                    WakeRef::increment_strong_count(node);
-                    pinned[count] = node;
-                    node = (*node).wake_next.load(Ordering::Relaxed);
-                }
-                count += 1;
-            }
-        }
-        // `None`: the parked set is contended and nothing could be counted.
-        // Otherwise whether the floor allows a take, and the slot taken.
-        let judged = PARKED[victim].try_lock().map(|mut parked| {
-            let Some(slots) = parked.as_mut() else {
-                return (false, None);
-            };
-            let mut real = 0usize;
-            let mut candidate = None;
-            for node in &pinned[..count] {
-                // SAFETY: pinned above until the loop after this lock scope.
-                let cell = unsafe { &**node };
-                // `for_cell` matches the token, the task id and the cell
-                // itself, so a node whose task has left selects nothing.
-                let Some((index, entry)) = slots.for_cell(victim, cell) else {
-                    continue;
-                };
-                // A node can outlive its wake: the task ran under a direct
-                // handoff and sleeps again, or is being run that way now.
-                if !entry.slot.awake.executor_runnable() {
-                    continue;
-                }
-                real += 1;
-                if let Some(key) = stealable(&entry.slot) {
-                    let better = candidate
-                        .as_ref()
-                        .is_none_or(|(_, _, _, best)| steal_better(key, *best));
-                    if better {
-                        candidate = Some((index, entry.slot.id, *node, key));
-                    }
-                }
-            }
-            // Nodes outside this window are taken at face value.
-            let runnable = ready_dispatchable
-                .saturating_add(enqueued)
-                .saturating_add(real)
-                .saturating_add(woken.saturating_sub(count));
-            if !floor_allows(runnable) {
-                if let Some(pull) = pull {
-                    pull.forget_refused();
-                }
-                return (false, None);
-            }
-            let taken = candidate
-                .and_then(|(index, id, node, _)| Some((slots.take(index, id)?.slot, node)));
-            (true, taken)
-        });
-        // The slot is the thief's now and its parked token is clear, so
-        // nothing can link the node again; take it off the victim's list
-        // before the task goes anywhere. This is the one acquisition on the
-        // victim that waits. By now it cannot be skipped — the task must not
-        // run with its node left behind — and what it waits for is a leaf:
-        // whoever holds the gate links or unlinks a node, or pins a window,
-        // and lets go without taking another lock or calling out.
-        // `PARKED[victim]` is no longer held while it waits.
-        let judged = judged.map(|(allowed, taken)| {
-            let slot = taken.map(|(slot, node)| {
-                // SAFETY: still pinned; the pins are dropped just below.
-                unlink_parked_wake(victim, unsafe { &*node });
-                slot
-            });
-            (allowed, slot)
-        });
-        // Outside every lock: a pin can be the last reference to a cell whose
-        // task exited after the gate was released.
-        for node in &pinned[..count] {
-            // SAFETY: each entry holds the reference taken under the gate.
-            unsafe { WakeRef::decrement_strong_count(*node) };
-        }
-        let Some((allowed, taken)) = judged else {
-            return false;
-        };
-        if !allowed {
-            return false;
-        }
-        // An empty window means the list ended before it; count it as the end.
-        let seen_len = if count == 0 { 0 } else { woken };
-        staged_window_advance(
-            &watch.parked_skip,
-            start,
-            seen_len,
-            STAGED_PARKED_REACH,
-            taken.is_some(),
-        );
-        if let Some(slot) = taken {
-            note_staged_pull();
-            enqueue_on(cpu, slot, policy::TaskEnqueueReason::Migrated);
-            return true;
+            Some(None) => {}
         }
     }
 

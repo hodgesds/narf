@@ -1111,6 +1111,9 @@ impl Pull {
     /// `migrate_degrades_llc`: whether the queued task `slot`, which the CPU that
     /// looks for work may otherwise take, stays with its cache. The caller holds
     /// the lock of the queue that `slot` is in.
+    // Out of line: the masks this judges by must not inline into
+    // the steal scans' frames on the frame gate's worst path.
+    #[inline(never)]
     pub(crate) fn refuses(&self, slot: &crate::TaskSlot) -> bool {
         !matches!(slot.spec.class, SchedClass::Realtime | SchedClass::Deadline)
             && self.verdict(slot) == Verdict::Forbid
@@ -1238,6 +1241,7 @@ impl Pull {
     /// After the attempt, without a lock of `src`: wake an idle CPU for the task
     /// that was refused. The one that asks now may be the only one that was told
     /// of it, and those of the task's own cache sleep.
+    #[inline(never)]
     pub(crate) fn hand_over(&self) {
         let there = self.left_to.get();
         if !there.is_empty() {
