@@ -277,6 +277,19 @@ identity and complete firmware/protocol enable before generic HCI commands.
   drivers of `serdev_driver` bind the UART that the Devicetree or ACPI
   puts a Bluetooth chip behind (`drivers/specification/spec.md` §3.7);
   no other UART is ever bound by itself.
+- `nitrous_bcm4389` (issue #5739) is the panther BCM4389 Bluetooth
+  seam model: `goog,nitrous` classifies as `NeedsSequencing`, never
+  plain H4 (discovery's `-bt`/`bluetooth` rule refuses it today, and
+  blind binding would emit HCI into a powered-off, unpatched
+  controller). DT admission requires the shutdown/device-wakeup/
+  host-wakeup GPIOs; the bring-up state machine refuses HCI-ready
+  until power sequencing, the patchram name gate (names-only, never
+  guessed, no blobs), BD-address source declaration, and BT-UART
+  confirmation have all passed — the `serial_18` APM-UART identity
+  is labelled inference until silicon confirms it. SCO is refused
+  typed (`Unrouted`) until AoC routing exists. Exynos UART driver,
+  GPIO binding, patchram download, and silicon validation are the
+  wiring/silicon remainder; bind behaviour is unchanged.
 - `controller::register_ready_transport(transport, info)` adopts a controller
   whose late-discovered driver completed that same sequence on a native async
   transport path. Registration is idempotent by transport identity and returns
