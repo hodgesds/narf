@@ -908,6 +908,7 @@ pub mod drm_native_planes;
 pub mod drm_registry;
 pub mod drm_sysfs_bridge;
 pub mod drm_uapi;
+pub mod gs201_decon;
 #[cfg(feature = "intel")]
 pub(crate) mod intel_dp_aux;
 #[cfg(feature = "intel")]
@@ -1232,6 +1233,8 @@ mod drm_ioctl_smokes;
 mod drm_kwin_replay_tests;
 #[cfg(all(feature = "amdgpu", feature = "kernel-test"))]
 mod drm_rdna2_fb_tests;
+#[cfg(feature = "kernel-test")]
+mod gs201_decon_tests;
 
 #[cfg(all(feature = "kernel-test", feature = "amdgpu", target_arch = "x86_64"))]
 mod drm_sync_tests;
