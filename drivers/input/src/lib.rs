@@ -19,6 +19,7 @@ pub mod alps;
 pub mod alps_otp_plan;
 pub mod alps_resolution;
 pub mod amd_sfh;
+pub mod cirrus_cs40l26a;
 pub mod focaltech_ft3658;
 pub mod goodix;
 pub mod goodix_berlin;
