@@ -17,24 +17,31 @@
 
 schema = 1
 
+# BCM4389 dests are board-suffixed (#5690): the driver extraction
+# plan registry keys are brcm/brcmfmac4389c1-pcie.google,gs201-panther.*
+# and its audit refuses generic names, which must never shadow this
+# device's calibration/regulatory data. Candidates are the vendor
+# basenames from that plan (fw_bcmdhd.bin / bcmdhd.cal /
+# bcmdhd_clm.blob) plus the board-suffixed dest basename.
+
 [[firmware]]
 name = "bcm4389-wifi"
-dest = "lib/firmware/brcm/brcmfmac4389c1-pcie.bin"
-candidates = ["brcmfmac4389c1-pcie.bin", "fw_bcm4389c1_ag.bin"]
+dest = "lib/firmware/brcm/brcmfmac4389c1-pcie.google,gs201-panther.bin"
+candidates = ["fw_bcmdhd.bin", "brcmfmac4389c1-pcie.google,gs201-panther.bin"]
 tier = "D2"
 required = false
 
 [[firmware]]
 name = "bcm4389-wifi-nvram"
-dest = "lib/firmware/brcm/brcmfmac4389c1-pcie.txt"
-candidates = ["brcmfmac4389c1-pcie.txt", "nvram_bcm4389c1.txt"]
+dest = "lib/firmware/brcm/brcmfmac4389c1-pcie.google,gs201-panther.txt"
+candidates = ["bcmdhd.cal", "brcmfmac4389c1-pcie.google,gs201-panther.txt"]
 tier = "D2"
 required = false
 
 [[firmware]]
 name = "bcm4389-wifi-clm"
-dest = "lib/firmware/brcm/brcmfmac4389c1-pcie.clm_blob"
-candidates = ["brcmfmac4389c1-pcie.clm_blob", "clm_bcm4389c1.blob"]
+dest = "lib/firmware/brcm/brcmfmac4389c1-pcie.google,gs201-panther.clm_blob"
+candidates = ["bcmdhd_clm.blob", "brcmfmac4389c1-pcie.google,gs201-panther.clm_blob"]
 tier = "D2"
 required = false
 

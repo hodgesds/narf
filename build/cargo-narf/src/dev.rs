@@ -8123,6 +8123,26 @@ mod config_module_tests {
 /// written, and both sizes are reported against the 64 MiB boot
 /// partition. Host-side only: nothing here touches a device.
 fn android_boot_image(args: &android_boot::Args) -> Result<()> {
+    if let Some(path) = &args.verify {
+        let boot = std::fs::read(path)
+            .with_context(|| format!("reading boot image {}", path.display()))?;
+        let info = android_boot::inspect_boot_image(&boot)
+            .with_context(|| format!("verifying boot image {}", path.display()))?;
+        println!(
+            "cargo narf build android-boot-image --verify: {} OK: header v{}, \
+             Image {} bytes, LZ4-legacy kernel {} bytes, ramdisk {} bytes, \
+             cmdline {:?}, boot.img {} bytes, headroom {} bytes",
+            path.display(),
+            info.header_version,
+            info.image_size,
+            info.kernel_size,
+            info.ramdisk_size,
+            info.cmdline,
+            info.boot_size,
+            info.headroom
+        );
+        return Ok(());
+    }
     let root = workspace_root()?;
     let image = match &args.kernel_image {
         Some(path) => std::fs::read(path)
