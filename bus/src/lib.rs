@@ -132,6 +132,7 @@ pub mod registry;
 pub mod reset_audit;
 pub mod smmu_dt;
 pub mod sriov;
+pub mod sysmmu_dt;
 pub mod vgaarb;
 pub mod vl805;
 pub mod vmd_domain;
