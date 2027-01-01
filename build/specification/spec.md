@@ -643,8 +643,10 @@ kernel IPC. CI checks both native-ring feature configurations.
   (linker defsyms + `cfg(narf_board_panther)`, own target
   directory, physical relocation off). Non-debug panther
   builds select the `[profile.panther]` size profile
-  (opt-level "z", inheriting release otherwise) and
-  right-sized KASLR-reloc/kallsyms reserves (linker defsyms),
+  (opt-level "z", inheriting release otherwise; rtw/gpu at
+  opt-level 2, where "z" OOM-kills rustc) and
+  right-sized KASLR-reloc/kallsyms reserves (2 MiB / 9 MiB
+  linker defsyms, `--icf=safe`),
   because the Android boot partition is a hard 64 MiB ceiling
   the release profile does not fit; generic/raspi4b are
   unchanged. `cargo narf build android-boot-image` packs that

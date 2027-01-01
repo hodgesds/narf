@@ -7413,17 +7413,31 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
             "-C".into(),
             "link-arg=--defsym=NARF_KASLR_PHYS_ENABLE=0".into(),
             // Right-sized table reserves for the 64 MiB boot
-            // partition: measured filled sizes at opt-level 3
-            // were ~1.2 MiB reloc / ~3.4 MiB kallsyms against
-            // the generic 4 MiB / 8 MiB reserves. The zero
-            // tails compress to almost nothing, so this trims
-            // Image/RAM footprint, not packed size; the patch
-            // pass fails the build loudly if a table outgrows
-            // its reserve as GS201 drivers land.
+            // partition. At opt-level 3 the filled tables were
+            // ~1.2 MiB reloc / ~3.4 MiB kallsyms, but the
+            // panther profile's opt-level "z" inlines far
+            // less, so the symbol count — and the kallsyms
+            // table — grows even as .text shrinks: measured
+            // 1,364,100 bytes of reloc and 7,552,975 bytes of
+            // kallsyms in the panther build (2026-12-31) —
+            // well past the 5 MiB first cut, which was sized
+            // from the opt-level 3 table. Hence 2 MiB reloc /
+            // 9 MiB kallsyms. The zero tails compress to
+            // almost nothing, so this trims Image/RAM
+            // footprint, not packed size; the patch pass
+            // fails the build loudly if a table outgrows its
+            // reserve as GS201 drivers land. `--icf=safe`
+            // folds only functions whose address is never
+            // taken, so function-pointer identity (the reason
+            // `--icf=all` is rejected for native) is
+            // preserved; folded symbols share an address,
+            // which only affects symbolisation.
             "-C".into(),
             "link-arg=--defsym=NARF_KASLR_RELOC_RESERVE=0x200000".into(),
             "-C".into(),
-            "link-arg=--defsym=NARF_KALLSYMS_RESERVE=0x500000".into(),
+            "link-arg=--defsym=NARF_KALLSYMS_RESERVE=0x900000".into(),
+            "-C".into(),
+            "link-arg=--icf=safe".into(),
         ]);
     }
     f
@@ -7610,19 +7624,26 @@ mod board_profile_tests {
             joined.contains("--defsym=NARF_KASLR_PHYS_ENABLE=0"),
             "{joined}"
         );
-        // Right-sized reserves for the boot partition; generic
-        // keeps the linker script's 4 MiB / 8 MiB defaults.
+        // Right-sized reserves for the boot partition
+        // (kallsyms 9 MiB: opt-level "z" inlines less, so
+        // the table outgrows the 5 MiB first cut); generic
+        // keeps the linker script's 4 MiB / 8 MiB defaults
+        // and carries no ICF flag.
         assert!(
             joined.contains("--defsym=NARF_KASLR_RELOC_RESERVE=0x200000"),
             "{joined}"
         );
         assert!(
-            joined.contains("--defsym=NARF_KALLSYMS_RESERVE=0x500000"),
+            joined.contains("--defsym=NARF_KALLSYMS_RESERVE=0x900000"),
             "{joined}"
         );
+        assert!(joined.contains("--icf=safe"), "{joined}");
         assert!(!flags(Arch::Aarch64, Board::Generic)
             .join(" ")
             .contains("RESERVE"));
+        assert!(!flags(Arch::Aarch64, Board::Generic)
+            .join(" ")
+            .contains("--icf"));
     }
 
     #[test]
