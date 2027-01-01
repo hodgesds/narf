@@ -260,12 +260,29 @@ pub(crate) fn abort_prepared_registration(owner: &Arc<Task>) {
     drop(removed);
 }
 
-/// One entry of [`Task::poll_files`]: the resolved file, the offset it had at
-/// poll entry, and the poll interest (`events`) mask. `None` when the fd named
-/// no open file. The events mask lets the park's authoritative re-check
-/// (`poll::installed_poll_files_ready`) query each fd's readiness for THIS
-/// poll's interest without the caller's userspace `pollfd` array.
-pub type PollFileSlot = Option<(TcbArc<dyn narf_filesystem::FileOps>, u64, u32)>;
+/// One entry of [`Task::poll_files`]. Each pollfd keeps its own wait key
+/// through re-execution and teardown, even when several share one file.
+#[derive(Clone)]
+pub struct PollFile {
+    pub ops: TcbArc<dyn narf_filesystem::FileOps>,
+    pub offset: u64,
+    /// The park recheck needs the requested events without reading userspace.
+    pub events: u16,
+    pub waiter: u64,
+}
+
+impl core::fmt::Debug for PollFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PollFile")
+            .field("offset", &self.offset)
+            .field("events", &self.events)
+            .field("waiter", &self.waiter)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An ignored or invalid descriptor has no file to hold.
+pub type PollFileSlot = Option<PollFile>;
 
 impl Task {
     /// Create and register a task under `tid`. The caller must have

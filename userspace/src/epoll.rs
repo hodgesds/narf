@@ -320,15 +320,25 @@ impl core::fmt::Debug for EpollItem {
     }
 }
 
-/// Monotonic key source for persistent per-fd epoll waiters (Linux
-/// `eppoll_entry`). The top bit is forced set so an epoll subscription key can
-/// never collide with a task-id-keyed `poll(2)`/blocking waiter sharing the same
-/// Readiness cell's waiter map (task ids are small counters, never near 2^63).
-static EPOLL_SUB_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// A shared key space for per-entry poll and epoll waiters. Bit 63 keeps
+/// them separate from task ids and SIGIO subscriptions on the same cell.
+static SUB_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Reserve the whole poll set with one atomic operation. A single-file poll
+/// uses only its task id and needs no additional keys.
+pub(crate) fn subscription_ids(count: usize) -> impl Iterator<Item = u64> {
+    let base = if count == 0 {
+        0
+    } else {
+        SUB_SEQ.fetch_add(count as u64, core::sync::atomic::Ordering::Relaxed)
+    };
+    (0..count as u64).map(move |i| base.wrapping_add(i) | (1u64 << 63))
+}
 
 fn next_sub_id() -> u64 {
-    (EPOLL_SUB_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & (u64::MAX >> 1))
-        | (1u64 << 63)
+    subscription_ids(1)
+        .next()
+        .expect("reserved one subscription")
 }
 
 // ── EpollInstance — the core object ──────────────────────────────────

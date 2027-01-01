@@ -266,6 +266,10 @@ timeout. This is a scheduler wake deadline only: the application's absolute
 timeout survives syscall re-execution unchanged. Fully notifying sets keep
 their event-driven wait, including infinite waits without periodic retries.
 An empty or negative-only set waits only for its timeout or a signal.
+Each entry in a blocking poll has its own wait registration, including
+repeated descriptors and descriptors sharing a readiness queue. An entry
+with no requested events still receives errors and hangups while another
+entry for the same socket can wake independently on incoming data.
 
 Device ioctl dispatch passes an `IoctlContext` with guarded process-memory
 copies, the open description's O_NONBLOCK state, retained descriptor lookup
