@@ -894,6 +894,139 @@ pub struct PinState {
     pub pud_pdn: Option<u32>,
 }
 
+/// One pinmux configuration field two states can disagree on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PinConflictField {
+    /// `samsung,pin-function`.
+    Function,
+    /// `samsung,pin-pud`.
+    Pull,
+    /// `samsung,pin-drv`.
+    Drive,
+    /// `samsung,pin-val`.
+    Value,
+    /// `samsung,pin-con-pdn`.
+    ConPdn,
+    /// `samsung,pin-pud-pdn`.
+    PudPdn,
+}
+
+/// Two states claim one pin with differing values for one field:
+/// applying both would leave the pin in whichever state ran last,
+/// so the audit refuses instead of picking a winner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinStateConflict {
+    /// Bank of the contested pin.
+    pub bank: String,
+    /// Pin index within the bank.
+    pub pin: u8,
+    /// Field the states disagree on.
+    pub field: PinConflictField,
+    /// Earlier state in audit order.
+    pub first_state: String,
+    /// Later state in audit order.
+    pub second_state: String,
+    /// `first_state`'s value for `field`.
+    pub first_value: u32,
+    /// `second_state`'s value for `field`.
+    pub second_value: u32,
+}
+
+/// Why the pinmux-state audit refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinAuditError {
+    /// A state references a bank/pin the static GS201 table does
+    /// not know; it could never be applied, so it is not waved
+    /// through as conflict-free.
+    UnresolvedPin {
+        /// State carrying the bad reference.
+        state: String,
+        /// Bank name as written in the DT.
+        bank: String,
+        /// Pin index as written in the DT.
+        pin: u8,
+    },
+    /// Two states disagree on one pin (see [`PinStateConflict`]).
+    Conflict(PinStateConflict),
+}
+
+fn audit_states(states: &[&PinState]) -> Result<(), PinAuditError> {
+    for state in states {
+        for p in &state.pins {
+            let known =
+                bank_by_name(&p.bank).is_some_and(|(_, bank)| bank.check_pin(p.pin).is_ok());
+            if !known {
+                return Err(PinAuditError::UnresolvedPin {
+                    state: state.name.clone(),
+                    bank: p.bank.clone(),
+                    pin: p.pin,
+                });
+            }
+        }
+    }
+    for (i, first) in states.iter().enumerate() {
+        for second in &states[i + 1..] {
+            for p in &first.pins {
+                if !second.pins.contains(p) {
+                    continue;
+                }
+                // Absent means "leave as-is", so only a field both
+                // states set, to different values, conflicts. An
+                // identical re-claim (default + consumer state) is
+                // legitimate sharing, not a conflict.
+                let fields = [
+                    (PinConflictField::Function, first.function, second.function),
+                    (PinConflictField::Pull, first.pud, second.pud),
+                    (PinConflictField::Drive, first.drv, second.drv),
+                    (PinConflictField::Value, first.value, second.value),
+                    (PinConflictField::ConPdn, first.con_pdn, second.con_pdn),
+                    (PinConflictField::PudPdn, first.pud_pdn, second.pud_pdn),
+                ];
+                for (field, a, b) in fields {
+                    if let (Some(a), Some(b)) = (a, b) {
+                        if a != b {
+                            return Err(PinAuditError::Conflict(PinStateConflict {
+                                bank: p.bank.clone(),
+                                pin: p.pin,
+                                field,
+                                first_state: first.name.clone(),
+                                second_state: second.name.clone(),
+                                first_value: a,
+                                second_value: b,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Audit a set of DT pinmux states before any is applied: every
+/// pin must resolve against the static GS201 table, and no pin
+/// may be claimed by two states with differing function, pull,
+/// drive, value or power-down configuration. Run over the states
+/// a consumer set will apply together (e.g. a `pinctrl-0` list);
+/// mutually exclusive states that are never co-applied (sleep vs
+/// default) are audited in separate sets.
+pub fn audit_pin_states(states: &[PinState]) -> Result<(), PinAuditError> {
+    audit_states(&states.iter().collect::<Vec<_>>())
+}
+
+/// Audit every pinmux state of every parsed controller as one
+/// co-applied set: catches cross-controller claims too (bank
+/// names are unique across GS201 controllers, so a pin identity
+/// needs no controller qualifier).
+pub fn audit_controller_states(controllers: &[DtController]) -> Result<(), PinAuditError> {
+    audit_states(
+        &controllers
+            .iter()
+            .flat_map(|c| c.states.iter())
+            .collect::<Vec<_>>(),
+    )
+}
+
 /// A pin bank as found in the DT, enriched from the static table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DtBank {
