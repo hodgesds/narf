@@ -42,15 +42,15 @@ fn panther_tree() -> Vec<u8> {
     let (min_a, max_a) = (be(&[500_000]), be(&[1_000_000]));
     let (min_b, max_b) = (be(&[1_700_000]), be(&[1_900_000]));
     let mode1 = be(&[1]);
-    let ph_buck1 = be(&[0x5736_11]);
-    let ph_ldo7 = be(&[0x5736_12]);
-    let ph_ldo25 = be(&[0x5736_13]);
-    let ph_buck2 = be(&[0x5736_21]);
-    let ph_ldo5 = be(&[0x5736_22]);
-    let ph_disp = be(&[0x5736_31]);
-    let ph_dpu = be(&[0x5736_32]);
-    let ph_hsi0 = be(&[0x5736_33]);
-    let ph_aoc = be(&[0x5736_34]);
+    let ph_buck1 = be(&[0x0057_3611]);
+    let ph_ldo7 = be(&[0x0057_3612]);
+    let ph_ldo25 = be(&[0x0057_3613]);
+    let ph_buck2 = be(&[0x0057_3621]);
+    let ph_ldo5 = be(&[0x0057_3622]);
+    let ph_disp = be(&[0x0057_3631]);
+    let ph_dpu = be(&[0x0057_3632]);
+    let ph_hsi0 = be(&[0x0057_3633]);
+    let ph_aoc = be(&[0x0057_3634]);
     let cal = be(&[0x111]);
     let cmu = be(&[0x222]);
     let need_smc = be(&[1]);
@@ -59,8 +59,8 @@ fn panther_tree() -> Vec<u8> {
     let dpu_reg = be(&[0x1806_2020, 0x20]);
     let hsi0_reg = be(&[0x1806_2040, 0x20]);
     let aoc_reg = be(&[0x1806_2060, 0x20]);
-    let supply = be(&[0x5736_12]);
-    let consumer_pds = be(&[0x5736_32, 0x5736_33]);
+    let supply = be(&[0x0057_3612]);
+    let consumer_pds = be(&[0x0057_3632, 0x0057_3633]);
 
     let g12_children = [
         TreeNode {
@@ -549,7 +549,7 @@ fn smoke_gs201_power_register_rails() -> TestResult {
     if boot.disable() != Err(RegulatorError::BootloaderOwned) {
         return TestResult::Fail("boot-on disable refused bootloader-owned");
     }
-    let always = match narf_regulator::lookup(0x5736_11) {
+    let always = match narf_regulator::lookup(0x0057_3611) {
         Ok(r) => r,
         Err(_) => return TestResult::Fail("always-on rail resolves by phandle"),
     };
