@@ -367,7 +367,7 @@ pub fn bind_port_for(entry: &UartInfo) -> Result<BindPort, BindError> {
             (UartBase::Mmio(_), Some(_)) => Ok(BindPort::Pl011),
             _ => Err(BindError::InitFailed),
         },
-        UartFamily::Bcm2835Aux => Err(BindError::UnsupportedFamily),
+        UartFamily::Bcm2835Aux | UartFamily::Exynos => Err(BindError::UnsupportedFamily),
     }
 }
 

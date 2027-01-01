@@ -828,6 +828,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         #[cfg(not(feature = "bcm2835-aux-uart-no-builtin"))]
         "serial-bcm2835-aux-uart",
         "serial-pl011",
+        "serial-exynos-uart-dt",
         "intel-spi-flash",
         "bcm2835-spi-dt",
         "bcm2835-aux-spi-dt",
@@ -919,6 +920,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "backlight/sysfs",
         "leds/class",
         "leds/sysfs",
+        "serial-exynos-uart",
         "amd-fch-spi",
         "intel-lpss-spi",
         "cadence-spi",
