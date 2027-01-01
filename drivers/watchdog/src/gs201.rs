@@ -74,25 +74,41 @@
 //!   may be masked in the PMU and this driver does not claim
 //!   otherwise.
 //!
-//! ## Deliberate omissions (named remainder, #5681)
+//! ## Board wiring (IRQ + clocks)
 //!
-//! - GIC routing of INTID 797/798 to [`Gs201Watchdog::handle_irq`]
-//!   (board wiring, M1): the handler itself is implemented and
-//!   fixture-tested; nothing registers it yet.
-//! - Clock acquisition (#5677): the `watchdog`/`watchdog_src`
-//!   clocks are not claimed; the rate arrives as an explicit
-//!   constructor argument when the clock lane lands.
+//! Probe binds the DT interrupt through
+//! `narf_interrupts::of_irq::request_of_gic_spi` (no-autoen) and
+//! unmasks it only when the read-only snapshot shows
+//! ENABLE+INTEN — a reset-only bootloader watchdog gets no IRQ
+//! delivery it did not ask for, and the class keepalive remains
+//! the pet path. The `watchdog`/`watchdog_src` clocks named in
+//! DT are resolved through `narf_clk`, prepared/enabled and held
+//! for the device's life; only the clock DT names
+//! `watchdog_src` supplies the counter rate for timeout
+//! programming. A node with no `watchdog_src`, or a provider
+//! that has not registered / states no rate, leaves the rate
+//! unknown and `set_timeout` refusing — the bus (`watchdog`)
+//! clock rate is never substituted for the counter source, and
+//! no rate is guessed from a clock name. Whether gs201's
+//! counter source mux actually selects `watchdog_src` as wired
+//! is silicon remainder, named below.
+//!
+//! ## Deliberate omissions (named remainder, #5681)
 //! - DBGACK masking (Linux sets it at probe): a probe write,
 //!   refused by the read-only-probe rule; the bit is preserved
 //!   across every WTCON write this driver does make.
 //! - Windowed-watchdog mode and WTMINCNT: present in vendor
 //!   gs101/gs201 trees, dropped from the mainline series, not
 //!   programmed or assumed here.
-//! - Silicon validation: no device interaction in this lane.
+//! - Silicon validation: no device interaction in this lane;
+//!   counter-source mux selection, PMU bits and DBGACK remain
+//!   unverified on hardware.
 
 extern crate alloc;
 
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use narf_firmware_fdt as fdt;
 use narf_firmware_fdt::interrupt_decode::{decode_gic_interrupt, Trigger};
@@ -386,7 +402,7 @@ pub fn max_timeout_secs(clock_hz: u64) -> u32 {
 }
 
 /// One parsed DT watchdog node.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DtWatchdog {
     /// Cluster from the compatible (0 or 1), cross-checked
     /// against `samsung,cluster-index` when present.
@@ -408,6 +424,32 @@ pub struct DtWatchdog {
     /// syscon.
     pub pmu_reg: Option<u64>,
     pub pmu_reg_size: Option<u64>,
+    /// `clocks`/`clock-names` specifiers as DT states them
+    /// (`watchdog` bus clock, `watchdog_src` counter source on
+    /// the gs101-shaped node). Empty when the node names none;
+    /// resolution/rate are probe-time `narf_clk` verdicts.
+    pub clocks: Vec<narf_clk::DtClockSpecifier>,
+    clocks_raw: Option<Vec<u8>>,
+    clock_names_raw: Option<Vec<u8>>,
+}
+
+/// The specifier DT names `watchdog_src`: the only clock whose
+/// rate may program timeouts. `None` (unnamed clocks, or only
+/// the `watchdog` bus clock) leaves the rate unknown.
+pub fn source_clock_spec(
+    clocks: &[narf_clk::DtClockSpecifier],
+) -> Option<&narf_clk::DtClockSpecifier> {
+    clocks
+        .iter()
+        .find(|spec| spec.name.as_deref() == Some("watchdog_src"))
+}
+
+/// Whether probe may unmask the bound IRQ line: only a counter
+/// already running with INTEN set can deliver this interrupt.
+/// A reset-only or disarmed watchdog stays masked; the class
+/// keepalive pets it either way.
+pub fn irq_should_enable(snapshot: &ProbeSnapshot) -> bool {
+    snapshot.wtcon & WTCON_ENABLE != 0 && snapshot.wtcon & WTCON_INTEN != 0
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -418,6 +460,7 @@ pub enum DtError {
     BadClusterIndex,
     BadTimeout,
     BadSyscon,
+    BadClocks,
 }
 
 fn path_string(path: &fdt::Path<'_>) -> String {
@@ -475,6 +518,12 @@ pub fn parse_node(blob: &[u8], path: &str) -> Result<DtWatchdog, DtError> {
         dt.pmu_reg = Some(reg);
         dt.pmu_reg_size = Some(size);
     }
+    if let Some(raw) = dt.clocks_raw.take() {
+        dt.clocks = narf_clk::parse_dt_clocks(&raw, dt.clock_names_raw.as_deref(), |phandle| {
+            narf_clk::dt_provider_cells(blob, phandle)
+        })
+        .map_err(|_| DtError::BadClocks)?;
+    }
     Ok(dt)
 }
 
@@ -492,6 +541,8 @@ fn parse_props(
     let mut timeout_sec = None;
     let mut syscon_phandle = None;
     let mut cluster_index = None;
+    let mut clocks_raw = None;
+    let mut clock_names_raw = None;
     for (name, value) in props {
         match name {
             "compatible" => {
@@ -506,6 +557,8 @@ fn parse_props(
             "timeout-sec" => timeout_sec = be_cells(value)[0],
             "samsung,syscon-phandle" => syscon_phandle = be_cells(value)[0],
             "samsung,cluster-index" => cluster_index = be_cells(value)[0],
+            "clocks" => clocks_raw = Some(Vec::from(value)),
+            "clock-names" => clock_names_raw = Some(Vec::from(value)),
             _ => {}
         }
     }
@@ -550,6 +603,9 @@ fn parse_props(
         syscon_phandle,
         pmu_reg: None,
         pmu_reg_size: None,
+        clocks: Vec::new(),
+        clocks_raw,
+        clock_names_raw,
     })
 }
 
@@ -896,6 +952,65 @@ pub fn register_dt_driver() {
     });
 }
 
+/// Bound devices, kept for the IRQ cookie's lifetime (the
+/// class registry owns its own `Arc<dyn WatchdogDevice>`).
+static DEVICES: IrqSafeSpinLock<Vec<Arc<Gs201Watchdog<RealMmio>>>> =
+    IrqSafeSpinLock::new(Vec::new());
+/// Bound GIC lines, kept for the binding's lifetime.
+static IRQ_LINES: IrqSafeSpinLock<Vec<narf_interrupts::shared_intx::SharedLine>> =
+    IrqSafeSpinLock::new(Vec::new());
+/// Prepared/enabled DT clocks, held for the device's life
+/// (Linux `devm_clk_get` + `clk_prepare_enable` at probe; this
+/// driver has no unbind that would gate a watchdog clock).
+static CLOCKS: IrqSafeSpinLock<Vec<narf_clk::Clock>> = IrqSafeSpinLock::new(Vec::new());
+
+fn gs201_irq(cookie: u64) -> narf_interrupts::IrqStatus {
+    // SAFETY: cookie is `Arc::as_ptr` of a device in DEVICES,
+    // which is never removed; the handler only pets/clears.
+    let dev = unsafe { &*(cookie as *const Gs201Watchdog<RealMmio>) };
+    let _ = dev.handle_irq();
+    narf_interrupts::IrqStatus::Handled
+}
+
+/// Resolve + prepare/enable the DT clocks and return the
+/// `watchdog_src` rate when the provider states one. Every
+/// failure is logged and leaves the rate unknown (timeout
+/// programming keeps refusing); probe itself never fails on
+/// clocks, because a bootloader watchdog must be petted
+/// regardless.
+fn acquire_clocks(dt: &DtWatchdog) -> Option<u64> {
+    use core::fmt::Write as _;
+    let mut rate = None;
+    for spec in &dt.clocks {
+        match narf_clk::resolve_dt_clock(spec) {
+            Ok(clock) => {
+                if let Err(e) = clock.prepare_enable() {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  gs201-wdt-cl{}: clock {:?} prepare_enable failed: {e:?}",
+                        dt.cluster,
+                        spec.name,
+                    );
+                    continue;
+                }
+                if spec.name.as_deref() == Some("watchdog_src") {
+                    rate = clock.rate().ok().filter(|hz| *hz != 0);
+                }
+                CLOCKS.lock().push(clock);
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  gs201-wdt-cl{}: clock {:?} unresolved: {e:?} (rate unknown)",
+                    dt.cluster,
+                    spec.name,
+                );
+            }
+        }
+    }
+    rate
+}
+
 fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError> {
     use core::fmt::Write as _;
     let dt = parse_node(blob, path).map_err(|e| match e {
@@ -909,16 +1024,21 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let mmio = unsafe { narf_bus::claim_mmio(dt.reg, dt.reg_size, path) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?
         .keep();
+    let clock_hz = acquire_clocks(&dt);
     // SAFETY: mmio is the exclusively-claimed window above.
-    let dev = narf_lib::sync::shared_arc(Gs201Watchdog::new(unsafe { RealMmio::new(mmio) }, &dt));
+    let mut dev = Gs201Watchdog::new(unsafe { RealMmio::new(mmio) }, &dt);
+    if let Some(hz) = clock_hz {
+        dev = dev.with_clock_hz(hz);
+    }
+    let dev = narf_lib::sync::shared_arc(dev);
     // Read-only probe: report the armed state, write nothing.
     // Registration lets the class keepalive pet a bootloader
     // watchdog; production policy refuses every stop, and
-    // set_timeout refuses until #5677 supplies a clock rate.
+    // set_timeout refuses without a watchdog_src rate above.
     let snap = dev.snapshot();
     let _ = writeln!(
         narf_console::Writer,
-        "  {}: {} @ {:#x} intid {} timeout {}s state {:?} wtcon {:#x} wtdat {:#x} wtcnt {:#x} pmu {:?}",
+        "  {}: {} @ {:#x} intid {} timeout {}s state {:?} wtcon {:#x} wtdat {:#x} wtcnt {:#x} pmu {:?} src_hz {:?}",
         dev.name(),
         path,
         dt.reg,
@@ -929,7 +1049,43 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         snap.wtdat,
         snap.wtcnt,
         dt.pmu_reg,
+        clock_hz,
     );
+    DEVICES.lock().push(Arc::clone(&dev));
+    // Bind the IRQ (no-autoen), unmasking only an already
+    // interrupt-armed counter. Failure is logged, not fatal:
+    // keepalive petting does not depend on IRQ delivery.
+    // SAFETY: GIC init precedes Device-stage DT probes; cookie
+    // names the DEVICES-owned device above, never removed.
+    match unsafe {
+        narf_interrupts::of_irq::request_of_gic_spi(
+            blob,
+            path,
+            0,
+            narf_interrupts::IrqAction {
+                name: "gs201-wdt",
+                cookie: Arc::as_ptr(&dev) as u64,
+                handler: gs201_irq,
+                domain: narf_lib::id::DomainId::DRIVER_3,
+            },
+            true,
+        )
+    } {
+        Ok(line) => {
+            if irq_should_enable(&snap) {
+                line.enable();
+            }
+            IRQ_LINES.lock().push(line);
+        }
+        Err(e) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  {}: IRQ {} not bound: {e:?} (keepalive pet only)",
+                dev.name(),
+                dt.intid,
+            );
+        }
+    }
     crate::class::register_watchdog(dev);
     Ok(())
 }
