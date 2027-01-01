@@ -748,3 +748,328 @@ kernel_test_in!(
     "drivers/gpu/gs201_decon",
     smoke_gs201_decon_present_lifecycle
 );
+
+fn smoke_gs201_decon_trigger_evidence() -> TestResult {
+    let kms = probed();
+    // Lead bit semantics: ABL masked -> unmasked is exactly
+    // clear BIT4 / set BIT0, other bits preserved.
+    if classify_trigger(TRIGGER_LEAD_BOOT_MASKED) != TriggerState::Masked
+        || classify_trigger(TRIGGER_LEAD_UNMASKED) != TriggerState::Unmasked
+        || classify_trigger(0x3071) != TriggerState::Other
+        || classify_trigger(0x3060) != TriggerState::Other
+    {
+        return TestResult::Fail("trigger classification");
+    }
+    // Without the lead presented every write fails closed.
+    for r in [
+        kms.trigger_unmask_write(0x3070, TriggerEvidence::Unknown),
+        kms.trigger_mask_write(0x3061, TriggerEvidence::Unknown),
+        kms.trigger_restore_write(0x3061, 0x3070, TriggerEvidence::Unknown),
+    ] {
+        if !matches!(r, Err(DeconError::UnknownSequence(_))) {
+            return TestResult::Fail("trigger write without lead presented");
+        }
+    }
+    let lead = TriggerEvidence::CommunityLeadUnverified;
+    // RMW form: boot value unmasks to the lead value; an
+    // unrelated high bit survives (not a blind 0x3061).
+    match kms.trigger_unmask_write(0x3070, lead) {
+        Ok(w) if w.addr == 0x1c24_0030 && w.value == 0x3061 && w.unverified_lead => {}
+        _ => return TestResult::Fail("trigger unmask RMW boot value"),
+    }
+    match kms.trigger_unmask_write(0x8000_3070, lead) {
+        Ok(w) if w.value == 0x8000_3061 => {}
+        _ => return TestResult::Fail("trigger unmask preserves other bits"),
+    }
+    // Mask preserves EN; restore returns boot bits only.
+    match kms.trigger_mask_write(0x3061, lead) {
+        Ok(w) if w.value == 0x3071 => {}
+        _ => return TestResult::Fail("trigger mask RMW"),
+    }
+    match kms.trigger_restore_write(0x8000_3061, 0x3070, lead) {
+        Ok(w) if w.value == 0x8000_3070 => {}
+        _ => return TestResult::Fail("trigger restore RMW"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gs201_decon",
+    smoke_gs201_decon_trigger_evidence
+);
+
+fn smoke_gs201_panel_p10_init_fixtures() -> TestResult {
+    // CASET/PASET ends are the panel geometry.
+    let caset = P10_INIT_STEPS[2];
+    let paset = P10_INIT_STEPS[3];
+    match (caset.kind, paset.kind) {
+        (
+            InitStepKind::Dcs(DcsCommand::Vendor {
+                opcode: 0x2A,
+                params: &[0, 0, hi, lo],
+            }),
+            InitStepKind::Dcs(DcsCommand::Vendor {
+                opcode: 0x2B,
+                params: &[0, 0, phi, plo],
+            }),
+        ) if u32::from(hi) * 256 + u32::from(lo) + 1 == PANEL_WIDTH
+            && u32::from(phi) * 256 + u32::from(plo) + 1 == PANEL_HEIGHT => {}
+        _ => return TestResult::Fail("CASET/PASET geometry"),
+    }
+    if P10_DSC_PPS.len() != 128 || P10_DATA_LANES != 4 {
+        return TestResult::Fail("p10 DSC/lane facts");
+    }
+    // Mode timings: clock = htotal*vtotal*hz/1000 (vendor
+    // rounding), 90Hz is 1.5x the 60Hz clock.
+    for m in [P10_MODE_60, P10_MODE_90] {
+        let expect = m.htotal * m.vtotal * u32::from(m.refresh_hz) / 1000;
+        if m.clock_khz.abs_diff(expect) > 1 {
+            return TestResult::Fail("p10 mode clock");
+        }
+    }
+    // Revision gating: PreEvt1 drops the EM-off pair, Evt1
+    // adds IRC, PostEvt1 keeps EM-off but no IRC.
+    let count = |rev| {
+        p10_enable_sequence(rev, 60, false, false, false)
+            .unwrap()
+            .len()
+    };
+    let (pre, evt1, post) = (
+        count(PanelRev::PreEvt1),
+        count(PanelRev::Evt1),
+        count(PanelRev::PostEvt1),
+    );
+    if post != pre + 2 || evt1 != post + P10_EVT1_IRC_STEPS.len() {
+        return TestResult::Fail("p10 revision gating counts");
+    }
+    // Unevidenced refresh and WRCTRLD flags in the static
+    // sequence refuse rather than emit a guessed byte.
+    if p10_enable_sequence(PanelRev::Evt1, 120, false, false, false).is_ok()
+        || p10_enable_sequence(PanelRev::Evt1, 60, true, false, false).is_ok()
+        || p10_frequency_step(30).is_ok()
+    {
+        return TestResult::Fail("p10 unevidenced refresh/flags accepted");
+    }
+    // Full vendor init through the panel: sleep-out first
+    // with its 120ms delay, display-on last, DSC packets
+    // present, state On. Re-init refuses.
+    let mut kms = probed();
+    let mut sink = RecordingSink::default();
+    if kms
+        .panel_mut()
+        .init_p10_vendor(PanelRev::PostEvt1, 90, &mut sink)
+        .is_err()
+        || kms.panel().state() != PanelState::On
+        || sink.sent.first()
+            != Some(&DcsCommand::Vendor {
+                opcode: 0x11,
+                params: &[],
+            })
+        || sink.sent.last()
+            != Some(&DcsCommand::Vendor {
+                opcode: 0x29,
+                params: &[],
+            })
+        || sink.delays_ms != [120]
+        || sink.packets.len() != 2
+        || sink.packets[0] != (0x07, alloc::vec![1])
+        || sink.packets[1].0 != 0x0A
+        || sink.packets[1].1 != P10_DSC_PPS
+    {
+        return TestResult::Fail("p10 vendor init sequence");
+    }
+    if kms
+        .panel_mut()
+        .init_p10_vendor(PanelRev::PostEvt1, 90, &mut sink)
+        .is_ok()
+    {
+        return TestResult::Fail("p10 double init");
+    }
+    // 90Hz frequency step is in the sent stream; 60Hz differs.
+    if !sink.sent.contains(&DcsCommand::Vendor {
+        opcode: 0x60,
+        params: &[0x08],
+    }) {
+        return TestResult::Fail("p10 90Hz frequency step");
+    }
+    // Vendor off: display off + sleep in + 120ms, idempotent.
+    sink.sent.clear();
+    sink.delays_ms.clear();
+    if kms.panel_mut().off_p10_vendor(&mut sink).is_err()
+        || sink.sent
+            != [
+                DcsCommand::Vendor {
+                    opcode: 0x28,
+                    params: &[],
+                },
+                DcsCommand::Vendor {
+                    opcode: 0x10,
+                    params: &[],
+                },
+            ]
+        || sink.delays_ms != [120]
+        || kms.panel().state() != PanelState::Off
+    {
+        return TestResult::Fail("p10 vendor off sequence");
+    }
+    // WRCTRLD byte composition.
+    if p10_wrctrld(false, false, false) != 0x20
+        || p10_wrctrld(true, false, true) != 0xE8
+        || p10_wrctrld(false, true, false) != 0x30
+    {
+        return TestResult::Fail("p10 WRCTRLD composition");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gs201_decon",
+    smoke_gs201_panel_p10_init_fixtures
+);
+
+fn smoke_gs201_panel_p10_brightness_level() -> TestResult {
+    // 11-bit little-endian wire order, range 4..=4095.
+    match brightness_level_command(1023) {
+        Ok(DcsCommand::WriteBrightnessLevel([0xFF, 0x03])) => {}
+        _ => return TestResult::Fail("brightness level encoding"),
+    }
+    let p = dsi_encode(&brightness_level_command(4095).unwrap());
+    if p.data_type != 0x39 || p.payload != [0x51, 0xFF, 0x0F] {
+        return TestResult::Fail("brightness level packet");
+    }
+    for bad in [0, 3, 4096] {
+        if brightness_level_command(bad).is_ok() {
+            return TestResult::Fail("brightness level out of range");
+        }
+    }
+    // Through the panel: sent while On, recorded-only dark
+    // (nothing sent), refused before init.
+    let mut kms = probed();
+    let mut sink = RecordingSink::default();
+    if kms
+        .panel_mut()
+        .set_brightness_level(1023, &mut sink)
+        .is_ok()
+    {
+        return TestResult::Fail("brightness level before init");
+    }
+    kms.panel_mut()
+        .init_p10_vendor(PanelRev::PreEvt1, 60, &mut sink)
+        .unwrap();
+    sink.sent.clear();
+    if kms
+        .panel_mut()
+        .set_brightness_level(2047, &mut sink)
+        .is_err()
+        || sink.sent != [DcsCommand::WriteBrightnessLevel([0xFF, 0x07])]
+    {
+        return TestResult::Fail("brightness level while On");
+    }
+    kms.panel_mut().off_p10_vendor(&mut sink).unwrap();
+    sink.sent.clear();
+    if kms
+        .panel_mut()
+        .set_brightness_level(512, &mut sink)
+        .is_err()
+        || !sink.sent.is_empty()
+    {
+        return TestResult::Fail("brightness level lit a dark panel");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gs201_decon",
+    smoke_gs201_panel_p10_brightness_level
+);
+
+fn boot_display() -> BootDisplay {
+    BootDisplay {
+        fb_base: 0xfac0_0000,
+        fb_size: 1080 * 2400 * 4,
+        width: 1080,
+        height: 2400,
+        pitch: 1080 * 4,
+        trig_con: Some(TRIGGER_LEAD_BOOT_MASKED),
+        simpledrm_published: true,
+    }
+}
+
+fn smoke_gs201_simpledrm_decon_handoff() -> TestResult {
+    let kms = probed();
+    let lead = TriggerEvidence::CommunityLeadUnverified;
+    // Happy path: check -> unmask (lead write) -> evict ->
+    // hold -> register, in that order.
+    let mut h = Handoff::new(boot_display());
+    if h.run(&kms, lead).is_err() || h.state() != HandoffState::DeconOwns {
+        return TestResult::Fail("handoff happy path");
+    }
+    match h.actions() {
+        [HandoffAction::CheckBootState { .. }, HandoffAction::WriteTrigger(w), HandoffAction::EvictSimpledrm { base, size }, HandoffAction::HoldAperture { .. }, HandoffAction::RegisterDeconCard]
+            if w.value == 0x3061
+                && w.unverified_lead
+                && *base == 0xfac0_0000
+                && *size == 1080 * 2400 * 4 => {}
+        _ => return TestResult::Fail("handoff action order"),
+    }
+    // No rollback after registration.
+    if h.rollback(&kms, lead).is_ok() {
+        return TestResult::Fail("handoff rollback after register");
+    }
+    // Without the lead: stops at unmask, simpledrm not
+    // evicted, rollback restores nothing (nothing written).
+    let mut h = Handoff::new(boot_display());
+    if h.run(&kms, TriggerEvidence::Unknown).is_ok()
+        || h.state() != HandoffState::BootStateChecked
+        || h.actions().len() != 1
+    {
+        return TestResult::Fail("handoff without lead evicted simpledrm");
+    }
+    if h.rollback(&kms, lead).is_err() || h.state() != HandoffState::RolledBack {
+        return TestResult::Fail("handoff early rollback");
+    }
+    // No TRIG_CON read-back: fail closed, no blind write.
+    let mut boot = boot_display();
+    boot.trig_con = None;
+    let mut h = Handoff::new(boot);
+    if h.run(&kms, lead).is_ok() || h.actions().len() != 1 {
+        return TestResult::Fail("handoff blind trigger write");
+    }
+    // Already unmasked (init did it): no write emitted.
+    let mut boot = boot_display();
+    boot.trig_con = Some(TRIGGER_LEAD_UNMASKED);
+    let mut h = Handoff::new(boot);
+    if h.run(&kms, lead).is_err()
+        || h.actions()
+            .iter()
+            .any(|a| matches!(a, HandoffAction::WriteTrigger(_)))
+    {
+        return TestResult::Fail("handoff rewrote unmasked trigger");
+    }
+    // Wrong geometry refuses before any action.
+    let mut boot = boot_display();
+    boot.width = 1440;
+    let mut h = Handoff::new(boot);
+    if h.run(&kms, lead).is_ok() || !h.actions().is_empty() {
+        return TestResult::Fail("handoff wrong geometry");
+    }
+    // Rollback after eviction restores boot trigger bits.
+    let mut h = Handoff::new(boot_display());
+    h.check_boot_state().unwrap();
+    h.unmask_trigger(&kms, lead).unwrap();
+    h.evict_simpledrm().unwrap();
+    if h.rollback(&kms, lead).is_err() || h.state() != HandoffState::RolledBack {
+        return TestResult::Fail("handoff rollback state");
+    }
+    match h.actions().last() {
+        Some(HandoffAction::RestoreTrigger(w)) if w.value == TRIGGER_LEAD_BOOT_MASKED => {}
+        _ => return TestResult::Fail("handoff rollback restore write"),
+    }
+    // Out-of-order transitions refuse.
+    let mut h = Handoff::new(boot_display());
+    if h.evict_simpledrm().is_ok() || h.register_decon().is_ok() {
+        return TestResult::Fail("handoff out-of-order transition");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gs201_decon",
+    smoke_gs201_simpledrm_decon_handoff
+);

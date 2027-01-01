@@ -47,21 +47,47 @@
 //!   cells are carried, never interpreted. Refresh rate is
 //!   not stated in the DT evidence: `[unknown]`, modelled as
 //!   `None`, never invented.
-//! - Panel init sequence: `[unknown]`. No DCS init table is
-//!   in the DT evidence, so [`Panel::init`] fails closed
-//!   unless the caller supplies a sequence as evidence data.
-//!   The same holds for the DECON command-mode trigger: the
-//!   only lead is a community simplefb unmask write
-//!   `0x1c240030 = 0x3061` `[source: omamobile device.conf,
-//!   via the M0 audit]`, register semantics unverified. It
-//!   is emitted only when the caller explicitly presents
-//!   that lead as evidence, labelled unverified.
+//! - Panel init sequence: not in DT, but the vendor table is
+//!   public GPL source (round 4, below): Google's
+//!   `panel-samsung-s6e3fc3-p10.c` in
+//!   `kernel/google-modules/display` at `17f49979bfde`
+//!   (GPL-2.0-only; tables transcribed with credit, dated
+//!   2026-12-31). [`Panel::init`] still fails closed without
+//!   presented evidence; the transcribed table is presented
+//!   explicitly via [`Panel::init_p10_vendor`], never run
+//!   implicitly. Its LHBM gamma step reads panel NVM in the
+//!   vendor driver and is NOT transcribed: named remainder.
+//! - DECON command-mode trigger: community lead only,
+//!   fail-closed, never a default (task rule, unchanged).
+//!   Evidence hunt (round 4) graded it: omamobile's panther
+//!   bring-up record (`device/panther/BRINGUP-M1.md` +
+//!   `device.conf` `SIMPLEFB_TRIG_CON`) read DECON0
+//!   `TRIG_CON` (`0x1c240030`) as `0x3070` (ABL-masked),
+//!   wrote `0x3061` once by hand, read it back, and the
+//!   panel switched logo -> Linux console; boot 3 moved the
+//!   write into init and simpledrm showed the console with
+//!   no manual step. Their `gs-decon.c`
+//!   (`omamobile/linux-omamobile` @ `0ae2eef909f4`, GPL-2.0)
+//!   names the bits: `HW_TRIG_MASK_DECON` BIT(4),
+//!   `HW_TRIG_EN` BIT(0), and unmasks by read-modify-write
+//!   preserving every other bit (`0x3070 -> 0x3061` is
+//!   exactly clear-bit4/set-bit0). That is silicon-observed
+//!   on panther by that project, but it is still not
+//!   verified on Daniel's device or against a TRM, so this
+//!   model emits it only when the caller explicitly
+//!   presents the lead, labelled `unverified_lead`.
 //! - DCS opcodes and DSI packet data types below are the
 //!   MIPI DCS/DSI standards (sleep in/out, display on/off,
 //!   write display brightness), not panel-specific data.
-//!   Whether this panel honours each one, its brightness
-//!   curve/maximum, and any vendor unlock prefix are
-//!   `[unknown]` and named in the remainder.
+//!   Vendor facts now evidenced from the p10 driver above:
+//!   modes 1080x2400@60/90Hz (timings in
+//!   [`P10_MODE_60`]/[`P10_MODE_90`]), 4 DSI data lanes,
+//!   DSC on (2 slices), brightness level 4..=4095 (default
+//!   1023) written 11-bit little-endian after `0x51`, and
+//!   the `0xF0 0x5A 0x5A` test-key unlock prefix. Refresh
+//!   and lane count therefore have a cited source, but the
+//!   seams below still require explicit presentation:
+//!   nothing silicon-unrun becomes a silent default.
 //! - Regulators/power domains (#5679): `vci`/`vddi` and the
 //!   disp power domain are bootloader-owned. This model may
 //!   request power-up; it refuses rail disable, voltage
@@ -82,15 +108,27 @@
 //! brightness curve/maximum are evidence inputs, refused
 //! when unevidenced, never defaulted).
 //!
+//! Round 4 (#5684/#5683 child) adds: the trigger evidence
+//! grade above as RMW/classify/restore fixtures (still
+//! lead-only), the transcribed p10 init/off/frequency/
+//! WRCTRLD/brightness/DSC-PPS sequence fixtures with
+//! revision gating and post-command delays, and the
+//! simpledrm -> DECON handoff state machine (boot-state
+//! check, lead-only trigger unmask, aperture eviction of
+//! simpledrm before DECON card registration, rollback that
+//! restores the boot trigger bits and leaves simpledrm
+//! owning the display).
+//!
 //! ## Remainder (named, not hidden)
 //!
-//! DECON/DSIM register programming (window/plane config,
-//! DPHY PLL/timing, DSC, command-mode TE trigger timing),
-//! the S6E3FC3 vendor init/brightness-calibration sequences,
-//! refresh-rate and lane-count evidence, SysMMU binding
-//! (#5680), clock/PD readback, wiring this model into the
-//! DRM ioctl/card registry so userspace atomic commits reach
-//! it, and all silicon validation.
+//! DECON/DSIM register programming beyond the trigger lead
+//! (window/plane config, DPP shadow update, DPHY
+//! PLL/timing, TE IRQ wiring), LHBM gamma (panel-NVM read),
+//! panel revision readback (DDIC id), SysMMU binding
+//! (#5680), clock/PD readback, DT probe plumbing and wiring
+//! this model into the DRM ioctl/card registry so userspace
+//! atomic commits reach it, and all silicon validation on
+//! Daniel's device.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -412,8 +450,16 @@ pub enum DcsCommand {
     DisplayOff,
     DisplayOn,
     /// Write display brightness, one parameter byte.
-    /// Curve/maximum on this panel: `[unknown]`.
+    /// The legacy model path; the vendor p10 path is
+    /// 11-bit ([`Self::WriteBrightnessLevel`]).
     WriteBrightness(u8),
+    /// Vendor p10 brightness: `0x51` + level 4..=4095
+    /// little-endian. The vendor driver byte-swaps the
+    /// level then calls `mipi_dsi_dcs_set_display_brightness`
+    /// (which emits `0x51, br>>8, br&0xff`), so the wire
+    /// order is low byte first. Construct via
+    /// [`brightness_level_command`], which range-checks.
+    WriteBrightnessLevel([u8; 2]),
     /// A caller-supplied vendor command, presented as
     /// evidence data (e.g. a transcribed init table). This
     /// model never fabricates these.
@@ -430,7 +476,7 @@ impl DcsCommand {
             Self::SleepOut => 0x11,
             Self::DisplayOff => 0x28,
             Self::DisplayOn => 0x29,
-            Self::WriteBrightness(_) => 0x51,
+            Self::WriteBrightness(_) | Self::WriteBrightnessLevel(_) => 0x51,
             Self::Vendor { opcode, .. } => *opcode,
         }
     }
@@ -438,6 +484,7 @@ impl DcsCommand {
     pub fn params(&self) -> &[u8] {
         match self {
             Self::WriteBrightness(v) => core::slice::from_ref(v),
+            Self::WriteBrightnessLevel(bytes) => bytes,
             Self::Vendor { params, .. } => params,
             _ => &[],
         }
@@ -470,17 +517,47 @@ pub fn dsi_encode(cmd: &DcsCommand) -> DsiPacket {
 /// register programming is `[unknown]` remainder.
 pub trait DcsSink: core::fmt::Debug {
     fn send(&mut self, cmd: DcsCommand) -> Result<(), DeconError>;
+    /// Post-command delay (vendor `delay_ms`: sleep after
+    /// the command, `panel-samsung-drv.c` send_cmd_set).
+    /// Default: a fixture sink may ignore timing; a silicon
+    /// sink must actually wait.
+    fn delay_ms(&mut self, _ms: u16) -> Result<(), DeconError> {
+        Ok(())
+    }
+    /// Raw DSI packet that is not a DCS command (DSC
+    /// compression mode `0x07`, picture parameter set
+    /// `0x0A`). Default fails closed: a sink that cannot
+    /// emit it must not silently drop DSC setup.
+    fn send_packet(&mut self, _data_type: u8, _payload: &[u8]) -> Result<(), DeconError> {
+        Err(DeconError::UnknownSequence(
+            "DSI non-DCS packet sink (DSC PPS/compression)",
+        ))
+    }
 }
 
 /// Recording sink for fixture tests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecordingSink {
     pub sent: Vec<DcsCommand>,
+    /// Post-command delays, in order (non-zero only).
+    pub delays_ms: Vec<u16>,
+    /// Non-DCS DSI packets: (data_type, payload).
+    pub packets: Vec<(u8, Vec<u8>)>,
 }
 
 impl DcsSink for RecordingSink {
     fn send(&mut self, cmd: DcsCommand) -> Result<(), DeconError> {
         self.sent.push(cmd);
+        Ok(())
+    }
+    fn delay_ms(&mut self, ms: u16) -> Result<(), DeconError> {
+        if ms != 0 {
+            self.delays_ms.push(ms);
+        }
+        Ok(())
+    }
+    fn send_packet(&mut self, data_type: u8, payload: &[u8]) -> Result<(), DeconError> {
+        self.packets.push((data_type, payload.to_vec()));
         Ok(())
     }
 }
@@ -1579,5 +1656,713 @@ impl DeconKms {
         }
         self.flip_pending = false;
         Ok(self.frame_seq)
+    }
+}
+
+// ── Round 4: trigger evidence, p10 init fixtures, handoff ──
+
+/// `TRIG_CON` offset in the DECON main window, and the two
+/// bits the community `gs-decon.c` names (see header).
+/// Lead-classified: usable only with
+/// [`TriggerEvidence::CommunityLeadUnverified`] presented.
+pub const TRIG_CON_HW_TRIG_MASK: u32 = 1 << 4;
+pub const TRIG_CON_HW_TRIG_EN: u32 = 1 << 0;
+/// Value ABL leaves on panther (masked) and the unmasked
+/// value, both read back on silicon by omamobile.
+pub const TRIGGER_LEAD_BOOT_MASKED: u32 = 0x3070;
+pub const TRIGGER_LEAD_UNMASKED: u32 = TRIGGER_LEAD_VALUE;
+
+/// How a read-back `TRIG_CON` classifies under the lead's
+/// bit semantics. `Other` is not an error in the register;
+/// it is this model refusing to guess at bits it has no
+/// evidence for beyond mask/enable.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TriggerState {
+    /// Mask set, enable clear: ABL boot state, no frames.
+    Masked,
+    /// Mask clear, enable set: frames run on TE.
+    Unmasked,
+    /// Any other mask/enable combination.
+    Other,
+}
+
+pub fn classify_trigger(value: u32) -> TriggerState {
+    match (
+        value & TRIG_CON_HW_TRIG_MASK != 0,
+        value & TRIG_CON_HW_TRIG_EN != 0,
+    ) {
+        (true, false) => TriggerState::Masked,
+        (false, true) => TriggerState::Unmasked,
+        _ => TriggerState::Other,
+    }
+}
+
+fn lead_write(base: u64, value: u32) -> MmioWrite {
+    MmioWrite {
+        addr: base + TRIGGER_LEAD_OFFSET,
+        value,
+        unverified_lead: true,
+    }
+}
+
+impl DeconKms {
+    /// Unmask the hardware trigger by RMW on a read-back
+    /// value: clear MASK, set EN, preserve every other bit
+    /// (`gs_decon_set_trigger(true)` shape). This is the
+    /// evidenced form of the lead; the absolute
+    /// `0x3061` write in [`Self::trigger_flip`] is only
+    /// correct when the boot value really is `0x3070`.
+    /// Fail-closed without the lead presented.
+    pub fn trigger_unmask_write(
+        &self,
+        current: u32,
+        evidence: TriggerEvidence,
+    ) -> Result<MmioWrite, DeconError> {
+        match evidence {
+            TriggerEvidence::Unknown => Err(DeconError::UnknownSequence(
+                "DECON TRIG_CON unmask (community lead not presented)",
+            )),
+            TriggerEvidence::CommunityLeadUnverified => Ok(lead_write(
+                self.decon_main().base,
+                (current & !TRIG_CON_HW_TRIG_MASK) | TRIG_CON_HW_TRIG_EN,
+            )),
+        }
+    }
+
+    /// Mask the trigger (screen-off shape): set MASK,
+    /// preserve EN and all other bits. Same lead gating.
+    pub fn trigger_mask_write(
+        &self,
+        current: u32,
+        evidence: TriggerEvidence,
+    ) -> Result<MmioWrite, DeconError> {
+        match evidence {
+            TriggerEvidence::Unknown => Err(DeconError::UnknownSequence(
+                "DECON TRIG_CON mask (community lead not presented)",
+            )),
+            TriggerEvidence::CommunityLeadUnverified => Ok(lead_write(
+                self.decon_main().base,
+                current | TRIG_CON_HW_TRIG_MASK,
+            )),
+        }
+    }
+
+    /// Restore the boot mask/enable bits after a failed or
+    /// removed takeover, preserving bits changed since
+    /// (`gs_decon_restore_boot_trigger` shape).
+    pub fn trigger_restore_write(
+        &self,
+        current: u32,
+        boot: u32,
+        evidence: TriggerEvidence,
+    ) -> Result<MmioWrite, DeconError> {
+        match evidence {
+            TriggerEvidence::Unknown => Err(DeconError::UnknownSequence(
+                "DECON TRIG_CON restore (community lead not presented)",
+            )),
+            TriggerEvidence::CommunityLeadUnverified => {
+                let mask = TRIG_CON_HW_TRIG_MASK | TRIG_CON_HW_TRIG_EN;
+                Ok(lead_write(
+                    self.decon_main().base,
+                    (current & !mask) | (boot & mask),
+                ))
+            }
+        }
+    }
+}
+
+/// Panel revision class for vendor sequence gating.
+/// Vendor rev bits: PROTO1..EVT1(BIT3)..PVT(BIT8); the
+/// init table gates two steps at `>= EVT1` and the IRC
+/// table runs only at exactly EVT1. Reading the real rev
+/// (DDIC id) is silicon remainder, so callers present it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PanelRev {
+    PreEvt1,
+    Evt1,
+    PostEvt1,
+}
+
+/// Which revisions a step applies to.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RevGate {
+    All,
+    Evt1OrLater,
+    Evt1Only,
+}
+
+impl RevGate {
+    pub fn applies(self, rev: PanelRev) -> bool {
+        match self {
+            Self::All => true,
+            Self::Evt1OrLater => rev != PanelRev::PreEvt1,
+            Self::Evt1Only => rev == PanelRev::Evt1,
+        }
+    }
+}
+
+/// One step of a transcribed vendor sequence.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum InitStepKind {
+    Dcs(DcsCommand),
+    /// DSI compression-mode packet (type `0x07`).
+    CompressionMode(bool),
+    /// DSI picture-parameter-set packet (type `0x0A`),
+    /// payload is the vendor PPS table verbatim.
+    PictureParameterSet(&'static [u8]),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct InitStep {
+    pub kind: InitStepKind,
+    /// Delay after this step (vendor `delay_ms`).
+    pub delay_ms_after: u16,
+    pub rev: RevGate,
+}
+
+const fn dcs(opcode: u8, params: &'static [u8]) -> InitStep {
+    InitStep {
+        kind: InitStepKind::Dcs(DcsCommand::Vendor { opcode, params }),
+        delay_ms_after: 0,
+        rev: RevGate::All,
+    }
+}
+const fn dcs_delay(opcode: u8, params: &'static [u8], delay_ms_after: u16) -> InitStep {
+    InitStep {
+        kind: InitStepKind::Dcs(DcsCommand::Vendor { opcode, params }),
+        delay_ms_after,
+        rev: RevGate::All,
+    }
+}
+const fn dcs_rev(opcode: u8, params: &'static [u8], rev: RevGate) -> InitStep {
+    InitStep {
+        kind: InitStepKind::Dcs(DcsCommand::Vendor { opcode, params }),
+        delay_ms_after: 0,
+        rev,
+    }
+}
+
+/// Reset GPIO timing from `exynos_panel_reset`: high 5ms,
+/// low 5ms, high 10ms, then init. Modelled as data; the
+/// GPIO itself is pinctrl (#5678) remainder.
+pub const P10_RESET_TIMING_MS: [u16; 3] = [5, 5, 10];
+
+/// `s6e3fc3_p10_init_cmds` transcribed verbatim (Google
+/// `panel-samsung-s6e3fc3-p10.c` @ `17f49979bfde`,
+/// GPL-2.0-only, transcribed 2026-12-31): sleep out +
+/// 120ms, TE on, CASET 0..=1079, PASET 0..=2399 (the
+/// 1080x2400 geometry in DCS form), then the test-key
+/// frequency/LTPS block. CASET/PASET ends cross-check
+/// [`PANEL_WIDTH`]/[`PANEL_HEIGHT`] in fixtures.
+pub const P10_INIT_STEPS: &[InitStep] = &[
+    dcs_delay(0x11, &[], 120),            // sleep out
+    dcs(0x35, &[]),                       // TE on
+    dcs(0x2A, &[0x00, 0x00, 0x04, 0x37]), // CASET
+    dcs(0x2B, &[0x00, 0x00, 0x09, 0x5F]), // PASET
+    dcs(0xF0, &[0x5A, 0x5A]),             // test key on
+    dcs(0xB0, &[0x27, 0xF2]),
+    dcs(0xF2, &[0x00]), // FQ CON
+    dcs(0xB0, &[0x0E, 0xF2]),
+    dcs(0xF2, &[0x04, 0xD4]),
+    dcs(0xB0, &[0x4C, 0xF6]),
+    dcs(0xF6, &[0x48, 0x21]),
+    dcs(0xB0, &[0x88, 0xCB]),
+    dcs(0xCB, &[0x2D, 0x22]),
+    dcs(0xB0, &[0x8E, 0xCB]),
+    dcs(0xCB, &[0x2D, 0x22]),
+    dcs(0xB0, &[0xA6, 0xCB]),
+    dcs(0xCB, &[0x05, 0x18, 0x22, 0x21]),
+    dcs(0xB0, &[0xBF, 0xCB]),
+    dcs(0xCB, &[0x09, 0x28]),
+    dcs(0xB0, &[0xC5, 0xCB]),
+    dcs(0xCB, &[0x09, 0x28]),
+    dcs_rev(0xB0, &[0xDF, 0x66], RevGate::Evt1OrLater),
+    dcs_rev(0x66, &[0x71], RevGate::Evt1OrLater), // EM off
+    dcs(0xF7, &[0x0F]),                           // freq update
+    dcs(0xF0, &[0xA5, 0xA5]),                     // test key off
+];
+
+/// `s6e3fc3_p10_evt1_irc_setting_cmds` (EVT1 only).
+pub const P10_EVT1_IRC_STEPS: &[InitStep] = &[
+    dcs(0xF0, &[0x5A, 0x5A]),
+    dcs(0xB0, &[0x28, 0xF2]),
+    dcs(0xF2, &[0xCC]),
+    dcs(0xB0, &[0x01, 0x18, 0x68]),
+    dcs(
+        0x68,
+        &[
+            0xE2, 0x0A, 0x0A, 0x0A, 0x82, 0x0E, 0xCB, 0x80, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x90,
+        ],
+    ),
+    dcs(0xB0, &[0x00, 0x28, 0xF2]),
+    dcs(0xF2, &[0xC4]),
+    dcs(0xF7, &[0x0F]),
+    dcs(0xF0, &[0xA5, 0xA5]),
+];
+
+/// `s6e3fc3_p10_lhbm_location_cmds`. The LHBM gamma
+/// write that precedes it in vendor enable reads panel
+/// NVM and is not transcribed (remainder).
+pub const P10_LHBM_LOCATION_STEPS: &[InitStep] = &[
+    dcs(0xF0, &[0x5A, 0x5A]),
+    dcs(0xF1, &[0x5A, 0x5A]),
+    dcs(0xB0, &[0x28, 0xF2]),
+    dcs(0xF2, &[0xCC]),
+    dcs(0xB0, &[0x01, 0x33, 0x68]),
+    dcs(0x68, &[0xCC]),
+    dcs(0xB0, &[0x01, 0x34, 0x68]),
+    dcs(0x68, &[0x21, 0xC6, 0xB1, 0x63]),
+    dcs(0xB0, &[0x00, 0x28, 0xF2]),
+    dcs(0xF2, &[0xC4]),
+    dcs(0xF1, &[0xA5, 0xA5]),
+    dcs(0xF0, &[0xA5, 0xA5]),
+];
+
+/// `s6e3fc3_p10_off_cmds`: display off, sleep in + 120ms.
+pub const P10_OFF_STEPS: &[InitStep] = &[dcs(0x28, &[]), dcs_delay(0x10, &[], 120)];
+
+/// Vendor DSC PPS table (`PPS_SETTING`, 128 bytes).
+pub const P10_DSC_PPS: &[u8] = &[
+    0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x09, 0x60, 0x04, 0x38, 0x00, 0x30, 0x02, 0x1C, 0x02, 0x1C,
+    0x02, 0x00, 0x02, 0x0E, 0x00, 0x20, 0x04, 0xA6, 0x00, 0x07, 0x00, 0x0C, 0x02, 0x0B, 0x02, 0x1F,
+    0x18, 0x00, 0x10, 0xF0, 0x03, 0x0C, 0x20, 0x00, 0x06, 0x0B, 0x0B, 0x33, 0x0E, 0x1C, 0x2A, 0x38,
+    0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7B, 0x7D, 0x7E, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40,
+    0x09, 0xBE, 0x19, 0xFC, 0x19, 0xFA, 0x19, 0xF8, 0x1A, 0x38, 0x1A, 0x78, 0x1A, 0xB6, 0x2A, 0xF6,
+    0x2B, 0x34, 0x2B, 0x74, 0x3B, 0x74, 0x6B, 0xF4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Vendor panel facts (`samsung_s6e3fc3_p10` desc).
+pub const P10_DATA_LANES: u32 = 4;
+pub const P10_BRIGHTNESS_MIN: u16 = 4;
+pub const P10_BRIGHTNESS_MAX: u16 = 4095;
+pub const P10_BRIGHTNESS_DEFAULT: u16 = 1023;
+
+/// Vendor mode timing (porches from `s6e3fc3_p10_modes`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PanelTiming {
+    pub refresh_hz: u16,
+    pub clock_khz: u32,
+    pub htotal: u32,
+    pub vtotal: u32,
+    pub width_mm: u32,
+    pub height_mm: u32,
+    pub dsc_slices: u32,
+    pub dsc_slice_height: u32,
+}
+
+pub const P10_MODE_60: PanelTiming = PanelTiming {
+    refresh_hz: 60,
+    clock_khz: 168_498,
+    htotal: 1080 + 32 + 12 + 26,
+    vtotal: 2400 + 12 + 4 + 26,
+    width_mm: 66,
+    height_mm: 146,
+    dsc_slices: 2,
+    dsc_slice_height: 48,
+};
+pub const P10_MODE_90: PanelTiming = PanelTiming {
+    refresh_hz: 90,
+    clock_khz: 252_747,
+    ..P10_MODE_60
+};
+
+/// Refresh rates the vendor table evidences. Presenting
+/// this to [`resolve_panel_mode`] is the caller's explicit
+/// evidence act; it is not wired as a default.
+pub const P10_EVIDENCED_REFRESH_HZ: [u16; 2] = [60, 90];
+
+/// Frequency-change step (`s6e3fc3_p10_change_frequency`):
+/// `0x60, 0x08` for 90Hz, `0x60, 0x00` for 60Hz, anything
+/// else refused as the vendor driver refuses it.
+pub fn p10_frequency_step(refresh_hz: u16) -> Result<InitStep, DeconError> {
+    match refresh_hz {
+        60 => Ok(dcs(0x60, &[0x00])),
+        90 => Ok(dcs(0x60, &[0x08])),
+        _ => Err(DeconError::InvalidMode),
+    }
+}
+
+/// WRCTRLD (`0x53`) value: brightness-control bit always,
+/// plus HBM/local-HBM/dimming bits as requested
+/// (`s6e3fc3_p10_update_wrctrld`).
+pub fn p10_wrctrld(hbm: bool, local_hbm: bool, dimming: bool) -> u8 {
+    let mut val = 0x20; // BCTRL
+    if hbm {
+        val |= 0xC0;
+    }
+    if local_hbm {
+        val |= 0x10;
+    }
+    if dimming {
+        val |= 0x08;
+    }
+    val
+}
+
+/// Range-checked 11-bit brightness command.
+pub fn brightness_level_command(level: u16) -> Result<DcsCommand, DeconError> {
+    if !(P10_BRIGHTNESS_MIN..=P10_BRIGHTNESS_MAX).contains(&level) {
+        return Err(DeconError::InvalidState(
+            "p10 brightness level outside 4..=4095",
+        ));
+    }
+    Ok(DcsCommand::WriteBrightnessLevel([
+        (level & 0xff) as u8,
+        (level >> 8) as u8,
+    ]))
+}
+
+/// The vendor enable sequence as steps, in vendor order:
+/// init table, EVT1 IRC, frequency, LHBM location, DSC
+/// compression on + PPS + `0xC2 0x14` + `0x9D 0x01`,
+/// WRCTRLD (dimming/HBM state as given), display on.
+/// Excluded, named: reset GPIO (caller, [`P10_RESET_TIMING_MS`])
+/// and LHBM gamma (panel-NVM read, remainder). Revision
+/// gating is applied here so fixtures assert exactly what
+/// a given rev receives.
+pub fn p10_enable_sequence(
+    rev: PanelRev,
+    refresh_hz: u16,
+    hbm: bool,
+    local_hbm: bool,
+    dimming: bool,
+) -> Result<Vec<InitStep>, DeconError> {
+    let freq = p10_frequency_step(refresh_hz)?;
+    let mut steps: Vec<InitStep> = Vec::new();
+    steps.extend(
+        P10_INIT_STEPS
+            .iter()
+            .filter(|s| s.rev.applies(rev))
+            .copied(),
+    );
+    if rev == PanelRev::Evt1 {
+        steps.extend(
+            P10_EVT1_IRC_STEPS
+                .iter()
+                .filter(|s| s.rev.applies(rev))
+                .copied(),
+        );
+    }
+    steps.push(freq);
+    steps.extend(
+        P10_LHBM_LOCATION_STEPS
+            .iter()
+            .filter(|s| s.rev.applies(rev))
+            .copied(),
+    );
+    steps.push(InitStep {
+        kind: InitStepKind::CompressionMode(true),
+        delay_ms_after: 0,
+        rev: RevGate::All,
+    });
+    steps.push(InitStep {
+        kind: InitStepKind::PictureParameterSet(P10_DSC_PPS),
+        delay_ms_after: 0,
+        rev: RevGate::All,
+    });
+    steps.push(dcs(0xC2, &[0x14])); // PPS_MIC_OFF
+    steps.push(dcs(0x9D, &[0x01])); // PPS_DSC_EN
+                                    // WRCTRLD params are dynamic; encode via a leaked-free
+                                    // match on the three flag bits is overkill — the sink
+                                    // path below sends it directly. Here it is represented
+                                    // by the BCTRL-only step and corrected by caller flags
+                                    // in `init_p10_vendor`; sequence-only callers with
+                                    // flags set must use that path. Refuse flag combos
+                                    // here rather than emit a wrong byte.
+    if hbm || local_hbm || dimming {
+        return Err(DeconError::UnknownSequence(
+            "p10 WRCTRLD flag byte in static sequence (use init_p10_vendor)",
+        ));
+    }
+    steps.push(dcs(0x53, &[0x20]));
+    steps.push(dcs(0x29, &[])); // display on
+    Ok(steps)
+}
+
+impl Panel {
+    /// Initialise with the transcribed vendor sequence.
+    /// Explicit evidence presentation: revision and refresh
+    /// are caller-supplied (rev readback is remainder), the
+    /// LHBM gamma step is absent (named in the header), and
+    /// a sink that cannot emit DSC packets fails the init
+    /// closed with state left `Uninitialised`.
+    pub fn init_p10_vendor(
+        &mut self,
+        rev: PanelRev,
+        refresh_hz: u16,
+        sink: &mut dyn DcsSink,
+    ) -> Result<(), DeconError> {
+        if self.state != PanelState::Uninitialised {
+            return Err(DeconError::InvalidState("panel already initialised"));
+        }
+        let steps = p10_enable_sequence(rev, refresh_hz, false, false, false)?;
+        for step in &steps {
+            match step.kind {
+                InitStepKind::Dcs(cmd) => sink.send(cmd)?,
+                InitStepKind::CompressionMode(on) => sink.send_packet(0x07, &[on as u8])?,
+                InitStepKind::PictureParameterSet(pps) => sink.send_packet(0x0A, pps)?,
+            }
+            sink.delay_ms(step.delay_ms_after)?;
+        }
+        self.state = PanelState::On;
+        Ok(())
+    }
+
+    /// Vendor off sequence (display off, sleep in +120ms),
+    /// replacing the generic DPMS-off edges when the caller
+    /// presents the vendor table. State must be On/Standby.
+    pub fn off_p10_vendor(&mut self, sink: &mut dyn DcsSink) -> Result<(), DeconError> {
+        if self.state == PanelState::Uninitialised {
+            return Err(DeconError::InvalidState("vendor off before panel init"));
+        }
+        if self.state == PanelState::Off {
+            return Ok(());
+        }
+        for step in P10_OFF_STEPS {
+            if let InitStepKind::Dcs(cmd) = step.kind {
+                sink.send(cmd)?;
+            }
+            sink.delay_ms(step.delay_ms_after)?;
+        }
+        self.state = PanelState::Off;
+        Ok(())
+    }
+
+    /// 11-bit brightness through the vendor encoding.
+    /// Recorded while dark exactly like the byte path: the
+    /// level is stored and only sent while On. (DPMS wake
+    /// restores the byte-model value; mixing paths is the
+    /// caller's stated choice, disclosed here.)
+    pub fn set_brightness_level(
+        &mut self,
+        level: u16,
+        sink: &mut dyn DcsSink,
+    ) -> Result<(), DeconError> {
+        if self.state == PanelState::Uninitialised {
+            return Err(DeconError::InvalidState("brightness before panel init"));
+        }
+        let cmd = brightness_level_command(level)?;
+        if self.state == PanelState::On {
+            sink.send(cmd)?;
+        }
+        Ok(())
+    }
+}
+
+/// simpledrm -> DECON handoff (#5683 -> #5684).
+///
+/// Linux shape (`gs-decon` probe + aperture): check the
+/// bootloader left DECON running on the boot framebuffer,
+/// unmask the trigger (lead-only here), evict simpledrm
+/// from the boot aperture, hold the aperture so simpledrm
+/// cannot re-probe as a phantom second output, then
+/// register the DECON card. Any failure before registration
+/// rolls back: boot trigger bits restored, simpledrm left
+/// owning the display. This model emits ordered actions;
+/// executing them (MMIO, registry) is the silicon/DT
+/// remainder, so nothing here touches hardware.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HandoffState {
+    SimpledrmOwns,
+    BootStateChecked,
+    TriggerUnmasked,
+    ApertureEvicted,
+    DeconOwns,
+    /// Rolled back: simpledrm owns, boot trigger restored.
+    RolledBack,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffAction {
+    /// Verify DECON scans the boot fb at panel geometry.
+    CheckBootState {
+        fb_base: u64,
+        width: u32,
+        height: u32,
+    },
+    /// Lead-labelled TRIG_CON write.
+    WriteTrigger(MmioWrite),
+    /// `aperture_remove_conflicting_devices` on the boot fb:
+    /// unplugs the simpledrm card (`sysfb::
+    /// remove_conflicting_framebuffers` in-tree).
+    EvictSimpledrm { base: u64, size: u64 },
+    /// Hold the aperture against simpledrm re-probe.
+    HoldAperture { base: u64, size: u64 },
+    /// Register the DECON DRM card (same uAPI shape).
+    RegisterDeconCard,
+    /// Rollback: restore boot trigger bits.
+    RestoreTrigger(MmioWrite),
+}
+
+/// Boot display facts the caller read from DT/registers.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BootDisplay {
+    pub fb_base: u64,
+    pub fb_size: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    /// Read-back TRIG_CON, if the caller read it.
+    pub trig_con: Option<u32>,
+    /// A simpledrm card is currently published.
+    pub simpledrm_published: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Handoff {
+    state: HandoffState,
+    boot: BootDisplay,
+    actions: Vec<HandoffAction>,
+}
+
+impl Handoff {
+    pub fn new(boot: BootDisplay) -> Self {
+        Self {
+            state: HandoffState::SimpledrmOwns,
+            boot,
+            actions: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> HandoffState {
+        self.state
+    }
+
+    pub fn actions(&self) -> &[HandoffAction] {
+        &self.actions
+    }
+
+    /// Geometry gate, before any action is emitted: the
+    /// boot fb must be the panel geometry with a sane
+    /// pitch/size, or DECON would take over a scanout it
+    /// cannot describe. Refusal leaves simpledrm owning.
+    pub fn check_boot_state(&mut self) -> Result<(), DeconError> {
+        if self.state != HandoffState::SimpledrmOwns {
+            return Err(DeconError::InvalidState("handoff check out of order"));
+        }
+        let b = &self.boot;
+        let row = b
+            .width
+            .checked_mul(4)
+            .ok_or(DeconError::InvalidPlane("boot fb pitch overflow"))?;
+        if b.width != PANEL_WIDTH
+            || b.height != PANEL_HEIGHT
+            || b.pitch < row
+            || b.fb_base == 0
+            || b.fb_size < u64::from(b.pitch) * u64::from(b.height)
+        {
+            return Err(DeconError::InvalidPlane(
+                "boot fb is not the panel scanout (handoff refused)",
+            ));
+        }
+        self.actions.push(HandoffAction::CheckBootState {
+            fb_base: b.fb_base,
+            width: b.width,
+            height: b.height,
+        });
+        self.state = HandoffState::BootStateChecked;
+        Ok(())
+    }
+
+    /// Unmask via the lead. Requires a read-back TRIG_CON:
+    /// without it the RMW has nothing evidenced to preserve,
+    /// so this fails closed instead of writing `0x3061`
+    /// blind. Already-unmasked is a no-write success.
+    pub fn unmask_trigger(
+        &mut self,
+        kms: &DeconKms,
+        evidence: TriggerEvidence,
+    ) -> Result<(), DeconError> {
+        if self.state != HandoffState::BootStateChecked {
+            return Err(DeconError::InvalidState("trigger unmask out of order"));
+        }
+        let current = self.boot.trig_con.ok_or(DeconError::UnknownSequence(
+            "TRIG_CON read-back (handoff RMW needs the boot value)",
+        ))?;
+        if classify_trigger(current) == TriggerState::Unmasked {
+            self.state = HandoffState::TriggerUnmasked;
+            return Ok(());
+        }
+        let write = kms.trigger_unmask_write(current, evidence)?;
+        self.actions.push(HandoffAction::WriteTrigger(write));
+        self.state = HandoffState::TriggerUnmasked;
+        Ok(())
+    }
+
+    /// Evict simpledrm and hold the aperture. Only after
+    /// the trigger step: evicting first would leave no
+    /// owner able to present if the unmask then refused.
+    pub fn evict_simpledrm(&mut self) -> Result<(), DeconError> {
+        if self.state != HandoffState::TriggerUnmasked {
+            return Err(DeconError::InvalidState("aperture eviction out of order"));
+        }
+        if self.boot.simpledrm_published {
+            self.actions.push(HandoffAction::EvictSimpledrm {
+                base: self.boot.fb_base,
+                size: self.boot.fb_size,
+            });
+        }
+        self.actions.push(HandoffAction::HoldAperture {
+            base: self.boot.fb_base,
+            size: self.boot.fb_size,
+        });
+        self.state = HandoffState::ApertureEvicted;
+        Ok(())
+    }
+
+    pub fn register_decon(&mut self) -> Result<(), DeconError> {
+        if self.state != HandoffState::ApertureEvicted {
+            return Err(DeconError::InvalidState(
+                "DECON registration before aperture eviction",
+            ));
+        }
+        self.actions.push(HandoffAction::RegisterDeconCard);
+        self.state = HandoffState::DeconOwns;
+        Ok(())
+    }
+
+    /// Roll back a handoff that has not registered: restore
+    /// boot trigger bits if we unmasked, leave simpledrm
+    /// owning. After registration there is no rollback —
+    /// removal is a driver remove, not a handoff undo.
+    pub fn rollback(
+        &mut self,
+        kms: &DeconKms,
+        evidence: TriggerEvidence,
+    ) -> Result<(), DeconError> {
+        match self.state {
+            HandoffState::DeconOwns => Err(DeconError::InvalidState(
+                "rollback after DECON registration",
+            )),
+            HandoffState::RolledBack => Ok(()),
+            HandoffState::TriggerUnmasked | HandoffState::ApertureEvicted => {
+                if let Some(boot) = self.boot.trig_con {
+                    if classify_trigger(boot) != TriggerState::Unmasked {
+                        // Current value after our unmask, as
+                        // modelled: mask cleared, enable set.
+                        let current = (boot & !TRIG_CON_HW_TRIG_MASK) | TRIG_CON_HW_TRIG_EN;
+                        let write = kms.trigger_restore_write(current, boot, evidence)?;
+                        self.actions.push(HandoffAction::RestoreTrigger(write));
+                    }
+                }
+                self.state = HandoffState::RolledBack;
+                Ok(())
+            }
+            _ => {
+                self.state = HandoffState::RolledBack;
+                Ok(())
+            }
+        }
+    }
+
+    /// Whole handoff in order, or the first refusal with
+    /// state left wherever it stopped (caller rolls back).
+    pub fn run(&mut self, kms: &DeconKms, evidence: TriggerEvidence) -> Result<(), DeconError> {
+        self.check_boot_state()?;
+        self.unmask_trigger(kms, evidence)?;
+        self.evict_simpledrm()?;
+        self.register_decon()
     }
 }

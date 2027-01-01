@@ -353,9 +353,9 @@ fixed-mode KMS card when no native display driver registered one.
     (virtio-gpu TRANSFER+FLUSH, native frontbuffer tracking). A plain
     DT simple-framebuffer has no hook and needs none the kernel knows
     of — the bootloader left the controller scanning the buffer out.
-    No display-controller trigger register is written; community
-    claims about one on GS201/DECON are unverified, and DECON KMS
-    owns it when it replaces this card with the same uAPI shape
+    No display-controller trigger register is written; the GS201/DECON
+    trigger is a community lead (see the `gs201_decon` paragraph below),
+    and DECON KMS owns it when it replaces this card with the same uAPI shape
     (one CRTC/encoder/connector, XRGB8888 primary, fixed mode).
   - A console adopted onto another scanout (an AMD external DP stream)
     no longer matches the boot framebuffer, so the card's copies are
@@ -485,6 +485,20 @@ publishes no KMS state, so such a card answered every KMS ioctl with
   `CONTROLLER` for the `Stage::Late` display and `amdgpu-usbc` initcalls,
   and the boot framebuffer record.
 - Every other family registers its card as before.
+
+GS201 DECON0/DSIM + S6E3FC3-p10 (`gs201_decon`, #5684) is a host/fixture
+model, not yet a registered card: DT-generic probe, atomic KMS/windows/
+blending, panel DPMS/brightness, and (round 4) the transcribed vendor p10
+init/off/frequency/WRCTRLD/DSC-PPS sequence fixtures with revision gating
+and post-command delays, 11-bit brightness, and the simpledrm -> DECON
+handoff state machine (boot-geometry check, lead-only `TRIG_CON` RMW
+unmask, aperture eviction of simpledrm before DECON registration, rollback
+restoring boot trigger bits). The community trigger lead
+(`0x1c240030`: ABL-masked `0x3070` -> unmasked `0x3061`, MASK BIT(4) /
+EN BIT(0)) is silicon-observed by omamobile on panther but remains an
+unverified lead here: emitted only when explicitly presented, labelled,
+never a default, and no blind write without a read-back value. Silicon,
+DT probe plumbing and registry/ioctl wiring are the named remainder.
 
 The `drivers/gpu/simpledrm` kernel tests cover the publication rule, the
 amdgpu rule, the fixed mode (including the 1080x2400 portrait panel
