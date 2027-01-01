@@ -16,16 +16,19 @@ pub(in crate::ath9k) struct Cell<T> {
     value: IrqSafeSpinLock<T>,
 }
 impl<T> Cell<T> {
+    #[track_caller]
     pub fn new(value: T) -> Self {
         Self {
             value: IrqSafeSpinLock::new(value),
         }
     }
+    #[track_caller]
     pub fn set(&self, value: T) {
         *self.value.lock() = value;
     }
 }
 impl<T: Copy> Cell<T> {
+    #[track_caller]
     pub fn get(&self) -> T {
         *self.value.lock()
     }
@@ -34,14 +37,17 @@ pub(in crate::ath9k) struct RefCell<T> {
     value: IrqSafeSpinLock<T>,
 }
 impl<T> RefCell<T> {
+    #[track_caller]
     pub fn new(value: T) -> Self {
         Self {
             value: IrqSafeSpinLock::new(value),
         }
     }
+    #[track_caller]
     pub fn borrow(&self) -> IrqSafeSpinLockGuard<'_, T> {
         self.value.lock()
     }
+    #[track_caller]
     pub fn borrow_mut(&self) -> IrqSafeSpinLockGuard<'_, T> {
         self.value.lock()
     }
@@ -423,15 +429,14 @@ impl Port for Arc<Model> {
         ),
         Error,
     > {
-        self.periodic_model_invoke(|| {
-            Ok((
-                self.ht
-                    .borrow()
-                    .as_ref()
-                    .ok_or(Error::State)?
-                    .initial_calibration(),
-                *self.wide.borrow(),
-            ))
+        self.periodic_model_invoke(|_| {
+            let initial = self
+                .ht
+                .borrow()
+                .as_ref()
+                .ok_or(Error::State)?
+                .initial_calibration();
+            Ok((initial, *self.wide.borrow()))
         })
     }
     fn periodic_read(&self, register: u64) -> Result<u32, Error> {
@@ -890,11 +895,13 @@ pub(in crate::ath9k) fn check_reclaimed(
     model: &Model,
     packet: &Packet<Arc<Model>>,
 ) -> Result<(), &'static str> {
+    let released = model.released.borrow().len();
+    let regions = model.regions.borrow().len();
     let registers = model.registers.borrow();
     let reg = |r| *registers.get(&r).unwrap_or(&0);
     if !packet.reclaimed()
-        || model.released.borrow().len() != 2 + TX_DEPTH + RX_DEPTH
-        || model.released.borrow().len() != model.regions.borrow().len()
+        || released != 2 + TX_DEPTH + RX_DEPTH
+        || released != regions
         || reg(QTXD) != 0x3ff
         || reg(RX_FILTER) != 0
         || reg(DIAG) & RX_PARK != RX_PARK

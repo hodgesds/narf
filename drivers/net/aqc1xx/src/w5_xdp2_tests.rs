@@ -3,7 +3,7 @@
 // Linux driver family: drivers/net/ethernet/aquantia/atlantic/. See LICENSES.md.
 
 //! Fixture tests for wave 5 lane xdp2: the owned `xdp_frame` (redirect and
-//! `ndo_xdp_xmit` without a copy), the RX page counters of stack-bound
+//! `ndo_xdp_xmit` across DMA domains), the RX page counters of stack-bound
 //! frames, `bpf_xdp_adjust_meta`, XSK redirect, cpumap and NAPI placement.
 //! Expected values are worked out from the Linux 7.4-rc5 sources named next
 //! to each check.
@@ -136,12 +136,10 @@ kernel_test_in!(
 );
 
 /// `aq_xdp_xmit` → `aq_nic_xmit_xdpf` → `aq_nic_map_xdp` for an `xdp_frame`
-/// another device handed over: the descriptor points at the frame's own DMA
-/// address (no copy), the EOP slot holds the frame, and `aq_ring_tx_clean`
-/// returns it (`xdp_return_frame_rx_napi`), which releases the source RX
-/// page. A ring `aq_ring_update_queue_state` stops is `NETDEV_TX_BUSY`: the frame is returned and
-/// `aq_xdp_xmit` reports `num_frames - drop`.
-fn smoke_aqc_w5_xdp2_ndo_xdp_xmit_maps_frame_in_place() -> TestResult {
+/// another device handed over. The source page is returned at handoff.
+/// The EOP slot holds the destination's DMA copy until TX completion.
+/// A busy ring returns the frame without posting a descriptor.
+fn smoke_aqc_w5_xdp2_ndo_xdp_xmit_owns_tx_mapping() -> TestResult {
     let (nic, name) = published_nic("aqw5xm%d");
     let rings = {
         let mut g = nic.lock();
@@ -189,12 +187,17 @@ fn smoke_aqc_w5_xdp2_ndo_xdp_xmit_maps_frame_in_place() -> TestResult {
         let (Ok(fa), Ok(fb)) = (a.into_xdp_frame(info), b.into_xdp_frame(info)) else {
             return TestResult::Fail("xdp_convert_buff_to_frame refused");
         };
-        let want = fa.data_seg().dma;
+        let source = fa.data_seg().cpu;
+        let payload = fa.view().data.to_vec();
         let sent = nic.aq_xdp_xmit_frames(alloc::vec![fa]);
         let seen = nic.with_ring0(true, |t| {
             let held = matches!(
                 t.tx_bufs.first().and_then(Option::as_ref).map(|b| &b.data),
-                Some(AqTxData::XdpFrame(_))
+                Some(AqTxData::XdpFrame(frame))
+                    if frame.data_seg().cpu != source
+                        && frame.data_seg().dma == t.buff_ring[0].pa
+                        && frame.view().data == payload
+                        && frame.owner().is_some()
             );
             (t.sw_tail, t.buff_ring[0], held)
         });
@@ -216,10 +219,10 @@ fn smoke_aqc_w5_xdp2_ndo_xdp_xmit_maps_frame_in_place() -> TestResult {
         let Some((tail, d0, held)) = seen else {
             return TestResult::Fail("no TX ring");
         };
-        if sent != 1 || tail != 1 || !held || d0.pa != want || d0.len != 120 || !d0.is_eop {
-            return TestResult::Fail("the frame was not mapped in place");
+        if sent != 1 || tail != 1 || !held || d0.len != 120 || !d0.is_eop {
+            return TestResult::Fail("the descriptor did not use the destination-owned frame");
         }
-        if held_ref != 2 || cleaned != Some(true) || after_clean != 1 {
+        if held_ref != 1 || cleaned != Some(true) || after_clean != 1 {
             return TestResult::Fail("the TX clean did not return the xdp_frame");
         }
         if busy != 0 || busy_ref_before != 2 || busy_ref_after != 1 {
@@ -234,7 +237,7 @@ fn smoke_aqc_w5_xdp2_ndo_xdp_xmit_maps_frame_in_place() -> TestResult {
 }
 kernel_test_in!(
     "drivers/net/aqc113",
-    smoke_aqc_w5_xdp2_ndo_xdp_xmit_maps_frame_in_place
+    smoke_aqc_w5_xdp2_ndo_xdp_xmit_owns_tx_mapping
 );
 
 /// `dev_map_enqueue_multi`: n - 1 `xdpf_clone`s (a fresh order-0 page,

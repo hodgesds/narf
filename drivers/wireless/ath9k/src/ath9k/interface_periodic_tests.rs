@@ -161,6 +161,18 @@ kernel_test_in!(
 fn measurement() -> Result<(), &'static str> {
     for protected in [false, true] {
         let (h, cap) = profile(protected);
+        // The outer grant check succeeds. Fail the first register read
+        // inside the live receipt, then confirm the intact receipt again.
+        let first_read = h.model.count.get() + 1;
+        h.model.fault.set(Some(first_read));
+        let failed = h.model.periodic_current();
+        h.model.fault.set(None);
+        check!(
+            failed == Err(crate::ath9k::packet::Error::Access)
+                && h.model.count.get() == first_read + 1
+                && h.model.periodic_current() == Ok(true),
+            "periodic receipt did not propagate an individual register fault"
+        );
         let base = { h.model.ht.borrow().clone().unwrap() };
         let identity = base.ba_identity();
         let epoch = { h.device.radio.try_lock().unwrap().receive_epoch() };

@@ -63,18 +63,17 @@ fn arrive(peer: [u8; 4], at: u32, len: usize, flags: u8) -> Vec<(u8, usize, u32)
     sent()
 }
 
-/// Milliseconds until the timer sends the ACK.
+/// Cycle at which the timer sends the ACK.
 fn timer(id: u32) -> Option<u64> {
-    let now = narf_scheduler::narf_time::now_cycles();
-    __with_tcb(id, |t| t.delayed_ack_deadline_cycles)
-        .filter(|&deadline| deadline != 0)
-        .map(|at| narf_scheduler::narf_time::cycles_to_ns(at.saturating_sub(now)) / 1_000_000)
+    __with_tcb(id, |t| t.delayed_ack_deadline_cycles).filter(|&deadline| deadline != 0)
 }
 
 /// `tcp_event_data_recv`: the first sixteen segments are acknowledged one by one. The next
 /// waits for `TCP_ATO_MIN`, 40 ms, and when nothing takes its ACK along until then, later
 /// ones wait for twice as long.
 fn smoke_first_segments_are_acknowledged_at_once() -> TestResult {
+    use narf_scheduler::narf_time::{now_cycles, ns_to_cycles};
+
     on_connection("tcp-rob-quick", |peer, id| {
         for i in 0..16 {
             check(
@@ -82,8 +81,17 @@ fn smoke_first_segments_are_acknowledged_at_once() -> TestResult {
                 "one of the first segments had to wait for its ACK",
             )?;
         }
+        // A gap between 20 and 40 ms grows the ATO. Give the peer a
+        // known gap and check the deadline across the receive operation.
+        let _ = __with_tcb_mut(id, |t| {
+            t.last_data_cycles = now_cycles().saturating_sub(ns_to_cycles(50_000_000));
+        });
+        let wait = ns_to_cycles(40_000_000);
+        let earliest = now_cycles() + wait;
+        let reply = arrive(peer, 160, 10, FLAG_PSH);
+        let latest = now_cycles() + wait;
         check(
-            arrive(peer, 160, 10, FLAG_PSH).is_empty() && matches!(timer(id), Some(20..=40)),
+            reply.is_empty() && timer(id).is_some_and(|at| (earliest..=latest).contains(&at)),
             "quick mode does not end, or the ACK does not wait for 40 ms",
         )?;
         let grown = counted([Mib::DelayedAcks], || send_owed_ack(id));

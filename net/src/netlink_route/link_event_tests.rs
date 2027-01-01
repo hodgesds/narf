@@ -492,7 +492,11 @@ fn a_lost_carrier_is_told_of_once_a_second() -> TestResult {
         iface::linkwatch_run_queue();
         let by_itself = carriers(DEV, &mut || {
             set(false);
-            let is_told = || HEARD.lock().iter().any(|m| is_about(m, DEV)).then_some(());
+            let is_told = || {
+                // The synchronous harness must run the worker queued by the timer.
+                let _ = narf_scheduler::poll_one_round_nested();
+                HEARD.lock().iter().any(|m| is_about(m, DEV)).then_some(())
+            };
             let _ = crate::rtnl::wait_for(10_000, is_told);
         });
         if by_itself != [false] || now() - start < SECOND_NS {

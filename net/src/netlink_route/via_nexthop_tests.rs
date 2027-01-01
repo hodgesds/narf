@@ -763,10 +763,15 @@ fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
         let mut hops = hop(oifs[0], RTA_VIA, &router);
         hops.extend_from_slice(&hop(oifs[1], RTA_VIA, &via(&ROUTER)));
         let several = route(&[(RTA_MULTIPATH, &hops)]);
+        // The IPv6 router is link-local. The IPv4 router needs a connected route.
+        if new(NET, &several) != -ENETUNREACH || way(1).is_some() {
+            return Err("an unreachable IPv4 router was accepted in a multipath route");
+        }
+        crate::iface::add_addr(DEVS[1], [192, 0, 2, 2], 24);
         let heard = told_of(NET, RTM_NEWROUTE, CREATE, &several);
         let mut shown = hop(oifs[0], RTA_VIA, &router);
         shown.extend_from_slice(&hop(oifs[1], RTA_GATEWAY, &ROUTER));
-        if !has(heard.last(), RTA_MULTIPATH, &shown) {
+        if heard.len() != 1 || !has(heard.last(), RTA_MULTIPATH, &shown) {
             return Err("next hops of both families are not shown as such");
         }
         if request_in(NET, RTM_DELROUTE, 0, &several) != 0 || way(1).is_some() {

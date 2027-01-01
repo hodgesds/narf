@@ -516,7 +516,10 @@ fn an_address_is_checked_as_linux_does() -> TestResult {
             let request = addr_request(len, dev, &[(rt::IFA_ADDRESS, &group[..])]);
             change(net, rt::RTM_DELADDR, 0, &request)
         };
-        if [del(200, NONE), del(200, dev), del(64, dev)] != [ENODEV, EINVAL, EADDRNOTAVAIL] {
+        // RTM_DELADDR checks the prefix length before looking up the device.
+        if [del(200, NONE), del(200, dev), del(128, NONE), del(64, dev)]
+            != [EINVAL, EINVAL, ENODEV, EADDRNOTAVAIL]
+        {
             return Err("RTM_DELADDR has not Linux's errnos");
         }
         if del(128, dev) != 0 || joined() {
