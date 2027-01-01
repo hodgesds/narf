@@ -14,10 +14,11 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::gs201::{
-    bank_by_name, controller_by_base, parse_controllers, parse_gpio_keys, parse_pin_ref,
-    set_wakeup_mask, wakeup_eint_count, wakeup_eint_index, wakeup_mask_location, Controller,
-    EintKind, Error, Mmio, Trigger, CONTROLLERS, FUNC_EINT, FUNC_INPUT, FUNC_OUTPUT, PUD_DOWN,
-    PUD_NONE, PUD_UP,
+    audit_controller_states, audit_pin_states, bank_by_name, controller_by_base, parse_controllers,
+    parse_gpio_keys, parse_pin_ref, set_wakeup_mask, wakeup_eint_count, wakeup_eint_index,
+    wakeup_mask_location, Controller, EintKind, Error, Mmio, PinAuditError, PinConflictField,
+    PinRef, PinState, Trigger, CONTROLLERS, FUNC_EINT, FUNC_INPUT, FUNC_OUTPUT, PUD_DOWN, PUD_NONE,
+    PUD_UP,
 };
 
 // ── fixture MMIO ──────────────────────────────────────────────────
@@ -584,6 +585,102 @@ fn smoke_gs201_gpio_keys_consumer() -> TestResult {
 }
 kernel_test_in!("pinctrl/gs201", smoke_gs201_gpio_keys_consumer);
 
+fn audit_state(name: &str, bank: &str, pin: u8) -> PinState {
+    PinState {
+        name: String::from(name),
+        phandle: None,
+        pins: alloc::vec![PinRef {
+            bank: String::from(bank),
+            pin,
+        }],
+        function: None,
+        pud: None,
+        drv: None,
+        value: None,
+        con_pdn: None,
+        pud_pdn: None,
+    }
+}
+
+fn smoke_gs201_pinmux_conflict_audit() -> TestResult {
+    // Identical re-claim and absent-vs-set fields are sharing,
+    // not conflicts; disjoint pins never conflict.
+    let mut a = audit_state("key-volup", "gpa8", 5);
+    a.function = Some(FUNC_EINT);
+    a.pud = Some(PUD_UP);
+    let mut b = audit_state("key-default", "gpa8", 5);
+    b.function = Some(FUNC_EINT);
+    let mut c = audit_state("key-voldown", "gpa10", 1);
+    c.function = Some(FUNC_INPUT);
+    c.pud = Some(PUD_DOWN);
+    if audit_pin_states(&[a.clone(), b.clone(), c.clone()]).is_err() {
+        return TestResult::Fail("shared/disjoint states refused");
+    }
+    // Differing pull on the same pin refuses, naming both states.
+    b.pud = Some(PUD_DOWN);
+    match audit_pin_states(&[a.clone(), b]) {
+        Err(PinAuditError::Conflict(conflict))
+            if conflict.bank == "gpa8"
+                && conflict.pin == 5
+                && conflict.field == PinConflictField::Pull
+                && conflict.first_state == "key-volup"
+                && conflict.second_state == "key-default"
+                && conflict.first_value == PUD_UP
+                && conflict.second_value == PUD_DOWN => {}
+        _ => return TestResult::Fail("pull conflict not refused exactly"),
+    }
+    // Differing function/drive/value each refuse too.
+    for (field, mutate) in [
+        (PinConflictField::Function, 0u8),
+        (PinConflictField::Drive, 1),
+        (PinConflictField::Value, 2),
+    ] {
+        let mut x = audit_state("x", "gpa8", 5);
+        let mut y = audit_state("y", "gpa8", 5);
+        match mutate {
+            0 => {
+                x.function = Some(FUNC_INPUT);
+                y.function = Some(FUNC_OUTPUT);
+            }
+            1 => {
+                x.drv = Some(1);
+                y.drv = Some(2);
+            }
+            _ => {
+                x.value = Some(0);
+                y.value = Some(1);
+            }
+        }
+        match audit_pin_states(&[x, y]) {
+            Err(PinAuditError::Conflict(conflict)) if conflict.field == field => {}
+            _ => return TestResult::Fail("field conflict not refused"),
+        }
+    }
+    // Unresolved bank and out-of-range pin refuse, not wave through.
+    let bad_bank = audit_state("bad", "gpzz9", 0);
+    if !matches!(
+        audit_pin_states(&[bad_bank]),
+        Err(PinAuditError::UnresolvedPin { .. })
+    ) {
+        return TestResult::Fail("unknown bank accepted");
+    }
+    let bad_pin = audit_state("bad", "gpa10", 2);
+    if !matches!(
+        audit_pin_states(&[bad_pin]),
+        Err(PinAuditError::UnresolvedPin { .. })
+    ) {
+        return TestResult::Fail("out-of-range pin accepted");
+    }
+    // The fixture tree's own states audit clean as one set.
+    let blob = fixture_dt();
+    let ctrls = parse_controllers(&blob);
+    if audit_controller_states(&ctrls).is_err() {
+        return TestResult::Fail("fixture controller states refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("pinctrl/gs201", smoke_gs201_pinmux_conflict_audit);
+
 #[cfg(test)]
 mod host {
     use super::*;
@@ -601,6 +698,7 @@ mod host {
             ("parse", smoke_gs201_parse_controllers),
             ("apply", smoke_gs201_apply_dt_state),
             ("keys", smoke_gs201_gpio_keys_consumer),
+            ("audit", smoke_gs201_pinmux_conflict_audit),
         ] {
             assert_eq!(run(), TestResult::Pass, "{name}");
         }
