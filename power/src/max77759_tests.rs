@@ -16,18 +16,23 @@ extern crate alloc;
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+// Fixture bodies return `Result<(), &'static str>` for `?`
+// ergonomics; each `smoke_*` wrapper maps that onto
+// `TestResult` so the kernel-test registry can run them.
+
 use super::{
     apply_writes, decode_charge_current_ua, decode_float_voltage_mv, decode_input_limit_ua,
-    decode_typec, encode_charge_current_ua, encode_float_voltage_mv, encode_input_limit_ua,
-    read_charger_status, read_gauge, read_identity, read_typec_role, stop_plan, BatDetail,
-    BoostGate, BusFault, CcPin, ChargeGate, ChargeLimits, ChargeRequest, ChargerMode, ChgDetail,
-    ChginDetail, Error, Evidence, FailureClass, GateError, GaugeConfig, Max77759Bus, TypecRole,
+    decode_intsrc, decode_typec, encode_charge_current_ua, encode_float_voltage_mv,
+    encode_input_limit_ua, probe_readonly, project_supply, read_charger_status, read_gauge,
+    read_identity, read_typec_role, service_irq_readonly, stop_plan, BatDetail, BoostGate,
+    BusFault, CcPin, ChargeGate, ChargeLimits, ChargeRequest, ChargerMode, ChgDetail, ChginDetail,
+    Error, Evidence, FailureClass, GateError, GaugeConfig, Max77759Bus, SupplyStatus, TypecRole,
     ADDR_CHARGER, ADDR_FUEL_GAUGE, ADDR_PMIC_TOP, ADDR_TCPC, FG_AGE, FG_AVG_CURRENT, FG_AVG_VCELL,
     FG_CURRENT, FG_CYCLES, FG_DESIGNCAP, FG_DEVNAME, FG_FULLCAP, FG_REPCAP, FG_REPSOC, FG_STATUS,
     FG_TASKPERIOD, FG_TEMP, FG_TTE, FG_TTF, FG_VCELL, REG_CHG_CNFG_00, REG_CHG_CNFG_02,
     REG_CHG_CNFG_04, REG_CHG_CNFG_09, REG_CHG_DETAILS_00, REG_CHG_DETAILS_01, REG_CHG_DETAILS_02,
-    REG_CHG_INT_OK, REG_INTSRC, REG_OTP_REVISION, REG_PMIC_ID, REG_PMIC_REVISION, TCPC_CC_STATUS,
-    TCPC_POWER_STATUS,
+    REG_CHG_INT, REG_CHG_INT_OK, REG_INTSRC, REG_OTP_REVISION, REG_PMIC_ID, REG_PMIC_REVISION,
+    REG_TOPSYS_INT, TCPC_CC_STATUS, TCPC_POWER_STATUS,
 };
 
 /// Register-file fixture bus with fault injection and a write
@@ -152,6 +157,13 @@ fn request() -> ChargeRequest {
 }
 
 fn smoke_identity() -> TestResult {
+    match smoke_identity_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_identity_inner() -> Result<(), &'static str> {
     let mut bus = FixtureBus::default();
     bus.set8(ADDR_PMIC_TOP, REG_PMIC_ID, 59);
     bus.set8(ADDR_PMIC_TOP, REG_PMIC_REVISION, 2);
@@ -179,6 +191,13 @@ fn smoke_identity() -> TestResult {
 }
 
 fn smoke_gauge_readout() -> TestResult {
+    match smoke_gauge_readout_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_gauge_readout_inner() -> Result<(), &'static str> {
     let mut bus = gauge_bus();
     let g = read_gauge(&mut bus, &rsense()).map_err(|_| "gauge read failed")?;
     if g.capacity_percent != 65 || g.voltage_uv != 4_000_000 || g.temp_deci_c != 250 {
@@ -210,6 +229,13 @@ fn smoke_gauge_readout() -> TestResult {
 }
 
 fn smoke_gauge_no_rsense_and_task_period() -> TestResult {
+    match smoke_gauge_no_rsense_and_task_period_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_gauge_no_rsense_and_task_period_inner() -> Result<(), &'static str> {
     // Unknown shunt: current/charge unknown, never guessed;
     // SOC/voltage/temp still read.
     let mut bus = gauge_bus();
@@ -228,6 +254,13 @@ fn smoke_gauge_no_rsense_and_task_period() -> TestResult {
 }
 
 fn smoke_gauge_untrusted() -> TestResult {
+    match smoke_gauge_untrusted_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_gauge_untrusted_inner() -> Result<(), &'static str> {
     // POR: model reset, untrusted data.
     let mut bus = gauge_bus();
     bus.set16(ADDR_FUEL_GAUGE, FG_STATUS, 1 << 1);
@@ -261,6 +294,13 @@ fn smoke_gauge_untrusted() -> TestResult {
 }
 
 fn smoke_charger_status() -> TestResult {
+    match smoke_charger_status_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_charger_status_inner() -> Result<(), &'static str> {
     let mut bus = charger_bus();
     let s = read_charger_status(&mut bus).map_err(|_| "charger read failed")?;
     if !s.input_valid
@@ -297,6 +337,13 @@ fn smoke_charger_status() -> TestResult {
 }
 
 fn smoke_selector_encodings() -> TestResult {
+    match smoke_selector_encodings_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_selector_encodings_inner() -> Result<(), &'static str> {
     // Round-trip at documented points, clamp at hardware
     // ceilings, round down so plans never exceed a limit.
     if decode_charge_current_ua(encode_charge_current_ua(2_266_770)) != 2_266_770
@@ -324,6 +371,13 @@ fn smoke_selector_encodings() -> TestResult {
 }
 
 fn smoke_typec_role() -> TestResult {
+    match smoke_typec_role_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_typec_role_inner() -> Result<(), &'static str> {
     // Detached.
     if decode_typec(0, 0).role != TypecRole::Detached {
         return Err("detached decode wrong");
@@ -376,6 +430,13 @@ fn smoke_typec_role() -> TestResult {
 }
 
 fn smoke_gate_default_read_only() -> TestResult {
+    match smoke_gate_default_read_only_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_gate_default_read_only_inner() -> Result<(), &'static str> {
     let mut bus = charger_bus();
     let gauge = read_gauge(&mut bus, &rsense()).map_err(|_| "gauge read failed")?;
     let status = read_charger_status(&mut bus).map_err(|_| "charger read failed")?;
@@ -408,6 +469,13 @@ fn smoke_gate_default_read_only() -> TestResult {
 }
 
 fn smoke_gate_limits() -> TestResult {
+    match smoke_gate_limits_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_gate_limits_inner() -> Result<(), &'static str> {
     let gate = open_gate();
     let mut bus = charger_bus();
     let status = read_charger_status(&mut bus).map_err(|_| "charger read failed")?;
@@ -453,6 +521,13 @@ fn smoke_gate_limits() -> TestResult {
 }
 
 fn smoke_gate_input_battery_otg() -> TestResult {
+    match smoke_gate_input_battery_otg_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_gate_input_battery_otg_inner() -> Result<(), &'static str> {
     let gate = open_gate();
     let mut bus = charger_bus();
     let gauge = read_gauge(&mut bus, &rsense()).map_err(|_| "gauge read failed")?;
@@ -487,6 +562,13 @@ fn smoke_gate_input_battery_otg() -> TestResult {
 }
 
 fn smoke_plan_and_apply() -> TestResult {
+    match smoke_plan_and_apply_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_plan_and_apply_inner() -> Result<(), &'static str> {
     let gate = open_gate();
     let mut bus = charger_bus();
     // Unrelated bits in target registers must survive RMW.
@@ -526,6 +608,13 @@ fn smoke_plan_and_apply() -> TestResult {
 }
 
 fn smoke_boost_gate() -> TestResult {
+    match smoke_boost_gate_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_boost_gate_inner() -> Result<(), &'static str> {
     // Boost-ready fixture: healthy gauge, charger off, no
     // valid external VBUS input, source/host role.
     let mut bus = charger_bus();
@@ -611,6 +700,102 @@ fn smoke_boost_gate() -> TestResult {
     Ok(())
 }
 
+fn probe_bus() -> FixtureBus {
+    let mut bus = charger_bus();
+    bus.set8(ADDR_PMIC_TOP, REG_PMIC_ID, 59);
+    bus.set8(ADDR_PMIC_TOP, REG_PMIC_REVISION, 2);
+    bus.set8(ADDR_PMIC_TOP, REG_OTP_REVISION, 1);
+    bus.set8(ADDR_PMIC_TOP, REG_INTSRC, 0);
+    // Sink/gadget: CC1 Rp 1.5A class, sinking + VBUS present.
+    bus.set8(ADDR_TCPC, TCPC_CC_STATUS, 2);
+    bus.set8(ADDR_TCPC, TCPC_POWER_STATUS, (1 << 2) | 1);
+    bus
+}
+
+fn smoke_probe_irq_and_supply() -> TestResult {
+    match smoke_probe_irq_and_supply_inner() {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+
+fn smoke_probe_irq_and_supply_inner() -> Result<(), &'static str> {
+    let mut bus = probe_bus();
+    let report = probe_readonly(&mut bus, &rsense()).map_err(|_| "probe failed")?;
+    if report.identity.pmic_id != 59
+        || report.supply.status != SupplyStatus::Charging
+        || report.supply.capacity_percent != Some(65)
+        || !report.supply.input_valid
+        || !matches!(
+            report.supply.typec_role,
+            TypecRole::SinkGadget { rp_class: 1, .. }
+        )
+    {
+        return Err("probe/supply projection wrong");
+    }
+    if !bus.writes.is_empty() {
+        return Err("probe wrote to the bus");
+    }
+    // Wrong TOP identity stops probe before other blocks.
+    bus.set8(ADDR_PMIC_TOP, REG_PMIC_ID, 42);
+    if probe_readonly(&mut bus, &rsense()).is_ok() || !bus.writes.is_empty() {
+        return Err("probe accepted wrong identity or wrote");
+    }
+    bus.set8(ADDR_PMIC_TOP, REG_PMIC_ID, 59);
+
+    // IRQ dispatch: charger + TOPSYS + an unknown bit, all
+    // reported, nothing cleared/written.
+    bus.set8(ADDR_PMIC_TOP, REG_INTSRC, 0x43);
+    bus.set8(ADDR_CHARGER, REG_CHG_INT, 0x5a);
+    bus.set8(ADDR_PMIC_TOP, REG_TOPSYS_INT, 0xa5);
+    let irq = service_irq_readonly(&mut bus).map_err(|_| "irq service failed")?;
+    if !irq.intsrc.charger
+        || !irq.intsrc.topsys
+        || irq.intsrc.maxq
+        || irq.intsrc.unknown_bits != 0x40
+        || irq.charger_int_raw != Some(0x5a)
+        || irq.topsys_int_raw != Some(0xa5)
+        || irq.charger.is_none()
+        || !bus.writes.is_empty()
+    {
+        return Err("irq dispatch wrong or wrote");
+    }
+    if decode_intsrc(0).unknown_bits != 0 || !decode_intsrc(0x8).maxq {
+        return Err("intsrc decode wrong");
+    }
+
+    // Supply status matrix over mutated copies.
+    let gauge = report.gauge;
+    let typec = report.typec;
+    let mut charger = report.charger;
+    charger.chg = ChgDetail::Done;
+    if project_supply(&gauge, &charger, &typec).status != SupplyStatus::Full {
+        return Err("done+valid input not Full");
+    }
+    charger.mode = ChargerMode::OtgBoostOn;
+    if project_supply(&gauge, &charger, &typec).status != SupplyStatus::Discharging {
+        return Err("otg boost not Discharging");
+    }
+    charger.mode = ChargerMode::Off;
+    charger.chg = ChgDetail::SuspendedJeita;
+    if project_supply(&gauge, &charger, &typec).status != SupplyStatus::NotCharging {
+        return Err("suspended with input not NotCharging");
+    }
+    charger.input_valid = false;
+    charger.chgin_present = false;
+    charger.chg = ChgDetail::Off;
+    if project_supply(&gauge, &charger, &typec).status != SupplyStatus::Discharging {
+        return Err("no input not Discharging");
+    }
+    let mut absent = gauge;
+    absent.present = false;
+    let supply = project_supply(&absent, &charger, &typec);
+    if supply.status != SupplyStatus::Unknown || supply.capacity_percent.is_some() {
+        return Err("absent battery must be Unknown with no capacity");
+    }
+    Ok(())
+}
+
 kernel_test_in!("power/max77759", smoke_identity);
 kernel_test_in!("power/max77759", smoke_gauge_readout);
 kernel_test_in!("power/max77759", smoke_gauge_no_rsense_and_task_period);
@@ -623,3 +808,4 @@ kernel_test_in!("power/max77759", smoke_gate_limits);
 kernel_test_in!("power/max77759", smoke_gate_input_battery_otg);
 kernel_test_in!("power/max77759", smoke_plan_and_apply);
 kernel_test_in!("power/max77759", smoke_boost_gate);
+kernel_test_in!("power/max77759", smoke_probe_irq_and_supply);

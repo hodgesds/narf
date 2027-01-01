@@ -69,6 +69,13 @@
 //! [`Max77759Bus`] seam. No device interaction happens in this
 //! lane; silicon validation is disclosed as outstanding in
 //! [`Evidence::silicon_validated`], which defaults to `false`.
+//! [`probe_readonly`] is the whole-part probe (identity, then
+//! gauge/charger/Type-C, then the supply projection),
+//! [`service_irq_readonly`] the INTSRC dispatch; both are
+//! read-only. Named remainder: DT binding/probe wiring once
+//! the panther overlay nodes are in-tree, IRQ clear semantics,
+//! battery-model load, MaxQ GPIO/NVMEM, wireless charging,
+//! PD/TCPM policy, JEITA programming, silicon validation.
 
 /// TOP/MaxQ block (`pmic@66`).
 pub const ADDR_PMIC_TOP: u8 = 0x66;
@@ -1184,6 +1191,170 @@ pub fn apply_writes<B: Max77759Bus>(bus: &mut B, writes: &[RegWrite]) -> Result<
             })?;
     }
     Ok(())
+}
+
+/// Decoded TOP `INTSRC`: which sub-blocks report a pending
+/// interrupt. Bits outside the documented CHGR/TOPSYS/MaxQ
+/// set are reported as `unknown_bits`, never masked away —
+/// an undocumented source is a finding, not noise.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IntSrc {
+    pub raw: u8,
+    pub charger: bool,
+    pub topsys: bool,
+    pub maxq: bool,
+    pub unknown_bits: u8,
+}
+
+pub fn decode_intsrc(raw: u8) -> IntSrc {
+    IntSrc {
+        raw,
+        charger: raw & INTSRC_CHGR != 0,
+        topsys: raw & INTSRC_TOPSYS != 0,
+        maxq: raw & INTSRC_MAXQ != 0,
+        unknown_bits: raw & !(INTSRC_CHGR | INTSRC_TOPSYS | INTSRC_MAXQ),
+    }
+}
+
+/// One read-only IRQ service pass. Charger pending reads
+/// `CHG_INT` raw plus the decoded charger status; TOPSYS
+/// pending reads `TOPSYS_INT` raw (its bit semantics are not
+/// evidenced in this tree, so none are invented); MaxQ is
+/// named pending only. Nothing is written: interrupt-clear
+/// semantics are not evidenced here, and clearing an IRQ we
+/// cannot decode would hide the event from whoever can.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IrqReport {
+    pub intsrc: IntSrc,
+    pub charger_int_raw: Option<u8>,
+    pub charger: Option<ChargerStatus>,
+    pub topsys_int_raw: Option<u8>,
+}
+
+pub fn service_irq_readonly<B: Max77759Bus>(bus: &mut B) -> Result<IrqReport, Error> {
+    let intsrc = decode_intsrc(bus8(bus, ADDR_PMIC_TOP, REG_INTSRC)?);
+    let (charger_int_raw, charger) = if intsrc.charger {
+        (
+            Some(bus8(bus, ADDR_CHARGER, REG_CHG_INT)?),
+            Some(read_charger_status(bus)?),
+        )
+    } else {
+        (None, None)
+    };
+    let topsys_int_raw = if intsrc.topsys {
+        Some(bus8(bus, ADDR_PMIC_TOP, REG_TOPSYS_INT)?)
+    } else {
+        None
+    };
+    Ok(IrqReport {
+        intsrc,
+        charger_int_raw,
+        charger,
+        topsys_int_raw,
+    })
+}
+
+/// Power-supply status projection (Linux `POWER_SUPPLY_STATUS_*`
+/// shape) from gauge + charger + Type-C readout. Pure decode;
+/// it authorises nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SupplyStatus {
+    Charging,
+    Discharging,
+    Full,
+    NotCharging,
+    Unknown,
+}
+
+/// The consumer-facing supply snapshot a power-supply class
+/// registration would publish. `capacity_percent` is `None`
+/// when the battery is absent — a percentage for a missing
+/// pack would be fiction.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SupplyReadout {
+    pub status: SupplyStatus,
+    pub present: bool,
+    pub capacity_percent: Option<u8>,
+    pub voltage_uv: u32,
+    pub temp_deci_c: i32,
+    pub current_ua: Option<i32>,
+    pub input_valid: bool,
+    pub typec_role: TypecRole,
+}
+
+pub fn project_supply(
+    gauge: &GaugeReadout,
+    charger: &ChargerStatus,
+    typec: &TypecReadout,
+) -> SupplyReadout {
+    let status = if !gauge.present {
+        SupplyStatus::Unknown
+    } else if charger.mode == ChargerMode::OtgBoostOn {
+        SupplyStatus::Discharging
+    } else if charger.input_valid && charger.chg == ChgDetail::Done {
+        SupplyStatus::Full
+    } else if charger.mode == ChargerMode::ChargeBuckOn
+        && matches!(
+            charger.chg,
+            ChgDetail::Prequal
+                | ChgDetail::ConstantCurrent
+                | ChgDetail::ConstantVoltage
+                | ChgDetail::TopOff
+        )
+    {
+        SupplyStatus::Charging
+    } else if charger.input_valid || charger.chgin_present {
+        // Input present but the charger is off/suspended/done
+        // without a valid-input full verdict: not charging,
+        // and not discharging into a live input either.
+        SupplyStatus::NotCharging
+    } else {
+        SupplyStatus::Discharging
+    };
+    SupplyReadout {
+        status,
+        present: gauge.present,
+        capacity_percent: gauge.present.then_some(gauge.capacity_percent),
+        voltage_uv: gauge.voltage_uv,
+        temp_deci_c: gauge.temp_deci_c,
+        current_ua: gauge.current_ua,
+        input_valid: charger.input_valid,
+        typec_role: typec.role,
+    }
+}
+
+/// Whole-part read-only probe report, in safety order:
+/// identity first (a wrong part at `0x66` stops the probe
+/// before any other block is trusted), then gauge, charger
+/// and Type-C readout, then the supply projection. Probe
+/// writes nothing and produces no charge/boost plan — control
+/// stays behind [`ChargeGate`]/[`BoostGate`] with their
+/// evidence legs defaulting false.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ProbeReport {
+    pub identity: Identity,
+    pub gauge: GaugeReadout,
+    pub charger: ChargerStatus,
+    pub typec: TypecReadout,
+    pub supply: SupplyReadout,
+}
+
+pub fn probe_readonly<B: Max77759Bus>(
+    bus: &mut B,
+    cfg: &GaugeConfig,
+) -> Result<ProbeReport, Error> {
+    let identity = read_identity(bus)?;
+    let gauge = read_gauge(bus, cfg)?;
+    let charger = read_charger_status(bus)?;
+    let typec = read_typec_role(bus)?;
+    let supply = project_supply(&gauge, &charger, &typec);
+    Ok(ProbeReport {
+        identity,
+        gauge,
+        charger,
+        typec,
+        supply,
+    })
 }
 
 #[cfg(feature = "kernel-test")]
