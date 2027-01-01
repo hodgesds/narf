@@ -867,20 +867,27 @@ impl FdTable {
         }
     }
 
-    /// Take every open file out, in descriptor order, as `close_files` goes
-    /// through a table that nobody uses any more.
-    fn take_all(&mut self) -> Vec<ClosedFile> {
-        self.reserved.clear();
+    /// Detach the last user's files in one step. The owner, lock state and
+    /// descriptors travel together so close processing can run unlocked.
+    fn detach_files(&mut self) -> Self {
+        let mut detached = Self::new();
+        core::mem::swap(&mut detached.slots, &mut self.slots);
+        core::mem::swap(&mut detached.descriptions, &mut self.descriptions);
+        core::mem::swap(&mut detached.reserved, &mut self.reserved);
+        detached.owner_id = self.owner_id;
+        detached.record_locks = core::mem::take(&mut self.record_locks);
         self.next_fd = 0;
+        detached
+    }
+
+    /// Collect in descriptor order after releasing the table lock.
+    fn into_closed_files(mut self) -> Vec<ClosedFile> {
         let descriptions = core::mem::replace(&mut self.descriptions, Vec::new_in(SharedAlloc));
-        let closed = core::mem::replace(&mut self.slots, Vec::new_in(SharedAlloc))
+        core::mem::replace(&mut self.slots, Vec::new_in(SharedAlloc))
             .into_iter()
             .zip(descriptions)
             .filter_map(|(entry, description)| Some(self.closed(entry?, description)))
-            .collect();
-        // Each of these drops the locks on its file.
-        self.record_locks = false;
-        closed
+            .collect()
     }
 
     /// Publish the owning task's RLIMIT_NOFILE soft limit. Called by
@@ -2711,36 +2718,19 @@ pub fn fork(parent: u64, child: u64) -> usize {
         .lock()
         .get(&parent)
         .cloned();
-    // Keep the source owner pinned through child publication. If the parent
-    // detaches concurrently, final-close cleanup must see the inherited fds.
-    let (parent_slots, parent_descriptions, parent_max_fds) = match parent_arc.as_ref() {
-        Some(a) => {
-            let table = a.table.lock();
-            (
-                table.slots.clone(),
-                table.descriptions.clone(),
-                table.max_fds,
-            )
-        }
-        None => (
-            Vec::new_in(SharedAlloc),
-            Vec::new_in(SharedAlloc),
-            FdTable::INITIAL_MAX_FDS,
-        ),
-    };
-    let copied = parent_slots.iter().filter(|s| s.is_some()).count();
-    let mut child_table = FdTable::new();
-    child_table.slots = parent_slots;
-    child_table.descriptions = parent_descriptions;
-    child_table.max_fds = parent_max_fds;
-    // Reservations describe unpublished parent-side transactions and are not
-    // inherited. Recompute instead of copying the parent's cursor, which may
-    // have advanced past slots that are immediately free in the child.
-    child_table.advance_next_fd();
+    // Retain the source binding while taking the snapshot. The parent
+    // table lock serializes the copy with last-user detachment.
+    let child_table = parent_arc
+        .as_ref()
+        .map_or_else(FdTable::new, |parent| parent.table.copy_for_fork());
+    let copied = child_table.slots.iter().flatten().count();
+    // Construct the binding (including the read index and memory charge)
+    // before masking interrupts for publication in the child shard.
+    let binding = Arc::new(TableBinding::new(child_table, child));
     let displaced = TABLES[table_shard(child)]
         .tables
         .lock()
-        .insert(child, Arc::new(TableBinding::new(child_table, child)));
+        .insert(child, binding);
     if let Some(displaced) = displaced {
         put_files(child, displaced, close_files);
     }
