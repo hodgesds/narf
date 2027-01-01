@@ -655,14 +655,9 @@ fn publish_snapshot() -> Result<(), alloc::collections::TryReserveError> {
             possible_crtcs: (1 << MAX_CRTCS) - 1,
         });
     }
-    with_card(|card| {
-        apply_card_vrr(card, &crtcs, &connectors, Some(&vrr));
-        for (d, dark) in off.into_iter().enumerate() {
-            if dark {
-                crate::amdgpu_navi48_kms::set_crtc_active(card, d, false);
-            }
-        }
-    });
+    if let Some(index) = crate::amdgpu_navi22_cs::drm_card() {
+        publish_card(index, &crtcs, &connectors, &vrr, off);
+    }
     ACTIVE.store(true, Ordering::Release);
     Ok(())
 }
@@ -746,16 +741,23 @@ fn apply_card_vrr(
     card.gfx12_modifiers = false;
 }
 
-type CardState = narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<Card>>;
-fn amdgpu_card() -> Option<(u32, Option<CardState>)> {
-    let index = crate::amdgpu_navi22_cs::drm_card()?;
-    Some((index, crate::drm_registry::mode_state(index)))
-}
-fn with_card(update: impl FnOnce(&mut Card)) {
-    let Some((index, state)) = amdgpu_card() else {
-        return;
+/// Publish one complete RDNA2 display snapshot on the registered card.
+pub(crate) fn publish_card(
+    index: u32,
+    crtcs: &[Option<crate::amdgpu_navi48_kms::Sink<'_>>],
+    connectors: &[crate::amdgpu_navi48_kms::RoutedConnector<'_>],
+    vrr: &[bool],
+    off: [bool; MAX_CRTCS],
+) {
+    let update = |card: &mut Card| {
+        apply_card_vrr(card, crtcs, connectors, Some(vrr));
+        for (d, dark) in off.into_iter().enumerate() {
+            if dark {
+                crate::amdgpu_navi48_kms::set_crtc_active(card, d, false);
+            }
+        }
     };
-    match state {
+    match crate::drm_registry::mode_state(index) {
         Some(state) => update(&mut state.lock()),
         None => {
             // The base amdgpu KMS ABI, as amdgpu_navi48_kms publishes it.
@@ -765,9 +767,15 @@ fn with_card(update: impl FnOnce(&mut Card)) {
                 crate::amdgpu_info_navi22::drm_version(),
             );
             update(&mut card);
-            crate::drm_registry::attach_mode_state(index, card);
+            if !crate::drm_registry::attach_mode_state(index, card) {
+                return;
+            }
         }
     }
+    // As in NARF drivers/gpu/src/amdgpu_navi48_kms.rs::with_card (6d7d1c5d63),
+    // notify after unlocking. The DRM helper takes the card lock to compare
+    // connector status and EDID and only reports changes to userspace.
+    crate::drm_connector_sysfs::hpd_irq_event(index);
 }
 
 // ── DRM requests (level-triggered; the monitor converges) ───────────────

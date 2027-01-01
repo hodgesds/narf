@@ -560,7 +560,9 @@ last probed status and EDID. Replacing a card's mode state
   also sends `HOTPLUG=1`.
 - `hotplug_event(N)` and `connector_hotplug_event(N, id)` are
   `drm_sysfs_hotplug_event` and `drm_sysfs_connector_hotplug_event`.
-- amdgpu Navi48 calls `hpd_irq_event` on every publication (`with_card`).
+- The amdgpu Navi22 and Navi48 display drivers call `hpd_irq_event` after
+  each KMS publication. A compositor that starts while a display is
+  disconnected receives the reconnect event even if the EDID is unchanged.
   Intel calls it when HDMI publishes or withdraws a sink
   (`publish_hdmi_for_bar`, `withdraw_hdmi_for_bar`).
 - No other driver publishes a connector that hotplugs:
@@ -570,7 +572,6 @@ last probed status and EDID. Replacing a card's mode state
   - virtio-gpu handles no `VIRTIO_GPU_EVENT_DISPLAY` config event, so its
     one `Virtual` connector is fixed.
   - bochs, simpledrm and Phoenix publish fixed connectors.
-  - Navi22's `with_card` does not call `hpd_irq_event` yet.
 - `/sys/class/drm/version` is `drm 1.1.0 20060810`. On x86_64, a minor
   whose PCI parent holds the boot framebuffer (`sysfb::parent_pci`) has
   `boot_display` (`1`). Without a firmware framebuffer no minor gets it,
