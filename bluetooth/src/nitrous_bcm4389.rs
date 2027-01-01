@@ -595,6 +595,128 @@ impl BringUp {
     }
 }
 
+/// H4 packet indicator bytes (Bluetooth UART transport,
+/// standard): command, ACL data, SCO data, event. SCO
+/// framing exists here only to be refused by name until
+/// AoC routing lands (see [`admit_sco`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H4Packet {
+    /// HCI command (host to controller).
+    Command,
+    /// ACL data (either direction).
+    Acl,
+    /// SCO data: refused, unrouted.
+    Sco,
+    /// HCI event (controller to host).
+    Event,
+}
+
+impl H4Packet {
+    /// H4 indicator byte.
+    pub const fn indicator(self) -> u8 {
+        match self {
+            H4Packet::Command => 0x01,
+            H4Packet::Acl => 0x02,
+            H4Packet::Sco => 0x03,
+            H4Packet::Event => 0x04,
+        }
+    }
+
+    /// Decode an indicator byte; anything else is line
+    /// noise or a desynchronised stream and refuses.
+    pub const fn from_indicator(byte: u8) -> Option<H4Packet> {
+        match byte {
+            0x01 => Some(H4Packet::Command),
+            0x02 => Some(H4Packet::Acl),
+            0x03 => Some(H4Packet::Sco),
+            0x04 => Some(H4Packet::Event),
+            _ => None,
+        }
+    }
+
+    /// Header length after the indicator: command 3
+    /// (opcode + length), ACL 4 (handle/flags + length),
+    /// SCO 3, event 2 (code + length).
+    pub const fn header_len(self) -> usize {
+        match self {
+            H4Packet::Command => 3,
+            H4Packet::Acl => 4,
+            H4Packet::Sco => 3,
+            H4Packet::Event => 2,
+        }
+    }
+}
+
+/// Why an H4 frame was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H4Error {
+    /// Bring-up has not reached HCI-ready; no HCI bytes may
+    /// be emitted before every gate passes.
+    NotHciReady,
+    /// SCO packet: unrouted until AoC audio lands.
+    ScoUnrouted,
+    /// Payload shorter than the packet header, or declared
+    /// length disagrees with the payload length.
+    BadLength,
+}
+
+impl BringUp {
+    /// Frame one outbound H4 packet. Legal only in
+    /// `HciReady`; SCO always refuses. The declared length
+    /// field is checked against the payload so a truncated
+    /// or overlong frame never reaches the UART.
+    pub fn frame_h4(&self, packet: H4Packet, payload: &[u8]) -> Result<Vec<u8>, H4Error> {
+        if packet == H4Packet::Sco {
+            return Err(H4Error::ScoUnrouted);
+        }
+        if self.state != BringUpState::HciReady {
+            return Err(H4Error::NotHciReady);
+        }
+        if payload.len() < packet.header_len() {
+            return Err(H4Error::BadLength);
+        }
+        let declared = match packet {
+            H4Packet::Command => usize::from(payload[2]),
+            H4Packet::Acl => usize::from(u16::from_le_bytes([payload[2], payload[3]])),
+            H4Packet::Event => usize::from(payload[1]),
+            H4Packet::Sco => unreachable!(),
+        };
+        if declared != payload.len() - packet.header_len() {
+            return Err(H4Error::BadLength);
+        }
+        let mut out = Vec::with_capacity(payload.len() + 1);
+        out.push(packet.indicator());
+        out.extend_from_slice(payload);
+        Ok(out)
+    }
+}
+
+/// Parse one inbound H4 frame's indicator + header,
+/// returning the packet kind and total frame length
+/// (indicator + header + declared payload). A stream with
+/// fewer bytes than the frame needs is `BadLength`, never
+/// a partial parse.
+pub fn parse_h4_header(bytes: &[u8]) -> Result<(H4Packet, usize), H4Error> {
+    let packet = bytes
+        .first()
+        .and_then(|b| H4Packet::from_indicator(*b))
+        .ok_or(H4Error::BadLength)?;
+    if packet == H4Packet::Sco {
+        return Err(H4Error::ScoUnrouted);
+    }
+    let header = packet.header_len();
+    if bytes.len() < 1 + header {
+        return Err(H4Error::BadLength);
+    }
+    let declared = match packet {
+        H4Packet::Command => usize::from(bytes[3]),
+        H4Packet::Acl => usize::from(u16::from_le_bytes([bytes[3], bytes[4]])),
+        H4Packet::Event => usize::from(bytes[2]),
+        H4Packet::Sco => unreachable!(),
+    };
+    Ok((packet, 1 + header + declared))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,5 +1075,36 @@ mod tests {
         assert_eq!(dt, panther_dt());
         assert!(admit(&dt).is_ok());
         assert_eq!(parse_dt(&[0u8; 64]), None);
+    }
+
+    #[test]
+    fn h4_framing_gated_on_hci_ready_and_sco_refused() {
+        let mut bring = BringUp::new(config());
+        // HCI Reset command payload: opcode 0x0c03, length 0.
+        let reset = [0x03, 0x0c, 0x00];
+        assert_eq!(
+            bring.frame_h4(H4Packet::Command, &reset),
+            Err(H4Error::NotHciReady)
+        );
+        assert_eq!(
+            bring.frame_h4(H4Packet::Sco, &[0, 0, 0]),
+            Err(H4Error::ScoUnrouted)
+        );
+        bring.state = BringUpState::HciReady;
+        assert_eq!(
+            bring.frame_h4(H4Packet::Command, &reset).unwrap(),
+            alloc::vec![0x01, 0x03, 0x0c, 0x00]
+        );
+        // Declared length lying about the payload refuses.
+        assert_eq!(
+            bring.frame_h4(H4Packet::Command, &[0x03, 0x0c, 0x05]),
+            Err(H4Error::BadLength)
+        );
+        // Command Complete event: code 0x0e, length 4.
+        let event = [0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00];
+        assert_eq!(parse_h4_header(&event), Ok((H4Packet::Event, 7)));
+        assert_eq!(parse_h4_header(&event[..3]), Ok((H4Packet::Event, 7)));
+        assert_eq!(parse_h4_header(&[0x09, 0x00]), Err(H4Error::BadLength));
+        assert_eq!(parse_h4_header(&[0x03, 0, 0, 0]), Err(H4Error::ScoUnrouted));
     }
 }
