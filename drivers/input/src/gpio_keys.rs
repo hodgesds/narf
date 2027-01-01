@@ -95,6 +95,10 @@ pub enum AdmitError {
 pub struct AdmittedKey {
     /// Evdev key code (`linux,code`).
     pub code: u16,
+    /// GPIO bank phandle as described (kept so duplicate
+    /// detection and wiring use the described identity, not
+    /// just a bank name two controllers could share).
+    pub gpio_phandle: u32,
     /// Resolved controller base address.
     pub controller_base: u64,
     /// Resolved bank name (e.g. `gpa10`).
@@ -164,23 +168,21 @@ pub fn admit(
         if admitted.iter().any(|k| k.code == code) {
             return Err(AdmitError::DuplicateCode { code });
         }
-        let bank = bank_name(keys, button, controllers);
-        if !bank.is_empty()
-            && admitted
-                .iter()
-                .any(|k| k.pin == button.pin && k.bank == bank)
-        {
-            return Err(AdmitError::DuplicateGpio {
-                phandle: button.gpio_phandle,
-                pin: button.pin,
-            });
-        }
         let (controller_base, bank) =
             keys.resolve(button, controllers)
                 .ok_or(AdmitError::UnresolvedGpio {
                     index,
                     phandle: button.gpio_phandle,
                 })?;
+        if admitted
+            .iter()
+            .any(|k| k.pin == button.pin && k.controller_base == controller_base && k.bank == bank)
+        {
+            return Err(AdmitError::DuplicateGpio {
+                phandle: button.gpio_phandle,
+                pin: button.pin,
+            });
+        }
         let debounce_ms = button.debounce_ms.unwrap_or(DEFAULT_DEBOUNCE_MS);
         if debounce_ms > 1_000 {
             return Err(AdmitError::BadDebounce {
@@ -190,6 +192,7 @@ pub fn admit(
         }
         admitted.push(AdmittedKey {
             code,
+            gpio_phandle: button.gpio_phandle,
             controller_base,
             bank: alloc::string::String::from(bank),
             pin: button.pin,
@@ -200,12 +203,6 @@ pub fn admit(
         });
     }
     Ok(admitted)
-}
-
-fn bank_name<'c>(keys: &GpioKeys, button: &GpioKey, controllers: &'c [DtController]) -> &'c str {
-    keys.resolve(button, controllers)
-        .map(|(_, bank)| bank)
-        .unwrap_or("")
 }
 
 /// Per-button debounce + reported-state machine. Raw edges go
@@ -285,6 +282,15 @@ impl KeyState {
         ]
     }
 
+    /// Resume with the pin level read now: a button still
+    /// held across suspend is reported again after debounce,
+    /// instead of being lost until the next edge.
+    pub fn resume(&mut self, raw_high: bool, now_ms: u64) {
+        self.raw_pressed = pressed_level(&self.key, raw_high);
+        self.changed_ms = now_ms;
+        self.pending = self.raw_pressed != self.reported_pressed;
+    }
+
     /// Force-release (suspend): a button reported pressed must
     /// not stick across the power transition.
     pub fn force_release(&mut self, now_ns: u64) -> Vec<EvdevEvent> {
@@ -315,6 +321,7 @@ fn pressed_level(key: &AdmittedKey, raw_high: bool) -> bool {
 #[derive(Debug, Clone)]
 pub struct GpioKeysConsumer {
     states: Vec<KeyState>,
+    suspended: bool,
 }
 
 impl GpioKeysConsumer {
@@ -326,6 +333,7 @@ impl GpioKeysConsumer {
             return None;
         }
         Some(Self {
+            suspended: false,
             states: admitted
                 .into_iter()
                 .zip(initial_raw_high.iter())
@@ -344,31 +352,77 @@ impl GpioKeysConsumer {
         self.states.iter().any(|s| s.key.wakeup_source)
     }
 
+    /// Evdev key codes this device advertises (`EVIOCGBIT`
+    /// shape), in DT order.
+    pub fn key_codes(&self) -> Vec<u16> {
+        self.states.iter().map(|s| s.key.code).collect()
+    }
+
+    pub fn suspended(&self) -> bool {
+        self.suspended
+    }
+
     /// Feed a raw level for button `index`; out-of-range
     /// indices are dropped (a misrouted EINT must not panic
-    /// the input path).
+    /// the input path), and edges while suspended are
+    /// dropped (the EINT is masked; resume re-reads levels).
     pub fn on_raw_level(&mut self, index: usize, raw_high: bool, now_ms: u64) {
+        if self.suspended {
+            return;
+        }
         if let Some(state) = self.states.get_mut(index) {
             state.on_raw_level(raw_high, now_ms);
         }
     }
 
-    /// Collect every stabilised transition as evdev events.
+    /// Collect every stabilised transition as evdev events,
+    /// one SYN_REPORT for the whole batch.
     pub fn poll(&mut self, now_ms: u64, now_ns: u64) -> Vec<EvdevEvent> {
+        if self.suspended {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for state in &mut self.states {
-            out.extend(state.poll(now_ms, now_ns));
+            for event in state.poll(now_ms, now_ns) {
+                if event.code != narf_input::evdev::syn::SYN_REPORT {
+                    out.push(event);
+                }
+            }
+        }
+        if !out.is_empty() {
+            out.push(EvdevEvent::syn_report(now_ns));
         }
         out
     }
 
     /// Suspend: force-release every reported button.
     pub fn suspend(&mut self, now_ns: u64) -> Vec<EvdevEvent> {
+        self.suspended = true;
         let mut out = Vec::new();
         for state in &mut self.states {
-            out.extend(state.force_release(now_ns));
+            for event in state.force_release(now_ns) {
+                if event.code != narf_input::evdev::syn::SYN_REPORT {
+                    out.push(event);
+                }
+            }
+        }
+        if !out.is_empty() {
+            out.push(EvdevEvent::syn_report(now_ns));
         }
         out
+    }
+
+    /// Resume with probe-style raw levels (DT order). A
+    /// length mismatch refuses and stays suspended.
+    pub fn resume(&mut self, raw_high: &[bool], now_ms: u64) -> bool {
+        if raw_high.len() != self.states.len() {
+            return false;
+        }
+        for (state, &high) in self.states.iter_mut().zip(raw_high.iter()) {
+            state.resume(high, now_ms);
+        }
+        self.suspended = false;
+        true
     }
 }
 
@@ -580,5 +634,43 @@ mod tests {
     fn level_count_mismatch_refuses() {
         let admitted = admit(&panther_keys(), &controllers()).unwrap();
         assert!(GpioKeysConsumer::new(admitted, &[true], 0).is_none());
+    }
+    #[test]
+    fn suspend_resume_held_button_and_single_syn_batch() {
+        let admitted = admit(&panther_keys(), &controllers()).unwrap();
+        assert_eq!(admitted[0].gpio_phandle, 0x10);
+        let mut consumer = GpioKeysConsumer::new(admitted, &[true, true], 0).unwrap();
+        assert_eq!(
+            consumer.key_codes(),
+            vec![key::KEY_VOLUMEDOWN, key::KEY_VOLUMEUP]
+        );
+        // Both pressed at once: one SYN for the batch.
+        consumer.on_raw_level(0, false, 100);
+        consumer.on_raw_level(1, false, 100);
+        let events = consumer.poll(110, 110);
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.code == narf_input::evdev::syn::SYN_REPORT)
+                .count(),
+            1
+        );
+        // Suspend releases both in one batch; edges while
+        // suspended are dropped.
+        let events = consumer.suspend(120);
+        assert_eq!(events.len(), 3);
+        consumer.on_raw_level(0, true, 130);
+        assert!(consumer.poll(200, 200).is_empty());
+        // Resume with volume-down still held: re-reported
+        // after debounce; wrong level count refuses.
+        assert!(!consumer.resume(&[false], 210));
+        assert!(consumer.suspended());
+        assert!(consumer.resume(&[false, true], 210));
+        assert!(consumer.poll(212, 212).is_empty());
+        let events = consumer.poll(220, 220);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].code, key::KEY_VOLUMEDOWN);
+        assert_eq!(events[0].value, 1);
     }
 }
