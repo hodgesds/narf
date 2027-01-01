@@ -3,6 +3,7 @@
 
 use super::*;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_kernel_test::{kernel_test_in, TestResult};
 
 #[derive(Debug)]
 struct FakeRegs {
@@ -46,82 +47,106 @@ impl ExynosSpiRegs for FakeRegs {
     }
 }
 
-#[test]
-fn mode3_transfer_asserts_cs_and_clocks() {
+fn smoke_exynos_spi_mode3_transfer() -> TestResult {
     let bus = ExynosSpi::new(
         String::from("/spi@10a20000"),
         FakeRegs::new(ST_TX_DONE, &[0x11, 0x22]),
         1,
     );
-    bus.set_mode(SpiMode::Mode3).expect("mode3");
-    bus.set_feedback_delay(1).expect("feedback delay");
+    if bus.set_mode(SpiMode::Mode3).is_err() || bus.set_feedback_delay(1).is_err() {
+        return TestResult::Fail("mode3/feedback-delay config failed");
+    }
     let mut rx = [0u8; 2];
-    bus.transfer(&[0xaa, 0xbb], &mut rx).expect("transfer");
-    assert_eq!(rx, [0x11, 0x22]);
+    if bus.transfer(&[0xaa, 0xbb], &mut rx).is_err() || rx != [0x11, 0x22] {
+        return TestResult::Fail("mode3 transfer mismatch");
+    }
     let log = bus.regs.write_log();
-    assert!(log.contains(&(REG_FB_CLK, 1)), "{log:?}");
-    assert!(log.contains(&(REG_PACKET_CNT, PACKET_CNT_EN | 2)));
-    assert!(log.contains(&(
-        REG_CH_CFG,
-        CH_HS_EN | CH_CPOL_L | CH_CPHA_B | CH_RXCH_ON | CH_TXCH_ON
-    )));
+    if !log.contains(&(REG_FB_CLK, 1))
+        || !log.contains(&(REG_PACKET_CNT, PACKET_CNT_EN | 2))
+        || !log.contains(&(
+            REG_CH_CFG,
+            CH_HS_EN | CH_CPOL_L | CH_CPHA_B | CH_RXCH_ON | CH_TXCH_ON,
+        ))
+        || !log.contains(&(REG_TX_DATA, 0xaa))
+        || !log.contains(&(REG_TX_DATA, 0xbb))
+    {
+        return TestResult::Fail("mode3 register sequence mismatch");
+    }
     // CS asserted then deasserted.
     let cs: Vec<u32> = log
         .iter()
         .filter(|(off, _)| *off == REG_CS)
         .map(|(_, v)| *v)
         .collect();
-    assert!(cs.contains(&(CS_NSC_CNT_2 | CS_AUTO)), "{cs:?}");
-    assert_eq!(*cs.last().unwrap(), CS_NSC_CNT_2 | CS_AUTO | CS_SIG_INACT);
-    assert!(log.contains(&(REG_TX_DATA, 0xaa)));
-    assert!(log.contains(&(REG_TX_DATA, 0xbb)));
+    if !cs.contains(&(CS_NSC_CNT_2 | CS_AUTO))
+        || cs.last() != Some(&(CS_NSC_CNT_2 | CS_AUTO | CS_SIG_INACT))
+    {
+        return TestResult::Fail("cs assert/deassert mismatch");
+    }
+    TestResult::Pass
 }
+kernel_test_in!("drivers-spi", smoke_exynos_spi_mode3_transfer);
 
-#[test]
-fn write_then_read_holds_cs() {
+fn smoke_exynos_spi_write_then_read_holds_cs() -> TestResult {
     let bus = ExynosSpi::new(
         String::from("x"),
         FakeRegs::new(ST_TX_DONE, &[0, 0, 0x99]),
         1,
     );
-    assert!(bus.supports_messages());
+    if !bus.supports_messages() {
+        return TestResult::Fail("supports_messages false");
+    }
     let mut read = [0u8; 1];
-    bus.write_then_read(&[1, 2], &mut read).expect("wtr");
-    assert_eq!(read, [0x99]);
-    let log = bus.regs.write_log();
-    assert!(log.contains(&(REG_PACKET_CNT, PACKET_CNT_EN | 3)));
+    if bus.write_then_read(&[1, 2], &mut read).is_err() || read != [0x99] {
+        return TestResult::Fail("write_then_read mismatch");
+    }
+    if !bus
+        .regs
+        .write_log()
+        .contains(&(REG_PACKET_CNT, PACKET_CNT_EN | 3))
+    {
+        return TestResult::Fail("packet count mismatch");
+    }
+    TestResult::Pass
 }
+kernel_test_in!("drivers-spi", smoke_exynos_spi_write_then_read_holds_cs);
 
-#[test]
-fn cs_and_freq_admission() {
+fn smoke_exynos_spi_cs_and_freq_admission() -> TestResult {
     let bus = ExynosSpi::with_core_clock(
         String::from("x"),
         FakeRegs::new(ST_TX_DONE, &[]),
         2,
         104_000_000,
     );
-    assert_eq!(bus.set_cs(0), Ok(()));
-    assert_eq!(bus.set_cs(1), Err(SpiError::InvalidCs));
-    assert_eq!(bus.max_speed_hz(), 26_000_000);
-    assert_eq!(bus.set_freq(26_000_000), Ok(()));
-    assert_eq!(bus.set_freq(26_000_001), Err(SpiError::FrequencyOutOfRange));
-    assert_eq!(bus.set_freq(0), Err(SpiError::FrequencyOutOfRange));
-    assert_eq!(bus.set_feedback_delay(4), Err(SpiError::HwError(4)));
+    if bus.set_cs(0) != Ok(())
+        || bus.set_cs(1) != Err(SpiError::InvalidCs)
+        || bus.max_speed_hz() != 26_000_000
+        || bus.set_freq(26_000_000) != Ok(())
+        || bus.set_freq(26_000_001) != Err(SpiError::FrequencyOutOfRange)
+        || bus.set_freq(0) != Err(SpiError::FrequencyOutOfRange)
+        || bus.set_feedback_delay(4) != Err(SpiError::HwError(4))
+    {
+        return TestResult::Fail("cs/freq admission mismatch");
+    }
+    TestResult::Pass
 }
+kernel_test_in!("drivers-spi", smoke_exynos_spi_cs_and_freq_admission);
 
-#[test]
-fn hw_error_surfaces_and_cs_releases() {
+fn smoke_exynos_spi_hw_error_releases_cs() -> TestResult {
     let bus = ExynosSpi::new(String::from("x"), FakeRegs::new(ST_RX_OVERRUN, &[]), 1);
     let mut rx = [0u8; 1];
-    assert_eq!(
-        bus.transfer(&[1], &mut rx),
-        Err(SpiError::HwError(ST_RX_OVERRUN))
-    );
+    if bus.transfer(&[1], &mut rx) != Err(SpiError::HwError(ST_RX_OVERRUN)) {
+        return TestResult::Fail("hw error not surfaced");
+    }
     let log = bus.regs.write_log();
     let cs: Vec<u32> = log
         .iter()
         .filter(|(off, _)| *off == REG_CS)
         .map(|(_, v)| *v)
         .collect();
-    assert_eq!(*cs.last().unwrap(), CS_NSC_CNT_2 | CS_AUTO | CS_SIG_INACT);
+    if cs.last() != Some(&(CS_NSC_CNT_2 | CS_AUTO | CS_SIG_INACT)) {
+        return TestResult::Fail("cs not released after hw error");
+    }
+    TestResult::Pass
 }
+kernel_test_in!("drivers-spi", smoke_exynos_spi_hw_error_releases_cs);

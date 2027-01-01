@@ -67,6 +67,9 @@ pub const DT_COMPATIBLE: [&str; 2] = ["google,gs101-spi", "samsung,exynos850-spi
 
 // Register offsets (`spi-s3c64xx.c`).
 const REG_CH_CFG: u64 = 0x00;
+// Clock config: not programmed while the rate comes from the
+// CMU (`clk_from_cmu`); kept in the register map.
+#[allow(dead_code)]
 const REG_CLK_CFG: u64 = 0x04;
 const REG_MODE_CFG: u64 = 0x08;
 const REG_CS: u64 = 0x0c;
