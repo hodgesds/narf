@@ -46,7 +46,11 @@
 ## 3. Public interface
 
 - `RegulatorProvider`, `Constraints`, `RegulatorError`
-  (`Deferred` = `-EPROBE_DEFER`, `NotFound` = undeclared).
+  (`Deferred` = `-EPROBE_DEFER`, `NotFound` = undeclared,
+  `BootloaderOwned` = firmware-left-on rail policy forbids
+  touching, `Unavailable` = the transport that would carry
+  the request does not exist yet; both fail closed and are
+  distinct from success).
 - `register_provider(phandle, name, provider, constraints)`, whose provider is
   shared memory (`narf_lib::sync::shared_arc`),
   `lookup(phandle)`, `lookup_by_name(name)`,

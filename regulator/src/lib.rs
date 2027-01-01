@@ -93,6 +93,17 @@ pub enum RegulatorError {
     UnbalancedDisable,
     /// Provider refused (bus error, unsupported operation).
     Provider,
+    /// The rail is bootloader-owned: firmware left it on and
+    /// policy forbids disabling or re-voltagging it until its
+    /// consumer and safe operating point are evidenced (GS201
+    /// design #5679 D1). Distinct from success and from a bus
+    /// failure, so a consumer can tell "must not touch" apart
+    /// from "tried and failed".
+    BootloaderOwned,
+    /// The transport that would carry the request does not
+    /// exist yet (e.g. no ACPM IPC for an ACPM-mediated PMIC).
+    /// Fail-closed: the request was not attempted on hardware.
+    Unavailable,
 }
 
 /// Cap-type marker for `Cap<RegulatorCapType, R>`.
