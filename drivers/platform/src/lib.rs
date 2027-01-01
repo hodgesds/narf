@@ -110,6 +110,12 @@ pub mod gs201_acpm;
 /// node, Pixel 7 Wave A #5677): DT-bound, ignore-unused by
 /// default; binds nothing where the nodes are absent.
 pub mod gs201_clk;
+/// GS201 regulators + power domains (S2MPG12/13 on the ACPM
+/// bus, `samsung,exynos-pd` domains, Pixel 7 #5736 from design
+/// #5679): read-only census probe, locked bootloader-owned
+/// rails, ACPM seam fail-closed, refcounted domain model;
+/// binds nothing where the nodes are absent.
+pub mod gs201_power;
 /// Alder Lake GNA / Shared SRAM / eSPI — identified, bind refused
 /// until a real driver exists (#3828 census slice A).
 #[cfg(target_arch = "x86_64")]
@@ -420,6 +426,13 @@ pub fn register_initcalls() {
     // boards (Pixel 7); records routing only, claims no
     // MMIO and sends nothing.
     gs201_acpm::register_dt_driver();
+    // gs201-power: claim the GS201 S2MP PMIC and exynos-pd
+    // nodes on DT boards (Pixel 7); binds nothing where
+    // absent. Probe is read-only census + locked-rail
+    // registration: bootloader rails untouched, no ACPM
+    // transport yet, so consumers resolve and are refused
+    // distinctly instead of deferring or gating blind.
+    gs201_power::register_dt_driver();
     // bcm2835-aux-clk: claim the AUX gate-clock node on
     // DT boards (Pi 4); binds nothing where absent. The
     // node sits ahead of its consumers (mini-UART,
