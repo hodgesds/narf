@@ -775,6 +775,11 @@ request through the existing own-stack switch. It clears the notification before
 activation and masks interrupts before rechecking; architecture return code
 must keep them masked until SYSRET/IRET/ERET restores user state. Thus a late
 wake is either processed by the loop or delivered as a pending user-mode IRQ.
+
+When a timer interrupts a syscall, `finish_user_return` also handles the
+CPU's pending RCU report with interrupts masked, before checking for wakes.
+Multiple ticks request one report, even if a reschedule was already pending.
+
 `CurrentTask` includes the dispatched priority as well as class and virtual
 runtime. The class policy preserves equal-priority realtime FIFO order and
 batch/idle batching, and preempts for higher class/priority. For equal-priority
@@ -2823,6 +2828,9 @@ contract.
   reaches no poll boundary and a preempted return reports nothing. The call
   comes before the preemption hooks. It does nothing inside a nested round
   (`poll_one_round_nested`), whose outer frame may hold raw RCU pointers.
+  A tick in a user task's kernel code only requests a report. The next
+  own-stack return to user mode on that CPU checks the same nested-round
+  and active-reader guards after the interrupted code has unwound.
 - **A stackful continuation gives up its CPU holding no CPU-local state.**
   The type discipline above covers `async fn` state machines only: a
   stackful continuation is switched as a stack, so a `ReadGuard` or a
@@ -2886,7 +2894,7 @@ contract.
 - **Provides to:** every other subsystem (anything async); `power/`
   (CPU lifecycle and read-only demand/state observations for DVFS decisions);
   `rcu/` (`report_quiescent` hook at each poll boundary, `rcu_user_tick` at
-  each timer tick from user mode).
+  each timer tick from user mode and for a deferred tick at user return).
 
 ## 7. Stage assignment
 

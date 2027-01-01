@@ -660,7 +660,7 @@ fn record_quiescent(cell: &CpuCell) -> Option<u64> {
     Some(now_ns)
 }
 
-/// [`report_quiescent`] for a timer tick that interrupted user mode — Linux
+/// [`report_quiescent`] for a timer tick at a user-mode boundary — Linux
 /// `rcu_sched_clock_irq(user = 1)` (`kernel/rcu/tree.c`), whose
 /// `rcu_flavor_sched_clock_irq` records the state and whose `invoke_rcu_core`
 /// sees to this CPU's callbacks. User code holds no kernel reference, so the
@@ -668,8 +668,9 @@ fn record_quiescent(cell: &CpuCell) -> Option<u64> {
 /// tasks compute in user mode, or only ever preempt one another, holds every
 /// grace period open.
 ///
-/// The caller is the tick's exit path: interrupts masked, every handler
-/// returned, nothing on this CPU's kernel stack that holds an RCU reference.
+/// A tick inside the kernel waits for the return to user mode. In either
+/// case interrupts are masked, every handler has returned, and nothing on
+/// this CPU's kernel stack holds an RCU reference.
 /// Because interrupts are masked, its cost does not depend on how much is
 /// retired, and no destructor runs:
 ///

@@ -704,6 +704,13 @@ static MASKED_EXCEPTION_RETURN: PerCpuBool = PerCpuBool {
     inner: [const { CacheLineCell(AtomicBool::new(false)) }; narf_lib::percpu::MAX_CPUS],
 };
 
+/// Short syscalls can take every tick in the kernel. Request one report at
+/// this CPU's next safe return to user mode, even if the task switches first.
+/// Both accesses are local with IRQs masked. The bit carries no RCU data.
+static RCU_USER_RETURN_DUE: PerCpuBool = PerCpuBool {
+    inner: [const { CacheLineCell(AtomicBool::new(false)) }; narf_lib::percpu::MAX_CPUS],
+};
+
 /// Nestable CPU-local preemption depth. Interrupt masking remains the
 /// architecture's protection for IRQ-safe spin locks; this counter covers
 /// longer task-context critical sections that must remain interruptible but
@@ -5188,13 +5195,30 @@ fn note_lone_run(task: &KernelTask, cpu: usize, current: u64, now: u64) {
     );
 }
 
-/// Linux-style `TIF_NEED_RESCHED` publication for a tick that interrupted an
-/// own-stack user task in CPL0/EL1. Arbitrary kernel-mode preemption remains
-/// disabled; the completed syscall consumes the task-local request immediately
-/// before returning to user mode.
+/// Reuse NARF's bounded user-tick path (github.com/hodgesds/narf,
+/// scheduler/src/lib.rs at 6d7d1c5d63). It excludes nested executor rounds
+/// and live readers, and hands callbacks to the worker without running them.
 #[inline]
-fn defer_user_resched_from_tick(task: &KernelTask, now: u64) {
-    if !task.user_preempt.load(Ordering::Acquire) || task.need_resched.load(Ordering::Acquire) {
+fn report_deferred_user_tick(cpu: usize) {
+    let due = &RCU_USER_RETURN_DUE.inner[cpu];
+    if due.load(Ordering::Relaxed) {
+        due.store(false, Ordering::Relaxed);
+        crate::rcu_user_tick();
+    }
+}
+
+/// An IRQ interrupted a user task in CPL0/EL1. A timer tick requests a
+/// CPU-local RCU report independently of the task's Linux-style
+/// `TIF_NEED_RESCHED`. A realtime interrupt on arm64 can also request a switch.
+#[inline]
+fn defer_user_work_from_irq(task: &KernelTask, now: u64, tick: bool) {
+    if !task.user_preempt.load(Ordering::Acquire) {
+        return;
+    }
+    if tick {
+        RCU_USER_RETURN_DUE.inner[this_cpu()].store(true, Ordering::Relaxed);
+    }
+    if task.need_resched.load(Ordering::Acquire) {
         return;
     }
     let started = task.tsc_started.load(Ordering::Acquire);
@@ -5378,7 +5402,7 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
         // as Linux sets TIF_NEED_RESCHED for its exit-to-user loop. A resched
         // the hook requested above persists in NEED_RESCHED and is honored there.
         // SAFETY: task_ptr is the live current task established above.
-        defer_user_resched_from_tick(unsafe { &*task_ptr }, now);
+        defer_user_work_from_irq(unsafe { &*task_ptr }, now, true);
         return false;
     }
     // SAFETY: Same live-`KernelTask` invariant as above.
@@ -5615,7 +5639,7 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     // decision is not, see `try_preempt`.
     if !mode_allowed || !preempt_enabled() {
         if !from_user {
-            defer_user_resched_from_tick(task, now);
+            defer_user_work_from_irq(task, now, tick);
         }
         return false;
     }
@@ -6494,6 +6518,9 @@ pub unsafe fn finish_user_return() {
         }
         // SAFETY: all exit work has completed and the caller restores user IF.
         unsafe { narf_arch::disable_interrupts() };
+        // The interrupted kernel code may have held raw RCU references.
+        // It has unwound here. Check for wakes after the report can queue work.
+        report_deferred_user_tick(cpu);
         let deferred = narf_lib::deferred_wake::has_pending_local();
         let mut notified = crate::wake_notification_pending(cpu);
         // The last word on who is in user mode beside whom (`core_sched`): with
@@ -9540,7 +9567,7 @@ pub mod tests {
                 crate::publish_runnable_peer(cpu, peer);
                 task.need_resched.store(false, Ordering::Release);
                 let (now, _) = begin(0);
-                defer_user_resched_from_tick(&task, now);
+                defer_user_work_from_irq(&task, now, true);
                 let switch = task.need_resched.load(Ordering::Acquire);
                 if peer && !switch {
                     return Err("the tick kept a task on past its slice beside a peer");
@@ -9562,6 +9589,63 @@ pub mod tests {
     }
     kernel_test_in!("scheduler/policy", smoke_lone_runner_carries_vruntime_floor);
 
+    /// A CPU running short syscalls may take every timer IRQ in kernel mode.
+    /// Advance a real epoch so we can distinguish a report from a request.
+    fn smoke_kernel_tick_waits_for_user_return() -> TestResult {
+        fn retire() {
+            {
+                let guard = narf_rcu::pin();
+                narf_rcu::defer_drop(narf_rcu::Owned::new(0u64), &guard);
+            }
+            narf_rcu::advance_epoch_if_pending();
+        }
+        let task = KernelTask::new(core::future::pending::<()>());
+        task.set_user_preempt(true);
+        // Even a task already due to switch must request the CPU's report.
+        task.need_resched.store(true, Ordering::Release);
+        narf_rcu::report_quiescent();
+        let result = narf_lib::sync::without_interrupts(|| {
+            let cpu = this_cpu();
+            report_deferred_user_tick(cpu);
+            retire();
+            let before = narf_rcu::__test_last_quiescent(cpu);
+            defer_user_work_from_irq(&task, narf_time::now_cycles(), false);
+            report_deferred_user_tick(cpu);
+            if narf_rcu::__test_last_quiescent(cpu) != before {
+                return TestResult::Fail("non-timer IRQ requested an RCU report");
+            }
+            for _ in 0..2 {
+                defer_user_work_from_irq(&task, narf_time::now_cycles(), true);
+            }
+            if narf_rcu::__test_last_quiescent(cpu) != before {
+                return TestResult::Fail("tick in kernel mode published a quiescent state");
+            }
+            report_deferred_user_tick(cpu);
+            let after = narf_rcu::__test_last_quiescent(cpu);
+            if after <= before || after == u64::MAX {
+                return TestResult::Fail("return to user mode missed the deferred RCU report");
+            }
+            retire();
+            report_deferred_user_tick(cpu);
+            if narf_rcu::__test_last_quiescent(cpu) != after {
+                return TestResult::Fail("two ticks were not coalesced at user return");
+            }
+            let _guard = narf_rcu::pin();
+            defer_user_work_from_irq(&task, narf_time::now_cycles(), true);
+            report_deferred_user_tick(cpu);
+            if narf_rcu::__test_last_quiescent(cpu) != after {
+                return TestResult::Fail("deferred tick reported through a live reader");
+            }
+            TestResult::Pass
+        });
+        narf_rcu::report_quiescent();
+        result
+    }
+    kernel_test_in!(
+        "scheduler/rcu_idle",
+        smoke_kernel_tick_waits_for_user_return
+    );
+
     /// Linux-style deferred syscall-exit policy: the timer publishes a sticky
     /// task-local request after a core slice/budget decision or after the fair
     /// quantum with a sibling. Syscall exit then treats that bit, backpressure,
@@ -9576,7 +9660,7 @@ pub mod tests {
         task.set_slice_cycles(u64::MAX / 2);
         stamp_slice_start(&task, cpu);
         crate::resched_current();
-        defer_user_resched_from_tick(&task, narf_time::now_cycles());
+        defer_user_work_from_irq(&task, narf_time::now_cycles(), true);
         let requested = task.need_resched.load(Ordering::Acquire);
         let consumed = !crate::need_resched_pending(cpu);
         crate::clear_need_resched(cpu);
@@ -9591,7 +9675,7 @@ pub mod tests {
         task.need_resched.store(false, Ordering::Release);
         task.wake_preempt_at
             .store(narf_time::now_cycles(), Ordering::Release);
-        defer_user_resched_from_tick(&task, narf_time::now_cycles());
+        defer_user_work_from_irq(&task, narf_time::now_cycles(), true);
         let due_requested = task.need_resched.load(Ordering::Acquire)
             && task.wake_preempt_at.load(Ordering::Acquire) == 0;
 
@@ -9600,7 +9684,7 @@ pub mod tests {
         crate::disable_wake_preempt();
         task.wake_preempt_at
             .store(narf_time::now_cycles(), Ordering::Release);
-        defer_user_resched_from_tick(&task, narf_time::now_cycles());
+        defer_user_work_from_irq(&task, narf_time::now_cycles(), true);
         let disabled_dropped = !task.need_resched.load(Ordering::Acquire)
             && task.wake_preempt_at.load(Ordering::Acquire) == 0;
         if saved_enabled {

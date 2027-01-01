@@ -10890,21 +10890,23 @@ fn in_nested_round(cpu: usize) -> bool {
     NESTED_ROUND_DEPTH[cpu.min(narf_lib::percpu::MAX_CPUS - 1)].load(Ordering::Acquire) != 0
 }
 
-/// This CPU's timer tick interrupted user mode: report an RCU quiescent state
+/// Report an RCU quiescent state for a tick in user mode or a kernel tick
+/// deferred to the return to user mode
 /// (Linux `rcu_sched_clock_irq(user = 1)`, from `update_process_times`).
 ///
 /// The executor's reports come at poll boundaries. A task computing in user
 /// mode does not reach one, and one preempted there returns through the
-/// suppressed path (`take_preempted_return`), so this tick is the only report
-/// such a CPU makes. The frames below the interrupted task are its executor's,
+/// suppressed path (`take_preempted_return`). Short syscalls can take every
+/// tick in the kernel. The frames below the task are its executor's,
 /// which hold what they poll by ownership, never by RCU reference.
 ///
 /// Except in a nested round ([`poll_one_round_nested`]), whose outer frame may
 /// hold raw RCU pointers: nothing is reported there, as at its poll
 /// boundaries.
 ///
-/// Call it from the tick's exit path, with interrupts masked, after the
-/// handlers have returned and before anything that may switch tasks.
+/// Call with interrupts masked after the handlers have returned, before
+/// anything that may switch tasks. A tick in the kernel must wait until
+/// `finish_user_return` has reached the same reference-free boundary.
 pub fn rcu_user_tick() {
     if !in_nested_round(narf_lib::percpu::current_cpu()) {
         narf_rcu::report_quiescent_from_user_tick();
