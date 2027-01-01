@@ -14685,9 +14685,7 @@ fn take_staged_parked(
         // Like every other lock on the victim, the gate is only tried: a
         // waker or another thief is at this inbox right now, and an idle
         // CPU never spins on a victim.
-        let Some(_gate) = inbox.gate.try_lock() else {
-            return None;
-        };
+        let _gate = inbox.gate.try_lock()?;
         let mut node = inbox.head.load(Ordering::Relaxed).cast_const();
         // Walk to the window. `woken` was read before the gate, so the
         // list may have become shorter; then the window is empty and the
