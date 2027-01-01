@@ -573,6 +573,8 @@ fn first_look(page: &Isolated, allowed: Allowed, spaces: &mut Spaces, shrunk: &m
 }
 
 /// Unmap and free the pages of files in `pages` that are to go.
+/// Keep the mapped-file batch off the stack while `swap_out` runs.
+#[inline(never)]
 fn free_files(pages: &[Isolated], fates: &mut [Fate; CLUSTER], node: usize, shrunk: &mut Shrunk) {
     let is_file =
         |page: &Isolated| matches!(split_frame_word(page.word), Some((_, PageKind::File)));

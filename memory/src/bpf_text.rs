@@ -2337,6 +2337,9 @@ fn smoke_bpf_text_sealed_alias_write_faults() -> TestResult {
     // kernel write would use, and the address `Pack::alias_at` used to hand
     // out for `write`.
     let target = PhysAddr::new(st.phys).kernel_ptr::<u8>();
+    // The kernel-test harness runs on the boot CPU. Admit the alias's
+    // BPF key so that this tests the read-only PTE even with PKS active.
+    let scope = crate::bpf_scope::enter();
     // SAFETY: the alias is present and readable; only the write is expected to
     // fault.
     let before = unsafe { core::ptr::read_volatile(target) };
@@ -2365,7 +2368,7 @@ fn smoke_bpf_text_sealed_alias_write_faults() -> TestResult {
     let caught = probe::disarm();
     // SAFETY: still mapped read-only; reading is legal either way.
     let after = unsafe { core::ptr::read_volatile(target) };
-
+    drop(scope);
     drop_stub(a);
 
     match caught.vector {
@@ -2378,6 +2381,9 @@ fn smoke_bpf_text_sealed_alias_write_faults() -> TestResult {
     }
     if caught.error_code & 0b10 == 0 {
         return TestResult::Fail("faulted, but not on a write — wrong cause");
+    }
+    if caught.error_code & (1 << 5) != 0 {
+        return TestResult::Fail("the alias write faulted on its protection key");
     }
     if after != before {
         return TestResult::Fail("the store landed despite the fault");

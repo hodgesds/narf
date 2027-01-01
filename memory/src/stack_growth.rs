@@ -271,8 +271,9 @@ mod tests {
     use alloc::vec::Vec;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    /// Where the test stacks begin before they grow.
-    const STACK: u64 = 0x0000_0080_0200_0000;
+    /// The ±4 GiB scan crosses two private PML4 slots (2 and 3), clear of
+    /// the kernel's high MMIO mappings in slot 1 on x86.
+    const STACK: u64 = 0x0000_0180_0200_0000;
 
     const fn at(pages: i64) -> u64 {
         (STACK as i64 + pages * PAGE_SIZE as i64) as u64

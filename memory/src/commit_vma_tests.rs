@@ -15,7 +15,8 @@ use crate::{
     VirtAddr, PAGE_SIZE,
 };
 
-const BASE: u64 = 0x0000_0080_6000_0000;
+// x86 user roots inherit high MMIO starting at 513 GiB.
+const BASE: u64 = 0x0000_0080_2000_0000;
 const READ: RegionPerms = RegionPerms(RegionPerms::READ.0 | RegionPerms::ANON_MERGEABLE.0);
 const READ_WRITE: RegionPerms = RegionPerms(READ.0 | RegionPerms::WRITE.0);
 const REFUSED: Result<(), AddressSpaceError> = Err(AddressSpaceError::AllocationFailed);

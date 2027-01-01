@@ -351,6 +351,18 @@ pub fn try_recover(fault_pc: u64) -> Option<Recovery> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+
+    // Each host test owns the shared image registry from reset through
+    // its last lookup, including when cargo runs the tests in parallel.
+    fn empty_registry() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        __reset_for_test();
+        guard
+    }
 
     fn e(f: u64, x: u64, r: u8) -> ExEntry {
         ExEntry {
@@ -362,7 +374,7 @@ mod tests {
 
     #[test]
     fn finds_a_registered_site() {
-        __reset_for_test();
+        let _guard = empty_registry();
         register_image(1, 0x1000, 0x2000, alloc_crate::vec![e(0x1100, 0x1108, 3)]).unwrap();
         let r = try_recover(0x1100).unwrap();
         assert_eq!(r.resume_pc, 0x1108);
@@ -371,7 +383,7 @@ mod tests {
 
     #[test]
     fn unregistered_pc_is_fatal() {
-        __reset_for_test();
+        let _guard = empty_registry();
         register_image(1, 0x1000, 0x2000, alloc_crate::vec![e(0x1100, 0x1108, 3)]).unwrap();
         // Inside the image but not a registered site — still no recovery.
         assert!(try_recover(0x1104).is_none());
@@ -381,7 +393,7 @@ mod tests {
 
     #[test]
     fn entries_outside_the_image_are_rejected() {
-        __reset_for_test();
+        let _guard = empty_registry();
         assert_eq!(
             register_image(1, 0x1000, 0x2000, alloc_crate::vec![e(0x3000, 0x3008, 0)]),
             Err(ExError::BadRange)
@@ -390,7 +402,7 @@ mod tests {
 
     #[test]
     fn overlapping_images_are_rejected() {
-        __reset_for_test();
+        let _guard = empty_registry();
         register_image(1, 0x1000, 0x2000, Vec::new()).unwrap();
         assert_eq!(
             register_image(2, 0x1800, 0x2800, Vec::new()),
@@ -406,7 +418,7 @@ mod tests {
 
     #[test]
     fn abort_range_recovers_unregistered_body_faults_only() {
-        __reset_for_test();
+        let _guard = empty_registry();
         let abort = AbortRange {
             lo: 0x1100,
             hi: 0x1800,
@@ -436,7 +448,7 @@ mod tests {
 
     #[test]
     fn abort_range_outside_the_image_is_rejected() {
-        __reset_for_test();
+        let _guard = empty_registry();
         for abort in [
             AbortRange {
                 lo: 0x0800,
@@ -475,7 +487,7 @@ mod tests {
 
     #[test]
     fn unregister_drops_only_its_own_token() {
-        __reset_for_test();
+        let _guard = empty_registry();
         register_image(1, 0x1000, 0x2000, alloc_crate::vec![e(0x1100, 0x1108, 1)]).unwrap();
         register_image(2, 0x2000, 0x3000, alloc_crate::vec![e(0x2100, 0x2108, 2)]).unwrap();
         unregister_image(1);
@@ -485,7 +497,7 @@ mod tests {
 
     #[test]
     fn many_images_stay_sorted_and_searchable() {
-        __reset_for_test();
+        let _guard = empty_registry();
         for i in 0..64u64 {
             let base = 0x10_0000 + i * 0x1000;
             register_image(

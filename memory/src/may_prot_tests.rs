@@ -98,8 +98,8 @@ kernel_test_in!("memory", smoke_memory_may_prot_follows_the_mapping);
 
 /// `do_mprotect_pkey` meets the mappings of a range in address order: one that
 /// may not have the access is `AccessDenied` when it comes before a hole, and
-/// the hole is `Unmapped` when it comes first. A refusal changes nothing, and
-/// what replaces a limited mapping has its own limits.
+/// the hole is `Unmapped` when it comes first. Only earlier mappings change.
+/// What replaces a limited mapping has its own limits.
 fn smoke_memory_may_prot_refusal_order() -> TestResult {
     const BASE: u64 = 0x0000_0080_3020_0000;
     with_space(|a| {
@@ -110,15 +110,28 @@ fn smoke_memory_may_prot_refusal_order() -> TestResult {
         if protect(a, BASE, 4, READ_WRITE) != Err(AddressSpaceError::AccessDenied) {
             return Err("a refusal before a hole did not win");
         }
-        let first = a.perms_covering(VirtAddr::new(BASE), PAGE);
-        if first.is_none_or(|perms| perms.contains(RegionPerms::WRITE)) {
-            return Err("a refused change was applied to part of the range");
+        let access = |page: u64| {
+            a.perms_covering(VirtAddr::new(BASE + page * PAGE), PAGE)
+                .map(|perms| perms.prot_only())
+        };
+        if [0, 1, 3].map(access)
+            != [
+                Some(READ_WRITE),
+                Some(RegionPerms::READ),
+                Some(RegionPerms::READ),
+            ]
+        {
+            return Err("the change did not stop at the first limited mapping");
         }
+        protect(a, BASE, 1, RegionPerms::READ).map_err(|_| "restoring read access failed")?;
         a.unmap_region(VirtAddr::new(BASE + PAGE))
             .map_err(|_| "unmap_region failed")?;
         // mapped, hole, hole, limited
         if protect(a, BASE, 4, READ_WRITE) != Err(AddressSpaceError::Unmapped) {
             return Err("a hole before a refusal did not win");
+        }
+        if [0, 1, 3].map(access) != [Some(READ_WRITE), None, Some(RegionPerms::READ)] {
+            return Err("the change did not stop at the first hole");
         }
         map(a, BASE + PAGE, 1, RegionPerms::READ)?;
         if protect(a, BASE, 2, READ_WRITE).is_err() {
@@ -128,3 +141,25 @@ fn smoke_memory_may_prot_refusal_order() -> TestResult {
     })
 }
 kernel_test_in!("memory", smoke_memory_may_prot_refusal_order);
+
+#[test]
+fn mprotect_refusal_keeps_the_valid_prefix() {
+    // A hosted address space has no managed RAM to charge. These mappings
+    // exercise only the permission walk and do not materialize a frame.
+    let space = AddressSpace::empty();
+    let base = 0x4000_0000;
+    map(&space, base, 1, RegionPerms::READ | RegionPerms::NORESERVE).unwrap();
+    map(&space, base + PAGE, 1, LIMITED).unwrap();
+    assert_eq!(
+        protect(&space, base, 3, READ_WRITE),
+        Err(AddressSpaceError::AccessDenied)
+    );
+    let access = |at| {
+        space
+            .perms_covering(VirtAddr::new(at), PAGE)
+            .unwrap()
+            .prot_only()
+    };
+    assert_eq!(access(base), READ_WRITE);
+    assert_eq!(access(base + PAGE), RegionPerms::READ);
+}

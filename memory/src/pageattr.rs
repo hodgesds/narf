@@ -55,9 +55,11 @@
 //! and in `text_poke` (Linux `cpa_lock`). It is an `IrqSafeSpinLock` held
 //! across all-CPU flushes; a peer spinning on it with interrupts masked
 //! drains pending shootdowns (`narf_lib::sync`), so the flush cannot strand.
-//! Lock order: callers' locks (`bpf_text::PACKS`) → `CPA_LOCK` → frame
-//! allocator → `RAM_TYPES`. A user leaf build may take `RAM_TYPES` under a
-//! page-table root lock; nothing here takes a root lock.
+//! Growing `RAM_TYPES` can take the frame allocator's locks, `KEYED_LOCK`
+//! and `CPA_LOCK` through the TCB arena. Take `RAM_TYPES` before any of
+//! those. `CPA_LOCK` may itself nest the frame allocator for a leaf split.
+//! A user leaf build may take `RAM_TYPES` under a page-table root lock.
+//! Nothing here takes a root lock.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -115,13 +117,13 @@ static LEAKED: AtomicU64 = AtomicU64::new(0);
 /// Fixed static open-addressed table, not a heap map: keying a
 /// TCB-arena chunk can happen inside a driver domain, and a
 /// `BTreeMap` node allocated there would key this registry to
-/// that domain (and recurse into the arena lock if it grew from
-/// the arena). Registration therefore allocates nothing, whoever
+/// that domain (and re-enter keying if it grew from the arena).
+/// Registration therefore allocates nothing, whoever
 /// registers — the PT-registry shape. Entries pack
 /// `((pfn + 1) << 8) | key`; 0 is empty, 1 a tombstone. The bound
 /// is the stated overflow: past 3/4 full, tagging refuses with
-/// `Busy` and the arena falls back (flagged) to the global heap
-/// rather than keying pages it cannot record.
+/// `Busy` and the arena refuses the allocation. There is no
+/// fallback to the global heap.
 const KEYED_LEN: usize = 131_072;
 const KEYED_TOMBSTONE: u64 = 1;
 #[repr(align(4096))]
@@ -420,8 +422,8 @@ pub unsafe fn set_pages_protection_key(pages: &[PhysFrame], key: u8) -> Result<(
     }
     let pfns = distinct_pfns(pages)?;
     {
-        let _guard = KEYED_LOCK.lock();
         let types = RAM_TYPES.lock();
+        let _guard = KEYED_LOCK.lock();
         if pfns
             .iter()
             .any(|pfn| keyed_get(*pfn).is_some() || ram_type_of(&types, *pfn).is_some())
@@ -463,8 +465,8 @@ pub(crate) const FRESH_BATCH: usize = 16;
 /// [`set_pages_protection_key`] for frames the frame allocator has just
 /// handed out: at most [`FRESH_BATCH`], each once.
 ///
-/// The TCB arena keys its chunks with its own lock held, so this must
-/// neither allocate from the arena nor take a lock whose holder may: the
+/// The TCB arena keys its chunks while a growing registry may be locked,
+/// so this must neither allocate from the arena nor lock such a registry. The
 /// page numbers stay on the stack, and the RAM and memory-type registries,
 /// which grow in the arena, are not asked. They have nothing to say here.
 /// A frame from the allocator is System RAM, and a retyped one never goes
