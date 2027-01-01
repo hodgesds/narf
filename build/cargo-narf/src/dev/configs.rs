@@ -1517,21 +1517,15 @@ mod tests {
             "sound-acp-no-builtin".to_string(),
             "sound-snd-dummy-no-builtin".to_string(),
         ];
-        // `brcm = "y"`: the BCM4389 Wi-Fi is GS201 hardware,
-        // so panther claims the Broadcom PCIe ids instead of
-        // emitting `brcmfmac-module-only`. Every other
-        // wireless family stays unclaimed.
-        expected.extend(
-            WIRELESS_KEYS
-                .iter()
-                .filter(|key| **key != "brcm")
-                .map(|key| {
-                    format!(
-                        "narf-drivers-wireless/{}",
-                        wireless_module_only_feature(key).expect("wireless key feature")
-                    )
-                }),
-        );
+        // Embedded unclaims every wireless family, brcm
+        // included (the panther `brcm = "y"` exception in
+        // the panther census does not apply to this preset).
+        expected.extend(WIRELESS_KEYS.iter().map(|key| {
+            format!(
+                "narf-drivers-wireless/{}",
+                wireless_module_only_feature(key).expect("wireless key feature")
+            )
+        }));
         expected.extend(USB_KEYS.iter().map(|key| {
             format!(
                 "narf-drivers-usb/{}",
