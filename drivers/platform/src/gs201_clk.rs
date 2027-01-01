@@ -71,6 +71,13 @@
 //! state a rate for (an unstated `oscclk`, `pad_clk_apm`, a
 //! cross-CMU parent the tree did not wire, the three MISC
 //! gates Linux lists no parent for) is `RateUnknown`.
+//! `is_running` reads the same evidence back (gate bit 21,
+//! PLL CON3 enable, selected parent chain) so the clock
+//! framework can see bootloader-left-on clocks; it writes
+//! nothing, and an unstated parent answers "cannot tell"
+//! (`false`), never a guessed state. Vendor/leaf ids keep
+//! the default `false`: their state is ACPM/unknown-owned.
+//!
 //! Divider `set_rate`/`round_rate` pick the closest divisor
 //! for the current parent and preserve unrelated register
 //! bits; PLL/mux/gate `set_rate` is refused (no parent
@@ -615,6 +622,61 @@ impl<I: CmuIo> CmuProvider<I> {
         }
     }
 
+    /// Whether hardware runs `desc`, from the same register
+    /// evidence `enable_desc` writes: a gate's bit 21, a PLL's
+    /// CON3 enable bit, and for mux/divider/fixed-factor the
+    /// selected parent chain. A parent outside this CMU's
+    /// table (oscclk, a cross-CMU feed) cannot be stated from
+    /// here, so the answer is `false` — "cannot tell", never
+    /// a claim the clock is off. Fixed-rate clocks state
+    /// their rate unconditionally and report running.
+    /// Read-only: this never writes, so the framework's
+    /// `disable_unused` sees bootloader-left-on gates while
+    /// `disable` itself still refuses to gate them under the
+    /// ignore-unused default.
+    fn running_desc(&self, desc: &ClockDesc, depth: u32) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match desc.kind {
+            ClockKind::Pll { con3 } => self.io.read32(con3) & (1 << PLL_ENABLE_BIT) != 0,
+            ClockKind::Mux {
+                reg,
+                shift,
+                width,
+                parents,
+            } => {
+                let mask = if width == 0 { 0 } else { (1u32 << width) - 1 };
+                let index = ((self.io.read32(reg) >> shift) & mask) as usize;
+                match parents.get(index) {
+                    Some(parent) => self.running_by_name(parent, depth),
+                    None => false,
+                }
+            }
+            ClockKind::Gate { reg, parent, .. } => {
+                self.io.read32(reg) & (1 << GATE_BIT) != 0 && self.running_by_name(parent, depth)
+            }
+            ClockKind::Div { parent, .. } | ClockKind::FixedFactor { parent, .. } => {
+                self.running_by_name(parent, depth)
+            }
+            ClockKind::FixedRate { .. } => true,
+        }
+    }
+
+    fn running_by_name(&self, name: &str, depth: u32) -> bool {
+        match self.desc_by_name(name) {
+            Some(desc) => self.running_desc(desc, depth + 1),
+            // External parent: not this provider's register
+            // evidence. A fixed parent rate is stated data
+            // (oscclk), so it counts as running; a DT parent
+            // owned by another provider cannot be stated.
+            None => self
+                .parents
+                .iter()
+                .any(|p| p.name == name && matches!(p.source, ParentSource::Fixed(hz) if hz != 0)),
+        }
+    }
+
     fn enable_by_name(&self, name: &str, depth: u32) -> Result<(), ClockError> {
         // External parents (oscclk, cross-CMU feeds) are owned
         // by their own provider; enabling them is that
@@ -737,6 +799,16 @@ impl<I: CmuIo> narf_clk::ClockProvider for CmuProvider<I> {
         drop(enabled);
         let val = self.io.read32(reg);
         self.io.write32(reg, val & !(1 << GATE_BIT));
+    }
+
+    fn is_running(&self, specifier: &[u32]) -> bool {
+        let Ok(id) = Self::spec_id(specifier) else {
+            return false;
+        };
+        match self.desc(id) {
+            Some(desc) => self.running_desc(desc, 0),
+            None => false,
+        }
     }
 }
 
