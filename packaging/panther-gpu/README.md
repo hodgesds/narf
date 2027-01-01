@@ -37,6 +37,10 @@ config that refuses CPU fallback. It is not a driver port.
   CSF firmware candidates — both arch10.10+arch10.12 while GPU_ID is unread, or the exact one with `--gpu-arch-minor`; an arch10.8-only rootfs FAILs), Mesa version + G710-patch gate, renderer
   string gate (llvmpipe/softpipe = FAIL).
 - `test_panther_gpu.py` — fixture tests (disposable rootfs trees).
+- `mesa-patch/` — minimal one-entry G710 model patch prep: parameter
+  file (all [unknown] until evidenced; prod id 0xaa02/0xac02 by GPU_ID
+  arch read), fail-closed patch generator, fixture tests. Own-patch
+  vs omamobile-repo vs wait-upstream is Daniel's call (below).
 - `overlay/etc/environment.d/50-panther-gpu.conf` — session env:
   DRM device selection template (by-path names recorded on silicon),
   CPU fallback explicitly off.

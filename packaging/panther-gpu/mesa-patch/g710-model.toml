@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: NARF contributors
+#
+# Mali-G710 VALHALL_MODEL parameters for the minimal Mesa patch
+# (#5693). Every field is [unknown] until evidenced: prepare-
+# mesa-g710-patch.py refuses to emit a patch while any is empty.
+# Do NOT copy the G610 entry's values by analogy.
+#
+# How each field gets evidenced:
+# - prod_id: GPU_ID arch minor read on silicon (Panthor probe,
+#   #5692): arch10.10 -> 0xaa02, arch10.12 -> 0xac02. Same read
+#   that selects the CSF firmware candidate. Neighbouring
+#   encodings: G610 0xa807 (arch 10.8, product 7), G310 0xac04
+#   (arch 10.12, product 4) in Mesa pan_model.c.
+# - variant: core_features variant bits from the same probe /
+#   upstream or omamobile patch.
+# - counters/aniso/tb_sizes/rates: upstream Mesa MR, omamobile's
+#   patched-Mesa source, or Arm documentation -- cite in evidence.
+
+[g710]
+prod_id = ""
+variant = ""
+counters = ""
+aniso = ""
+tb_sizes = []
+rates = []
+evidence = ""
