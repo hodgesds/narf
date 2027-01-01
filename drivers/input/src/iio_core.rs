@@ -17,6 +17,17 @@
 //! (`scan_elements/`, `buffer/`, `trigger/`) is published by
 //! `hid_sensor_pub`; the first I2C chip codec (LIS3DH) is below
 //! (#4114).
+//!
+//! Scale/offset (`in_<chan>_scale` / `_offset`, #5732): a
+//! channel's scale is present only when a driver supplies a
+//! sourced value; unknown scale means the attribute is
+//! absent and conversion refuses — raw + disclosed, never a
+//! guessed conversion. [`IioRegistry`] is the non-HID
+//! `iio:device<N>` allocation the AoC sensors lane (#5732)
+//! named as a remainder: monotonic ids (never reused),
+//! unique names, and the sysfs path projection wiring
+//! publishes; the kobject publication itself stays with the
+//! sysfs-owning layer (`hid_sensor_pub` pattern).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -104,6 +115,13 @@ pub enum IioError {
     BufferEnabled,
     /// Sampling frequency outside the device's accepted range.
     BadFrequency,
+    /// Conversion or scale attribute requested for a channel
+    /// whose scale is not sourced: raw only, disclosed.
+    ScaleUnknown,
+    /// Registry name already taken by a live device.
+    DuplicateName,
+    /// Scale value invalid (zero), or conversion overflowed.
+    BadScale,
 }
 
 /// One IIO device in the core registry.
@@ -120,6 +138,11 @@ pub struct IioDevice {
     /// each `record_bytes()` long under the enabling mask.
     capture: Vec<Vec<u8>>,
     capture_capacity: usize,
+    /// Per-scan-index sourced scale (micro-units per raw
+    /// count) and offset (raw counts), Linux
+    /// `in_<chan>_scale`/`_offset`: value =
+    /// (raw + offset) * scale. Absent = unsourced.
+    scales: Vec<(u32, i64, i64)>,
 }
 
 impl IioDevice {
@@ -136,6 +159,7 @@ impl IioDevice {
             max_frequency_hz,
             capture: Vec::new(),
             capture_capacity: 1024,
+            scales: Vec::new(),
         }
     }
 
@@ -322,6 +346,89 @@ impl IioDevice {
         self.sampling_frequency_hz
     }
 
+    /// Record a sourced scale/offset for scan index `idx`
+    /// (micro-units per raw count; offset in raw counts).
+    /// `None` clears it back to unsourced. A zero scale is
+    /// invalid: it would silently flatten every reading.
+    pub fn set_channel_scale(
+        &mut self,
+        idx: u32,
+        scale_micro: Option<i64>,
+        offset: i64,
+    ) -> Result<(), IioError> {
+        if !self.channels.iter().any(|c| c.scan_index == idx) {
+            return Err(IioError::BadChannel);
+        }
+        self.scales.retain(|(i, _, _)| *i != idx);
+        if let Some(scale) = scale_micro {
+            if scale == 0 {
+                return Err(IioError::BadScale);
+            }
+            self.scales.push((idx, scale, offset));
+        }
+        Ok(())
+    }
+
+    /// Sourced (scale_micro, offset) for a scan index.
+    pub fn channel_scale(&self, idx: u32) -> Option<(i64, i64)> {
+        self.scales
+            .iter()
+            .find(|(i, _, _)| *i == idx)
+            .map(|(_, scale, offset)| (*scale, *offset))
+    }
+
+    fn channel_base(&self, idx: u32) -> Option<String> {
+        self.channels.iter().find(|c| c.scan_index == idx).map(|c| {
+            if c.modifier.is_empty() {
+                alloc::format!("in_{}", c.kind.prefix())
+            } else {
+                alloc::format!("in_{}_{}", c.kind.prefix(), c.modifier)
+            }
+        })
+    }
+
+    /// `in_<chan>_scale` attribute name, present only when
+    /// the scale is sourced. Unsourced scale publishes no
+    /// attribute rather than a guessed one.
+    pub fn scale_attr(&self, idx: u32) -> Option<String> {
+        self.channel_scale(idx)?;
+        self.channel_base(idx)
+            .map(|base| alloc::format!("{base}_scale"))
+    }
+
+    /// `in_<chan>_offset` attribute name, present only
+    /// alongside a sourced scale.
+    pub fn offset_attr(&self, idx: u32) -> Option<String> {
+        self.channel_scale(idx)?;
+        self.channel_base(idx)
+            .map(|base| alloc::format!("{base}_offset"))
+    }
+
+    /// The `in_<chan>_scale` file content: Linux prints the
+    /// scale as a decimal in SI units per raw count; here
+    /// the sourced value is micro-units, so render exactly
+    /// six fractional digits, sign included, no rounding.
+    pub fn scale_text(&self, idx: u32) -> Option<String> {
+        let (scale_micro, _) = self.channel_scale(idx)?;
+        let sign = if scale_micro < 0 { "-" } else { "" };
+        let abs = scale_micro.unsigned_abs();
+        Some(alloc::format!(
+            "{sign}{}.{:06}",
+            abs / 1_000_000,
+            abs % 1_000_000
+        ))
+    }
+
+    /// Convert a raw reading to micro-units:
+    /// `(raw + offset) * scale_micro`, checked. Refused
+    /// when the scale is unsourced.
+    pub fn convert_micro(&self, idx: u32, raw: i64) -> Result<i64, IioError> {
+        let (scale, offset) = self.channel_scale(idx).ok_or(IioError::ScaleUnknown)?;
+        raw.checked_add(offset)
+            .and_then(|v| v.checked_mul(scale))
+            .ok_or(IioError::BadScale)
+    }
+
     /// A core device for a published HID sensor kind: channels in
     /// publication order, 32-bit storage, plus a timestamp
     /// channel last (Linux scan layout).
@@ -389,6 +496,68 @@ impl IioDevice {
         }
         self.capture_capacity = n;
         Ok(())
+    }
+}
+
+/// The non-HID IIO registry: `iio:device<N>` allocation for
+/// devices that are not HID sensors (#5732 remainder; HID
+/// publication stays in `hid_sensor_pub`). Ids are
+/// monotonic and never reused, so a stale userspace path
+/// can never silently name a different device; names are
+/// unique among live devices. This layer owns allocation
+/// and the sysfs path projection; kobject publication is
+/// wiring's, following the `hid_sensor_pub` pattern.
+#[derive(Clone, Debug, Default)]
+pub struct IioRegistry {
+    next_id: u32,
+    live: Vec<(u32, String)>,
+}
+
+impl IioRegistry {
+    /// An empty registry; first id is 0.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a device by name; returns its
+    /// `iio:device<N>` id. Duplicate live names refuse.
+    pub fn register(&mut self, name: &str) -> Result<u32, IioError> {
+        if name.is_empty() || self.live.iter().any(|(_, n)| n == name) {
+            return Err(IioError::DuplicateName);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.live.push((id, String::from(name)));
+        Ok(id)
+    }
+
+    /// Withdraw a device. Its id is retired, never reused.
+    pub fn unregister(&mut self, id: u32) -> bool {
+        let before = self.live.len();
+        self.live.retain(|(i, _)| *i != id);
+        self.live.len() != before
+    }
+
+    /// Live (id, name) pairs in registration order.
+    pub fn live(&self) -> &[(u32, String)] {
+        &self.live
+    }
+
+    /// Id of a live device by name.
+    pub fn id_of(&self, name: &str) -> Option<u32> {
+        self.live.iter().find(|(_, n)| n == name).map(|(id, _)| *id)
+    }
+
+    /// Sysfs projection for one id: the class device, the
+    /// bus symlink iio-sensor-proxy walks, and the `name`
+    /// attribute path. Pure projection — publication is
+    /// wiring's kobject work.
+    pub fn sysfs_paths(id: u32) -> (String, String, String) {
+        (
+            alloc::format!("/sys/class/iio/iio:device{id}"),
+            alloc::format!("/sys/bus/iio/devices/iio:device{id}"),
+            alloc::format!("/sys/class/iio/iio:device{id}/name"),
+        )
     }
 }
 
@@ -518,6 +687,41 @@ mod tests {
     }
 
     #[test]
+    fn scale_offset_and_registry() {
+        let mut d = accel();
+        // Unsourced: no attribute, conversion refuses.
+        assert_eq!(d.scale_attr(0), None);
+        assert_eq!(d.convert_micro(0, 10), Err(IioError::ScaleUnknown));
+        assert_eq!(d.set_channel_scale(0, Some(0), 0), Err(IioError::BadScale));
+        assert_eq!(
+            d.set_channel_scale(9, Some(1), 0),
+            Err(IioError::BadChannel)
+        );
+        d.set_channel_scale(0, Some(9_806_650), -2).expect("scale");
+        assert_eq!(d.scale_attr(0).as_deref(), Some("in_accel_x_scale"));
+        assert_eq!(d.offset_attr(0).as_deref(), Some("in_accel_x_offset"));
+        assert_eq!(d.scale_text(0).as_deref(), Some("9.806650"));
+        assert_eq!(d.convert_micro(0, 3), Ok(9_806_650));
+        // Clearing returns to unsourced.
+        d.set_channel_scale(0, None, 0).expect("clear");
+        assert_eq!(d.scale_attr(0), None);
+
+        let mut reg = IioRegistry::new();
+        let a = reg.register("aoc_accel").expect("register");
+        let b = reg.register("aoc_als").expect("register");
+        assert_eq!((a, b), (0, 1));
+        assert_eq!(reg.register("aoc_accel"), Err(IioError::DuplicateName));
+        assert!(reg.unregister(a));
+        // Ids are never reused; the name may return.
+        assert_eq!(reg.register("aoc_accel"), Ok(2));
+        assert_eq!(reg.id_of("aoc_als"), Some(1));
+        let (class, bus, name) = IioRegistry::sysfs_paths(2);
+        assert_eq!(class, "/sys/class/iio/iio:device2");
+        assert_eq!(bus, "/sys/bus/iio/devices/iio:device2");
+        assert_eq!(name, "/sys/class/iio/iio:device2/name");
+    }
+
+    #[test]
     fn frequency_bounds() {
         let mut d = accel();
         assert!(d.set_sampling_frequency(100).is_ok());
@@ -547,4 +751,33 @@ pub mod kernel_smoke {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input", smoke_iio_core);
+
+    fn smoke_iio_scale_registry() -> TestResult {
+        let mut d = IioDevice::new("aoc_accel", 0);
+        let ch = Channel {
+            kind: ChanType::Accel,
+            modifier: String::from("x"),
+            scan_index: 0,
+            real_bits: 32,
+            storage_bits: 32,
+        };
+        if d.add_channel(ch).is_err()
+            || d.convert_micro(0, 1) != Err(IioError::ScaleUnknown)
+            || d.set_channel_scale(0, Some(1_500_000), 0).is_err()
+            || d.scale_text(0).as_deref() != Some("1.500000")
+            || d.convert_micro(0, 2) != Ok(3_000_000)
+        {
+            return TestResult::Fail("iio scale/offset rules wrong");
+        }
+        let mut reg = IioRegistry::new();
+        if reg.register("aoc_accel") != Ok(0)
+            || reg.register("aoc_accel") != Err(IioError::DuplicateName)
+            || !reg.unregister(0)
+            || reg.register("aoc_accel") != Ok(1)
+        {
+            return TestResult::Fail("iio registry id rules wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input", smoke_iio_scale_registry);
 }
