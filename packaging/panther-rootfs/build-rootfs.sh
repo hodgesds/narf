@@ -2,6 +2,8 @@
 # Build the NARF panther (Pixel 7) aarch64 rootfs image, host-side.
 #
 #   build-rootfs.sh --out DIR --authorized-keys FILE [--firmware-staging DIR]
+#   build-rootfs.sh --dry-run [--authorized-keys FILE] [--firmware-staging DIR]
+#                   validate + print the full build plan, build nothing
 #
 # Produces in DIR:
 #   panther-rootfs.tar    bit-reproducible rootfs tarball (the artifact
@@ -24,28 +26,77 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUT="" KEYS="" FW_STAGING=""
+OUT="" KEYS="" FW_STAGING="" DRY_RUN=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT="$2"; shift 2 ;;
     --authorized-keys) KEYS="$2"; shift 2 ;;
     --firmware-staging) FW_STAGING="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-[ -n "$OUT" ] && [ -n "$KEYS" ] || {
-  echo "usage: $0 --out DIR --authorized-keys FILE [--firmware-staging DIR]" >&2
-  exit 2
-}
-[ -f "$KEYS" ] || { echo "authorized-keys file not found: $KEYS" >&2; exit 2; }
-for tool in mmdebstrap python3 mkfs.ext4 resize2fs tune2fs; do
-  command -v "$tool" >/dev/null || { echo "missing host tool: $tool" >&2; exit 2; }
-done
+if [ "$DRY_RUN" -eq 0 ]; then
+  [ -n "$OUT" ] && [ -n "$KEYS" ] || {
+    echo "usage: $0 --out DIR --authorized-keys FILE [--firmware-staging DIR]" >&2
+    echo "       $0 --dry-run [--authorized-keys FILE] [--firmware-staging DIR]" >&2
+    exit 2
+  }
+fi
+if [ -n "$KEYS" ]; then
+  [ -f "$KEYS" ] || { echo "authorized-keys file not found: $KEYS" >&2; exit 2; }
+fi
+if [ -n "$FW_STAGING" ] && [ "$DRY_RUN" -eq 0 ]; then
+  [ -d "$FW_STAGING/lib/firmware" ] || {
+    echo "firmware staging has no lib/firmware: $FW_STAGING" >&2; exit 2; }
+fi
 
 # Gate on the manifest invariants, then import them as shell variables.
 python3 "$HERE/validate_manifest.py" "$HERE"
 eval "$(python3 "$HERE/validate_manifest.py" --print-env "$HERE")"
 export SOURCE_DATE_EPOCH
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  # Host plan only: no mmdebstrap, no image, no device, no installs.
+  # Missing build tools are reported, not fatal -- surfacing them
+  # is the point of the dry run (installing is an operator call).
+  echo "dry-run: panther rootfs build plan (nothing will be built)"
+  echo "base: $SUITE/$ARCH variant=$VARIANT components=$COMPONENTS_CSV snapshot=$SNAPSHOT epoch=$SOURCE_DATE_EPOCH"
+  echo "mirror: deb http://snapshot.debian.org/archive/debian/$SNAPSHOT $SUITE $COMPONENTS_CSV"
+  echo "packages: $PACKAGES_CSV"
+  echo "services: $SERVICES_CSV"
+  echo "init: $INIT"
+  echo "cmdline: $CMDLINE"
+  echo "image: panther-rootfs.tar + panther-rootfs.ext4 (${SIZE_MIB}MiB label=$FS_LABEL uuid=$FS_UUID partition=$PARTITION_LABEL)"
+  echo "overlay files:"
+  (cd "$HERE/overlay" && find . -type f | sort | sed 's/^/  /')
+  if [ -n "$KEYS" ]; then echo "authorized-keys: $KEYS (present)"; else echo "authorized-keys: not supplied (required for a real build)"; fi
+  if [ -n "$FW_STAGING" ]; then
+    if [ -d "$FW_STAGING/lib/firmware" ]; then
+      echo "firmware-staging: $FW_STAGING (lib/firmware present, names only:)"
+      (cd "$FW_STAGING/lib/firmware" && find . -type f | sort | sed 's/^/  /')
+    else
+      echo "firmware-staging: $FW_STAGING (MISSING lib/firmware -- real build would refuse)"
+    fi
+  else
+    echo "firmware-staging: none (D1 image carries no firmware)"
+  fi
+  missing=""
+  for tool in mmdebstrap python3 mkfs.ext4 resize2fs tune2fs e2fsck; do
+    command -v "$tool" >/dev/null || missing="$missing $tool"
+  done
+  if [ -n "$missing" ]; then
+    echo "missing host tools for a real build:$missing (install is an operator/Daniel call; not done here)"
+  else
+    echo "host tools: all present"
+  fi
+  echo "dry-run: OK (manifest valid, plan above; no image produced)"
+  exit 0
+fi
+
+for tool in mmdebstrap python3 mkfs.ext4 resize2fs tune2fs; do
+  command -v "$tool" >/dev/null || { echo "missing host tool: $tool" >&2; exit 2; }
+done
 
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"

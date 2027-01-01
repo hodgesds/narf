@@ -214,5 +214,50 @@ class FirmwareExtractTest(unittest.TestCase):
         self.assertIn("AMBIGUOUS", result.stderr)
 
 
+class DryRunTest(unittest.TestCase):
+    """--dry-run: full plan, no image, missing tools reported."""
+
+    def run_dry(self, *extra):
+        return subprocess.run(
+            ["bash", str(HERE / "build-rootfs.sh"), "--dry-run", *extra],
+            capture_output=True, text=True)
+
+    def test_dry_run_plan_without_tools_or_keys(self):
+        result = self.run_dry()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = result.stdout
+        self.assertIn("dry-run: OK", out)
+        self.assertIn("trixie/arm64", out)
+        self.assertIn("snapshot=20251201T000000Z", out)
+        self.assertIn("init=/usr/lib/systemd/systemd", out)
+        self.assertIn("cage", out)
+        self.assertIn("narf-cage.service", out)
+        self.assertIn("no image produced", out)
+
+    def test_dry_run_rejects_missing_keys_file(self):
+        result = self.run_dry("--authorized-keys", "/nonexistent/key.pub")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_dry_run_reports_firmware_staging_names_only(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        fw = tmp / "staging/lib/firmware/brcm"
+        fw.mkdir(parents=True)
+        (fw / "brcmfmac4389c1-pcie.bin").write_text("dummy\n")
+        result = self.run_dry("--firmware-staging", str(tmp / "staging"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("brcmfmac4389c1-pcie.bin", result.stdout)
+        result = self.run_dry("--firmware-staging", str(tmp / "absent"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("MISSING lib/firmware", result.stdout)
+
+    def test_real_build_still_requires_out_and_keys(self):
+        result = subprocess.run(
+            ["bash", str(HERE / "build-rootfs.sh")],
+            capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--dry-run", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

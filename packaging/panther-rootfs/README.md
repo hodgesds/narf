@@ -35,6 +35,11 @@ Host prerequisites: `mmdebstrap` ≥ 1.3, `debian-archive-keyring`,
 `qemu-user-static` + binfmt for package postinsts.
 
 ```sh
+# 0. dry-run: validate manifest + print the full build plan.
+#    Builds nothing, needs no mmdebstrap; missing host tools are
+#    reported (installing them is an operator call, never silent).
+./build-rootfs.sh --dry-run
+
 # 1. (D2+) extract firmware from your own vendor image, outside the repo
 ./extract-firmware.sh --vendor-dir ~/panther-vendor-dump \
                       --staging ~/panther-firmware-staging
@@ -122,6 +127,19 @@ against a fake vendor dump (hash recording, git-worktree refusal,
 ambiguity refusal). No network, root, or device required. A full image
 build is host/operator-run, not CI: it needs network access to
 snapshot.debian.org and qemu-user binfmt.
+
+## Base distro: Debian (current) vs Arch ARM — Daniel call
+
+Full call doc is on #5688 (design lives on the issue). Summary:
+Debian trixie is what this builder implements — snapshot-pinned,
+bit-reproducible, `main`-only, Mesa 25.0.7 (unpatched for G710
+either way). Arch ARM is the #5693 lean for D3 — Mesa 26.3,
+Hyprland in extra, omamobile precedent on this SoC — but rolling
+with no snapshot pin, so reproducibility needs a dated mirror/
+archive discipline that does not exist yet. Lean: stay Debian
+for D1/D2, decide Arch-vs-Debian for the D3 graphical rootfs
+when the Mesa patch call (#5693) is made; the two calls are
+coupled (patched Mesa packaging differs per distro).
 
 ## Daniel calls (with leans)
 
