@@ -1817,10 +1817,11 @@ async unsafe fn light(
     reconcile_displays(boot, &reports);
     {
         let lit = result.is_ok().then(|| (route, sink.clone()));
-        let offered = result
-            .is_ok()
-            .then(|| offered_modes(route))
-            .unwrap_or_default();
+        let offered = if result.is_ok() {
+            offered_modes(route)
+        } else {
+            Default::default()
+        };
         let mut kms = KMS.lock();
         kms.crtc.shown = None;
         *LIT_SINK.lock() = lit;
