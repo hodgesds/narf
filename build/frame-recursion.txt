@@ -37,6 +37,7 @@ core::clone::Clone::clone # clone glue for a recursive type; depth is the value 
 core::ptr::drop_in_place<alloc::boxed::Box<narf_drivers_wireless_rtw::rtw88::ht::Request>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::collections::btree::map::BTreeMap<alloc::string::String,serde_json::value::Value>> # B-tree structure recursion; depth is tree height, O(log n) in entry count
 core::ptr::drop_in_place<alloc::collections::btree::map::IntoIter<alloc::string::String,serde_json::value::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<alloc::collections::btree::map::BTreeMap<u64,narf_drivers_gpu::amdgpu_vm::pt::Node,narf_lib::tcb_arena::TcbAlloc>> # B-tree structure recursion; depth is tree height, O(log n) in entry count, and Node children nest at most five table levels
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::NameValue>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::NameValue,narf_memory::heap_backend::SharedAlloc>> # drop glue for nested owned values; depth is the nesting depth of the contained type
 core::ptr::drop_in_place<alloc::vec::Vec<narf_aml::Value>> # drop glue for nested owned values; depth is the nesting depth of the contained type
@@ -53,11 +54,14 @@ core::ptr::drop_in_place<narf_aml::eval::objects::Object> # drop glue for nested
 core::ptr::drop_in_place<narf_drivers_gpu::intel_gpu_gem::GemObject> # a VRAM object drops the system-memory objects that hold its backup; depth is two, as those have no backup
 core::ptr::drop_in_place<narf_drivers_thunderbolt::xdomain::PropDir> # Thunderbolt property-directory nesting from the peer; depth is directory nesting in the block
 core::ptr::drop_in_place<narf_drivers_wireless_iwlwifi::iwlwifi::security::Session> # drop glue for nested owned values; depth is the nesting depth of the contained type
+core::ptr::drop_in_place<narf_filesystem::cgroupfs::cpu::CpuState> # frees a chain of cgroup parents in a loop via drop_parents_tcb; depth is one, since each parent's link is taken before it drops
 core::ptr::drop_in_place<narf_filesystem::cgroupfs::memory::MemoryState> # frees a chain of cgroup parents in a loop; depth is one, since each parent's link is taken before it drops
 core::ptr::drop_in_place<narf_filesystem::fuse_conn::FuseInode> # its page-cache mapping and writeback host can release further FUSE inodes; depth is the nesting of inodes released through one cache
 core::ptr::drop_in_place<narf_filesystem::overlayfs::UpperDir> # frees a chain of parents in a loop; depth is one, since each parent's place is taken before it drops
 core::ptr::drop_in_place<narf_filesystem::pathwalk::Dentry> # frees a chain of dentry parents in a loop; depth is one, since each parent's link is taken before it drops
 core::ptr::drop_in_place<narf_filesystem::sysfs::Kobject> # a kobject owns its children and links its parent; depth is sysfs directory nesting
+core::ptr::drop_in_place<narf_lib::tcb_arena::TcbArc<narf_power::runtime_pm::RuntimePmDevice>> # last Arc drop releases a runtime-PM device, which links its parent; depth is device hierarchy nesting
+core::ptr::drop_in_place<narf_modules::kabi_pci_firmware_abi::Value> # drop glue for a recursive firmware value; depth is value nesting, capped at MAX_DEPTH (4) on decode
 core::ptr::drop_in_place<narf_power::runtime_pm::RuntimePmDevice> # a runtime-PM device links its parent; depth is device hierarchy nesting
 core::ptr::drop_in_place<narf_userspace::seccomp::SeccompFilter> # drops a filter chain in a loop; depth is one, since each filter's parent is taken before it drops
 core::ptr::drop_in_place<narf_wireless::association::JoinPlan> # drop glue for nested owned values; depth is the nesting depth of the contained type
