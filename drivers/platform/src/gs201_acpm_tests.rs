@@ -616,3 +616,44 @@ fn smoke_gs201_acpm_mailbox_plan() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/gs201_acpm", smoke_gs201_acpm_mailbox_plan);
+
+fn smoke_gs201_acpm_channel_lookup_and_bound_seam() -> TestResult {
+    let census = census_dt(&panther_tree());
+    // Channels are tree data, looked up by consumer path.
+    if census.channel_for_path("/acpm_tmu") != Some(9)
+        || census.channel_for_path("/exynos-dm@17000000") != Some(1)
+        || census.channel_for_path("/clock-controller@1e080000") != Some(0)
+        || census.channel_for_path("/acpm_mfd_bus@18100000").is_some()
+        || census.channel_for_path("/nope").is_some()
+        || census.channel_for_path("acpm_tmu").is_some()
+    {
+        return TestResult::Fail("channel lookup by path");
+    }
+    // The production seam shape: bound census, no
+    // transport, encoding unproven — sends refuse before
+    // any transport, on known and unknown channels alike.
+    let seam = AcpmSeam::<NoTransport>::new(census, None, false);
+    let message = AcpmMessage {
+        words: vec![0],
+        response_words: 1,
+    };
+    if seam.send(9, &message) != Err(AcpmError::EncodingUnproven)
+        || seam.send(7, &message) != Err(AcpmError::EncodingUnproven)
+    {
+        return TestResult::Fail("production seam refuses encoding first");
+    }
+    // Nothing probed in this fixture: no bound seam is
+    // fabricated. (A prior smoke may have bound one in a
+    // full kernel run, so only the refusal shape is
+    // asserted when one exists.)
+    if let Some(bound) = bound_seam() {
+        if bound.send(9, &message) != Err(AcpmError::EncodingUnproven) {
+            return TestResult::Fail("bound seam refuses encoding first");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/gs201_acpm",
+    smoke_gs201_acpm_channel_lookup_and_bound_seam
+);
