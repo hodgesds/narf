@@ -475,9 +475,60 @@ fn dwc3_pool_exception_sunsets_inner() -> Result<(), &'static str> {
     // Sunset: D2+ and host mode are not covered, ever, by this grant.
     if authorize_consumer(Consumer::Dwc3Gadget, Tier::D2, pool, None, None)
         != Err(Error::ExceptionNotCovered)
-        || authorize_consumer(Consumer::Dwc3Host, Tier::D1, pool, None, None).is_ok()
+        || authorize_consumer(
+            Consumer::Dwc3Host { evidence: None },
+            Tier::D1,
+            pool,
+            None,
+            None,
+        )
+        .is_ok()
     {
         return Err("dwc3 exception outlived its sunset/scope");
+    }
+    // Host mode (#5682 remainder): pool and uncited evidence
+    // refuse by name; cited evidence still needs Translated +
+    // an attached proven-host domain; a gadget/pool or wrong
+    // domain never substitutes. No identity path exists.
+    if Dwc3TranslationEvidence::new("  ").is_some()
+        || authorize_consumer(
+            Consumer::Dwc3Host { evidence: None },
+            Tier::D2,
+            DmaPolicy::Translated,
+            None,
+            None,
+        ) != Err(Error::Dwc3PathUnproven)
+    {
+        return Err("dwc3 host uncited evidence accepted");
+    }
+    let evidence =
+        Dwc3TranslationEvidence::new("silicon-proven dwc3 translation citation").ok_or("ev")?;
+    let host = Consumer::Dwc3Host {
+        evidence: Some(evidence),
+    };
+    if authorize_consumer(host, Tier::D2, pool, None, None).is_ok()
+        || authorize_consumer(host, Tier::D2, DmaPolicy::Translated, None, None).is_ok()
+        || authorize_consumer(host, Tier::D2, DmaPolicy::Deny, None, None).is_ok()
+    {
+        return Err("dwc3 host pool/unattached authorised");
+    }
+    let mut domain =
+        Domain::new(RequesterKey::Dwc3HostProven, Vec::new(), 40).map_err(|_| "host domain")?;
+    if authorize_consumer(host, Tier::D2, DmaPolicy::Translated, Some(&domain), None).is_ok() {
+        return Err("dwc3 host authorised before attach");
+    }
+    let mut ops = FixtureOps::default();
+    domain
+        .attach(&mut ops, PowerState::OnVerified, 0x8000_0000)
+        .map_err(|_| "host attach")?;
+    let auth = authorize_consumer(host, Tier::D2, DmaPolicy::Translated, Some(&domain), None)
+        .map_err(|_| "dwc3 host translated authorised")?;
+    if auth.untranslated_bypass_risk {
+        return Err("translated dwc3 host labelled bypass");
+    }
+    let (dpu, _ops) = attached_dpu()?;
+    if authorize_consumer(host, Tier::D2, DmaPolicy::Translated, Some(&dpu), None).is_ok() {
+        return Err("dwc3 host authorised by wrong domain");
     }
     // Simplefb carveout likewise ends at D1 and needs a sunset.
     if authorize_consumer(
