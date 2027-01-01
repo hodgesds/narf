@@ -32,6 +32,7 @@ extern crate alloc;
 /// Pi 4): polled AUX UART, clock from the aux gate
 /// provider, registered as `UartFamily::Bcm2835Aux`.
 pub mod bcm2835_aux_uart;
+pub mod exynos_uart;
 pub mod intel_lpss;
 /// PCI-attached 8250/16550 ports, found by class match.
 #[cfg(target_arch = "x86_64")]
@@ -69,5 +70,18 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Subsys, "serial-pl011", || {
         pl011::register_initcalls();
         InitResult::Ok
+    });
+    // Exynos UART (GS201/panther): claim the compatibles at
+    // Subsys; the Device walk binds enabled DT nodes.
+    narf_init::register(Stage::Subsys, "serial-exynos-uart-dt", || {
+        exynos_uart::register_dt_driver();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Device, "serial-exynos-uart", || {
+        if narf_bus::probe_all_dt() == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
     });
 }

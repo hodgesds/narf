@@ -53,6 +53,10 @@ pub enum UartFamily {
     /// misprogram (the divisor is the BAUD register, not
     /// DLAB). See `crate::bcm2835_aux_uart`.
     Bcm2835Aux,
+    /// Samsung Exynos UART: MMIO, 32-bit registers,
+    /// UTRSTAT at offset 0x10, UBRDIV/UFRACVAL baud
+    /// divisor. See `crate::exynos_uart`.
+    Exynos,
 }
 
 /// Registered UART descriptor.

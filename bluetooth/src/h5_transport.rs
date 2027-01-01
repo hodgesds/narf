@@ -422,7 +422,10 @@ impl H5Transport {
             // H5 refuses the entry rather than misprogram
             // it. The bound port is reachable polled via
             // `bcm2835_aux_uart::port()`.
-            UartFamily::Bcm2835Aux => None,
+            // Same for the Exynos UART: no byte-port
+            // rebuild yet; the bound port is reachable
+            // polled via `exynos_uart::ports()`.
+            UartFamily::Bcm2835Aux | UartFamily::Exynos => None,
         }
     }
 
