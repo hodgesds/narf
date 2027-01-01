@@ -2056,6 +2056,13 @@ impl RegionTable {
         self.by_base.iter().map(|(_, entry)| &entry.region)
     }
 
+    // Keep the AVL iterator's traversal stack out of AddressSpace::drop
+    // during deferred flushes and page-table retirement.
+    #[inline(never)]
+    fn for_each_retiring_region(&self, visit: impl FnMut(&Region)) {
+        self.iter().for_each(visit);
+    }
+
     fn for_each_mut(&mut self, mut visit: impl FnMut(&mut Region)) {
         self.invalidate_region_caches();
         self.by_base.for_each_mut(|entry| visit(&mut entry.region));
@@ -18957,11 +18964,11 @@ impl Drop for AddressSpace {
             let mut regions = core::mem::replace(&mut *self.regions.lock(), placeholder);
             self.discard_swap_range(&mut regions, 0, u64::MAX);
 
-            for region in regions.iter() {
+            regions.for_each_retiring_region(|region| {
                 // SAFETY: the table is this function's alone, and the tables of the root are
                 // freed below.
                 unsafe { self.hand_on_use(region, 0, region.phys.len()) };
-            }
+            });
             if self.root.as_u64() != 0 {
                 // A fork child installs ordinary leaves lazily. Walk only the
                 // descriptors that actually exist and retire their rmap owners
@@ -19032,14 +19039,10 @@ impl Drop for AddressSpace {
             // that was never installed, so every resident page is looked up,
             // of a SHARED region too, as `unmap_region` does. Most processes
             // end in `exit_mmap` and leave no region for this.
-            for region in regions.iter() {
-                self.remove_region_rmaps(region);
-            }
-            for r in regions.iter() {
-                // Present and intentionally non-present rmap owners have been
-                // retired above. Release every authoritative backing owner.
-                self.release_region_frames(r);
-            }
+            regions.for_each_retiring_region(|region| self.remove_region_rmaps(region));
+            // Present and intentionally non-present rmap owners have been
+            // retired above. Release every authoritative backing owner.
+            regions.for_each_retiring_region(|region| self.release_region_frames(region));
         }
         // External VMA owners must outlive leaf invalidation and backing
         // release above, but belong to the address space rather than to any

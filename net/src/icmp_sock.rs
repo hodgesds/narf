@@ -1167,11 +1167,11 @@ pub(crate) fn deliver_error_rx(
     };
     crate::icmp_err::tell4(&quoted);
     if icmp_type == ICMP_REDIRECT {
-        let Some(dev) = crate::iface::by_index_in(net_ns_id, dif) else {
+        let Some(name) = redirect_device_name(net_ns_id, dif) else {
             return;
         };
         let said = crate::route::redirect::Redirect {
-            dev: &dev.name,
+            dev: &name,
             code: icmp_code,
             from: from_ip,
             gateway: [icmp_body[4], icmp_body[5], icmp_body[6], icmp_body[7]],
@@ -1265,6 +1265,13 @@ pub(crate) fn deliver_error_rx(
         }
         _ => {}
     }
+}
+
+// Keep the interface snapshot off the PMTU retransmit stack. Only a
+// redirect needs it, and only its name is used after lookup.
+#[inline(never)]
+fn redirect_device_name(net_ns_id: u64, dif: u32) -> Option<alloc::string::String> {
+    crate::iface::by_index_in(net_ns_id, dif).map(|dev| dev.name)
 }
 
 /// `tcp_v4_err`, `__udp4_lib_err` and `icmp_err` for ICMP_REDIRECT: a gateway tells of a

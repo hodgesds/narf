@@ -1521,7 +1521,13 @@ fn allocate_nic(
     pdev: AqPciDev,
     irqvecs: u32,
 ) -> TcbArc<AqNic> {
-    TcbArc::new(AqNic::new(board, hw, Some(pdev), irqvecs))
+    let mut nic = TcbArc::<AqNic>::new_uninit();
+    TcbArc::get_mut(&mut nic)
+        .expect("new NIC is unique")
+        .write(AqNic::new(board, hw, Some(pdev), irqvecs));
+    // SAFETY: the unique allocation contains a complete NIC and has
+    // never been shared with a device, callback or other task.
+    unsafe { nic.assume_init() }
 }
 
 /// Registration half of [`aq_pci_probe`], out of line so its
