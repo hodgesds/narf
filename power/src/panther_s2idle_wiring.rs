@@ -44,8 +44,43 @@ use alloc::vec::Vec;
 use crate::panther_s2idle::{
     PantherS2idle, SuspendError, WakeSource, WifiSleepPolicy, PANTHER_CLUSTERS,
 };
-use crate::psci_idle::DtIdleState;
+#[cfg(target_arch = "aarch64")]
+pub use crate::psci_idle::DtIdleState;
 use crate::wakeup_count::WakeupAccounting;
+
+/// Field-identical mirror of `psci_idle::DtIdleState` for
+/// non-aarch64 builds: `psci_idle` itself is aarch64-only
+/// (it drives PSCI `CPU_SUSPEND`), but this wiring
+/// contract is host-modelable and its fixtures run on
+/// every arch, so the park gates need the state shape
+/// without the driver. On aarch64 the real type is
+/// re-exported above; keep the fields in sync with it.
+#[cfg(not(target_arch = "aarch64"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DtIdleState {
+    /// The node name without its unit address.
+    pub name: String,
+    /// `idle-state-name`, else the node name.
+    pub desc: String,
+    /// Exit latency in microseconds.
+    pub exit_latency_us: u32,
+    /// Target residency in microseconds.
+    pub target_residency_us: u32,
+    /// `arm,psci-suspend-param`.
+    pub power_state: u32,
+    /// `local-timer-stop` (`CPUIDLE_FLAG_TIMER_STOP`).
+    pub timer_stop: bool,
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+impl DtIdleState {
+    /// Whether NARF can enter it: a retention state that
+    /// keeps the local timer running (mirrors
+    /// `psci_idle::DtIdleState::enterable`).
+    pub fn enterable(&self, loses_context: &dyn Fn(u32) -> bool) -> bool {
+        !self.timer_stop && !loses_context(self.power_state)
+    }
+}
 
 /// One D0-D3 driver the desktop programme expects to have
 /// a PM callback before panther s2idle may enter. Names
