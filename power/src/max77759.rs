@@ -882,6 +882,24 @@ pub enum GateError {
     /// Charger is in OTG boost (sourcing VBUS); buck charging
     /// must not be planned over it.
     OtgActive,
+    /// OTG boost requested while buck charging is active:
+    /// stop charging first, never flip modes under load.
+    BuckActive,
+    /// OTG boost requested while a valid external VBUS input
+    /// is present: sourcing into a live input is refused.
+    VbusInputPresent,
+    /// TCPC role is not source/host: boost only follows a
+    /// clean DFP decision, never a guessed role.
+    NotSourceHost,
+    /// SOC below the boost floor: the battery must keep a
+    /// reserve; sourcing VBUS into a peripheral is optional
+    /// load, not a reason to drain the phone.
+    SocBelowBoostFloor {
+        /// SOC seen, percent.
+        soc_percent: u8,
+        /// Floor in effect, percent.
+        floor_percent: u8,
+    },
 }
 
 /// One register write in a charge plan.
@@ -1038,6 +1056,116 @@ impl ChargeGate {
             charge_current_ua: decode_charge_current_ua(cc_field),
             float_voltage_mv: decode_float_voltage_mv(cv_field).unwrap_or(0),
             input_limit_ua: decode_input_limit_ua(ilim_field),
+        })
+    }
+}
+
+/// A gated OTG-boost plan: the single mode write that enters
+/// `OtgBoostOn` (`CHG_CNFG_00[3:0] = 0xa`, the documented
+/// encoding [`ChargerMode`] already decodes), plus the stop
+/// write that leaves it. No boost current limit is planned:
+/// no such field is established in this model, and inventing
+/// one would be worse than stating the seam — the silicon
+/// lane adds it with cited evidence or the hardware default
+/// is measured and recorded.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BoostPlan {
+    /// Write entering OTG boost.
+    pub start: RegWrite,
+    /// Write leaving OTG boost (mode off). Never gated.
+    pub stop: RegWrite,
+}
+
+/// OTG VBUS-boost gate (#5682 remainder, #5686 OTG-denied
+/// lean): sourcing VBUS is denied by default and authorised
+/// only against the same evidence legs as charger control,
+/// plus a clean source/host TCPC decision, a trusted gauge,
+/// SOC at/above the boost floor, battery temperature inside
+/// the guard band, healthy battery detail, no buck charging,
+/// and no valid external VBUS input to source into.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BoostGate {
+    /// Evidence legs (shared with [`ChargeGate`]).
+    pub evidence: Evidence,
+    /// Temperature guard band source.
+    pub limits: ChargeLimits,
+    /// Minimum SOC to source VBUS, percent. Desk policy
+    /// (reserve for the phone itself), not a silicon limit.
+    pub min_soc_percent: u8,
+}
+
+impl Default for BoostGate {
+    fn default() -> Self {
+        Self {
+            evidence: Evidence::default(),
+            limits: ChargeLimits::default(),
+            min_soc_percent: 20,
+        }
+    }
+}
+
+impl BoostGate {
+    /// Whether boost control is enabled at all (both legs).
+    pub fn control_enabled(&self) -> bool {
+        self.evidence.silicon_validated && self.evidence.battery_model_trusted
+    }
+
+    /// Plan entering OTG boost, or refuse. Checks, in order:
+    /// evidence legs, TCPC source/host role, gauge trust, SOC
+    /// floor, temperature guard, battery health, buck
+    /// conflict, external VBUS input. Already boosting is a
+    /// refusal too (`OtgActive`): re-planning a live boost
+    /// hides who owns it.
+    pub fn plan_otg_boost(
+        &self,
+        gauge: &GaugeReadout,
+        status: &ChargerStatus,
+        role: TypecRole,
+    ) -> Result<BoostPlan, Error> {
+        if !self.evidence.silicon_validated {
+            return Err(Error::Gate(GateError::NotSiliconValidated));
+        }
+        if !self.evidence.battery_model_trusted {
+            return Err(Error::Gate(GateError::ModelNotTrusted));
+        }
+        if !matches!(role, TypecRole::SourceHost { .. }) {
+            return Err(Error::Gate(GateError::NotSourceHost));
+        }
+        gauge
+            .trusted_for_control()
+            .map_err(|_| Error::Gate(GateError::GaugeUntrusted))?;
+        if gauge.capacity_percent < self.min_soc_percent {
+            return Err(Error::Gate(GateError::SocBelowBoostFloor {
+                soc_percent: gauge.capacity_percent,
+                floor_percent: self.min_soc_percent,
+            }));
+        }
+        if gauge.temp_deci_c < self.limits.temp_min_deci_c
+            || gauge.temp_deci_c > self.limits.temp_max_deci_c
+        {
+            return Err(Error::Gate(GateError::TempOutOfGuard {
+                temp_deci_c: gauge.temp_deci_c,
+            }));
+        }
+        if status.bat != BatDetail::Okay {
+            return Err(Error::Gate(GateError::BatteryUnhealthy { bat: status.bat }));
+        }
+        match status.mode {
+            ChargerMode::ChargeBuckOn => return Err(Error::Gate(GateError::BuckActive)),
+            ChargerMode::OtgBoostOn => return Err(Error::Gate(GateError::OtgActive)),
+            ChargerMode::Off => {}
+        }
+        if status.input_valid && status.chgin == ChginDetail::Valid {
+            return Err(Error::Gate(GateError::VbusInputPresent));
+        }
+        Ok(BoostPlan {
+            start: RegWrite {
+                addr: ADDR_CHARGER,
+                reg: REG_CHG_CNFG_00,
+                mask: 0x0f,
+                value: 0xa,
+            },
+            stop: stop_plan(),
         })
     }
 }

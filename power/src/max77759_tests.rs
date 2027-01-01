@@ -20,10 +20,10 @@ use super::{
     apply_writes, decode_charge_current_ua, decode_float_voltage_mv, decode_input_limit_ua,
     decode_typec, encode_charge_current_ua, encode_float_voltage_mv, encode_input_limit_ua,
     read_charger_status, read_gauge, read_identity, read_typec_role, stop_plan, BatDetail,
-    BusFault, CcPin, ChargeGate, ChargeLimits, ChargeRequest, ChargerMode, ChgDetail, ChginDetail,
-    Error, Evidence, FailureClass, GateError, GaugeConfig, Max77759Bus, TypecRole, ADDR_CHARGER,
-    ADDR_FUEL_GAUGE, ADDR_PMIC_TOP, ADDR_TCPC, FG_AGE, FG_AVG_CURRENT, FG_AVG_VCELL, FG_CURRENT,
-    FG_CYCLES, FG_DESIGNCAP, FG_DEVNAME, FG_FULLCAP, FG_REPCAP, FG_REPSOC, FG_STATUS,
+    BoostGate, BusFault, CcPin, ChargeGate, ChargeLimits, ChargeRequest, ChargerMode, ChgDetail,
+    ChginDetail, Error, Evidence, FailureClass, GateError, GaugeConfig, Max77759Bus, TypecRole,
+    ADDR_CHARGER, ADDR_FUEL_GAUGE, ADDR_PMIC_TOP, ADDR_TCPC, FG_AGE, FG_AVG_CURRENT, FG_AVG_VCELL,
+    FG_CURRENT, FG_CYCLES, FG_DESIGNCAP, FG_DEVNAME, FG_FULLCAP, FG_REPCAP, FG_REPSOC, FG_STATUS,
     FG_TASKPERIOD, FG_TEMP, FG_TTE, FG_TTF, FG_VCELL, REG_CHG_CNFG_00, REG_CHG_CNFG_02,
     REG_CHG_CNFG_04, REG_CHG_CNFG_09, REG_CHG_DETAILS_00, REG_CHG_DETAILS_01, REG_CHG_DETAILS_02,
     REG_CHG_INT_OK, REG_INTSRC, REG_OTP_REVISION, REG_PMIC_ID, REG_PMIC_REVISION, TCPC_CC_STATUS,
@@ -525,6 +525,92 @@ fn smoke_plan_and_apply() -> TestResult {
     Ok(())
 }
 
+fn smoke_boost_gate() -> TestResult {
+    // Boost-ready fixture: healthy gauge, charger off, no
+    // valid external VBUS input, source/host role.
+    let mut bus = charger_bus();
+    bus.set8(ADDR_CHARGER, REG_CHG_CNFG_00, 0);
+    bus.set8(ADDR_CHARGER, REG_CHG_INT_OK, 0);
+    bus.set8(ADDR_CHARGER, REG_CHG_DETAILS_00, 0);
+    let gauge = read_gauge(&mut bus, &rsense()).map_err(|_| "gauge read failed")?;
+    let status = read_charger_status(&mut bus).map_err(|_| "charger read failed")?;
+    let host = TypecRole::SourceHost { pin: CcPin::Cc1 };
+
+    // Default gate denies: OTG boost is off until evidence lands.
+    match BoostGate::default().plan_otg_boost(&gauge, &status, host) {
+        Err(Error::Gate(GateError::NotSiliconValidated)) => {}
+        _ => return Err("default boost gate authorised VBUS"),
+    }
+    let gate = BoostGate {
+        evidence: Evidence {
+            silicon_validated: true,
+            battery_model_trusted: true,
+        },
+        ..BoostGate::default()
+    };
+    // Non-host roles never boost, including ambiguous.
+    for role in [
+        TypecRole::Detached,
+        TypecRole::Accessory,
+        TypecRole::Ambiguous,
+        TypecRole::SinkGadget {
+            pin: CcPin::Cc1,
+            rp_class: 2,
+        },
+    ] {
+        match gate.plan_otg_boost(&gauge, &status, role) {
+            Err(Error::Gate(GateError::NotSourceHost)) => {}
+            _ => return Err("non-host role planned boost"),
+        }
+    }
+    // Healthy plan: mode 0xa start, ungated stop.
+    let plan = gate
+        .plan_otg_boost(&gauge, &status, host)
+        .map_err(|_| "healthy boost refused")?;
+    if plan.start.reg != REG_CHG_CNFG_00 || plan.start.value != 0xa || plan.stop.value != 0 {
+        return Err("boost plan writes wrong");
+    }
+    // Buck active / already boosting / live VBUS input refuse.
+    bus.set8(ADDR_CHARGER, REG_CHG_CNFG_00, 0x5);
+    let status = read_charger_status(&mut bus).map_err(|_| "charger read failed")?;
+    match gate.plan_otg_boost(&gauge, &status, host) {
+        Err(Error::Gate(GateError::BuckActive)) => {}
+        _ => return Err("buck-active boost planned"),
+    }
+    bus.set8(ADDR_CHARGER, REG_CHG_CNFG_00, 0xa);
+    let status = read_charger_status(&mut bus).map_err(|_| "charger read failed")?;
+    match gate.plan_otg_boost(&gauge, &status, host) {
+        Err(Error::Gate(GateError::OtgActive)) => {}
+        _ => return Err("re-planned live boost"),
+    }
+    bus.set8(ADDR_CHARGER, REG_CHG_CNFG_00, 0);
+    bus.set8(ADDR_CHARGER, REG_CHG_INT_OK, (1 << 6) | (1 << 4));
+    bus.set8(ADDR_CHARGER, REG_CHG_DETAILS_00, 3 << 5);
+    let status = read_charger_status(&mut bus).map_err(|_| "charger read failed")?;
+    match gate.plan_otg_boost(&gauge, &status, host) {
+        Err(Error::Gate(GateError::VbusInputPresent)) => {}
+        _ => return Err("boost into live VBUS input planned"),
+    }
+    // Low SOC refuses; floor boundary passes.
+    bus.set8(ADDR_CHARGER, REG_CHG_INT_OK, 0);
+    bus.set8(ADDR_CHARGER, REG_CHG_DETAILS_00, 0);
+    let status = read_charger_status(&mut bus).map_err(|_| "charger read failed")?;
+    bus.set16(ADDR_FUEL_GAUGE, FG_REPSOC, 19 << 8);
+    let gauge = read_gauge(&mut bus, &rsense()).map_err(|_| "gauge read failed")?;
+    match gate.plan_otg_boost(&gauge, &status, host) {
+        Err(Error::Gate(GateError::SocBelowBoostFloor {
+            soc_percent: 19,
+            floor_percent: 20,
+        })) => {}
+        _ => return Err("low-SOC boost planned"),
+    }
+    bus.set16(ADDR_FUEL_GAUGE, FG_REPSOC, 20 << 8);
+    let gauge = read_gauge(&mut bus, &rsense()).map_err(|_| "gauge read failed")?;
+    gate.plan_otg_boost(&gauge, &status, host)
+        .map_err(|_| "floor-boundary boost refused")?;
+    Ok(())
+}
+
 kernel_test_in!("power/max77759", smoke_identity);
 kernel_test_in!("power/max77759", smoke_gauge_readout);
 kernel_test_in!("power/max77759", smoke_gauge_no_rsense_and_task_period);
@@ -536,3 +622,4 @@ kernel_test_in!("power/max77759", smoke_gate_default_read_only);
 kernel_test_in!("power/max77759", smoke_gate_limits);
 kernel_test_in!("power/max77759", smoke_gate_input_battery_otg);
 kernel_test_in!("power/max77759", smoke_plan_and_apply);
+kernel_test_in!("power/max77759", smoke_boost_gate);
