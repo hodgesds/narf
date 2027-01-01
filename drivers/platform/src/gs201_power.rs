@@ -57,7 +57,10 @@
 //!   while `disable` and `set_voltage` refuse with
 //!   [`RegulatorError::BootloaderOwned`] — never silent success.
 //! - **ACPM seam fail-closed (D4).** Rail access goes through
-//!   [`AcpmPmicTransport`]; the default is no transport, and a
+//!   [`AcpmPmicTransport`]; probe installs [`SeamPmicTransport`]
+//!   over the bound `gs201_acpm` census with
+//!   [`UnprovenEncoding`] and no evidenced channel, so every
+//!   leg refuses before firmware, and a
 //!   rail is only *controllable* when transport, a known
 //!   consumer, and per-class approval evidence all hold
 //!   ([`Evidence`]). No register map, voltage, or channel number
@@ -785,6 +788,186 @@ impl AcpmPmicTransport for NoTransport {
     }
 }
 
+/// S2MP-over-ACPM message encoding: rail operation to
+/// [`crate::gs201_acpm::AcpmMessage`] and back. Owned by
+/// whoever evidences the encoding (firmware documentation
+/// or silicon readout); this module invents no register,
+/// voltage, or channel constant, so the production
+/// implementation is [`UnprovenEncoding`].
+pub trait PmicEncoding: Send + Sync + core::fmt::Debug {
+    fn encode_read(
+        &self,
+        rail: &RailDesc,
+    ) -> Result<crate::gs201_acpm::AcpmMessage, TransportError>;
+    fn decode_read(
+        &self,
+        rail: &RailDesc,
+        response: &crate::gs201_acpm::AcpmResponse,
+    ) -> Result<RailReadback, TransportError>;
+    fn encode_set_enabled(
+        &self,
+        rail: &RailDesc,
+        on: bool,
+    ) -> Result<crate::gs201_acpm::AcpmMessage, TransportError>;
+    fn encode_set_voltage(
+        &self,
+        rail: &RailDesc,
+        min_uv: u32,
+        max_uv: u32,
+    ) -> Result<crate::gs201_acpm::AcpmMessage, TransportError>;
+    fn decode_set_voltage(
+        &self,
+        rail: &RailDesc,
+        response: &crate::gs201_acpm::AcpmResponse,
+    ) -> Result<u32, TransportError>;
+}
+
+/// No evidenced encoding: every operation refuses
+/// `Unavailable` before a message exists, so nothing can
+/// reach firmware on a guessed layout.
+#[derive(Debug)]
+pub struct UnprovenEncoding;
+
+impl PmicEncoding for UnprovenEncoding {
+    fn encode_read(
+        &self,
+        _rail: &RailDesc,
+    ) -> Result<crate::gs201_acpm::AcpmMessage, TransportError> {
+        Err(TransportError::Unavailable)
+    }
+    fn decode_read(
+        &self,
+        _rail: &RailDesc,
+        _response: &crate::gs201_acpm::AcpmResponse,
+    ) -> Result<RailReadback, TransportError> {
+        Err(TransportError::Unavailable)
+    }
+    fn encode_set_enabled(
+        &self,
+        _rail: &RailDesc,
+        _on: bool,
+    ) -> Result<crate::gs201_acpm::AcpmMessage, TransportError> {
+        Err(TransportError::Unavailable)
+    }
+    fn encode_set_voltage(
+        &self,
+        _rail: &RailDesc,
+        _min_uv: u32,
+        _max_uv: u32,
+    ) -> Result<crate::gs201_acpm::AcpmMessage, TransportError> {
+        Err(TransportError::Unavailable)
+    }
+    fn decode_set_voltage(
+        &self,
+        _rail: &RailDesc,
+        _response: &crate::gs201_acpm::AcpmResponse,
+    ) -> Result<u32, TransportError> {
+        Err(TransportError::Unavailable)
+    }
+}
+
+/// [`AcpmPmicTransport`] over the `gs201_acpm` seam: an
+/// encoding plus the channel that carries PMIC traffic.
+/// The channel is an evidenced parameter, not a constant:
+/// the stock tree states no `acpm-ipc-channel` on the
+/// `google,i2c-acpm` buses, so production passes `None`
+/// and every operation refuses `Unavailable` until the
+/// channel map is evidenced. Seam refusals map
+/// fail-closed; a timeout stays a timeout.
+pub struct SeamPmicTransport<T, E>
+where
+    T: crate::gs201_acpm::AcpmTransport,
+    E: PmicEncoding,
+{
+    seam: crate::gs201_acpm::AcpmSeam<T>,
+    encoding: E,
+    channel: Option<u32>,
+}
+
+impl<T, E> core::fmt::Debug for SeamPmicTransport<T, E>
+where
+    T: crate::gs201_acpm::AcpmTransport,
+    E: PmicEncoding,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SeamPmicTransport")
+            .field("channel", &self.channel)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T, E> SeamPmicTransport<T, E>
+where
+    T: crate::gs201_acpm::AcpmTransport,
+    E: PmicEncoding,
+{
+    pub fn new(seam: crate::gs201_acpm::AcpmSeam<T>, encoding: E, channel: Option<u32>) -> Self {
+        Self {
+            seam,
+            encoding,
+            channel,
+        }
+    }
+
+    fn send(
+        &self,
+        message: crate::gs201_acpm::AcpmMessage,
+    ) -> Result<crate::gs201_acpm::AcpmResponse, TransportError> {
+        let channel = self.channel.ok_or(TransportError::Unavailable)?;
+        self.seam.send(channel, &message).map_err(|error| {
+            use crate::gs201_acpm::AcpmError;
+            match error {
+                AcpmError::Timeout | AcpmError::QueueFull => TransportError::Timeout,
+                AcpmError::EncodingUnproven
+                | AcpmError::NoTransport
+                | AcpmError::UnknownChannel
+                | AcpmError::InvalidDeviceTree => TransportError::Unavailable,
+                _ => TransportError::Refused,
+            }
+        })
+    }
+}
+
+impl<T, E> AcpmPmicTransport for SeamPmicTransport<T, E>
+where
+    T: crate::gs201_acpm::AcpmTransport,
+    E: PmicEncoding,
+{
+    fn read_rail(&self, rail: &RailDesc) -> Result<RailReadback, TransportError> {
+        let response = self.send(self.encoding.encode_read(rail)?)?;
+        self.encoding.decode_read(rail, &response)
+    }
+    fn set_enabled(&self, rail: &RailDesc, on: bool) -> Result<(), TransportError> {
+        self.send(self.encoding.encode_set_enabled(rail, on)?)?;
+        Ok(())
+    }
+    fn set_voltage_uv(
+        &self,
+        rail: &RailDesc,
+        min_uv: u32,
+        max_uv: u32,
+    ) -> Result<u32, TransportError> {
+        let response = self.send(self.encoding.encode_set_voltage(rail, min_uv, max_uv)?)?;
+        self.encoding.decode_set_voltage(rail, &response)
+    }
+}
+
+/// The production adapter shape: bound ACPM census seam
+/// (encoding unproven, no transport), unproven PMIC
+/// encoding, no evidenced channel. Installed at probe so
+/// the wiring is real and every leg refuses distinctly;
+/// `None` when no ACPM census has bound.
+pub fn production_transport() -> Option<Arc<dyn AcpmPmicTransport>> {
+    let census = crate::gs201_acpm::bound()?;
+    let seam =
+        crate::gs201_acpm::AcpmSeam::<crate::gs201_acpm::NoTransport>::new(census, None, false);
+    Some(Arc::new(SeamPmicTransport::new(
+        seam,
+        UnprovenEncoding,
+        None,
+    )))
+}
+
 /// Read-only probe over a transport: one `read_rail` per rail,
 /// never a `set_*`. With no transport every rail reports
 /// `Unavailable` and nothing is attempted.
@@ -1369,7 +1552,7 @@ fn dt_probe(blob: &'static [u8], _path: &str) -> Result<(), narf_bus::ProbeError
         DtError::NotGs201Power => narf_bus::ProbeError::NotForThisDriver,
         _ => narf_bus::ProbeError::BadDevice,
     })?;
-    let report = register_rails(&census, Evidence::default(), None);
+    let report = register_rails(&census, Evidence::default(), production_transport());
     let domains = PowerDomains::new(census.power_domains.clone(), PdPolicy::FailClosed)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let mismatches = census.check_panther_census();
