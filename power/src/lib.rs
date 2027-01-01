@@ -96,6 +96,7 @@ pub mod resume;
 pub mod runtime_pm;
 pub mod runtime_pm_pci;
 pub mod runtime_pm_sysfs;
+pub mod panther_s2idle;
 pub mod s2idle;
 pub mod sdhci_acpi;
 #[cfg(target_arch = "x86_64")]
