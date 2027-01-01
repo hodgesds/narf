@@ -71,6 +71,7 @@ pub mod mem_sleep;
 pub mod monitor;
 pub mod nonboot_cpu;
 pub mod orderly;
+pub mod panther_s2idle;
 pub mod pci_acpi;
 mod pci_bridge_d3;
 pub mod pci_bus_pm;
@@ -96,7 +97,6 @@ pub mod resume;
 pub mod runtime_pm;
 pub mod runtime_pm_pci;
 pub mod runtime_pm_sysfs;
-pub mod panther_s2idle;
 pub mod s2idle;
 pub mod sdhci_acpi;
 #[cfg(target_arch = "x86_64")]
