@@ -415,6 +415,7 @@ kernel-test  = [
     "dep:narf-verification",
     "narf-lib/lockdep",
     "narf-memory/kernel-test",
+    "narf-interrupts/kernel-test",
     "narf-audio/kernel-test",
     "narf-bluetooth/kernel-test",
     "narf-drivers-bluetooth-btintel-pcie/kernel-test",

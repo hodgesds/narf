@@ -2491,6 +2491,11 @@ fn try_sync_wake_affine(home: u32, cell: *const WakeCell) -> Option<u32> {
 #[inline(never)]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn try_bring_wakee(home: u32, current: usize, cell: *const WakeCell) -> bool {
+    // Once detached, the task must be enqueued even if the destination
+    // needs to grow. An atomic waker can leave it on its home CPU.
+    if !narf_lib::context::may_sleep() {
+        return false;
+    }
     let source = home as usize;
     let slot = policy::try_with_scheduler(CpuId(home), |scheduler| {
         if !policy::policy_allows_direct_handoff(scheduler) {
@@ -7477,8 +7482,8 @@ fn user_ap_affinity() -> Affinity {
 /// one entry under a `try_lock` and a scan bounded by [`STAGED_STEAL_SCAN`]
 /// (`try_steal_staged`), so a task enqueued here is not hostage to this CPU
 /// reaching an executor boundary.
-static WAKE_INBOX: [IrqSafeSpinLock<ArenaDeque<(TaskSlot, policy::TaskEnqueueReason)>>;
-    narf_lib::percpu::MAX_CPUS] =
+type WakeInbox = ArenaDeque<(TaskSlot, policy::TaskEnqueueReason)>;
+static WAKE_INBOX: [IrqSafeSpinLock<WakeInbox>; narf_lib::percpu::MAX_CPUS] =
     [const { IrqSafeSpinLock::new(ArenaDeque::new()) }; narf_lib::percpu::MAX_CPUS];
 
 /// Lockless depth of `cpu`'s wake inbox, mirrored from `WAKE_INBOX` under its
@@ -7493,7 +7498,7 @@ static WAKE_INBOX_LEN: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
 /// of allocator-lock holders -- never allocate. Growth past the
 /// floor is still possible, but only from sleepable context and
 /// only outside the queue lock (`ensure_ready_capacity` /
-/// `ensure_wake_capacity` swap in a larger ring allocated unlocked;
+/// `lock_wake_inbox_with_room` swap in a larger ring allocated unlocked;
 /// the old ring is freed after the lock drops). A push that would
 /// grow the ring under its lock is a bug and asserts
 /// (`push_ready_no_grow`), instead of taking the allocator lock
@@ -7570,16 +7575,18 @@ fn ensure_ready_capacity(cpu: usize, extra: usize) {
     }
 }
 
-/// [`ensure_ready_capacity`] for `WAKE_INBOX[cpu]`.
-fn ensure_wake_capacity(cpu: usize, extra: usize) {
+/// Keep the successful capacity check and the push under the same guard.
+/// Multiple CPUs may be posting to the same inbox. As in NARF's unlocked
+/// ring growth (https://github.com/hodgesds/narf, scheduler/src/lib.rs
+/// at 9b0f07d93d), allocate and retire storage outside the queue lock.
+fn lock_wake_inbox_with_room(cpu: usize, extra: usize) -> IrqSafeSpinLockGuard<'static, WakeInbox> {
     loop {
-        let (len, cap) = {
-            let inbox = WAKE_INBOX[cpu].lock();
-            (inbox.len(), inbox.capacity())
-        };
+        let inbox = WAKE_INBOX[cpu].lock();
+        let (len, cap) = (inbox.len(), inbox.capacity());
         if len + extra <= cap {
-            return;
+            return inbox;
         }
+        drop(inbox);
         assert!(
             narf_lib::context::may_sleep(),
             "scheduler: WAKE_INBOX[{cpu}] would grow in atomic context (len {len} cap {cap}              extra {extra}); bring-up preallocation exhausted"
@@ -7611,7 +7618,7 @@ pub(crate) fn prepare_cpu_queues(cpu: usize) {
         return;
     }
     ensure_ready_capacity(cpu, READY_PREALLOC);
-    ensure_wake_capacity(cpu, WAKE_INBOX_PREALLOC);
+    drop(lock_wake_inbox_with_room(cpu, WAKE_INBOX_PREALLOC));
 }
 
 /// Everything per-CPU that must exist before `cpu` runs work, so
@@ -7960,8 +7967,7 @@ fn reset_parked_wakes(cpu: usize) {
 /// `true` when the inbox was empty before this push (mirrors `llist_add`'s
 /// "first entry" signal). Holds the inbox lock only for the `push_back`.
 fn wake_list_push(cpu: usize, slot: TaskSlot, reason: policy::TaskEnqueueReason) -> bool {
-    ensure_wake_capacity(cpu, 1);
-    let mut q = WAKE_INBOX[cpu].lock();
+    let mut q = lock_wake_inbox_with_room(cpu, 1);
     let was_empty = q.is_empty();
     assert!(
         q.len() < q.capacity(),
@@ -7972,6 +7978,27 @@ fn wake_list_push(cpu: usize, slot: TaskSlot, reason: policy::TaskEnqueueReason)
     q.push_back((slot, reason));
     WAKE_INBOX_LEN[cpu].store(q.len(), Ordering::Release);
     was_empty
+}
+
+/// Fold accounting and report exactly one enqueue after securing space.
+#[inline(always)]
+fn enqueue_ready(cpu: usize, mut slot: TaskSlot, reason: policy::TaskEnqueueReason) -> usize {
+    policy::with_ready_space(cpu, |scheduler, queue| {
+        fold_before_queueing(&mut slot, cpu);
+        blocking::note_queued(cpu, &slot.awake);
+        push_ready_no_grow(queue, slot);
+        if let Some(scheduler) = scheduler.filter(|policy| policy::observes_queue_events(*policy)) {
+            let slot = queue.back().expect("scheduler slot was just enqueued");
+            scheduler.on_task_queue_event(
+                CpuId(cpu as u32),
+                policy::TaskQueueEvent::Enqueued {
+                    task: policy::TaskMeta::from_slot(slot),
+                    reason,
+                },
+            );
+        }
+        queue.len()
+    })
 }
 
 /// True when `cpu`'s wake inbox has at least one pending task. The idle-halt
@@ -8012,7 +8039,7 @@ fn activate_wake_list(cpu: usize) -> usize {
             WAKE_INBOX_LEN[cpu].store(q.len(), Ordering::Release);
             item
         };
-        let Some((mut slot, reason)) = item else {
+        let Some((slot, reason)) = item else {
             break;
         };
         activated += 1;
@@ -8023,32 +8050,7 @@ fn activate_wake_list(cpu: usize) -> usize {
         if slot.awake.executor_runnable() {
             note_runnable_peer(cpu as u32, slot.id.raw());
         }
-        policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
-            let mut ready = READY[cpu].lock();
-            fold_before_queueing(&mut slot, cpu);
-            blocking::note_queued(cpu, &slot.awake);
-            push_ready_no_grow(
-                ready
-                    .as_mut()
-                    .expect("scheduler: wake-inbox drain before init"),
-                slot,
-            );
-            if let Some(scheduler) =
-                scheduler.filter(|policy| policy::observes_queue_events(*policy))
-            {
-                let slot = ready
-                    .as_ref()
-                    .and_then(|queue| queue.back())
-                    .expect("wake-inbox slot was just enqueued");
-                scheduler.on_task_queue_event(
-                    CpuId(cpu as u32),
-                    policy::TaskQueueEvent::Enqueued {
-                        task: policy::TaskMeta::from_slot(slot),
-                        reason,
-                    },
-                );
-            }
-        });
+        enqueue_ready(cpu, slot, reason);
     }
     activated + drain_parked_wakes(cpu)
 }
@@ -8419,26 +8421,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     // remote target the slot is uncontended. No cross-core IPI is needed for the
     // local case (`resched_remote` no-ops for the current CPU); a quiesced remote
     // target is driven by its lifecycle controller, not a wake kick.
-    ensure_ready_capacity(cpu, 1);
-    let qlen = policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
-        let mut q = READY[cpu].lock();
-        let queue = q.as_mut().expect("scheduler: spawn before init");
-        fold_before_queueing(&mut slot, cpu);
-        blocking::note_queued(cpu, &slot.awake);
-        push_ready_no_grow(queue, slot);
-        let len = queue.len();
-        if let Some(scheduler) = scheduler.filter(|policy| policy::observes_queue_events(*policy)) {
-            let slot = queue.back().expect("scheduler slot was just enqueued");
-            scheduler.on_task_queue_event(
-                CpuId(cpu as u32),
-                policy::TaskQueueEvent::Enqueued {
-                    task: policy::TaskMeta::from_slot(slot),
-                    reason,
-                },
-            );
-        }
-        len
-    });
+    let qlen = enqueue_ready(cpu, slot, reason);
     // A local enqueue that leaves this CPU with stealable surplus (the same
     // rule a thief applies: running task plus queued slots exceed one) wakes
     // one halted allowed peer, so its steal pass takes the backlog instead of
@@ -9742,20 +9725,8 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
     let mut any_initialised = false;
 
     for (cpu, q) in READY.iter().enumerate() {
-        // A parked target re-enters READY here: make room outside
-        // the locks first (online CPUs only -- an offline queue was
-        // never prepared, and growing every one of them for a
-        // donation would allocate floors for CPUs that may never run).
-        if narf_lib::smp::is_online(cpu as u32) {
-            ensure_ready_capacity(cpu, 1);
-        }
-        let result = policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
-            let mut g = q.lock();
-            let ready = match g.as_mut() {
-                Some(r) => r,
-                None => return None,
-            };
-            any_initialised = true;
+        let donate = |scheduler: Option<&dyn policy::Scheduler>,
+                      ready: &mut ArenaDeque<TaskSlot>| {
             let mut activated_reason = None;
             let found = ready.iter().position(|s| s.id == target);
             let pos = if let Some(pos) = found {
@@ -9978,9 +9949,32 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                 }
             }
             Some(Ok(()))
-        });
-        if let Some(result) = result {
-            return result;
+        };
+        loop {
+            let mut grow = false;
+            let result = policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
+                let mut g = q.lock();
+                let ready = g.as_mut()?;
+                any_initialised = true;
+                // Moving an existing READY entry is net zero. A parked
+                // target needs one new slot. Leave it parked while both
+                // locks are dropped for growth, then locate it afresh.
+                if ready.len() == ready.capacity() && !ready.iter().any(|s| s.id == target) {
+                    grow = PARKED[cpu]
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|p| p.get(&target).is_some());
+                    return None;
+                }
+                donate(scheduler, ready)
+            });
+            if let Some(result) = result {
+                return result;
+            }
+            if !grow {
+                break;
+            }
+            ensure_ready_capacity(cpu, 1);
         }
     }
 
@@ -10266,6 +10260,8 @@ fn try_migrate_wakee_to(home: u32, target: u32, cell: *const WakeCell) -> bool {
         || source >= READY.len()
         || (target as usize) >= READY.len()
         || source == target as usize
+        // As for try_bring_wakee, a remote enqueue may grow the inbox.
+        || !narf_lib::context::may_sleep()
     {
         return false;
     }
@@ -14686,6 +14682,12 @@ fn bridge_pump() {
     }
     sleep_pumps::step_device_models();
     domain_scope::run_kernel_work(|| {
+        // run_kernel_work already answers peer requests in atomic context.
+        // A caller of block_on_spin can also mask IRQs without taking a
+        // lock. Such a wait runs this closure and cannot take the IPI.
+        if !narf_arch::interrupts_enabled() {
+            narf_lib::sync::service_masked_spin();
+        }
         // On the stack of whoever waits, which must not go to sleep in their middle.
         let _scope = narf_memory::context::MemallocScope::no_wait();
         sleep_pumps::run_here();

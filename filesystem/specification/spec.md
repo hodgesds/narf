@@ -6130,7 +6130,10 @@ timeslices`, `wait_time` being the task's `run_delay`. `/proc/narf/ipi` prints
 one row per online CPU: reschedule IPIs received, sent, and avoided (target
 already notified, target polling in idle, kick already in flight), whether it
 is polling in idle now, and TLB-shootdown IPIs received, requests published
-(kernel and tagged), peers targeted and IPIs sent.
+(kernel and tagged), peers targeted and IPIs sent. The final column
+`tlb_retry_ipis` counts repeat notifications included in `tlb_ipis_sent`.
+Slow receivers can also trigger retries, so the count alone cannot identify
+lost interrupts.
 
 `/proc/narf/tasks` adds the existing scheduler accounting to hidden-task
 diagnostics: `utime_ns`, `stime_ns`, completed outer `polls` and stackful

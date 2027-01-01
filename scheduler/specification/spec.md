@@ -2685,6 +2685,15 @@ contract.
   parked-set lock, so exactly one of them gets the slot. A pull never takes a
   running continuation or one under a direct-handoff claim, and takes every
   victim-side lock except the leaf inbox gate without blocking.
+- A producer checks the final slot and inserts under the same queue lock.
+  A batch size estimate reserves no slots. If the ring is full, the
+  producer drops the queue and policy locks before growing it, then checks
+  again. Accounting and queue events happen once on insertion. A donation
+  leaves a parked task in place until READY has room. An atomic waker
+  leaves migration to the executor when moving the task might allocate.
+- A spinning bridge with interrupts masked services pending shootdowns,
+  barriers and cross-CPU calls even if it holds no spin lock. The panic
+  path skips these pumps after stopping other CPUs.
 - **Two threads of a core do not run user code of tasks with different core
   scheduling cookies** (§3.3.1), but for the time an interrupt takes to arrive.
   Every start of a task asks the core: both executor rounds under the core's

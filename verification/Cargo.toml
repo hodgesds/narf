@@ -61,7 +61,9 @@ narf-firmware-fw-cfg = { path = "../firmware/fw_cfg" }
 narf-firmware-smbios = { path = "../firmware/smbios" }
 narf-block      = { path = "../block" }
 narf-console    = { path = "../console" }
-narf-interrupts = { path = "../interrupts", features = ["kernel-test"] }
+# boot-init also uses this crate. Only frame's kernel-test enables the
+# per-vCPU test counters in the shootdown path.
+narf-interrupts = { path = "../interrupts" }
 narf-time       = { path = "../time" }
 narf-crypto     = { path = "../crypto" }
 narf-net        = { path = "../net" }

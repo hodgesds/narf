@@ -865,7 +865,7 @@ fn gen_narf_ipi() -> Vec<u8> {
     let _ = writeln!(
         s,
         "cpu resched_rcvd resched_sent skip_pending skip_polling skip_in_flight idle_polling \
-         tlb_rcvd tlb_kernel_req tlb_tagged_req tlb_targets tlb_ipis_sent"
+         tlb_rcvd tlb_kernel_req tlb_tagged_req tlb_targets tlb_ipis_sent tlb_retry_ipis"
     );
     for cpu in narf_lib::smp::online_bitmap().with(0).iter() {
         let k = narf_scheduler::resched_kick_stats(cpu);
@@ -878,17 +878,18 @@ fn gen_narf_ipi() -> Vec<u8> {
         #[cfg(target_arch = "x86_64")]
         let t = narf_interrupts::x86_64::ipi::cpu_stats(cpu as u32);
         #[cfg(target_arch = "x86_64")]
-        let (kreq, treq, targets, sent) = (
+        let (kreq, treq, targets, sent, retries) = (
             t.kernel_requests,
             t.tagged_requests,
             t.request_targets,
             t.ipis_sent,
+            t.retry_ipis,
         );
         #[cfg(not(target_arch = "x86_64"))]
-        let (kreq, treq, targets, sent) = (0u64, 0u64, 0u64, 0u64);
+        let (kreq, treq, targets, sent, retries) = (0u64, 0u64, 0u64, 0u64, 0u64);
         let _ = writeln!(
             s,
-            "{} {} {} {} {} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {} {} {} {}",
             cpu,
             resched_rcvd,
             k.ipi_sent,
@@ -900,7 +901,8 @@ fn gen_narf_ipi() -> Vec<u8> {
             kreq,
             treq,
             targets,
-            sent
+            sent,
+            retries
         );
     }
     s.into_bytes()
@@ -1956,10 +1958,11 @@ fn smoke_schedstat_v17_shape() -> TestResult {
         return TestResult::Fail("cpumask spans are not in Linux's %*pb format");
     }
     let ipi = String::from_utf8(gen_narf_ipi()).unwrap_or_default();
-    if ipi
-        .lines()
-        .skip(1)
-        .any(|l| l.split_whitespace().count() != 12)
+    let mut lines = ipi.lines();
+    let header = lines.next().unwrap_or_default();
+    if !header.ends_with("tlb_ipis_sent tlb_retry_ipis")
+        || header.split_whitespace().count() != 13
+        || lines.any(|l| l.split_whitespace().count() != 13)
     {
         return TestResult::Fail("/proc/narf/ipi rows do not match its header");
     }
