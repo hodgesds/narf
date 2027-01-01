@@ -651,3 +651,85 @@ kernel_test_in!(
     "drivers/storage/ufs",
     fixture_queue_completion_and_quarantine
 );
+
+// ── Carved narf_rootfs proposal (#5687 remainder) ─────────────────
+
+fn fixture_carve_proposal_matrix() -> TestResult {
+    use crate::carve::{free_gaps, validate_carve, CarveError, CarveProposal, ROOTFS_NAME};
+    // Android-shaped table, no rootfs yet; free space after userdata.
+    let table = Table::build(
+        vec![
+            entry("boot_a", 2048, 4095),
+            entry("super", 4096, 8191),
+            entry("userdata", 8192, 16383),
+        ],
+        65536,
+        None,
+    )
+    .expect("table");
+    kt_assert_eq!(free_gaps(&table, 65536, 2048, 2048), vec![(16384, 63487)]);
+    let ok = CarveProposal {
+        name: ROOTFS_NAME,
+        first_lba: 16384,
+        last_lba: 32767,
+        alignment_lbas: 2048,
+        gpt_head_lbas: 2048,
+        gpt_tail_lbas: 2048,
+        min_lbas: 8192,
+    };
+    let plan = validate_carve(&table, 65536, &ok).expect("valid carve");
+    kt_assert_eq!(plan.extent(), (16384, 32767));
+    // Rebuilt table resolves the designation; super/userdata guards hold.
+    let rebuilt = Table::build(
+        vec![
+            entry("boot_a", 2048, 4095),
+            entry("super", 4096, 8191),
+            entry("userdata", 8192, 16383),
+            plan.entry(),
+        ],
+        65536,
+        Some(plan.designation()),
+    )
+    .expect("rebuilt");
+    kt_assert_eq!(rebuilt.designated_extent(), Some((16384, 32767)));
+    kt_assert_eq!(
+        authorize_raw(rebuilt.designated_extent(), Op::Write, 4096, 1),
+        Err(Denied::OutsideDesignated)
+    );
+    kt_assert_eq!(
+        authorize_raw(rebuilt.designated_extent(), Op::Write, 8192, 1),
+        Err(Denied::OutsideDesignated)
+    );
+    // Refusal matrix: each corruption names its guard.
+    let case = |p: CarveProposal| validate_carve(&table, 65536, &p).map(|_| ());
+    let mut p = ok;
+    p.name = "narf_rootfs_a";
+    kt_assert_eq!(case(p), Err(CarveError::WrongName));
+    p = ok;
+    p.first_lba = 4096; // overlaps super (never-write), aligned
+    p.last_lba = 16383;
+    kt_assert_eq!(case(p), Err(CarveError::OverlapsNeverWrite));
+    p = ok;
+    p.first_lba = 8192; // userdata extent exactly: still refused
+    p.last_lba = 16383;
+    kt_assert_eq!(case(p), Err(CarveError::OverlapsUserdata));
+    p = ok;
+    p.first_lba = 16385;
+    kt_assert_eq!(case(p), Err(CarveError::Unaligned));
+    p = ok;
+    p.last_lba = 65535; // into backup-GPT reservation, aligned end
+    kt_assert_eq!(case(p), Err(CarveError::OverlapsGpt));
+    p = ok;
+    p.last_lba = 67583; // aligned end past capacity
+    kt_assert_eq!(case(p), Err(CarveError::PastCapacity));
+    p = ok;
+    p.last_lba = 18431; // 2048 LBAs < min
+    kt_assert_eq!(case(p), Err(CarveError::TooSmall));
+    // Second carve over an existing narf_rootfs refuses.
+    kt_assert_eq!(
+        validate_carve(&rebuilt, 65536, &ok).map(|_| ()),
+        Err(CarveError::AlreadyExists)
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/ufs", fixture_carve_proposal_matrix);

@@ -23,6 +23,9 @@
 //!   `userdata` plaintext unavailable by design.
 //! - [`enumerate`] — read-only enumeration model: GPT entries in,
 //!   classified table out, malformed tables refused whole.
+//! - [`carve`] — carved `narf_rootfs` proposal validation:
+//!   free-space gaps and refusal matrix (never out of `super`,
+//!   never repurposed `userdata`); no GPT write happens here.
 //! - [`queue`] — transfer-descriptor queue model (round 3):
 //!   submission only under attached translation + partition
 //!   policy, PRDT consistency, bounded slots with backpressure,
@@ -40,6 +43,7 @@
 
 extern crate alloc;
 
+pub mod carve;
 pub mod crypto_boundary;
 pub mod enumerate;
 pub mod glue;
