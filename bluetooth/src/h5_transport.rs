@@ -1965,16 +1965,16 @@ pub mod tests {
             return TestResult::Fail("BD_ADDR not captured");
         }
         // Nine commands (reset, version, BD_ADDR, buffer size, event
-        // mask, local name, class, LE features, LE states), each at the next
-        // sequence number.
+        // mask, local name, class, LE features, LE states). The three-bit
+        // H5 sequence number wraps on the last command.
         let frames = peer.received_frames();
         let cmds: Vec<u8> = frames
             .iter()
             .filter(|f| f.header.ptype == H5PacketType::HciCommand)
             .map(|f| f.header.seq)
             .collect();
-        if cmds != alloc::vec![0u8, 1, 2, 3, 4, 5, 6, 7, 8] {
-            return TestResult::Fail("bring-up commands not sequenced 0..8");
+        if cmds != [0, 1, 2, 3, 4, 5, 6, 7, 0] {
+            return TestResult::Fail("expected nine bring-up commands with H5 sequence wrap");
         }
         TestResult::Pass
     }

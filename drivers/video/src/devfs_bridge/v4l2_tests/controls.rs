@@ -227,6 +227,7 @@ fn all_chains_have_their_controls_again() -> TestResult {
         format_index: 1,
         frame_index: 1,
         frame_interval: 333_333,
+        max_video_frame_size: 640 * 480 * 2, // YUYV, the first default format.
         max_payload_transfer_size: 800,
         ..Default::default()
     };
@@ -276,7 +277,10 @@ fn all_chains_have_their_controls_again() -> TestResult {
         (SET_CUR, 2, 0x02, vec![8, 0]),
         (SET_CUR, 3, 0x03, vec![5, 0]),
     ];
-    if !stream_on(&first, &m) || units.asked() != all {
+    if !stream_on(&first, &m) {
+        return TestResult::Fail("the first stream should start");
+    }
+    if units.asked() != all {
         return TestResult::Fail("each unit should have its controls again, once");
     }
     m.put_u32(0, 1);

@@ -6834,8 +6834,8 @@ mod tests {
 
     /// UNPAIR_DEVICE leaves what is known of a peer that is linked until the
     /// link ends, or for good when the two pair again (Linux
-    /// `HCI_CONN_PARAM_REMOVAL_PEND`). A PAIR_DEVICE for a blocked peer that
-    /// has no link waits.
+    /// `HCI_CONN_PARAM_REMOVAL_PEND`). Blocking the peer after disconnect
+    /// still refuses PAIR_DEVICE even if its parameters were retained.
     fn smoke_mgmt_unpair_and_the_parameters() -> TestResult {
         let (lt, index) = setup_controller(controller::ControllerInfo::default());
         let i = index as usize;
@@ -6865,12 +6865,16 @@ mod tests {
             ok &= crate::autoconnect::is_known(i, &key) == again;
         }
         let blocked = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &with(0)[..7]));
-        ok &= is_cmd_complete(&blocked, OP_BLOCK_DEVICE, STATUS_SUCCESS)
-            && handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &with(0x03))).is_empty();
+        let pair = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &with(0x03)));
         crate::pump::test_entropy::clear();
         cleanup_mgmt();
         if !ok {
             return TestResult::Fail("UNPAIR_DEVICE did not treat the parameters as the link");
+        }
+        if !is_cmd_complete(&blocked, OP_BLOCK_DEVICE, STATUS_SUCCESS)
+            || !is_cmd_complete(&pair, OP_PAIR_DEVICE, STATUS_REJECTED)
+        {
+            return TestResult::Fail("blocked peer with retained parameters must be rejected");
         }
         TestResult::Pass
     }

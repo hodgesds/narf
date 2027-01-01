@@ -1759,15 +1759,18 @@ pub struct TeardownReport {
     pub already_torn_down: bool,
 }
 
-fn bar_size(mask: u64, flag_bits: u64) -> Option<u64> {
-    let addr_mask = mask & !flag_bits;
+fn bar_size(mask: u64, width_mask: u64) -> Option<u64> {
+    let addr_mask = mask & !0xf;
     if addr_mask == 0 {
         return None;
     }
-    let size = (!addr_mask).checked_add(1)?;
+    // Complement only the bits implemented by this BAR. Zero-extending
+    // a 32-bit readback before a full-width complement adds 32 high
+    // ones and makes even a contiguous mask fail the size check.
+    let size = (!addr_mask & width_mask).checked_add(1)?;
     // A real BAR mask is contiguous: size is a power of two and
     // re-deriving the mask from it round-trips.
-    if !size.is_power_of_two() || size < 16 || addr_mask != !(size - 1) {
+    if !size.is_power_of_two() || size < 16 || addr_mask != width_mask & !(size - 1) {
         return None;
     }
     Some(size)
@@ -1872,11 +1875,14 @@ pub fn enumerate_endpoint(
             }
             let prefetchable = mask & (1 << 3) != 0;
             let (size, mem64) = match (mask >> 1) & 0x3 {
-                0 => (bar_size(u64::from(mask), 0xf).ok_or(Error::BadBar)?, false),
+                0 => (
+                    bar_size(u64::from(mask), u64::from(u32::MAX)).ok_or(Error::BadBar)?,
+                    false,
+                ),
                 2 => {
                     let hi = *bar_masks.get(index + 1).ok_or(Error::BadBar)?;
                     let combined = u64::from(mask) | (u64::from(hi) << 32);
-                    (bar_size(combined, 0xf).ok_or(Error::BadBar)?, true)
+                    (bar_size(combined, u64::MAX).ok_or(Error::BadBar)?, true)
                 }
                 _ => return Err(Error::BadBar),
             };

@@ -651,6 +651,7 @@ fn leaf_tree() -> Vec<u8> {
     let zero = be(&[0]);
     let osc_hz = be(&[24_576_000]);
     let osc_phandle = be(&[7]);
+    let top_phandle = be(&[10]);
     let peric_reg = be(&[0, 0x1080_0000, 0x8000]);
     let peric_phandle = be(&[20]);
     let peric_sysreg = be(&[0x72]);
@@ -672,6 +673,13 @@ fn leaf_tree() -> Vec<u8> {
                     ("clock-frequency", &osc_hz[..]),
                     ("phandle", &osc_phandle[..]),
                 ],
+                children: &[],
+            },
+            // The leaves refer to CMU_TOP with one clock ID per specifier.
+            // Its provider cells are needed even without probing CMU_TOP.
+            TreeNode {
+                name: "cmu-top",
+                props: &[("#clock-cells", &one[..]), ("phandle", &top_phandle[..])],
                 children: &[],
             },
             TreeNode {
@@ -725,8 +733,8 @@ fn smoke_gs201_dt_leaf_parse() -> TestResult {
     if peric.kind != CmuKind::Peric0
         || peric.sysreg_phandle != Some(0x72)
         || peric.parents.len() != 3
-        || peric.parents[1].name != "bus"
-        || peric.parents[2].name != "ip"
+        || peric.parents[1] != ParentClock::dt("bus".into(), 10, vec![126])
+        || peric.parents[2] != ParentClock::dt("ip".into(), 10, vec![127])
     {
         return TestResult::Fail("peric0 fields and parents");
     }
@@ -741,7 +749,7 @@ fn smoke_gs201_dt_leaf_parse() -> TestResult {
     if dpu.kind != CmuKind::Dpu
         || dpu.parents.len() != 2
         || dpu.parents[0].name != "oscclk"
-        || dpu.parents[1].name != "bus"
+        || dpu.parents[1] != ParentClock::dt("bus".into(), 10, vec![130])
     {
         return TestResult::Fail("dpu unnamed parents in binding order");
     }

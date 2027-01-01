@@ -1061,6 +1061,7 @@ fn smoke_gs201_pcie_enumerate_refusals() -> TestResult {
     for masks in [
         [0xffff_ff01, 0, 0, 0, 0, 0],           // I/O BAR
         [0xff00_ff00, 0, 0, 0, 0, 0],           // non-contiguous mask
+        [0xffc0_0004, 0, 0, 0, 0, 0],           // valid mem32 mask, truncated mem64
         [0xf000_0000, 0, 0, 0, 0, 0],           // 256 MiB > window
         [0xffc0_0000, 0, 0xf000_0000, 0, 0, 0], // second BAR oversized
     ] {

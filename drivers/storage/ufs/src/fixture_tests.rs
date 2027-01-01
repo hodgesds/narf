@@ -560,7 +560,7 @@ fn fixture_queue_descriptor_consistency() -> TestResult {
     for segments in [
         vec![(0x20_0000, 2048)],
         vec![(0, 4096)],
-        vec![(0x20_0000, 2048), (0x20_0800, 2048)],
+        vec![(0x20_0000, 2048), (0x20_0400, 2048)],
         vec![],
     ] {
         let mut request = base.clone();
@@ -585,6 +585,9 @@ fn fixture_queue_descriptor_consistency() -> TestResult {
     let prdt = Queue::prdt(&split);
     kt_assert_eq!(prdt.len(), 2);
     kt_assert_eq!((prdt[1].data_addr, prdt[1].byte_count), (0x30_0000, 3072));
+    kt_assert!(queue.submit(SysMmu::Attached, &split, None).is_ok());
+    // Adjacent half-open DMA ranges do not overlap.
+    split.segments = vec![(0x20_0000, 2048), (0x20_0800, 2048)];
     kt_assert!(queue.submit(SysMmu::Attached, &split, None).is_ok());
     // Crypto grant stamps the descriptor; without one it is clean
     // even though the request is otherwise identical.
