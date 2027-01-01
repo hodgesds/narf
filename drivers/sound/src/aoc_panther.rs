@@ -534,6 +534,11 @@ impl PcmStream {
         self.state
     }
 
+    /// Parameters the stream was opened with.
+    pub const fn params(&self) -> PcmParams {
+        self.params
+    }
+
     fn check_generation(&self, aoc: &Aoc) -> Result<(), AocError> {
         if aoc.state() != AocState::Running || aoc.generation() != self.generation {
             return Err(AocError::WrongState);
@@ -788,6 +793,9 @@ mod tests {
             Ok(s) => s,
             Err(_) => return TestResult::Fail("open"),
         };
+        if stream.params() != params {
+            return TestResult::Fail("params not retained");
+        }
         if stream.period_done(&aoc).is_ok() {
             return TestResult::Fail("period before start counted");
         }
