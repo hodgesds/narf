@@ -38,7 +38,7 @@ fn smoke_simpledrm_publication_rule() -> TestResult {
         (bad(0, 7680, 32), false, 0, Decision::Unusable),
     ];
     for (boot, claimed, cards, expected) in table {
-        if decide(boot.as_ref(), claimed, cards) != expected {
+        if decide(boot.as_ref(), claimed, false, cards) != expected {
             return TestResult::Fail("simpledrm publication decision");
         }
     }
@@ -83,8 +83,8 @@ fn smoke_simpledrm_amdgpu_phoenix_registers_no_card() -> TestResult {
     // leaves the boot framebuffer to simpledrm; a registered one keeps it.
     let gop = fb(0xfc00_0000, 2880, 1800, 11520, 32);
     let cards = |family| usize::from(crate::amdgpu::publishes_drm_card(family));
-    if decide(Some(&gop), false, cards(Family::Phoenix)) != Decision::Publish
-        || decide(Some(&gop), false, cards(Family::Navi2)) != Decision::NativeCard
+    if decide(Some(&gop), false, false, cards(Family::Phoenix)) != Decision::Publish
+        || decide(Some(&gop), false, false, cards(Family::Navi2)) != Decision::NativeCard
     {
         return TestResult::Fail("amdgpu card rule and simpledrm publication disagree");
     }
@@ -130,7 +130,7 @@ kernel_test_in!("drivers/gpu/simpledrm", smoke_simpledrm_fixed_mode);
 fn smoke_simpledrm_panther_1080x2400_mode() -> TestResult {
     // Stride padded to a 64-byte boundary past the 4320-byte row.
     let panel = fb(0x9000_0000, 1080, 2400, 4352, 32);
-    if decide(Some(&panel), false, 0) != Decision::Publish || !usable(&panel) {
+    if decide(Some(&panel), false, false, 0) != Decision::Publish || !usable(&panel) {
         return TestResult::Fail("1080x2400 panel not publishable");
     }
     let card = fixed_mode_card(panel);
@@ -159,8 +159,12 @@ fn smoke_simpledrm_panther_1080x2400_mode() -> TestResult {
         fb(0x9000_0000, 1080, 2400, 4096, 32),
         fb(0x9000_0000, 70_000, 2400, 280_000, 32),
         fb(0x9000_0000, 1080, 70_000, 4352, 32),
+        // Pixel-misaligned base: the CPU copy would misalign.
+        fb(0x9000_0002, 1080, 2400, 4352, 32),
+        // Clock product past the u32 kHz field: no truncated mode.
+        fb(0x9000_0000, 65_535, 65_535, 262_140, 32),
     ] {
-        if decide(Some(&bad), false, 0) != Decision::Unusable {
+        if decide(Some(&bad), false, false, 0) != Decision::Unusable {
             return TestResult::Fail("malformed panel geometry published");
         }
     }
@@ -783,3 +787,39 @@ mod live {
         smoke_simpledrm_no_render_node_and_takeover
     );
 }
+
+/// Aperture/record exactness (#5683 remainder): an empty aperture
+/// claims nothing and must not evict the card, a wrapping aperture
+/// still takes the display, adjacency is not overlap, a
+/// second registration is AlreadyPublished, not NativeCard.
+fn smoke_simpledrm_aperture_and_record_exactness() -> TestResult {
+    let panel = fb(0x9000_0000, 1080, 2400, 4352, 32);
+    let len = u64::from(panel.pitch) * u64::from(panel.height);
+    let cases = [
+        (panel.addr, 0, false),
+        (panel.addr + 0x1000, 0, false),
+        (panel.addr + len, 0x1000, false),
+        (panel.addr - 0x1000, 0x1000, false),
+        (panel.addr - 0x1000, 0x1001, true),
+        (panel.addr + len - 1, 0x1000, true),
+        (panel.addr, len, true),
+        (0, u64::MAX, true),
+        (u64::MAX - 0xfff, 0x2000, false),
+        (panel.addr - 0x1000, u64::MAX, true),
+    ];
+    for (base, size, expected) in cases {
+        if aperture_overlaps(&panel, base, size) != expected {
+            return TestResult::Fail("aperture overlap exactness");
+        }
+    }
+    if decide(Some(&panel), false, true, 1) != Decision::AlreadyPublished
+        || decide(Some(&panel), true, true, 1) != Decision::Claimed
+    {
+        return TestResult::Fail("already-published decision");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/simpledrm",
+    smoke_simpledrm_aperture_and_record_exactness
+);
