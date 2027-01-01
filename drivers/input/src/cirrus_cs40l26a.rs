@@ -679,6 +679,108 @@ impl Player {
     }
 }
 
+/// Maximum queued effects. Policy bound (not a hardware
+/// fact): a runaway client cannot grow kernel memory or
+/// keep the LRA busy indefinitely through the queue; the
+/// per-effect [`MAX_PLAY_MS`] cap still applies to each.
+pub const MAX_QUEUED_EFFECTS: usize = 8;
+
+/// One queued effect with its queue id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueuedEffect {
+    /// Queue id, never reused within a queue's lifetime.
+    pub id: u64,
+    /// The admitted effect.
+    pub effect: AdmittedEffect,
+}
+
+/// Why a queue operation was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueError {
+    /// Queue at [`MAX_QUEUED_EFFECTS`]; nothing was dropped
+    /// to make room (backpressure, not silent loss).
+    Full,
+    /// No queued effect with that id.
+    UnknownId,
+    /// The effect itself was not admitted.
+    Effect(EffectError),
+}
+
+/// Bounded FIFO of admitted effects for sequential playback
+/// (notification patterns). Admission happens at enqueue, so
+/// a queued effect can never become inadmissible later;
+/// playback itself still goes through [`Player::play`]-shaped
+/// admission at dequeue time in wiring.
+#[derive(Debug)]
+pub struct EffectQueue {
+    queue: Vec<QueuedEffect>,
+    next_id: u64,
+}
+
+impl EffectQueue {
+    /// Empty queue.
+    pub fn new() -> Self {
+        EffectQueue {
+            queue: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    /// Queued effects, oldest first.
+    pub fn queued(&self) -> &[QueuedEffect] {
+        &self.queue
+    }
+
+    /// Admit and enqueue one effect. Refused whole when the
+    /// queue is full or the effect is inadmissible.
+    pub fn enqueue(&mut self, effect: &FfEffect) -> Result<u64, QueueError> {
+        let admitted = admit_effect(effect).map_err(QueueError::Effect)?;
+        if self.queue.len() >= MAX_QUEUED_EFFECTS {
+            return Err(QueueError::Full);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.queue.push(QueuedEffect {
+            id,
+            effect: admitted,
+        });
+        Ok(id)
+    }
+
+    /// Cancel one queued effect by id.
+    pub fn cancel(&mut self, id: u64) -> Result<AdmittedEffect, QueueError> {
+        let pos = self
+            .queue
+            .iter()
+            .position(|q| q.id == id)
+            .ok_or(QueueError::UnknownId)?;
+        Ok(self.queue.remove(pos).effect)
+    }
+
+    /// Take the oldest queued effect for playback.
+    pub fn dequeue(&mut self) -> Option<QueuedEffect> {
+        if self.queue.is_empty() {
+            None
+        } else {
+            Some(self.queue.remove(0))
+        }
+    }
+
+    /// Drop every queued effect (client close / suspend).
+    /// Returns how many were dropped, for accounting.
+    pub fn clear(&mut self) -> usize {
+        let n = self.queue.len();
+        self.queue.clear();
+        n
+    }
+}
+
+impl Default for EffectQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1063,5 +1165,25 @@ mod tests {
         assert_eq!(dt, panther_dt());
         assert!(admit(&dt).is_ok());
         assert_eq!(parse_dt(&[0u8; 64]), None);
+    }
+
+    #[test]
+    fn effect_queue_is_bounded_fifo_with_cancel() {
+        use narf_input::ff::FfEffect;
+        let effect = FfEffect::rumble(0x8000, 0x4000, 100, 0);
+        let mut queue = EffectQueue::new();
+        let first = queue.enqueue(&effect).unwrap();
+        let second = queue.enqueue(&effect).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(queue.cancel(second).unwrap().length_ms, 100);
+        assert_eq!(queue.cancel(second), Err(QueueError::UnknownId));
+        assert_eq!(queue.dequeue().unwrap().id, first);
+        assert!(queue.dequeue().is_none());
+        for _ in 0..MAX_QUEUED_EFFECTS {
+            queue.enqueue(&effect).unwrap();
+        }
+        assert_eq!(queue.enqueue(&effect), Err(QueueError::Full));
+        assert_eq!(queue.clear(), MAX_QUEUED_EFFECTS);
+        assert!(queue.queued().is_empty());
     }
 }

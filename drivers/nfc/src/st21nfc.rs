@@ -202,6 +202,10 @@ pub struct St21Driver<T: St21I2c> {
     /// verbatim. It is never asserted against a guessed ST
     /// value; silicon evidence supplies any expectation.
     pub manufacturer_id: Option<u8>,
+    /// Pidle low-power state entered via
+    /// [`St21Driver::enter_pidle`]. While true, no NCI
+    /// command may be sent: the NFCC must be woken first.
+    pidle: bool,
 }
 
 impl<T: St21I2c> St21Driver<T> {
@@ -211,6 +215,7 @@ impl<T: St21I2c> St21Driver<T> {
             config,
             session: St21Session::Idle,
             manufacturer_id: None,
+            pidle: false,
         }
     }
 
@@ -225,6 +230,9 @@ impl<T: St21I2c> St21Driver<T> {
     /// Begin (or recover) a session with CORE_RESET. Legal
     /// from any state; this is the only exit from `Fault`.
     pub fn start_reset(&mut self) -> Result<(), NfcError> {
+        if self.pidle {
+            return Err(NfcError::UnknownOpcode);
+        }
         self.send(&core_reset(NCI_RESET_RESET_CONFIG))?;
         self.session = St21Session::AwaitResetRsp;
         self.manufacturer_id = None;
@@ -235,7 +243,7 @@ impl<T: St21I2c> St21Driver<T> {
     /// entries are card emulation and are refused; unknown
     /// tech/mode values are refused rather than passed on.
     pub fn start_discover(&mut self, entries: &[RfDiscoverEntry]) -> Result<(), NfcError> {
-        if self.session != St21Session::Ready {
+        if self.pidle || self.session != St21Session::Ready {
             return Err(NfcError::UnknownOpcode);
         }
         if entries.is_empty()
@@ -330,6 +338,55 @@ impl<T: St21I2c> St21Driver<T> {
                 Err(NfcError::UnknownOpcode)
             }
         }
+    }
+}
+
+impl<T: St21I2c> St21Driver<T> {
+    /// Whether the NFCC is in pidle low-power state.
+    pub fn in_pidle(&self) -> bool {
+        self.pidle
+    }
+
+    /// Enter pidle, returning the power plan for wiring to
+    /// apply. Legal only from a quiescent session (`Idle` or
+    /// `Ready`): entering pidle mid-discovery or with a
+    /// response outstanding would strand the session, so it
+    /// refuses and state does not move.
+    pub fn enter_pidle(&mut self) -> Result<Vec<St21PowerStep>, NfcError> {
+        if self.pidle || !matches!(self.session, St21Session::Idle | St21Session::Ready) {
+            return Err(NfcError::UnknownOpcode);
+        }
+        self.pidle = true;
+        Ok(self.config.pidle_enter_plan())
+    }
+
+    /// Leave pidle, returning the wake plan. The reference
+    /// clock kept running, so the session resumes where it
+    /// was; no CORE_RESET is needed or sent.
+    pub fn exit_pidle(&mut self) -> Result<Vec<St21PowerStep>, NfcError> {
+        if !self.pidle {
+            return Err(NfcError::UnknownOpcode);
+        }
+        self.pidle = false;
+        Ok(self.config.pidle_exit_plan())
+    }
+
+    /// Power-off plan, gated on session discipline: from
+    /// `Fault` or `Idle`/`Ready` only. Powering off under an
+    /// outstanding response or active discovery refuses;
+    /// reset or finish discovery first. Clears pidle and
+    /// returns the session to `Idle`.
+    pub fn power_off_plan(&mut self) -> Result<Vec<St21PowerStep>, NfcError> {
+        if !matches!(
+            self.session,
+            St21Session::Idle | St21Session::Ready | St21Session::Fault
+        ) {
+            return Err(NfcError::UnknownOpcode);
+        }
+        self.pidle = false;
+        self.session = St21Session::Idle;
+        self.manufacturer_id = None;
+        Ok(self.config.power_off_plan())
     }
 }
 
@@ -546,4 +603,41 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/nfc", smoke_st21_session_fail_closed);
+
+    fn smoke_st21_pidle_discipline() -> TestResult {
+        let cfg = match admit(&panther_node()) {
+            Ok(c) => c,
+            Err(_) => return TestResult::Fail("admit"),
+        };
+        let mut drv = St21Driver::new(FakeBus::default(), cfg);
+        // Idle: pidle enter/exit round-trips, double-enter refuses.
+        if drv.enter_pidle().is_err() || !drv.in_pidle() {
+            return TestResult::Fail("pidle enter");
+        }
+        if drv.enter_pidle().is_ok() {
+            return TestResult::Fail("double pidle admitted");
+        }
+        // No NCI command leaves while in pidle.
+        if drv.start_reset().is_ok() || drv.session() != St21Session::Idle {
+            return TestResult::Fail("reset sent from pidle");
+        }
+        if drv.exit_pidle().is_err() || drv.in_pidle() || drv.exit_pidle().is_ok() {
+            return TestResult::Fail("pidle exit");
+        }
+        // Mid-discovery pidle and power-off both refuse.
+        drv.session = St21Session::Discovering;
+        if drv.enter_pidle().is_ok() || drv.power_off_plan().is_ok() {
+            return TestResult::Fail("pidle/power-off under discovery");
+        }
+        if drv.session() != St21Session::Discovering {
+            return TestResult::Fail("refusal moved session");
+        }
+        // Fault is recoverable by power-off, landing in Idle.
+        drv.session = St21Session::Fault;
+        if drv.power_off_plan().is_err() || drv.session() != St21Session::Idle {
+            return TestResult::Fail("fault power-off");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/nfc", smoke_st21_pidle_discipline);
 }

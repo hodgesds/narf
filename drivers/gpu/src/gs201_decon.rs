@@ -119,6 +119,15 @@
 //! restores the boot trigger bits and leaves simpledrm
 //! owning the display).
 //!
+//! Round 5 (#5684 child) adds host exactness only: probe
+//! refuses duplicate/overlapping/wrapping DT windows and
+//! duplicate supplies, the DRM objects carry stable non-zero
+//! ids (CRTC 1 / encoder 2 / connector 3, `DSI-1`) with the
+//! presented refresh in the connector mode, and a panel sink
+//! failure mid-sequence marks the panel state unknown
+//! (`Uninitialised`, re-init required) instead of leaving a
+//! state the sent commands may already have moved past.
+//!
 //! ## Remainder (named, not hidden)
 //!
 //! DECON/DSIM register programming beyond the trigger lead
@@ -158,12 +167,27 @@ pub struct DtWindow {
 
 impl DtWindow {
     pub const fn contains(&self, addr: u64) -> bool {
-        // Checked end: a wrapping window contains nothing
-        // past the wrap instead of everything.
+        if self.size == 0 {
+            return false;
+        }
         match self.base.checked_add(self.size) {
             Some(end) => addr >= self.base && addr < end,
-            None => addr >= self.base,
+            // Wrapping window: the tail past the top of the
+            // address space is part of it, not nothing.
+            // Probe refuses such windows; this is the honest
+            // arithmetic for unvalidated callers.
+            None => addr >= self.base || addr < self.base.wrapping_add(self.size),
         }
+    }
+
+    /// Whether two windows share any byte. Empty windows
+    /// overlap nothing; wrapping windows are refused by
+    /// probe before this is load-bearing.
+    pub fn overlaps(&self, other: &DtWindow) -> bool {
+        if self.size == 0 || other.size == 0 {
+            return false;
+        }
+        self.contains(other.base) || other.contains(self.base)
     }
 }
 
@@ -357,22 +381,39 @@ impl Probe {
             return Err(DeconError::ProbeMismatch("panel compatible/channel"));
         }
         for name in ["main", "win", "sub", "wincon", "dqe", "cgc-dma"] {
-            if !self
-                .decon_windows
-                .iter()
-                .any(|w| w.name == name && w.size > 0)
-            {
-                return Err(DeconError::ProbeMismatch("decon window missing"));
+            if self.decon_windows.iter().filter(|w| w.name == name).count() != 1 {
+                return Err(DeconError::ProbeMismatch(
+                    "decon window missing or duplicated",
+                ));
             }
         }
         for name in ["dsi", "dphy", "dphy-extra"] {
-            if !self
-                .dsim_windows
-                .iter()
-                .any(|w| w.name == name && w.size > 0)
-            {
-                return Err(DeconError::ProbeMismatch("dsim window missing"));
+            if self.dsim_windows.iter().filter(|w| w.name == name).count() != 1 {
+                return Err(DeconError::ProbeMismatch(
+                    "dsim window missing or duplicated",
+                ));
             }
+        }
+        // Every stated window (required or extra) must be a
+        // real, non-wrapping range, and no two windows across
+        // DECON+DSIM may alias: a duplicated/overlapping reg
+        // entry would make trigger/window writes land in a
+        // second block the model thinks is distinct.
+        let all: Vec<&DtWindow> = self
+            .decon_windows
+            .iter()
+            .chain(self.dsim_windows.iter())
+            .collect();
+        for (i, w) in all.iter().enumerate() {
+            if w.base == 0 || w.size == 0 || w.base.checked_add(w.size).is_none() {
+                return Err(DeconError::ProbeMismatch("window empty or wrapping"));
+            }
+            if all[i + 1..].iter().any(|o| w.overlaps(o)) {
+                return Err(DeconError::ProbeMismatch("windows overlap"));
+            }
+        }
+        if matches!(self.clocks, ClockBinding::DtGeneric { count: 0 }) {
+            return Err(DeconError::ProbeMismatch("clock binding with no clocks"));
         }
         if self.max_win == 0 || self.max_win > DECON0_MAX_WIN {
             return Err(DeconError::ProbeMismatch("max_win out of range"));
@@ -381,12 +422,14 @@ impl Probe {
         // bootloader-owned policy has something to protect;
         // an undeclared rail is not permission to gate it.
         for name in ["vci", "vddi"] {
-            if !self
-                .supplies
-                .iter()
-                .any(|s| s.name == name && s.phandle != 0)
-            {
-                return Err(DeconError::ProbeMismatch("panel supply undeclared"));
+            let mut stated = self.supplies.iter().filter(|s| s.name == name);
+            match (stated.next(), stated.next()) {
+                (Some(s), None) if s.phandle != 0 => {}
+                _ => {
+                    return Err(DeconError::ProbeMismatch(
+                        "panel supply undeclared or duplicated",
+                    ));
+                }
             }
         }
         if self.power_domain == 0 {
@@ -617,6 +660,15 @@ impl Default for Panel {
 }
 
 impl Panel {
+    /// A sink failure mid-sequence: commands already sent
+    /// cannot be unsent, so the panel state is unknown.
+    /// Fail closed to `Uninitialised`; only a full evidenced
+    /// re-init may move it again. Brightness record is kept
+    /// (it is re-applied on the next DPMS On).
+    pub fn mark_unknown(&mut self) {
+        self.state = PanelState::Uninitialised;
+    }
+
     pub fn state(&self) -> PanelState {
         self.state
     }
@@ -652,12 +704,21 @@ impl Panel {
                 "S6E3FC3 vendor DCS init sequence (empty evidence)",
             ));
         }
-        for step in steps {
-            sink.send(*step)?;
+        let send_all = |sink: &mut dyn DcsSink| -> Result<(), DeconError> {
+            for step in steps {
+                sink.send(*step)?;
+            }
+            if wake {
+                sink.send(DcsCommand::SleepOut)?;
+                sink.send(DcsCommand::DisplayOn)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = send_all(sink) {
+            self.mark_unknown();
+            return Err(e);
         }
         if wake {
-            sink.send(DcsCommand::SleepOut)?;
-            sink.send(DcsCommand::DisplayOn)?;
             self.state = PanelState::On;
         } else {
             // The vendor table's end state is part of the
@@ -675,14 +736,16 @@ impl Panel {
         if self.state == PanelState::Uninitialised {
             return Err(DeconError::InvalidState("brightness before panel init"));
         }
-        self.brightness = value;
-        self.brightness_written = true;
         // Writing brightness while the display is off only
         // records it; it is applied on the next DPMS On so
         // a dark panel is never lit by a brightness write.
+        // While On, send first: a failed write must not
+        // replace the recorded value the panel still shows.
         if self.state == PanelState::On {
             sink.send(DcsCommand::WriteBrightness(value))?;
         }
+        self.brightness = value;
+        self.brightness_written = true;
         Ok(())
     }
 
@@ -716,33 +779,38 @@ impl Panel {
         if self.state == target {
             return Ok(());
         }
-        match (self.state, target) {
-            (PanelState::Off, PanelState::Standby) => {
-                sink.send(DcsCommand::SleepOut)?;
+        if let Err(e) = self.dpms_edge(target, sink) {
+            // A partial edge (e.g. SleepOut sent, DisplayOn
+            // failed) leaves the real panel between states.
+            if !matches!(e, DeconError::InvalidState(_)) {
+                self.mark_unknown();
             }
-            (PanelState::Off, PanelState::On) => {
-                sink.send(DcsCommand::SleepOut)?;
-                sink.send(DcsCommand::DisplayOn)?;
-                self.apply_brightness(sink)?;
-            }
-            (PanelState::Standby, PanelState::On) => {
-                sink.send(DcsCommand::DisplayOn)?;
-                self.apply_brightness(sink)?;
-            }
-            (PanelState::On, PanelState::Standby) => {
-                sink.send(DcsCommand::DisplayOff)?;
-            }
-            (PanelState::On, PanelState::Off) => {
-                sink.send(DcsCommand::DisplayOff)?;
-                sink.send(DcsCommand::SleepIn)?;
-            }
-            (PanelState::Standby, PanelState::Off) => {
-                sink.send(DcsCommand::SleepIn)?;
-            }
-            _ => return Err(DeconError::InvalidState("unreachable DPMS edge")),
+            return Err(e);
         }
         self.state = target;
         Ok(())
+    }
+
+    fn dpms_edge(&mut self, target: PanelState, sink: &mut dyn DcsSink) -> Result<(), DeconError> {
+        match (self.state, target) {
+            (PanelState::Off, PanelState::Standby) => sink.send(DcsCommand::SleepOut),
+            (PanelState::Off, PanelState::On) => {
+                sink.send(DcsCommand::SleepOut)?;
+                sink.send(DcsCommand::DisplayOn)?;
+                self.apply_brightness(sink)
+            }
+            (PanelState::Standby, PanelState::On) => {
+                sink.send(DcsCommand::DisplayOn)?;
+                self.apply_brightness(sink)
+            }
+            (PanelState::On, PanelState::Standby) => sink.send(DcsCommand::DisplayOff),
+            (PanelState::On, PanelState::Off) => {
+                sink.send(DcsCommand::DisplayOff)?;
+                sink.send(DcsCommand::SleepIn)
+            }
+            (PanelState::Standby, PanelState::Off) => sink.send(DcsCommand::SleepIn),
+            _ => Err(DeconError::InvalidState("unreachable DPMS edge")),
+        }
     }
 
     fn apply_brightness(&mut self, sink: &mut dyn DcsSink) -> Result<(), DeconError> {
@@ -905,28 +973,35 @@ impl DeconKms {
 
     /// DRM core objects for this card: one DSI connector
     /// (panel, connected, evidenced mode), one DSI encoder
-    /// bound to CRTC 0, one CRTC. Same object shapes a
+    /// bound to CRTC 1, one CRTC. Same object shapes a
     /// simpledrm card registers, so userspace ABI does not
     /// change when DECON replaces the firmware scanout
     /// (programme §8, #5683).
     pub fn kms_objects(&self) -> (Connector, Encoder, Crtc) {
+        // Stable non-zero DRM ids, the same 1/2/3 shape
+        // simpledrm registers (#5683), so a compositor's
+        // object references survive the handoff; id 0 is
+        // never a valid DRM object and `DSI-1` needs
+        // connector_type_id 1. The connector mode carries
+        // the presented refresh once a mode is set, not a
+        // permanent unknown-refresh placeholder.
         let connector = Connector {
-            id: 0,
+            id: 3,
             connector_type: ConnectorType::Dsi,
-            connector_type_id: 0,
+            connector_type_id: 1,
             status: ConnectorStatus::Connected,
-            encoder_id: Some(0),
-            modes: vec![PanelMode::EVIDENCED.drm_mode()],
+            encoder_id: Some(2),
+            modes: vec![self.mode.unwrap_or(PanelMode::EVIDENCED).drm_mode()],
         };
         let encoder = Encoder {
-            id: 0,
+            id: 2,
             encoder_type: EncoderType::Dsi,
             possible_crtcs: 1,
             possible_clones: 0,
-            crtc_id: Some(0),
+            crtc_id: Some(1),
         };
         let crtc = Crtc {
-            id: 0,
+            id: 1,
             mode: self.mode.map(|m| m.drm_mode()),
             enabled: self.state == KmsState::Active,
             primary_fb: None,
@@ -1541,8 +1616,11 @@ impl DeconKms {
 
     /// `atomic_commit`: check, then apply all-or-nothing.
     /// A sink failure mid-DPMS/brightness restores the prior
-    /// model state (commands already sent cannot be unsent;
-    /// that is the sink's record, disclosed here). A
+    /// KMS model state but marks the panel unknown
+    /// (`Uninitialised`): commands already sent cannot be
+    /// unsent, so claiming the prior panel state would be
+    /// false. Re-init is required before the next active
+    /// commit. A
     /// plane-only commit while Active queues a flip.
     pub fn atomic_commit(
         &mut self,
@@ -1610,6 +1688,7 @@ impl DeconKms {
                 self.panel,
                 self.flip_pending,
             ) = snapshot;
+            self.panel.mark_unknown();
             return Err(e);
         }
         self.frame_seq = self.frame_seq.wrapping_add(1);
@@ -2098,13 +2177,20 @@ impl Panel {
             return Err(DeconError::InvalidState("panel already initialised"));
         }
         let steps = p10_enable_sequence(rev, refresh_hz, false, false, false)?;
-        for step in &steps {
-            match step.kind {
-                InitStepKind::Dcs(cmd) => sink.send(cmd)?,
-                InitStepKind::CompressionMode(on) => sink.send_packet(0x07, &[on as u8])?,
-                InitStepKind::PictureParameterSet(pps) => sink.send_packet(0x0A, pps)?,
+        let run = |sink: &mut dyn DcsSink| -> Result<(), DeconError> {
+            for step in &steps {
+                match step.kind {
+                    InitStepKind::Dcs(cmd) => sink.send(cmd)?,
+                    InitStepKind::CompressionMode(on) => sink.send_packet(0x07, &[on as u8])?,
+                    InitStepKind::PictureParameterSet(pps) => sink.send_packet(0x0A, pps)?,
+                }
+                sink.delay_ms(step.delay_ms_after)?;
             }
-            sink.delay_ms(step.delay_ms_after)?;
+            Ok(())
+        };
+        if let Err(e) = run(sink) {
+            self.mark_unknown();
+            return Err(e);
         }
         self.state = PanelState::On;
         Ok(())
@@ -2120,11 +2206,18 @@ impl Panel {
         if self.state == PanelState::Off {
             return Ok(());
         }
-        for step in P10_OFF_STEPS {
-            if let InitStepKind::Dcs(cmd) = step.kind {
-                sink.send(cmd)?;
+        let run = |sink: &mut dyn DcsSink| -> Result<(), DeconError> {
+            for step in P10_OFF_STEPS {
+                if let InitStepKind::Dcs(cmd) = step.kind {
+                    sink.send(cmd)?;
+                }
+                sink.delay_ms(step.delay_ms_after)?;
             }
-            sink.delay_ms(step.delay_ms_after)?;
+            Ok(())
+        };
+        if let Err(e) = run(sink) {
+            self.mark_unknown();
+            return Err(e);
         }
         self.state = PanelState::Off;
         Ok(())

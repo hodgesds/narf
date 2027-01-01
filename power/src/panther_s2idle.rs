@@ -239,6 +239,13 @@ pub struct PantherS2idle {
     wake_log: Vec<WakeSource>,
     cycles_completed: u64,
     cycles_aborted: u64,
+    /// Total time asleep across completed cycles, ms, as
+    /// reported by wiring after resume.
+    total_sleep_ms: u64,
+    /// Longest single sleep, ms.
+    longest_sleep_ms: u64,
+    /// A completed cycle has not yet reported its duration.
+    duration_pending: bool,
 }
 
 impl PantherS2idle {
@@ -250,6 +257,9 @@ impl PantherS2idle {
             wake_log: Vec::new(),
             cycles_completed: 0,
             cycles_aborted: 0,
+            total_sleep_ms: 0,
+            longest_sleep_ms: 0,
+            duration_pending: false,
         }
     }
 
@@ -389,6 +399,7 @@ impl PantherS2idle {
         }
         self.record_wakeup(wake);
         self.cycles_completed += 1;
+        self.duration_pending = true;
         let mut unwind = order.clone();
         unwind.reverse();
         Ok(SuspendPlan {
@@ -422,6 +433,56 @@ pub struct SuspendPlan {
     pub unwind: Vec<String>,
     /// Wake source that ended the sleep; `None` on abort.
     pub woke_by: Option<WakeSource>,
+}
+
+/// Sleep accounting summary for the silicon 50/50 exit and
+/// for spotting pathological wake patterns (spurious/modem
+/// storms) before they are mistaken for stability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SleepStats {
+    /// Completed sleep/wake cycles.
+    pub cycles_completed: u64,
+    /// Aborted entry attempts.
+    pub cycles_aborted: u64,
+    /// Total asleep time reported by wiring, ms.
+    pub total_sleep_ms: u64,
+    /// Longest single sleep, ms.
+    pub longest_sleep_ms: u64,
+    /// Wakes attributed to the modem (counted, not serviced).
+    pub modem_wakes: u64,
+    /// Wakes with no attributable source.
+    pub spurious_wakes: u64,
+    /// Thermal-trip wakes during sleep.
+    pub thermal_wakes: u64,
+}
+
+impl PantherS2idle {
+    /// Report how long the last completed cycle slept.
+    /// Refused when no completed cycle is awaiting a report:
+    /// durations are never double-counted or invented.
+    pub fn note_sleep_duration(&mut self, slept_ms: u64) -> Result<(), SuspendError> {
+        if !self.duration_pending {
+            return Err(SuspendError::WakeupRace);
+        }
+        self.duration_pending = false;
+        self.total_sleep_ms = self.total_sleep_ms.saturating_add(slept_ms);
+        self.longest_sleep_ms = self.longest_sleep_ms.max(slept_ms);
+        Ok(())
+    }
+
+    /// Current sleep accounting.
+    pub fn sleep_stats(&self) -> SleepStats {
+        let count = |src: WakeSource| self.wake_log.iter().filter(|w| **w == src).count() as u64;
+        SleepStats {
+            cycles_completed: self.cycles_completed,
+            cycles_aborted: self.cycles_aborted,
+            total_sleep_ms: self.total_sleep_ms,
+            longest_sleep_ms: self.longest_sleep_ms,
+            modem_wakes: count(WakeSource::Modem),
+            spurious_wakes: count(WakeSource::Spurious),
+            thermal_wakes: count(WakeSource::ThermalTrip),
+        }
+    }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -572,4 +633,40 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/panther_s2idle", smoke_panther_pm_abort_and_race);
+
+    fn smoke_panther_pm_sleep_stats() -> TestResult {
+        let mut s = registry();
+        // No completed cycle: duration report refuses.
+        if s.note_sleep_duration(1000).is_ok() {
+            return TestResult::Fail("duration without cycle");
+        }
+        let count = s.wakeup_count();
+        if s.enter(WifiSleepPolicy::Unload, count, None, WakeSource::Modem)
+            .is_err()
+        {
+            return TestResult::Fail("enter modem wake");
+        }
+        if s.note_sleep_duration(60_000).is_err() || s.note_sleep_duration(1).is_ok() {
+            return TestResult::Fail("duration accounting");
+        }
+        let count = s.wakeup_count();
+        if s.enter(WifiSleepPolicy::Unload, count, None, WakeSource::Spurious)
+            .is_err()
+            || s.note_sleep_duration(5_000).is_err()
+        {
+            return TestResult::Fail("second cycle");
+        }
+        let stats = s.sleep_stats();
+        if stats.cycles_completed != 2
+            || stats.total_sleep_ms != 65_000
+            || stats.longest_sleep_ms != 60_000
+            || stats.modem_wakes != 1
+            || stats.spurious_wakes != 1
+            || stats.thermal_wakes != 0
+        {
+            return TestResult::Fail("stats wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/panther_s2idle", smoke_panther_pm_sleep_stats);
 }

@@ -24,11 +24,16 @@
 //! (timestamp 8-aligned last), sampling-frequency bounds, and
 //! `scan_elements/` attribute naming. Verdict: IIO-first per
 //! the design lean; this module builds `IioDevice`s over it.
-//! Audit gaps that remain remainders: no `in_<chan>_scale` /
-//! `_offset` attributes in the core (so unknown scale stays
-//! raw + disclosed here, never a guessed conversion), and no
-//! global `iio:device<N>` registry/sysfs publication for
-//! non-HID devices (`hid_sensor_pub` covers HID only).
+//! Audit gaps named then — no `in_<chan>_scale`/`_offset`
+//! in the core, no global `iio:device<N>` registry for
+//! non-HID devices — are closed by the #5732 follow-up
+//! slice: scale/offset + [`crate::iio_core::IioRegistry`]
+//! live in the core, this client registers each published
+//! kind there (ids retire on AoC reset, never reused),
+//! calibration loads only through a digest-checked
+//! extraction gate, and [`CompositorSeam`] is the
+//! orientation/brightness hand-off. Unknown scale still
+//! stays raw + disclosed, never a guessed conversion.
 //!
 //! Policy leans from the design, applied: accel (auto-rotate)
 //! and light (brightness) gate the desktop, the rest ride if
@@ -41,7 +46,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::iio_core::{ChanType, Channel, IioDevice};
+use crate::iio_core::{ChanType, Channel, IioDevice, IioRegistry};
 
 /// One AoC-hosted sensor kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +217,8 @@ pub struct AocSensors {
     last_timestamp: Vec<(SensorKind, u64)>,
     /// Last delivery time per subscription id (rate pacing).
     last_delivery: Vec<(u64, u64)>,
+    registry: IioRegistry,
+    published: Vec<(SensorKind, u32)>,
 }
 
 impl AocSensors {
@@ -225,6 +232,8 @@ impl AocSensors {
             devices: Vec::new(),
             last_timestamp: Vec::new(),
             last_delivery: Vec::new(),
+            registry: IioRegistry::new(),
+            published: Vec::new(),
         }
     }
 
@@ -246,6 +255,11 @@ impl AocSensors {
             for (_, dev) in &mut self.devices {
                 let _ = dev.set_buffer_enabled(false);
             }
+            // Retire registry ids: a pre-reset iio:device<N>
+            // path must never name the post-reset device.
+            for (_, id) in self.published.drain(..) {
+                self.registry.unregister(id);
+            }
         }
         self.gate = gate;
     }
@@ -265,6 +279,35 @@ impl AocSensors {
     /// Whether calibration is loaded.
     pub const fn calibrated(&self) -> bool {
         self.calibrated
+    }
+
+    /// Load factory calibration/registry from the per-device
+    /// extraction. Absent, empty, or digest-mismatched
+    /// extraction is not fatal: sensors stay flagged
+    /// uncalibrated (auto-rotate still allowed, compass
+    /// heading refused), per the design lean. Returns
+    /// whether calibration is now in force. The blob itself
+    /// never enters this model or the tree.
+    pub fn load_registry(&mut self, blob: Option<&SensorRegistryBlob>) -> bool {
+        self.calibrated = matches!(
+            blob,
+            Some(b) if b.size > 0 && b.expected_digest == b.actual_digest
+        );
+        self.calibrated
+    }
+
+    /// The non-HID IIO registry this client publishes into.
+    pub fn registry(&self) -> &IioRegistry {
+        &self.registry
+    }
+
+    /// `iio:device<N>` id a kind is published under, once
+    /// it has published in the current AoC generation.
+    pub fn published_id(&self, kind: SensorKind) -> Option<u32> {
+        self.published
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, id)| *id)
     }
 
     /// Live subscriptions.
@@ -361,6 +404,11 @@ impl AocSensors {
         {
             Some((_, last)) => *last = sample.timestamp_ms,
             None => self.last_timestamp.push((sample.kind, sample.timestamp_ms)),
+        }
+        if self.published_id(sample.kind).is_none() {
+            if let Ok(id) = self.registry.register(sample.kind.iio_name()) {
+                self.published.push((sample.kind, id));
+            }
         }
         let dev = self.device_mut(sample.kind);
         if !dev.buffer_enabled() {
@@ -463,6 +511,118 @@ impl AocSensors {
             .iter()
             .find(|(k, _)| *k == kind)
             .map(|(_, last)| now_ms.saturating_sub(*last))
+    }
+}
+
+/// Per-device sensor registry/calibration extraction
+/// descriptor. The blob is extracted from the user's own
+/// vendor image into the rootfs, never committed; wiring
+/// supplies size and digests only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SensorRegistryBlob {
+    /// Blob size in bytes.
+    pub size: u64,
+    /// Digest recorded at extraction time.
+    pub expected_digest: [u8; 32],
+    /// Digest of the blob actually presented.
+    pub actual_digest: [u8; 32],
+}
+
+/// The compositor hand-off seam: debounced orientation
+/// events (sequence-numbered, so a compositor can tell a
+/// fresh rotation from a replay) and a brightness request
+/// derived only from sourced light scale. Wiring owns the
+/// actual compositor protocol; this layer decides what may
+/// be handed over at all.
+#[derive(Debug)]
+pub struct CompositorSeam {
+    rotate: AutoRotate,
+    seq: u64,
+    last_event: Option<(u64, Orientation)>,
+    brightness_permille: Option<u16>,
+}
+
+impl CompositorSeam {
+    /// A seam with the given auto-rotate debounce (samples).
+    pub fn new(debounce_samples: u32) -> Self {
+        Self {
+            rotate: AutoRotate::new(debounce_samples),
+            seq: 0,
+            last_event: None,
+            brightness_permille: None,
+        }
+    }
+
+    /// Current effective orientation (manual/lock aware).
+    pub fn orientation(&self) -> Orientation {
+        self.rotate.orientation()
+    }
+
+    /// Rotation lock passthrough: sensor input ignored
+    /// while locked.
+    pub fn set_locked(&mut self, locked: bool) {
+        self.rotate.set_locked(locked);
+    }
+
+    /// Manual override passthrough; wins over sensor+lock.
+    pub fn set_manual(&mut self, manual: Option<Orientation>) {
+        self.rotate.set_manual(manual);
+    }
+
+    /// Feed one accel sample. Returns the sequence-numbered
+    /// orientation event only on an actual rotation;
+    /// non-accel or malformed samples are refused whole.
+    /// Direction-only: uncalibrated accel still rotates.
+    pub fn on_accel_sample(
+        &mut self,
+        sample: &SensorSample,
+    ) -> Result<Option<(u64, Orientation)>, SensorError> {
+        if sample.kind != SensorKind::Accel || sample.raw.len() != 3 {
+            return Err(SensorError::MalformedPayload);
+        }
+        match self
+            .rotate
+            .on_accel(sample.raw[0], sample.raw[1], sample.raw[2])
+        {
+            Some(orientation) => {
+                self.seq += 1;
+                self.last_event = Some((self.seq, orientation));
+                Ok(self.last_event)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Last orientation event handed to the compositor.
+    pub const fn last_event(&self) -> Option<(u64, Orientation)> {
+        self.last_event
+    }
+
+    /// Derive a brightness request (permille) from a light
+    /// sample. Requires the sample's sourced scale and a
+    /// wiring-supplied full-scale reference in the same
+    /// micro-units; unknown scale refuses rather than
+    /// guessing lux. The request clamps to 0..=1000.
+    pub fn on_light_sample(
+        &mut self,
+        sample: &SensorSample,
+        full_scale_micro: Option<i64>,
+    ) -> Result<u16, SensorError> {
+        if sample.kind != SensorKind::Light || sample.raw.len() != 1 {
+            return Err(SensorError::MalformedPayload);
+        }
+        let value_micro = sample.convert_micro(0)?;
+        let full = full_scale_micro
+            .filter(|f| *f > 0)
+            .ok_or(SensorError::ScaleUnknown)?;
+        let permille = (value_micro.saturating_mul(1_000) / full).clamp(0, 1_000) as u16;
+        self.brightness_permille = Some(permille);
+        Ok(permille)
+    }
+
+    /// Last brightness request, permille, if any.
+    pub const fn brightness_permille(&self) -> Option<u16> {
+        self.brightness_permille
     }
 }
 
@@ -785,4 +945,88 @@ mod tests {
         "drivers/input/aoc_sensors",
         smoke_sensors_monotonic_and_pacing
     );
+
+    fn smoke_sensors_registry_and_extraction() -> TestResult {
+        let mut s = running();
+        let blob = SensorRegistryBlob {
+            size: 128,
+            expected_digest: [5; 32],
+            actual_digest: [5; 32],
+        };
+        if s.load_registry(Some(&blob)) != true || !s.calibrated() {
+            return TestResult::Fail("verified registry not loaded");
+        }
+        let bad = SensorRegistryBlob {
+            actual_digest: [6; 32],
+            ..blob
+        };
+        if s.load_registry(Some(&bad)) || s.calibrated() || s.load_registry(None) {
+            return TestResult::Fail("bad/absent registry calibrated sensors");
+        }
+        let sample = match s.decode(SensorKind::Accel, &[1, 0, 0], 1, true) {
+            Ok(v) => v,
+            Err(_) => return TestResult::Fail("decode"),
+        };
+        if s.publish(&sample).is_err() || s.published_id(SensorKind::Accel) != Some(0) {
+            return TestResult::Fail("kind not registered on publish");
+        }
+        // Reset retires the id; republishing gets a fresh one.
+        s.set_gate(AocGate::Running { generation: 2 });
+        if s.published_id(SensorKind::Accel).is_some() {
+            return TestResult::Fail("stale registry id survived reset");
+        }
+        let sample = match s.decode(SensorKind::Accel, &[1, 0, 0], 2, true) {
+            Ok(v) => v,
+            Err(_) => return TestResult::Fail("decode gen2"),
+        };
+        if s.publish(&sample).is_err() || s.published_id(SensorKind::Accel) != Some(1) {
+            return TestResult::Fail("registry id reused after reset");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/aoc_sensors",
+        smoke_sensors_registry_and_extraction
+    );
+
+    fn smoke_compositor_seam() -> TestResult {
+        let mut seam = CompositorSeam::new(2);
+        let accel = SensorSample {
+            kind: SensorKind::Accel,
+            raw: alloc::vec![100, 0, 0],
+            timestamp_ms: 0,
+            generation: 1,
+            calibrated: false,
+            scale_micro: None,
+        };
+        if seam.on_accel_sample(&accel) != Ok(None) {
+            return TestResult::Fail("rotated before debounce");
+        }
+        if seam.on_accel_sample(&accel) != Ok(Some((1, Orientation::LandscapeCw))) {
+            return TestResult::Fail("sequenced rotation event missing");
+        }
+        // Light without sourced scale: no guessed brightness.
+        let mut light = SensorSample {
+            kind: SensorKind::Light,
+            raw: alloc::vec![500],
+            timestamp_ms: 0,
+            generation: 1,
+            calibrated: false,
+            scale_micro: None,
+        };
+        if seam.on_light_sample(&light, Some(1_000_000)) != Err(SensorError::ScaleUnknown) {
+            return TestResult::Fail("brightness guessed from unknown scale");
+        }
+        light.scale_micro = Some(1_000);
+        if seam.on_light_sample(&light, Some(1_000_000)) != Ok(500)
+            || seam.brightness_permille() != Some(500)
+        {
+            return TestResult::Fail("brightness permille wrong");
+        }
+        if seam.on_light_sample(&accel, Some(1)) != Err(SensorError::MalformedPayload) {
+            return TestResult::Fail("accel accepted as light");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/aoc_sensors", smoke_compositor_seam);
 }

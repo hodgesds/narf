@@ -37,6 +37,15 @@
 //! its evdev rendering, plus IRQ/reset/power sequencing seams.
 //! The wiring slice supplies a real SPI device, GPIO lines and
 //! an IRQ; nothing here touches hardware.
+//!
+//! Lifecycle (round after #5718): the model starts
+//! `Unpowered`; IRQs are refused (`IrqOutcome::NotActive`)
+//! until [`Ft3658::power_on`] verifies the chip ID against a
+//! silicon-supplied expectation, and again after suspend or a
+//! recovery fault until power-on/resume re-verifies. Three
+//! consecutive malformed reports escalate to recovery with
+//! slots released, instead of counting forever while a wedged
+//! controller keeps interrupting.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -76,6 +85,13 @@ pub const REPORT_HEADER_BYTES: usize = 4;
 pub const MAX_POINTS: usize = 10;
 /// Largest report payload this model will clock in.
 pub const MAX_REPORT_BYTES: usize = REPORT_HEADER_BYTES + MAX_POINTS * POINT_BYTES;
+/// Consecutive malformed reports that escalate to reset
+/// recovery. One bad frame is noise; a stream of them is a
+/// wedged controller or wrong framing, and slots must not
+/// stick while it keeps interrupting.
+pub const MAX_CONSECUTIVE_BAD_REPORTS: u32 = 3;
+/// Coordinate ceiling of the 12-bit point fields.
+pub const COORD_MAX: u32 = 0x0fff;
 
 /// One DT GPIO specifier (`<phandle pin flags>`), unresolved:
 /// the phandle is matched against the merged tree's banks by
@@ -94,7 +110,7 @@ pub struct GpioSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ft3658Dt {
     /// SPI chip-select (`reg`).
-    pub chip_select: u32,
+    pub chip_select: Option<u32>,
     /// `spi-max-frequency`, when described.
     pub spi_max_frequency: Option<u32>,
     /// `focaltech,irq-gpio` (or `interrupts` GPIO form).
@@ -152,9 +168,19 @@ pub enum ProbeError {
     /// is unknown for this part and no blob may be committed or
     /// loaded by this driver; refuse instead of half-applying.
     FirmwareBlobRefused,
+    /// `reg` (SPI chip-select) not described; CS0 is not
+    /// assumed.
+    MissingChipSelect,
+    /// Pinctrl states described but the active/suspend pair
+    /// this driver sequences is not among them (or a name is
+    /// duplicated/empty).
+    BadPinctrlNames,
     /// Expected chip ID not supplied from silicon evidence.
     /// The FT3658 ID value is not guessed.
     ChipIdUnknown,
+    /// Chip-ID read failed on the bus. Distinct from a
+    /// mismatch: no ID was read, so none is reported.
+    ChipIdReadFailed(IrqFault),
     /// Silicon answered with a different chip ID.
     ChipIdMismatch {
         /// ID the caller expected.
@@ -211,11 +237,31 @@ pub fn admit(dt: &Ft3658Dt) -> Result<Ft3658Config, ProbeError> {
         other => return Err(ProbeError::BadMaxTouchNumber { value: other }),
     };
     let display_coords = match dt.display_coords {
-        Some(c) if c[0] < c[2] && c[1] < c[3] => c,
+        // 12-bit point fields cannot report past COORD_MAX;
+        // a wider description would admit unreachable bounds.
+        Some(c) if c[0] < c[2] && c[1] < c[3] && c[2] <= COORD_MAX && c[3] <= COORD_MAX => c,
         _ => return Err(ProbeError::BadDisplayCoords),
     };
+    if irq_gpio.phandle == 0 {
+        return Err(ProbeError::MissingIrqGpio);
+    }
+    if reset_gpio.phandle == 0 {
+        return Err(ProbeError::MissingResetGpio);
+    }
+    if !dt.pinctrl_names.is_empty() {
+        let mut seen: Vec<&str> = Vec::new();
+        for name in &dt.pinctrl_names {
+            if name.is_empty() || seen.contains(&name.as_str()) {
+                return Err(ProbeError::BadPinctrlNames);
+            }
+            seen.push(name.as_str());
+        }
+        if !seen.contains(&"ts_active") || !seen.contains(&"ts_suspend") {
+            return Err(ProbeError::BadPinctrlNames);
+        }
+    }
     Ok(Ft3658Config {
-        chip_select: dt.chip_select,
+        chip_select: dt.chip_select.ok_or(ProbeError::MissingChipSelect)?,
         spi_max_frequency,
         irq_gpio,
         reset_gpio,
@@ -231,12 +277,13 @@ pub fn admit(dt: &Ft3658Dt) -> Result<Ft3658Config, ProbeError> {
 /// returned as-is; resolution is the merged tree's business.
 pub fn parse_dt(blob: &[u8]) -> Option<Ft3658Dt> {
     let mut found: Option<Ft3658Dt> = None;
+    let mut disabled: Option<Ft3658Dt> = None;
     narf_firmware_fdt::walk_nodes(blob, |_path, props| {
         if found.is_some() {
             return;
         }
         let mut dt = Ft3658Dt {
-            chip_select: 0,
+            chip_select: None,
             spi_max_frequency: None,
             irq_gpio: None,
             reset_gpio: None,
@@ -258,7 +305,7 @@ pub fn parse_dt(blob: &[u8]) -> Option<Ft3658Dt> {
                 "compatible" => {
                     is_touch = value.split(|&b| b == 0).any(|s| s == COMPATIBLE.as_bytes());
                 }
-                "reg" => dt.chip_select = cells.first().copied().unwrap_or(0),
+                "reg" => dt.chip_select = cells.first().copied(),
                 "spi-max-frequency" => dt.spi_max_frequency = cells.first().copied(),
                 "focaltech,irq-gpio" | "interrupts-gpio" => {
                     dt.irq_gpio = gpio_spec(&cells).or(dt.irq_gpio);
@@ -270,12 +317,13 @@ pub fn parse_dt(blob: &[u8]) -> Option<Ft3658Dt> {
                     dt.max_touch_number = cells.first().copied();
                 }
                 "focaltech,display-coords" => {
-                    if cells.len() >= 4 {
+                    if cells.len() == 4 {
                         dt.display_coords = Some([cells[0], cells[1], cells[2], cells[3]]);
                     }
                 }
-                "vdd-supply" => dt.vdd_supply = true,
-                "avdd-supply" => dt.avdd_supply = true,
+                // A supply phandle of 0 describes nothing.
+                "vdd-supply" => dt.vdd_supply = cells.first().is_some_and(|&c| c != 0),
+                "avdd-supply" => dt.avdd_supply = cells.first().is_some_and(|&c| c != 0),
                 "pinctrl-names" => {
                     dt.pinctrl_names = value
                         .split(|&b| b == 0)
@@ -288,20 +336,29 @@ pub fn parse_dt(blob: &[u8]) -> Option<Ft3658Dt> {
                     dt.firmware_name_present = true;
                 }
                 "status" => {
-                    dt.enabled = !value.split(|&b| b == 0).any(|s| s == b"disabled");
+                    // Only okay/ok enable; disabled, reserved,
+                    // fail* and anything unrecognised do not.
+                    dt.enabled = value.split(|&b| b == 0).any(|s| s == b"okay" || s == b"ok");
                 }
                 _ => {}
             }
         }
         if is_touch {
-            found = Some(dt);
+            // First enabled node wins; a disabled node is
+            // kept only as the fallback so admission can
+            // report Disabled instead of NoNode.
+            if dt.enabled {
+                found = Some(dt);
+            } else if disabled.is_none() {
+                disabled = Some(dt);
+            }
         }
     });
-    found
+    found.or(disabled)
 }
 
 fn gpio_spec(cells: &[u32]) -> Option<GpioSpec> {
-    if cells.len() < 2 {
+    if cells.len() < 2 || cells[0] == 0 {
         return None;
     }
     Some(GpioSpec {
@@ -599,6 +656,14 @@ impl SlotState {
 
     fn apply_point(&mut self, point: &TouchPoint, out: &mut Vec<EvdevEvent>, now_ns: u64) {
         let slot = usize::from(point.id);
+        // A hand-built report (pub types) must not panic the
+        // input path or emit coordinates evdev cannot hold.
+        if slot >= self.max_points || slot >= MAX_POINTS {
+            return;
+        }
+        if point.event != TouchEvent::Up && (point.x > COORD_MAX || point.y > COORD_MAX) {
+            return;
+        }
         match point.event {
             TouchEvent::Up => {
                 if self.tracking[slot].take().is_some() {
@@ -609,6 +674,11 @@ impl SlotState {
             TouchEvent::Down | TouchEvent::Contact => {
                 push_abs(out, now_ns, abs::ABS_MT_SLOT, slot as i32);
                 if self.tracking[slot].is_none() {
+                    // Never hand out a tracking ID a down slot
+                    // still holds, including across the wrap.
+                    while self.tracking.contains(&Some(self.next_tracking)) {
+                        self.next_tracking = self.next_tracking.wrapping_add(1).max(0);
+                    }
                     let tracking = self.next_tracking;
                     self.next_tracking = self.next_tracking.wrapping_add(1).max(0);
                     self.tracking[slot] = Some(tracking);
@@ -634,6 +704,26 @@ impl SlotState {
             });
         }
     }
+}
+
+/// Evdev absolute-axis ranges this device advertises
+/// (`EVIOCGABS` shape: code, min, max), so libinput sees the
+/// admitted display bounds and slot count, not guesses.
+/// Fuzz/flat/resolution are not evidenced and are not claimed.
+pub fn abs_ranges(config: &Ft3658Config) -> [(u16, i32, i32); 6] {
+    let [min_x, min_y, max_x, max_y] = config.display_coords;
+    [
+        (abs::ABS_X, min_x as i32, max_x as i32),
+        (abs::ABS_Y, min_y as i32, max_y as i32),
+        (abs::ABS_MT_POSITION_X, min_x as i32, max_x as i32),
+        (abs::ABS_MT_POSITION_Y, min_y as i32, max_y as i32),
+        (
+            abs::ABS_MT_SLOT,
+            0,
+            config.max_points.saturating_sub(1) as i32,
+        ),
+        (abs::ABS_MT_TRACKING_ID, 0, i32::MAX),
+    ]
 }
 
 fn push_abs(out: &mut Vec<EvdevEvent>, now_ns: u64, code: u16, value: i32) {
@@ -722,6 +812,9 @@ pub const POWER_OFF_STEPS: &[PowerStep] = &[
 /// What one IRQ produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrqOutcome {
+    /// IRQ while not Active (unpowered, suspended, or
+    /// awaiting recovery): nothing was read or dispatched.
+    NotActive(Ft3658State),
     /// Events to dispatch to evdev (ends in SYN_REPORT).
     Events(Vec<EvdevEvent>),
     /// Report rejected whole as malformed; slots unchanged,
@@ -742,6 +835,9 @@ pub enum IrqOutcome {
 /// Failure class behind [`IrqOutcome::RecoveryRequired`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IrqFault {
+    /// Consecutive malformed reports hit the recovery
+    /// threshold ([`MAX_CONSECUTIVE_BAD_REPORTS`]).
+    MalformedReports,
     /// SPI seam reported a transport fault.
     Transport(SpiFault),
     /// Busy status persisted across all retries.
@@ -753,11 +849,26 @@ pub enum IrqFault {
 /// The driver model: admitted config + slot state + counters.
 /// Hardware access goes through the seams, so fixtures drive
 /// the exact IRQ path silicon will.
+/// Driver lifecycle. IRQs are served only in `Active`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ft3658State {
+    /// Never powered on (or power-on verification failed).
+    Unpowered,
+    /// Chip ID verified; serving IRQs.
+    Active,
+    /// Suspended; slots released.
+    Suspended,
+    /// Framing/malformed failure; reset + re-verify required.
+    RecoveryRequired,
+}
+
 #[derive(Debug)]
 pub struct Ft3658 {
     config: Ft3658Config,
     slots: SlotState,
+    state: Ft3658State,
     bad_reports: u32,
+    consecutive_bad: u32,
     recoveries: u32,
 }
 
@@ -768,7 +879,9 @@ impl Ft3658 {
         Self {
             config,
             slots,
+            state: Ft3658State::Unpowered,
             bad_reports: 0,
+            consecutive_bad: 0,
             recoveries: 0,
         }
     }
@@ -776,6 +889,34 @@ impl Ft3658 {
     /// The admitted configuration.
     pub fn config(&self) -> &Ft3658Config {
         &self.config
+    }
+
+    pub fn state(&self) -> Ft3658State {
+        self.state
+    }
+
+    /// Power on / resume / recover: the wiring slice runs
+    /// [`POWER_ON_STEPS`] (supplies, reset, settle) and this
+    /// verifies the chip ID before IRQs are served. A failed
+    /// verification leaves the device not-Active.
+    pub fn power_on<S: Ft3658Spi>(
+        &mut self,
+        spi: &mut S,
+        expected_chip_id: Option<[u8; 2]>,
+    ) -> Result<[u8; 2], ProbeError> {
+        match self.verify_chip_id(spi, expected_chip_id) {
+            Ok(id) => {
+                self.state = Ft3658State::Active;
+                self.consecutive_bad = 0;
+                Ok(id)
+            }
+            Err(e) => {
+                if self.state == Ft3658State::Active {
+                    self.state = Ft3658State::RecoveryRequired;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Malformed reports rejected so far.
@@ -818,18 +959,12 @@ impl Ft3658 {
         expected: Option<[u8; 2]>,
     ) -> Result<[u8; 2], ProbeError> {
         let expected = expected.ok_or(ProbeError::ChipIdUnknown)?;
-        let hi =
-            self.read_registers(spi, REG_CHIP_ID, 1)
-                .map_err(|_| ProbeError::ChipIdMismatch {
-                    expected,
-                    actual: [0, 0],
-                })?;
-        let lo =
-            self.read_registers(spi, REG_CHIP_ID2, 1)
-                .map_err(|_| ProbeError::ChipIdMismatch {
-                    expected,
-                    actual: [hi[0], 0],
-                })?;
+        let hi = self
+            .read_registers(spi, REG_CHIP_ID, 1)
+            .map_err(ProbeError::ChipIdReadFailed)?;
+        let lo = self
+            .read_registers(spi, REG_CHIP_ID2, 1)
+            .map_err(ProbeError::ChipIdReadFailed)?;
         let actual = [hi[0], lo[0]];
         if actual != expected {
             return Err(ProbeError::ChipIdMismatch { expected, actual });
@@ -842,11 +977,15 @@ impl Ft3658 {
     /// nothing; framing failure releases slots and demands
     /// reset recovery from the wiring slice.
     pub fn handle_irq<S: Ft3658Spi>(&mut self, spi: &mut S, now_ns: u64) -> IrqOutcome {
+        if self.state != Ft3658State::Active {
+            return IrqOutcome::NotActive(self.state);
+        }
         let len = REPORT_HEADER_BYTES + self.config.max_points * POINT_BYTES;
         let payload = match self.read_registers(spi, REG_TOUCH_DATA, len) {
             Ok(payload) => payload,
             Err(fault) => {
                 self.recoveries = self.recoveries.saturating_add(1);
+                self.state = Ft3658State::RecoveryRequired;
                 return IrqOutcome::RecoveryRequired {
                     release: self.slots.release_all_events(now_ns),
                     fault,
@@ -854,10 +993,24 @@ impl Ft3658 {
             }
         };
         match decode_report(&self.config, &payload) {
-            Ok(report) => IrqOutcome::Events(self.slots.apply(&report, now_ns)),
+            Ok(report) => {
+                self.consecutive_bad = 0;
+                IrqOutcome::Events(self.slots.apply(&report, now_ns))
+            }
             Err(error) => {
                 self.bad_reports = self.bad_reports.saturating_add(1);
-                IrqOutcome::Malformed(error)
+                self.consecutive_bad = self.consecutive_bad.saturating_add(1);
+                if self.consecutive_bad >= MAX_CONSECUTIVE_BAD_REPORTS {
+                    self.consecutive_bad = 0;
+                    self.recoveries = self.recoveries.saturating_add(1);
+                    self.state = Ft3658State::RecoveryRequired;
+                    IrqOutcome::RecoveryRequired {
+                        release: self.slots.release_all_events(now_ns),
+                        fault: IrqFault::MalformedReports,
+                    }
+                } else {
+                    IrqOutcome::Malformed(error)
+                }
             }
         }
     }
@@ -865,6 +1018,10 @@ impl Ft3658 {
     /// Suspend: release every slot so no contact sticks across
     /// the power transition. Pair with [`POWER_OFF_STEPS`].
     pub fn suspend(&mut self, now_ns: u64) -> Vec<EvdevEvent> {
+        if self.state == Ft3658State::Active {
+            self.state = Ft3658State::Suspended;
+        }
+        self.consecutive_bad = 0;
         self.slots.release_all_events(now_ns)
     }
 }
@@ -879,7 +1036,7 @@ mod tests {
         // phandles are synthetic stand-ins for merged-tree
         // fixups, pin numbers are the overlay's.
         Ft3658Dt {
-            chip_select: 0,
+            chip_select: Some(0),
             spi_max_frequency: Some(10_000_000),
             irq_gpio: Some(GpioSpec {
                 phandle: 0xaa,
@@ -903,6 +1060,19 @@ mod tests {
 
     fn config() -> Ft3658Config {
         admit(&panther_dt()).unwrap()
+    }
+
+    /// Synthetic chip-ID expectation for fixtures only; the
+    /// real FT3658 ID is silicon-owed and not claimed here.
+    const FIXTURE_CHIP_ID: [u8; 2] = [0x56, 0x58];
+
+    fn active_dev(payloads: Vec<Vec<u8>>) -> (Ft3658, FakeSpi) {
+        let mut all = vec![vec![FIXTURE_CHIP_ID[0]], vec![FIXTURE_CHIP_ID[1]]];
+        all.extend(payloads);
+        let mut dev = Ft3658::new(config());
+        let mut spi = FakeSpi::new(all);
+        dev.power_on(&mut spi, Some(FIXTURE_CHIP_ID)).unwrap();
+        (dev, spi)
     }
 
     /// Synthetic SPI device answering framed reads from a
@@ -1029,6 +1199,70 @@ mod tests {
         let mut dt = panther_dt();
         dt.display_coords = Some([0, 0, 0, 2399]);
         assert_eq!(admit(&dt), Err(ProbeError::BadDisplayCoords));
+
+        let mut dt = panther_dt();
+        dt.chip_select = None;
+        assert_eq!(admit(&dt), Err(ProbeError::MissingChipSelect));
+
+        let mut dt = panther_dt();
+        dt.display_coords = Some([0, 0, 4096, 2399]);
+        assert_eq!(admit(&dt), Err(ProbeError::BadDisplayCoords));
+
+        let mut dt = panther_dt();
+        dt.pinctrl_names = vec![String::from("ts_active")];
+        assert_eq!(admit(&dt), Err(ProbeError::BadPinctrlNames));
+
+        let mut dt = panther_dt();
+        dt.irq_gpio = Some(GpioSpec {
+            phandle: 0,
+            pin: 0,
+            flags: 0,
+        });
+        assert_eq!(admit(&dt), Err(ProbeError::MissingIrqGpio));
+    }
+
+    #[test]
+    fn lifecycle_gates_irq_and_malformed_escalates() {
+        // Unpowered: IRQ refused, no bus traffic.
+        let mut dev = Ft3658::new(config());
+        let mut spi = FakeSpi::new(vec![report_payload(&[(0, 0, 1, 1)])]);
+        assert_eq!(
+            dev.handle_irq(&mut spi, 1),
+            IrqOutcome::NotActive(Ft3658State::Unpowered)
+        );
+        assert_eq!(spi.transfers, 0);
+        // Power-on without expectation refuses, stays unpowered.
+        assert_eq!(dev.power_on(&mut spi, None), Err(ProbeError::ChipIdUnknown));
+        assert_eq!(dev.state(), Ft3658State::Unpowered);
+
+        // Three consecutive malformed reports escalate.
+        let bad = || report_payload(&[(3, 0, 1, 1)]);
+        let (mut dev, mut spi) =
+            active_dev(vec![report_payload(&[(0, 0, 10, 10)]), bad(), bad(), bad()]);
+        assert!(matches!(dev.handle_irq(&mut spi, 1), IrqOutcome::Events(_)));
+        assert!(matches!(
+            dev.handle_irq(&mut spi, 2),
+            IrqOutcome::Malformed(_)
+        ));
+        assert!(matches!(
+            dev.handle_irq(&mut spi, 3),
+            IrqOutcome::Malformed(_)
+        ));
+        let IrqOutcome::RecoveryRequired { release, fault } = dev.handle_irq(&mut spi, 4) else {
+            panic!("expected recovery escalation");
+        };
+        assert_eq!(fault, IrqFault::MalformedReports);
+        assert!(release
+            .iter()
+            .any(|e| e.code == key::BTN_TOUCH && e.value == 0));
+        assert_eq!(dev.state(), Ft3658State::RecoveryRequired);
+        assert_eq!(dev.bad_reports(), 3);
+
+        // Abs ranges advertise admitted bounds.
+        let ranges = abs_ranges(&config());
+        assert!(ranges.contains(&(abs::ABS_MT_POSITION_X, 0, 1079)));
+        assert!(ranges.contains(&(abs::ABS_MT_POSITION_Y, 0, 2399)));
+        assert!(ranges.contains(&(abs::ABS_MT_SLOT, 0, 9)));
     }
 
     #[test]
@@ -1070,8 +1304,7 @@ mod tests {
 
     #[test]
     fn down_move_up_renders_mt_protocol_b() {
-        let mut dev = Ft3658::new(config());
-        let mut spi = FakeSpi::new(vec![
+        let (mut dev, mut spi) = active_dev(vec![
             report_payload(&[(0, 3, 100, 200)]),
             report_payload(&[(2, 3, 110, 210), (0, 4, 500, 600)]),
             report_payload(&[(1, 3, 110, 210)]),
@@ -1167,8 +1400,7 @@ mod tests {
         assert_eq!(decode_report(&cfg, &[0x02]), Err(ReportError::Truncated));
 
         // Through the IRQ path: nothing dispatched, counted.
-        let mut dev = Ft3658::new(config());
-        let mut spi = FakeSpi::new(vec![report_payload(&[(3, 0, 1, 1)])]);
+        let (mut dev, mut spi) = active_dev(vec![report_payload(&[(3, 0, 1, 1)])]);
         assert!(matches!(
             dev.handle_irq(&mut spi, 1),
             IrqOutcome::Malformed(ReportError::ReservedEvent { id: 0 })
@@ -1178,12 +1410,11 @@ mod tests {
 
     #[test]
     fn firmware_init_and_suspend_release_all_slots() {
-        let mut dev = Ft3658::new(config());
         let mut init = vec![0u8; MAX_REPORT_BYTES];
         init[1] = FW_INIT_MARKER;
         init[2] = FW_INIT_MARKER;
         init[3] = FW_INIT_MARKER;
-        let mut spi = FakeSpi::new(vec![
+        let (mut dev, mut spi) = active_dev(vec![
             report_payload(&[(0, 0, 10, 10), (0, 1, 20, 20)]),
             init,
             report_payload(&[(0, 0, 10, 10)]),
@@ -1209,15 +1440,20 @@ mod tests {
             .iter()
             .any(|e| e.code == key::BTN_TOUCH && e.value == 0));
         assert_eq!(events.last().unwrap().code, syn::SYN_REPORT);
+        // IRQ while suspended is refused, nothing read.
+        assert_eq!(
+            dev.handle_irq(&mut spi, 5),
+            IrqOutcome::NotActive(Ft3658State::Suspended)
+        );
     }
 
     #[test]
     fn busy_retries_then_succeeds_crc_failure_recovers() {
-        let mut dev = Ft3658::new(config());
-        let mut spi = FakeSpi::new(vec![report_payload(&[(0, 0, 5, 5)])]);
+        let (mut dev, mut spi) = active_dev(vec![report_payload(&[(0, 0, 5, 5)])]);
         spi.busy_first = 2;
         assert!(matches!(dev.handle_irq(&mut spi, 1), IrqOutcome::Events(_)));
-        assert_eq!(spi.transfers, 3);
+        // 2 chip-ID reads at power-on + 3 report attempts.
+        assert_eq!(spi.transfers, 5);
 
         let mut spi = FakeSpi::new(vec![]);
         spi.corrupt_crc = true;
@@ -1232,10 +1468,17 @@ mod tests {
         assert_eq!(spi.transfers, SPI_RETRIES);
         assert_eq!(dev.recoveries(), 1);
 
+        // Recovery state refuses IRQs until re-verified.
+        assert_eq!(
+            dev.handle_irq(&mut spi, 3),
+            IrqOutcome::NotActive(Ft3658State::RecoveryRequired)
+        );
+        let mut spi = FakeSpi::new(vec![vec![FIXTURE_CHIP_ID[0]], vec![FIXTURE_CHIP_ID[1]]]);
+        dev.power_on(&mut spi, Some(FIXTURE_CHIP_ID)).unwrap();
         let mut spi = FakeSpi::new(vec![]);
         spi.fault = Some(SpiFault::Timeout);
         assert!(matches!(
-            dev.handle_irq(&mut spi, 3),
+            dev.handle_irq(&mut spi, 4),
             IrqOutcome::RecoveryRequired {
                 fault: IrqFault::Transport(SpiFault::Timeout),
                 ..

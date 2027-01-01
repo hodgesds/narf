@@ -447,6 +447,128 @@ pub fn parse_nmea(sentence: &[u8], now_secs: u64) -> Result<GnssFix, Bcm4775Erro
     }
 }
 
+/// Dilution-of-precision / fix-mode summary from a GSA
+/// sentence. DOP values are scaled by 100 like the rest of
+/// the model; absent fields stay `None`, never zero-filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GnssDop {
+    /// Fix mode: 1 = no fix, 2 = 2D, 3 = 3D (NMEA GSA).
+    pub fix_mode: u8,
+    /// Position DOP x100.
+    pub pdop_x100: Option<u32>,
+    /// Horizontal DOP x100.
+    pub hdop_x100: Option<u32>,
+    /// Vertical DOP x100.
+    pub vdop_x100: Option<u32>,
+}
+
+/// Ground velocity from a VTG sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GnssVelocity {
+    /// Course over ground, degrees x100, 0..36000.
+    pub course_deg_x100: Option<u32>,
+    /// Speed over ground, knots x100.
+    pub speed_knots_x100: Option<u32>,
+    /// Speed over ground, km/h x100.
+    pub speed_kmh_x100: Option<u32>,
+}
+
+fn nmea_fields(sentence: &[u8]) -> Result<Vec<&[u8]>, Bcm4775Error> {
+    let s = sentence
+        .strip_suffix(b"\r\n")
+        .or_else(|| sentence.strip_suffix(b"\n"))
+        .unwrap_or(sentence);
+    if s.len() < 10 || s[0] != b'$' {
+        return Err(Bcm4775Error::BadNmea);
+    }
+    let star = s
+        .iter()
+        .rposition(|b| *b == b'*')
+        .ok_or(Bcm4775Error::BadNmea)?;
+    let given = core::str::from_utf8(&s[star + 1..])
+        .ok()
+        .and_then(|h| u8::from_str_radix(h, 16).ok())
+        .ok_or(Bcm4775Error::BadChecksum)?;
+    if given != s[1..star].iter().fold(0u8, |acc, b| acc ^ b) {
+        return Err(Bcm4775Error::BadChecksum);
+    }
+    let fields: Vec<&[u8]> = s[1..star].split(|b| *b == b',').collect();
+    let kind = fields.first().copied().unwrap_or(b"");
+    if kind.len() != 5 || !matches!(&kind[..2], b"GP" | b"GN" | b"GL" | b"GA" | b"GB") {
+        return Err(Bcm4775Error::BadNmea);
+    }
+    Ok(fields)
+}
+
+fn opt_decimal_x100(s: &[u8]) -> Result<Option<u32>, Bcm4775Error> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    parse_decimal_x100(s)
+        .and_then(|v| u32::try_from(v).ok())
+        .map(Some)
+        .ok_or(Bcm4775Error::BadNmea)
+}
+
+/// Parse one checksummed GSA sentence
+/// (`$--GSA,mode,fix,prn...,pdop,hdop,vdop`). A no-fix GSA
+/// (fix mode 1) is valid data and parses; it is the
+/// acceptance policy below that refuses to serve it as a fix.
+pub fn parse_gsa(sentence: &[u8]) -> Result<GnssDop, Bcm4775Error> {
+    let fields = nmea_fields(sentence)?;
+    if &fields[0][2..] != b"GSA" || fields.len() < 18 {
+        return Err(Bcm4775Error::BadNmea);
+    }
+    let fix_mode = parse_u32(fields[2])
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|m| (1..=3).contains(m))
+        .ok_or(Bcm4775Error::BadNmea)?;
+    Ok(GnssDop {
+        fix_mode,
+        pdop_x100: opt_decimal_x100(fields[15])?,
+        hdop_x100: opt_decimal_x100(fields[16])?,
+        vdop_x100: opt_decimal_x100(fields[17])?,
+    })
+}
+
+/// Parse one checksummed VTG sentence
+/// (`$--VTG,course,T,,M,speed_knots,N,speed_kmh,K[,mode]`).
+/// Course beyond 360 degrees is malformed, not wrapped.
+pub fn parse_vtg(sentence: &[u8]) -> Result<GnssVelocity, Bcm4775Error> {
+    let fields = nmea_fields(sentence)?;
+    if &fields[0][2..] != b"VTG" || fields.len() < 9 {
+        return Err(Bcm4775Error::BadNmea);
+    }
+    let course = opt_decimal_x100(fields[1])?;
+    if course.is_some_and(|c| c >= 36_000) {
+        return Err(Bcm4775Error::BadNmea);
+    }
+    Ok(GnssVelocity {
+        course_deg_x100: course,
+        speed_knots_x100: opt_decimal_x100(fields[5])?,
+        speed_kmh_x100: opt_decimal_x100(fields[7])?,
+    })
+}
+
+impl<T: Bcm4775Spi> Bcm4775<T> {
+    /// Accept a decoded fix under a no-regression policy: a
+    /// fix older than the stored one, or a quality-0 fix,
+    /// never replaces it. Returns whether it was stored.
+    /// Equal timestamps replace (same epoch, fresher decode).
+    pub fn accept_fix(&mut self, fix: GnssFix) -> bool {
+        if fix.quality == 0 {
+            return false;
+        }
+        if let Some(last) = self.last_fix {
+            if fix.received_secs < last.received_secs {
+                return false;
+            }
+        }
+        self.last_fix = Some(fix);
+        true
+    }
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -615,4 +737,57 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/platform/bcm4775_gnss", smoke_bcm4775_fix_staleness);
+
+    fn smoke_bcm4775_gsa_vtg_and_acceptance() -> TestResult {
+        // Checksums computed over the sentence bodies.
+        let gsa = b"$GPGSA,A,3,04,05,,09,12,,,24,,,,,2.5,1.3,2.1*39";
+        match parse_gsa(gsa) {
+            Ok(d)
+                if d.fix_mode == 3
+                    && d.pdop_x100 == Some(250)
+                    && d.hdop_x100 == Some(130)
+                    && d.vdop_x100 == Some(210) => {}
+            _ => return TestResult::Fail("gsa decode"),
+        }
+        let vtg = b"$GPVTG,054.7,T,034.4,M,005.5,N,010.2,K*48";
+        match parse_vtg(vtg) {
+            Ok(v)
+                if v.course_deg_x100 == Some(5470)
+                    && v.speed_knots_x100 == Some(550)
+                    && v.speed_kmh_x100 == Some(1020) => {}
+            _ => return TestResult::Fail("vtg decode"),
+        }
+        if parse_gsa(vtg).is_ok() || parse_vtg(gsa).is_ok() {
+            return TestResult::Fail("sentence kind confusion");
+        }
+        let cfg = match admit(&panther_node(), polarity()) {
+            Ok(c) => c,
+            Err(_) => return TestResult::Fail("admit"),
+        };
+        let mut dev = Bcm4775::new(FakeSpi, cfg);
+        let gga = b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47";
+        let fix = match parse_nmea(gga, 100) {
+            Ok(f) => f,
+            Err(_) => return TestResult::Fail("gga"),
+        };
+        if !dev.accept_fix(fix) {
+            return TestResult::Fail("first fix refused");
+        }
+        let mut older = fix;
+        older.received_secs = 99;
+        if dev.accept_fix(older) {
+            return TestResult::Fail("older fix regressed store");
+        }
+        let mut zero_q = fix;
+        zero_q.received_secs = 101;
+        zero_q.quality = 0;
+        if dev.accept_fix(zero_q) || dev.current_fix(101, 30).is_none() {
+            return TestResult::Fail("quality-0 fix stored");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/platform/bcm4775_gnss",
+        smoke_bcm4775_gsa_vtg_and_acceptance
+    );
 }

@@ -23,6 +23,18 @@ MT slots render Linux protocol-B evdev, and gpio-keys buttons
 resolve against the GS201 pinctrl parse with debounce before any
 evdev event. Hardware access goes through SPI/GPIO seams the
 wiring slice supplies; silicon validation is owed and disclosed.
+FT3658 lifecycle is gated: IRQs are refused until power-on
+verifies the chip ID against a silicon-supplied expectation,
+and again after suspend/recovery until re-verification; three
+consecutive malformed reports escalate to recovery with slots
+released. DT admission requires a described chip-select,
+12-bit-reachable display coords and the `ts_active`/`ts_suspend`
+pinctrl pair when states are described; only `okay`/`ok` enable
+a node and the first enabled node wins. `abs_ranges` advertises
+the admitted evdev bounds. gpio-keys admission keys duplicates
+on resolved controller+bank+pin, batches carry one SYN_REPORT,
+suspend drops edges, and resume re-reads levels so a button
+held across suspend is re-reported.
 
 Cirrus CS40L26A haptics (`cirrus_cs40l26a`, issue #5738) is the
 same shape: DT admission requires the described protection

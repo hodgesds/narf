@@ -852,3 +852,169 @@ kernel_test_in!(
     "drivers/platform/gs201_power",
     smoke_gs201_power_panther_census_shape
 );
+
+/// Fixture encoding: words are test inputs proving routing,
+/// not an S2MP encoding claim.
+#[derive(Debug)]
+struct FixtureEncoding;
+
+impl PmicEncoding for FixtureEncoding {
+    fn encode_read(
+        &self,
+        _rail: &RailDesc,
+    ) -> Result<crate::gs201_acpm::AcpmMessage, TransportError> {
+        Ok(crate::gs201_acpm::AcpmMessage {
+            words: alloc::vec![1],
+            response_words: 2,
+        })
+    }
+    fn decode_read(
+        &self,
+        _rail: &RailDesc,
+        response: &crate::gs201_acpm::AcpmResponse,
+    ) -> Result<RailReadback, TransportError> {
+        Ok(RailReadback {
+            enabled: response.words.first() == Some(&1),
+            voltage_uv: response.words.get(1).copied(),
+        })
+    }
+    fn encode_set_enabled(
+        &self,
+        _rail: &RailDesc,
+        on: bool,
+    ) -> Result<crate::gs201_acpm::AcpmMessage, TransportError> {
+        Ok(crate::gs201_acpm::AcpmMessage {
+            words: alloc::vec![2, u32::from(on)],
+            response_words: 0,
+        })
+    }
+    fn encode_set_voltage(
+        &self,
+        _rail: &RailDesc,
+        min_uv: u32,
+        _max_uv: u32,
+    ) -> Result<crate::gs201_acpm::AcpmMessage, TransportError> {
+        Ok(crate::gs201_acpm::AcpmMessage {
+            words: alloc::vec![3, min_uv],
+            response_words: 1,
+        })
+    }
+    fn decode_set_voltage(
+        &self,
+        _rail: &RailDesc,
+        response: &crate::gs201_acpm::AcpmResponse,
+    ) -> Result<u32, TransportError> {
+        response
+            .words
+            .first()
+            .copied()
+            .ok_or(TransportError::Refused)
+    }
+}
+
+#[derive(Debug)]
+struct FixtureSeamTransport {
+    log: IrqSafeSpinLock<Vec<(u32, Vec<u32>)>>,
+}
+
+impl crate::gs201_acpm::AcpmTransport for FixtureSeamTransport {
+    fn transact(
+        &self,
+        channel: u32,
+        message: &crate::gs201_acpm::AcpmMessage,
+    ) -> Result<crate::gs201_acpm::AcpmResponse, crate::gs201_acpm::AcpmError> {
+        self.log.lock().push((channel, message.words.clone()));
+        Ok(crate::gs201_acpm::AcpmResponse {
+            words: match message.words.first() {
+                Some(1) => alloc::vec![1, 1_800_000],
+                Some(3) => alloc::vec![message.words[1]],
+                _ => Vec::new(),
+            },
+        })
+    }
+}
+
+fn smoke_gs201_power_seam_adapter() -> TestResult {
+    use crate::gs201_acpm::{AcpmCensus, AcpmSeam, ChannelUse};
+    let census = AcpmCensus {
+        channels: alloc::vec![ChannelUse {
+            path: String::from("/fixture-pmic"),
+            compatible: None,
+            channel: 5,
+        }],
+        ..AcpmCensus::default()
+    };
+    let rail = rail("fixture-ldo", Some("VDD_HSI"), false, false, 1);
+    // Mock encoding + proven seam + stated channel: routing
+    // and decoding work end to end.
+    let transport = SeamPmicTransport::new(
+        AcpmSeam::new(
+            census.clone(),
+            Some(FixtureSeamTransport {
+                log: IrqSafeSpinLock::new(Vec::new()),
+            }),
+            true,
+        ),
+        FixtureEncoding,
+        Some(5),
+    );
+    match transport.read_rail(&rail) {
+        Ok(readback) if readback.enabled && readback.voltage_uv == Some(1_800_000) => {}
+        _ => return TestResult::Fail("seam adapter readback"),
+    }
+    if transport.set_enabled(&rail, true).is_err()
+        || transport.set_voltage_uv(&rail, 1_800_000, 1_900_000) != Ok(1_800_000)
+    {
+        return TestResult::Fail("seam adapter writes route");
+    }
+    // Production shape: unproven encoding refuses before a
+    // message exists, whatever the seam would do.
+    let production = SeamPmicTransport::new(
+        AcpmSeam::<crate::gs201_acpm::NoTransport>::new(census.clone(), None, false),
+        UnprovenEncoding,
+        None,
+    );
+    if production.read_rail(&rail) != Err(TransportError::Unavailable)
+        || production.set_enabled(&rail, false) != Err(TransportError::Unavailable)
+        || production.set_voltage_uv(&rail, 1_800_000, 1_900_000)
+            != Err(TransportError::Unavailable)
+    {
+        return TestResult::Fail("production adapter refuses all");
+    }
+    // Encoding present but channel unevidenced: still
+    // unavailable, nothing sent.
+    let no_channel = SeamPmicTransport::new(
+        AcpmSeam::new(
+            census.clone(),
+            Some(FixtureSeamTransport {
+                log: IrqSafeSpinLock::new(Vec::new()),
+            }),
+            true,
+        ),
+        FixtureEncoding,
+        None,
+    );
+    if no_channel.read_rail(&rail) != Err(TransportError::Unavailable) {
+        return TestResult::Fail("no channel refuses");
+    }
+    // Unknown channel maps to unavailable, not a guess.
+    let wrong_channel = SeamPmicTransport::new(
+        AcpmSeam::new(
+            census,
+            Some(FixtureSeamTransport {
+                log: IrqSafeSpinLock::new(Vec::new()),
+            }),
+            true,
+        ),
+        FixtureEncoding,
+        Some(7),
+    );
+    if wrong_channel.read_rail(&rail) != Err(TransportError::Unavailable) {
+        return TestResult::Fail("unknown channel unavailable");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/gs201_power",
+    smoke_gs201_power_seam_adapter
+);
