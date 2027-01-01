@@ -1674,9 +1674,14 @@ before it collects and copies out events, as Linux `ep_poll` removes its wait
 entry before `ep_send_events`: an event that arrives while the task copies its
 events out wakes another sleeper, and no return path, a faulting copy-out
 included, leaves the node queued.
-The stall watchdog runs from the timer interrupt and asks no file whether it is
-ready, which may sleep or take what it reports: it reads the level that a file's
-wait queue publishes, and whether an epoll's ready list is empty.
+A watchdog worker scans parked tasks and prepares state dumps. Timer interrupts
+sample CPU progress and detect lockups. The worker reads the level published by
+a file's wait queue and checks whether an epoll ready list is empty. It avoids
+calling file readiness methods that may sleep or take a lock held by a stalled task.
+The epoll probe reports a wait when its ready list is nonempty at four
+consecutive checks during one park. A new park on the same descriptor or
+an empty list resets the count. A listed event may have been drained
+before collection, so the report alone cannot establish a lost wakeup.
 The task's record of a blocking wait's epoll descriptor, which the park
 routing, the stall watchdog and the park census read as "parked in
 `epoll_wait` on this fd", is scoped to the call as Linux's on-stack `ep_poll`

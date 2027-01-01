@@ -35,7 +35,9 @@
 #![allow(dead_code)]
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use narf_scheduler::UserState;
@@ -328,6 +330,9 @@ pub struct UserTaskCtx {
     /// BLOCKED pending signal anywhere in the system no longer sends every
     /// task down the locked path. Starts set so the first return checks.
     pub(crate) sigpending: AtomicBool,
+    /// Consecutive watchdog observations of a nonempty ready list during
+    /// this one epoll park. Only the watchdog increments it.
+    pub(crate) dbg_epoll_ready_samples: AtomicU8,
     /// epoll fd currently entering the park handshake, encoded as fd+1 (zero
     /// means this I/O wait is not epoll). After registering the task waker,
     /// the park path passively re-scans this instance before switching out.
@@ -919,6 +924,14 @@ pub(crate) unsafe fn saved_syscall_regs(_top: u64, _state: *const u8) -> Option<
 }
 
 impl UserTaskCtx {
+    /// A task can park again on the same fd even within one epoll_wait.
+    /// Reset the diagnostic count before publishing each new park.
+    pub(crate) fn record_epoll_park(&self, epfd: u32) {
+        self.dbg_epoll_ready_samples.store(0, Ordering::Relaxed);
+        self.epoll_wait_fd
+            .store(u64::from(epfd) + 1, Ordering::Release);
+    }
+
     /// Publish the task's stable executor waker. The underlying WakeCell stays
     /// the same across queue migration, so dispatches after the first normally
     /// perform only the `will_wake` comparison.
@@ -1188,6 +1201,7 @@ impl UserTaskCtx {
             signal_park_gen: AtomicU64::new(0),
             signal_delivery_notified: AtomicBool::new(false),
             sigpending: AtomicBool::new(true),
+            dbg_epoll_ready_samples: AtomicU8::new(0),
             epoll_wait_fd: AtomicU64::new(0),
             epoll_wait_node: crate::epoll::EpollWaitNode::new(),
             io_wait_node: alloc::boxed::Box::pin(narf_lib::readiness::WaitNode::new()),
