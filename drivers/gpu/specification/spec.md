@@ -499,7 +499,13 @@ init/off/frequency/WRCTRLD/DSC-PPS sequence fixtures with revision gating
 and post-command delays, 11-bit brightness, and the simpledrm -> DECON
 handoff state machine (boot-geometry check, lead-only `TRIG_CON` RMW
 unmask, aperture eviction of simpledrm before DECON registration, rollback
-restoring boot trigger bits). The community trigger lead
+restoring boot trigger bits). Probe refuses duplicate, overlapping or
+wrapping DT windows, duplicate panel supplies and an empty clock binding;
+the DRM objects carry stable non-zero ids (CRTC 1, encoder 2, connector 3,
+`DSI-1`) and the presented refresh in the connector mode; a panel sink
+failure mid-sequence marks the panel unknown (`Uninitialised`, evidenced
+re-init required) rather than claiming a state sent commands may have
+moved past, and a failed brightness write keeps the recorded value. The community trigger lead
 (`0x1c240030`: ABL-masked `0x3070` -> unmasked `0x3061`, MASK BIT(4) /
 EN BIT(0)) is silicon-observed by omamobile on panther but remains an
 unverified lead here: emitted only when explicitly presented, labelled,

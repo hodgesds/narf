@@ -1073,3 +1073,139 @@ kernel_test_in!(
     "drivers/gpu/gs201_decon",
     smoke_gs201_simpledrm_decon_handoff
 );
+
+/// Sink that fails on the Nth send (0-based), recording the rest.
+#[derive(Debug, Default)]
+struct FailSink {
+    sent: alloc::vec::Vec<DcsCommand>,
+    fail_at: usize,
+}
+
+impl DcsSink for FailSink {
+    fn send(&mut self, cmd: DcsCommand) -> Result<(), DeconError> {
+        if self.sent.len() == self.fail_at {
+            return Err(DeconError::UnknownSequence("fixture sink failure"));
+        }
+        self.sent.push(cmd);
+        Ok(())
+    }
+}
+
+/// Round 5 exactness (#5684): probe refuses duplicate /
+/// overlapping / wrapping windows, duplicate supplies and an
+/// empty clock binding; DRM objects carry stable non-zero ids
+/// and the presented refresh; a sink failure mid-DPMS/init
+/// marks the panel unknown instead of claiming a state the
+/// sent commands may have moved past, and a failed brightness
+/// write keeps the recorded value.
+fn smoke_gs201_decon_probe_abi_sink_exactness() -> TestResult {
+    let mut p = Probe::panther_fixture();
+    let dup = p.decon_windows[0];
+    p.decon_windows.push(dup);
+    if DeconKms::probe(p).is_ok() {
+        return TestResult::Fail("duplicate decon window probes");
+    }
+    let mut p = Probe::panther_fixture();
+    p.dsim_windows[0].base = p.decon_windows[0].base;
+    if DeconKms::probe(p).is_ok() {
+        return TestResult::Fail("overlapping decon/dsim windows probe");
+    }
+    let mut p = Probe::panther_fixture();
+    p.decon_windows[0].base = u64::MAX - 0xfff;
+    if DeconKms::probe(p).is_ok() {
+        return TestResult::Fail("wrapping window probes");
+    }
+    let mut p = Probe::panther_fixture();
+    let supply = p.supplies[0];
+    p.supplies.push(supply);
+    if DeconKms::probe(p).is_ok() {
+        return TestResult::Fail("duplicate supply probes");
+    }
+    let mut p = Probe::panther_fixture();
+    p.clocks = ClockBinding::DtGeneric { count: 0 };
+    if DeconKms::probe(p).is_ok() {
+        return TestResult::Fail("empty clock binding probes");
+    }
+    // Adjacent windows do not overlap; empty overlaps nothing.
+    let a = DtWindow {
+        name: "a",
+        base: 0x1000,
+        size: 0x1000,
+    };
+    let b = DtWindow {
+        name: "b",
+        base: 0x2000,
+        size: 0x1000,
+    };
+    if a.overlaps(&b)
+        || a.overlaps(&DtWindow { size: 0, ..b })
+        || !a.contains(0x1fff)
+        || a.contains(0x2000)
+    {
+        return TestResult::Fail("window overlap arithmetic");
+    }
+    // Stable ids + presented refresh in the connector mode.
+    let (mut kms, _sink) = initialised();
+    let (conn, enc, crtc) = kms.kms_objects();
+    if (crtc.id, enc.id, conn.id) != (1, 2, 3)
+        || conn.connector_type_id != 1
+        || conn.encoder_id != Some(2)
+        || enc.crtc_id != Some(1)
+    {
+        return TestResult::Fail("kms object ids not stable non-zero");
+    }
+    if kms
+        .set_mode(PanelMode {
+            width: 1080,
+            height: 2400,
+            refresh_hz: Some(90),
+        })
+        .is_err()
+        || kms.kms_objects().0.modes[0].refresh_hz != 90
+    {
+        return TestResult::Fail("connector mode hides presented refresh");
+    }
+    // Failed brightness write keeps the recorded value.
+    let mut sink = RecordingSink::default();
+    if kms.panel_mut().set_brightness(80, &mut sink).is_err() {
+        return TestResult::Fail("brightness write");
+    }
+    let mut failing = FailSink {
+        sent: alloc::vec::Vec::new(),
+        fail_at: 0,
+    };
+    if kms.panel_mut().set_brightness(200, &mut failing).is_ok()
+        || kms.panel().brightness() != 80
+        || kms.panel().state() != PanelState::On
+    {
+        return TestResult::Fail("failed brightness replaced recorded value");
+    }
+    // Partial DPMS edge: DisplayOff sent, SleepIn fails.
+    let mut failing = FailSink {
+        sent: alloc::vec::Vec::new(),
+        fail_at: 1,
+    };
+    if kms
+        .panel_mut()
+        .set_dpms(drm::connector_state::Dpms::Off, &mut failing)
+        .is_ok()
+        || failing.sent != [DcsCommand::DisplayOff]
+        || kms.panel().state() != PanelState::Uninitialised
+    {
+        return TestResult::Fail("partial DPMS edge did not mark panel unknown");
+    }
+    // DPMS/brightness now refuse until re-init.
+    let mut sink = RecordingSink::default();
+    if kms
+        .panel_mut()
+        .set_dpms(drm::connector_state::Dpms::On, &mut sink)
+        .is_ok()
+    {
+        return TestResult::Fail("DPMS after sink failure without re-init");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gs201_decon",
+    smoke_gs201_decon_probe_abi_sink_exactness
+);
