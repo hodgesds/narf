@@ -15,9 +15,10 @@
 //! compatible, `0x1_0000` window, `#iommu-cells = <0>`, two
 //! SPIs for v8 / one for PCIe), and cross-checks it against
 //! the panther inventory [image] by base: a discovered unit
-//! whose SPIs or `port-name` disagree with the inventory, a
-//! duplicate base, or a malformed node fails the whole
-//! discovery closed. Units DT describes that the inventory
+//! whose SPIs, `port-name`, power-domain presence or
+//! compatible kind disagree with the inventory, a duplicate
+//! base/phandle/SPI, or a malformed node fails the whole
+//! discovery closed (#5680 inventory validation). Units DT describes that the inventory
 //! does not know, and inventory units DT does not describe,
 //! are reported by name in [`Discovery`] — never silently
 //! dropped, because a unit nobody blocks may still be
@@ -58,7 +59,14 @@ pub enum Error {
     MalformedUnit,
     /// Two enabled units claim one base.
     DuplicateUnit,
-    /// Discovered SPIs/port-name disagree with the inventory.
+    /// Two enabled units claim one phandle: a consumer `iommus`
+    /// reference to it would be ambiguous.
+    DuplicatePhandle,
+    /// Two enabled units claim one SPI (or one unit lists it
+    /// twice): fault routing would be ambiguous.
+    DuplicateSpi,
+    /// Discovered SPIs/port-name/power-domain/compatible-kind
+    /// disagree with the inventory.
     InventoryMismatch,
     /// Discovery is incomplete or has unknown units; the
     /// registry refuses partial knowledge.
@@ -203,8 +211,29 @@ pub fn discover(blob: &[u8]) -> Result<Discovery, Error> {
         if units[i + 1..].iter().any(|b| b.base == a.base) {
             return Err(Error::DuplicateUnit);
         }
+        if a.phandle.is_some() && units[i + 1..].iter().any(|b| b.phandle == a.phandle) {
+            return Err(Error::DuplicatePhandle);
+        }
+        // One SPI, one unit: a shared fault line would route a
+        // fault to whichever unit the lookup found first.
+        for (j, spi) in a.spis.iter().enumerate() {
+            if a.spis[j + 1..].contains(spi) || units[i + 1..].iter().any(|b| b.spis.contains(spi))
+            {
+                return Err(Error::DuplicateSpi);
+            }
+        }
         if let Some(inv) = a.inventory {
-            if a.spis.as_slice() != inv.spis || a.port_name != inv.port_name {
+            // Power-domain presence is load-bearing (register
+            // access with the domain off is a bug attach must
+            // prevent), and the compatible kind must match the
+            // inventory's group-vs-PCIe-channel shape; neither is
+            // waved through on a base match alone.
+            let kind_matches = inv.pcie_channel.is_some() == (a.compatible == COMPATIBLE_PCIE);
+            if a.spis.as_slice() != inv.spis
+                || a.port_name != inv.port_name
+                || a.has_power_domain != inv.has_power_domain
+                || !kind_matches
+            {
                 return Err(Error::InventoryMismatch);
             }
         }

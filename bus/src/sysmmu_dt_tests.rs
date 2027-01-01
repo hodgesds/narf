@@ -144,3 +144,122 @@ fn smoke_sysmmu_dt_discovery() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bus/sysmmu-dt", smoke_sysmmu_dt_discovery);
+
+/// Two-unit fragment with one knob turned per refusal case:
+/// PCIe phandle/SPI, DPU power-domain presence, and an optional
+/// extra v8 unit at `extra_base` (duplicate or unknown base).
+fn variant_fragment(
+    pcie_phandle: u32,
+    pcie_spi: u32,
+    dpu_power_domain: bool,
+    extra_base: Option<u32>,
+) -> Vec<u8> {
+    let one = be(&[1]);
+    let zero = be(&[0]);
+    let reg_dpu = be(&[0x1c10_0000, 0x1_0000]);
+    let reg_pcie = be(&[0x1186_0000, 0x1_0000]);
+    let reg_extra = be(&[extra_base.unwrap_or(0), 0x1_0000]);
+    let irq_dpu = be(&[0, 0x118, 4, 0, 0x119, 4]);
+    let irq_pcie = be(&[0, pcie_spi, 4]);
+    let irq_extra = be(&[0, 0x300, 4, 0, 0x301, 4]);
+    let ph_dpu = be(&[0x61]);
+    let ph_pcie = be(&[pcie_phandle]);
+    let ph_extra = be(&[0x63]);
+    let pd = be(&[0x70, 1]);
+    let mut dpu_props: Vec<(&str, &[u8])> = alloc::vec![
+        ("compatible", b"samsung,sysmmu-v8\0" as &[u8]),
+        ("reg", &reg_dpu[..]),
+        ("interrupts", &irq_dpu[..]),
+        ("#iommu-cells", &zero[..]),
+        ("port-name", b"DPU L0/L1\0" as &[u8]),
+        ("phandle", &ph_dpu[..]),
+    ];
+    if dpu_power_domain {
+        dpu_props.push(("power-domains", &pd[..]));
+    }
+    let pcie_props: Vec<(&str, &[u8])> = alloc::vec![
+        ("compatible", b"samsung,pcie-sysmmu\0" as &[u8]),
+        ("reg", &reg_pcie[..]),
+        ("interrupts", &irq_pcie[..]),
+        ("#iommu-cells", &zero[..]),
+        ("port-name", b"PCIe_CH0\0" as &[u8]),
+        ("phandle", &ph_pcie[..]),
+    ];
+    let extra_props: Vec<(&str, &[u8])> = alloc::vec![
+        ("compatible", b"samsung,sysmmu-v8\0" as &[u8]),
+        ("reg", &reg_extra[..]),
+        ("interrupts", &irq_extra[..]),
+        ("#iommu-cells", &zero[..]),
+        ("port-name", b"EXTRA\0" as &[u8]),
+        ("phandle", &ph_extra[..]),
+    ];
+    let mut nodes = alloc::vec![
+        TreeNode {
+            name: "sysmmu@1C100000",
+            props: &dpu_props,
+            children: &[],
+        },
+        TreeNode {
+            name: "sysmmu@11860000",
+            props: &pcie_props,
+            children: &[],
+        },
+    ];
+    if extra_base.is_some() {
+        nodes.push(TreeNode {
+            name: "sysmmu@extra",
+            props: &extra_props,
+            children: &[],
+        });
+    }
+    build_rooted(
+        &[("#address-cells", &one[..]), ("#size-cells", &one[..])],
+        &nodes,
+    )
+}
+
+fn smoke_sysmmu_dt_inventory_validation() -> TestResult {
+    // Baseline variant is accepted (knobs at inventory values).
+    if discover(&variant_fragment(0x62, 0x196, true, None)).is_err() {
+        return TestResult::Fail("baseline variant refused");
+    }
+    // Duplicate base refuses discovery outright.
+    if discover(&variant_fragment(0x62, 0x196, true, Some(0x1c10_0000)))
+        != Err(Error::DuplicateUnit)
+    {
+        return TestResult::Fail("duplicate base accepted");
+    }
+    // Duplicate phandle: consumer iommus would be ambiguous.
+    if discover(&variant_fragment(0x61, 0x196, true, None)) != Err(Error::DuplicatePhandle) {
+        return TestResult::Fail("duplicate phandle accepted");
+    }
+    // SPI shared with the DPU unit: fault routing ambiguous.
+    // (Checked before inventory mismatch, so this is exact.)
+    if discover(&variant_fragment(0x62, 0x118, true, None)) != Err(Error::DuplicateSpi) {
+        return TestResult::Fail("duplicate spi accepted");
+    }
+    // Inventory says DPU has a power domain; DT omitting it is a
+    // mismatch, not a detail to wave through.
+    if discover(&variant_fragment(0x62, 0x196, false, None)) != Err(Error::InventoryMismatch) {
+        return TestResult::Fail("power-domain mismatch accepted");
+    }
+    // Unknown base is reported by name and blocks the registry:
+    // a unit nobody blocks may still be translating.
+    let blob = variant_fragment(0x62, 0x196, true, Some(0x1fff_0000));
+    let discovery = match discover(&blob) {
+        Ok(d) => d,
+        Err(_) => return TestResult::Fail("unknown-base discovery refused outright"),
+    };
+    if discovery.unknown_bases != [0x1fff_0000] || discovery.is_complete() {
+        return TestResult::Fail("unknown base not reported");
+    }
+    match registry_from_discovery(&discovery) {
+        Err(Error::IncompleteDiscovery {
+            discovered: 3,
+            unknown: 1,
+        }) => {}
+        _ => return TestResult::Fail("unknown unit built a registry"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/sysmmu-dt", smoke_sysmmu_dt_inventory_validation);
