@@ -7803,8 +7803,8 @@ fn parked_wake_push(cell: &WakeCell) -> Option<u32> {
 /// floor and the cache-hot window for the stalled victim
 /// (`try_steal_staged`). The owner keeps its notification without an IPI —
 /// one does nothing for a CPU that is not rescheduling — unless it went idle
-/// meanwhile ([`notify_pulled_wake`]). Allocation-free: one affinity lookup
-/// under its IRQ-safe shard lock. Returns whether an idle CPU was kicked.
+/// meanwhile ([`notify_pulled_wake`]). The affinity lookup is best effort.
+/// Returns whether an idle CPU was kicked.
 #[inline]
 fn masked_wake_pulled(cpu: usize, cell: &WakeCell) -> bool {
     if narf_arch::interrupts_enabled()
@@ -7813,7 +7813,18 @@ fn masked_wake_pulled(cpu: usize, cell: &WakeCell) -> bool {
     {
         return false;
     }
-    let allowed = task_affinity(TaskId(cell.task)).map_or(CpuMask::FULL, |set| set.mask());
+    // The wake can run under a provider's readiness lock. Never wait
+    // for affinity updates here. The inbox already owns the wake and
+    // returning false makes the caller notify the original owner.
+    let allowed = {
+        let id = TaskId(cell.task);
+        let Some(entries) = TASK_AFFINITY[task_affinity_shard(id)].try_lock() else {
+            return false;
+        };
+        entries
+            .get(&id)
+            .map_or(CpuMask::FULL, |entry| entry.affinity.allowed.mask())
+    };
     if !kick_idle_puller(cpu, allowed.without(cpu)) {
         return false;
     }

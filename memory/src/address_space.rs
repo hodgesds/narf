@@ -11052,9 +11052,11 @@ impl AddressSpace {
     /// Number of mapped regions.
     #[inline]
     pub fn region_count(&self) -> usize {
-        // `huge_regions` first, as everywhere.
+        // Name both guards so the inner lock drops before the outer
+        // guard restores interrupts, including on fork and exit.
         let huge = self.huge_regions.lock();
-        self.regions.lock().len() + huge.len()
+        let regions = self.regions.lock();
+        regions.len() + huge.len()
     }
 
     /// Return whether `vaddr` belongs to a registered base-page or hardware
