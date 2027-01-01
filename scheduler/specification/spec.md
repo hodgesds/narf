@@ -296,6 +296,10 @@ pub fn task_affinity(task: TaskId) -> Option<CpuSet>;
 pub fn task_affinity_is_bound(task: TaskId) -> bool;
 pub fn set_task_affinity(task: TaskId, requested: CpuSet)
     -> Result<(), SetAffinityError>;
+/// Check a placement source's generation under the task affinity lock.
+/// A stale snapshot returns Ok(false) without replacing a newer placement.
+pub fn set_task_affinity_if_current(task: TaskId, requested: CpuSet,
+    generation: &AtomicU32, expected: u32) -> Result<bool, SetAffinityError>;
 /// Distinct live user address spaces, including currently-polled tasks.
 pub fn all_address_spaces() -> Vec<Arc<AddressSpace>>;
 // A task's AS while some CPU is polling it (popped off its ready queue):

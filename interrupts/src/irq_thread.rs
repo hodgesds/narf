@@ -30,7 +30,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_scheduler::{Affinity, CpuId, CpuSet, TaskId, TaskSpec, WorkKind};
+use narf_scheduler::{Affinity, CpuId, TaskId, TaskSpec, WorkKind};
 
 /// Live irq threads the registry tracks. Fixed storage, never a
 /// heap buffer: `spawn_irq_thread_in_domain` is called from driver
@@ -140,13 +140,20 @@ impl<F> Drop for IrqThread<F> {
 /// one the task stays where it is. The scheduler moves the task once its
 /// current poll returns.
 fn irq_thread_check_affinity(vector: u8, task: TaskId) -> bool {
-    let Some(cpu) = irq_thread_cpu(vector) else {
-        return true;
-    };
-    !matches!(
-        narf_scheduler::set_task_affinity(task, CpuSet::single(CpuId(cpu as u32))),
-        Err(narf_scheduler::SetAffinityError::TaskNotFound)
-    )
+    // Retry a concurrent move once. Further moves have their own hotplug
+    // pass or leave the generation changed for the thread's next poll.
+    for _ in 0..2 {
+        let generation = crate::affinity::thread_affinity_generation(vector);
+        let Some(cpu) = irq_thread_cpu(vector) else {
+            return true;
+        };
+        match crate::affinity::apply_thread_affinity(vector, task, cpu, generation) {
+            Ok(false) => continue,
+            Err(narf_scheduler::SetAffinityError::TaskNotFound) => return false,
+            _ => return true,
+        }
+    }
+    true
 }
 
 /// `setup_irq_thread` + `wake_up_process`: spawn `f`, the bottom half of

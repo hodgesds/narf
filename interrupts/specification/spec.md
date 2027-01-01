@@ -458,8 +458,9 @@ pub fn group_cpus::irq_calc_affinity_vectors(minvec: u32, maxvec: u32, affd: &Ir
 pub fn group_cpus::cpu_to_node(cpu: usize) -> u32;
 /// Threaded handlers (setup_irq_thread / irq_thread_check_affinity): the
 /// task starts pinned to the vector's effective CPU and re-pins itself on
-/// each poll after the vector moved; hotplug re-pins it directly. Uses only
-/// narf_scheduler::{spawn_with_spec, set_task_affinity}.
+/// each poll after the vector moved; hotplug re-pins it directly.
+/// narf_scheduler::set_task_affinity_if_current checks the vector's
+/// generation under the task affinity lock before committing the pin.
 pub fn irq_thread::spawn_irq_thread<F: Future<Output = ()> + Send + 'static>(vector: u8, f: F) -> TaskId;
 pub fn irq_thread::irq_threads(vector: u8) -> Vec<TaskId>;
 pub fn irq_thread::follow_vectors(vectors: &[u8]);

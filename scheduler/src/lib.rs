@@ -6802,6 +6802,28 @@ pub fn task_last_cpu(id: TaskId) -> Option<u32> {
 /// never move a live kernel continuation, and never dispatch the next slice
 /// outside the new mask.
 pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinityError> {
+    set_task_affinity_checked(id, requested, None).map(|_| ())
+}
+
+/// Apply a placement snapshot only if its source generation is still current.
+/// The caller samples the generation before reading the placement and bumps
+/// it on each move. Checking under the task's affinity lock orders an older
+/// writer against the writer following the move, without holding the source
+/// lock across scheduler work. A stale snapshot returns `Ok(false)`.
+pub fn set_task_affinity_if_current(
+    id: TaskId,
+    requested: CpuSet,
+    generation: &AtomicU32,
+    expected: u32,
+) -> Result<bool, SetAffinityError> {
+    set_task_affinity_checked(id, requested, Some((generation, expected)))
+}
+
+fn set_task_affinity_checked(
+    id: TaskId,
+    requested: CpuSet,
+    source: Option<(&AtomicU32, u32)>,
+) -> Result<bool, SetAffinityError> {
     let user_mask = requested.intersection(online_cpu_set());
     if user_mask.is_empty() {
         return Err(SetAffinityError::NoOnlineCpu);
@@ -6810,6 +6832,16 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
         let shard = task_affinity_shard(id);
         let mut entries = TASK_AFFINITY[shard].lock();
         let entry = entries.get_mut(&id).ok_or(SetAffinityError::TaskNotFound)?;
+        if let Some((generation, expected)) = source {
+            if generation.load(Ordering::Acquire) != expected {
+                return Ok(false);
+            }
+            // IRQ threads already pinned by spawn or hotplug need no
+            // migration or scan of the per-CPU ready and parked queues.
+            if entry.affinity.allowed == user_mask && entry.user_mask == user_mask {
+                return Ok(true);
+            }
+        }
         if entry.realtime_pinned && entry.user_mask != user_mask {
             return Err(SetAffinityError::RealtimePinned);
         }
@@ -6829,7 +6861,7 @@ pub fn set_task_affinity(id: TaskId, requested: CpuSet) -> Result<(), SetAffinit
         (entry.affinity, generation)
     };
     publish_task_affinity(id, affinity, affinity_generation, false);
-    Ok(())
+    Ok(true)
 }
 
 /// Apply a cpuset constraint (`cpuset.cpus.effective`) to a task.

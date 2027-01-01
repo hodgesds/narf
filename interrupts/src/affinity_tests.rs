@@ -771,12 +771,19 @@ fn smoke_interrupts_irq_thread_follows_its_vector() -> TestResult {
         if !pinned(last) || !crate::irq_thread::irq_threads(v).contains(&id) {
             return Err("an irq thread starts on its vector's CPU");
         }
+        // Pause a poll after sampling its placement. The hotplug path
+        // finishes the move before that poll tries to commit the old pin.
+        let generation = thread_affinity_generation(v);
+        let old_cpu = irq_effective_cpu(v).ok_or("missing original target")?;
         irq_set_affinity(v, &CpuMask::single(first)).map_err(|_| "move refused")?;
         // Linux re-pins on the thread's next wake-up; the hotplug path
         // re-pins it directly.
         crate::irq_thread::follow_vectors(&[v]);
         if !pinned(first) {
             return Err("an irq thread must follow its vector");
+        }
+        if apply_thread_affinity(v, id, old_cpu, generation) != Ok(false) || !pinned(first) {
+            return Err("a stale irq thread poll overwrote the new target");
         }
         Ok(())
     })();
