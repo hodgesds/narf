@@ -56,8 +56,12 @@
 //!   data-role decision through [`TypecRoleSource`] and the
 //!   `usb_role` switch class. Device role starts the gadget,
 //!   none stops it, host role is refused under the pool
-//!   exception. There is deliberately no VBUS-source or
-//!   charge-current API anywhere in this module.
+//!   exception. The host-role/OTG seam above this glue —
+//!   role-switch state machine, evidence gates, rollback —
+//!   is [`super::dwc3_otg`]; it plans transitions but
+//!   authorises no host mode until its gates' evidence lands.
+//!   There is deliberately no VBUS-source or charge-current
+//!   API anywhere in this module.
 //!
 //! Silicon validation is unrun: the phone is not unlocked.
 //! Validation here is fixture/model tests over synthetic trees

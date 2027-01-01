@@ -42,6 +42,7 @@ pub mod dwc3_core;
 pub mod dwc3_exynos;
 pub mod dwc3_gadget;
 pub mod dwc3_glue;
+pub mod dwc3_otg;
 pub mod ehci;
 pub mod ehci_qh;
 pub mod ehci_qtd;
