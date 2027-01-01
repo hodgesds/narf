@@ -331,3 +331,94 @@ kernel_test_in!(
     "drivers/hwmon/gs201-thermal",
     smoke_gs201_thermal_claimed_window_reuse
 );
+
+/// Fixture encoding/transport: words are test inputs
+/// proving routing, not a TMU encoding claim.
+#[derive(Debug)]
+struct FixtureEncoding;
+
+impl super::TmuEncoding for FixtureEncoding {
+    fn encode_read_temp(
+        &self,
+        sensor_id: u32,
+    ) -> Option<narf_drivers_platform::gs201_acpm::AcpmMessage> {
+        Some(narf_drivers_platform::gs201_acpm::AcpmMessage {
+            words: alloc::vec![sensor_id],
+            response_words: 1,
+        })
+    }
+    fn decode_read_temp(
+        &self,
+        _sensor_id: u32,
+        response: &narf_drivers_platform::gs201_acpm::AcpmResponse,
+    ) -> Option<i32> {
+        response.words.first().map(|word| *word as i32)
+    }
+}
+
+#[derive(Debug)]
+struct FixtureSeamTransport;
+
+impl narf_drivers_platform::gs201_acpm::AcpmTransport for FixtureSeamTransport {
+    fn transact(
+        &self,
+        _channel: u32,
+        message: &narf_drivers_platform::gs201_acpm::AcpmMessage,
+    ) -> Result<
+        narf_drivers_platform::gs201_acpm::AcpmResponse,
+        narf_drivers_platform::gs201_acpm::AcpmError,
+    > {
+        Ok(narf_drivers_platform::gs201_acpm::AcpmResponse {
+            words: alloc::vec![40 + message.words[0]],
+        })
+    }
+}
+
+fn smoke_gs201_thermal_seam_adapter() -> TestResult {
+    use narf_drivers_platform::gs201_acpm::{AcpmCensus, AcpmSeam, ChannelUse};
+    let census = AcpmCensus {
+        channels: alloc::vec![ChannelUse {
+            path: alloc::string::String::from("/acpm_tmu"),
+            compatible: None,
+            channel: 9,
+        }],
+        ..AcpmCensus::default()
+    };
+    // Mock encoding + proven seam + stated channel.
+    let transport = super::SeamTmuTransport::new(
+        AcpmSeam::new(census.clone(), Some(FixtureSeamTransport), true),
+        FixtureEncoding,
+        9,
+    );
+    if transport.read_temp_deg(2) != Some(42) {
+        return TestResult::Fail("seam adapter readout routing");
+    }
+    // Production shape: unproven encoding, no transport,
+    // encoding-unproven seam — unresolved, never invented.
+    let production = super::SeamTmuTransport::new(
+        AcpmSeam::<narf_drivers_platform::gs201_acpm::NoTransport>::new(
+            census.clone(),
+            None,
+            false,
+        ),
+        super::UnprovenEncoding,
+        9,
+    );
+    if production.read_temp_deg(0).is_some() {
+        return TestResult::Fail("production adapter fabricates readout");
+    }
+    // Unknown channel: refusal is None, not a guess.
+    let wrong = super::SeamTmuTransport::new(
+        AcpmSeam::new(census, Some(FixtureSeamTransport), true),
+        FixtureEncoding,
+        7,
+    );
+    if wrong.read_temp_deg(0).is_some() {
+        return TestResult::Fail("unknown channel readout");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/hwmon/gs201-thermal",
+    smoke_gs201_thermal_seam_adapter
+);
