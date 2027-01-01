@@ -2425,11 +2425,14 @@ fn smoke_bpf_text_second_alloc_in_sealed_pack_runs() -> TestResult {
     // diagnosed by executing them, which on x86_64 means running whatever
     // 0xCC-filled tail followed — a fatal `int3`, not a red test. Checking the
     // bytes first turns a broken poke into a named failure.
-    // SAFETY: both allocations are mapped and readable at their own VA for
-    // `len` bytes.
-    let bytes_ok = unsafe {
-        core::slice::from_raw_parts(first.va as *const u8, first.len) == RET42
-            && core::slice::from_raw_parts(second.va as *const u8, second.len) == RET42
+    let bytes_ok = {
+        // Data reads of the RX window require the program's BPF key.
+        let _scope = crate::bpf_scope::enter();
+        // SAFETY: both sealed images remain mapped for their declared lengths.
+        unsafe {
+            core::slice::from_raw_parts(first.va as *const u8, first.len) == RET42
+                && core::slice::from_raw_parts(second.va as *const u8, second.len) == RET42
+        }
     };
     let poked = crate::text_poke::poke_used();
 
