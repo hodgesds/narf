@@ -186,6 +186,49 @@ kernel_test_in!(
     smoke_gs201_top_gating_ignore_unused
 );
 
+fn smoke_gs201_is_running_reads_back() -> TestResult {
+    let model = top_model();
+    let p = top_provider(&model);
+    // PLL enable bit clear in CON3: PLL, its mux and the
+    // misc_bus gate chain all report not running, even with
+    // the gate bit preset by "firmware".
+    model.preset(0x20e8, 1 << GATE_BIT);
+    if p.is_running(&[1]) || p.is_running(&[6]) || p.is_running(&[209]) {
+        return TestResult::Fail("pll off means chain not running");
+    }
+    // Firmware left the PLL on: chain reports running, and
+    // reading state wrote nothing.
+    let writes = model.writes().len();
+    model.preset(0x010c, (1 << PLL_ENABLE_BIT) | (100 << 16) | (2 << 8) | 1);
+    if !p.is_running(&[1]) || !p.is_running(&[6]) || !p.is_running(&[209]) {
+        return TestResult::Fail("pll+gate on means running");
+    }
+    if model.writes().len() != writes {
+        return TestResult::Fail("is_running writes nothing");
+    }
+    // Gate bit clear: gate off even though its parent runs.
+    model.preset(0x20e8, 0);
+    if p.is_running(&[209]) {
+        return TestResult::Fail("gate bit clear means not running");
+    }
+    // Unknown/malformed specifiers cannot be stated.
+    if p.is_running(&[999]) || p.is_running(&[]) || p.is_running(&[1, 2]) {
+        return TestResult::Fail("unknown is_running is false");
+    }
+    // Vendor ids: ACPM-owned state, never stated.
+    let vendor = VendorProvider {
+        acpm_ipc_channel: Some(0),
+    };
+    if vendor.is_running(&[1]) {
+        return TestResult::Fail("vendor is_running unstated");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/gs201_clk",
+    smoke_gs201_is_running_reads_back
+);
+
 fn smoke_gs201_gate_known_unused_opt_in() -> TestResult {
     let model = top_model();
     let p = top_provider(&model).with_policy(UnusedPolicy::GateKnownUnused);
