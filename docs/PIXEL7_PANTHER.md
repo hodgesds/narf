@@ -41,14 +41,22 @@ cargo narf build android-boot-image --arch=aarch64 --board=panther
 That builds the kernel for `--board panther` with the
 `panther` driver preset (`configs/panther.toml`, every
 non-GS201 selectable driver off) and the size-optimized
-`[profile.panther]` (opt-level `z`) by default; an explicit
+`[profile.panther]` (opt-level `z`; rtw and gpu stay at
+opt-level 2 because `z`/`s` OOM-kill rustc on them on an
+8 GiB host) by default; an explicit
 `--config` overrides. Size history (#5734): the `embedded`
 preset at release opt-level 3 packed to 79,511,648 bytes
 against the 64 MiB (67,108,864) partition and the packer
 refused it; the packer's LZ4 hash-chain (HC) search alone
 reached 68,519,766, still over — preset + opt-`z` + HC +
-right-sized kallsyms/reloc reserves stack to fit, measured
-in the #5734 PR. It flattens the ELF to
+right-sized reserves stack to fit. Opt-`z` inlines less, so
+the kallsyms table grows well past the 5 MiB first cut
+(7,552,975 bytes filled) even as `.text` shrinks; panther
+reserves 9 MiB kallsyms / 2 MiB reloc and links with
+`--icf=safe`. Measured 2026-12-31 on that stack: Image
+139,446,968 bytes, LZ4-legacy kernel 56,540,775 bytes —
+~10.5 MB of headroom in the partition before the AVB
+footer. It flattens the ELF to
 a raw arm64 `Image`, and packs it as stock panther's `boot` is
 shaped (all verified against the factory image):
 

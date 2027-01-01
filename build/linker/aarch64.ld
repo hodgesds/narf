@@ -72,10 +72,13 @@ MODULE_VA_BASE_LD = 0xFFFFFF7FE8000000;
  * if the table outgrows it. */
 /* Board override via --defsym (the load-base pattern above): panther
  * (#5675) packs into a 64 MiB boot partition and right-sizes both
- * reserves to its measured tables (reloc ~1.2M filled, kallsyms
- * ~3.4M filled at opt-level 3); the zero tails compress to almost
- * nothing, so this is Image/RAM footprint, not packed size. The
- * loud outgrow failure is the guard when GS201 drivers land. */
+ * reserves to its measured tables. Its opt-level "z" profile inlines
+ * far less than opt-level 3, so kallsyms grows well past the 5M
+ * first cut (7,552,975 bytes filled, 2026-12-31) while reloc stays small
+ * (1,364,100 filled): panther reserves 2M reloc / 9M kallsyms. The
+ * zero tails compress to almost nothing, so this is Image/RAM
+ * footprint, not packed size. The loud outgrow failure is the guard
+ * when GS201 drivers land. */
 KASLR_RELOC_RESERVE = DEFINED(NARF_KASLR_RELOC_RESERVE) ? NARF_KASLR_RELOC_RESERVE : 4M;
 
 /* Space reserved for the kernel symbol table (`/proc/kallsyms`). Filled after

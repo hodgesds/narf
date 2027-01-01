@@ -352,6 +352,21 @@ incremental     = false
 inherits        = "release"
 opt-level       = "z"
 
+# rtw at opt-level "z" OOM-kills rustc even alone (jobs=1,
+# units=16, 8 GiB host, measured 2026-12-31): its monomorphized
+# surface is the largest in the tree. "s" built once and then
+# OOM-killed on the rebased tree, so rtw sits at opt-level 2 —
+# still below release's 3, and the packed image has the
+# headroom to absorb it.
+[profile.panther.package.narf-drivers-wireless-rtw]
+opt-level = 2
+
+# Same story for gpu: opt-level "z" OOM-killed rustc on it
+# alone (jobs=1, units=16, 2026-12-31) after building cleanly
+# once — borderline is not buildable.
+[profile.panther.package.narf-drivers-gpu]
+opt-level = 2
+
 [profile.dev]
 opt-level       = 1             # -O1 — unoptimised kernel code won't boot under QEMU in reasonable time
 lto             = false
