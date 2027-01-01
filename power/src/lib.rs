@@ -71,6 +71,7 @@ pub mod mem_sleep;
 pub mod monitor;
 pub mod nonboot_cpu;
 pub mod orderly;
+pub mod panther_s2idle;
 pub mod pci_acpi;
 mod pci_bridge_d3;
 pub mod pci_bus_pm;
