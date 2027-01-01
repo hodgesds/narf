@@ -68,6 +68,7 @@
 extern crate alloc;
 
 mod alsa;
+pub mod aoc_panther;
 pub mod devfs_bridge;
 pub mod display_audio;
 pub mod domain;
