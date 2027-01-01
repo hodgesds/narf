@@ -27,7 +27,7 @@
 use alloc::vec::Vec;
 
 use narf_input::evdev::{key, EvdevEvent, EventType};
-use narf_pinctrl::gs201::{DtController, GpioKey, GpioKeys};
+use narf_pinctrl::gs201::{DtController, GpioKeys};
 
 /// Default debounce when DT omits `debounce-interval`
 /// (Linux gpio-keys default).
