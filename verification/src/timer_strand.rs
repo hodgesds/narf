@@ -450,6 +450,10 @@ fn smoke_tmigr_global_timer_runs_on_active_cpu() -> TestResult {
             .any(|s| s.load(Ordering::Acquire) == usize::MAX)
     {
         let _ = narf_time::hrtimer::hrtimer_run_softirq();
+        // Like wait_for above, keep servicing peers while the harness
+        // masks interrupts. The AP must finish any synchronous flush
+        // before it can handle the pinned timer.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     let (g, p) = (
