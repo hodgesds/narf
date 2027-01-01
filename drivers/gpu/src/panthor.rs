@@ -21,7 +21,9 @@
 //!
 //! This is the host/fixture driver model: identity and firmware
 //! selection, probe admission, the BO/VM/group/queue/job object
-//! model with Panthor-shaped validation, an abstract scheduler
+//! model with Panthor-shaped validation, submission depth
+//! (timeline sync dependencies, ring backpressure, in-order
+//! retirement, group fault/reset), an abstract scheduler
 //! over firmware-supplied slot counts, and the devfreq gate.
 //! It performs **no MMIO, no firmware load, no DMA and no
 //! device interaction** — the phone is not unlocked and no
@@ -335,6 +337,12 @@ pub enum PanthorError {
     HardwarePathUnresolved,
     /// A prerequisite fact owned by another lane is missing.
     PrerequisiteMissing,
+    /// The queue ring has no room for the submission batch;
+    /// nothing was queued (backpressure, not a drop).
+    QueueFull,
+    /// Retirement was asked to pass a job whose in-sync
+    /// dependencies are not yet signalled.
+    SyncBlocked,
 }
 
 fn align_up(value: u64, align: u64) -> Option<u64> {
@@ -606,13 +614,24 @@ pub struct QueueCreate {
     pub ring_size: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Queue {
     pub priority: GroupPriority,
     pub ring_size: u64,
     /// Jobs submitted and not yet retired (model accounting;
     /// retirement arrives via firmware completion later).
     pub pending_jobs: u64,
+    /// Pending jobs in submission order. Retirement is
+    /// in-order: a later job never retires past an earlier
+    /// sync-blocked job on the same queue.
+    pub pending: Vec<PendingJob>,
+    /// Next per-queue submission sequence (starts at 1,
+    /// never reused, survives fault/reset).
+    pub next_seq: u64,
+    /// Sequence of the most recently retired job, 0 if none.
+    pub retired_seq: u64,
+    /// Ring bytes held by pending jobs (stream sizes).
+    pub ring_used: u64,
 }
 
 /// A scheduling group: the execution context Panthor backs a
@@ -623,6 +642,10 @@ pub struct Group {
     pub vm_id: u32,
     pub priority: GroupPriority,
     pub queues: Vec<Queue>,
+    /// Faulted groups refuse submission until reset; pending
+    /// work is dropped and its out-syncs signalled on fault
+    /// so waiters unblock instead of hanging.
+    pub faulted: bool,
 }
 
 /// One submitted job: a command stream in the group's VM.
@@ -656,6 +679,57 @@ pub struct FirmwareSlots {
 pub struct SchedulePlan {
     pub runnable: Vec<(u32, u32)>,
     pub deferred: Vec<u32>,
+    /// Groups whose head job on every queue is sync-blocked:
+    /// pending work exists but none may run yet.
+    pub blocked: Vec<u32>,
+}
+
+/// A point on a timeline sync object: signalled once the
+/// object's signalled sequence reaches `seq`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncPoint {
+    pub sync_id: u32,
+    pub seq: u64,
+}
+
+/// One job in a submission batch, with Panthor-shaped sync
+/// dependencies: the job may not run until every `in_syncs`
+/// point is signalled, and retiring it signals `out_sync`
+/// (a fresh point allocated at submit, returned in the
+/// receipt). Numeric uAPI sync layouts are unresolved; this
+/// is the model semantics only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobSubmission {
+    pub job: Job,
+    pub in_syncs: Vec<SyncPoint>,
+    pub out_sync: Option<u32>,
+}
+
+/// What a successful submission allocated: per-queue
+/// sequence and the out-sync point retirement will signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmitReceipt {
+    pub queue_index: u32,
+    pub seq: u64,
+    pub out_sync: Option<SyncPoint>,
+}
+
+/// A queued job awaiting retirement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingJob {
+    pub seq: u64,
+    pub stream_size: u64,
+    pub in_syncs: Vec<SyncPoint>,
+    pub out_sync: Option<SyncPoint>,
+}
+
+/// Timeline sync object. Signalling is monotonic: moving
+/// the signalled sequence backwards is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimelineSync {
+    pub id: u32,
+    pub signalled_seq: u64,
+    next_seq: u64,
 }
 
 /// Tiler heap creation request (Panthor `TILER_HEAP_CREATE`
@@ -692,6 +766,7 @@ pub struct PanthorDevice {
     vms: Vec<GpuVm>,
     groups: Vec<Group>,
     tiler_heaps: Vec<(u32, TilerHeapCreate)>,
+    syncs: Vec<TimelineSync>,
 }
 
 impl Default for PanthorDevice {
@@ -711,6 +786,7 @@ impl PanthorDevice {
             vms: Vec::new(),
             groups: Vec::new(),
             tiler_heaps: Vec::new(),
+            syncs: Vec::new(),
         }
     }
 
@@ -896,12 +972,17 @@ impl PanthorDevice {
             id,
             vm_id,
             priority,
+            faulted: false,
             queues: queues
                 .iter()
                 .map(|q| Queue {
                     priority: q.priority,
                     ring_size: q.ring_size,
                     pending_jobs: 0,
+                    pending: Vec::new(),
+                    next_seq: 1,
+                    retired_seq: 0,
+                    ring_used: 0,
                 })
                 .collect(),
         });
@@ -925,21 +1006,71 @@ impl PanthorDevice {
         Ok(())
     }
 
-    /// Validate and account a job submission. Accounting is
-    /// model-only: actually ringing a doorbell needs the
-    /// firmware running on hardware, so a device that is not
-    /// `Running` refuses with
-    /// [`PanthorError::HardwarePathUnresolved`] after
-    /// validation, and pending counts are only bumped for a
-    /// running device.
-    pub fn group_submit(&mut self, group_id: u32, jobs: &[Job]) -> Result<(), PanthorError> {
+    /// Create a timeline sync object (see [`TimelineSync`]).
+    pub fn sync_create(&mut self) -> Result<u32, PanthorError> {
         self.require_identified()?;
-        if jobs.is_empty() {
+        let id = self.alloc_handle();
+        self.syncs.push(TimelineSync {
+            id,
+            signalled_seq: 0,
+            next_seq: 1,
+        });
+        Ok(id)
+    }
+
+    pub fn sync_signalled(&self, id: u32) -> Option<u64> {
+        self.syncs
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.signalled_seq)
+    }
+
+    /// Signal a timeline up to `seq`. Monotonic only;
+    /// signalling an already-signalled point is a no-op.
+    pub fn sync_signal(&mut self, id: u32, seq: u64) -> Result<(), PanthorError> {
+        let sync = self
+            .syncs
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(PanthorError::NotFound)?;
+        if seq > sync.signalled_seq {
+            sync.signalled_seq = seq;
+        }
+        Ok(())
+    }
+
+    fn sync_satisfied(&self, point: SyncPoint) -> bool {
+        self.sync_signalled(point.sync_id)
+            .is_some_and(|signalled| signalled >= point.seq)
+    }
+
+    /// Validate and account a job submission batch.
+    /// Accounting is model-only: actually ringing a doorbell
+    /// needs the firmware running on hardware, so a device
+    /// that is not `Running` refuses with
+    /// [`PanthorError::HardwarePathUnresolved`] after
+    /// validation, and nothing is queued. Batches are
+    /// atomic: every job, sync reference and ring-capacity
+    /// check passes before any job is queued, so a refused
+    /// batch leaves no partial submission behind.
+    pub fn group_submit_jobs(
+        &mut self,
+        group_id: u32,
+        submissions: &[JobSubmission],
+    ) -> Result<Vec<SubmitReceipt>, PanthorError> {
+        self.require_identified()?;
+        if submissions.is_empty() {
             return Err(PanthorError::InvalidArgument);
         }
         let group = self.group(group_id).ok_or(PanthorError::NotFound)?;
+        if group.faulted {
+            return Err(PanthorError::WrongState);
+        }
         let vm = self.vm(group.vm_id).ok_or(PanthorError::NotFound)?;
-        for job in jobs {
+        // Per-queue ring bytes this batch would add.
+        let mut added: Vec<(usize, u64)> = Vec::new();
+        for sub in submissions {
+            let job = sub.job;
             if job.queue_index as usize >= group.queues.len() || job.stream_size == 0 {
                 return Err(PanthorError::InvalidArgument);
             }
@@ -947,43 +1078,171 @@ impl PanthorDevice {
                 Some(m) if m.prot.read => {}
                 _ => return Err(PanthorError::InvalidArgument),
             }
+            for point in &sub.in_syncs {
+                if self.sync_signalled(point.sync_id).is_none() {
+                    return Err(PanthorError::NotFound);
+                }
+            }
+            if let Some(id) = sub.out_sync {
+                if self.sync_signalled(id).is_none() {
+                    return Err(PanthorError::NotFound);
+                }
+            }
+            let idx = job.queue_index as usize;
+            match added.iter_mut().find(|(i, _)| *i == idx) {
+                Some((_, bytes)) => *bytes = bytes.saturating_add(job.stream_size),
+                None => added.push((idx, job.stream_size)),
+            }
+        }
+        for (idx, bytes) in &added {
+            let queue = &group.queues[*idx];
+            if queue.ring_used.saturating_add(*bytes) > queue.ring_size {
+                return Err(PanthorError::QueueFull);
+            }
         }
         if self.state != DeviceState::Running {
             return Err(PanthorError::HardwarePathUnresolved);
         }
-        let group = self
-            .groups
-            .iter_mut()
-            .find(|g| g.id == group_id)
-            .ok_or(PanthorError::NotFound)?;
-        for job in jobs {
-            let queue = &mut group.queues[job.queue_index as usize];
+        let mut receipts = Vec::new();
+        for sub in submissions {
+            let out_sync = sub.out_sync.map(|id| {
+                let sync = self
+                    .syncs
+                    .iter_mut()
+                    .find(|s| s.id == id)
+                    .expect("validated above");
+                let seq = sync.next_seq;
+                sync.next_seq = sync.next_seq.saturating_add(1);
+                SyncPoint { sync_id: id, seq }
+            });
+            let group = self
+                .groups
+                .iter_mut()
+                .find(|g| g.id == group_id)
+                .ok_or(PanthorError::NotFound)?;
+            let queue = &mut group.queues[sub.job.queue_index as usize];
+            let seq = queue.next_seq;
+            queue.next_seq = queue.next_seq.saturating_add(1);
+            queue.ring_used += sub.job.stream_size;
             queue.pending_jobs = queue.pending_jobs.saturating_add(1);
+            queue.pending.push(PendingJob {
+                seq,
+                stream_size: sub.job.stream_size,
+                in_syncs: sub.in_syncs.clone(),
+                out_sync,
+            });
+            receipts.push(SubmitReceipt {
+                queue_index: sub.job.queue_index,
+                seq,
+                out_sync,
+            });
         }
-        Ok(())
+        Ok(receipts)
+    }
+
+    /// Plain submission without sync dependencies.
+    pub fn group_submit(&mut self, group_id: u32, jobs: &[Job]) -> Result<(), PanthorError> {
+        let submissions: Vec<JobSubmission> = jobs
+            .iter()
+            .map(|&job| JobSubmission {
+                job,
+                in_syncs: Vec::new(),
+                out_sync: None,
+            })
+            .collect();
+        self.group_submit_jobs(group_id, &submissions).map(|_| ())
     }
 
     /// Model job retirement (firmware completion in the real
-    /// path). Retiring more than pending is an error.
+    /// path), in submission order. Retiring past a
+    /// sync-blocked head job refuses with
+    /// [`PanthorError::SyncBlocked`] and retires nothing;
+    /// retiring more than pending is `InvalidArgument`.
+    /// Retired jobs free ring bytes and signal out-syncs.
     pub fn queue_retire(
         &mut self,
         group_id: u32,
         queue_index: u32,
         count: u64,
     ) -> Result<(), PanthorError> {
+        // Check retireability before mutating anything.
+        let group = self.group(group_id).ok_or(PanthorError::NotFound)?;
+        let queue = group
+            .queues
+            .get(queue_index as usize)
+            .ok_or(PanthorError::InvalidArgument)?;
+        if count > queue.pending_jobs {
+            return Err(PanthorError::InvalidArgument);
+        }
+        for job in queue.pending.iter().take(count as usize) {
+            if !job.in_syncs.iter().all(|&p| self.sync_satisfied(p)) {
+                return Err(PanthorError::SyncBlocked);
+            }
+        }
+        let mut signal: Vec<SyncPoint> = Vec::new();
         let group = self
             .groups
             .iter_mut()
             .find(|g| g.id == group_id)
             .ok_or(PanthorError::NotFound)?;
-        let queue = group
-            .queues
-            .get_mut(queue_index as usize)
-            .ok_or(PanthorError::InvalidArgument)?;
-        if count > queue.pending_jobs {
-            return Err(PanthorError::InvalidArgument);
+        let queue = &mut group.queues[queue_index as usize];
+        for _ in 0..count {
+            let job = queue.pending.remove(0);
+            queue.ring_used -= job.stream_size;
+            queue.pending_jobs -= 1;
+            queue.retired_seq = job.seq;
+            if let Some(point) = job.out_sync {
+                signal.push(point);
+            }
         }
-        queue.pending_jobs -= count;
+        for point in signal {
+            self.sync_signal(point.sync_id, point.seq)?;
+        }
+        Ok(())
+    }
+
+    /// Fault a group (firmware-reported error in the real
+    /// path): drop pending jobs, free ring bytes, signal
+    /// their out-syncs so dependents unblock, and refuse
+    /// further submission until [`PanthorDevice::group_reset`].
+    /// Returns the number of dropped jobs.
+    pub fn group_fault(&mut self, group_id: u32) -> Result<u64, PanthorError> {
+        let mut signal: Vec<SyncPoint> = Vec::new();
+        let mut dropped = 0u64;
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+            .ok_or(PanthorError::NotFound)?;
+        group.faulted = true;
+        for queue in &mut group.queues {
+            for job in queue.pending.drain(..) {
+                dropped += 1;
+                if let Some(point) = job.out_sync {
+                    signal.push(point);
+                }
+            }
+            queue.pending_jobs = 0;
+            queue.ring_used = 0;
+        }
+        for point in signal {
+            self.sync_signal(point.sync_id, point.seq)?;
+        }
+        Ok(dropped)
+    }
+
+    /// Reset a faulted group back to submittable. Sequence
+    /// numbers are not reused across the reset.
+    pub fn group_reset(&mut self, group_id: u32) -> Result<(), PanthorError> {
+        let group = self
+            .groups
+            .iter_mut()
+            .find(|g| g.id == group_id)
+            .ok_or(PanthorError::NotFound)?;
+        if !group.faulted {
+            return Err(PanthorError::WrongState);
+        }
+        group.faulted = false;
         Ok(())
     }
 
@@ -1005,10 +1264,26 @@ impl PanthorDevice {
             .max_queues_per_group
             .filter(|&n| n > 0)
             .ok_or(PanthorError::PrerequisiteMissing)?;
+        let queue_runnable = |q: &Queue| {
+            q.pending
+                .first()
+                .is_some_and(|job| job.in_syncs.iter().all(|&p| self.sync_satisfied(p)))
+        };
+        let mut blocked: Vec<u32> = self
+            .groups
+            .iter()
+            .filter(|g| {
+                !g.faulted
+                    && g.queues.iter().any(|q| q.pending_jobs > 0)
+                    && !g.queues.iter().any(&queue_runnable)
+            })
+            .map(|g| g.id)
+            .collect();
+        blocked.sort_unstable();
         let mut runnable: Vec<&Group> = self
             .groups
             .iter()
-            .filter(|g| g.queues.iter().any(|q| q.pending_jobs > 0))
+            .filter(|g| !g.faulted && g.queues.iter().any(&queue_runnable))
             .collect();
         // Highest priority first; creation order breaks ties
         // so the plan is deterministic for fixtures.
@@ -1024,7 +1299,7 @@ impl PanthorDevice {
                 .queues
                 .iter()
                 .enumerate()
-                .filter(|(_, q)| q.pending_jobs > 0)
+                .filter(|(_, q)| queue_runnable(q))
                 .map(|(index, q)| (index as u32, q))
                 .collect();
             queues.sort_by(|a, b| b.1.priority.cmp(&a.1.priority).then(a.0.cmp(&b.0)));
@@ -1035,6 +1310,7 @@ impl PanthorDevice {
         Ok(SchedulePlan {
             runnable: plan,
             deferred,
+            blocked,
         })
     }
 
@@ -1425,13 +1701,14 @@ mod tests {
         let (vm, bo) = vm_with_bo(&mut dev);
         dev.vm_bind(vm, mapping(bo, 0x1_0000, 4 * MODEL_PAGE_SIZE))
             .unwrap();
+        // Ring holds both page-sized jobs submitted below.
         let group = dev
             .group_create(
                 vm,
                 GroupPriority::Medium,
                 &[QueueCreate {
                     priority: GroupPriority::Medium,
-                    ring_size: MODEL_PAGE_SIZE,
+                    ring_size: 2 * MODEL_PAGE_SIZE,
                 }],
             )
             .unwrap();
@@ -1881,5 +2158,206 @@ mod tests {
         let sysmmu = narf_io::sysmmu::Domain::for_group(narf_io::sysmmu::GroupId::Dpu, 40)
             .expect("dpu domain");
         assert!(authorize_gpu_dma(Some(&sysmmu)).is_err());
+    }
+    fn running_group(dev: &mut PanthorDevice, ring_size: u64) -> (u32, Job) {
+        let (vm, bo) = vm_with_bo(dev);
+        dev.vm_bind(vm, mapping(bo, 0x1_0000, 4 * MODEL_PAGE_SIZE))
+            .unwrap();
+        let group = dev
+            .group_create(
+                vm,
+                GroupPriority::Medium,
+                &[QueueCreate {
+                    priority: GroupPriority::Medium,
+                    ring_size,
+                }],
+            )
+            .unwrap();
+        dev.advance(DeviceState::FirmwareLoaded, true).unwrap();
+        dev.advance(DeviceState::Running, true).unwrap();
+        (
+            group,
+            Job {
+                queue_index: 0,
+                stream_va: 0x1_0000,
+                stream_size: MODEL_PAGE_SIZE,
+            },
+        )
+    }
+
+    #[test]
+    fn submit_sync_deps_block_schedule_and_retire_until_signalled() {
+        let mut dev = admitted();
+        let (group, job) = running_group(&mut dev, 4 * MODEL_PAGE_SIZE);
+        let gate = dev.sync_create().unwrap();
+        let done = dev.sync_create().unwrap();
+        let receipts = dev
+            .group_submit_jobs(
+                group,
+                &[JobSubmission {
+                    job,
+                    in_syncs: alloc::vec![SyncPoint {
+                        sync_id: gate,
+                        seq: 1,
+                    }],
+                    out_sync: Some(done),
+                }],
+            )
+            .unwrap();
+        assert_eq!(receipts[0].seq, 1);
+        assert_eq!(
+            receipts[0].out_sync,
+            Some(SyncPoint {
+                sync_id: done,
+                seq: 1
+            })
+        );
+        // Blocked: not runnable, reported blocked, retire refused.
+        let plan = dev
+            .schedule(FirmwareSlots {
+                max_groups: Some(1),
+                max_queues_per_group: Some(1),
+            })
+            .unwrap();
+        assert!(plan.runnable.is_empty());
+        assert_eq!(plan.blocked, alloc::vec![group]);
+        assert_eq!(
+            dev.queue_retire(group, 0, 1),
+            Err(PanthorError::SyncBlocked)
+        );
+        assert_eq!(dev.sync_signalled(done), Some(0));
+        // Signal the gate: runnable, retire signals out-sync.
+        dev.sync_signal(gate, 1).unwrap();
+        dev.sync_signal(gate, 0).unwrap(); // monotonic no-op
+        assert_eq!(dev.sync_signalled(gate), Some(1));
+        let plan = dev
+            .schedule(FirmwareSlots {
+                max_groups: Some(1),
+                max_queues_per_group: Some(1),
+            })
+            .unwrap();
+        assert_eq!(plan.runnable, alloc::vec![(group, 0)]);
+        assert!(plan.blocked.is_empty());
+        dev.queue_retire(group, 0, 1).unwrap();
+        assert_eq!(dev.sync_signalled(done), Some(1));
+        assert_eq!(dev.group(group).unwrap().queues[0].retired_seq, 1);
+        assert_eq!(dev.group(group).unwrap().queues[0].ring_used, 0);
+    }
+
+    #[test]
+    fn submit_ring_backpressure_is_atomic() {
+        let mut dev = admitted();
+        let (group, job) = running_group(&mut dev, 2 * MODEL_PAGE_SIZE);
+        // Batch of three into a two-page ring: QueueFull, none queued.
+        assert_eq!(
+            dev.group_submit(group, &[job, job, job]),
+            Err(PanthorError::QueueFull)
+        );
+        assert_eq!(dev.group(group).unwrap().queues[0].pending_jobs, 0);
+        dev.group_submit(group, &[job, job]).unwrap();
+        assert_eq!(
+            dev.group_submit(group, &[job]),
+            Err(PanthorError::QueueFull)
+        );
+        // Retirement frees ring room.
+        dev.queue_retire(group, 0, 1).unwrap();
+        dev.group_submit(group, &[job]).unwrap();
+        assert_eq!(dev.group(group).unwrap().queues[0].pending_jobs, 2);
+        // Unknown sync references refuse the whole batch.
+        assert_eq!(
+            dev.group_submit_jobs(
+                group,
+                &[JobSubmission {
+                    job,
+                    in_syncs: alloc::vec![SyncPoint {
+                        sync_id: 9999,
+                        seq: 1,
+                    }],
+                    out_sync: None,
+                }],
+            ),
+            Err(PanthorError::NotFound)
+        );
+    }
+
+    #[test]
+    fn group_fault_drops_work_signals_waiters_and_reset_resumes() {
+        let mut dev = admitted();
+        let (group, job) = running_group(&mut dev, 4 * MODEL_PAGE_SIZE);
+        let done = dev.sync_create().unwrap();
+        dev.group_submit_jobs(
+            group,
+            &[JobSubmission {
+                job,
+                in_syncs: Vec::new(),
+                out_sync: Some(done),
+            }],
+        )
+        .unwrap();
+        dev.group_submit(group, &[job]).unwrap();
+        assert_eq!(dev.group_fault(group).unwrap(), 2);
+        // Waiter unblocked, ring freed, submission refused.
+        assert_eq!(dev.sync_signalled(done), Some(1));
+        assert_eq!(dev.group(group).unwrap().queues[0].ring_used, 0);
+        assert_eq!(
+            dev.group_submit(group, &[job]),
+            Err(PanthorError::WrongState)
+        );
+        // Faulted group is neither runnable nor blocked.
+        let plan = dev
+            .schedule(FirmwareSlots {
+                max_groups: Some(1),
+                max_queues_per_group: Some(1),
+            })
+            .unwrap();
+        assert!(plan.runnable.is_empty() && plan.blocked.is_empty());
+        dev.group_reset(group).unwrap();
+        assert_eq!(dev.group_reset(group), Err(PanthorError::WrongState));
+        // Sequences continue across reset, never reused.
+        let receipts = dev
+            .group_submit_jobs(
+                group,
+                &[JobSubmission {
+                    job,
+                    in_syncs: Vec::new(),
+                    out_sync: None,
+                }],
+            )
+            .unwrap();
+        assert_eq!(receipts[0].seq, 3);
+    }
+
+    #[test]
+    fn retire_is_in_order_past_blocked_job() {
+        let mut dev = admitted();
+        let (group, job) = running_group(&mut dev, 4 * MODEL_PAGE_SIZE);
+        let gate = dev.sync_create().unwrap();
+        dev.group_submit(group, &[job]).unwrap();
+        dev.group_submit_jobs(
+            group,
+            &[JobSubmission {
+                job,
+                in_syncs: alloc::vec![SyncPoint {
+                    sync_id: gate,
+                    seq: 5,
+                }],
+                out_sync: None,
+            }],
+        )
+        .unwrap();
+        // Retiring both would pass the blocked second job.
+        assert_eq!(
+            dev.queue_retire(group, 0, 2),
+            Err(PanthorError::SyncBlocked)
+        );
+        assert_eq!(dev.group(group).unwrap().queues[0].pending_jobs, 2);
+        dev.queue_retire(group, 0, 1).unwrap();
+        assert_eq!(
+            dev.queue_retire(group, 0, 1),
+            Err(PanthorError::SyncBlocked)
+        );
+        dev.sync_signal(gate, 5).unwrap();
+        dev.queue_retire(group, 0, 1).unwrap();
+        assert_eq!(dev.group(group).unwrap().queues[0].retired_seq, 2);
     }
 }
