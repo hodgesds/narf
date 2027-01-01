@@ -53,12 +53,14 @@
 //!
 //! Temperature consequently arrives through the [`AcpmTmuTransport`]
 //! seam, in whole degrees C as the GS101 ACPM protocol returns it
-//! (Linux multiplies by 1000 for the thermal core). NARF has no
-//! ACPM mailbox transport yet (it rides with the clock/regulator
-//! lanes, #5677/#5679), so the production probe registers the
-//! sensor and its zone with readout *unresolved*: `read_temp`
-//! returns `None`, exactly as an unconverted BCM sensor does, and
-//! the probe log says so. A fabricated temperature would be worse
+//! (Linux multiplies by 1000 for the thermal core). The ACPM
+//! mailbox transport model exists (#5730), and probe now wires
+//! [`SeamTmuTransport`] over the bound census on the channel the
+//! tree states for `/acpm_tmu` — but with [`UnprovenEncoding`],
+//! no installed transport, and an encoding-unproven seam, so
+//! readout stays *unresolved*: `read_temp` returns `None`,
+//! exactly as an unconverted BCM sensor does, and the probe log
+//! says so. A fabricated temperature would be worse
 //! than none: the cpufreq evidence gate in
 //! `narf_power::acpm_cpufreq` keys DVFS enablement on trusted
 //! readout, and it must never open on invented data.
@@ -305,22 +307,160 @@ fn parse_props(
     })
 }
 
-/// The ACPM TMU transport seam: what the mailbox lane (#5677/#5679
-/// dependencies) will implement. Whole degrees C, as the GS101
+/// The ACPM TMU transport seam. Whole degrees C, as the GS101
 /// ACPM protocol returns (`acpm_tmu_get_temp` multiplies by 1000);
 /// `None` is a failed or refused read, never a guess.
 pub trait AcpmTmuTransport: Send + Sync + core::fmt::Debug {
     fn read_temp_deg(&self, sensor_id: u32) -> Option<i32>;
 }
 
-/// No transport: the production state until the ACPM mailbox
-/// lands. Readout unresolved, disclosed at probe.
+/// No transport: readout unresolved, disclosed at probe.
 #[derive(Debug)]
 pub struct NoTransport;
 
 impl AcpmTmuTransport for NoTransport {
     fn read_temp_deg(&self, _sensor_id: u32) -> Option<i32> {
         None
+    }
+}
+
+/// TMU-over-ACPM message encoding: sensor id to
+/// [`narf_drivers_platform::gs201_acpm::AcpmMessage`] and
+/// back to whole degrees C. Owned by whoever evidences
+/// the GS201 encoding; the GS101 command layout is not
+/// assumed to hold here, so the production implementation
+/// is [`UnprovenEncoding`] and no command word is invented.
+pub trait TmuEncoding: Send + Sync + core::fmt::Debug {
+    fn encode_read_temp(
+        &self,
+        sensor_id: u32,
+    ) -> Option<narf_drivers_platform::gs201_acpm::AcpmMessage>;
+    fn decode_read_temp(
+        &self,
+        sensor_id: u32,
+        response: &narf_drivers_platform::gs201_acpm::AcpmResponse,
+    ) -> Option<i32>;
+}
+
+/// No evidenced encoding: readout refuses before a
+/// message exists.
+#[derive(Debug)]
+pub struct UnprovenEncoding;
+
+impl TmuEncoding for UnprovenEncoding {
+    fn encode_read_temp(
+        &self,
+        _sensor_id: u32,
+    ) -> Option<narf_drivers_platform::gs201_acpm::AcpmMessage> {
+        None
+    }
+    fn decode_read_temp(
+        &self,
+        _sensor_id: u32,
+        _response: &narf_drivers_platform::gs201_acpm::AcpmResponse,
+    ) -> Option<i32> {
+        None
+    }
+}
+
+/// [`AcpmTmuTransport`] over the `gs201_acpm` seam, on
+/// the channel the tree states for `/acpm_tmu`. Any
+/// refusal or failure is `None` — unresolved readout,
+/// never a fabricated temperature for the DVFS gate.
+pub struct SeamTmuTransport<T, E>
+where
+    T: narf_drivers_platform::gs201_acpm::AcpmTransport,
+    E: TmuEncoding,
+{
+    seam: narf_drivers_platform::gs201_acpm::AcpmSeam<T>,
+    encoding: E,
+    channel: u32,
+}
+
+impl<T, E> core::fmt::Debug for SeamTmuTransport<T, E>
+where
+    T: narf_drivers_platform::gs201_acpm::AcpmTransport,
+    E: TmuEncoding,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SeamTmuTransport")
+            .field("channel", &self.channel)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T, E> SeamTmuTransport<T, E>
+where
+    T: narf_drivers_platform::gs201_acpm::AcpmTransport,
+    E: TmuEncoding,
+{
+    pub fn new(
+        seam: narf_drivers_platform::gs201_acpm::AcpmSeam<T>,
+        encoding: E,
+        channel: u32,
+    ) -> Self {
+        Self {
+            seam,
+            encoding,
+            channel,
+        }
+    }
+}
+
+impl<T, E> AcpmTmuTransport for SeamTmuTransport<T, E>
+where
+    T: narf_drivers_platform::gs201_acpm::AcpmTransport,
+    E: TmuEncoding,
+{
+    fn read_temp_deg(&self, sensor_id: u32) -> Option<i32> {
+        let message = self.encoding.encode_read_temp(sensor_id)?;
+        let response = self.seam.send(self.channel, &message).ok()?;
+        self.encoding.decode_read_temp(sensor_id, &response)
+    }
+}
+
+/// Production transport shape for probe: the seam adapter
+/// when the ACPM census bound and states an `/acpm_tmu`
+/// channel (encoding unproven, no transport — readout
+/// stays unresolved), else [`NoTransport`]. The channel
+/// comes from the census, never a hardcoded 9.
+#[derive(Debug)]
+pub enum ProductionTransport {
+    Seam(SeamTmuTransport<narf_drivers_platform::gs201_acpm::NoTransport, UnprovenEncoding>),
+    None(NoTransport),
+}
+
+impl AcpmTmuTransport for ProductionTransport {
+    fn read_temp_deg(&self, sensor_id: u32) -> Option<i32> {
+        match self {
+            Self::Seam(transport) => transport.read_temp_deg(sensor_id),
+            Self::None(transport) => transport.read_temp_deg(sensor_id),
+        }
+    }
+}
+
+impl ProductionTransport {
+    /// Bind from the ACPM census, when it has probed.
+    /// Returns the transport and the stated TMU channel.
+    pub fn from_bound_census() -> (Self, Option<u32>) {
+        let Some(census) = narf_drivers_platform::gs201_acpm::bound() else {
+            return (Self::None(NoTransport), None);
+        };
+        let channel = census
+            .channels
+            .iter()
+            .find(|use_| use_.path == "/acpm_tmu")
+            .map(|use_| use_.channel);
+        match channel {
+            Some(channel) => {
+                let seam = narf_drivers_platform::gs201_acpm::AcpmSeam::new(census, None, false);
+                (
+                    Self::Seam(SeamTmuTransport::new(seam, UnprovenEncoding, channel)),
+                    Some(channel),
+                )
+            }
+            None => (Self::None(NoTransport), None),
+        }
     }
 }
 
@@ -549,15 +689,18 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         },
         None => (None, None),
     };
+    let (transport, tmu_channel) = ProductionTransport::from_bound_census();
     let _ = writeln!(
         narf_console::Writer,
-        "  gs201_thermal: {} ({}) id {} @ {:#x} (ACPM readout unresolved: no mailbox transport yet)",
+        "  gs201_thermal: {} ({}) id {} @ {:#x} (ACPM readout unresolved: \
+         encoding unproven, tmu channel {:?})",
         dt.name,
         path,
         dt.id,
         dt.reg,
+        tmu_channel,
     );
-    let dev = Arc::new(Gs201Tmu::new(NoTransport, dt).with_trip_span(cold, hot));
+    let dev = Arc::new(Gs201Tmu::new(transport, dt).with_trip_span(cold, hot));
     crate::registry::hwmon_device_register_with_info(
         crate::registry::RegisteredSensor {
             name: "gs201_thermal",
