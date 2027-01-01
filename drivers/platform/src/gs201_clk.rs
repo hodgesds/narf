@@ -86,6 +86,22 @@
 //! GS201 leaf register evidence exists. The stock tree
 //! states no leaf nodes, so on panther nothing extra binds.
 //!
+//! Descriptor evidence hunt (2026-12-31, recorded in
+//! [`leaf_descriptor_evidence`]): upstream mainline *does*
+//! carry GS101 leaf tables and DT nodes for all five leaf
+//! CMUs (`clk-gs101.c`, `gs101.dtsi` — PERIC0 `0x10800000`,
+//! PERIC1 `0x10c00000`, HSI0 `0x11000000`, HSI2
+//! `0x14400000`, DPU `0x1c000000`, each with a sysreg block
+//! `+0x20000`), including critical/ignore-unused marks on
+//! clocks whose gating hangs the SoC. Upstream carries
+//! *no* GS201 clock compatibles, `gs201.dtsi`, or leaf
+//! descriptor table, and the stock panther DT states no
+//! leaf nodes at all. GS101 bases/tables are therefore
+//! evidence for GS101 only: transferring ids, offsets or
+//! critical sets to GS201 would be inventing constants,
+//! so leaf ids stay unknown and never gated here until
+//! GS201 datasheet/silicon evidence exists.
+//!
 //! Hardware validation: none yet. Fixture/model tests only;
 //! the first silicon run should compare reported rates
 //! against a known-good tree before trusting a divisor
@@ -805,6 +821,52 @@ impl HwacgSeam {
     }
 }
 
+/// What the descriptor evidence hunt found for one leaf
+/// CMU. The GS101 bases are upstream `gs101.dtsi` facts;
+/// they are recorded so a future GS201 readout has
+/// something concrete to confirm or refute, and for no
+/// other purpose: nothing in this driver dereferences
+/// them, and `may_gate` is false for every leaf kind.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LeafDescriptorEvidence {
+    /// Which leaf CMU.
+    pub kind: CmuKind,
+    /// Upstream GS101 CMU base (`gs101.dtsi`).
+    pub gs101_cmu_base: u64,
+    /// Upstream GS101 sysreg base (`gs101.dtsi`).
+    pub gs101_sysreg_base: u64,
+    /// A GS201 descriptor table (ids/offsets/critical set)
+    /// is evidenced. False for every leaf kind today: no
+    /// upstream GS201 clock binding/table exists and the
+    /// stock panther DT states no leaf nodes.
+    pub gs201_descriptor_proven: bool,
+    /// This provider may gate a leaf clock. False until a
+    /// descriptor table *and* its critical set are
+    /// evidenced for the silicon the tree describes.
+    pub may_gate: bool,
+}
+
+/// Leaf descriptor evidence by kind; `None` for non-leaf
+/// kinds (TOP/APM/MISC have transcribed tables, the vendor
+/// node is ACPM-owned).
+pub fn leaf_descriptor_evidence(kind: CmuKind) -> Option<LeafDescriptorEvidence> {
+    let (cmu, sysreg) = match kind {
+        CmuKind::Peric0 => (0x1080_0000, 0x1082_0000),
+        CmuKind::Peric1 => (0x10c0_0000, 0x10c2_0000),
+        CmuKind::Hsi0 => (0x1100_0000, 0x1102_0000),
+        CmuKind::Hsi2 => (0x1440_0000, 0x1442_0000),
+        CmuKind::Dpu => (0x1c00_0000, 0x1c02_0000),
+        CmuKind::Top | CmuKind::Apm | CmuKind::Misc | CmuKind::Vendor => return None,
+    };
+    Some(LeafDescriptorEvidence {
+        kind,
+        gs101_cmu_base: cmu,
+        gs101_sysreg_base: sysreg,
+        gs201_descriptor_proven: false,
+        may_gate: false,
+    })
+}
+
 /// A leaf-CMU provider (PERIC0/1, HSI0/2, DPU, #5730).
 ///
 /// Evidence discipline, same as the vendor node: the stock
@@ -840,6 +902,13 @@ pub struct LeafProvider {
 }
 
 impl LeafProvider {
+    /// Descriptor evidence for this leaf kind: GS101
+    /// bases on record, GS201 table unproven, gating
+    /// refused. See [`leaf_descriptor_evidence`].
+    pub fn descriptor_evidence(&self) -> Option<LeafDescriptorEvidence> {
+        leaf_descriptor_evidence(self.kind)
+    }
+
     /// Rate of a named DT parent (`oscclk`, `bus`, `ip`,
     /// ...), when the tree wired it and its provider can
     /// state a rate.

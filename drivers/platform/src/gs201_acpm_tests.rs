@@ -179,7 +179,10 @@ impl AcpmTransport for Arc<Mock> {
 
 fn smoke_gs201_acpm_refusal_order() -> TestResult {
     let census = census_dt(&panther_tree());
-    let message = AcpmMessage { words: vec![1, 2] };
+    let message = AcpmMessage {
+        words: vec![1, 2],
+        response_words: 1,
+    };
     // Encoding unproven: transport never consulted, even
     // for a known channel with a working mock installed.
     let mock = Arc::new(Mock::default());
@@ -247,3 +250,369 @@ kernel_test_in!(
     "drivers/platform/gs201_acpm",
     smoke_gs201_acpm_census_refusals
 );
+
+// ---- Mailbox transport fixture ---------------------------
+//
+// SRAM layout: initdata at 0xa000 (the stock value),
+// descriptor table at 0xa100, two channels (1 = polling,
+// 9 = interrupt-completion), qlen 4, mlen 32. The mock
+// firmware answers on doorbell: it drains every pending TX
+// slot into the RX ring, preserving the sequence field.
+
+const FIX_SRAM_LEN: u32 = 0x1_0000;
+const FIX_CHANS: u32 = 0xa100;
+const FIX_QLEN: u32 = 4;
+const FIX_MLEN: u32 = 32;
+
+#[derive(Debug)]
+struct MockHardware {
+    sram: IrqSafeSpinLock<Vec<u32>>,
+    reg_writes: IrqSafeSpinLock<Vec<(u32, u32)>>,
+    respond: IrqSafeSpinLock<bool>,
+}
+
+impl MockHardware {
+    fn new() -> Arc<Self> {
+        let hw = Arc::new(Self {
+            sram: IrqSafeSpinLock::new(vec![0; (FIX_SRAM_LEN / 4) as usize]),
+            reg_writes: IrqSafeSpinLock::new(Vec::new()),
+            respond: IrqSafeSpinLock::new(true),
+        });
+        hw.set(GS101_INITDATA_BASE + SHMEM_CHANS_OFFSET, FIX_CHANS);
+        hw.set(GS101_INITDATA_BASE + SHMEM_NUM_CHANS_OFFSET, 2);
+        // Channel 1 (polling): TX base 0xb000, RX base
+        // 0xb100, index words at 0xb200..
+        hw.descriptor(0, 1, 0xb000, 0xb100, 0xb200, 1);
+        // Channel 9 (interrupt completion).
+        hw.descriptor(1, 9, 0xc000, 0xc100, 0xc200, 0);
+        hw
+    }
+
+    fn set(&self, offset: u32, value: u32) {
+        self.sram.lock()[(offset / 4) as usize] = value;
+    }
+
+    fn get(&self, offset: u32) -> u32 {
+        self.sram.lock()[(offset / 4) as usize]
+    }
+
+    /// Descriptor `index`: AP TX queue at `tx_base` with
+    /// rear/front words at `idx`/`idx+4`, AP RX queue at
+    /// `rx_base` with rear/front at `idx+8`/`idx+12`.
+    fn descriptor(&self, index: u32, id: u32, tx_base: u32, rx_base: u32, idx: u32, poll: u32) {
+        let desc = FIX_CHANS + index * CHAN_DESC_SIZE;
+        let field = |word: u32, value: u32| self.set(desc + word * 4, value);
+        field(0, id);
+        field(4, idx); // rx_rear  = AP TX rear
+        field(5, idx + 4); // rx_front = AP TX front
+        field(6, tx_base);
+        field(10, idx + 8); // tx_rear  = AP RX rear
+        field(11, idx + 12); // tx_front = AP RX front
+        field(12, rx_base);
+        field(13, FIX_QLEN);
+        field(14, FIX_MLEN);
+        field(17, poll);
+    }
+
+    /// Firmware step for channel 1: answer every pending
+    /// TX slot, in order.
+    fn firmware_step(&self) {
+        let respond = *self.respond.lock();
+        if !respond {
+            return;
+        }
+        let mut sram = self.sram.lock();
+        let word = |sram: &Vec<u32>, offset: u32| sram[(offset / 4) as usize];
+        let tx_rear = word(&sram, 0xb200);
+        let tx_front = word(&sram, 0xb204);
+        let mut rx_front = word(&sram, 0xb20c);
+        let mut slot = tx_rear;
+        while slot != tx_front {
+            let tx_base = 0xb000 + slot * FIX_MLEN;
+            let rx_base = 0xb100 + rx_front * FIX_MLEN;
+            let w0 = word(&sram, tx_base);
+            let w1 = word(&sram, tx_base + 4);
+            sram[(rx_base / 4) as usize] = w0;
+            sram[((rx_base + 4) / 4) as usize] = w1 + 1;
+            sram[((rx_base + 8) / 4) as usize] = 0xabcd;
+            rx_front = (rx_front + 1) % FIX_QLEN;
+            slot = (slot + 1) % FIX_QLEN;
+        }
+        sram[(0xb200 / 4) as usize] = tx_front;
+        sram[(0xb20c / 4) as usize] = rx_front;
+    }
+}
+
+impl WordIo for Arc<MockHardware> {
+    fn read32(&self, offset: u32) -> Result<u32, AcpmError> {
+        if offset % 4 != 0 || offset + 4 > FIX_SRAM_LEN {
+            return Err(AcpmError::FirmwareDataInvalid);
+        }
+        Ok(self.get(offset))
+    }
+    fn write32(&self, offset: u32, value: u32) -> Result<(), AcpmError> {
+        if offset % 4 != 0 || offset + 4 > FIX_SRAM_LEN {
+            return Err(AcpmError::FirmwareDataInvalid);
+        }
+        self.set(offset, value);
+        Ok(())
+    }
+}
+
+/// Mailbox register window over the same mock: doorbell
+/// writes trigger the firmware step.
+#[derive(Debug)]
+struct MockRegs(Arc<MockHardware>);
+
+impl WordIo for MockRegs {
+    fn read32(&self, _offset: u32) -> Result<u32, AcpmError> {
+        Ok(0)
+    }
+    fn write32(&self, offset: u32, value: u32) -> Result<(), AcpmError> {
+        self.0.reg_writes.lock().push((offset, value));
+        if offset == MBOX_INTGR1 {
+            self.0.firmware_step();
+        }
+        Ok(())
+    }
+}
+
+fn fix_transport(
+    hw: &Arc<MockHardware>,
+    poll_attempts: u32,
+) -> Result<MailboxTransport<Arc<MockHardware>, MockRegs>, AcpmError> {
+    MailboxTransport::new(
+        hw.clone(),
+        MockRegs(hw.clone()),
+        FIX_SRAM_LEN,
+        GS101_INITDATA_BASE,
+        poll_attempts,
+    )
+}
+
+fn smoke_gs201_acpm_mailbox_roundtrip() -> TestResult {
+    let hw = MockHardware::new();
+    // Descriptor parse: geometry and the TX/RX name swap.
+    let channels = match parse_firmware_channels(&hw, FIX_SRAM_LEN, GS101_INITDATA_BASE) {
+        Ok(channels) => channels,
+        Err(_) => return TestResult::Fail("descriptor parse"),
+    };
+    if channels.len() != 2
+        || channels[0].id != 1
+        || !channels[0].poll_completion
+        || channels[0].tx.base_offset != 0xb000
+        || channels[0].rx.base_offset != 0xb100
+        || channels[0].qlen != FIX_QLEN
+        || channels[0].mlen != FIX_MLEN
+        || channels[1].id != 9
+        || channels[1].poll_completion
+    {
+        return TestResult::Fail("descriptor fields");
+    }
+    let transport = match fix_transport(&hw, 16) {
+        Ok(transport) => transport,
+        Err(_) => return TestResult::Fail("transport arms"),
+    };
+    // Arming masks AP-side interrupts, rings nothing.
+    if hw.reg_writes.lock().as_slice() != [(MBOX_INTMR0, MBOX_CHANNEL_MASK)] {
+        return TestResult::Fail("mask on arm");
+    }
+    let message = AcpmMessage {
+        words: vec![0x10, 41],
+        response_words: 3,
+    };
+    let response = match transport.transact(1, &message) {
+        Ok(response) => response,
+        Err(_) => return TestResult::Fail("roundtrip"),
+    };
+    // Sequence 1 stamped into word 0, reply sized exactly.
+    if response.words != vec![(1 << SEQNUM_SHIFT) | 0x10, 42, 0xabcd] {
+        return TestResult::Fail("response words");
+    }
+    // Doorbell rang channel 1 exactly once; TX slot was
+    // zero-filled past the message; fronts advanced.
+    if hw.reg_writes.lock().as_slice() != [(MBOX_INTMR0, MBOX_CHANNEL_MASK), (MBOX_INTGR1, 1 << 1)]
+        || hw.get(0xb000 + 8) != 0
+        || hw.get(0xb204) != 1
+        || hw.get(0xb208) != 1
+    {
+        return TestResult::Fail("doorbell and ring state");
+    }
+    // Second transfer takes sequence 2.
+    let response = match transport.transact(1, &message) {
+        Ok(response) => response,
+        Err(_) => return TestResult::Fail("second roundtrip"),
+    };
+    if response.words.first() != Some(&((2 << SEQNUM_SHIFT) | 0x10)) {
+        return TestResult::Fail("sequence increments");
+    }
+    // Refusals: unknown channel, interrupt channel, empty
+    // and oversized messages — none rings the doorbell.
+    let writes_before = hw.reg_writes.lock().len();
+    if transport.transact(7, &message) != Err(AcpmError::UnknownChannel)
+        || transport.transact(9, &message) != Err(AcpmError::InterruptModeUnsupported)
+        || transport.transact(
+            1,
+            &AcpmMessage {
+                words: Vec::new(),
+                response_words: 1,
+            },
+        ) != Err(AcpmError::InvalidMessage)
+        || transport.transact(
+            1,
+            &AcpmMessage {
+                words: vec![0; 9],
+                response_words: 1,
+            },
+        ) != Err(AcpmError::MessageTooLarge)
+        || hw.reg_writes.lock().len() != writes_before
+    {
+        return TestResult::Fail("transport refusals");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/gs201_acpm",
+    smoke_gs201_acpm_mailbox_roundtrip
+);
+
+fn smoke_gs201_acpm_mailbox_timeout_and_late_drain() -> TestResult {
+    let hw = MockHardware::new();
+    *hw.respond.lock() = false;
+    let transport = match fix_transport(&hw, 3) {
+        Ok(transport) => transport,
+        Err(_) => return TestResult::Fail("transport arms"),
+    };
+    let message = AcpmMessage {
+        words: vec![0x20, 1],
+        response_words: 2,
+    };
+    if transport.transact(1, &message) != Err(AcpmError::Timeout) {
+        return TestResult::Fail("silent firmware times out");
+    }
+    // Firmware wakes: the next transfer drains the late
+    // sequence-1 reply and returns its own sequence-2
+    // reply, never aliasing the two.
+    *hw.respond.lock() = true;
+    let response = match transport.transact(1, &message) {
+        Ok(response) => response,
+        Err(_) => return TestResult::Fail("late drain roundtrip"),
+    };
+    if response.words != vec![(2 << SEQNUM_SHIFT) | 0x20, 2] {
+        return TestResult::Fail("late reply not aliased");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/gs201_acpm",
+    smoke_gs201_acpm_mailbox_timeout_and_late_drain
+);
+
+fn smoke_gs201_acpm_mailbox_malformed() -> TestResult {
+    // Each mutation refuses the whole table.
+    for (offset, value) in [
+        (GS101_INITDATA_BASE + SHMEM_NUM_CHANS_OFFSET, 0),
+        (GS101_INITDATA_BASE + SHMEM_NUM_CHANS_OFFSET, 17),
+        (GS101_INITDATA_BASE + SHMEM_CHANS_OFFSET, FIX_SRAM_LEN - 4),
+        (FIX_CHANS + 13 * 4, 0),           // qlen 0
+        (FIX_CHANS + 14 * 4, 30),          // mlen unaligned
+        (FIX_CHANS + 14 * 4, 0x1_0000),    // mlen over bound
+        (FIX_CHANS + 6 * 4, FIX_SRAM_LEN), // TX ring outside SRAM
+        (FIX_CHANS + CHAN_DESC_SIZE, 1),   // duplicate id
+        (FIX_CHANS, 16),                   // id past doorbell
+    ] {
+        let hw = MockHardware::new();
+        hw.set(offset, value);
+        if parse_firmware_channels(&hw, FIX_SRAM_LEN, GS101_INITDATA_BASE)
+            != Err(AcpmError::FirmwareDataInvalid)
+        {
+            return TestResult::Fail("malformed descriptor refuses");
+        }
+    }
+    // Queue full: TX rear already at the next front.
+    let hw = MockHardware::new();
+    hw.set(0xb200, 1);
+    let transport = match fix_transport(&hw, 3) {
+        Ok(transport) => transport,
+        Err(_) => return TestResult::Fail("transport arms"),
+    };
+    let message = AcpmMessage {
+        words: vec![0x30],
+        response_words: 1,
+    };
+    if transport.transact(1, &message) != Err(AcpmError::QueueFull) {
+        return TestResult::Fail("full queue refuses");
+    }
+    // Corrupt RX slot (sequence 0): refuse, ring untouched,
+    // no doorbell.
+    let hw = MockHardware::new();
+    hw.set(0xb20c, 1); // RX front: one pending slot
+    hw.set(0xb100, 0); // its sequence field is 0
+    let transport = match fix_transport(&hw, 3) {
+        Ok(transport) => transport,
+        Err(_) => return TestResult::Fail("transport arms"),
+    };
+    let writes_before = hw.reg_writes.lock().len();
+    if transport.transact(1, &message) != Err(AcpmError::FirmwareDataInvalid)
+        || hw.get(0xb208) != 0
+        || hw.reg_writes.lock().len() != writes_before
+    {
+        return TestResult::Fail("corrupt rx refuses untouched");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/gs201_acpm",
+    smoke_gs201_acpm_mailbox_malformed
+);
+
+fn smoke_gs201_acpm_mailbox_plan() -> TestResult {
+    // Panther vendor shape: plan describes the windows,
+    // claims nothing.
+    let census = census_dt(&panther_tree());
+    let plan = match census.mailbox_plan() {
+        Ok(plan) => plan,
+        Err(_) => return TestResult::Fail("panther plan"),
+    };
+    if plan.mailbox != (0x1821_0000, 0x1000)
+        || plan.sram != (0x1850_0000, 0x4_8000)
+        || plan.initdata_base != GS101_INITDATA_BASE
+    {
+        return TestResult::Fail("plan fields");
+    }
+    // No ACPM in tree: no plan.
+    if AcpmCensus::default().mailbox_plan() != Err(AcpmError::InvalidDeviceTree) {
+        return TestResult::Fail("empty census has no plan");
+    }
+    // Upstream GS101 shape: phandles recorded, plan refuses
+    // (window resolution is the gated install step).
+    let two = be(&[2]);
+    let one = be(&[1]);
+    let mboxes = be(&[0x51]);
+    let shmem = be(&[0x52]);
+    let blob = build_rooted(
+        &[("#address-cells", &two[..]), ("#size-cells", &one[..])],
+        &[TreeNode {
+            name: "power-management",
+            props: &[
+                ("compatible", b"google,gs101-acpm-ipc\0"),
+                ("mboxes", &mboxes[..]),
+                ("shmem", &shmem[..]),
+            ],
+            children: &[],
+        }],
+    );
+    let census = census_dt(&blob);
+    let ipc = match &census.ipc {
+        Some(ipc) => ipc,
+        None => return TestResult::Fail("gs101 ipc census"),
+    };
+    if ipc.mbox_phandle != Some(0x51) || ipc.shmem_phandle != Some(0x52) {
+        return TestResult::Fail("gs101 phandles");
+    }
+    if census.mailbox_plan() != Err(AcpmError::InvalidDeviceTree) {
+        return TestResult::Fail("gs101 shape has no vendor plan");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/gs201_acpm", smoke_gs201_acpm_mailbox_plan);
