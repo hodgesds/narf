@@ -46,8 +46,8 @@ fn dequeue_handler_waiter(
     tid: u64,
     waker: Waker,
 ) -> Result<FutexWaiter, &'static str> {
-    let wait = Arc::new(FutexQ::new(core::iter::once(key)));
-    futex_queue(key, tid, 0, waker, FUTEX_BITSET_MATCH_ANY, &wait);
+    let wait = Arc::new(FutexQ::new(core::iter::once(key)).expect("test futex locations"));
+    futex_queue(key, tid, 0, waker, FUTEX_BITSET_MATCH_ANY, &wait).expect("test futex queue");
     let mut bucket = futex_wait_bucket(key).values.lock();
     let handle =
         futex_select_waiter(&bucket, key, FUTEX_BITSET_MATCH_ANY).ok_or("waiter missing")?;

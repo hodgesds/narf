@@ -49,6 +49,10 @@ pub fn aarch64::trap::irq_stack_report() -> Option<IrqStackReport>;
 extern "C" fn rust_aarch64_bad_stack(frame: &mut TrapFrame, old_sp: u64);
 ```
 
+On both architectures a kernel data fault at the instruction identified by
+`narf_arch::fixup_user_load32` returns a failed load before demand paging.
+Every other instruction and user-mode fault follows the usual fault path.
+
 Production x86 boot enables tickless idle on capable local clockevents.
 `nohz=off` retains periodic ticks; the former `nohz_idle` flag remains accepted
 as an alias for the default. The power initcall installs the predictive idle

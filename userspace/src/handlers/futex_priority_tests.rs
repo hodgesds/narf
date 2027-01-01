@@ -41,10 +41,11 @@ impl Words {
 fn wait(thread: &Thread, uaddrs: &[u64]) -> Outcome<Arc<FutexQ>> {
     let keys = uaddrs.iter().map(|&uaddr| get_futex_key(true, uaddr));
     let keys: Vec<FutexKey> = keys.collect::<Result<_, _>>().map_err(|_| "no futex key")?;
-    let q = Arc::new(FutexQ::new(keys.iter().copied()));
+    let q = Arc::new(FutexQ::new(keys.iter().copied()).expect("test futex locations"));
     for (index, &key) in keys.iter().enumerate() {
         let waker = core::task::Waker::noop().clone();
-        futex_queue(key, thread.id(), index, waker, FUTEX_BITSET_MATCH_ANY, &q);
+        futex_queue(key, thread.id(), index, waker, FUTEX_BITSET_MATCH_ANY, &q)
+            .expect("test futex queue");
     }
     Ok(q)
 }

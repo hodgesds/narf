@@ -277,19 +277,7 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
                     return;
                 }
             };
-            if op == FUTEX_CMP_REQUEUE {
-                match futex_read_user_word(uaddr) {
-                    Some(cur) if cur == args.arg5 as u32 => {}
-                    Some(_) => {
-                        ctx.set_return(SyscallReturn::ok((-EAGAIN) as u64));
-                        return;
-                    }
-                    None => {
-                        ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-                        return;
-                    }
-                }
-            }
+            let compare = (op == FUTEX_CMP_REQUEUE).then_some((uaddr, u64::from(args.arg5 as u32)));
             // Sample the destination word for the movers' park-loop word
             // re-validation: a requeued waiter now waits for *uaddr2 to
             // change (the mutex handoff), so its expected value must be
@@ -301,7 +289,8 @@ pub(crate) fn sys_futex(ctx: &mut dyn TrapContext) {
             // userspace and re-evaluates there (spurious, never lost).
             let new_val = futex_read_user_word(uaddr2).unwrap_or(0);
             let n_move = args.arg3 as u32;
-            let done = futex_requeue_waiters_keyed(key, key2, uaddr2, val, n_move, new_val);
+            let done =
+                futex_requeue_waiters_keyed(key, key2, uaddr2, val, n_move, new_val, compare);
             ctx.set_return(match done {
                 Ok((woken, moved)) => SyscallReturn::ok((woken + moved) as u64),
                 Err(errno) => errno_ret(errno),

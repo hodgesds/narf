@@ -3063,15 +3063,21 @@ within one bucket.
 Legacy park-loop registration/refresh searches that bucket by task identity.
 Requeue merges a duplicate legacy registration for the same task/key in place.
 Generation-checked handles prevent stale cancellation from removing a reused
-slot. A requeue updates the saved key and handle under both bucket locks;
-unqueue revalidates that location after locking. A cross-bucket mover goes where
+slot. Aligned 32-bit loads read each futex word in one instruction. An ordinary
+requeue holds both bucket locks in ascending order for the optional comparison,
+wake selection and move. A missing page releases the locks for fault service
+and the comparison repeats under the locks. A failed comparison leaves both
+queues and their wake generations unchanged. Notification follows publication
+of the new locations and release of both locks. Unqueue revalidates the
+location after locking. A cross-bucket mover goes where
 its priority belongs, behind its equals; same-bucket movers keep their
 positions, matching Linux. The
 single-word wait stores its location inline; vector waits allocate a location
-array. Bucket arenas retain their high-water capacity for reuse. Each bucket
-counts the arrivals, and each entry has its number, so a requeue that has to
-sleep between two waiters moves only those that were there when it compared the
-word.
+array. Bucket arenas retain their high-water capacity for reuse. Wait storage,
+bucket growth and wake batches use fallible allocation outside bucket and cache
+locks. The locked operation checks space again before changing the queue.
+Each bucket numbers its arrivals. A PI requeue that sleeps between two waiters
+moves only waiters present when it compared the word.
 
 An absolute timeout of any futex wait belongs to its clock: when
 `CLOCK_REALTIME` is set, the deadline moves with it (Linux `futex_setup_timer`).

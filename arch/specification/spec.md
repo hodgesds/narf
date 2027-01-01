@@ -101,6 +101,11 @@ identity is the full APIC ID, which likewise makes each thread its own core.
 `cpu_amd_die_node(cpu)` returns the hardware node ID on AMD/Hygon packages
 with more than one node.
 
+`load_user_u32_nofault(address)` reads an aligned word with acquire ordering.
+The caller validates the user range. A kernel data fault at this one instruction
+goes through `fixup_user_load32` before demand paging and returns `None`.
+Callers that need to page the word in must release their locks first.
+
 `access_user_u64_guarded(address, write)` performs one aligned atomic user
 qword access: `None` loads with acquire ordering, `Some(value)` stores with
 release ordering and returns that value. The unsafe caller validates the

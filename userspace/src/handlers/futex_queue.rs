@@ -30,7 +30,27 @@ struct Slot<T> {
     value: Option<T>,
 }
 
+/// Private storage allocated and retired without the IRQ-safe bucket lock.
+/// Slot indices and generations survive a change of backing allocation.
+/// Based on NARF userspace/src/handlers/futex_queue.rs at 6d7d1c5d63.
+pub(super) struct Spare<T>(Vec<Slot<T>>);
+
+impl<T> Spare<T> {
+    pub(super) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(super) fn reserve(
+        &mut self,
+        slots: usize,
+    ) -> Result<(), alloc::collections::TryReserveError> {
+        debug_assert!(self.0.is_empty());
+        self.0.try_reserve_exact(slots)
+    }
+}
+
 pub(super) struct Queue<T> {
+    live: usize,
     slots: Vec<Slot<T>>,
     head: Option<usize>,
     tail: Option<usize>,
@@ -41,12 +61,35 @@ pub(super) struct Queue<T> {
 impl<T> Queue<T> {
     pub(super) const fn new() -> Self {
         Self {
+            live: 0,
             slots: Vec::new(),
             head: None,
             tail: None,
             free: None,
             arrivals: 0,
         }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.live
+    }
+
+    /// Called under the bucket lock. Include free-list entries when sizing
+    /// the available space. On failure tell the caller how much to prepare
+    /// before taking the lock again. On success leave the old buffer in spare.
+    pub(super) fn make_room(&mut self, count: usize, spare: &mut Spare<T>) -> Result<(), usize> {
+        let need = self.live.saturating_add(count);
+        if need <= self.slots.capacity() {
+            return Ok(());
+        }
+        if need > spare.0.capacity() {
+            return Err(need.max(self.slots.capacity().saturating_mul(2)).max(4));
+        }
+        // need exceeds even the current capacity, so append cannot grow.
+        debug_assert!(spare.0.is_empty());
+        spare.0.append(&mut self.slots);
+        core::mem::swap(&mut self.slots, &mut spare.0);
+        Ok(())
     }
 
     /// How many have arrived so far.
@@ -115,6 +158,8 @@ impl<T> Queue<T> {
     }
 
     fn insert(&mut self, value: T, prev: Option<usize>, next: Option<usize>) -> Handle {
+        debug_assert!(self.live < self.slots.capacity());
+        self.live += 1;
         self.arrivals += 1;
         let arrival = self.arrivals;
         let index = if let Some(index) = self.free {
@@ -157,6 +202,7 @@ impl<T> Queue<T> {
             return None;
         }
         let value = slot.value.take()?;
+        self.live -= 1;
         let (prev, next) = (slot.prev, slot.next);
         slot.prev = None;
         slot.next = self.free;

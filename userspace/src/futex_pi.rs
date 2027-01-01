@@ -464,9 +464,13 @@ impl PiFutex {
     }
 
     /// `__futex_queue`, for a `task` that has a use of the state.
-    fn queue(self: &Arc<Self>, task: u64) {
+    fn queue(self: &Arc<Self>, task: u64) -> Result<(), i64> {
         with_links(task, |links| links.locking = Some(self.clone()));
-        futex_queue_pi(self.key, task);
+        if let Err(errno) = futex_queue_pi(self.key, task) {
+            self.detach(self.state.lock(), task);
+            return Err(errno);
+        }
+        Ok(())
     }
 
     /// `fixup_pi_state_owner`: make the word name `task`, which has the lock now
@@ -593,7 +597,7 @@ pub(crate) fn lock(uaddr: u64, key: FutexKey, trylock: bool) -> Result<Option<Wa
         match futex.0.lock_atomic(uaddr, task, false)? {
             Atomic::Acquired => return Ok(None),
             Atomic::Attached => {
-                futex.0.queue(task);
+                futex.0.queue(task)?;
                 break word;
             }
             Atomic::Changed => {}
@@ -777,7 +781,10 @@ pub(crate) fn wait_requeue(
         waker: IrqSafeSpinLock::new(None),
     });
     with_links(task, |links| links.requeue = Some(waiter.clone()));
-    futex_queue_requeue_pi(key, task, waiter.clone());
+    if let Err(errno) = futex_queue_requeue_pi(key, task, waiter.clone()) {
+        with_links(task, |links| links.requeue = None);
+        return Err(errno);
+    }
     let waiting = RequeueWaiting {
         waiter,
         waiting: Waiting {
@@ -1011,7 +1018,10 @@ impl PiFutex {
                 return Err(EDEADLK);
             }
         }
-        futex_requeue_pi(waiter.key, self.key, task);
+        if let Err(errno) = futex_requeue_pi(waiter.key, self.key, task) {
+            self.abandon(task);
+            return Err(errno);
+        }
         if !waiter.leave_for(Place::Moved) {
             self.abandon(task);
             return Ok(None);

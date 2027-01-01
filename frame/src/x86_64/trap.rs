@@ -2358,6 +2358,10 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // The protection key that the access violated.
     let mut refusing_key = None;
     if frame.vector == 14 {
+        // An in-atomic uaccess must never reach demand paging or reclaim.
+        if frame.cs & 3 == 0 && narf_arch::fixup_user_load32(&mut frame.rip) {
+            return;
+        }
         // Count the fault for the faulting task: the per-CPU total moves
         // here (every #PF, kernel or user — the existing shape), and any
         // task-bound page-faults event tracking the task is attributed
