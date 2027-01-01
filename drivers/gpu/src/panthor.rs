@@ -216,11 +216,15 @@ pub fn firmware_path(identity: GpuIdentity) -> Option<String> {
     firmware_selection(identity).ok().map(|s| s.path)
 }
 
-/// Panthor uAPI operations, by name. Numeric ioctl ids and
-/// struct layouts are **unresolved** in this slice: they must
-/// be grounded against `include/uapi/drm/panthor_drm.h`
-/// before any userspace ABI is exposed, so no discriminant
-/// values are assigned here.
+/// Panthor uAPI operations with their numeric ids from
+/// `enum drm_panthor_ioctl_id` in the public
+/// `include/uapi/drm/panthor_drm.h` (grounded 2027-01-01;
+/// ids are append-only upstream, never reordered or reused).
+/// The full ioctl number additionally encodes direction and
+/// struct size (`DRM_IOWR(DRM_COMMAND_BASE + id, struct)`);
+/// struct layouts stay unresolved here, so this model exposes
+/// ids only and refuses unknown ones rather than guessing a
+/// size. No userspace ABI is wired up by this slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanthorIoctl {
     DevQuery,
@@ -235,6 +239,197 @@ pub enum PanthorIoctl {
     GroupSubmit,
     GroupGetState,
     TilerHeapCreate,
+    TilerHeapDestroy,
+    BoSetLabel,
+    SetUserMmioOffset,
+    BoSync,
+    BoQueryInfo,
+}
+
+impl PanthorIoctl {
+    /// Every ioctl id the grounded header declares, in order.
+    pub const ALL: [PanthorIoctl; 17] = [
+        PanthorIoctl::DevQuery,
+        PanthorIoctl::VmCreate,
+        PanthorIoctl::VmDestroy,
+        PanthorIoctl::VmBind,
+        PanthorIoctl::VmGetState,
+        PanthorIoctl::BoCreate,
+        PanthorIoctl::BoMmapOffset,
+        PanthorIoctl::GroupCreate,
+        PanthorIoctl::GroupDestroy,
+        PanthorIoctl::GroupSubmit,
+        PanthorIoctl::GroupGetState,
+        PanthorIoctl::TilerHeapCreate,
+        PanthorIoctl::TilerHeapDestroy,
+        PanthorIoctl::BoSetLabel,
+        PanthorIoctl::SetUserMmioOffset,
+        PanthorIoctl::BoSync,
+        PanthorIoctl::BoQueryInfo,
+    ];
+
+    /// Numeric `DRM_PANTHOR_*` id.
+    pub const fn id(self) -> u32 {
+        match self {
+            PanthorIoctl::DevQuery => 0,
+            PanthorIoctl::VmCreate => 1,
+            PanthorIoctl::VmDestroy => 2,
+            PanthorIoctl::VmBind => 3,
+            PanthorIoctl::VmGetState => 4,
+            PanthorIoctl::BoCreate => 5,
+            PanthorIoctl::BoMmapOffset => 6,
+            PanthorIoctl::GroupCreate => 7,
+            PanthorIoctl::GroupDestroy => 8,
+            PanthorIoctl::GroupSubmit => 9,
+            PanthorIoctl::GroupGetState => 10,
+            PanthorIoctl::TilerHeapCreate => 11,
+            PanthorIoctl::TilerHeapDestroy => 12,
+            PanthorIoctl::BoSetLabel => 13,
+            PanthorIoctl::SetUserMmioOffset => 14,
+            PanthorIoctl::BoSync => 15,
+            PanthorIoctl::BoQueryInfo => 16,
+        }
+    }
+
+    /// Decode a numeric id. Ids past the grounded header are
+    /// refused, not mapped to a guessed operation: a newer
+    /// Mesa against this model must fail loudly.
+    pub const fn from_id(id: u32) -> Option<PanthorIoctl> {
+        match id {
+            0 => Some(PanthorIoctl::DevQuery),
+            1 => Some(PanthorIoctl::VmCreate),
+            2 => Some(PanthorIoctl::VmDestroy),
+            3 => Some(PanthorIoctl::VmBind),
+            4 => Some(PanthorIoctl::VmGetState),
+            5 => Some(PanthorIoctl::BoCreate),
+            6 => Some(PanthorIoctl::BoMmapOffset),
+            7 => Some(PanthorIoctl::GroupCreate),
+            8 => Some(PanthorIoctl::GroupDestroy),
+            9 => Some(PanthorIoctl::GroupSubmit),
+            10 => Some(PanthorIoctl::GroupGetState),
+            11 => Some(PanthorIoctl::TilerHeapCreate),
+            12 => Some(PanthorIoctl::TilerHeapDestroy),
+            13 => Some(PanthorIoctl::BoSetLabel),
+            14 => Some(PanthorIoctl::SetUserMmioOffset),
+            15 => Some(PanthorIoctl::BoSync),
+            16 => Some(PanthorIoctl::BoQueryInfo),
+            _ => None,
+        }
+    }
+
+    /// Whether this model implements the operation's object
+    /// semantics. The rest are named and id-grounded but
+    /// refuse at the wiring seam until their slice lands;
+    /// `SetUserMmioOffset` additionally needs the user-MMIO
+    /// page policy, which is a silicon/security call.
+    pub const fn modelled(self) -> bool {
+        matches!(
+            self,
+            PanthorIoctl::VmCreate
+                | PanthorIoctl::VmDestroy
+                | PanthorIoctl::VmBind
+                | PanthorIoctl::BoCreate
+                | PanthorIoctl::GroupCreate
+                | PanthorIoctl::GroupDestroy
+                | PanthorIoctl::GroupSubmit
+                | PanthorIoctl::TilerHeapCreate
+        )
+    }
+}
+
+/// `enum drm_panthor_dev_query_type` values, same grounding
+/// as [`PanthorIoctl`]. Query payload structs are not
+/// modelled: their fields are firmware/silicon facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevQueryType {
+    GpuInfo,
+    CsifInfo,
+    TimestampInfo,
+    GroupPrioritiesInfo,
+}
+
+impl DevQueryType {
+    /// Numeric `DRM_PANTHOR_DEV_QUERY_*` value.
+    pub const fn value(self) -> u32 {
+        match self {
+            DevQueryType::GpuInfo => 0,
+            DevQueryType::CsifInfo => 1,
+            DevQueryType::TimestampInfo => 2,
+            DevQueryType::GroupPrioritiesInfo => 3,
+        }
+    }
+
+    /// Decode a query type; unknown values refuse.
+    pub const fn from_value(value: u32) -> Option<DevQueryType> {
+        match value {
+            0 => Some(DevQueryType::GpuInfo),
+            1 => Some(DevQueryType::CsifInfo),
+            2 => Some(DevQueryType::TimestampInfo),
+            3 => Some(DevQueryType::GroupPrioritiesInfo),
+            _ => None,
+        }
+    }
+}
+
+/// One decoded `drm_panthor_sync_op` flags word
+/// (`enum drm_panthor_sync_op_flags`, same grounding):
+/// handle type in the low byte (0 = binary syncobj,
+/// 1 = timeline syncobj), signal in bit 31, wait otherwise.
+/// Every other bit is undefined in the grounded header and
+/// refuses, per the header's padding/flags discipline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncOpFlags {
+    /// Timeline syncobj (vs binary).
+    pub timeline: bool,
+    /// Signal operation (vs wait).
+    pub signal: bool,
+}
+
+/// Decode sync-op flags plus the timeline value rule: the
+/// header makes `timeline_value` must-be-zero for binary
+/// syncobjs, so a nonzero value there refuses.
+pub fn decode_sync_op(flags: u32, timeline_value: u64) -> Result<SyncOpFlags, PanthorError> {
+    const TYPE_MASK: u32 = 0xff;
+    const SIGNAL: u32 = 1 << 31;
+    if flags & !(TYPE_MASK | SIGNAL) != 0 {
+        return Err(PanthorError::InvalidArgument);
+    }
+    let timeline = match flags & TYPE_MASK {
+        0 => false,
+        1 => true,
+        _ => return Err(PanthorError::InvalidArgument),
+    };
+    if !timeline && timeline_value != 0 {
+        return Err(PanthorError::InvalidArgument);
+    }
+    Ok(SyncOpFlags {
+        timeline,
+        signal: flags & SIGNAL != 0,
+    })
+}
+
+/// Validate a `drm_panthor_obj_array` header (stride/count/
+/// user pointer) before any copy-in: stride must cover at
+/// least the known object size, a nonzero count needs a
+/// non-null array, and stride*count must not overflow.
+/// Returns the total byte length to copy. A stride larger
+/// than the known size is the header's versioning mechanism
+/// (newer userspace) and is admitted; smaller refuses.
+pub fn validate_obj_array(
+    stride: u32,
+    count: u32,
+    array: u64,
+    known_size: u32,
+) -> Result<u64, PanthorError> {
+    if stride < known_size {
+        return Err(PanthorError::InvalidArgument);
+    }
+    if count > 0 && array == 0 {
+        return Err(PanthorError::InvalidArgument);
+    }
+    u64::from(stride)
+        .checked_mul(u64::from(count))
+        .ok_or(PanthorError::InvalidArgument)
 }
 
 /// Facts a probe must establish before this driver may claim
@@ -2359,5 +2554,52 @@ mod tests {
         dev.sync_signal(gate, 5).unwrap();
         dev.queue_retire(group, 0, 1).unwrap();
         assert_eq!(dev.group(group).unwrap().queues[0].retired_seq, 2);
+    }
+
+    #[test]
+    fn uapi_ioctl_ids_match_grounded_header() {
+        for (i, ioctl) in PanthorIoctl::ALL.iter().enumerate() {
+            assert_eq!(ioctl.id(), i as u32);
+            assert_eq!(PanthorIoctl::from_id(i as u32), Some(*ioctl));
+        }
+        assert_eq!(PanthorIoctl::from_id(17), None);
+        assert_eq!(PanthorIoctl::from_id(u32::MAX), None);
+        assert!(PanthorIoctl::GroupSubmit.modelled());
+        assert!(!PanthorIoctl::BoSync.modelled());
+        assert!(!PanthorIoctl::SetUserMmioOffset.modelled());
+        assert_eq!(DevQueryType::from_value(0), Some(DevQueryType::GpuInfo));
+        assert_eq!(
+            DevQueryType::from_value(3),
+            Some(DevQueryType::GroupPrioritiesInfo)
+        );
+        assert_eq!(DevQueryType::from_value(4), None);
+    }
+
+    #[test]
+    fn uapi_sync_op_and_obj_array_validation() {
+        assert_eq!(
+            decode_sync_op(0, 0),
+            Ok(SyncOpFlags {
+                timeline: false,
+                signal: false
+            })
+        );
+        assert_eq!(
+            decode_sync_op((1 << 31) | 1, 42),
+            Ok(SyncOpFlags {
+                timeline: true,
+                signal: true
+            })
+        );
+        // MBZ timeline value on a binary syncobj, unknown
+        // handle type, and undefined flag bits all refuse.
+        assert!(decode_sync_op(0, 1).is_err());
+        assert!(decode_sync_op(2, 0).is_err());
+        assert!(decode_sync_op(1 << 8, 0).is_err());
+        assert_eq!(validate_obj_array(16, 3, 0x1000, 16), Ok(48));
+        assert_eq!(validate_obj_array(24, 2, 0x1000, 16), Ok(48));
+        assert_eq!(validate_obj_array(16, 0, 0, 16), Ok(0));
+        assert!(validate_obj_array(8, 1, 0x1000, 16).is_err());
+        assert!(validate_obj_array(16, 1, 0, 16).is_err());
     }
 }
