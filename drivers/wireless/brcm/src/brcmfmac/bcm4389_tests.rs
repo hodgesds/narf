@@ -90,6 +90,16 @@ fn smoke_brcmf_bcm4389_profile_extraction_and_mac() -> TestResult {
     {
         return TestResult::Fail("chosen MAC parser admits a bad address");
     }
+    // The station-MAC rule the guard re-checks agrees with the
+    // parser on every shape above.
+    if !valid_station_mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55])
+        || valid_station_mac([0x01, 0x11, 0x22, 0x33, 0x44, 0x55])
+        || valid_station_mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55])
+        || valid_station_mac([0xff; 6])
+        || valid_station_mac([0; 6])
+    {
+        return TestResult::Fail("station MAC rule differs from parser");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
@@ -111,7 +121,7 @@ fn smoke_brcmf_bcm4389_guarded_start_refusals() -> TestResult {
     {
         return TestResult::Fail("start plan differs from the profile");
     }
-    let cases: [RefusalCase; 11] = [
+    let cases: [RefusalCase; 16] = [
         (
             |f| f.previous_attempt_incomplete = true,
             Refusal::PreviousAttemptIncomplete,
@@ -123,6 +133,23 @@ fn smoke_brcmf_bcm4389_guarded_start_refusals() -> TestResult {
         (|f| f.nvram_len = 0, Refusal::MissingNvram),
         (|f| f.clm_len = 0, Refusal::MissingClm),
         (|f| f.mac = None, Refusal::MissingMac),
+        // MACs supplied directly, bypassing `parse_chosen_mac`:
+        // multicast, locally administered, both bits, broadcast,
+        // and zero all refuse at the guard itself.
+        (
+            |f| f.mac = Some([0x01, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            Refusal::InvalidMac,
+        ),
+        (
+            |f| f.mac = Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            Refusal::InvalidMac,
+        ),
+        (
+            |f| f.mac = Some([0x03, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            Refusal::InvalidMac,
+        ),
+        (|f| f.mac = Some([0xff; 6]), Refusal::InvalidMac),
+        (|f| f.mac = Some([0; 6]), Refusal::InvalidMac),
         (|f| f.dma = DmaDomain::None, Refusal::NoSysMmuDomain),
         (
             |f| f.dma = DmaDomain::RestrictedPool,
