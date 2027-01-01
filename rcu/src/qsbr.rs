@@ -1190,17 +1190,20 @@ pub(super) fn hand_on(ready: Chain) -> Option<usize> {
     if ready.is_empty() {
         return None;
     }
-    // Queue identity is independent of the worker's current CPU. Workers may
-    // migrate on CPU hot-unplug; CPUs brought online later still select an
-    // existing worker. The hook's acquire publishes the boot-time worker count.
-    let cpu = census_cpu();
-    let queue = match OFFLOAD_WAKE.load(Ordering::Acquire) {
-        0 => cpu,
-        _ => cpu % OFFLOAD_WORKERS.load(Ordering::Relaxed),
-    };
+    let queue = destination(census_cpu());
     // SAFETY: the caller owns a chain whose grace period elapsed.
     unsafe { OFFLOADED[queue].push(ready) };
     Some(queue)
+}
+
+fn destination(cpu: usize) -> usize {
+    // Queue identity is independent of the worker's current CPU. Workers may
+    // migrate on CPU hot-unplug; CPUs brought online later still select an
+    // existing worker. The hook's acquire publishes the boot-time worker count.
+    match OFFLOAD_WAKE.load(Ordering::Acquire) {
+        0 => cpu,
+        _ => cpu % OFFLOAD_WORKERS.load(Ordering::Relaxed),
+    }
 }
 
 /// Wake the worker of the queue that [`hand_on`] put something on. While there
@@ -1713,14 +1716,34 @@ fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
 /// put the caller's entries there, and `sync` promises they are dropped. (What
 /// a caller retired on a CPU it has since left, that CPU reclaims.)
 fn reclaim_waited(target: u64) {
-    let queue = &OFFLOADED[census_cpu()];
+    let cpu = census_cpu();
+    reclaim_expired(&CPUS[cpu], &OFFLOADED[destination(cpu)], target);
+    let _ = run_offloaded_reclaim();
+}
+
+/// A report during the wait can move an older segment to the ready queue,
+/// run just one batch, then see the last CPU pass the newer segment. Drain
+/// that queued prefix before taking newer nodes directly from the bucket.
+/// NARF's segmented list and in-hand accounting (github.com/hodgesds/narf,
+/// rcu/src/qsbr.rs at 6d7d1c5d63) keep each node visible to the barrier.
+fn reclaim_expired(cell: &CpuCell, queue: &OffloadQueue, target: u64) {
+    if cell.due.load(Ordering::Relaxed) < target {
+        let _ = queue.drain();
+    }
     // In hand before the bucket is unlocked, for `barrier`.
-    let next = || with_bucket(|bucket| Some(queue.take_in_hand(bucket.pop_expired(target)?)));
+    let next = || cell.with_bucket(|bucket| Some(queue.take_in_hand(bucket.pop_expired(target)?)));
     // SAFETY: an entry stamped before `target` was unlinked before that epoch
     // opened, and every CPU has been quiescent since. `pop_expired` hands it
     // to this caller alone.
     let _ = unsafe { run_droppers(usize::MAX, u64::MAX, next) };
-    let _ = run_offloaded_reclaim();
+}
+
+/// Exercise an explicit wait on a private bucket of synthetic test entries.
+pub(super) fn __test_reclaim_expired(bucket: &mut DeferBucket, queue: &OffloadQueue, target: u64) {
+    let cell = CpuCell::NEW;
+    cell.with_bucket(|b| core::mem::swap(b, bucket));
+    reclaim_expired(&cell, queue, target);
+    cell.with_bucket(|b| core::mem::swap(b, bucket));
 }
 
 // ── rcu_barrier ─────────────────────────────────────────────────────
@@ -1775,14 +1798,8 @@ pub async fn barrier() {
         }
         let mut wait = SyncFuture::new();
         (&mut wait).await;
-        for (cell, queue) in CPUS.iter().zip(&OFFLOADED) {
-            let expired = |bucket: &mut DeferBucket| {
-                let node = bucket.pop_expired(wait.target)?;
-                Some(queue.take_in_hand(node))
-            };
-            // SAFETY: as in `reclaim_waited`. The bucket's lock makes up for
-            // this being another CPU's.
-            let _ = unsafe { run_droppers(usize::MAX, u64::MAX, || cell.with_bucket(expired)) };
+        for (cpu, cell) in CPUS.iter().enumerate() {
+            reclaim_expired(cell, &OFFLOADED[destination(cpu)], wait.target);
         }
         // Entries may have moved from a bucket not looked at yet to one that
         // had been: once more, then.

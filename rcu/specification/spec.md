@@ -527,7 +527,9 @@ rcu::run_offloaded_reclaim_for(worker: usize) -> usize;
   drain all worker queues before returning, so everything retired before
   the wait has been dropped, except an entry that a worker is destroying at
   that moment: its destructor has begun, and may still run when the wait
-  returns. That holds for what was retired on the caller's CPU.
+  returns. That holds for what was retired on the caller's CPU. When a
+  report has already queued an older segment, an explicit wait drains
+  that ready queue before taking newer expired entries from the bucket.
 - `barrier().await` (Linux `rcu_barrier`) waits for all of it: when it returns,
   the destructor of every object retired before the call has run to its end, on
   whichever CPU the object was retired. An entry is in a bucket, on a queue or
