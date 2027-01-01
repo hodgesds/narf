@@ -262,8 +262,8 @@ kernel_test_in!(
     smoke_boot_cpu_task_stays_when_the_boot_cpu_is_isolated
 );
 
-/// A CPU that goes offline hands on its default tasks. A task bound to it keeps
-/// it online, and one bound to the boot CPU notices nothing.
+/// A CPU that goes offline hands on its default tasks. A task bound to it leaves
+/// and comes back with it, and one bound to the boot CPU notices nothing.
 fn smoke_offline_moves_default_tasks_on() -> TestResult {
     // A CPU without an executor, so that the tasks stay where they are put.
     let ever = narf_lib::smp::ever_online_bitmap();
@@ -300,17 +300,51 @@ fn smoke_offline_moves_default_tasks_on() -> TestResult {
         affinity: Affinity::pinned(there),
         ..TaskSpec::kernel_any()
     };
-    let _ = crate::spawn_with_spec(core::future::pending(), pinned);
+    let bound = crate::spawn_with_spec(core::future::pending(), pinned);
     narf_lib::smp::mark_offline(there.0);
-    let refused = cpu_take_offline(there, &cap);
+    let down_again = cpu_take_offline(there, &cap);
+    let away = (queued_on(cpu, bound), crate::task_affinity(bound));
+    narf_lib::smp::__test_fake_online(there.0);
+    let up_at_last = cpu_bring_up(there, &cap);
+    let back = crate::task_affinity(bound);
+    narf_lib::smp::mark_offline(there.0);
 
     crate::__reset_queues_for_test();
     __test_reset_online_mask();
-    if up.is_err() || up_again.is_err() {
-        return TestResult::Fail("the CPU did not come up");
-    }
-    if down.is_err() {
-        return TestResult::Fail("a default task kept its CPU online");
+    // Name the step and the error: a failed offline leaves the CPU recorded
+    // online, so the next bring-up reports `NoChange` and would otherwise
+    // mask which step actually refused.
+    let name = |step: &'static str, result: Result<(), HotPlugError>| match result {
+        Ok(()) => None,
+        Err(HotPlugError::NoChange) => Some(match step {
+            "up" => "up: NoChange",
+            "down" => "down: NoChange",
+            "up_again" => "up_again: NoChange",
+            "down_again" => "down_again: NoChange",
+            _ => "up_at_last: NoChange",
+        }),
+        Err(HotPlugError::Busy) => Some(match step {
+            "up" => "up: Busy",
+            "down" => "down: Busy",
+            "up_again" => "up_again: Busy",
+            "down_again" => "down_again: Busy",
+            _ => "up_at_last: Busy",
+        }),
+        Err(HotPlugError::AuthorityRevoked) => Some("authority revoked"),
+        Err(_) => Some("the CPU did not change state"),
+    };
+    if let Some(failure) = [
+        name("up", up),
+        name("down", down),
+        name("up_again", up_again),
+        name("down_again", down_again),
+        name("up_at_last", up_at_last),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    {
+        return TestResult::Fail(failure);
     }
     if left || !RAN.load(Ordering::Acquire) {
         return TestResult::Fail("a default task was left on an offline CPU");
@@ -318,8 +352,11 @@ fn smoke_offline_moves_default_tasks_on() -> TestResult {
     if boot_mask != Some(BOOT) {
         return TestResult::Fail("taking another CPU offline moved a boot-CPU task");
     }
-    if refused != Err(HotPlugError::Busy) {
-        return TestResult::Fail("a CPU went offline under a task bound to it");
+    if away != (false, Some(CpuSet::ALL)) {
+        return TestResult::Fail("a task bound to an offline CPU did not go elsewhere");
+    }
+    if back != Some(CpuSet::single(there)) {
+        return TestResult::Fail("a task did not come back to the CPU that it is bound to");
     }
     TestResult::Pass
 }

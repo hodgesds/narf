@@ -851,6 +851,13 @@ pub fn gro_flush() {
     gro_flush_normal(false);
 }
 
+fn flush_node(cpu: usize) {
+    let drained = NODES[cpu].lock().flush();
+    for r in &drained {
+        deliver(r);
+    }
+}
+
 /// `gro_flush_normal(gro, flush_old)`: [`gro_flush`], or with `flush_old` only of what is
 /// held since an earlier jiffy, for a NAPI instance that will be polled again soon.
 pub(crate) fn gro_flush_normal(flush_old: bool) {
@@ -866,6 +873,16 @@ pub(crate) fn gro_flush_normal(flush_old: bool) {
     for r in &drained {
         deliver(r);
     }
+}
+
+/// `dev_cpu_dead`: a pump that had to leave a CPU left there what it held.
+pub(crate) fn register_cpu_dead() {
+    use narf_scheduler::cpu_hotplug::{register_step, Step};
+    register_step(Step {
+        online: |_| {},
+        offline: |_| {},
+        dead: |cpu| flush_node((cpu.0 as usize).min(MAX_CPUS - 1)),
+    });
 }
 
 /// `napi->gro.bitmask`: whether GRO holds a flow of this CPU.

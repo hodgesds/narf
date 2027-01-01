@@ -2,10 +2,12 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Linux sources for the interface modelled here:
-// - drivers/firmware/arm_scmi/mailbox.c, smt.c (GPL-2.0)
+// - drivers/firmware/arm_scmi/shmem.c,
+//   transports/mailbox.c, transports/smc.c (GPL-2.0)
 //   Shared-memory transport channel discipline: wait for the
-//   free bit, frame, ring the mailbox doorbell, poll/IRQ for
-//   completion.
+//   free bit, frame, ring the mailbox doorbell or call the
+//   firmware, poll for completion. Which entries of `mboxes`
+//   and `shmem` are for which direction.
 // - drivers/firmware/arm_scmi/base.c, clock.c, voltage.c
 //   (GPL-2.0) Base discovery gating protocol registration;
 //   clock/voltage protocol conversations.
@@ -16,9 +18,10 @@
 // - Documentation/devicetree/bindings/firmware/arm,scmi.yaml
 //   (GPL-2.0) `mboxes`/`shmem`, `protocol@14` `#clock-cells`,
 //   `protocol@17` `regulators/regulator@N` node shapes.
-// Modified for NARF. Attribution updated 2026-12-19.
+// Modified for NARF. Attribution updated 2026-12-28.
 
-//! SCMI mailbox transport + clock/voltage providers (#1051).
+//! SCMI over shared memory: transport, clock/voltage providers
+//! and the performance domains of the CPUs (#1051).
 //!
 //! On firmware-managed boards clocks and voltage rails sit
 //! behind SCMI: the OS asks the platform firmware over a
@@ -33,17 +36,21 @@
 //!   channel — wait for the channel-free bit, frame the
 //!   message, ring the mailbox doorbell, poll for completion
 //!   within a bounded budget. The doorbell itself is
-//!   mailbox-controller-specific (MHU, STM32 IPCC, …), so
-//!   controllers register theirs by DT phandle with
-//!   [`register_mailbox_doorbell`], the seam Linux's mailbox
-//!   framework provides; an SCMI node whose controller has
-//!   not registered defers its probe instead of guessing a
-//!   doorbell register.
+//!   mailbox-controller-specific (`arm_mhu`, `arm_mhuv2`,
+//!   STM32 IPCC, …), so controllers register theirs by DT
+//!   phandle with [`register_mailbox_doorbell`], the seam
+//!   Linux's mailbox framework provides; an SCMI node whose
+//!   controller has not registered defers its probe instead of
+//!   guessing a doorbell register. A node that is reached by a
+//!   call into the firmware (`arm,scmi-smc`) has [`smc`] for a
+//!   doorbell. A second channel, if the tree has one, brings
+//!   what the firmware says by itself ([`notify`]).
 //! - **DT discovery**: [`parse_dt`] decodes the `arm,scmi`
-//!   node — `mboxes`/`shmem`, the `protocol@14` clock node,
-//!   and the `protocol@17` regulator children — including
-//!   dedicated per-protocol channels when the tree states
-//!   them.
+//!   node — `mboxes`/`shmem`, the `protocol@13` performance
+//!   node with the CPUs that name it, the `protocol@14` clock
+//!   node, and the `protocol@17` regulator children —
+//!   including dedicated per-protocol channels when the tree
+//!   states them.
 //! - **Providers**: [`bind`] runs base-protocol discovery,
 //!   gates registration on the protocols the firmware
 //!   actually lists (never register clocks/rails that would
@@ -52,9 +59,13 @@
 //!   DT regulator child into `narf_regulator`, in the
 //!   provider-registration plan's order (voltage before
 //!   clock).
+//! - **Performance domains** ([`perf`]): the levels and powers
+//!   of the domains that CPUs are in. [`cpufreq`] sets the
+//!   frequencies of those CPUs with them, by message or
+//!   through the fast channels ([`perf_ops`]).
 //!
 //! The fixture in `scmi_tests.rs` is a scripted SCP-side
-//! mailbox peer: it answers base/clock/voltage conversations
+//! mailbox peer: it answers base/performance/clock/voltage conversations
 //! in the shared channel when the doorbell rings, so the
 //! whole path — DT parse, transport, discovery gating,
 //! provider registration, consumer clock/regulator
@@ -69,15 +80,35 @@ use core::fmt::Write as _;
 use core::sync::atomic::{fence, AtomicBool, AtomicI32, Ordering};
 
 use narf_firmware::scmi::{
-    protocol, smt_frame, smt_unframe, BaseInfo, ScmiClient, ScmiError, ScmiTransport,
-    SMT_CHANNEL_ERROR, SMT_CHANNEL_FREE, SMT_HEADER_LEN,
+    protocol, smt_frame, BaseInfo, ScmiClient, ScmiError, ScmiTransport, SMT_CHANNEL_ERROR,
+    SMT_CHANNEL_FREE, SMT_HEADER_LEN,
 };
 use narf_firmware::scmi_provider::{protocol_id, Discovery, ProviderRegistry};
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::device_lock::DeviceLock;
 
+#[path = "scmi_cpufreq.rs"]
+pub mod cpufreq;
+#[path = "scmi_notify.rs"]
+pub mod notify;
+#[path = "scmi_perf.rs"]
+pub mod perf;
+#[path = "scmi_perf_ops.rs"]
+pub mod perf_ops;
+#[path = "scmi_smc.rs"]
+pub mod smc;
+
+/// The node whose doorbell is a mailbox.
 pub const COMPATIBLE: &str = "arm,scmi";
+
+/// The nodes that are served.
+const COMPATIBLES: [&str; 4] = [
+    COMPATIBLE,
+    smc::COMPATIBLE,
+    smc::COMPATIBLE_PARAM,
+    smc::COMPATIBLE_QCOM,
+];
 
 /// Poll budget for one transport phase (channel-free wait,
 /// completion wait), in channel-status reads. Firmware
@@ -96,7 +127,18 @@ pub const POLL_BUDGET: u32 = 1_000_000;
 /// as many as the controller's `#mbox-cells` declares).
 pub trait MailboxDoorbell: Send + Sync + core::fmt::Debug {
     fn ring(&self, specifier: &[u32]) -> Result<(), ScmiError>;
+
+    /// Have the interrupt of the channel call `received` from
+    /// now on, each time the other side rings
+    /// (`mbox_request_channel` with a `rx_callback`). An error
+    /// if the channel has no interrupt, or somebody else has it.
+    fn listen(&self, _specifier: &[u32], _received: Received) -> Result<(), ScmiError> {
+        Err(ScmiError::Transport)
+    }
 }
+
+/// What a channel calls in its interrupt.
+pub type Received = Arc<dyn Fn() + Send + Sync>;
 
 static DOORBELLS: SharedRegistryLock<Vec<(u32, Arc<dyn MailboxDoorbell>)>> =
     SharedRegistryLock::new(Vec::new());
@@ -210,6 +252,10 @@ impl SmtChannel for MmioSmtChannel {
     }
 }
 
+/// The longest message (`SCMI_SHMEM_MAX_PAYLOAD_SIZE` is more
+/// than any that is sent).
+const MAX_MESSAGE: usize = 64;
+
 /// One SMT mailbox channel as an [`ScmiTransport`]: frame,
 /// ring, poll for the free bit, unframe. Polling completion
 /// (flags interrupt bit clear) is the mode that needs no IRQ
@@ -261,18 +307,40 @@ impl SmtMailboxTransport {
         u32::from_le_bytes(word)
     }
 
-    fn wait_free(&self) -> Result<(), ScmiError> {
+    /// Wait for one of `bits` in the status, which it returns.
+    fn wait_status(&self, bits: u32) -> Result<u32, ScmiError> {
         for _ in 0..self.poll_budget {
             let status = self.channel_status();
-            if status & SMT_CHANNEL_ERROR != 0 {
-                return Err(ScmiError::Transport);
-            }
-            if status & SMT_CHANNEL_FREE != 0 {
-                return Ok(());
+            if status & bits != 0 {
+                return Ok(status);
             }
             core::hint::spin_loop();
         }
         Err(ScmiError::Transport)
+    }
+}
+
+impl SmtMailboxTransport {
+    /// Send the frame and wait until it is answered.
+    fn send(&self, frame: &[u8]) -> Result<(), ScmiError> {
+        self.channel.write(0, frame);
+        // The message must be visible to the SCP before the
+        // doorbell rings, and the reply visible to us after
+        // completion: fence both sides of the exchange.
+        fence(Ordering::SeqCst);
+        if let Err(error) = self.doorbell.ring(&self.specifier) {
+            // Nobody has seen the message. The next one finds
+            // the channel free.
+            self.channel.write(4, &SMT_CHANNEL_FREE.to_le_bytes());
+            return Err(error);
+        }
+        // `shmem_poll_done`.
+        let status = self.wait_status(SMT_CHANNEL_FREE | SMT_CHANNEL_ERROR)?;
+        fence(Ordering::SeqCst);
+        match status & SMT_CHANNEL_ERROR {
+            0 => Ok(()),
+            _ => Err(ScmiError::Transport),
+        }
     }
 }
 
@@ -282,23 +350,20 @@ impl ScmiTransport for SmtMailboxTransport {
         if channel_len < SMT_HEADER_LEN + msg.len() {
             return Err(ScmiError::Transport);
         }
-        self.wait_free()?;
-        let mut frame = alloc::vec![0u8; SMT_HEADER_LEN + msg.len()];
+        // The error of an earlier message goes with this one.
+        self.wait_status(SMT_CHANNEL_FREE)?;
+        let mut frame = [0u8; SMT_HEADER_LEN + MAX_MESSAGE];
         let used = smt_frame(msg, false, &mut frame).ok_or(ScmiError::Transport)?;
-        self.channel.write(0, &frame[..used]);
-        // The message must be visible to the SCP before the
-        // doorbell rings, and the reply visible to us after
-        // completion: fence both sides of the exchange.
-        fence(Ordering::SeqCst);
-        self.doorbell.ring(&self.specifier)?;
-        self.wait_free()?;
-        fence(Ordering::SeqCst);
-        let mut channel = alloc::vec![0u8; channel_len];
-        self.channel.read(0, &mut channel);
-        let reply_msg = smt_unframe(&channel)?;
-        let copied = reply_msg.len().min(reply.len());
-        reply[..copied].copy_from_slice(&reply_msg[..copied]);
-        Ok(reply_msg.len())
+        self.send(&frame[..used])?;
+        let mut word = [0u8; 4];
+        self.channel.read(20, &mut word);
+        let len = u32::from_le_bytes(word) as usize;
+        if len < 4 || len > channel_len - SMT_HEADER_LEN {
+            return Err(ScmiError::MalformedReply);
+        }
+        let copied = len.min(reply.len());
+        self.channel.read(SMT_HEADER_LEN, &mut reply[..copied]);
+        Ok(len)
     }
 }
 
@@ -346,10 +411,28 @@ pub struct Shmem {
     pub size: u64,
 }
 
+/// How the firmware learns of a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Doorbell {
+    Mailbox(MboxSpecifier),
+    Smc(smc::Call),
+}
+
 /// One transport channel as the tree states it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelDesc {
-    pub mboxes: MboxSpecifier,
+    pub doorbell: Doorbell,
+    pub shmem: Shmem,
+    pub receive: Option<ReceiveDesc>,
+}
+
+/// The channel on which the firmware speaks first (`p2a_chan`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiveDesc {
+    pub mbox: MboxSpecifier,
+    /// Where to ring once a message is read, if that is another
+    /// channel (`p2a_rx_chan`).
+    pub answer: Option<MboxSpecifier>,
     pub shmem: Shmem,
 }
 
@@ -387,6 +470,7 @@ pub struct VoltageNode {
 pub struct DtScmi {
     pub path: String,
     pub channel: ChannelDesc,
+    pub performance: Option<perf::PerfNode>,
     pub clock: Option<ClockNode>,
     pub voltage: Option<VoltageNode>,
 }
@@ -405,6 +489,11 @@ pub enum DtError {
     BadClockNode,
     /// Regulator child without `reg`/phandle.
     BadRegulator,
+    /// A node that calls the firmware without `arm,smc-id`.
+    BadSmcId,
+    /// Two nodes for one protocol (`-EEXIST` of
+    /// `scmi_chan_setup`).
+    ProtocolTwice,
 }
 
 /// One walked node with owned properties, for DT parsing.
@@ -488,29 +577,34 @@ fn cells_of(value: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn parse_mboxes(nodes: &[NodeInfo], node: &NodeInfo) -> Result<MboxSpecifier, DtError> {
-    let raw = node.prop("mboxes").ok_or(DtError::BadMboxes)?;
-    let cells = cells_of(raw);
-    let controller_phandle = *cells.first().ok_or(DtError::BadMboxes)?;
-    let controller = nodes
-        .iter()
-        .find(|n| n.phandle() == Some(controller_phandle))
-        .ok_or(DtError::BadMboxes)?;
-    let count = controller
-        .u32_prop("#mbox-cells")
-        .ok_or(DtError::BadMboxes)? as usize;
-    if cells.len() < 1 + count {
-        return Err(DtError::BadMboxes);
+/// Every entry of `mboxes`.
+fn parse_mboxes(nodes: &[NodeInfo], node: &NodeInfo) -> Result<Vec<MboxSpecifier>, DtError> {
+    let cells = cells_of(node.prop("mboxes").ok_or(DtError::BadMboxes)?);
+    let mut entries = Vec::new();
+    let mut rest = &cells[..];
+    while let Some((&controller_phandle, after)) = rest.split_first() {
+        let count = nodes
+            .iter()
+            .find(|n| n.phandle() == Some(controller_phandle))
+            .and_then(|controller| controller.u32_prop("#mbox-cells"))
+            .ok_or(DtError::BadMboxes)? as usize;
+        if after.len() < count {
+            return Err(DtError::BadMboxes);
+        }
+        let (specifier, next) = after.split_at(count);
+        entries.push(MboxSpecifier {
+            controller_phandle,
+            specifier: Vec::from(specifier),
+        });
+        rest = next;
     }
-    Ok(MboxSpecifier {
-        controller_phandle,
-        specifier: Vec::from(&cells[1..1 + count]),
-    })
+    Ok(entries)
 }
 
-fn parse_shmem(nodes: &[NodeInfo], node: &NodeInfo) -> Result<Shmem, DtError> {
+/// The window that entry `index` of `shmem` names.
+fn parse_shmem(nodes: &[NodeInfo], node: &NodeInfo, index: usize) -> Result<Shmem, DtError> {
     let raw = node.prop("shmem").ok_or(DtError::BadShmem)?;
-    let phandle = *cells_of(raw).first().ok_or(DtError::BadShmem)?;
+    let phandle = *cells_of(raw).get(index).ok_or(DtError::BadShmem)?;
     let target = nodes
         .iter()
         .find(|n| n.phandle() == Some(phandle))
@@ -529,41 +623,88 @@ fn parse_shmem(nodes: &[NodeInfo], node: &NodeInfo) -> Result<Shmem, DtError> {
     Ok(Shmem { phys, size })
 }
 
-fn parse_channel(nodes: &[NodeInfo], node: &NodeInfo) -> Result<ChannelDesc, DtError> {
+/// The channel of `node`, a protocol node or the `scmi` node
+/// itself, which says in `call` whether it is a call into the
+/// firmware. `mailbox_chan_validate` says which mailbox is for
+/// what.
+fn parse_channel(
+    nodes: &[NodeInfo],
+    node: &NodeInfo,
+    call: Option<smc::Call>,
+) -> Result<ChannelDesc, DtError> {
+    if let Some(call) = call {
+        return Ok(ChannelDesc {
+            doorbell: Doorbell::Smc(call),
+            shmem: parse_shmem(nodes, node, 0)?,
+            receive: None,
+        });
+    }
+    let mut mboxes = parse_mboxes(nodes, node)?;
+    let windows = cells_of(node.prop("shmem").ok_or(DtError::BadShmem)?);
+    let (receive, answer) = match (mboxes.len(), windows.len()) {
+        // One that goes both ways, or one for the answers too.
+        (1 | 2, 1) => (None, None),
+        (2, 2) => (Some(1), None),
+        (3, 2) => (Some(2), None),
+        (4, 2) => (Some(2), Some(3)),
+        _ => return Err(DtError::BadMboxes),
+    };
+    if windows.len() > 1 && windows[0] == windows[1] {
+        return Err(DtError::BadShmem);
+    }
+    let receive = receive.and_then(|at: usize| {
+        Some(ReceiveDesc {
+            mbox: mboxes[at].clone(),
+            answer: answer.map(|at: usize| mboxes[at].clone()),
+            // Without it there is only no such channel.
+            shmem: parse_shmem(nodes, node, 1).ok()?,
+        })
+    });
     Ok(ChannelDesc {
-        mboxes: parse_mboxes(nodes, node)?,
-        shmem: parse_shmem(nodes, node)?,
+        doorbell: Doorbell::Mailbox(mboxes.swap_remove(0)),
+        shmem: parse_shmem(nodes, node, 0)?,
+        receive,
     })
 }
 
 /// A protocol node's dedicated channel, when it states one:
-/// both `mboxes` and `shmem` present, or neither.
+/// both `mboxes` and `shmem` present, or neither. A call into
+/// the firmware needs no more than `shmem`.
 fn parse_dedicated_channel(
     nodes: &[NodeInfo],
     node: &NodeInfo,
+    call: Option<smc::Call>,
 ) -> Result<Option<ChannelDesc>, DtError> {
     match (node.prop("mboxes"), node.prop("shmem")) {
+        (_, None) if call.is_some() => Ok(None),
+        (_, Some(_)) if call.is_some() => parse_channel(nodes, node, call).map(Some),
         (None, None) => Ok(None),
-        (Some(_), Some(_)) => parse_channel(nodes, node).map(Some),
+        (Some(_), Some(_)) => parse_channel(nodes, node, None).map(Some),
         _ => Err(DtError::BadMboxes),
     }
 }
 
 /// Parse the `arm,scmi` node at `path` and its protocol
-/// children. Only the first `mboxes`/`shmem` entry (the TX
-/// channel) is used; an RX notification channel, when the
-/// tree states one, is not required for command/response
-/// providers.
+/// children.
 pub fn parse_dt(blob: &[u8], path: &str) -> Result<DtScmi, DtError> {
     let nodes = collect_nodes(blob);
     let scmi = nodes
         .iter()
-        .find(|n| n.path == path && n.status_ok && n.compatible(COMPATIBLE))
+        .find(|n| {
+            let known = |compatible: &&str| n.compatible(compatible);
+            n.path == path && n.status_ok && COMPATIBLES.iter().any(known)
+        })
         .ok_or(DtError::NotFound)?;
-    let channel = parse_channel(&nodes, scmi)?;
+    let call = match scmi.compatible(COMPATIBLE) {
+        true => None,
+        false => Some(smc::parse_call(scmi)?),
+    };
+    let channel = parse_channel(&nodes, scmi, call)?;
 
+    let mut performance = None;
     let mut clock = None;
     let mut voltage = None;
+    let mut seen = alloc::vec![u32::from(protocol::BASE)];
     for child in nodes
         .iter()
         .filter(|n| n.status_ok && n.parent_path() == path)
@@ -571,10 +712,21 @@ pub fn parse_dt(blob: &[u8], path: &str) -> Result<DtScmi, DtError> {
         let Some(reg) = child.prop("reg").map(cells_of) else {
             continue;
         };
-        let Some(&protocol_id) = reg.first() else {
+        // `scmi_channels_setup`: an ID has eight bits.
+        let Some(&protocol_id) = reg.first().filter(|&&id| id <= 0xff) else {
             continue;
         };
+        if seen.contains(&protocol_id) {
+            return Err(DtError::ProtocolTwice);
+        }
+        seen.push(protocol_id);
         match protocol_id {
+            x if x == u32::from(protocol::PERFORMANCE) => {
+                performance = Some(perf::PerfNode {
+                    channel: parse_dedicated_channel(&nodes, child, call)?,
+                    cpus: perf::parse_cpus(blob, &nodes, child.phandle()),
+                });
+            }
             x if x == u32::from(protocol::CLOCK) => {
                 if child.u32_prop("#clock-cells") != Some(1) {
                     return Err(DtError::BadClockNode);
@@ -582,7 +734,7 @@ pub fn parse_dt(blob: &[u8], path: &str) -> Result<DtScmi, DtError> {
                 let phandle = child.phandle().ok_or(DtError::BadClockNode)?;
                 clock = Some(ClockNode {
                     phandle,
-                    channel: parse_dedicated_channel(&nodes, child)?,
+                    channel: parse_dedicated_channel(&nodes, child, call)?,
                 });
             }
             x if x == u32::from(protocol::VOLTAGE_DOMAIN) => {
@@ -613,7 +765,7 @@ pub fn parse_dt(blob: &[u8], path: &str) -> Result<DtScmi, DtError> {
                     });
                 }
                 voltage = Some(VoltageNode {
-                    channel: parse_dedicated_channel(&nodes, child)?,
+                    channel: parse_dedicated_channel(&nodes, child, call)?,
                     regulators,
                 });
             }
@@ -624,6 +776,7 @@ pub fn parse_dt(blob: &[u8], path: &str) -> Result<DtScmi, DtError> {
     Ok(DtScmi {
         path: String::from(path),
         channel,
+        performance,
         clock,
         voltage,
     })
@@ -887,6 +1040,8 @@ pub struct BindReport {
     pub protocols: Vec<u8>,
     pub clock_registered: bool,
     pub regulators_registered: usize,
+    /// The performance domains of the CPUs.
+    pub performance: Option<perf::Performance>,
 }
 
 /// Build a handle for one channel through the caller's
@@ -902,16 +1057,19 @@ fn make_handle(
     >,
 ) -> Result<Arc<ScmiHandle>, narf_bus::ProbeError> {
     let (channel, doorbell) = make_channel(desc)?;
+    let specifier = match &desc.doorbell {
+        Doorbell::Mailbox(mbox) => mbox.specifier.clone(),
+        Doorbell::Smc(_) => Vec::new(),
+    };
     Ok(ScmiHandle::new(SmtMailboxTransport::new(
-        channel,
-        doorbell,
-        desc.mboxes.specifier.clone(),
+        channel, doorbell, specifier,
     )))
 }
 
 /// Bind one parsed SCMI node: base discovery, then register
 /// the clock and voltage providers the firmware offers and
-/// the tree describes, in registration-plan order. A
+/// the tree describes, in registration-plan order, and read
+/// the performance domains that CPUs are in. A
 /// protocol the firmware does not list, or the tree does
 /// not describe, registers nothing — its consumers defer,
 /// honestly.
@@ -941,6 +1099,7 @@ pub fn bind(
 
     let mut clock_registered = false;
     let mut regulators_registered = 0usize;
+    let mut performance = None;
     for &protocol in &plan[..plan_count] {
         match protocol {
             protocol_id::VOLTAGE_DOMAIN => {
@@ -979,6 +1138,26 @@ pub fn bind(
                 );
                 clock_registered = true;
             }
+            protocol_id::PERFORMANCE => {
+                // Nobody else uses a domain without CPUs.
+                let used = |perf: &&perf::PerfNode| !perf.cpus.is_empty();
+                let Some(perf) = node.performance.as_ref().filter(used) else {
+                    continue;
+                };
+                if registry.register(protocol).is_err() {
+                    continue;
+                }
+                let handle = match &perf.channel {
+                    Some(desc) => match make_handle(desc, &make_channel) {
+                        Ok(handle) => handle,
+                        // The other protocols work without it.
+                        Err(_) => continue,
+                    },
+                    None => base_handle.clone(),
+                };
+                let quirk = perf::level_get_quirk(&base_handle, &base);
+                performance = perf::discover(&handle, perf, quirk).ok();
+            }
             _ => {}
         }
     }
@@ -988,6 +1167,7 @@ pub fn bind(
         protocols,
         clock_registered,
         regulators_registered,
+        performance,
     })
 }
 
@@ -1107,9 +1287,59 @@ static BOUND_PATHS: SharedRegistryLock<Vec<String>> = SharedRegistryLock::new(Ve
 pub fn register_dt_driver() {
     narf_bus::register_dt_driver(narf_bus::DtMatch {
         name: "arm-scmi",
-        compatible: &[COMPATIBLE],
+        compatible: &COMPATIBLES,
         probe: dt_probe,
     });
+}
+
+/// The shared memory of a channel.
+fn map_shmem(shmem: &Shmem) -> Result<Arc<dyn SmtChannel>, narf_bus::ProbeError> {
+    // SAFETY: the DT node is this driver's exclusive
+    // claim (the bus DT-match registry binds a node at
+    // most once) and `shmem` is the firmware-described
+    // shared window for this channel.
+    let region = unsafe {
+        narf_memory::ioremap::ioremap(
+            shmem.phys,
+            shmem.size,
+            narf_memory::ioremap::MmioAttrs::WriteCombining,
+        )
+    }
+    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    // SAFETY: as above, the mapping covers the whole
+    // shared window for the kernel's lifetime and this
+    // channel owns it exclusively.
+    let channel = unsafe { MmioSmtChannel::new(region.va() as usize, shmem.size as usize) };
+    Ok(Arc::new(channel))
+}
+
+fn mailbox(phandle: u32) -> Result<Arc<dyn MailboxDoorbell>, narf_bus::ProbeError> {
+    doorbell_for(phandle).ok_or(narf_bus::ProbeError::Other(
+        "scmi: mailbox doorbell not registered",
+    ))
+}
+
+/// The channel for what the firmware says by itself. The
+/// machine works without it.
+fn receiver(desc: &ReceiveDesc) -> Option<notify::Receiver> {
+    let end = |mbox: &MboxSpecifier| {
+        let doorbell = mailbox(mbox.controller_phandle).ok()?;
+        Some((doorbell, mbox.specifier.clone()))
+    };
+    Some(notify::Receiver {
+        channel: map_shmem(&desc.shmem).ok()?,
+        answer: end(desc.answer.as_ref().unwrap_or(&desc.mbox))?,
+        mailbox: end(&desc.mbox)?,
+    })
+}
+
+/// `scmi_cpufreq_probe`.
+fn start_cpufreq(node: &DtScmi, mut performance: perf::Performance, cpus: &perf::PerfNode) {
+    performance.open_fast_channels(&perf_ops::map_registers);
+    // The channel of the protocol, or else that of the node.
+    let own = cpus.channel.as_ref().and_then(|own| own.receive.as_ref());
+    let receive = own.or(node.channel.receive.as_ref());
+    cpufreq::register(performance, cpus, receive.and_then(receiver));
 }
 
 fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError> {
@@ -1121,27 +1351,11 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         return Ok(());
     }
     let report = bind(&node, |desc| {
-        let doorbell = doorbell_for(desc.mboxes.controller_phandle).ok_or(
-            narf_bus::ProbeError::Other("scmi: mailbox doorbell not registered"),
-        )?;
-        // SAFETY: the DT node is this driver's exclusive
-        // claim (the bus DT-match registry binds a node at
-        // most once) and `shmem` is the firmware-described
-        // shared window for this channel.
-        let region = unsafe {
-            narf_memory::ioremap::ioremap(
-                desc.shmem.phys,
-                desc.shmem.size,
-                narf_memory::ioremap::MmioAttrs::WriteCombining,
-            )
-        }
-        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-        // SAFETY: as above — the mapping covers the whole
-        // shared window for the kernel's lifetime and this
-        // channel owns it exclusively.
-        let channel: Arc<dyn SmtChannel> = Arc::new(unsafe {
-            MmioSmtChannel::new(region.va() as usize, desc.shmem.size as usize)
-        });
+        let channel = map_shmem(&desc.shmem)?;
+        let doorbell: Arc<dyn MailboxDoorbell> = match &desc.doorbell {
+            Doorbell::Mailbox(mbox) => mailbox(mbox.controller_phandle)?,
+            Doorbell::Smc(call) => Arc::new(smc::Firmware::new(*call, &desc.shmem, &*channel)),
+        };
         Ok((channel, doorbell))
     })?;
     let _ = writeln!(
@@ -1160,9 +1374,15 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         report.regulators_registered,
     );
     BOUND_PATHS.lock().push(String::from(path));
+    if let (Some(performance), Some(perf)) = (report.performance, &node.performance) {
+        start_cpufreq(&node, performance, perf);
+    }
     Ok(())
 }
 
+#[cfg(feature = "kernel-test")]
+#[path = "scmi_cpufreq_tests.rs"]
+mod cpufreq_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "scmi_tests.rs"]
 mod tests;

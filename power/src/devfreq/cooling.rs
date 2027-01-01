@@ -3,8 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! devfreq as a thermal cooling device: Linux
-//! `drivers/thermal/devfreq_cooling.c` without the energy model (NARF has
-//! none, the "missing proper EM for cooling device" path).
+//! `drivers/thermal/devfreq_cooling.c` without the energy model (NARF's is
+//! of CPUs only; this is the "missing proper EM for cooling device" path).
 //!
 //! Cooling state `s` (0 ..= `max_state`, `max_state` = OPP count - 1) caps
 //! the device at the `s`-th highest OPP through a `DEV_PM_QOS_MAX_FREQUENCY`

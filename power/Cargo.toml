@@ -34,6 +34,7 @@ narf-firmware-smbios = { path = "../firmware/smbios" }
 narf-firmware-fdt = { path = "../firmware/fdt" }
 narf-input        = { path = "../input" }
 narf-crypto       = { path = "../crypto" }
+narf-net          = { path = "../net" }
 narf-ctap2        = { path = "../ctap2" }
 narf-block        = { path = "../block" }
 narf-boot         = { path = "../boot" }

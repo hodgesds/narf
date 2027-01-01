@@ -55,6 +55,7 @@ fn parent_rotated_cpu(
 pub(super) fn fork_cpu(
     allowed: narf_scheduler::CpuSet,
     share_vm: bool,
+    share_thread: bool,
 ) -> Option<narf_scheduler::CpuId> {
     let candidates = allowed
         .intersection(narf_scheduler::online_cpu_set())
@@ -72,7 +73,17 @@ pub(super) fn fork_cpu(
     } else {
         None
     };
-    narf_scheduler::select_fork_cpu_near(allowed, preferred, node).or(rotated)
+    // What a new thread works with is taken to be what its process has in
+    // memory. That is an upper bound, so its weight is small. A new process
+    // gets no such guess, whether it has a copy of the memory or shares it
+    // until it executes a program (vfork, posix_spawn).
+    let footprint = (share_thread && narf_scheduler::last_level_caches_differ())
+        .then(narf_scheduler::current_address_space)
+        .flatten()
+        .map(|space| space.memory_stats().resident_pages.saturating_mul(4096));
+    // `uclamp_fork`: such a child does not start with the clamps of its parent.
+    let reset = read_sched_state(current_task_id()).reset_on_fork;
+    narf_scheduler::select_fork_cpu_near(allowed, preferred, node, footprint, reset).or(rotated)
 }
 
 /// Boot trace (level 7, debug): the first few forks record the child's allowed CPUs and
@@ -410,7 +421,7 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // The CPUs of the parent's cpuset, which the child will be in as well.
     let place = narf_scheduler::task_affinity(narf_scheduler::TaskId(parent_pid))
         .unwrap_or(child_spec.affinity.allowed);
-    if let Some(cpu) = fork_cpu(place, vfork) {
+    if let Some(cpu) = fork_cpu(place, vfork, false) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let mut pending_child = match child_state {

@@ -85,7 +85,7 @@ kernel_test_in!("scheduler", smoke_parked_slot_growth_is_claimed);
 /// dispatch. Pins the allowlist so a future default-policy flip cannot
 /// silently disable #3112's pipe sync handoff again.
 fn smoke_scheduler_direct_handoff_gate_admits_eevdf() -> TestResult {
-    use crate::policy::policy_allows_direct_handoff;
+    use crate::policy::{policy_allows_direct_handoff, uses_core_placement};
     use crate::TaskHandle;
     use crate::{ClassScheduler, CpuId, EevdfScheduler, FifoScheduler, RunQueue, Scheduler};
 
@@ -115,6 +115,10 @@ fn smoke_scheduler_direct_handoff_gate_admits_eevdf() -> TestResult {
     }
     if policy_allows_direct_handoff(Some(&ExternalPolicy)) {
         return TestResult::Fail("direct-handoff gate admitted an external policy");
+    }
+    // On CPUs of unequal capacity the core places wakees by itself.
+    if !uses_core_placement(Some(&EevdfScheduler)) || uses_core_placement(Some(&ExternalPolicy)) {
+        return TestResult::Fail("the core placed wakees past a policy that does so itself");
     }
     TestResult::Pass
 }
@@ -1228,7 +1232,7 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
                 idle: false,
                 quota: 0,
                 key: OUTER_PID,
-                tid_key: 0,
+                ..CgroupCpuConfig::DEFAULT
             };
             if !crate::apply_cgroup_cpu(OUTER_PID, config) {
                 return TestResult::Fail("cgroup cpu.weight publication rejected");
@@ -1248,7 +1252,7 @@ fn smoke_scheduler_cgroup_cpu_config_separate_from_rt_priority() -> TestResult {
                 idle: true,
                 quota: GROUP,
                 key: OUTER_PID,
-                tid_key: 0,
+                ..CgroupCpuConfig::DEFAULT
             };
             if !crate::apply_cgroup_cpu(OUTER_PID, config) {
                 return TestResult::Fail("cgroup cpu.max/idle publication rejected");
@@ -4592,6 +4596,11 @@ fn smoke_scheduler_hotplug_error_variants_distinct() -> TestResult {
         HotPlugError::AuthorityRevoked,
         HotPlugError::OutOfRange,
         HotPlugError::NoChange,
+        HotPlugError::Busy,
+        HotPlugError::Unsupported,
+        HotPlugError::Denied,
+        HotPlugError::Firmware,
+        HotPlugError::DidNotStart,
     ];
     for (i, a) in all.iter().enumerate() {
         for (j, b) in all.iter().enumerate() {

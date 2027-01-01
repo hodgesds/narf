@@ -1075,7 +1075,40 @@ function (and each root bus's host bridge `pci<seg>:<bus>`) to its
 companion: `acpi_find_child_device` by `_ADR` at each hop from the PCI root
 whose `_SEG` / `_BBN` names the root bus, never running AML.
 
-### 3.16 ACPI events in suspend-to-idle (`narf_drivers_platform::{ec, buttons, lid}`)
+### 3.16 AMD 3D V-Cache optimizer (`narf_drivers_platform::amd_x3d_vcache`)
+
+Linux `x3d_vcache.c`: binds every present ACPI `AMDI0101` whose `_DSM`
+(`dff8e55f-bcfd-46fb-ba0a-efd0450f34ee`, revision 0) has function 1, and
+publishes `/sys/bus/platform/drivers/amd_x3d_vcache/AMDI0101:00/amd_x3d_mode`
+(0644). It reads `frequency` or `cache`; writing one of them calls function 1
+with 0 or 1, the integer itself as the argument. Another word is `EINVAL`
+before the firmware is asked, a failed call is `EINVAL` and keeps the old mode.
+The probe sets the mode of `amd_3d_vcache.x3d_mode=` (default `frequency`), and
+a resume sets the current one again.
+
+The driver leaves a device and takes it back through
+`/sys/bus/platform/drivers/amd_x3d_vcache/{unbind,bind}` (0200, the device's name).
+`unbind` removes `amd_x3d_mode`, the links between driver and device and the
+device's part in a system sleep, sends the `unbind` uevent and drops the driver's
+state; the firmware keeps its mode. `bind` probes again, which sets the mode of the
+parameter. A name that is no device of the driver, or for `unbind` one that is not
+bound, is `ENODEV`; binding a bound device is `EBUSY`; a failed probe answers with
+its own error. The device stays on the platform bus throughout, also when its first
+probe fails.
+
+`platform_driver` (private to the crate) holds that part of Linux's driver core
+(`bind_store`, `unbind_store`, `device_driver_attach`, `device_driver_detach`) for
+any platform driver: it gives `platform_driver_register` its devices with their
+probe, and implements `DriverData` for what it keeps per device.
+
+"frequency" ranks the cores of the faster die first, "cache" those of the die
+with the larger L3. The firmware changes the CPPC ranking and raises
+notification 0x85 on the ACPI processors; `narf_power::amd_pstate` reads it
+again and hands it to the scheduler (`sched_set_itmt_core_prio`). What the
+ranking means for placement by cache size is in
+`scheduler/specification/spec.md` §3.3.
+
+### 3.17 ACPI events in suspend-to-idle (`narf_drivers_platform::{ec, buttons, lid}`)
 
 `ec_s2idle.rs` registers `narf_power::s2idle::S2idleOps` once the SCI handler is
 installed (`acpi_s2idle_ops`):

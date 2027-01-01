@@ -602,7 +602,7 @@ fn smoke_acpi_pcct_extended_subspace_decode() -> TestResult {
     buf.extend_from_slice(&0xFFFF_0000u64.to_le_bytes());
     buf.extend_from_slice(&1u64.to_le_bytes());
     buf.extend_from_slice(&20u32.to_le_bytes()); // latency
-    buf.extend_from_slice(&0u32.to_le_bytes()); // max access rate
+    buf.extend_from_slice(&600u32.to_le_bytes()); // max access rate
     buf.extend_from_slice(&7u32.to_le_bytes()); // min turnaround
     gas(&mut buf, 0, 32, 0xFE10_0010); // platform ack
     buf.extend_from_slice(&0u64.to_le_bytes());
@@ -645,6 +645,7 @@ fn smoke_acpi_pcct_extended_subspace_decode() -> TestResult {
         && s.doorbell.preserve == 0xFFFF_0000
         && s.doorbell.set == 1
         && s.latency_us == 20
+        && s.max_access_rate == 600
         && s.min_turnaround_us == 7
         && s.platform_ack.gas.address == 0xFE10_0010
         && s.platform_ack.set == 2

@@ -3,10 +3,12 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Fixture smokes: a scripted SCP-side mailbox peer answers
-//! base/clock/voltage conversations in the shared SMT channel
-//! when the doorbell rings, so DT discovery, transport
-//! execution, discovery-gated provider registration, and
-//! consumer clock/regulator operations run end-to-end.
+//! base/performance/clock/voltage conversations in the shared
+//! SMT channel when the doorbell rings, so DT discovery,
+//! transport execution, discovery-gated provider registration
+//! and consumer clock/regulator operations run end-to-end. The
+//! performance domains have their tests in
+//! `scmi_cpufreq_tests.rs`, with the same peer.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -15,6 +17,7 @@ use narf_firmware::scmi::{
     base_msg, clock_msg, protocol, smt_frame, MessageHeader, ScmiClient, ScmiError, Status,
     SMT_CHANNEL_ERROR, SMT_CHANNEL_FREE, SMT_HEADER_LEN,
 };
+use narf_firmware::scmi_perf::perf_msg;
 use narf_firmware::scmi_voltage::{voltage_msg, VOLTAGE_STATE_ON};
 use narf_firmware_fdt::pci::tests::{build_rooted, TreeNode};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -25,19 +28,19 @@ use super::*;
 // ── Scripted SCP peer ────────────────────────────────────────────
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum PeerMode {
+pub(super) enum PeerMode {
     Respond,
     Silent,
     ErrorBit,
 }
 
-struct PeerClock {
+pub(super) struct PeerClock {
     rate: u64,
     enabled: bool,
     name: &'static [u8],
 }
 
-struct PeerDomain {
+pub(super) struct PeerDomain {
     level: i32,
     on: bool,
     /// Discrete levels, or a `{low, high, step}` triplet when
@@ -47,17 +50,48 @@ struct PeerDomain {
     name: &'static [u8],
 }
 
-struct PeerInner {
-    channel: Vec<u8>,
+#[derive(Default)]
+pub(super) struct PeerPerformance {
+    pub(super) version: u32,
+    pub(super) power_scale: u32,
+    /// Attributes and levels: value, power, latency, frequency, index.
+    pub(super) domains: Vec<([u32; 4], Vec<[u32; 5]>)>,
+    /// What each domain does.
+    pub(super) now: Vec<PeerLevel>,
+    /// Its messages have fast channels.
+    pub(super) fast: bool,
+    /// The domains whose fast channels have a wrong size, one bit each.
+    pub(super) broken: u32,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PeerLevel {
+    /// As the message calls it.
+    pub(super) level: u32,
+    /// The lowest and the highest one.
+    pub(super) limits: (u32, u32),
+    /// The kernel wants to hear of new limits.
+    pub(super) tells: bool,
+}
+
+/// Where the fast channels are, 0x100 bytes for a domain: the level, and at 0x10 the
+/// limits.
+pub(super) const FAST_CHANNELS: u32 = 0x9000_0000;
+/// The register that a domain rings, four bytes each. It keeps the bits of 0xf0.
+pub(super) const FAST_DOORBELLS: u32 = 0xa000_0000;
+
+pub(super) struct PeerInner {
+    pub(super) channel: Vec<u8>,
     protocols: Vec<u8>,
     clocks: Vec<PeerClock>,
     domains: Vec<PeerDomain>,
+    pub(super) performance: PeerPerformance,
     mode: PeerMode,
-    rings: u32,
+    pub(super) rings: u32,
 }
 
-struct ScpPeer {
-    inner: IrqSafeSpinLock<PeerInner>,
+pub(super) struct ScpPeer {
+    pub(super) inner: IrqSafeSpinLock<PeerInner>,
 }
 
 impl core::fmt::Debug for ScpPeer {
@@ -67,7 +101,7 @@ impl core::fmt::Debug for ScpPeer {
 }
 
 impl ScpPeer {
-    fn new(protocols: Vec<u8>) -> Arc<Self> {
+    pub(super) fn new(protocols: Vec<u8>) -> Arc<Self> {
         let mut channel = alloc::vec![0u8; 256];
         channel[4..8].copy_from_slice(&SMT_CHANNEL_FREE.to_le_bytes());
         Arc::new(Self {
@@ -102,6 +136,7 @@ impl ScpPeer {
                         name: b"vdd2",
                     },
                 ],
+                performance: PeerPerformance::default(),
                 mode: PeerMode::Respond,
                 rings: 0,
             }),
@@ -113,7 +148,7 @@ impl ScpPeer {
     }
 }
 
-struct PeerChannel(Arc<ScpPeer>);
+pub(super) struct PeerChannel(pub(super) Arc<ScpPeer>);
 
 impl core::fmt::Debug for PeerChannel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -143,7 +178,7 @@ impl SmtChannel for PeerChannel {
     }
 }
 
-struct PeerDoorbell(Arc<ScpPeer>);
+pub(super) struct PeerDoorbell(pub(super) Arc<ScpPeer>);
 
 impl core::fmt::Debug for PeerDoorbell {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -197,6 +232,54 @@ fn words_payload(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
+/// The messages for the level and the limits of a performance domain.
+fn performance(peer: &mut PeerPerformance, message: u8, payload: &[u32]) -> (i32, Vec<u8>) {
+    if message == perf_msg::PROTOCOL_MESSAGE_ATTRIBUTES {
+        let known = perf_msg::DOMAIN_ATTRIBUTES..=perf_msg::NOTIFY_LIMITS;
+        return match known.contains(&(payload[0] as u8)) {
+            true => (0, words_payload(&[u32::from(peer.fast)])),
+            false => (-4, Vec::new()),
+        };
+    }
+    let domain = payload[0];
+    let Some(now) = peer.now.get_mut(domain as usize) else {
+        return (-4, Vec::new());
+    };
+    match message {
+        perf_msg::LEVEL_SET => now.level = payload[1],
+        perf_msg::LEVEL_GET => return (0, words_payload(&[now.level])),
+        perf_msg::LIMITS_SET => now.limits = (payload[2], payload[1]),
+        perf_msg::LIMITS_GET => return (0, words_payload(&[now.limits.1, now.limits.0])),
+        perf_msg::NOTIFY_LIMITS => now.tells = payload[1] == 1,
+        perf_msg::DESCRIBE_FASTCHANNEL => {
+            let message = payload[1] as u8;
+            let is_level = matches!(message, perf_msg::LEVEL_SET | perf_msg::LEVEL_GET);
+            let rings = matches!(message, perf_msg::LEVEL_SET | perf_msg::LIMITS_SET);
+            let words = [
+                // A doorbell of four bytes.
+                if rings { 0b101 } else { 0 },
+                20,
+                FAST_CHANNELS + domain * 0x100 + if is_level { 0 } else { 0x10 },
+                0,
+                match ((peer.broken >> domain) & 1, is_level) {
+                    (1, _) => 2,
+                    (_, true) => 4,
+                    (_, false) => 8,
+                },
+                FAST_DOORBELLS + domain * 4,
+                0,
+                1 << domain,
+                0,
+                0xf0,
+                0,
+            ];
+            return (0, words_payload(&words));
+        }
+        _ => return (-1, Vec::new()),
+    }
+    (0, Vec::new())
+}
+
 fn dispatch(inner: &mut PeerInner, header: MessageHeader, payload: &[u32]) -> (i32, Vec<u8>) {
     match (header.protocol_id, header.message_id) {
         (protocol::BASE, base_msg::PROTOCOL_VERSION) => (0, words_payload(&[0x0003_0001])),
@@ -219,6 +302,44 @@ fn dispatch(inner: &mut PeerInner, header: MessageHeader, payload: &[u32]) -> (i
             }
             (0, out)
         }
+        (protocol::PERFORMANCE, perf_msg::PROTOCOL_VERSION) => {
+            (0, words_payload(&[inner.performance.version]))
+        }
+        (protocol::PERFORMANCE, perf_msg::PROTOCOL_ATTRIBUTES) => {
+            let count = inner.performance.domains.len() as u32;
+            (
+                0,
+                words_payload(&[count | inner.performance.power_scale, 0, 0, 0]),
+            )
+        }
+        (protocol::PERFORMANCE, perf_msg::DOMAIN_ATTRIBUTES) => {
+            let Some((attributes, _)) = inner.performance.domains.get(payload[0] as usize) else {
+                return (-4, Vec::new());
+            };
+            let mut out = words_payload(attributes);
+            out.extend_from_slice(&[0u8; 16]);
+            (0, out)
+        }
+        (protocol::PERFORMANCE, perf_msg::DESCRIBE_LEVELS) => {
+            let Some((_, levels)) = inner.performance.domains.get(payload[0] as usize) else {
+                return (-4, Vec::new());
+            };
+            // Two levels in a reply.
+            let index = payload[1] as usize;
+            let left = levels.len().saturating_sub(index);
+            let page = left.min(2);
+            let size = if inner.performance.version >> 16 >= 4 {
+                5
+            } else {
+                3
+            };
+            let mut words = alloc::vec![page as u32 | ((left - page) as u32) << 16];
+            for level in levels.iter().skip(index).take(page) {
+                words.extend_from_slice(&level[..size]);
+            }
+            (0, words_payload(&words))
+        }
+        (protocol::PERFORMANCE, message) => performance(&mut inner.performance, message, payload),
         (protocol::CLOCK, clock_msg::PROTOCOL_ATTRIBUTES) => {
             (0, words_payload(&[inner.clocks.len() as u32]))
         }
@@ -457,10 +578,10 @@ fn scmi_tree(base: u32, suffix: &'static [u8], clock_cells: u32, with_shmem: boo
     )
 }
 
-type PeerFactoryResult =
+pub(super) type PeerFactoryResult =
     Result<(Arc<dyn SmtChannel>, Arc<dyn MailboxDoorbell>), narf_bus::ProbeError>;
 
-fn peer_factory(peer: &Arc<ScpPeer>) -> impl Fn(&ChannelDesc) -> PeerFactoryResult {
+pub(super) fn peer_factory(peer: &Arc<ScpPeer>) -> impl Fn(&ChannelDesc) -> PeerFactoryResult {
     let peer = peer.clone();
     move |_desc| {
         Ok((
@@ -478,8 +599,12 @@ fn smoke_scmi_dt_parse() -> TestResult {
         Ok(node) => node,
         Err(_) => return TestResult::Fail("scmi node did not parse"),
     };
-    if node.channel.mboxes.controller_phandle != 0x5C01
-        || node.channel.mboxes.specifier != [0]
+    let mailbox = Doorbell::Mailbox(MboxSpecifier {
+        controller_phandle: 0x5C01,
+        specifier: alloc::vec![0],
+    });
+    if node.channel.doorbell != mailbox
+        || node.channel.receive.is_some()
         || node.channel.shmem
             != (Shmem {
                 phys: 0x6000_0000,

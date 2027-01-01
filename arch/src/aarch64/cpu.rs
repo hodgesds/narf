@@ -188,8 +188,7 @@ pub fn mpidr_aff_of(logical: u32) -> Option<u32> {
 /// Register `(mpidr_aff, logical_id)` in the translation table.
 ///
 /// # Safety
-/// Must run on the CPU whose mapping is being set, exactly once
-/// per AP during bring-up.
+/// Must run on the CPU whose mapping is being set, while it starts.
 #[inline]
 pub unsafe fn set_current_cpu(mpidr_aff: u32, logical: u32) {
     let slot = (logical as usize).min(MAX_CPUS - 1);

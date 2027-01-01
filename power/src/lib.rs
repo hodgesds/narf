@@ -28,6 +28,7 @@ extern crate alloc;
 use narf_lib::tcb_arena::TcbArc;
 
 pub mod ac;
+pub mod acpi_cpc;
 pub mod acpi_device_pm;
 pub mod acpi_lpss;
 pub mod acpi_pm_domain;
@@ -43,6 +44,8 @@ pub mod battery;
 pub mod battery_quirks;
 pub mod button;
 mod callback;
+pub mod cppc_acpi;
+pub mod cppc_cpufreq;
 #[cfg(target_arch = "x86_64")]
 pub mod cpu_frequency;
 #[cfg(target_arch = "x86_64")]
@@ -50,17 +53,21 @@ pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
 mod cpu_latency_dev;
+mod cpufreq_common;
 pub mod cpufreq_drivers;
 pub mod cpufreq_module_packaging;
+pub mod cpufreq_policy;
 pub mod cpufreq_pss_fallback;
 pub mod cpufreq_scmi_admission;
 mod creator;
 pub mod devfreq;
 pub mod device_pm;
 pub mod driver_pm;
+pub mod energy_model;
 pub mod freezer;
 #[cfg(target_arch = "x86_64")]
 pub mod freq_invariance;
+pub mod freq_scale;
 pub mod hibernate;
 pub mod iosf_mbi;
 pub mod laptop_state;
@@ -71,6 +78,7 @@ pub mod mem_sleep;
 pub mod monitor;
 pub mod nonboot_cpu;
 pub mod orderly;
+pub mod pcc;
 pub mod pci_acpi;
 mod pci_bridge_d3;
 pub mod pci_bus_pm;
@@ -120,6 +128,7 @@ pub mod watchdog;
 #[cfg(target_arch = "x86_64")]
 pub mod cppc;
 
+pub mod cpu_online;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
 #[cfg(target_arch = "x86_64")]
@@ -130,6 +139,12 @@ pub mod cpuidle_sysfs;
 #[cfg(target_arch = "x86_64")]
 pub mod hwp;
 #[cfg(target_arch = "x86_64")]
+mod hwp_boost;
+#[cfg(target_arch = "x86_64")]
+mod hwp_notify;
+#[cfg(target_arch = "x86_64")]
+mod hybrid_capacity;
+#[cfg(target_arch = "x86_64")]
 pub mod idle;
 #[cfg(target_arch = "x86_64")]
 pub mod powercap;
@@ -137,6 +152,8 @@ pub mod powercap;
 pub mod pstate;
 #[cfg(target_arch = "x86_64")]
 pub mod rapl;
+#[cfg(target_arch = "x86_64")]
+pub mod therm_throt;
 
 #[cfg(feature = "ctap-e2e")]
 mod ctap_e2e;
@@ -289,6 +306,27 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Subsys, "devfreq", || {
         devfreq::init();
         InitResult::Ok
+    });
+    // `em_debug_init` and `em_netlink_init`.
+    narf_init::register(Stage::Subsys, "energy-model", || {
+        energy_model::init();
+        InitResult::Ok
+    });
+    // `cppc_cpufreq_init`, and the policies of whichever cpufreq driver came first.
+    // The others are in drivers/platform: `scmi-cpufreq` binds at Stage::Device, and
+    // `cpufreq-dt` before this. After sysfs, which gives the CPUs the capacities of
+    // the devicetree.
+    #[cfg(target_arch = "aarch64")]
+    narf_init::register(Stage::Late, "cpufreq", || {
+        if let Some(madt) = narf_acpi::madt_gic::discovered() {
+            cppc_acpi::discover(&madt);
+            cppc_cpufreq::init_capacities();
+            cppc_cpufreq::register();
+        }
+        match cpufreq_policy::start() {
+            true => InitResult::Ok,
+            false => InitResult::NotPresent,
+        }
     });
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "pci-serial-pm", || {
@@ -666,6 +704,17 @@ pub fn register_initcalls() {
         cpu_frequency::start();
         InitResult::Ok
     });
+    // Intel's thermal interrupt, before `cpufreq-init`, whose HWP notification
+    // comes through it. So a CPU that comes online has it first as well.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(
+        Stage::Late,
+        "thermal-throttle",
+        || match therm_throt::init() {
+            true => InitResult::Ok,
+            false => InitResult::NotPresent,
+        },
+    );
     // CPUFreq bring-up. Runs after `cpu-pstate` (Stage::Subsys). On
     // amd-pstate this registers the driver: every online CPU's policy is
     // brought up and its request written on that CPU. On HWP it lights
@@ -692,6 +741,15 @@ pub fn register_initcalls() {
         Err(cpufreq::CpuFreqError::NoBackend) => InitResult::NotPresent,
         Err(_) => InitResult::Ok,
     });
+    // /sys/devices/system/cpu/cpu<N>/online.
+    narf_init::register(
+        Stage::Late,
+        "cpu-hotplug-sysfs",
+        || match cpu_online::register() {
+            true => InitResult::Ok,
+            false => InitResult::NotPresent,
+        },
+    );
     // After `cpufreq-init`, which reads the CPPC capabilities of AMD's CPUs.
     #[cfg(target_arch = "x86_64")]
     narf_init::register(
@@ -821,12 +879,9 @@ impl GovernorPolicy for OnDemand {
 /// Stage-4 EnergyAware governor. Three-band mapping keyed off a
 /// `scheduler/`-supplied load hint: idle (0..=100) clocks down to
 /// minimum, moderate (100..=700) picks the midpoint, heavy
-/// (700..=1000) maxes out. The real EAS model in Linux consumes a
-/// per-OPP energy table; that table lives behind `arch/` DVFS
-/// primitives that are not yet exposed, so this structural form
-/// picks a reasonable frequency *for the stub* without pretending to
-/// minimise energy-per-work. Once `arch/` exposes the table, swap
-/// the midpoint selector for a per-OPP energy walk.
+/// (700..=1000) maxes out. It does not minimise energy-per-work: that
+/// is the scheduler's part, which places tasks by the tables of
+/// [`energy_model`] while the governor is schedutil.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct EnergyAware;
 impl GovernorPolicy for EnergyAware {

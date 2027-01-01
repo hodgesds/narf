@@ -1801,6 +1801,9 @@ pub trait FirmwareClockTransport: Send + Sync {
     /// `SET_CLOCK_RATE` for `clock`: the rate in Hz the
     /// firmware actually set.
     fn set_clock_rate(&self, clock: ClockId, rate_hz: u32) -> Result<u32, Error>;
+    /// `GET_MIN_CLOCK_RATE` and `GET_MAX_CLOCK_RATE` for
+    /// `clock`, in Hz.
+    fn clock_rate_range(&self, clock: ClockId) -> Result<(u32, u32), Error>;
 }
 
 /// Clock-framework provider over the firmware clock tags
@@ -1812,11 +1815,17 @@ pub trait FirmwareClockTransport: Send + Sync {
 /// Linux driver does (turbo would move several clocks at once).
 pub struct FirmwareClockProvider<T: FirmwareClockTransport> {
     transport: T,
+    /// Where the clock of the CPUs can go, once somebody asked.
+    /// It is fixed at boot (Linux `clk_hw_set_rate_range`).
+    arm_range: narf_lib::sync::OnceLock<(u32, u32)>,
 }
 
 impl<T: FirmwareClockTransport> FirmwareClockProvider<T> {
     pub fn new(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            arm_range: narf_lib::sync::OnceLock::new(),
+        }
     }
 
     fn clock_id(specifier: &[u32]) -> Result<ClockId, narf_clk::ClockError> {
@@ -1855,6 +1864,31 @@ impl<T: FirmwareClockTransport> narf_clk::ClockProvider for FirmwareClockProvide
             .set_clock_rate(clock, rate_hz)
             .map_err(|_| narf_clk::ClockError::Hardware)?;
         Ok(u64::from(achieved))
+    }
+
+    /// `raspberrypi_fw_dumb_determine_rate` for the clock of
+    /// the CPUs: any rate in its range, for the firmware does
+    /// the rounding and does not say how. The other clocks stay
+    /// where the firmware has them.
+    fn round_rate(&self, specifier: &[u32], rate_hz: u64) -> Result<u64, narf_clk::ClockError> {
+        let clock = Self::clock_id(specifier)?;
+        if clock != ClockId::Arm {
+            return self.rate(specifier);
+        }
+        let (min, max) = match self.arm_range.get() {
+            Some(range) => *range,
+            None => {
+                let range = self
+                    .transport
+                    .clock_rate_range(clock)
+                    .map_err(|_| narf_clk::ClockError::Hardware)?;
+                *self.arm_range.get_or_init(|| range)
+            }
+        };
+        if min > max {
+            return Err(narf_clk::ClockError::Hardware);
+        }
+        Ok(rate_hz.clamp(u64::from(min), u64::from(max)))
     }
 }
 
@@ -2235,6 +2269,9 @@ impl FirmwareClockTransport for SharedTransport {
     fn set_clock_rate(&self, clock: ClockId, rate_hz: u32) -> Result<u32, Error> {
         self.0.set_clock_rate(clock, rate_hz)
     }
+    fn clock_rate_range(&self, clock: ClockId) -> Result<(u32, u32), Error> {
+        self.0.clock_rate_range(clock)
+    }
 }
 
 impl FirmwareClockTransport for LiveFirmwareTransport {
@@ -2246,6 +2283,13 @@ impl FirmwareClockTransport for LiveFirmwareTransport {
         // Skip-turbo always, as clk-raspberrypi.c does.
         self.transact_clock(clock, Some((rate_hz, true)))
     }
+
+    fn clock_rate_range(&self, clock: ClockId) -> Result<(u32, u32), Error> {
+        Ok((
+            self.clock_rate_limit(clock, false)?,
+            self.clock_rate_limit(clock, true)?,
+        ))
+    }
 }
 
 impl FirmwareClockTransport for Arc<LiveFirmwareTransport> {
@@ -2255,6 +2299,10 @@ impl FirmwareClockTransport for Arc<LiveFirmwareTransport> {
 
     fn set_clock_rate(&self, clock: ClockId, rate_hz: u32) -> Result<u32, Error> {
         (**self).set_clock_rate(clock, rate_hz)
+    }
+
+    fn clock_rate_range(&self, clock: ClockId) -> Result<(u32, u32), Error> {
+        (**self).clock_rate_range(clock)
     }
 }
 

@@ -74,9 +74,11 @@ is masked, preserving the caller's final wake check until it restores IRQs.
 the order 0x1F, 0x80000026, 0x0B. It decodes the AMD CCD and socket
 levels into the tile and die domains used by x86 topology consumers.
 
-`x86_64::cache_topology::current_llc_id() -> Option<u64>` returns an opaque
-CPUID-derived last-data-cache identity for cold per-CPU topology discovery.
-It uses extended APIC IDs and cache-sharing geometry (including early Zen's
+`x86_64::cache_topology::current_llc() -> Option<LastLevelCache>` returns the
+size in bytes (`bytes`) and an opaque CPUID-derived identity (`id`) of this CPU's
+last data cache, for cold per-CPU topology discovery. `current_llc_id()` is the
+identity alone. Every CPU with deterministic cache leaves has one; for the L3 of
+an AMD CPU before Zen the node ID stands in. It uses extended APIC IDs and cache-sharing geometry (including early Zen's
 CCX rule). Unsupported or untrustworthy topology returns `None`; callers must
 not substitute a NUMA node and report it as an LLC.
 The BSP and each AP publish a snapshot on the owning CPU during startup.
@@ -320,10 +322,12 @@ pub mod aarch64::smccc {
 /// `conduit_from_method`); the default is HVC (QEMU virt) until
 /// then. `init()` negotiates PSCI_VERSION + PSCI_FEATURES over the
 /// selected conduit and records the outcome (`cpu_suspend_supported`,
-/// `cpu_on_supported`); CPU_ON, CPU_SUSPEND (incl. the standby
-/// idle entry `cpu_suspend_standby`), CPU_OFF, SYSTEM_OFF,
-/// SYSTEM_RESET and SYSTEM_RESET2 (`system_reset2(reset_type, cookie)`,
-/// offered when `system_reset2_supported()`: PSCI 1.0+ and
+/// `cpu_on_supported`, `cpu_off_supported`), and the CPU that a
+/// trusted OS is resident on (`tos_resident_on`, Linux
+/// `psci_init_migrate`), which refuses CPU_OFF; CPU_ON, CPU_SUSPEND
+/// (incl. the standby idle entry `cpu_suspend_standby`), CPU_OFF,
+/// AFFINITY_INFO, SYSTEM_OFF, SYSTEM_RESET and SYSTEM_RESET2
+/// (`system_reset2(reset_type, cookie)`, offered when `system_reset2_supported()`: PSCI 1.0+ and
 /// PSCI_FEATURES) all dispatch on the selected conduit. Kernel tests
 /// drive both conduits through a fake trap (`set_fake_trap`,
 /// `kernel-test` only) so selection is covered off-silicon.
@@ -335,6 +339,10 @@ pub mod aarch64::psci {
     pub fn conduit_from_method(method: &str) -> Option<Conduit>;
     pub fn init() -> InitReport;
     pub fn cpu_on(target_aff: u64, entry: u64, context: u64) -> i32;
+    pub fn cpu_off() -> i32;                               // returns on failure alone
+    pub fn affinity_info(target_aff: u64, lowest_level: u64) -> i32; // AFFINITY_LEVEL_*
+    pub fn cpu_off_supported() -> bool;                    // PSCI 0.2 or later
+    pub fn tos_resident_on(mpidr: u64) -> bool;
     pub fn cpu_suspend(power_state: u32, entry: u64, context: u64) -> i32;
     pub fn cpu_suspend_standby() -> i32;
     pub fn cpu_suspend_supported() -> bool;
@@ -361,6 +369,15 @@ pub mod aarch64::cpu_facts {
         pub fw_wa3: i32 }
     pub fn record_current() -> CpuFacts;
     pub fn facts(cpu: usize) -> Option<CpuFacts>;
+}
+
+/// CPUs on which `TLBI ..IS; DSB ISH` does not wait for the accesses that use the
+/// old translation (Linux v7.4 `arm64_repeat_tlbi_list`). Every broadcast `TLBI`
+/// ends with `tlbi_sync_inner_shareable`, which repeats one once such a CPU is up.
+#[cfg(target_arch = "aarch64")]
+pub mod aarch64::cpu_errata {
+    pub fn needs_repeated_tlbi(midr: u32) -> bool;
+    pub unsafe fn tlbi_sync_inner_shareable();   // __tlbi_sync_s1ish_kernel, ISB
 }
 
 /// FSGSBASE is enabled independently on every supporting CPU before EL0 runs.

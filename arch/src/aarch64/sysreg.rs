@@ -287,6 +287,13 @@ pub unsafe fn read_elr_el1() -> u64 {
     v
 }
 
+/// The `SCTLR_EL1` that boot.S and smp_entry.S write when they turn the MMU on:
+/// `NARF_SCTLR_EL1_MMU_OFF` (el2.S) with M, C, I and ATA (Linux
+/// `INIT_SCTLR_EL1_MMU_ON`). `el0_access` and `ssbs` add their bits, the same on
+/// every CPU: a kernel context carries the whole register to wherever its task
+/// runs next.
+pub const SCTLR_EL1_BOOT: u64 = 0x30d5_0838 | (1 << 0) | (1 << 2) | (1 << 12) | (1 << 43);
+
 /// Read `SCTLR_EL1` — System Control Register.
 ///
 /// # Safety
@@ -556,12 +563,10 @@ pub unsafe fn tlbi_all_inner_shareable() {
         asm!(
             "dsb ishst",
             "tlbi vmalle1is",
-            "dsb ish",
-            "isb",
             options(nostack, preserves_flags),
         );
+        super::cpu_errata::tlbi_sync_inner_shareable();
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// Invalidate every EL1&0 TLB entry of every ASID on this CPU (Linux
@@ -599,13 +604,11 @@ pub unsafe fn tlbi_asid_inner_shareable(asid: u16) {
         asm!(
             "dsb ishst",
             "tlbi aside1is, {v}",
-            "dsb ish",
-            "isb",
             v = in(reg) operand,
             options(nostack, preserves_flags),
         );
+        super::cpu_errata::tlbi_sync_inner_shareable();
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// Invalidate the TLB entry for `va` tagged with `asid` across the
@@ -623,13 +626,11 @@ pub unsafe fn tlbi_va_asid_inner_shareable(asid: u16, va: u64) {
         asm!(
             "dsb ishst",
             "tlbi vae1is, {v}",
-            "dsb ish",
-            "isb",
             v = in(reg) operand,
             options(nostack, preserves_flags),
         );
+        super::cpu_errata::tlbi_sync_inner_shareable();
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// Whether this CPU sets the access flag of a page itself when it uses one without it

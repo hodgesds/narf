@@ -95,6 +95,7 @@ mod reclaim_throttle;
 pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
+pub mod sched_cache;
 mod sealed;
 pub mod shmem;
 pub mod shmem_object;

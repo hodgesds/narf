@@ -732,6 +732,16 @@ pub struct ProcLoad {
     pub util_est: u32,
 }
 
+/// The utilisation clamps of a task: those that it asked for, and those that are
+/// left of them.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProcClamps {
+    pub min: u32,
+    pub max: u32,
+    pub effective_min: u32,
+    pub effective_max: u32,
+}
+
 /// What NUMA balancing knows of the task.
 #[derive(Debug, Default, Clone)]
 pub struct ProcNuma {
@@ -790,6 +800,7 @@ pub struct ProcSchedSnapshot {
     pub node: usize,
     pub nodes: usize,
     pub load: ProcLoad,
+    pub clamps: ProcClamps,
     pub numa: ProcNuma,
     /// `sched_info.run_delay` — time runnable but waiting for a CPU, ns
     /// (`/proc/<pid>/schedstat`'s second field).

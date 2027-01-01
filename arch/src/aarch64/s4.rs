@@ -340,6 +340,11 @@ pub unsafe fn jump(
     // until the branch.
     unsafe {
         core::arch::asm!(
+            // Only IRQs are masked so far. The copy may overwrite the vectors
+            // that an SError or a debug exception would take, and the image
+            // expects them all masked (`swsusp_arch_resume`:
+            // `local_daif_save`).
+            "msr daifset, #0xf",
             "msr ttbr0_el1, {t0}",
             "isb",
             "tlbi vmalle1",

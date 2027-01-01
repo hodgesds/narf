@@ -2,17 +2,12 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! CPU hot-plug / take-offline surface.
+//! The lifecycle of a CPU as the scheduler sees it.
 //!
-//! Spec: `scheduler/specification/spec.md` §3.5. Stage-4 scope: a
-//! cap-gated control surface that records per-CPU online/offline
-//! state so Stage-4's SMP executor can refuse to dispatch to an
-//! offline CPU, and `power/` can suspend / resume an individual core.
-//! The startup-IPI / `PSCI CPU_ON` / migrate-queued-tasks mechanics
-//! live in `arch/` + `scheduler/` internals respectively and are
-//! wired at the SMP-multi-queue integration point — until that
-//! lands, the state machine here is correct-by-construction but not
-//! load-bearing.
+//! Spec: `scheduler/specification/spec.md` §3.5. A cap-gated control surface
+//! that records each CPU's online/offline state, stops an executor between two
+//! polls, and parks, stops and restarts a CPU for a system sleep. Unplugging a
+//! CPU from a running system is [`crate::cpu_hotplug`], on top of this.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -65,8 +60,17 @@ pub enum HotPlugError {
     OutOfRange,
     /// CPU is already in the requested state.
     NoChange,
-    /// A running or pinned task prevents a lossless queue drain.
+    /// The CPU's executor is in a long poll, a realtime reservation is bound to
+    /// the CPU, or the other CPUs cannot do what deadline tasks were promised.
     Busy,
+    /// The CPU cannot be stopped and started on this machine.
+    Unsupported,
+    /// The firmware does not let the CPU go off, or on (`-EPERM`).
+    Denied,
+    /// The firmware could not start the CPU (`-EINVAL`).
+    Firmware,
+    /// The CPU was started and does not answer.
+    DidNotStart,
 }
 
 impl From<CapError> for HotPlugError {
@@ -128,13 +132,18 @@ pub fn cpu_bring_up(
         policy::notify_cpu_state(cpu, CpuState::Starting, None);
         policy::notify_cpu_state(cpu, CpuState::Active, None);
         crate::resched_remote(id);
+        crate::deadline::refresh_bandwidth();
         // `perf_event_init_cpu`.
         narf_lib::perf::cpu_up(id as usize);
+        crate::cpu_hotplug::return_tasks();
         Ok(())
     }
 }
 
-/// Take `cpu` offline. Cap-gated; idempotent on already-offline cores.
+/// Take `cpu`, which [`cpu_bring_up`] brought up, offline for the scheduler. It
+/// halts, still takes interrupts and is not stopped, which is what
+/// [`crate::cpu_hotplug::cpu_down`] does. Cap-gated; idempotent on
+/// already-offline cores. A task that is bound to the CPU goes elsewhere.
 pub fn cpu_take_offline(
     cpu: CpuId,
     cap: &Cap<CpuLifecycle, narf_capabilities::Invoke>,
@@ -153,7 +162,32 @@ pub fn cpu_take_offline(
     if !ONLINE_MASK.contains(id as usize, Ordering::Acquire) {
         return Err(HotPlugError::NoChange);
     }
+    quiesce(cpu)?;
+    if !crate::cpu_hotplug::evacuate(cpu) {
+        resume(cpu);
+        crate::cpu_hotplug::return_tasks();
+        return Err(HotPlugError::Busy);
+    }
+    // `perf_event_exit_cpu`, while the CPU takes interrupts and has its timers.
+    narf_lib::perf::cpu_down(id as usize, true);
+    forget_online(cpu);
+    take_over(id as usize);
+    policy::notify_cpu_state(cpu, CpuState::Offline, None);
+    crate::deadline::nothing_runs(id as usize);
+    crate::deadline::refresh_bandwidth();
+    // It halted while it drained; now it does the work that was left to it.
+    crate::resched_remote(id);
+    Ok(())
+}
+
+/// Have the executor of `cpu` stop between two polls. On `Busy` it goes on.
+pub(crate) fn quiesce(cpu: CpuId) -> Result<(), HotPlugError> {
+    let id = cpu.0;
     if id as usize == narf_lib::percpu::current_cpu() {
+        return Err(HotPlugError::Busy);
+    }
+    // `dl_bw_deactivate`.
+    if !crate::deadline::can_do_without(id as usize) {
         return Err(HotPlugError::Busy);
     }
     DRAIN_QUIESCED[id as usize].store(false, Ordering::Release);
@@ -168,33 +202,40 @@ pub fn cpu_take_offline(
     let deadline = narf_time::now_cycles().saturating_add(narf_time::ns_to_cycles(100_000_000));
     while physical && !DRAIN_QUIESCED[id as usize].load(Ordering::Acquire) {
         if narf_time::now_cycles() >= deadline {
-            policy::notify_cpu_state(cpu, CpuState::Active, None);
+            resume(cpu);
             return Err(HotPlugError::Busy);
         }
+        // The target may wait for this CPU, if interrupts are masked here.
         narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
-    if crate::cpu_running_task(cpu) || !crate::drain_cpu_queue(cpu) {
-        policy::notify_cpu_state(cpu, CpuState::Active, None);
-        return Err(HotPlugError::Busy);
-    }
-    // `perf_event_exit_cpu`, while the CPU takes interrupts and has its timers.
-    narf_lib::perf::cpu_down(id as usize, true);
-    ONLINE_MASK.clear(id as usize, Ordering::AcqRel);
+    Ok(())
+}
+
+/// Let `cpu` go on after [`quiesce`].
+pub(crate) fn resume(cpu: CpuId) {
+    policy::notify_cpu_state(cpu, CpuState::Active, None);
+    crate::resched_remote(cpu.0);
+}
+
+/// Move what else waits for an interrupt or a poll of `cpu`, which has neither
+/// any more, to the calling CPU.
+pub(crate) fn take_over(cpu: usize) {
     // `hrtimers_cpu_dying`: its queue is gone, so are its timers — every
     // hrtimer still queued on the CPU's base moves to this CPU's base.
-    narf_time::hrtimer::hrtimers_cpu_dying(id as usize);
+    narf_time::hrtimer::hrtimers_cpu_dying(cpu);
     // `tmigr_cpu_offline`: it leaves the timer-migration hierarchy (its
     // group hands the migrator role on), then `timers_dead_cpu` moves its
     // timer-wheel timers here too.
-    narf_time::timer_migration::tmigr_cpu_offline(id as usize);
-    narf_time::timer::timers_dead_cpu(id as usize);
+    narf_time::timer_migration::tmigr_cpu_offline(cpu);
+    narf_time::timer::timers_dead_cpu(cpu);
     // `rcutree_migrate_callbacks`: what it retired waits on here.
-    narf_rcu::migrate_callbacks(id as usize);
-    policy::notify_cpu_state(cpu, CpuState::Offline, None);
-    // It halted while it drained; now it does the work that was left to it.
-    crate::resched_remote(id);
-    Ok(())
+    narf_rcu::migrate_callbacks(cpu);
+}
+
+/// Whatever [`cpu_bring_up`] said, `cpu` is not online any more.
+pub(crate) fn forget_online(cpu: CpuId) {
+    ONLINE_MASK.clear(cpu.0 as usize, Ordering::AcqRel);
 }
 
 /// Hibernation's `freeze_secondary_cpus`, without a hot-unplug: stop
@@ -276,15 +317,32 @@ pub(crate) fn parked_idle() -> bool {
     idle()
 }
 
-/// How the architecture stops and restarts a CPU: INIT and
-/// INIT-SIPI-SIPI on x86_64. The boot code installs them once it has
-/// started the secondary CPUs.
+/// How the architecture stops and restarts a CPU: INIT and INIT-SIPI-SIPI on
+/// x86_64, PSCI `CPU_OFF` and `CPU_ON` on aarch64. The boot code installs them
+/// once it has started the secondary CPUs. `dying` and `starting` are for a
+/// hot-unplug ([`crate::cpu_hotplug`]) alone.
 #[derive(Clone, Copy, Debug)]
 pub struct PhysicalHooks {
-    /// Stop a parked CPU wherever it is, and mark it offline.
+    /// `arch_cpu_is_hotpluggable` and `op_cpu_disable`: whether the CPU can be
+    /// stopped and started, or why not. The answer stays the same.
+    pub disable: fn(u32) -> Result<(), HotPlugError>,
+    /// `cpu_die`: the CPU turns itself off. It is the last thing that the CPU
+    /// does, with interrupts masked, and does not return. `None` where only
+    /// another CPU can stop it: then it waits for that.
+    pub die: Option<fn(u32)>,
+    /// `arch_cpuhp_cleanup_dead_cpu`: stop a CPU that is offline, or see to it
+    /// that it has turned itself off.
     pub stop: unsafe fn(u32),
-    /// Start a stopped CPU again; `true` once it is online.
-    pub restart: unsafe fn(u32) -> bool,
+    /// `__cpu_up`: start a stopped CPU again, and wait until it is online.
+    pub restart: unsafe fn(u32) -> Result<(), HotPlugError>,
+    /// `fixup_irqs`: the CPU, which still takes interrupts, is about to go
+    /// offline. Give those of devices to others.
+    pub dying: fn(u32),
+    /// `irq_affinity_online_cpu`: the CPU takes interrupts again.
+    pub starting: fn(u32),
+    /// `cpus_stuck_in_kernel`: whether a CPU that never came online may still run
+    /// in the kernel.
+    pub stuck: fn() -> bool,
 }
 
 static PHYSICAL: narf_lib::sync::SharedRegistryLock<Option<PhysicalHooks>> =
@@ -295,19 +353,45 @@ pub fn set_physical_hooks(hooks: PhysicalHooks) {
     *PHYSICAL.lock() = Some(hooks);
 }
 
-/// Stop a parked CPU. `false` without physical hooks: it stays parked.
+pub(crate) fn physical_hooks() -> Option<PhysicalHooks> {
+    *PHYSICAL.lock()
+}
+
+/// The hooks, if `cpu` can be stopped and started with them.
+fn usable_hooks(cpu: CpuId) -> Option<PhysicalHooks> {
+    physical_hooks().filter(|hooks| (hooks.disable)(cpu.0).is_ok())
+}
+
+/// Whether a CPU that is not online may run kernel code all the same, which no
+/// hibernation image may replace under it (`cpus_are_stuck_in_kernel`).
+pub fn cpus_are_stuck() -> bool {
+    physical_hooks().is_some_and(|hooks| (hooks.stuck)())
+}
+
+/// Whether [`stop_parked`] can stop `cpu`.
+pub fn can_stop(cpu: CpuId) -> bool {
+    usable_hooks(cpu).is_some()
+}
+
+/// Stop a parked CPU. `false` if it cannot be stopped ([`can_stop`]): it stays
+/// parked.
 ///
 /// # Safety
 /// `cpu` is [`cpu_park`]ed: between polls, holding no lock and running no
 /// task, so stopping it loses nothing.
 pub unsafe fn stop_parked(cpu: CpuId) -> bool {
-    let Some(hooks) = *PHYSICAL.lock() else {
+    let Some(hooks) = usable_hooks(cpu) else {
         return false;
     };
     // It may lose its counters: whoever has events on them folds them now.
     narf_lib::perf::cpu_down(cpu.0 as usize, false);
-    // SAFETY: the caller's contract.
-    unsafe { (hooks.stop)(cpu.0) };
+    // TLB shootdowns and IPIs stop waiting on it.
+    narf_lib::smp::mark_offline(cpu.0);
+    // Another CPU that runs may have seen it online and be about to wait for it,
+    // as in `cpu_hotplug::cpu_down`.
+    narf_rcu::sync();
+    // SAFETY: the caller's contract, and it is offline.
+    unsafe { crate::cpu_hotplug::stop(cpu, &hooks) };
     true
 }
 
@@ -318,11 +402,11 @@ pub unsafe fn stop_parked(cpu: CpuId) -> bool {
 /// `cpu` was [`stop_parked`], in this kernel or in the one an image was
 /// taken from.
 pub unsafe fn restart_parked(cpu: CpuId) -> bool {
-    let Some(hooks) = *PHYSICAL.lock() else {
+    let Some(hooks) = usable_hooks(cpu) else {
         return false;
     };
     // SAFETY: the caller's contract.
-    let online = unsafe { (hooks.restart)(cpu.0) };
+    let online = unsafe { crate::cpu_hotplug::start(cpu, &hooks) }.is_ok();
     if online {
         narf_lib::perf::cpu_up(cpu.0 as usize);
     }
@@ -340,4 +424,5 @@ pub fn __test_reset_online_mask() {
         narf_lib::perf::cpu_up(cpu);
     }
     policy::__reset_cpu_states_for_test();
+    crate::cpu_hotplug::return_tasks();
 }

@@ -548,8 +548,8 @@ covers every field. `narf_cpuid` and `narf_cpu_current` need no cap
 any driver callback yet, so a phase-1 module registers and
 unregisters but is never driven — the tick path and the core
 refactor that consumes the registry are phase 2. On aarch64 the
-registration and MSR/CPUID exports answer `-ENODEV` (no cpufreq
-core on this arch); `narf_cpu_current` works on both arches.
+registration and MSR/CPUID exports answer `-ENODEV` (the kinds
+are x86's); `narf_cpu_current` works on both arches.
 Unload removes the module's cpufreq driver via the loader backstop,
 so a dangling callback address can never survive into the tick path.
 Unload removes the module's ACPI driver, notify shims, LEDs, and

@@ -4545,6 +4545,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-net",
  "narf-power-core",
  "narf-rcu",
  "narf-scheduler",

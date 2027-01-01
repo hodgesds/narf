@@ -13410,6 +13410,7 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     if let (Some((_, before)), Some((perms, node))) = (before, node()) {
         let scope = as_ref.identity();
         let (last, passes) = with_numa_scan(scope, |scan| {
+            scan.sample_touched();
             (scan.touch(page.as_u64(), task, cpu), scan.passes)
         });
         let rss_pages = as_ref.memory_stats().resident_pages;
@@ -13432,7 +13433,9 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
                 rss_pages,
             };
             let visible = task_to_linux_tid_raw(task).unwrap_or(task);
-            t.numa.fault(task, visible, &touch, numa_nearest_with_cpus)
+            let wait = t.numa.fault(task, visible, &touch, numa_nearest_with_cpus);
+            t.cputime.set_numa_preferred(t.numa.preferred());
+            wait
         })
         .flatten();
         if let Some(period_ms) = wait {
@@ -13445,6 +13448,14 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     // rewrite a leaf. Always remap, also providing rollback after ENOMEM.
     // SAFETY: the hint record proves this active AS retains the page backing.
     unsafe { as_ref.remap_page(page) }.is_ok()
+}
+
+/// A window of samples of the address space `scope` is over: tell the scheduler
+/// how many pages the process uses.
+fn numa_footprint(space: &AddressSpace, scope: u64) {
+    let rss_pages = space.memory_stats().resident_pages;
+    let pages = with_numa_scan(scope, |scan| scan.end_window(rss_pages));
+    narf_scheduler::cache_aware::note_footprint(space, pages);
 }
 
 /// `mm->numa_scan_seq`.
@@ -13560,13 +13571,17 @@ pub fn numa_balance_tick() {
     {
         *stamp = stamp.saturating_add(2 * tick_ns);
     }
-    let mut next = with_numa_scan(scope, |scan| scan.cursor);
+    let (mut next, full) = with_numa_scan(scope, |scan| (scan.cursor, scan.window_full()));
+    if full {
+        numa_footprint(&as_ref, scope);
+    }
     for _ in 0..SEARCH_BUDGET {
         let candidate = as_ref
             .next_numa_hint_candidate(VirtAddr::new(next))
             .or_else(|| {
                 // `reset_ptenuma_scan`.
                 with_numa_scan(scope, |scan| scan.passes += 1);
+                numa_footprint(&as_ref, scope);
                 as_ref.next_numa_hint_candidate(VirtAddr::new(AddressSpace::USER_FIXED_FLOOR))
             });
         let Some(candidate) = candidate else {
@@ -13580,7 +13595,10 @@ pub fn numa_balance_tick() {
         // SAFETY: candidate was obtained from this live AS's resident table;
         // the method revalidates it under the region lock.
         if unsafe { as_ref.protect_numa_hint_page(candidate) }.unwrap_or(false) {
-            with_numa_scan(scope, |scan| scan.cursor = next);
+            with_numa_scan(scope, |scan| {
+                scan.cursor = next;
+                scan.sample();
+            });
             return;
         }
     }
@@ -13796,6 +13814,7 @@ pub(crate) fn numa_fork(parent_task: u64, child_task: u64) {
     };
     if Arc::ptr_eq(&parent.process_cputime, &child.process_cputime) {
         child.numa.start_thread(&parent.numa);
+        child.cputime.set_numa_preferred(child.numa.preferred());
         // `init_numa_balancing` of a new thread: stagger when scans start.
         let users = thread_group_live_count(task_to_pid_raw(parent_task).unwrap_or(parent_task));
         let rss = current_address_space().map_or(0, |space| space.memory_stats().resident_pages);
@@ -17539,6 +17558,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // fallible step separates this from the spawn, so it can't leak.
     if share_thread {
         thread_group_live_inc(child_visible_pid);
+        // `mm_init_sched`, when there is a second thread to keep together.
+        narf_scheduler::cache_aware::prepare(&child_as);
     }
     // Reserve and register the child now, but do not enqueue it until all
     // inherited state below has been installed.  A vfork/posix_spawn child may
@@ -17563,7 +17584,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // The CPUs of the creator's cpuset, which the child will be in as well.
     let place = narf_scheduler::task_affinity(narf_scheduler::TaskId(parent_pid))
         .unwrap_or(child_spec.affinity.allowed);
-    if let Some(cpu) = handler_sys_fork::fork_cpu(place, share_vm) {
+    if let Some(cpu) = handler_sys_fork::fork_cpu(place, share_vm, share_thread) {
         child_spec.affinity.preferred = Some(cpu);
     }
     let mut pending_child = match child_state {
@@ -20989,6 +21010,7 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     crate::seccomp::fork(task, leader);
     numa_fork(task, leader);
     to.numa.take_over(&from.numa);
+    to.cputime.set_numa_preferred(to.numa.preferred());
     mount_ns_inherit(task, leader);
     #[cfg(feature = "container")]
     crate::namespaces::inherit_into_child(task, leader);
@@ -25036,10 +25058,24 @@ pub(crate) fn coredump_identity(task: u64) -> CoredumpIdentity {
 /// process that wants the warning has to handle or block it.
 const SIGXCPU: u32 = 24;
 
+/// `check_dl_overrun`: a SCHED_DEADLINE task that asked for it with
+/// `SCHED_FLAG_DL_OVERRUN` has used up its runtime before its deadline.
+fn check_dl_overrun(task: u64) {
+    if !narf_scheduler::take_dl_overrun(narf_scheduler::TaskId(task)) {
+        return;
+    }
+    if let Some(pid) = task_to_pid_raw(task) {
+        kill_process(pid, SIGXCPU, GroupSigInfo::Kernel);
+    }
+}
+
 /// Linux RT watchdog: microseconds of CPU service since an actual block.
 /// Preemption and sched_yield do not reset it. Limits belong to the process;
 /// service belongs to the calling thread. Re-arm soft warnings every second.
 pub fn realtime_watchdog_tick() {
+    if narf_scheduler::current_is_deadline() {
+        check_dl_overrun(current_task_id());
+    }
     let runtime = narf_scheduler::stackful::current_realtime_runtime_ns() / 1_000;
     if runtime == 0 {
         return;

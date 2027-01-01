@@ -25,6 +25,7 @@ pub const MSR_IA32_PERF_CTL: u32 = 0x199;
 
 pub const MSR_IA32_PM_ENABLE: u32 = 0x770;
 pub const MSR_IA32_HWP_CAPABILITIES: u32 = 0x771;
+pub const MSR_IA32_HWP_INTERRUPT: u32 = 0x773;
 pub const MSR_IA32_HWP_REQUEST: u32 = 0x774;
 pub const MSR_IA32_HWP_STATUS: u32 = 0x777;
 

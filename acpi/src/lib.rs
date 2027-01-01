@@ -4610,15 +4610,13 @@ static PCCT_PARSED: AtomicBool = AtomicBool::new(false);
 fn parse_pcct_body(body: &[u8]) -> u32 {
     let mut tables = PCCT_DATA.lock();
     *tables = PcctTables::EMPTY;
+    let mut subspaces = PCC_SUBSPACES.lock();
+    subspaces.clear();
     if body.len() < SDT_HEADER_SIZE + 12 {
-        *PCC_SUBSPACES.lock() = [None; MAX_PCC_SUBSPACES];
         return 0;
     }
     let mut cur = SDT_HEADER_SIZE + 12;
     let mut count = 0u32;
-    let mut subspaces = PCC_SUBSPACES.lock();
-    *subspaces = [None; MAX_PCC_SUBSPACES];
-    let mut subspace_id = 0usize;
     while cur + 2 <= body.len() {
         let kind = body[cur];
         let len = body[cur + 1] as usize;
@@ -4628,10 +4626,8 @@ fn parse_pcct_body(body: &[u8]) -> u32 {
         let entry = &body[cur..cur + len];
         // Subspace IDs are the entries' positions in the table, whatever
         // their type (ACPI 6.5 §14.1.2).
-        let id = subspace_id;
-        subspace_id += 1;
-        if id < MAX_PCC_SUBSPACES {
-            subspaces[id] = decode_pcc_subspace(entry);
+        if subspaces.len() < MAX_PCC_SUBSPACES {
+            subspaces.push(decode_pcc_subspace(entry));
         }
 
         if matches!(kind, 0..=2) && entry.len() >= 62 {
@@ -4728,8 +4724,8 @@ pub fn copy_pcct_channels(out: &mut [PcctChannel]) -> usize {
     n
 }
 
-/// Subspace IDs kept by [`pcc_subspace`].
-pub const MAX_PCC_SUBSPACES: usize = 32;
+/// Subspace IDs kept by [`pcc_subspace`] (Linux `MAX_PCC_SUBSPACES`).
+pub const MAX_PCC_SUBSPACES: usize = 256;
 
 /// A Generic Address Structure in a PCC subspace (ACPI 6.5 §5.2.3.2).
 /// `address == 0` means the register is absent.
@@ -4780,6 +4776,8 @@ pub struct PccSubspace {
     pub doorbell: PccReg,
     /// Nominal latency, microseconds.
     pub latency_us: u32,
+    /// Commands per minute, or 0 for no limit.
+    pub max_access_rate: u32,
     pub min_turnaround_us: u32,
     pub platform_interrupt: u32,
     pub platform_ack: PccReg,
@@ -4820,6 +4818,7 @@ fn decode_pcc_subspace(e: &[u8]) -> Option<PccSubspace> {
                 shmem_length: le_u64(&e[16..]),
                 doorbell: reg(24, 36, 44),
                 latency_us: le_u32(&e[52..]),
+                max_access_rate: le_u32(&e[56..]),
                 min_turnaround_us: u32::from(u16::from_le_bytes([e[60], e[61]])),
                 ..PccSubspace::default()
             };
@@ -4842,6 +4841,7 @@ fn decode_pcc_subspace(e: &[u8]) -> Option<PccSubspace> {
                 shmem_length: u64::from(le_u32(&e[16..])),
                 doorbell: reg(20, 32, 40),
                 latency_us: le_u32(&e[48..]),
+                max_access_rate: le_u32(&e[52..]),
                 min_turnaround_us: le_u32(&e[56..]),
                 platform_ack: reg(60, 72, 80),
                 cmd_complete: PccReg {
@@ -4863,8 +4863,8 @@ fn decode_pcc_subspace(e: &[u8]) -> Option<PccSubspace> {
     }
 }
 
-static PCC_SUBSPACES: IrqSafeSpinLock<[Option<PccSubspace>; MAX_PCC_SUBSPACES]> =
-    IrqSafeSpinLock::new([None; MAX_PCC_SUBSPACES]);
+static PCC_SUBSPACES: IrqSafeSpinLock<alloc::vec::Vec<Option<PccSubspace>>> =
+    IrqSafeSpinLock::new(alloc::vec::Vec::new());
 
 /// The PCCT subspace with this ID, once `parse_pcct` has run.
 pub fn pcc_subspace(id: u8) -> Option<PccSubspace> {

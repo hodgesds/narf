@@ -38,6 +38,14 @@ pub mod amd_pmc_quirks;
 #[cfg(target_arch = "x86_64")]
 pub mod amd_pmf;
 pub mod amd_smu;
+/// AMD 3D V-Cache optimizer: `amd_x3d_mode` (Linux `x3d_vcache.c`).
+#[cfg(target_arch = "x86_64")]
+pub mod amd_x3d_vcache;
+/// Arm's Message Handling Unit (`arm,mhu`, `arm,mhu-doorbell`): the mailbox that
+/// tells SCMI firmware of a message.
+pub mod arm_mhu;
+/// Its second version (`arm,mhuv2-tx`, `arm,mhuv2-rx`).
+pub mod arm_mhuv2;
 /// ACPI battery (`PNP0C0A`, `MSHW0146`), built on every
 /// architecture as Linux's `drivers/acpi/battery.c` is wherever ACPI
 /// is: an ACPI aarch64 laptop binds its batteries, a devicetree-only
@@ -86,6 +94,9 @@ pub mod bcm4775_gnss;
 mod button_pm;
 #[cfg(target_arch = "x86_64")]
 pub mod buttons;
+/// cpufreq for CPUs with a clock, a voltage and operating points in the devicetree,
+/// and for the Raspberry Pi.
+pub mod cpufreq_dt;
 #[cfg(target_arch = "x86_64")]
 mod creator;
 /// EC uses x86 I/O ports (`narf_arch::x86_64::io_port`); not present
@@ -127,6 +138,8 @@ pub mod ipmi;
 pub mod itco_wdt;
 #[cfg(target_arch = "x86_64")]
 pub mod lid;
+/// What the mailbox controllers have in common.
+mod mailbox;
 #[cfg(target_arch = "x86_64")]
 pub mod mce;
 /// Intel MEI / HECI — host interface to the CSME. Uses PCI
@@ -150,8 +163,6 @@ pub mod mei_hdcp;
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub mod mei_model;
-/// PCC channels and the PCC OpRegion handler.
-pub mod pcc;
 /// Power-service composition: wires lid/button events, snapshot
 /// providers, and the action executor into `narf_power::service`.
 #[cfg(target_arch = "x86_64")]
@@ -231,6 +242,10 @@ pub mod think_lmi;
 /// sysman BIOS settings and passwords.
 #[cfg(target_arch = "x86_64")]
 pub mod firmware_attributes;
+
+/// Binding of platform devices to their driver, with `bind` and `unbind` in sysfs.
+#[cfg(target_arch = "x86_64")]
+mod platform_driver;
 
 /// Platform driver registry — vendor probe + per-driver init dispatch.
 /// Identifies OEM via SMBIOS Type-1 manufacturer and routes to the
@@ -394,6 +409,11 @@ pub fn register_initcalls() {
     // bcm2835-mbox: claim the VideoCore mailbox node on DT
     // boards (Pi 4); binds nothing where the node is absent.
     bcm2835_mbox::register_dt_driver();
+    // arm-mhu / arm-mhuv2: claim the mailbox controllers on DT
+    // boards, which ring for SCMI below; bind nothing where
+    // absent.
+    arm_mhu::register_dt_driver();
+    arm_mhuv2::register_dt_driver();
     // arm-scmi: claim the SCMI firmware node on DT boards;
     // binds nothing where absent, and defers until a mailbox
     // controller registers its doorbell. Registered here so
@@ -418,6 +438,11 @@ pub fn register_initcalls() {
     // find the provider registered.
     #[cfg(not(feature = "bcm2835-aux-clk-module-only"))]
     bcm2835_aux_clk::register_dt_driver();
+    // cpufreq-dt: after the walks of Stage::Device, which bring the
+    // clocks and regulators of the CPUs, and before `narf-power` gives
+    // the CPUs their policies.
+    #[cfg(target_arch = "aarch64")]
+    narf_init::register(Stage::Late, "cpufreq-dt", cpufreq_dt::init);
     // bcm2835-dma: claim the DMA engine node on DT boards
     // (Pi 4); binds nothing where absent. Consumers claim
     // channels through `bcm2835_dma::engine()`.
@@ -446,6 +471,12 @@ pub fn register_initcalls() {
         Stage::Subsys,
         "samsung-galaxybook",
         samsung_galaxybook::galaxybook_probe_all,
+    );
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(
+        Stage::Subsys,
+        amd_x3d_vcache::DRIVER_NAME,
+        amd_x3d_vcache::probe_all,
     );
     narf_init::register(Stage::Subsys, "acpi-thermal", || {
         thermal::init();
@@ -557,7 +588,7 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "acpi-pcc", || {
-        pcc::init();
+        narf_power::pcc::init();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "ipmi", || {

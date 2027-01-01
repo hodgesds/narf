@@ -19,13 +19,20 @@
 //! The cross-CPU half lives in `narf_lib::smp::remote_barrier`, which
 //! mirrors Linux's `smp_call_function_many(mask, ipi_mb, NULL, 1)`.
 //!
+//! `*_SYNC_CORE` also promises that no thread of the process goes on with
+//! instructions it fetched before, which a JIT relies on after patching code.
+//! On aarch64 the rendezvous gives that: every return to EL0 is an `eret`, a
+//! context synchronisation event (`SCTLR_EL1.EOS` is set), so a CPU that took the
+//! interrupt or switched to the thread later has it behind it. Linux selects
+//! `ARCH_HAS_MEMBARRIER_SYNC_CORE` for arm64 on the same ground.
+//!
 //! What NARF does NOT have, and therefore does not advertise — both are
 //! configurations Linux itself ships, so the shape is faithful rather than
 //! a deviation:
 //!
-//! * `*_SYNC_CORE` needs `sync_core_before_usermode()`, the instruction-
-//!   pipeline serialization a JIT relies on after patching code. Linux
-//!   gates the pair on `CONFIG_ARCH_HAS_MEMBARRIER_SYNC_CORE`; with it off
+//! * `*_SYNC_CORE` on x86_64 needs `sync_core_before_usermode()`, because
+//!   `sysret` does not serialize. Without
+//!   `CONFIG_ARCH_HAS_MEMBARRIER_SYNC_CORE`
 //!   the bits are absent from the QUERY mask and both commands are -EINVAL.
 //! * `*_RSEQ` needs restartable sequences. `sys_rseq` answers -ENOSYS here,
 //!   so this is Linux's `CONFIG_RSEQ=n` arm, same treatment.
@@ -77,10 +84,13 @@ const ALL_CMDS: i32 = CMD_GLOBAL
 /// than omitted so that adding a command above cannot silently fail to
 /// appear in the QUERY mask, and so the reason a command is missing is
 /// stated where the mask is built.
+#[cfg(not(target_arch = "aarch64"))]
 const UNSUPPORTED: i32 = CMD_PRIVATE_EXPEDITED_SYNC_CORE
     | CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
     | CMD_PRIVATE_EXPEDITED_RSEQ
     | CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ;
+#[cfg(target_arch = "aarch64")]
+const UNSUPPORTED: i32 = CMD_PRIVATE_EXPEDITED_RSEQ | CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ;
 
 /// `MEMBARRIER_CMD_BITMASK` for this configuration.
 const SUPPORTED: i32 = ALL_CMDS & !UNSUPPORTED;
@@ -125,6 +135,16 @@ fn private_expedited(as_ref: &alloc::sync::Arc<narf_memory::AddressSpace>) -> i6
     // need ordering, and a uniprocessor has no peer CPU.
     if !as_ref.is_vm_shared() {
         return 0;
+    }
+    barrier_on(|mm| core::ptr::eq(mm, alloc::sync::Arc::as_ptr(as_ref)))
+}
+
+/// Linux `membarrier_private_expedited(MEMBARRIER_FLAG_SYNC_CORE, cpu_id)`. The
+/// caller itself goes back through `eret` whatever the rendezvous covers. Unlike
+/// the plain command it has no shortcut for an address space with one user.
+fn private_expedited_sync_core(as_ref: &alloc::sync::Arc<narf_memory::AddressSpace>) -> i64 {
+    if as_ref.membarrier_state() & ST_PRIVATE_EXPEDITED_SYNC_CORE_READY == 0 {
+        return -EPERM;
     }
     barrier_on(|mm| core::ptr::eq(mm, alloc::sync::Arc::as_ptr(as_ref)))
 }
@@ -216,7 +236,7 @@ pub(crate) fn sys_membarrier(ctx: &mut dyn TrapContext) {
     }
     if !available || cmd <= 0 || !(cmd as u32).is_power_of_two() || SUPPORTED & cmd != cmd {
         // Not a single defined command bit, or one this configuration does
-        // not implement (SYNC_CORE, RSEQ). Linux's `default:` arm and its
+        // not implement (`UNSUPPORTED`). Linux's `default:` arm and its
         // `CONFIG`-off arms both answer -EINVAL.
         ctx.set_return(errno_ret(EINVAL));
         return;
@@ -248,6 +268,18 @@ pub(crate) fn sys_membarrier(ctx: &mut dyn TrapContext) {
         },
         CMD_REGISTER_PRIVATE_EXPEDITED => match mm() {
             Some(as_ref) => register(&as_ref, ST_PRIVATE_EXPEDITED, ST_PRIVATE_EXPEDITED_READY),
+            None => -ENOMEM,
+        },
+        CMD_PRIVATE_EXPEDITED_SYNC_CORE => match mm() {
+            Some(as_ref) => private_expedited_sync_core(&as_ref),
+            None => -ENOMEM,
+        },
+        CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => match mm() {
+            Some(as_ref) => register(
+                &as_ref,
+                ST_PRIVATE_EXPEDITED_SYNC_CORE,
+                ST_PRIVATE_EXPEDITED_SYNC_CORE_READY,
+            ),
             None => -ENOMEM,
         },
         CMD_GET_REGISTRATIONS => match mm() {

@@ -795,3 +795,41 @@ fn smoke_abi_futex_pi_mixed_operations() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/futex", smoke_abi_futex_pi_mixed_operations);
+
+/// `attach_to_pi_owner`: a private futex belongs to one address space, and a word
+/// that names a task of another one is EPERM.
+fn smoke_abi_futex_pi_foreign_owner() -> TestResult {
+    /// The address space of a task.
+    struct Own(narf_scheduler::TaskId);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            narf_scheduler::exit_mm(self.0);
+        }
+    }
+    with_setup(|| {
+        let (me, other) = (Thread::new(0x2_00b1), Thread::new(0x2_00b2));
+        let tid = u64::from(other.tid);
+        crate::handlers::__test_register_thread(tid, other.id(), tid);
+        // SAFETY: paging is on, and nothing ever runs in it.
+        let space = unsafe { narf_memory::AddressSpace::new_for_user() }
+            .map_err(|_| "an address space for the owner")?;
+        let own = Own(narf_scheduler::TaskId(other.id()));
+        narf_scheduler::__test_register_user_address_space(own.0, &Arc::new(space));
+        let lock = Lock::new(other.tid);
+        me.run(|| {
+            check(
+                lock.op(FUTEX_LOCK_PI) == Some(EPERM) && lock.op(FUTEX_TRYLOCK_PI) == Some(EPERM),
+                "a private lock was attached to a task of another process",
+            )
+        })?;
+        drop(own);
+        // Nothing is left of the attempts.
+        other.run(|| {
+            check(
+                lock.op(FUTEX_UNLOCK_PI) == Some(0) && lock.word() == 0,
+                "a locker that was refused is still there",
+            )
+        })
+    })
+}
+kernel_test_in!("syscall_abi/futex", smoke_abi_futex_pi_foreign_owner);

@@ -836,6 +836,10 @@ fn drive_processor_passive(level: u8) {
     if PROCESSOR_PASSIVE_LEVEL.swap(level, Ordering::AcqRel) != level {
         #[cfg(target_arch = "x86_64")]
         crate::cpufreq::processor_passive_cooling(level);
+        #[cfg(not(target_arch = "x86_64"))]
+        crate::cpufreq_policy::set_thermal_limit_permille(
+            crate::cpufreq_common::cooling_level_limit_permille(level),
+        );
     }
 }
 
@@ -1577,11 +1581,7 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         let ceiling = || crate::cpufreq::thermal_limit_permille();
         #[cfg(not(target_arch = "x86_64"))]
-        let ceiling = || match processor_passive_level() {
-            0 => 1000,
-            255 => 0,
-            _ => 499,
-        };
+        let ceiling = crate::cpufreq_policy::thermal_limit_permille;
         let warm = || {
             generic::zones_snapshot()
                 .get(placeholder as usize)

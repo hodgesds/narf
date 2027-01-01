@@ -834,7 +834,13 @@ fn create_worker(pool: &'static Pool) {
         // nice -20, ahead of every default-priority task in their class.
         spec.priority = crate::priority::Priority(HIGHPRI_NICE_LEVEL);
     }
-    crate::spawn_worker(worker_main(pool, id), spec);
+    let worker = crate::spawn_worker(worker_main(pool, id), spec);
+    // `unbind_workers`: the pool of a CPU that went offline works on elsewhere.
+    if let Some(cpu) = pool.cpu.filter(|&cpu| {
+        !narf_lib::smp::is_online(cpu) && narf_lib::smp::ever_online_bitmap().contains(cpu as usize)
+    }) {
+        crate::cpu_hotplug::bind_when_online(worker, CpuId(cpu));
+    }
 }
 
 /// `HIGHPRI_NICE_LEVEL` (`MIN_NICE`).

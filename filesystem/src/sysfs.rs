@@ -56,7 +56,7 @@ extern crate alloc;
 
 pub mod acpi_bus;
 #[cfg(target_arch = "aarch64")]
-mod arch_topology;
+pub mod arch_topology;
 pub mod attr_mode;
 pub mod attr_wait;
 pub mod bin_ops;
@@ -1494,6 +1494,17 @@ where
         .insert(name, published::store(store));
 }
 
+/// Add a text attribute that can only be written, declared with `mode` (as
+/// `DRIVER_ATTR_WO`, 0200). Reading it is refused, as kernfs refuses to open a
+/// file for reading that nobody may read.
+pub fn kobject_add_store_attr<G>(kobj: &Kobject, name: &'static str, mode: u16, store: G)
+where
+    G: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
+{
+    kobj.modes.lock().insert(name, mode);
+    kobject_add_fallible_writable_attr(kobj, name, || Err(FsError::PermissionDenied), store);
+}
+
 /// [`kobject_add_writable_attr`] for an attribute that every network namespace has
 /// for itself: both functions get the namespace whose sysfs the file is in.
 pub(crate) fn kobject_add_net_attr(
@@ -1525,6 +1536,36 @@ pub fn kobject_add_fallible_writable_attr<F, G>(
         .store_attrs
         .lock()
         .insert(name, published::store(store));
+}
+
+/// Have every text attribute that `kobj` has now ask `ready` before it is read or
+/// written, and fail with its error, as cpufreq's `show` and `store` do for an
+/// inactive policy.
+pub fn kobject_guard_attrs<F>(kobj: &Kobject, ready: F)
+where
+    F: Fn() -> Result<(), FsError> + Send + Sync + 'static,
+{
+    let ready = Arc::new(ready);
+    for name in kobj.attr_names() {
+        let show = kobj.attrs.lock().get(name).cloned();
+        if let Some(show) = show {
+            let ready = ready.clone();
+            let guarded: FallibleAttrShow = Arc::new(move || {
+                ready()?;
+                show()
+            });
+            kobj.attrs.lock().insert(name, guarded);
+        }
+        let store = kobj.store_attrs.lock().get(name).cloned();
+        if let Some(store) = store {
+            let ready = ready.clone();
+            let guarded: AttrStore = Arc::new(move |data: &[u8]| {
+                ready()?;
+                store(data)
+            });
+            kobj.store_attrs.lock().insert(name, guarded);
+        }
+    }
 }
 
 /// Install a writable `uevent` attr on `kobj`: `show()` returns `body`, and
@@ -5309,7 +5350,7 @@ pub fn populate_cpu_devices() {
         }
     }
     #[cfg(target_arch = "aarch64")]
-    cpu_arm64::record_online(n);
+    cpu_arm64::init(n);
 }
 
 fn flat_cpu_locations(n: u32) -> Vec<CpuLocation> {
@@ -5325,6 +5366,14 @@ fn flat_cpu_locations(n: u32) -> Vec<CpuLocation> {
 pub(super) fn populate_test_cpu_devices() {
     let locations = flat_cpu_locations(smp::cpu_count().max(1));
     populate_cpu_devices_with(&get_root(), &locations, || CpuMask::FULL);
+}
+
+/// `cpu<N>/cpu_capacity` (`cpu_capacity_show`, drivers/base/topology.c), which
+/// every architecture has.
+fn add_cpu_capacity(cpu_kobj: &Kobject, capacity: impl Fn() -> u32 + Send + Sync + 'static) {
+    kobject_add_attr(cpu_kobj, "cpu_capacity", move || {
+        format!("{}\n", capacity())
+    });
 }
 
 fn populate_cpu_devices_with(
@@ -5371,6 +5420,8 @@ fn populate_cpu_devices_with(
     speculation_control::populate(&cpu_dir, locations, online_mask);
     #[cfg(target_arch = "aarch64")]
     cpu_arm64::populate(&cpu_dir, n, online_mask);
+    #[cfg(target_arch = "aarch64")]
+    arch_topology::populate(&cpu_dir, n);
 
     // ── /sys/devices/system/cpu/cpu<N>/ ──────────────────────────────
     // Each topology set is built once and shared by its members.
@@ -5386,6 +5437,9 @@ fn populate_cpu_devices_with(
         cacheinfo::populate(&cpu_kobj, cpu, n, online_mask);
         #[cfg(target_arch = "x86_64")]
         speculation_control::populate_cpu(&cpu_kobj, cpu, &speculation_cores);
+        add_cpu_capacity(&cpu_kobj, move || {
+            narf_scheduler::cpu_capacity::cpu_capacity(cpu)
+        });
 
         if let Some(node) = sysfs_cpu_node(cpu) {
             // Match Linux's cpuN/nodeM backlink.  The node-side cpuN link is
@@ -7884,6 +7938,18 @@ impl SysAttrFile {
         }
     }
 
+    /// `kernfs_get_active`: whether the attribute this file was opened for is
+    /// still there. One that came back under its name is another one.
+    fn active(&self) -> Result<(), FsError> {
+        let events = self.kobj.attr_events.lock().get(self.attr_name).cloned();
+        let same = events.is_some_and(|events| Arc::ptr_eq(&events, &self.events));
+        if same && self.kobj.attrs.lock().contains_key(self.attr_name) {
+            Ok(())
+        } else {
+            Err(FsError::NoDevice)
+        }
+    }
+
     fn perms(&self) -> u16 {
         let default = if self.kobj.attr_is_writable(self.attr_name) {
             0o644
@@ -8054,7 +8120,10 @@ impl FileOps for SysAttrFile {
     /// command line alone (Linux `kernfs_fop_open`).
     /// Linux ref: `sysfs_kf_write` (fs/sysfs/file.c:160).
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let mode = self.kobj.modes.lock().get(self.attr_name).copied();
+        if let Err(gone) = self.active() {
+            return Box::pin(async move { Err(gone) });
+        }
+        let mode = self.kobj.attr_mode(self.attr_name);
         if mode.is_some_and(|mode| mode & 0o222 == 0) {
             return Box::pin(async { Err(FsError::PermissionDenied) });
         }

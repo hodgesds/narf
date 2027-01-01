@@ -3345,6 +3345,17 @@ the physical delta (Linux never prints them at boot); runtime readers get
 slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 (`filesystem/` §3.14).
 
+**Scheduler state (`sched_cache`, Linux `mm->sched_cache_grp`).**
+`AddressSpace::sched_cache_group()` is what cache-aware scheduling keeps for a
+process (`SchedCacheGroup`: run time per CPU, CPUs visited, average number of
+running threads, pages in use, preferred last-level cache). It is a
+`TcbArc`, because every thread holds a reference of its own, which the scheduler
+reads while the thread is switched out and its address space may be gone.
+`init_sched_cache_group(cpus)` makes it, once, when the second thread starts;
+without memory the process goes without. Only the scheduler reads and writes it.
+`try_resident_bytes()` is the resident memory for a caller in an interrupt:
+`None` while a lock is taken.
+
 ## 4. Invariants & safety properties
 
 - **A kernel stack never has a mapped page below it.** Every `KernelStack`
@@ -4202,8 +4213,7 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
 - Direct (inline) reclaim is context-gated
   (`context::inline_reclaim_unsafe`: IRQ context, a spinlock held — plain
   locks counted, since they leave IRQs on — or, on x86_64, IRQs masked;
-  aarch64 system calls mask IRQs by entry design, so there the lock counts
-  decide). Returning a domain slab page unmaps it under `pt_lock`, so
+  aarch64 handles aborts with IRQs masked, so there the lock counts decide). Returning a domain slab page unmaps it under `pt_lock`, so
   reclaim entered under `pt_lock` deadlocks against itself
   (`pt_lock` → `alloc_frame` → reclaim → domain unmap → `pt_lock`); gated
   callers publish a bounded background reclaim request and return 0 instead.

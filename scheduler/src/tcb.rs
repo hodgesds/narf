@@ -264,6 +264,48 @@ impl<T> ArenaDeque<T> {
         }
     }
 
+    /// Take every element of `other` into this empty ring, which must have
+    /// room for them, leaving `other` empty. The elements are copied as the
+    /// (at most two) contiguous segments of `other`'s ring, not moved one
+    /// by one through the stack: growing a queue of task slots this way
+    /// neither puts a slot-sized local in the caller's frame nor drops one
+    /// on the way, so the growth path's stack depth is the copy's, not the
+    /// element type's drop chain.
+    pub fn take_from(&mut self, other: &mut Self) {
+        assert!(self.len == 0, "ArenaDeque::take_from into a non-empty ring");
+        assert!(
+            other.len <= self.buf.len(),
+            "ArenaDeque::take_from into a ring without room"
+        );
+        if other.len == 0 {
+            return;
+        }
+        let cap = other.buf.len();
+        let first = (cap - other.head).min(other.len);
+        // SAFETY: `other`'s logical elements are initialised, in the segment
+        // starting at `head` and, when it wraps, the segment at the start of
+        // its buffer. This ring is empty with room for all of them, and the
+        // two buffers are distinct allocations, so copying the segments into
+        // this buffer in logical order transfers ownership of each element
+        // exactly once; `other` is then emptied without dropping them.
+        unsafe {
+            let src = other.buf.as_slice().as_ptr().add(other.head);
+            let dst = self.buf.as_mut_slice().as_mut_ptr();
+            core::ptr::copy_nonoverlapping(src, dst, first);
+            if first < other.len {
+                core::ptr::copy_nonoverlapping(
+                    other.buf.as_slice().as_ptr(),
+                    dst.add(first),
+                    other.len - first,
+                );
+            }
+        }
+        self.head = 0;
+        self.len = other.len;
+        other.head = 0;
+        other.len = 0;
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

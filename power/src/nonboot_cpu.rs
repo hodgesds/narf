@@ -188,9 +188,9 @@ fn cpus_with_tasks() -> Vec<u32> {
 
 /// Default disable hook: park `cpu` between polls, migrate its
 /// device IRQs to the CPUs that stay, then stop it (INIT on
-/// x86_64). A machine with no physical stop leaves the CPU
-/// parked, which still satisfies the phase: it runs no task
-/// until [`default_enable`] lets it go.
+/// x86_64, PSCI `CPU_OFF` on aarch64). A CPU that cannot be
+/// stopped stays parked, which still satisfies the phase: it
+/// runs no task until [`default_enable`] lets it go.
 fn default_disable(cpu: u32) -> Result<(), i32> {
     use narf_scheduler::cpu_lifecycle;
     cpu_lifecycle::cpu_park(narf_scheduler::CpuId(cpu), &lifecycle_cap()).map_err(|_| -16)?;
@@ -271,8 +271,11 @@ fn disable_cpus(unplug: bool) -> Result<(), i32> {
     let default = if unplug { default_disable } else { park };
     let disable = hook(&DISABLE_HOOK).unwrap_or(default);
     STOPPED.store(unplug, Ordering::Release);
+    // One that was taken offline before is down already.
     let online: Vec<u32> = if unplug {
-        (0..narf_lib::smp::cpu_count()).collect()
+        (0..narf_lib::smp::cpu_count())
+            .filter(|&cpu| narf_lib::smp::is_online(cpu))
+            .collect()
     } else {
         cpus_with_tasks()
     };

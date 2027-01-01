@@ -225,8 +225,8 @@ rolling generation-ordered cutover.
 - Realtime class metadata is demoted on generic spawn paths. Native
   `spawn_realtime*` attaches a live reservation after atomically checking
   per-CPU, system, and capability-domain ceilings. The Linux user-control
-  path requires explicit boot-delegated CPU grants and spends a shared strict
-  95% pool minus those native reservations (scheduler spec §3). Its FIFO order
+  path requires explicit boot-delegated CPU grants. The deadline server keeps
+  5% of each CPU for ordinary tasks (scheduler spec §3). Its FIFO order
   and RR CPU quantum survive preemption, and pending policy generations
   prohibit direct handoff. RT IRQ return checks run after EOI/accounting;
   CPL0 user work defers to syscall exit. The RT watchdog is sampled on both

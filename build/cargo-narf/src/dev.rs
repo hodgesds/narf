@@ -21417,7 +21417,7 @@ mod dma_addr_source_guard {
         "drivers/platform/src/amd_smu.rs",
         "drivers/platform/src/edac/igen6.rs",
         "drivers/platform/src/intel_pmc_core.rs",
-        "drivers/platform/src/pcc.rs",
+        "drivers/platform/src/scmi_perf_ops.rs",
         "drivers/soc/qcom/src/io.rs",
     ];
 
@@ -21483,12 +21483,13 @@ mod dma_addr_source_guard {
 
     /// The drivers that use I/O ports which somebody else reserved. The two of
     /// the PC keyboard controller: the kernel reserves its ports as
-    /// `keyboard`, as Linux does. PCC: two channels may ring one doorbell. The
-    /// 8250: its probes claim the ports, and handles are made over them later.
-    const USES_PORTS_UNRESERVED: [&str; 4] = [
+    /// `keyboard`, as Linux does. The 8250: its probes claim the ports, and
+    /// handles are made over them later. (PCC left this list when it moved to
+    /// `power/src/pcc.rs`, outside the drivers this guard walks; two of its
+    /// channels may still ring one doorbell there.)
+    const USES_PORTS_UNRESERVED: [&str; 3] = [
         "drivers/input/src/i8042.rs",
         "drivers/input/src/i8042_mouse.rs",
-        "drivers/platform/src/pcc.rs",
         "drivers/serial/src/uart_8250.rs",
     ];
 

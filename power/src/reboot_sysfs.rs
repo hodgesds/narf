@@ -38,8 +38,7 @@ fn capable() -> Result<(), FsError> {
 
 /// `kstrtobool`: as a module parameter's `param_set_bool`, but an empty
 /// write is `-EINVAL`.
-#[cfg(target_arch = "x86_64")]
-fn kstrtobool(buf: &[u8]) -> Result<bool, FsError> {
+pub(crate) fn kstrtobool(buf: &[u8]) -> Result<bool, FsError> {
     if buf.is_empty() {
         return Err(FsError::InvalidData);
     }

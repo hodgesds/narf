@@ -108,9 +108,7 @@ where
     }
 }
 
-/// Add a write-only attribute declared with `mode` (no `show`: reading is
-/// refused, as kernfs refuses a read open of a file with no read
-/// permission).
+/// [`super::kobject_add_store_attr`] for a PCI write.
 pub(super) fn add_store_attr<G>(kobj: &Kobject, name: &'static str, mode: u16, store: G)
 where
     G: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,

@@ -1114,24 +1114,9 @@ impl<T: ?Sized + core::marker::Unsize<U>, U: ?Sized> core::ops::CoerceUnsized<Tc
 }
 impl<T> TcbArc<T> {
     pub fn new(value: T) -> Self {
-        let layout = Layout::new::<TcbArcInner<T>>();
-        let (raw, arena) = alloc(layout);
-        let ptr = NonNull::new(raw.cast::<TcbArcInner<T>>()).expect("TcbArc allocation failure");
-        // SAFETY: fresh allocation; weak=1 is the implicit weak
-        // held by all strong refs (std Arc shape).
-        unsafe {
-            ptr.as_ptr().write(TcbArcInner {
-                strong: AtomicUsize::new(1),
-                weak: AtomicUsize::new(1),
-                arena,
-                size: layout.size(),
-                align: layout.align(),
-                data: value,
-            })
-        };
-        Self {
-            ptr,
-            _marker: PhantomData,
+        match Self::try_new(value) {
+            Ok(arc) => arc,
+            Err(_) => panic!("TcbArc allocation failure"),
         }
     }
 

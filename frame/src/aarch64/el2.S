@@ -47,7 +47,8 @@
  * Cortex-A57/A72 reset value QEMU presents, 0x00c50838 (SA, SA0, CP15BEN,
  * EOS, nTWI, nTWE, EIS, SPAN), plus the ARMv8.0 RES1 bits LSMAOE, nTLSMD
  * and TSCXT that Linux also sets. Little-endian, MMU and caches off. Keep in
- * step with the copy in boot.S `_start`. */
+ * step with the copy in boot.S `_start`, and with the value boot.S and
+ * smp_entry.S turn the MMU on with, which is this one plus M, C, I and ATA. */
 .equ NARF_SCTLR_EL1_MMU_OFF,  0x30d50838
 /* HCR_EL2: RW (EL1 is AArch64) | APK | API (no pointer-auth traps) | ATA
  * (no MTE tag-access traps). Linux HCR_HOST_NVHE_FLAGS | HCR_EL2_ATA. */

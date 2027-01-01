@@ -32,6 +32,9 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_observability::watchdog::{LockupKnob, LOCKUP_CONFIG};
+use narf_scheduler::cpu_capacity::SCHED_CAPACITY_SCALE;
+use narf_scheduler::deadline::ParamError;
+use narf_scheduler::uclamp::ClampSysctl;
 
 use super::sys::{register_sysctl, SysctlEntry};
 use crate::FsError;
@@ -57,7 +60,7 @@ static PID_MAX: AtomicU32 = AtomicU32::new(32768);
 static RANDOMIZE_VA_SPACE: AtomicU32 = AtomicU32::new(2);
 // `kernel.sched_rt_runtime_us` / `kernel.sched_rt_period_us` live in
 // the scheduler (`narf_scheduler::tunables`), which enforces them on
-// the RT pool and DL admission; procfs only presents them. Storing a
+// what deadline tasks may reserve; procfs only presents them. Storing a
 // second copy here would let a write read back correctly while
 // changing nothing.
 /// Boot value of `kernel.perf_event_paranoid`: 2, Linux's
@@ -610,12 +613,15 @@ fn read_sched_rt_runtime_us() -> String {
 }
 fn write_sched_rt_runtime_us(v: &str) -> Result<(), FsError> {
     let n: i64 = v.parse().map_err(|_| FsError::InvalidData)?;
-    // -1 means unlimited (no RT throttling); otherwise the scheduler
-    // bounds it to [1, sched_rt_period_us].
-    if narf_scheduler::tunables::set_rt_runtime_us(n) {
-        Ok(())
-    } else {
-        Err(FsError::InvalidData)
+    narf_scheduler::tunables::set_rt_runtime_us(n).map_err(rt_limit_error)
+}
+
+/// `sched_rt_handler`: -EBUSY if deadline tasks and servers have reserved more
+/// than the new limit allows.
+fn rt_limit_error(error: ParamError) -> FsError {
+    match error {
+        ParamError::Invalid => FsError::InvalidData,
+        ParamError::Busy => FsError::Busy,
     }
 }
 
@@ -624,11 +630,7 @@ fn read_sched_rt_period_us() -> String {
 }
 fn write_sched_rt_period_us(v: &str) -> Result<(), FsError> {
     let n: u64 = v.parse().map_err(|_| FsError::InvalidData)?;
-    if narf_scheduler::tunables::set_rt_period_us(n) {
-        Ok(())
-    } else {
-        Err(FsError::InvalidData)
-    }
+    narf_scheduler::tunables::set_rt_period_us(n).map_err(rt_limit_error)
 }
 
 fn read_sched_cfs_bandwidth_slice_us() -> String {
@@ -641,6 +643,60 @@ fn write_sched_cfs_bandwidth_slice_us(v: &str) -> Result<(), FsError> {
     } else {
         Err(FsError::InvalidData)
     }
+}
+
+/// `kernel.sched_util_clamp_min`, `_max` and `_min_rt_default`
+/// (`sysctl_sched_uclamp_handler`): all three take a number up to 1024, and the
+/// scheduler refuses a minimum above the maximum.
+fn write_util_clamp(which: ClampSysctl, v: &str) -> Result<(), FsError> {
+    let n = parse_dointvec_minmax(v, 0, i64::from(SCHED_CAPACITY_SCALE))?;
+    if narf_scheduler::uclamp::set_sysctl(which, n as u32) {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
+    }
+}
+fn read_util_clamp(which: ClampSysctl) -> String {
+    format!("{}\n", narf_scheduler::uclamp::sysctl(which))
+}
+fn read_sched_util_clamp_min() -> String {
+    read_util_clamp(ClampSysctl::Min)
+}
+fn write_sched_util_clamp_min(v: &str) -> Result<(), FsError> {
+    write_util_clamp(ClampSysctl::Min, v)
+}
+fn read_sched_util_clamp_max() -> String {
+    read_util_clamp(ClampSysctl::Max)
+}
+fn write_sched_util_clamp_max(v: &str) -> Result<(), FsError> {
+    write_util_clamp(ClampSysctl::Max, v)
+}
+fn read_sched_util_clamp_min_rt_default() -> String {
+    read_util_clamp(ClampSysctl::MinRtDefault)
+}
+fn write_sched_util_clamp_min_rt_default(v: &str) -> Result<(), FsError> {
+    write_util_clamp(ClampSysctl::MinRtDefault, v)
+}
+
+/// `kernel.sched_energy_aware`. Empty on a machine that cannot place tasks by
+/// energy (`sched_energy_aware_handler`).
+fn read_sched_energy_aware() -> String {
+    narf_scheduler::energy::energy_aware()
+        .map_or(String::new(), |aware| format!("{}\n", u32::from(aware)))
+}
+
+/// `sched_energy_aware_handler`: a write needs `CAP_SYS_ADMIN`, then a machine
+/// that can place tasks by energy (`EOPNOTSUPP`), then a 0 or a 1.
+fn write_sched_energy_aware(v: &str) -> Result<(), FsError> {
+    use narf_scheduler::energy::{energy_aware, set_energy_aware};
+    if !crate::caller_capable(CAP_SYS_ADMIN) {
+        return Err(FsError::OperationNotPermitted);
+    }
+    if energy_aware().is_none() {
+        return Err(FsError::OperationNotSupported);
+    }
+    let aware = parse_dointvec_minmax(v, 0, 1)? != 0;
+    set_energy_aware(aware).map_err(|_| FsError::OperationNotSupported)
 }
 
 // kernel/printk: "<console> <default> <minimum> <default_console>\n"
@@ -1278,6 +1334,30 @@ pub fn register_all() {
         path: "kernel/sched_cfs_bandwidth_slice_us",
         read: read_sched_cfs_bandwidth_slice_us,
         write: Some(write_sched_cfs_bandwidth_slice_us),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/sched_util_clamp_min",
+        read: read_sched_util_clamp_min,
+        write: Some(write_sched_util_clamp_min),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/sched_util_clamp_max",
+        read: read_sched_util_clamp_max,
+        write: Some(write_sched_util_clamp_max),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/sched_util_clamp_min_rt_default",
+        read: read_sched_util_clamp_min_rt_default,
+        write: Some(write_sched_util_clamp_min_rt_default),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "kernel/sched_energy_aware",
+        read: read_sched_energy_aware,
+        write: Some(write_sched_energy_aware),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -2252,9 +2332,9 @@ kernel_test_in!("filesystem/procfs/sys_kernel", smoke_kernel_lockup_sysctls);
 
 fn smoke_kernel_sched_rt_runtime_us_default() -> TestResult {
     register_all();
-    narf_scheduler::tunables::__reset_rt_throttle();
+    narf_scheduler::tunables::__reset_rt_limits();
     match read_sys("kernel/sched_rt_runtime_us") {
-        Some(s) if s == "950000\n" => TestResult::Pass,
+        Some(s) if s == "1000000\n" => TestResult::Pass,
         _ => TestResult::Fail("kernel/sched_rt_runtime_us mismatch"),
     }
 }
@@ -2265,7 +2345,7 @@ kernel_test_in!(
 
 fn smoke_kernel_sched_rt_period_us_default() -> TestResult {
     register_all();
-    narf_scheduler::tunables::__reset_rt_throttle();
+    narf_scheduler::tunables::__reset_rt_limits();
     match read_sys("kernel/sched_rt_period_us") {
         Some(s) if s == "1000000\n" => TestResult::Pass,
         _ => TestResult::Fail("kernel/sched_rt_period_us mismatch"),
@@ -2274,6 +2354,41 @@ fn smoke_kernel_sched_rt_period_us_default() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_sched_rt_period_us_default
+);
+
+/// `sched_rt_handler`: what both files take, and that they do not go below what
+/// is reserved. The deadline servers have 5% of every CPU.
+fn smoke_kernel_sched_rt_limits_refuse() -> TestResult {
+    use narf_scheduler::tunables::{__reset_rt_limits, rt_period_us, rt_runtime_us};
+    __reset_rt_limits();
+    let invalid = |result: Result<(), FsError>| result == Err(FsError::InvalidData);
+    let refused = invalid(write_sched_rt_runtime_us("1000001"))
+        && invalid(write_sched_rt_runtime_us("-2"))
+        && invalid(write_sched_rt_period_us("0"))
+        && invalid(write_sched_rt_period_us("999999"))
+        && invalid(write_sched_rt_period_us("2147483648"));
+    let busy = write_sched_rt_runtime_us("49999") == Err(FsError::Busy);
+    let kept = (rt_period_us(), rt_runtime_us()) == (1_000_000, 1_000_000);
+    let taken = write_sched_rt_runtime_us("50000").is_ok()
+        && write_sched_rt_period_us("1000100") == Err(FsError::Busy)
+        && write_sched_rt_runtime_us("-1").is_ok()
+        && write_sched_rt_period_us("500000").is_ok()
+        && (rt_period_us(), rt_runtime_us()) == (500_000, -1);
+    __reset_rt_limits();
+    if !refused || !kept {
+        return TestResult::Fail("a value out of range was taken, or a refused one stayed");
+    }
+    if !busy {
+        return TestResult::Fail("the limit went below what the servers have reserved");
+    }
+    if !taken {
+        return TestResult::Fail("a value that leaves enough was refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_sched_rt_limits_refuse
 );
 
 /// `sched_cfs_bandwidth_slice_us`: 5000 unless set, and at least 1.
@@ -2300,6 +2415,139 @@ fn smoke_kernel_sched_cfs_bandwidth_slice_us() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_kernel",
     smoke_kernel_sched_cfs_bandwidth_slice_us
+);
+
+/// `sysctl_sched_uclamp_handler`: 1024 at boot, nothing above it, and no minimum
+/// above the maximum. A write that is refused changes nothing.
+fn smoke_kernel_sched_util_clamp() -> TestResult {
+    register_all();
+    narf_scheduler::uclamp::__test_reset();
+    let all = || {
+        ["min", "max", "min_rt_default"]
+            .map(|name| read_sys(&format!("kernel/sched_util_clamp_{name}")).unwrap_or_default())
+    };
+    let boot = all();
+    let refused = [
+        write_sched_util_clamp_min("1025"),
+        write_sched_util_clamp_max("1025"),
+        write_sched_util_clamp_min_rt_default("1025"),
+        write_sched_util_clamp_min("-1"),
+        write_sched_util_clamp_min("much"),
+        // The minimum is 1024.
+        write_sched_util_clamp_max("512"),
+    ];
+    let unchanged = all() == boot;
+    let unused = !narf_scheduler::uclamp::used();
+    let taken = write_sched_util_clamp_min("100\n").is_ok()
+        && write_sched_util_clamp_max("512\n").is_ok()
+        && write_sched_util_clamp_min_rt_default("0x100").is_ok();
+    let above = write_sched_util_clamp_min("513").is_err();
+    let after = all();
+    let used = narf_scheduler::uclamp::used();
+    narf_scheduler::uclamp::__test_reset();
+    if boot != ["1024\n", "1024\n", "1024\n"] {
+        return TestResult::Fail("a utilisation clamp does not start at 1024");
+    }
+    if refused.iter().any(Result::is_ok) || !unchanged || !unused {
+        return TestResult::Fail("a clamp out of range was taken, or a refused one did something");
+    }
+    if !taken || !above || after != ["100\n", "512\n", "256\n"] {
+        return TestResult::Fail("the utilisation clamps do not read back as written");
+    }
+    if !used {
+        return TestResult::Fail("a new clamp of the system does not count");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_sched_util_clamp
+);
+
+/// `sched_energy_aware`: empty and `EOPNOTSUPP` on a machine of equal CPUs. On
+/// one of unequal CPUs whose governor follows the load, `CAP_SYS_ADMIN` turns
+/// it off and on.
+fn smoke_kernel_sched_energy_aware() -> TestResult {
+    use narf_lib::cpumask::CpuMask;
+    use narf_scheduler::cpu_capacity::{cpu_capacity, rebuild_sched_domains, set_cpu_capacity};
+    use narf_scheduler::energy::Switches;
+
+    register_all();
+    let Some(f) = lookup_sys("kernel/sched_energy_aware") else {
+        return TestResult::Fail("sched_energy_aware not found");
+    };
+    if f.perms() != 0o644 || !f.writable() {
+        return TestResult::Fail("sched_energy_aware is not a 0644 writable key");
+    }
+    let cpus = narf_lib::smp::online_bitmap();
+    if cpus.count() < 2 || narf_scheduler::current().smt_active() {
+        return TestResult::Skip("needs two CPUs and no SMT");
+    }
+    struct Restore {
+        hook: Option<fn(u32) -> bool>,
+        switches: Switches,
+        capacity: u32,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::__test_swap_caller_capable_hook(self.hook);
+            set_cpu_capacity(0, u64::from(self.capacity), 1024);
+            rebuild_sched_domains();
+            self.switches.__turn();
+        }
+    }
+    let _restore = Restore {
+        hook: crate::__test_swap_caller_capable_hook(Some(|cap| cap == CAP_SYS_ADMIN)),
+        switches: Switches::__now(),
+        capacity: cpu_capacity(0),
+    };
+    // No governor follows the load.
+    let ready = Switches {
+        aware: true,
+        frequency_invariant: true,
+        frequency_follows_load: cpus,
+    };
+    Switches {
+        frequency_follows_load: CpuMask::new(),
+        ..ready
+    }
+    .__turn();
+    if read_sys("kernel/sched_energy_aware").as_deref() != Some("")
+        || !matches!(f.write(b"1\n"), Err(FsError::OperationNotSupported))
+        || !matches!(f.write(b"2\n"), Err(FsError::OperationNotSupported))
+    {
+        return TestResult::Fail("a machine that cannot do it has a value, or takes one");
+    }
+    set_cpu_capacity(0, 512, 1024);
+    rebuild_sched_domains();
+    ready.__turn();
+    if read_sys("kernel/sched_energy_aware").as_deref() != Some("1\n") {
+        return TestResult::Fail("it is not on where it can be");
+    }
+    for (value, shown) in [("0\n", "0\n"), ("1\n", "1\n"), ("0x0\n", "0\n")] {
+        if f.write(value.as_bytes()).is_err()
+            || read_sys("kernel/sched_energy_aware").as_deref() != Some(shown)
+        {
+            return TestResult::Fail("a 0 or a 1 does not read back");
+        }
+    }
+    if [&b"2\n"[..], b"-1\n", b"x\n"]
+        .iter()
+        .any(|bad| !matches!(f.write(bad), Err(FsError::InvalidData)))
+    {
+        return TestResult::Fail("a value outside 0..=1 is not EINVAL");
+    }
+    crate::__test_swap_caller_capable_hook(Some(|cap| cap != CAP_SYS_ADMIN));
+    if !matches!(f.write(b"1\n"), Err(FsError::OperationNotPermitted))
+        || read_sys("kernel/sched_energy_aware").as_deref() != Some("0\n")
+    {
+        return TestResult::Fail("a write without CAP_SYS_ADMIN is not refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_kernel",
+    smoke_kernel_sched_energy_aware
 );
 
 /// `kernel/printk` — four TAB-separated integers, the first of them live.

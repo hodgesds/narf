@@ -150,7 +150,7 @@ pub(super) const fn icache_is_aliasing(ctr: u64) -> bool {
 }
 
 pub fn caps() -> AarchCacheCaps {
-    let ctr = read_ctr_el0();
+    let ctr = super::cpufeature::ctr_el0();
     let imin = (ctr & 0xF) as u16;
     let dmin = ((ctr >> 16) & 0xF) as u16;
     let cwg = ((ctr >> 24) & 0xF) as u16;

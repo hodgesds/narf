@@ -39,7 +39,8 @@
 //!    vector domain picks the CPU of it with the most free vectors (x86
 //!    `matrix_find_best_cpu`, falling back as `assign_irq_vector_any_locked`
 //!    does: affinity ∩ node, affinity, node, online) or the least-loaded
-//!    one (ITS `its_select_cpu`). Managed: the CPU of its mask with the
+//!    one (ITS `its_select_cpu`). A GIC takes the first one for an SPI
+//!    (`gic_set_affinity`). Managed: the CPU of its mask with the
 //!    fewest managed vectors; with no online CPU in the mask the vector is
 //!    left shut down (masked) until one comes online.
 //! 3. [`irq_set_affinity`] — `/proc/irq/N/smp_affinity`, drivers'
@@ -162,6 +163,10 @@ struct Desc {
     /// the vector's chip can take an affinity before startup
     /// (`irq_set_affinity_deactivated`).
     domain: bool,
+    /// An SPI, whose chip takes the first CPU of a mask (`gic_set_affinity`),
+    /// and which is no LPI in the ITS's counts.
+    #[cfg(target_arch = "aarch64")]
+    spi: bool,
     /// `irqd_is_started`.
     started: bool,
     /// `IRQD_MANAGED_SHUTDOWN`.
@@ -177,6 +182,8 @@ const EMPTY_DESC: Desc = Desc {
     reserved: None,
     affinity_set: false,
     domain: false,
+    #[cfg(target_arch = "aarch64")]
+    spi: false,
     started: false,
     managed_shutdown: false,
 };
@@ -261,6 +268,12 @@ impl Matrix {
     /// Move `vector`'s accounting to `cpu` (`irq_matrix_free` on the old
     /// CPU, `irq_matrix_alloc{,_managed}` on the new one).
     fn set_effective(&mut self, vector: u8, cpu: Option<usize>) {
+        #[cfg(target_arch = "aarch64")]
+        if self.descs[usize::from(vector)].spi {
+            let cpu = cpu.and_then(|c| u16::try_from(c).ok());
+            self.descs[usize::from(vector)].effective = cpu;
+            return;
+        }
         let managed = self.descs[usize::from(vector)].managed;
         if let Some(old) = self.descs[usize::from(vector)].effective {
             if let Some(cm) = self.maps.get_mut(usize::from(old)) {
@@ -554,6 +567,26 @@ pub(crate) fn startup_choice(
     }
 }
 
+/// `irq_setup_affinity` for an SPI, and `gic_set_affinity`: `cpumask_any_and` of
+/// the mask and the online CPUs, which is the first one.
+#[cfg(target_arch = "aarch64")]
+fn spi_choice(
+    affinity: &CpuMask,
+    affinity_set: bool,
+    p: &Placement<'_>,
+) -> Result<Choice, AffinityError> {
+    let (mask, clear_set) = irq_setup_affinity_mask(affinity, affinity_set, p);
+    let cpu = (mask & p.online)
+        .first()
+        .ok_or(AffinityError::NoOnlineCpu)?;
+    Ok(Choice::Cpu {
+        cpu,
+        affinity: mask,
+        clear_set,
+        broken: false,
+    })
+}
+
 /// The chip's CPU choice for a move of a started vector to the online CPUs
 /// `usable`; `Ok(None)` keeps the current target.
 ///
@@ -568,12 +601,16 @@ pub(crate) fn startup_choice(
 /// uncounted first (`its_dec_lpi_count`), then the least-loaded CPU of the
 /// mask is picked (`cpumask_pick_least_loaded`, lowest on a tie), so a
 /// vector can move off a CPU that is in the mask; the same CPU means no
-/// MOVI.
+/// MOVI. An SPI goes to the first CPU of the mask (`gic_set_affinity`).
 fn choose_cpu(m: &Matrix, vector: u8, usable: &CpuMask) -> Result<Option<usize>, AffinityError> {
     let d = &m.descs[usize::from(vector)];
     let current = d.effective.map(usize::from);
     #[cfg(target_arch = "aarch64")]
     {
+        if d.spi {
+            let cpu = usable.first().ok_or(AffinityError::NoOnlineCpu)?;
+            return Ok((Some(cpu) != current).then_some(cpu));
+        }
         let mut best = None;
         let mut count = u32::MAX;
         for cpu in usable.iter() {
@@ -732,6 +769,16 @@ pub fn irq_domain_alloc_desc(
     Ok(())
 }
 
+/// [`irq_domain_alloc_desc`] for an SPI (`gic_irq_domain_alloc`), whose vector is
+/// reserved and new: no NUMA node, the default affinity, and a chip that picks
+/// its CPU differently from the ITS.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn irq_domain_alloc_spi(vector: u8) -> Result<(), AffinityError> {
+    irq_domain_alloc_desc(vector, None, None)?;
+    DESCS.lock().descs[usize::from(vector)].spi = true;
+    Ok(())
+}
+
 /// What [`irq_startup`] did.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Startup {
@@ -782,7 +829,15 @@ pub fn irq_startup(vector: u8, chip: StartupChip<'_>) -> Result<Startup, Affinit
             node_mask,
             maps: &m.maps,
         };
-        startup_choice(&affinity, d.managed, d.affinity_set, &p)?
+        #[cfg(target_arch = "aarch64")]
+        let choice = if d.spi {
+            spi_choice(&affinity, d.affinity_set, &p)
+        } else {
+            startup_choice(&affinity, d.managed, d.affinity_set, &p)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let choice = startup_choice(&affinity, d.managed, d.affinity_set, &p);
+        choice?
     };
     match choice {
         Choice::ManagedShutdown => {
@@ -1101,6 +1156,13 @@ fn migrate_one_irq(m: &mut Matrix, vector: u8, dying: usize, online: &CpuMask) -
         broken: broken && error.is_none(),
         error,
     })
+}
+
+/// [`migrate_one_irq`] for one vector while `dying` is still online.
+#[doc(hidden)]
+pub fn __test_migrate_one_irq(vector: u8, dying: usize) -> Option<Migrated> {
+    let online = irq_online_mask().without(dying);
+    migrate_one_irq(&mut DESCS.lock(), vector, dying, &online)
 }
 
 /// `irq_migrate_all_off_this_cpu()` for `cpu`, which is going offline: every

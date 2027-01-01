@@ -26,14 +26,14 @@
 //!   (Intel) on the policy's CPU (`boost_set_msr`), through
 //!   [`narf_lib::smp_call::call_on_cpu`].
 //! - [`Backend::IntelHwp`] (`intel_pstate`) has no `set_boost` and no
-//!   `boost` files. It has `/sys/devices/system/cpu/intel_pstate/no_turbo`
-//!   and `status`. `no_turbo` starts as the BIOS turbo-disable bit
-//!   (`turbo_is_disabled`) and caps every CPU's `cpuinfo_max_freq` at the
-//!   guaranteed frequency while set (`intel_pstate_update_max_freq`).
+//!   `boost` files. It has `/sys/devices/system/cpu/intel_pstate/no_turbo`,
+//!   `hwp_dynamic_boost` (`hwp_boost.rs`) and `status`. `no_turbo` starts
+//!   as the BIOS turbo-disable bit (`turbo_is_disabled`) and caps every CPU's
+//!   `cpuinfo_max_freq` at the guaranteed frequency while set
+//!   (`intel_pstate_update_max_freq`).
 //!   Not offered: `max_perf_pct`, `min_perf_pct`, `num_pstates`,
-//!   `turbo_pct`, `hwp_dynamic_boost` and `energy_efficiency`. NARF's HWP
-//!   backend has no global percentage limits or dynamic-boost mode for
-//!   them to read or set.
+//!   `turbo_pct` and `energy_efficiency`. NARF's HWP backend has no global
+//!   percentage limits for them to read or set.
 //!
 //! Per-policy state is set up when the policy comes up (`cpufreq_online`'s
 //! `policy_set_boost` to the driver's boost): [`policy_online`] for
@@ -52,6 +52,8 @@ use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::cpufreq::{backend, Backend};
+pub(crate) use crate::cpufreq_common::kstrtobool;
+use crate::cpufreq_common::scan_uint;
 use narf_lib::tcb_arena::TcbArc;
 
 const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
@@ -328,6 +330,15 @@ pub fn cpu_online(cpu: usize) {
     }
 }
 
+/// `cpu`'s policy is inactive (`cpufreq_offline`): boost and `no_turbo` pass it
+/// over until [`policy_online`] or [`cpu_online`].
+pub(crate) fn policy_offline(cpu: usize) {
+    let _guard = LOCK.lock();
+    if let Some(online) = ONLINE.get(cpu) {
+        online.store(false, Ordering::Release);
+    }
+}
+
 /// `cpufreq_boost_trigger_state`: the driver's boost follows `state` and
 /// every policy that supports boost is set to it, stopping at the first
 /// failure, which restores the driver's flag. With no supporting policy
@@ -371,40 +382,12 @@ fn fs_error(e: BoostError) -> FsError {
     }
 }
 
-/// `kstrtobool` (lib/kstrtox.c).
-fn kstrtobool(buf: &[u8]) -> Result<bool, FsError> {
-    match (buf.first(), buf.get(1)) {
-        (Some(b'e' | b'E' | b'y' | b'Y' | b't' | b'T' | b'1'), _) => Ok(true),
-        (Some(b'd' | b'D' | b'n' | b'N' | b'f' | b'F' | b'0'), _) => Ok(false),
-        (Some(b'o' | b'O'), Some(b'n' | b'N')) => Ok(true),
-        (Some(b'o' | b'O'), Some(b'f' | b'F')) => Ok(false),
-        _ => Err(FsError::InvalidData),
-    }
-}
-
 // ── intel_pstate ───────────────────────────────────────────────────
 
 /// intel_pstate `turbo_is_disabled`: `MSR_IA32_MISC_ENABLE`'s
 /// `TURBO_DISABLE` on this CPU.
 fn turbo_is_disabled() -> bool {
     rdmsr_or_gp(MSR_IA32_MISC_ENABLE).is_ok_and(|v| v & MSR_IA32_MISC_ENABLE_TURBO_DISABLE != 0)
-}
-
-/// `sscanf(buf, "%u", &input) == 1`: white space, then decimal digits
-/// (no sign), truncated to 32 bits as the conversion stores them.
-fn scan_uint(data: &[u8]) -> Option<u32> {
-    let start = data
-        .iter()
-        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))?;
-    let rest = &data[start..];
-    let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-    if n == 0 {
-        return None;
-    }
-    let v = rest[..n].iter().fold(0u64, |v, &d| {
-        v.wrapping_mul(10).wrapping_add(u64::from(d - b'0'))
-    });
-    Some(v as u32)
 }
 
 /// `store_no_turbo`: `-EINVAL` without a number; `!!clamp_t(int, input,
@@ -414,7 +397,7 @@ fn scan_uint(data: &[u8]) -> Option<u32> {
 pub fn store_no_turbo(data: &[u8]) -> Result<(), FsError> {
     let input = scan_uint(data).ok_or(FsError::InvalidData)?;
     driver_init();
-    let _guard = LOCK.lock();
+    let guard = LOCK.lock();
     let mut no_turbo = (input as i32).clamp(0, 1) != 0;
     if turbo_is_disabled() && !no_turbo {
         if NO_TURBO.load(Ordering::Acquire) {
@@ -432,6 +415,9 @@ pub fn store_no_turbo(data: &[u8]) -> Result<(), FsError> {
             let _ = crate::cpufreq::set_turbo_cap(cpu as u32, no_turbo);
         }
     }
+    drop(guard);
+    // Its second half: what the CPUs reach has changed.
+    crate::hybrid_capacity::refresh();
     Ok(())
 }
 
@@ -445,7 +431,7 @@ pub fn no_turbo() -> bool {
 
 /// The driver-level files: `cpufreq/boost` (`define_one_global_rw(boost)`,
 /// created with the driver when it has `set_boost`), or intel_pstate's
-/// `intel_pstate/{status,no_turbo}`.
+/// `intel_pstate/{status,no_turbo,hwp_dynamic_boost}`.
 pub fn register_global(cpu_dir: &TcbArc<Kobject>) {
     driver_init();
     if driver_has_boost() {
@@ -471,6 +457,13 @@ pub fn register_global(cpu_dir: &TcbArc<Kobject>) {
             "no_turbo",
             || format!("{}\n", u8::from(no_turbo())),
             store_no_turbo,
+        );
+        // `intel_pstate_sysfs_expose_hwp_dynamic_boost`.
+        kobject_add_writable_attr(
+            &dir,
+            "hwp_dynamic_boost",
+            || format!("{}\n", u8::from(crate::hwp_boost::enabled())),
+            crate::hwp_boost::store,
         );
     }
 }

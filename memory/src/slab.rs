@@ -2792,6 +2792,12 @@ fn flush_local_magazines() -> usize {
     })
 }
 
+/// `slub_cpu_dead`, on the CPU itself before it stops: what it has at hand goes
+/// back to the central lists. Between two polls of its executor.
+pub fn flush_this_cpu() {
+    let _ = flush_local_magazines();
+}
+
 /// `(empty tracked frames, legacy FIFO blocks)` on class `c`'s central list.
 fn empty_and_legacy(c: usize) -> (usize, usize) {
     let g = CLASSES[c].head.lock();

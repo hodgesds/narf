@@ -97,6 +97,11 @@ pub fn call_on_cpu(cpu: u32, func: CallFn, arg: u64) -> Result<u64, CallError> {
         if crate::percpu::current_cpu() == target {
             return Ok(run(func, arg));
         }
+        // It may have gone offline before interrupts were masked. From here on
+        // it waits for this call before it stops.
+        if !crate::smp::is_online(cpu) {
+            return Err(CallError::Offline);
+        }
         if !crate::smp::barrier_poke_installed() {
             return Err(CallError::Unavailable);
         }

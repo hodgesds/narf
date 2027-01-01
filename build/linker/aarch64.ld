@@ -302,6 +302,9 @@ SECTIONS
      * with `__pa_symbol(secondary_entry)` rather than referencing a physical
      * symbol. The low identity map is still live during bring-up, so the
      * address is directly usable as a pointer.
+     *
+     * `l0_lo` is the TTBR0 of the kernel, and `__boot_start` to `__boot_end`
+     * the code that an AP runs before its MMU is on.
      */
     .ap_boot_syms : AT(ADDR(.ap_boot_syms) - KIMAGE_VOFFSET) ALIGN(8) {
         __ap_boot_syms = .;
@@ -309,6 +312,9 @@ SECTIONS
         QUAD(AP_STACKS);
         QUAD(_ap_spin_start);
         QUAD(ap_spin_logical);
+        QUAD(l0_lo);
+        QUAD(__boot_start);
+        QUAD(__boot_end);
     } :data
 
     /* Physical bounds of the boot CPU's stack and its guard, as values the

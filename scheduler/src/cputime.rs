@@ -53,7 +53,7 @@ use narf_lib::cputime::exclusive_span;
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::tracepoint::{self, Tp};
 
-use crate::pelt::{Busy, Load, Tracker, QUEUES};
+use crate::pelt::{Busy, Demand, Load, Tracker, WakeLoad, QUEUES};
 use crate::task_trace::{Change, Last};
 
 /// Context of the code a CPU is executing (low bits of a context word).
@@ -151,6 +151,10 @@ pub struct TaskCputime {
     weight: AtomicU32,
     /// Dispatches on another CPU than the one before (`se.nr_migrations`).
     migrations: AtomicU64,
+    /// `numa_preferred_nid` plus one; zero for none.
+    numa_preferred: AtomicU32,
+    /// Which process it is one of, and what of its CPU time that one knows.
+    pub(crate) cache: crate::cache_aware::TaskCache,
     /// When it last came to a CPU, in TSC cycles (`se.exec_start`).
     exec_start_cycles: AtomicU64,
     /// Its virtual runtime as of the last pick, in cycles (`se.vruntime`).
@@ -161,6 +165,8 @@ pub struct TaskCputime {
     avx512_cycles: AtomicU64,
     /// Its pressure-stall state (`psi_flags`).
     pub(crate) psi: crate::psi::PsiTask,
+    /// Its utilisation clamps (`uclamp_req`, `uclamp`).
+    pub(crate) clamps: crate::uclamp::TaskClamps,
     /// What the tracepoints say of it.
     pub(crate) trace: crate::task_trace::TaskTrace,
 }
@@ -209,11 +215,14 @@ impl TaskCputime {
             fair: AtomicBool::new(true),
             weight: AtomicU32::new(crate::pelt::nice_weight(0)),
             migrations: AtomicU64::new(0),
+            numa_preferred: AtomicU32::new(0),
+            cache: crate::cache_aware::TaskCache::new(),
             exec_start_cycles: AtomicU64::new(0),
             vruntime_cycles: AtomicU64::new(0),
             #[cfg(target_arch = "x86_64")]
             avx512_cycles: AtomicU64::new(0),
             psi: crate::psi::PsiTask::new(),
+            clamps: crate::uclamp::TaskClamps::new(),
             trace: crate::task_trace::TaskTrace::new(),
         }
     }
@@ -263,6 +272,9 @@ impl TaskCputime {
         self.psi.depart(this_cpu(), runnable);
         self.trace.depart(this_cpu(), runnable, now);
         if !runnable {
+            if crate::uclamp::used() {
+                crate::uclamp::note_sleep(&self.clamps);
+            }
             self.voluntary_switches.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -280,12 +292,21 @@ impl TaskCputime {
         self.load
             .arrive(now, self.folded().total_ns(), weight, &QUEUES, cpu);
         self.psi.arrive(cpu);
+        if crate::uclamp::used() {
+            crate::uclamp::note_arrive(&self.clamps, cpu);
+        }
     }
 
     #[inline]
     fn fair_weight(&self) -> Option<u32> {
         let fair = self.fair.load(Ordering::Relaxed);
         fair.then(|| self.weight.load(Ordering::Relaxed))
+    }
+
+    /// See [`Self::set_fair`].
+    #[inline]
+    pub(crate) fn is_fair(&self) -> bool {
+        self.fair.load(Ordering::Relaxed)
     }
 
     /// What the task did lately (`se.avg`).
@@ -302,10 +323,67 @@ impl TaskCputime {
         (load.load(weight), u64::from(load.util()))
     }
 
+    /// Linux `task_util_est(p)`, for a task that runs as for one that is being
+    /// woken.
+    pub(crate) fn util_est(&self) -> u64 {
+        let fair = self.fair.load(Ordering::Relaxed);
+        let ran_ns = self.sample().total_ns();
+        u64::from(self.load.util_est(ran_ns, fair, &QUEUES))
+    }
+
+    /// What the task needs of a CPU: [`Self::util_est`] and its clamps.
+    pub(crate) fn need(&self) -> crate::cpu_capacity::Need {
+        let (min, max) = self.clamps.both();
+        crate::cpu_capacity::Need {
+            util: self.util_est(),
+            min,
+            max,
+        }
+    }
+
+    /// What a task that is being woken adds to a CPU. `None` for a real-time or
+    /// deadline one.
+    pub(crate) fn wake_load(&self) -> Option<WakeLoad> {
+        let fair = self.fair.load(Ordering::Relaxed);
+        fair.then(|| self.load.wake_load(self.sample().total_ns(), &QUEUES))
+    }
+
+    /// Count the task among the runnable ones of `cpu`, for [`crate::energy`].
+    /// Nothing to do where it is counted already, or for a `deadline` task.
+    pub(crate) fn note_runnable_on(&self, cpu: usize, deadline: bool) {
+        if self.load.counted_on() == Some(cpu) {
+            return;
+        }
+        let demand = match (self.fair.load(Ordering::Relaxed), deadline) {
+            (true, _) => {
+                let load = self.load.wake_load(self.sample().total_ns(), &QUEUES);
+                Demand::Fair(load.estimate as u32)
+            }
+            (false, false) => Demand::Realtime,
+            (false, true) => return self.load.uncount(&QUEUES),
+        };
+        self.load.count_on(cpu, demand, &QUEUES);
+    }
+
     /// Whether the task has a policy that Linux tracks the load of: not a
     /// real-time or deadline one.
     pub fn set_fair(&self, fair: bool) {
         self.fair.store(fair, Ordering::Relaxed);
+    }
+
+    /// Tell the scheduler on which node NUMA balancing wants the task (Linux
+    /// `sched_setnuma`). `None` where its memory is not sampled.
+    pub fn set_numa_preferred(&self, node: Option<u32>) {
+        let value = node.map_or(0, |node| node.saturating_add(1));
+        if self.numa_preferred.load(Ordering::Relaxed) != value {
+            self.numa_preferred.store(value, Ordering::Relaxed);
+        }
+    }
+
+    /// `p->numa_preferred_nid`.
+    #[inline]
+    pub(crate) fn numa_preferred(&self) -> Option<u32> {
+        self.numa_preferred.load(Ordering::Relaxed).checked_sub(1)
     }
 
     /// How much a fair task counts among the others on its CPU: its
@@ -479,6 +557,7 @@ impl Drop for TaskCputime {
     fn drop(&mut self) {
         self.load.leave(self.folded().total_ns(), &QUEUES);
         self.psi.exit();
+        crate::uclamp::note_exit(&self.clamps);
     }
 }
 
@@ -712,9 +791,14 @@ fn excluded_cycles(cell: &CpuCell) -> u64 {
 pub(crate) fn load_tick() {
     masked(|| {
         let cpu = this_cpu();
-        let scale = crate::pelt::measured_frequency(cpu);
+        let frequency = crate::pelt::measured_frequency(cpu);
+        let scale = frequency.map(|at| crate::topology::current().scale_clock(cpu, at));
         QUEUES[cpu].tick(narf_time::now_cycles(), excluded_cycles(&CELLS[cpu]), scale);
     });
+    if crate::uclamp::used() {
+        crate::uclamp::tick(this_cpu());
+    }
+    crate::cpufreq::update(this_cpu());
     if tracepoint::enabled(Tp::SchedStatRuntime) {
         with_running_task(crate::task_trace::tick);
     }
@@ -815,14 +899,19 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
         // SAFETY: caller contract — `left` was installed until now, and
         // whoever switches keeps it until this returns; `task` is installed.
         let (left, arrived) = unsafe { (left.as_ref(), task.as_ref()) };
+        // One that goes on in another context neither leaves nor arrives.
+        let left = left.filter(|_| changed);
+        let arrived = arrived.filter(|_| changed);
+        crate::cache_aware::switched(cpu, now, left, arrived);
         crate::task_trace::change(&Change {
             cpu,
-            // One that goes on in another context neither leaves nor arrives.
-            left: left.filter(|_| changed),
-            arrived: arrived.filter(|_| changed),
+            left,
+            arrived,
             idle: new & CTX_MASK == CTX_IDLE,
             from,
         });
+        // `update_load_avg` as the next task is set.
+        crate::cpufreq::update(cpu);
     }
     old
 }
