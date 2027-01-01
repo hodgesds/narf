@@ -17,10 +17,11 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    max_timeout_secs, parse_node, plan_timeout, pmu_bootstatus_cardreset, pmu_enable_plan,
-    ArmedState, DtError, DtWatchdog, Gs201Error, Gs201Watchdog, IrqOutcome, Mmio32,
-    DEFAULT_TIMEOUT_SEC, EXPECTED_INTID, EXPECTED_PMU_REG, EXPECTED_REG, WTCLRINT, WTCNT, WTCON,
-    WTCON_DBGACK_MASK, WTCON_DIV128, WTCON_ENABLE, WTCON_INTEN, WTCON_RSTEN, WTDAT,
+    irq_should_enable, max_timeout_secs, parse_node, plan_timeout, pmu_bootstatus_cardreset,
+    pmu_enable_plan, source_clock_spec, ArmedState, DtError, DtWatchdog, Gs201Error, Gs201Watchdog,
+    IrqOutcome, Mmio32, ProbeSnapshot, DEFAULT_TIMEOUT_SEC, EXPECTED_INTID, EXPECTED_PMU_REG,
+    EXPECTED_REG, WTCLRINT, WTCNT, WTCON, WTCON_DBGACK_MASK, WTCON_DIV128, WTCON_ENABLE,
+    WTCON_INTEN, WTCON_RSTEN, WTDAT,
 };
 use crate::class::{WatchdogDevice, WatchdogError};
 
@@ -96,6 +97,9 @@ fn dt_fixture(cluster: u32) -> DtWatchdog {
         syscon_phandle: Some(0x42),
         pmu_reg: Some(EXPECTED_PMU_REG),
         pmu_reg_size: Some(0x4000),
+        clocks: Vec::new(),
+        clocks_raw: None,
+        clock_names_raw: None,
     }
 }
 
@@ -446,3 +450,77 @@ fn smoke_gs201_timeout_plan() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/watchdog/gs201", smoke_gs201_timeout_plan);
+
+fn smoke_gs201_clock_and_irq_wiring() -> TestResult {
+    // gs101-shaped node: bus clock + named counter source.
+    let one = be(&[1]);
+    let zero = be(&[0]);
+    let reg = be(&[0x1006_0000, 0x100]);
+    let irq = be(&[0, 765, 4, 0]);
+    let clocks = be(&[0x51, 72, 0x52]);
+    let cmu_phandle = be(&[0x51]);
+    let ext_phandle = be(&[0x52]);
+    let blob = build_rooted(
+        &[("#address-cells", &one[..]), ("#size-cells", &one[..])],
+        &[
+            TreeNode {
+                name: "watchdog@10060000",
+                props: &[
+                    ("compatible", b"google,gs201-cl0-wdt\0" as &[u8]),
+                    ("reg", &reg[..]),
+                    ("interrupts", &irq[..]),
+                    ("clocks", &clocks[..]),
+                    ("clock-names", b"watchdog\0watchdog_src\0" as &[u8]),
+                ],
+                children: &[],
+            },
+            TreeNode {
+                name: "cmu-misc",
+                props: &[("phandle", &cmu_phandle[..]), ("#clock-cells", &one[..])],
+                children: &[],
+            },
+            TreeNode {
+                name: "ext-clock",
+                props: &[("phandle", &ext_phandle[..]), ("#clock-cells", &zero[..])],
+                children: &[],
+            },
+        ],
+    );
+    let dt = match parse_node(&blob, "/watchdog@10060000") {
+        Ok(d) => d,
+        Err(_) => return TestResult::Fail("clocked watchdog node did not parse"),
+    };
+    if dt.clocks.len() != 2
+        || dt.clocks[0].name.as_deref() != Some("watchdog")
+        || dt.clocks[0].cells != [72]
+        || dt.clocks[1].name.as_deref() != Some("watchdog_src")
+        || !dt.clocks[1].cells.is_empty()
+    {
+        return TestResult::Fail("watchdog clock specifiers mismatch");
+    }
+    // Only the named source supplies a rate; bus-only or
+    // unnamed clocks leave it unknown.
+    match source_clock_spec(&dt.clocks) {
+        Some(spec) if spec.phandle == 0x52 => {}
+        _ => return TestResult::Fail("watchdog_src not selected"),
+    }
+    if source_clock_spec(&dt.clocks[..1]).is_some() || source_clock_spec(&[]).is_some() {
+        return TestResult::Fail("bus/unnamed clock accepted as counter source");
+    }
+    // IRQ unmask gate: ENABLE+INTEN only.
+    let snap = |wtcon: u32| ProbeSnapshot {
+        wtcon,
+        wtdat: 0,
+        wtcnt: 0,
+        state: ArmedState::from_wtcon(wtcon),
+    };
+    if !irq_should_enable(&snap(WTCON_ENABLE | WTCON_INTEN))
+        || irq_should_enable(&snap(WTCON_ENABLE | WTCON_RSTEN))
+        || irq_should_enable(&snap(WTCON_INTEN))
+        || irq_should_enable(&snap(0))
+    {
+        return TestResult::Fail("irq enable gate mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/watchdog/gs201", smoke_gs201_clock_and_irq_wiring);

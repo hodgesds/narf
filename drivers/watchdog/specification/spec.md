@@ -71,8 +71,12 @@ their governors, and probing SBSA/SP805 watchdogs (see §8).
   (`plan_timeout`, 16-bit counter). PMU mask/counter-enable/
   reset-status bits are the gs101 variant's, labelled inference
   (`GS101_PMU_INFERENCE`, `pmu_enable_plan`) and written only
-  under `with_pmu_inference(backend)`; production probe claims
-  neither the PMU syscon nor the clocks, and reports
+  under `with_pmu_inference(backend)`; production probe does
+  not claim the PMU syscon, binds the DT IRQ no-autoen
+  (unmasked only when ENABLE+INTEN), resolves/prepares the DT
+  `watchdog`/`watchdog_src` clocks through `narf_clk` (only
+  `watchdog_src` may supply the timeout rate; unresolved or
+  bus-only clocks leave it unknown), and reports
   `no_reboot_control = true`.
 - `itco::PortIo` trait (`read_u8/write_u8/read_u16/write_u16`
   over I/O ports); `RealPortIo` (x86_64, via
@@ -210,12 +214,11 @@ tables like the other platform devices.
 - AMD FCH (`sp5100_tco`): `narf_power::watchdog` has the register
   codec; a probe and a `WatchdogDevice` over it are missing.
 - SBSA generic + SP805 watchdogs: embedded programme scope.
-- GS201 remainder (#5681): M1 board wiring (GIC routing of INTID
-  797/798 to `handle_irq`), the explicit clock rate from #5677
-  that unlocks timeout programming, whether gs201 kept the
-  gs101 PMU bits and the 16-bit counter, DBGACK masking, the
-  vendor windowed-watchdog mode, and silicon validation. No
-  device interaction has happened yet.
+- GS201 remainder (#5681): silicon validation of the IRQ/clock
+  wiring (counter-source mux selecting `watchdog_src` as
+  wired), whether gs201 kept the gs101 PMU bits and the 16-bit
+  counter, DBGACK masking, and the vendor windowed-watchdog
+  mode. No device interaction has happened yet.
 - WDDT `period_us` semantics: if a citable source pins its
   unit, the tick conversion can consume it instead of the
   fixed 0.6s EDC tick.
