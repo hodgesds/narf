@@ -623,9 +623,9 @@ fn smoke_gs201_acpm_channel_lookup_and_bound_seam() -> TestResult {
     if census.channel_for_path("/acpm_tmu") != Some(9)
         || census.channel_for_path("/exynos-dm@17000000") != Some(1)
         || census.channel_for_path("/clock-controller@1e080000") != Some(0)
-        || census.channel_for_path("/acpm_mfd_bus@18100000") != None
-        || census.channel_for_path("/nope") != None
-        || census.channel_for_path("acpm_tmu") != None
+        || census.channel_for_path("/acpm_mfd_bus@18100000").is_some()
+        || census.channel_for_path("/nope").is_some()
+        || census.channel_for_path("acpm_tmu").is_some()
     {
         return TestResult::Fail("channel lookup by path");
     }
