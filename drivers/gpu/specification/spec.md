@@ -312,17 +312,20 @@ fbdev mmap of rebased generic scanouts.
 `drivers/gpu/drm/sysfb/simpledrm.c`. It publishes the boot framebuffer as a
 fixed-mode KMS card when no native display driver registered one.
 
-- `sysfb::record_boot_framebuffer(GenericFb)`: called by
+- `sysfb::record_boot_framebuffer(GenericFb) -> bool`: called by
   `narf_fb::register_generic`. The first framebuffer is kept, with its
-  physical address. `boot_framebuffer()` returns it.
+  physical address, and only it sets the VGA arbiter's firmware-default
+  match; a later adopted scanout is refused (`false`) and moves
+  neither record. `boot_framebuffer()` returns it.
 - `sysfb::register` is the `simpledrm` `Stage::Late` initcall. It runs
   after `bochs-drm-card` and every PCI probe, and before the devfs and
   sysfs bridges. `decide(boot, claimed, present_cards)` is its rule:
-  - `Publish` needs a linear 32-bpp framebuffer with a whole-pixel pitch
-    of at least one row, no claim on its range, and no registered DRM
-    card that is still present.
-  - Otherwise it returns `NoFramebuffer`, `Unusable`, `Claimed` or
-    `NativeCard`.
+  - `Publish` needs a linear 32-bpp framebuffer with a pixel-aligned
+    base, a whole-pixel pitch of at least one row, a scanout range and
+    `DRM_MODE_INIT(60)` clock that fit their fields without truncation,
+    no claim on its range, and no registered DRM card still present.
+  - Otherwise it returns `NoFramebuffer`, `Unusable`, `Claimed`,
+    `AlreadyPublished` (this card, registering again) or `NativeCard`.
   - A native driver for the boot display therefore always wins: bochs,
     virtio-gpu, Intel's display or fixed-mode card, amdgpu Navi 2x/4x.
 - The card (`SimpleDrmCard`, `fixed_mode_card`) is shaped like simpledrm's:
@@ -399,7 +402,10 @@ fixed-mode KMS card when no native display driver registered one.
 - `sysfb::remove_conflicting_framebuffers(base, size, name)` is
   `aperture_remove_conflicting_devices`. A native driver calls it with
   each range it is about to drive, before it registers its own card.
-  - If the boot framebuffer overlaps the range, the range is claimed and
+  - If the boot framebuffer overlaps the range
+    (`sysfb::aperture_overlaps`: adjacency is not overlap, an empty
+    aperture overlaps nothing and evicts nothing, a wrapping aperture
+    extends to the top of the address space), the range is claimed and
     the call returns `true`.
   - A published simpledrm card is then unplugged: its minor leaves sysfs
     with a `remove` uevent, and the card is never published again.

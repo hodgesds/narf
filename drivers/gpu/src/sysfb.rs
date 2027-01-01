@@ -81,14 +81,18 @@ static STATE: SharedRegistryLock<State> = SharedRegistryLock::new(State {
 /// Record the boot framebuffer. The first one is kept: later registrations
 /// of the console's framebuffer (an adopted external scanout) are not the
 /// firmware's.
-pub fn record_boot_framebuffer(fb: GenericFb) {
+pub fn record_boot_framebuffer(fb: GenericFb) -> bool {
     let mut state = STATE.lock();
-    if state.boot.is_none() {
-        state.boot = Some(fb);
+    if state.boot.is_some() {
+        return false;
     }
+    state.boot = Some(fb);
     drop(state);
     // The VGA arbiter's firmware-default match (`screen_info_pci_dev`).
+    // Only the first (firmware) framebuffer sets it: a later adopted
+    // scanout must not move the firmware-default match to itself.
     narf_bus::vgaarb::set_firmware_framebuffer(fb.addr, u64::from(fb.pitch) * u64::from(fb.height));
+    true
 }
 
 /// The recorded boot framebuffer, if any.
@@ -105,6 +109,9 @@ pub fn card_index() -> Option<u32> {
 /// whole-pixel rows, the only layout the CPU copy writes.
 pub fn usable(fb: &GenericFb) -> bool {
     fb.addr != 0
+        // The CPU copy writes whole 32-bit pixels; a base that is not
+        // pixel-aligned would make every row a misaligned access.
+        && fb.addr % 4 == 0
         && fb.bpp == 32
         && (1..=u32::from(u16::MAX)).contains(&fb.width)
         && (1..=u32::from(u16::MAX)).contains(&fb.height)
@@ -114,6 +121,32 @@ pub fn usable(fb: &GenericFb) -> bool {
             .addr
             .checked_add(u64::from(fb.pitch) * u64::from(fb.height))
             .is_some()
+        // `DRM_MODE_INIT(60)` clock is a u32 kHz field; a geometry
+        // whose product does not fit would publish a truncated,
+        // wrong clock rather than no card.
+        && u64::from(fb.width) * u64::from(fb.height) * 60 / 1000 <= u64::from(u32::MAX)
+}
+
+/// Whether aperture `[base, base + size)` overlaps `fb`'s scanout
+/// range. An empty aperture overlaps nothing (it claims no bytes, so
+/// it must not evict simpledrm); an aperture whose end wraps past
+/// the top of the address space is treated as extending to the top,
+/// so a native driver describing one still takes its display back
+/// instead of leaving simpledrm publishing over it.
+pub fn aperture_overlaps(fb: &GenericFb, base: u64, size: u64) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let fb_len = u64::from(fb.pitch) * u64::from(fb.height);
+    if fb_len == 0 {
+        return false;
+    }
+    let fb_end = fb.addr.checked_add(fb_len);
+    let aperture_end = base.checked_add(size);
+    // Start strictly inside the other range, on either side.
+    let base_inside = base >= fb.addr && fb_end.is_none_or(|end| base < end);
+    let fb_inside = fb.addr >= base && aperture_end.is_none_or(|end| fb.addr < end);
+    base_inside || fb_inside
 }
 
 /// `drm_sysfb_mode`: `DRM_MODE_INIT(60, width, height, ...)`, a timing with
@@ -123,7 +156,8 @@ pub fn fixed_timing(fb: &GenericFb) -> crate::drm::ioctl::DrmModeModeInfo {
     let mode = fixed_mode(fb);
     let mut timing = crate::drm::ioctl::mode_to_wire(&mode);
     let (w, h) = (fb.width as u16, fb.height as u16);
-    timing.clock = (u64::from(fb.width) * u64::from(fb.height) * 60 / 1000) as u32;
+    timing.clock =
+        (u64::from(fb.width) * u64::from(fb.height) * 60 / 1000).min(u64::from(u32::MAX)) as u32;
     timing.hdisplay = w;
     timing.hsync_start = w;
     timing.hsync_end = w;
@@ -253,14 +287,23 @@ pub enum Decision {
     Claimed,
     /// A DRM card is already registered: a native driver owns the display.
     NativeCard,
+    /// This card is already published; registering again is a no-op,
+    /// not a second card and not a native takeover.
+    AlreadyPublished,
 }
 
 /// The publication rule, separate from the registry so it can be tested.
-pub fn decide(boot: Option<&GenericFb>, claimed: bool, present_cards: usize) -> Decision {
+pub fn decide(
+    boot: Option<&GenericFb>,
+    claimed: bool,
+    published: bool,
+    present_cards: usize,
+) -> Decision {
     match boot {
         None => Decision::NoFramebuffer,
         Some(fb) if !usable(fb) => Decision::Unusable,
         Some(_) if claimed => Decision::Claimed,
+        Some(_) if published => Decision::AlreadyPublished,
         Some(_) if present_cards != 0 => Decision::NativeCard,
         Some(_) => Decision::Publish,
     }
@@ -283,7 +326,12 @@ fn publish(fb: GenericFb) -> u32 {
 /// unless a native display driver already registered a card.
 pub fn register() -> narf_init::InitResult {
     let mut state = STATE.lock();
-    let decision = decide(state.boot.as_ref(), state.claimed, present_cards());
+    let decision = decide(
+        state.boot.as_ref(),
+        state.claimed,
+        state.card.is_some(),
+        present_cards(),
+    );
     let Some(fb) = state.boot.filter(|_| decision == Decision::Publish) else {
         drop(state);
         if decision != Decision::NoFramebuffer {
@@ -324,9 +372,7 @@ pub fn remove_conflicting_framebuffers(base: u64, size: u64, name: &str) -> bool
         let Some(fb) = state.boot else {
             return false;
         };
-        let len = u64::from(fb.pitch) * u64::from(fb.height);
-        let overlaps = base < fb.addr.saturating_add(len) && fb.addr < base.saturating_add(size);
-        if !overlaps {
+        if !aperture_overlaps(&fb, base, size) {
             return false;
         }
         state.claimed = true;
@@ -384,7 +430,7 @@ pub fn resource_contains(resource: &str, start: u64, end: u64) -> bool {
         match (fields.next(), fields.next(), fields.next()) {
             (Some(Some(first)), Some(Some(last)), Some(Some(flags))) => {
                 flags & IORESOURCE_MEM != 0
-                    && last > first
+                    && last >= first
                     && first <= start
                     && end > start
                     && end - 1 <= last
