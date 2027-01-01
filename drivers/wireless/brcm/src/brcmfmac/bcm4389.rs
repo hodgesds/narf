@@ -285,25 +285,115 @@ pub enum ExtractionAudit {
 }
 
 pub fn audit_extraction_names(board: &str, staged: &[&str]) -> ExtractionAudit {
-    let Some(plan) = extraction_plan(board) else {
+    let detailed = audit_extraction_names_detailed(board, staged);
+    if detailed.bad_board {
         return ExtractionAudit::BadBoard;
-    };
-    let mut seen = [false; 3];
-    for name in staged {
-        match plan.iter().position(|step| step.registry_key == *name) {
-            Some(i) if !seen[i] => seen[i] = true,
-            _ => return ExtractionAudit::UnexpectedName,
-        }
     }
-    if seen == [true; 3] {
+    if detailed.unexpected.is_some() {
+        return ExtractionAudit::UnexpectedName;
+    }
+    if detailed.is_complete() {
         ExtractionAudit::Complete
     } else {
         ExtractionAudit::Missing {
-            firmware: !seen[0],
-            nvram: !seen[1],
-            clm: !seen[2],
+            firmware: !detailed.firmware,
+            nvram: !detailed.nvram,
+            clm: !detailed.clm,
         }
     }
+}
+
+/// Why a staged name is not in the extraction plan. Naming the
+/// kind is the operator-facing depth of the names-only audit:
+/// each kind has a different fix (re-extract board-suffixed,
+/// wrong device's staging dir, dedupe the manifest, …) and
+/// none of them is "ignore it".
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnexpectedKind {
+    /// Generic `brcm/<base>.<ext>` with no board suffix: the
+    /// shadowing hazard the board suffix exists to prevent.
+    GenericName,
+    /// Board-suffixed, but for a different board: another
+    /// device's calibration/regulatory data.
+    OtherBoard,
+    /// A plan name staged twice.
+    Duplicate,
+    /// Absolute, `..`-traversing, backslashed, or empty name:
+    /// not a registry key at all.
+    UnsafePath,
+    /// Anything else (wrong extension, foreign file).
+    Foreign,
+}
+
+/// Detailed names-only audit: per-role presence plus the first
+/// unexpected name's kind. Still names only — no bytes, sizes,
+/// or hashes cross this seam, so no blob can ride in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DetailedAudit {
+    pub bad_board: bool,
+    pub firmware: bool,
+    pub nvram: bool,
+    pub clm: bool,
+    pub unexpected: Option<UnexpectedKind>,
+}
+
+impl DetailedAudit {
+    /// Exactly the three board-suffixed names, each once.
+    pub const fn is_complete(&self) -> bool {
+        !self.bad_board && self.unexpected.is_none() && self.firmware && self.nvram && self.clm
+    }
+}
+
+pub fn audit_extraction_names_detailed(board: &str, staged: &[&str]) -> DetailedAudit {
+    let mut audit = DetailedAudit {
+        bad_board: false,
+        firmware: false,
+        nvram: false,
+        clm: false,
+        unexpected: None,
+    };
+    let Some(plan) = extraction_plan(board) else {
+        audit.bad_board = true;
+        return audit;
+    };
+    let mut seen = [false; 3];
+    for name in staged {
+        if let Some(i) = plan.iter().position(|step| step.registry_key == *name) {
+            if seen[i] {
+                audit.unexpected = Some(UnexpectedKind::Duplicate);
+                break;
+            }
+            seen[i] = true;
+            continue;
+        }
+        audit.unexpected = Some(classify_unexpected(name));
+        break;
+    }
+    audit.firmware = seen[0];
+    audit.nvram = seen[1];
+    audit.clm = seen[2];
+    audit
+}
+
+fn classify_unexpected(name: &str) -> UnexpectedKind {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.contains('\\')
+        || name.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return UnexpectedKind::UnsafePath;
+    }
+    for ext in ["bin", "txt", "clm_blob"] {
+        if name == alloc::format!("brcm/{FIRMWARE_BASE}.{ext}") {
+            return UnexpectedKind::GenericName;
+        }
+        if name.starts_with(&alloc::format!("brcm/{FIRMWARE_BASE}."))
+            && name.ends_with(&alloc::format!(".{ext}"))
+        {
+            return UnexpectedKind::OtherBoard;
+        }
+    }
+    UnexpectedKind::Foreign
 }
 
 /// One ordered step of the multi-backplane start sequence the

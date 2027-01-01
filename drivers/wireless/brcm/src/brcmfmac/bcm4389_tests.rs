@@ -74,10 +74,13 @@ fn smoke_brcmf_bcm4389_profile_extraction_and_mac() -> TestResult {
     {
         return TestResult::Fail("unsafe board suffix accepted");
     }
-    // Chosen MAC: exact ASCII form only, unicast + globally
+    // Chosen MAC: exact ASCII form only, optional single trailing
+    // NUL (bootloader /chosen form), unicast + globally
     // administered, no invented substitute.
     if parse_chosen_mac(b"00:11:22:33:44:55") != Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55])
-        || parse_chosen_mac(b"00:11:22:33:44:55\0").is_none()
+        || parse_chosen_mac(b"00:11:22:33:44:55\0") != Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55])
+        || parse_chosen_mac(b"00:11:22:33:44:55\0\0").is_some()
+        || parse_chosen_mac(b"00:11:22:33:44:55\n").is_some()
         || parse_chosen_mac(b"02:11:22:33:44:55").is_some()
         || parse_chosen_mac(b"01:11:22:33:44:55").is_some()
         || parse_chosen_mac(b"00:00:00:00:00:00").is_some()
@@ -289,4 +292,63 @@ fn smoke_brcmf_bcm4389_start_machine() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/brcmfmac/chips",
     smoke_brcmf_bcm4389_start_machine
+);
+
+/// Detailed names-only audit depth: unexpected kinds named.
+fn smoke_brcmf_bcm4389_extraction_audit_detailed() -> TestResult {
+    let plan = extraction_plan(BOARD).unwrap();
+    let names: [&str; 3] = [
+        plan[0].registry_key.as_str(),
+        plan[1].registry_key.as_str(),
+        plan[2].registry_key.as_str(),
+    ];
+    let full = audit_extraction_names_detailed(BOARD, &names);
+    if !full.is_complete() || full.unexpected.is_some() {
+        return TestResult::Fail("detailed audit refused complete set");
+    }
+    let cases: [(&[&str], UnexpectedKind); 6] = [
+        (
+            &["brcm/brcmfmac4389c1-pcie.bin"],
+            UnexpectedKind::GenericName,
+        ),
+        (
+            &["brcm/brcmfmac4389c1-pcie.google,gs201-cheetah.txt"],
+            UnexpectedKind::OtherBoard,
+        ),
+        (&[names[0], names[0]], UnexpectedKind::Duplicate),
+        (&["../brcmfmac4389c1-pcie.bin"], UnexpectedKind::UnsafePath),
+        (
+            &["/brcm/brcmfmac4389c1-pcie.bin"],
+            UnexpectedKind::UnsafePath,
+        ),
+        (
+            &["brcm/brcmfmac4389c1-pcie.google,gs201-panther.clm"],
+            UnexpectedKind::Foreign,
+        ),
+    ];
+    for (staged, kind) in cases {
+        let audit = audit_extraction_names_detailed(BOARD, staged);
+        if audit.unexpected != Some(kind) || audit.is_complete() {
+            return TestResult::Fail("detailed audit kind differs");
+        }
+        // Coarse audit agrees: every detailed refusal refuses whole.
+        if audit_extraction_names(BOARD, staged) != ExtractionAudit::UnexpectedName {
+            return TestResult::Fail("coarse/detailed audit disagree");
+        }
+    }
+    // Presence before the first unexpected name is retained for
+    // the operator; a bad board reports bad_board, nothing else.
+    let partial = audit_extraction_names_detailed(BOARD, &[names[0], names[2], "junk"]);
+    if !partial.firmware || partial.nvram || !partial.clm {
+        return TestResult::Fail("detailed audit presence differs");
+    }
+    let bad = audit_extraction_names_detailed("../panther", &names);
+    if !bad.bad_board || bad.is_complete() || bad.unexpected.is_some() {
+        return TestResult::Fail("detailed audit bad-board differs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/brcmfmac/chips",
+    smoke_brcmf_bcm4389_extraction_audit_detailed
 );
