@@ -311,6 +311,13 @@ impl<I: Io> Engine<I> {
         if phase > modulo {
             return Err(Error::Invalid);
         }
+        self.write_dp_dto(otg, phase, modulo)
+    }
+    /// The DP DTO of `otg` with a ratio at most 1, enabled as its pixel clock.
+    fn write_dp_dto(&mut self, otg: u8, phase: u32, modulo: u32) -> Result<(), Error> {
+        if otg >= self.profile.pipes() || phase == 0 || phase > modulo {
+            return Err(Error::Invalid);
+        }
         let at = u64::from(otg) * DTO_STRIDE;
         self.access(|io| {
             io.write(DP_DTO0_PHASE + at, phase);
@@ -445,6 +452,11 @@ impl Dccg {
     /// DP DTO against `dprefclk_khz` (see the engine's `set_dp_dto`).
     pub fn set_dp_dto(&mut self, otg: u8, pixel_khz: u32, dprefclk_khz: u32) -> Result<(), Error> {
         self.0.set_dp_dto(otg, pixel_khz, dprefclk_khz)
+    }
+    /// The ratio a DP DTO had before a sleep, so that the pixel clock is the
+    /// same to the last bit.
+    pub(crate) fn restore_dp_dto(&mut self, otg: u8, phase: u32, modulo: u32) -> Result<(), Error> {
+        self.0.write_dp_dto(otg, phase, modulo)
     }
     /// The DISPCLK divider DENTIST has applied, and the one requested.
     pub fn dispclk_dividers(&mut self) -> Result<(u32, u32), Error> {

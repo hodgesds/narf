@@ -501,6 +501,37 @@
       ]
     },
     {
+      "id": "brcm4389c1-pcie-panther",
+      "family": "brcmfmac",
+      "assets": [
+        {
+          "role": "firmware",
+          "required": true,
+          "candidates": [
+            "brcm/brcmfmac4389c1-pcie.google,gs201-panther.bin"
+          ]
+        },
+        {
+          "role": "nvram",
+          "required": true,
+          "candidates": [
+            "brcm/brcmfmac4389c1-pcie.google,gs201-panther.txt"
+          ]
+        },
+        {
+          "role": "clm",
+          "required": true,
+          "candidates": [
+            "brcm/brcmfmac4389c1-pcie.google,gs201-panther.clm_blob"
+          ]
+        }
+      ],
+      "requirements": [
+        "Per-device extraction only, never committed: vendor/firmware/fw_bcmdhd.bin, vendor/firmware/bcmdhd.cal and vendor/firmware/bcmdhd_clm.blob from the owner's Pixel 7 vendor image, renamed to the board-suffixed registry keys above. No generic-name fallback.",
+        "Guarded start only (#5690): signed NVRAM/CLM, MAC from /chosen/config/wlan_mac1, a Samsung SysMMU domain for the function (a restricted DMA pool alone is refused), GS201 PCIe host ready, and the multi-backplane start sequence; unload around sleep by default. Payload presence grants no TX authority."
+      ]
+    },
+    {
       "id": "cyw43439",
       "family": "cyw43439",
       "assets": [

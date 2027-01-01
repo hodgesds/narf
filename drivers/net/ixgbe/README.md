@@ -25,7 +25,8 @@ their PCI ids through `narf_register_pci_driver`, maps BAR0, resets
 the MAC and brings the link up with the same `link.rs` / `sfp.rs` /
 `phy.rs` / `fc.rs` code (compiled through `module_hw.rs` with KABI
 time stand-ins), and runs one copy-mode TX/RX queue over the DMA and
-net ABIs, cleaned from one MSI-X vector and a 1 ms poller. X550,
+net ABIs, cleaned from one MSI-X vector and a 1 ms poller. It sleeps
+and wakes on LAN with the same `pm.rs` and `wol.rs`. X550,
 X550EM and E610 stay built-in only: they need the firmware PHY and
 admin-queue paths, which the module build does not carry. Host tests
 for the module live in `module_tests.rs` (`cargo test -p

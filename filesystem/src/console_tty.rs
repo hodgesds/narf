@@ -1040,6 +1040,9 @@ impl OpenTty {
         if let Some(n) = port.vt() {
             crate::vt::allocate(n);
         }
+        if let PortKind::SerialPort(uart, _) = port.kind {
+            narf_drivers_serial::registry::opened(uart);
+        }
         Self {
             port,
             opened_at: port.hangups(),
@@ -1066,6 +1069,9 @@ impl Drop for OpenTty {
     fn drop(&mut self) {
         if self.port.opens.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.port.last_close();
+        }
+        if let PortKind::SerialPort(uart, _) = self.port.kind {
+            narf_drivers_serial::registry::closed(uart);
         }
     }
 }

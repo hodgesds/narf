@@ -9,7 +9,7 @@
 //! gets its state primed). A machine with none of the three HIDs
 //! allocates nothing and subscribes to nothing. This leaf is
 //! additive to `drivers/platform/src/lid.rs` + `buttons.rs`, which
-//! keep the power-service subscribers and the s2idle wake latch —
+//! keep the power-service subscribers and the wakeup events —
 //! both subscribe to the same notifies; this one only reports the
 //! input events Linux would (`SW_LID`, `KEY_POWER`, `KEY_SLEEP`).
 //! The lid additionally registers a `Lid Switch` evdev device
@@ -115,6 +115,10 @@ impl Backend for BuiltinBackend {
             _ => None,
         }
     }
+
+    fn suspended(&self) -> bool {
+        narf_aml::buttons::suspended()
+    }
 }
 
 /// The single builtin backend instance.
@@ -158,5 +162,15 @@ pub fn register() {
                 driver::refresh_lid(&BACKEND, &dev.path);
             }
         }
+    }
+}
+
+/// `acpi_button_resume` for the lids: report what changed during the sleep.
+pub fn resume_lids() {
+    if !REGISTERED.load(Ordering::Acquire) {
+        return;
+    }
+    for dev in find_all_devices_by_hid(Kind::Lid.hid()) {
+        driver::refresh_lid(&BACKEND, &dev.path);
     }
 }

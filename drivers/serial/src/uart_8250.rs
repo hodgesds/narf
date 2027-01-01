@@ -107,6 +107,8 @@ pub const REG_SCR: u16 = 7;
 
 /// LCR: Divisor Latch Access Bit. Set to 1 to program DLL/DLM.
 pub const LCR_DLAB: u8 = 0x80;
+/// LCR: Set Break Condition.
+pub const LCR_SBC: u8 = 0x40;
 /// LCR: 8 data bits, no parity, 1 stop bit (the typical 8N1 config).
 pub const LCR_8N1: u8 = 0x03;
 
@@ -235,6 +237,16 @@ pub enum UartType {
     NotDetected,
 }
 
+/// What a port in a system sleep forgets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LineSettings {
+    /// DLL and DLM.
+    pub divisor: u16,
+    pub ier: u8,
+    pub lcr: u8,
+    pub mcr: u8,
+}
+
 /// A 8250/16550 UART port.
 ///
 /// `PartialEq` is derived so the filesystem crate's `PortKind` (which
@@ -243,7 +255,7 @@ pub enum UartType {
 /// The handle is stateless apart from its base/shift/clock — probe
 /// programs the hardware, then the handle may be dropped and rebuilt
 /// from the registry entry, as the PCI and LPSS probes already do.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Uart8250 {
     /// The port's identity.
     pub base: UartBase,
@@ -449,6 +461,78 @@ impl Uart8250 {
     #[cfg(not(target_arch = "x86_64"))]
     pub fn init(&mut self, _baud: u32) -> bool {
         false
+    }
+
+    /// The first half of `uart_suspend_port`: no interrupt, no request to send,
+    /// and the settings that [`Self::resume`] needs. The port may still send
+    /// what it has ([`Self::is_drained`]).
+    #[cfg(target_arch = "x86_64")]
+    pub fn suspend(&self) -> LineSettings {
+        // SAFETY: Valid MMIO bounds or trusted driver environment
+        unsafe {
+            let read = |reg| uart_read(&self.access, self.reg_shift, reg);
+            let write = |reg, value| uart_write(&self.access, self.reg_shift, reg, value);
+            let (ier, lcr, mcr) = (read(REG_IER), read(REG_LCR), read(REG_MCR));
+            write(REG_IER, 0);
+            write(REG_LCR, lcr | LCR_DLAB);
+            let divisor = u16::from_le_bytes([read(REG_DLL), read(REG_DLM)]);
+            write(REG_LCR, lcr);
+            write(REG_MCR, mcr & MCR_OUT2);
+            LineSettings {
+                divisor,
+                ier,
+                lcr,
+                mcr,
+            }
+        }
+    }
+
+    /// `serial8250_tx_empty`.
+    #[cfg(target_arch = "x86_64")]
+    pub fn is_drained(&self) -> bool {
+        const BOTH_EMPTY: u8 = LSR_TEMT | LSR_THRE;
+        self.read_lsr() & BOTH_EMPTY == BOTH_EMPTY
+    }
+
+    /// `serial8250_do_shutdown`, once the port is drained.
+    #[cfg(target_arch = "x86_64")]
+    pub fn shutdown(&self) {
+        // SAFETY: Valid MMIO bounds or trusted driver environment
+        unsafe {
+            let write = |reg, value| uart_write(&self.access, self.reg_shift, reg, value);
+            write(REG_IER, 0);
+            write(REG_MCR, 0);
+            let lcr = uart_read(&self.access, self.reg_shift, REG_LCR);
+            write(REG_LCR, lcr & !LCR_SBC);
+            // serial8250_clear_fifos
+            write(REG_FCR, FCR_FIFO_ENABLE);
+            write(REG_FCR, FCR_FIFO_ENABLE | FCR_CLEAR_RX | FCR_CLEAR_TX);
+            write(REG_FCR, 0);
+            let _ = uart_read(&self.access, self.reg_shift, REG_THR_RBR);
+        }
+    }
+
+    /// `uart_resume_port`: program a port that may have lost everything.
+    #[cfg(target_arch = "x86_64")]
+    pub fn resume(&self, settings: &LineSettings) {
+        let [low, high] = settings.divisor.to_le_bytes();
+        // SAFETY: Valid MMIO bounds or trusted driver environment
+        unsafe {
+            let write = |reg, value| uart_write(&self.access, self.reg_shift, reg, value);
+            write(REG_IER, 0);
+            write(REG_LCR, settings.lcr | LCR_DLAB);
+            write(REG_DLL, low);
+            write(REG_DLM, high);
+            write(REG_LCR, settings.lcr);
+            if self.uart_type == UartType::Uart16550A {
+                write(
+                    REG_FCR,
+                    FCR_FIFO_ENABLE | FCR_CLEAR_RX | FCR_CLEAR_TX | FCR_TRIGGER_14,
+                );
+            }
+            write(REG_MCR, settings.mcr);
+            write(REG_IER, settings.ier);
+        }
     }
 
     /// Enable receive-data-available interrupt.

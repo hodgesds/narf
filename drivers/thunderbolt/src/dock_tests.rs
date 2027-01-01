@@ -1419,6 +1419,7 @@ fn usb4_dock_composed_end_to_end() -> TestResult {
         &mut m,
         &domain,
         &mut tunnels,
+        super::tunnel::Quiesce::All,
     ))
     .is_err()
         || !tunnels.is_empty()

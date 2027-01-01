@@ -45,6 +45,8 @@ const REGION6_OFFSET: u32 = 0x19a;
 const REGION6_OFFSET_HIGH: u32 = 0x19b;
 const REGION6_TOP: u32 = 0x1a3;
 const ENABLE: u32 = 1 << 16;
+/// `dmub_fw_boot_status.bits.restore_required` in the status register.
+const RESTORE_REQUIRED: u32 = 1 << 3;
 const SOFT_RESET: u32 = 1 << 17;
 const HUB_RESET_BIT: u32 = 1 << 8;
 const STOP: u32 = (1 << 28) | (2 << 16);
@@ -549,6 +551,13 @@ impl<I: Io> Engine<I> {
             status != u32::MAX && status & 1 != 0 && io.read(regs.cntl) & ENABLE != 0
         })
     }
+    fn restore_required(&mut self) -> Result<bool, Error> {
+        let status = self.regs.status;
+        match self.access(|io| io.read(status))? {
+            u32::MAX => Err(Error::BootTimeout),
+            status => Ok(status & RESTORE_REQUIRED != 0),
+        }
+    }
     async fn stop(&mut self) -> Result<(), Error> {
         if matches!(self.state, State::Prepared | State::Stopped) {
             self.state = State::Stopped;
@@ -918,6 +927,8 @@ pub struct Loader {
     /// TOC method. A non-empty ASD is the PSP 12.0 dispatch signal in
     /// `boot`.
     asd: Vec<u8>,
+    /// The container of the PSP's trusted applications, if there is one.
+    applications: Vec<u8>,
     dpias: u8,
     /// Raphael's graphics set, loaded through the PSP in place of DMCUB alone.
     graphics: Option<crate::amdgpu_gfx_navi22::Firmware>,
@@ -1100,6 +1111,7 @@ impl Loader {
             signed_instructions: Vec::new(),
             toc: Vec::new(),
             asd: Vec::new(),
+            applications: Vec::new(),
         })
     }
     /// Construct the PSP load method. Both firmware containers must have been
@@ -1341,6 +1353,32 @@ impl Loader {
         }
         Some((fw, imu))
     }
+    /// Run the trusted applications of `container` after the next `boot`. Without
+    /// them only the panel's alternate scrambler reset may stay locked.
+    pub(crate) fn set_applications(&mut self, container: Vec<u8>) -> Result<(), Error> {
+        let phoenix = self
+            .psp
+            .as_ref()
+            .is_some_and(crate::amdgpu_psp_ring::Psp::is_phoenix);
+        if !phoenix {
+            return Err(Error::Unsupported);
+        }
+        self.applications = container;
+        Ok(())
+    }
+    /// `edp_set_panel_assr` for the link encoder `backend`.
+    pub(crate) async fn unlock_assr(&mut self, backend: u8) -> bool {
+        let Some(psp) = self.psp.as_mut().filter(|_| !self.applications.is_empty()) else {
+            return false;
+        };
+        match psp.unlock_assr(backend).await {
+            Ok(unlocked) => unlocked,
+            Err(error) => {
+                psp_phase("assr", error);
+                false
+            }
+        }
+    }
     /// The PSP session that loaded VCN, for its later power transitions (DPG
     /// register lists after an idle gate). Only after a graphics boot.
     pub(crate) fn media_psp(&mut self) -> Option<&mut crate::amdgpu_psp_ring::Psp> {
@@ -1460,6 +1498,12 @@ impl Loader {
                 .inspect_err(|error| psp_phase("rlc-autoload", *error))
                 .map_err(Error::Psp)?;
             self.graphics_booted = true;
+        }
+        if let Some(psp) = self.psp.as_mut().filter(|_| !self.applications.is_empty()) {
+            // Last, so that a failure costs nothing else.
+            if let Err(error) = psp.load_applications(&self.applications).await {
+                psp_phase("applications", error);
+            }
         }
         Ok(())
     }
@@ -1582,6 +1626,21 @@ impl Loader {
     pub(crate) async fn command(&mut self, command: [u8; 64]) -> Result<[u8; 64], Error> {
         let dmub = self.transport.as_mut().ok_or(Error::Busy)?;
         authorized(&self.engine.authority, dmub.command(command)).await
+    }
+    /// [`amdgpu_dmub::Dmub::command_within`] through the booted transport.
+    pub(crate) async fn command_within(
+        &mut self,
+        command: [u8; 64],
+        ms: u64,
+    ) -> Result<[u8; 64], Error> {
+        let dmub = self.transport.as_mut().ok_or(Error::Busy)?;
+        authorized(&self.engine.authority, dmub.command_within(command, ms)).await
+    }
+    /// `dmub_srv_get_fw_boot_status().restore_required`: DMCUB saved the DCN
+    /// registers before the SoC powered DCN off, and waits to be told to
+    /// restore them (`dcn31_z10_restore`).
+    pub(crate) fn restore_required(&mut self) -> Result<bool, Error> {
+        self.engine.restore_required()
     }
     pub(crate) async fn discover_sinks(&mut self) -> Result<Vec<crate::amdgpu_usbc::Sink>, Error> {
         let dmub = self.transport.as_mut().ok_or(Error::Busy)?;

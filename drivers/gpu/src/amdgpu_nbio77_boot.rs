@@ -146,6 +146,59 @@ fn bar_change(
     at.store(io, address, (old & !mask) | (value & mask))?;
     at.verify(at.load(io, address)?, mask, value)
 }
+/// A field of a BAR register, without a readback: for settings whose loss only
+/// costs power. Nothing is written if it already holds.
+pub(crate) fn set_bits(
+    io: &mut impl Io,
+    phase: &'static str,
+    address: u32,
+    mask: u32,
+    value: u32,
+) -> Result<(), Error> {
+    let at = Access {
+        phase,
+        space: Space::Bar,
+        address,
+    };
+    let old = at.load(io, address)?;
+    let new = (old & !mask) | (value & mask);
+    if new != old {
+        at.store(io, address, new)?;
+    }
+    Ok(())
+}
+/// `nbio_v7_7_update_medium_grain_clock_gating` if `clocks`, then
+/// `nbio_v7_7_update_medium_grain_light_sleep` if `memories`.
+pub(crate) fn set_clock_gating(
+    io: &mut impl Io,
+    l: Layout,
+    clocks: bool,
+    memories: bool,
+    gate: bool,
+) -> Result<(), Error> {
+    crate::amdgpu_smn::with_latch(|| {
+        for (wanted, phase, register, mask) in [
+            // regBIF0_CPM_CONTROL: LCLK_DYN, TXCLK_DYN, TXCLK_LCNT, TXCLK_REGS,
+            // TXCLK_PRBS and REFCLK_REGS_GATE_ENABLE.
+            (clocks, "clock-gating", 0x420118, 0x1e3),
+            // regBIF0_PCIE_CNTL2: SLV_MEM_LS_EN.
+            (memories, "slave-light-sleep", 0x42001c, 1 << 16),
+            // regBIF0_PCIE_TX_POWER_CTRL_1: MST and REPLAY_MEM_LS_EN.
+            (memories, "master-light-sleep", 0x420187, 9),
+        ] {
+            if !wanted {
+                continue;
+            }
+            let at = target(l, phase, register)?;
+            let old = reg_read(io, l, at)?;
+            let new = if gate { old | mask } else { old & !mask };
+            if new != old {
+                reg_write(io, l, at, new)?;
+            }
+        }
+        Ok(())
+    })
+}
 pub(crate) fn initialize_common(io: &mut impl Io, l: Layout) -> Result<(), Error> {
     // The shared PCIe latch protects the complete read/modify/write sequence.
     // No await or recursively locking SMN helper is called from this closure.
@@ -169,16 +222,27 @@ pub(crate) fn initialize_common(io: &mut impl Io, l: Layout) -> Result<(), Error
 pub(crate) fn prepare_ih(io: &mut impl Io, l: Layout) -> Result<(), Error> {
     crate::amdgpu_smn::with_latch(|| reg_change(io, l, target(l, "ih-control", 0x8e11)?, 0xb, 1))
 }
+/// `nbio_v7_7_enable_doorbell_selfring_aperture(true)`, for the doorbell BAR
+/// at `bus`.
+pub(crate) fn enable_selfring(io: &mut impl Io, l: Layout, bus: u64) -> Result<(), Error> {
+    bar_write(io, "selfring-low", l.aperture + 0xf4 * 4, bus as u32)?;
+    bar_write(
+        io,
+        "selfring-high",
+        l.aperture + 0xf3 * 4,
+        (bus >> 32) as u32,
+    )?;
+    bar_write(io, "selfring-enable", l.aperture + 0xf5 * 4, 3)
+}
+/// `soc21_common_hw_fini`: the doorbell aperture off, then the self-ring one.
+/// The second is written even if the first did not answer.
+pub(crate) fn disable_doorbells(io: &mut impl Io, l: Layout) -> Result<(), Error> {
+    let global = bar_change(io, "doorbell-aperture", l.aperture + 0xc0 * 4, 1, 0);
+    global.and(bar_write(io, "selfring-enable", l.aperture + 0xf5 * 4, 0))
+}
 pub(crate) fn initialize(io: &mut impl Io, l: Layout, bus: u64) -> Result<(), Error> {
     crate::amdgpu_smn::with_latch(|| {
-        bar_write(io, "selfring-low", l.aperture + 0xf4 * 4, bus as u32)?;
-        bar_write(
-            io,
-            "selfring-high",
-            l.aperture + 0xf3 * 4,
-            (bus >> 32) as u32,
-        )?;
-        bar_write(io, "selfring-enable", l.aperture + 0xf5 * 4, 3)?;
+        enable_selfring(io, l, bus)?;
         let at = Access {
             phase: "sdma-range",
             space: Space::Rsmu,
@@ -318,6 +382,35 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/phoenix-boot",
         nbio_routes_sdma_through_rsmu_and_restores_selector
+    );
+    /// The s0ix cycle: `soc21_common_hw_fini` closes the global aperture, then
+    /// the self-ring one. `soc21_common_hw_init` and its late init open both.
+    fn nbio_s0ix_cycle_closes_and_opens_the_doorbell_apertures() -> TestResult {
+        let mut io = fixture();
+        let l = layout();
+        let (global, selfring) = (l.aperture + 0xc0 * 4, l.aperture + 0xf5 * 4);
+        io.direct.insert(global, 0x50);
+        if initialize_common(&mut io, l).is_err() || initialize(&mut io, l, 0x23_4000_0000).is_err()
+        {
+            return TestResult::Fail("the boot");
+        }
+        let before = io.direct.clone();
+        io.writes.clear();
+        if disable_doorbells(&mut io, l).is_err() || io.writes != [(global, 0x50), (selfring, 0)] {
+            return TestResult::Fail("the apertures did not close in Linux's order");
+        }
+        if initialize_common(&mut io, l).is_err()
+            || prepare_ih(&mut io, l).is_err()
+            || enable_selfring(&mut io, l, 0x23_4000_0000).is_err()
+            || io.direct != before
+        {
+            return TestResult::Fail("the apertures did not open as they were");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/phoenix-boot",
+        nbio_s0ix_cycle_closes_and_opens_the_doorbell_apertures
     );
     fn nbio_failure_identifies_transport_and_stops_publication() -> TestResult {
         let mut io = fixture();

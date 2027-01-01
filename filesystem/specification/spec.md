@@ -104,7 +104,9 @@ one directory; `child`, `names`, `remove(name)` —
 continue that rendering), `.store(fn(&[u8]))` adds a write handler (a file
 without one refuses writes with `PermissionDenied`), and
 `DebugFile::binary(mode, size, read_at)` / `.write_at(..)` are positioned
-binary files. An owner whose entries follow state that changes after boot
+binary files. `DebugFile::capture(mode, fn())` is a binary file taken
+whole and asynchronously on a read at offset 0 (an `.open` that fills a buffer);
+later offsets continue it. An owner whose entries follow state that changes after boot
 registers `DebugDir::set_refresh(owner, fn())`: the hooks run, with no
 tree lock held, before the VFS looks up or lists that directory, and only
 make idempotent builder calls. `debugfs::register_dir(name: &'static str,

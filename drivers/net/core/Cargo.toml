@@ -21,6 +21,8 @@ name = "narf_drivers_net_core"
 path = "src/lib.rs"
 
 [dependencies]
+narf-bus = { path = "../../../bus" }
+narf-capabilities = { path = "../../../capabilities" }
 narf-net = { path = "../../../net" }
 narf-ipc = { path = "../../../ipc" }
 narf-lib = { path = "../../../lib" }

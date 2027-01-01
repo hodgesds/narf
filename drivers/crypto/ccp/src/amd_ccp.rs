@@ -40,9 +40,9 @@
 //! | 0x1486     | Zen 2/3 server and desktop (with PSP v2) | v5a    |
 //! | 0x15DF     | Raven / Renoir / Lucienne (with PSP v3) | v5a     |
 //!
-//! 0x1537 is a v3 CCP (different register map) and 0x1649, 0x1134,
-//! 0x14CA, 0x15C7, 0x17E0 and friends expose only the PSP, so none of
-//! them bind here.
+//! 0x1537 is a v3 CCP (different register map) and does not bind here.
+//! 0x1649, 0x1134, 0x14CA, 0x15C7, 0x17E0 and friends expose only the PSP
+//! ([`PSP_PCI_TABLE`]): they bind for the sake of system sleep alone.
 //!
 //! Reference: Linux `drivers/crypto/ccp/sp-pci.c` `sp_pci_table`,
 //! `drivers/crypto/ccp/ccp-dev.h`, `drivers/crypto/ccp/ccp-dev-v5.c`
@@ -86,6 +86,18 @@ pub const CCP_PCI_TABLE: &[(u16, u16)] = &[
     (0x1022, 0x1468), // ccpv5b
     (0x1022, 0x1486), // ccpv5a + pspv2
     (0x1022, 0x15DF), // ccpv5a + pspv3
+];
+
+/// The other functions of `sp_pci_table`: a PSP without a CCP.
+pub const PSP_PCI_TABLE: &[(u16, u16)] = &[
+    (0x1022, 0x14CA), // pspv4
+    (0x1022, 0x15C7), // pspv3
+    (0x1022, 0x1649), // pspv3
+    (0x1022, 0x1134), // pspv5
+    (0x1022, 0x17E0), // pspv5
+    (0x1022, 0x156E), // pspv6
+    (0x1022, 0x17D8), // pspv6
+    (0x1022, 0x115A), // pspv7
 ];
 
 // ── CCP BAR2 queue register layout (Linux ccp-dev.h) ──────────────────

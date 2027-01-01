@@ -381,6 +381,40 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
             DEPTH as u32 + 4
         );
     }
+    // `mlx4_suspend` gives every object back to the software, and `mlx4_resume`
+    // loads the HCA from scratch once the function was reset.
+    let (before, freed) = {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.mlx4_reset_done = false;
+        (m.commands.len(), m.freed)
+    };
+    assert_eq!(hw::suspend(), 0);
+    let asleep = {
+        let m = hw::MODEL.lock().unwrap();
+        let ops: std::vec::Vec<u16> = m.commands[before..].iter().map(|c| c.0).collect();
+        // CLOSE_PORT, 2RST_QP, HW2SW_CQ, HW2SW_EQ, HW2SW_MPT and CLOSE_HCA,
+        // UNMAP_ICM of each table, UNMAP_ICM_AUX and UNMAP_FA.
+        assert_eq!(ops[..6], [0x00a, 0x021, 0x017, 0x014, 0x00f, 0x008]);
+        assert_eq!(ops[6..20], [0xff9; 14]);
+        assert_eq!(ops[20..], [0xffb, 0xffe]);
+        assert!(!m.carrier && !m.tx_running && m.tx_pending.is_empty());
+        m.commands.len()
+    };
+    hw::CLOCK.fetch_add(1_000_000_000, Ordering::Relaxed);
+    assert_eq!(hw::poll(1), 0, "a sleeping device keeps its poller");
+    assert_eq!(hw::transmit(1, &frame), -100);
+    assert_eq!(hw::drain(1), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().commands.len(), asleep);
+    assert_eq!(hw::resume(), 0);
+    assert_eq!(hw::poll(1), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert!(m.mlx4_reset_done && m.carrier && m.tx_running);
+        assert!(m.freed - freed > 8193, "the firmware area was not freed");
+        let qpn = hw::be32(&m.qp_context[0x10..]);
+        assert_eq!(receive_qpn(&m, [2, 1, 2, 3, 4, 5]), Some(qpn));
+    }
+    assert_eq!(hw::transmit(1, &request), 0);
     // A command that times out after bring-up leaves the controller failed.
     hw::MODEL.lock().unwrap().stuck_hcr = true;
     hw::CLOCK.fetch_add(1_000_000_000, Ordering::Relaxed);

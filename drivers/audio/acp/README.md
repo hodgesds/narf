@@ -7,6 +7,13 @@ core (`soundwire.rs`) and Realtek RT711 / RT1316 codecs. All share PCI id
 1022:15E2; the revision selects the register map at probe. `narf-audio`
 re-exports every module. Programming follows Linux `sound/soc/amd/ps/`.
 
+In a system sleep the sound core pauses the streams (`sleep.rs`), and a program
+goes on with them afterwards without a prepare.
+Each driver stops its block and leaves the registers alone,
+the PCI layer puts the function into D3, and the resume powers the block up from
+its reset. The SoundWire manager is enumerated again and its codecs are
+initialised again. Next to the PDM card its callbacks run from that driver's.
+
 Dual-build: the built-in build compiles the real drivers; the `.ko` build
 registers 1022:15E2 through the `narf_register_pci_driver` KSYMTAB export and
 is registration-only until the device datapath ABI covers a PCM device.

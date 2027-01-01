@@ -62,17 +62,21 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::class_registry::{register_class_driver_with_unbind, UsbClassMatch, UsbProbeError};
 use crate::device::USBDevice;
 use crate::r8152::{find_rtl_endpoints, find_rtl_interrupt_endpoint};
+use crate::usbnet::{self, WAKE_MAGIC, WAKE_PHY};
+use crate::xhci::EndpointConfig;
 use narf_lib::tcb_arena::TcbArc;
 
 // Wire constants/tables/codec shared with ax88179.ko
@@ -87,17 +91,17 @@ pub use narf_drivers_usb_ax88179::codec::{
     AX_COE_UDP, AX_COE_UDPV6, AX_INT_PPLS_LINK, AX_MAX_MCAST, AX_MCAST_FLTSIZE,
     AX_MEDIUM_EN_125MHZ, AX_MEDIUM_FULL_DUPLEX, AX_MEDIUM_GIGAMODE, AX_MEDIUM_PS,
     AX_MEDIUM_RECEIVE_EN, AX_MEDIUM_RXFLOW_CTRLEN, AX_MEDIUM_STATUS_MODE, AX_MEDIUM_TXFLOW_CTRLEN,
-    AX_MONITOR_MOD, AX_MONITOR_MODE_PMEPOL, AX_MONITOR_MODE_PMETYPE, AX_MONITOR_MODE_RWMP,
-    AX_MULFLTARY, AX_NODE_ID, AX_PAUSE_WATERLVL_HIGH, AX_PAUSE_WATERLVL_LOW, AX_PHYPWR_RSTCTL,
-    AX_PHYPWR_RSTCTL_AT, AX_PHYPWR_RSTCTL_IPRL, AX_PHYSICAL_LINK_STATUS, AX_PHY_ID,
-    AX_RELOAD_EEPROM_EFUSE, AX_REQT_READ, AX_REQT_WRITE, AX_RXCOE_CTL, AX_RXHDR_CRC_ERR,
-    AX_RXHDR_DROP_ERR, AX_RXHDR_L3CSUM_ERR, AX_RXHDR_L4CSUM_ERR, AX_RX_BUF_LEN, AX_RX_BULKIN_QCTRL,
-    AX_RX_BULKIN_SIZE, AX_RX_CTL, AX_RX_CTL_AB, AX_RX_CTL_AM, AX_RX_CTL_AMALL, AX_RX_CTL_AP,
-    AX_RX_CTL_DROPCRCERR, AX_RX_CTL_IPE, AX_RX_CTL_PRO, AX_RX_CTL_RESET, AX_RX_CTL_START,
-    AX_RX_CTL_STOP, AX_TXCOE_CTL, AX_TX_FIFO_BUSY, AX_TX_FIFO_STATUS_REQ, AX_TX_FIFO_STATUS_VALUE,
-    AX_USB_HS, AX_USB_SS, BMCR_ANENABLE, BMCR_ANRESTART, BMSR_LSTATUS, GMII_PHY_PHYSR,
-    GMII_PHY_PHYSR_100, GMII_PHY_PHYSR_FULL, GMII_PHY_PHYSR_GIGA, GMII_PHY_PHYSR_LINK,
-    GMII_PHY_PHYSR_SMASK, MII_BMCR, MII_BMSR,
+    AX_MONITOR_MOD, AX_MONITOR_MODE_PMEPOL, AX_MONITOR_MODE_PMETYPE, AX_MONITOR_MODE_RWLC,
+    AX_MONITOR_MODE_RWMP, AX_MULFLTARY, AX_NODE_ID, AX_PAUSE_WATERLVL_HIGH, AX_PAUSE_WATERLVL_LOW,
+    AX_PHYPWR_RSTCTL, AX_PHYPWR_RSTCTL_AT, AX_PHYPWR_RSTCTL_BZ, AX_PHYPWR_RSTCTL_IPRL,
+    AX_PHYSICAL_LINK_STATUS, AX_PHY_ID, AX_RELOAD_EEPROM_EFUSE, AX_REQT_READ, AX_REQT_WRITE,
+    AX_RXCOE_CTL, AX_RXHDR_CRC_ERR, AX_RXHDR_DROP_ERR, AX_RXHDR_L3CSUM_ERR, AX_RXHDR_L4CSUM_ERR,
+    AX_RX_BUF_LEN, AX_RX_BULKIN_QCTRL, AX_RX_BULKIN_SIZE, AX_RX_CTL, AX_RX_CTL_AB, AX_RX_CTL_AM,
+    AX_RX_CTL_AMALL, AX_RX_CTL_AP, AX_RX_CTL_DROPCRCERR, AX_RX_CTL_IPE, AX_RX_CTL_PRO,
+    AX_RX_CTL_RESET, AX_RX_CTL_START, AX_RX_CTL_STOP, AX_TXCOE_CTL, AX_TX_FIFO_BUSY,
+    AX_TX_FIFO_STATUS_REQ, AX_TX_FIFO_STATUS_VALUE, AX_USB_HS, AX_USB_SS, BMCR_ANENABLE,
+    BMCR_ANRESTART, BMSR_LSTATUS, GMII_PHY_PHYSR, GMII_PHY_PHYSR_100, GMII_PHY_PHYSR_FULL,
+    GMII_PHY_PHYSR_GIGA, GMII_PHY_PHYSR_LINK, GMII_PHY_PHYSR_SMASK, MII_BMCR, MII_BMSR,
 };
 
 /// TX segment: codec header + frame (see codec `tx_header`).
@@ -418,16 +422,6 @@ pub fn tx_target(idx: usize) -> Option<(u8, u8, u8, u16)> {
         .map(|d| (d.controller, d.slot_id, d.bulk_out_dci, d.out_max_packet))
 }
 
-/// Ship one built TX segment on the device's bulk-OUT endpoint.
-/// The net stack's send hook is sync; bridge to the async bulk_out
-/// from whatever context the caller is in.
-fn ax_send_segment(controller: u8, slot_id: u8, bulk_out_dci: u8, seg: &[u8]) -> Result<(), ()> {
-    let c = crate::xhci::controller_by_id(controller).ok_or(())?;
-    narf_scheduler::block_on_any(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
-        .map_err(|_| ())?;
-    Ok(())
-}
-
 /// Send one frame for the device record at `idx`. Offload
 /// requests the chip cannot honour (SCTP checksum, TSO, VLAN
 /// insert — see `ax_tx_meta_accepted`) are rejected rather than
@@ -440,7 +434,11 @@ fn ax_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Result<(),
     }
     let (controller, slot_id, bulk_out_dci, out_max_packet) = tx_target(idx).ok_or(())?;
     let seg = build_tx_segment(frame, out_max_packet);
-    ax_send_segment(controller, slot_id, bulk_out_dci, &seg)
+    // The net stack's send hook is sync, and `usbnet::send` waits for the
+    // transfer. The caller may be a task's poll.
+    usbnet::send(controller, slot_id, bulk_out_dci, &seg)
+        .map(|_| ())
+        .map_err(|_| ())
 }
 
 /// `SendCtxFn` trampoline: the cookie is the device-record index
@@ -495,6 +493,8 @@ async fn sample_link(dev: &USBDevice, idx: usize) {
 pub struct AxDeviceControl {
     device: Arc<USBDevice>,
     idx: usize,
+    /// `wolopts`: what wakes the system, for the next sleep.
+    wolopts: Arc<AtomicU32>,
 }
 
 // Manual `Debug` (`USBDevice` is `Clone`-only, so a derived impl
@@ -559,6 +559,106 @@ impl narf_net::iface::DeviceControl for AxDeviceControl {
         }
         rec.rxctl = rxctl;
         Ok(())
+    }
+
+    fn nic(&self) -> Option<&dyn narf_net::nic::NicControl> {
+        Some(self)
+    }
+}
+
+impl narf_net::nic::NicControl for AxDeviceControl {
+    fn channels_supported(&self) -> bool {
+        false
+    }
+
+    fn rss_supported(&self) -> bool {
+        false
+    }
+
+    /// `ax88179_get_wol`.
+    fn wol(&self) -> Result<narf_net::nic::WolInfo, i32> {
+        Ok(narf_net::nic::WolInfo {
+            supported: WAKE_MAGIC | WAKE_PHY,
+            wolopts: self.wolopts.load(Ordering::Acquire),
+            sopass: [0; 6],
+        })
+    }
+
+    /// `ax88179_set_wol`.
+    fn set_wol(&self, wol: narf_net::nic::WolInfo) -> Result<(), i32> {
+        const EINVAL: i32 = 22;
+        if wol.wolopts & !(WAKE_MAGIC | WAKE_PHY) != 0 {
+            return Err(EINVAL);
+        }
+        self.wolopts.store(wol.wolopts, Ordering::Release);
+        Ok(())
+    }
+}
+
+// ── The system sleep ───────────────────────────────────────────────
+
+/// The bits of `AX_MONITOR_MOD` for a sleep that `wolopts` may end.
+fn monitor_mode(before: u8, wolopts: u32) -> u8 {
+    let or = |wake, on: u8| if wolopts & wake != 0 { on } else { 0 };
+    before | or(WAKE_PHY, AX_MONITOR_MODE_RWLC) | or(WAKE_MAGIC, AX_MONITOR_MODE_RWMP)
+}
+
+/// The driver's own part of a sleep.
+#[derive(Debug)]
+struct AxChip {
+    idx: usize,
+    wolopts: Arc<AtomicU32>,
+}
+
+impl AxChip {
+    /// `usbnet_link_change(dev, 0, 0)`.
+    fn link_down(&self) {
+        let name = {
+            let mut g = AX_DEVICES.lock();
+            let Some(rec) = g.get_mut(self.idx) else {
+                return;
+            };
+            rec.link_up = false;
+            rec.iface_name.clone()
+        };
+        narf_net::iface::set_link_metadata(&name, false, None, None);
+    }
+}
+
+/// `ax88179_suspend` after `usbnet_suspend`.
+async fn stop_chip(dev: &USBDevice, wolopts: u32) -> Result<(), ()> {
+    if wolopts != 0 {
+        let monitor = ax_read_u8(dev, AX_ACCESS_MAC, AX_MONITOR_MOD, 1).await?;
+        let monitor = monitor_mode(monitor, wolopts);
+        ax_write_u8(dev, AX_ACCESS_MAC, AX_MONITOR_MOD, 1, monitor).await?;
+    }
+    // Disable the receive path.
+    let medium = ax_read_u16(dev, AX_ACCESS_MAC, AX_MEDIUM_STATUS_MODE, 2).await?;
+    let medium = medium & !AX_MEDIUM_RECEIVE_EN;
+    ax_write_u16(dev, AX_ACCESS_MAC, AX_MEDIUM_STATUS_MODE, 2, medium).await?;
+    // Force bulk IN transfers of no length.
+    let power = ax_read_u16(dev, AX_ACCESS_MAC, AX_PHYPWR_RSTCTL, 2).await?;
+    let power = power | AX_PHYPWR_RSTCTL_BZ | AX_PHYPWR_RSTCTL_IPRL;
+    ax_write_u16(dev, AX_ACCESS_MAC, AX_PHYPWR_RSTCTL, 2, power).await?;
+    ax_write_u8(dev, AX_ACCESS_MAC, AX_CLK_SELECT, 1, 0).await?;
+    ax_write_u16(dev, AX_ACCESS_MAC, AX_RX_CTL, 2, AX_RX_CTL_STOP).await
+}
+
+#[async_trait::async_trait]
+impl usbnet::Chip for AxChip {
+    async fn restart(&self, device: &USBDevice, config: &[u8]) -> bool {
+        set_endpoints(device, config).await.is_ok()
+    }
+
+    async fn suspend(&self, device: &USBDevice) {
+        // One that does not answer is set up again by the resume all the same.
+        let _ = stop_chip(device, self.wolopts.load(Ordering::Acquire)).await;
+    }
+
+    /// `ax88179_resume`, which is the `reset_resume` too.
+    async fn resume(&self, device: &USBDevice, _reset: bool) {
+        self.link_down();
+        let _ = reset_chip(device).await;
     }
 }
 
@@ -675,45 +775,24 @@ async fn handle_status_event(dev: &USBDevice, idx: usize, up: bool) {
     }
 }
 
-/// Interrupt-IN status task (Linux `ax88179_status`): arm once,
-/// then poll — `poll_interrupt_in` re-arms after every
-/// completion (btusb pattern), so exactly one transfer stays
-/// outstanding. Short transfers are ignored; only carrier
-/// changes publish. Exits on detach or a bounded run of
-/// consecutive transfer errors (a removed device surfaces as
-/// persistent errors, same bound as the RX pump).
-async fn status_task(device: Arc<USBDevice>, idx: usize) {
-    let int_dci = {
-        let g = AX_DEVICES.lock();
-        match g.get(idx).and_then(|d| d.int_dci) {
-            Some(d) => d,
-            None => return,
-        }
-    };
-    if device.arm_interrupt_in(int_dci, 8).is_err() {
-        return;
-    }
-    let mut buf = [0u8; 8];
+/// Interrupt-IN status task (Linux `ax88179_status`). Short transfers are
+/// ignored; only carrier changes publish.
+async fn status_task(adapter: Arc<usbnet::Adapter>, device: Arc<USBDevice>, idx: usize, dci: u8) {
+    let action = || pump_action(idx);
+    let mut receiver = usbnet::Receiver::new(&adapter, crate::bulk::in_address(dci), 8);
     let mut errors = 0u32;
-    loop {
-        let detached = {
-            let g = AX_DEVICES.lock();
-            g.get(idx).map(|d| d.detached).unwrap_or(true)
-        };
-        if detached {
-            break;
-        }
-        match device.poll_interrupt_in(int_dci, &mut buf) {
+    while let Some(turn) = adapter.turn(action).await {
+        match receiver.receive(&turn, action).await {
             Ok(Some(n)) => {
                 errors = 0;
-                if let Some(up) = ax_interrupt_link(&buf[..n]) {
+                if let Some(up) = ax_interrupt_link(receiver.data(n)) {
                     handle_status_event(&device, idx, up).await;
                 }
             }
-            Ok(None) => narf_scheduler::yield_now().await,
+            Ok(None) => {}
             Err(_) => {
                 errors += 1;
-                if errors >= 16 {
+                if errors >= usbnet::MAX_ERRORS {
                     break;
                 }
                 narf_scheduler::yield_now().await;
@@ -722,7 +801,63 @@ async fn status_task(device: Arc<USBDevice>, idx: usize) {
     }
 }
 
+/// Follow the link of a device that has no status endpoint.
+async fn link_task(adapter: Arc<usbnet::Adapter>, device: Arc<USBDevice>, idx: usize) {
+    while let Some(turn) = adapter.turn(|| pump_action(idx)).await {
+        sample_link(&device, idx).await;
+        drop(turn);
+        narf_time::sleep_ms(1_000).await;
+    }
+}
+
 // ── Bind ───────────────────────────────────────────────────────────
+
+/// Bulk pair and optional interrupt endpoint of the vendor (0xFF) interface: the
+/// r8152 finder shape, extended for the interrupt endpoint (audit item 2)
+/// without changing the bulk-pair result. A device without an interrupt
+/// endpoint still binds: `link_task` samples its carrier, and it has no
+/// link-change path.
+type Endpoints = (EndpointConfig, EndpointConfig, Option<EndpointConfig>);
+
+/// Set the endpoints of a device that has its configuration `cfg`, at the bind
+/// and after a reset.
+async fn set_endpoints(device: &USBDevice, cfg: &[u8]) -> Result<Endpoints, ()> {
+    let (in_ep, out_ep) = find_rtl_endpoints(cfg).ok_or(())?;
+    let int_ep = find_rtl_interrupt_endpoint(cfg);
+    if in_ep.max_packet == 0 || out_ep.max_packet == 0 {
+        return Err(());
+    }
+    let all: Vec<_> = [in_ep, out_ep].into_iter().chain(int_ep).collect();
+    device.configure_endpoints(&all).await.map_err(|_| ())?;
+    Ok((in_ep, out_ep, int_ep))
+}
+
+/// `ax88179_reset`, minus LED and EEE-disable, which are cosmetic. Returns the
+/// station address.
+async fn reset_chip(device: &USBDevice) -> Result<[u8; 6], ()> {
+    // Power up the PHY, then set IPRL; the 500 ms wait follows.
+    for w in RESET_PRE {
+        ax_write_mac(device, w).await?;
+    }
+    narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(500_000_000)).await;
+    // Clock select (ACS | BCS); the 200 ms wait follows.
+    ax_write_mac(device, &RESET_CLK).await?;
+    narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(200_000_000)).await;
+    // Ethernet PHY auto-detach: best-effort, never fails bind.
+    auto_detach_best_effort(device).await;
+    // Station address from the device itself — never invented.
+    let mac = read_station_address(device).await?;
+    // Bulk-IN config, pause watermarks, offload controls, RX
+    // control, monitor mode, medium mode (giga).
+    for w in RESET_POST {
+        ax_write_mac(device, w).await?;
+    }
+    // Restart autoneg (read-modify-write: keep negotiated bits,
+    // set ANENABLE | ANRESTART).
+    let bmcr = phy_read(device, MII_BMCR).await?;
+    phy_write(device, MII_BMCR, bmcr | BMCR_ANENABLE | BMCR_ANRESTART).await?;
+    Ok(mac)
+}
 
 /// Full bind for an addressed AX88179 device: configuration,
 /// endpoint setup, reset sequence, station-address read, netdev
@@ -746,17 +881,6 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         .await
         .map_err(|_| ())?;
     let cfg_value = cfg[5];
-    // Bulk pair + optional interrupt endpoint in the vendor
-    // (0xFF) interface: the r8152 finder shape, extended for
-    // the interrupt endpoint (audit item 2) without changing
-    // the bulk-pair result. A device without an interrupt
-    // endpoint still binds — BMSR polling remains the carrier
-    // source — but gets no status task and no link-change path.
-    let (in_ep, out_ep) = find_rtl_endpoints(&cfg).ok_or(())?;
-    let int_ep = find_rtl_interrupt_endpoint(&cfg);
-    if in_ep.max_packet == 0 || out_ep.max_packet == 0 {
-        return Err(());
-    }
     device
         .control_out(
             0x00,
@@ -767,47 +891,12 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         )
         .await
         .map_err(|_| ())?;
-    match int_ep {
-        Some(ie) => {
-            device
-                .configure_endpoints(&[in_ep, out_ep, ie])
-                .await
-                .map_err(|_| ())?;
-        }
-        None => {
-            device
-                .configure_endpoints(&[in_ep, out_ep])
-                .await
-                .map_err(|_| ())?;
-        }
-    }
+    let (in_ep, out_ep, int_ep) = set_endpoints(&device, &cfg).await?;
     let bulk_in_dci = ((in_ep.ep_addr & 0x0F) * 2) + 1;
     let bulk_out_dci = (out_ep.ep_addr & 0x0F) * 2;
     let int_dci = int_ep.map(|e| ((e.ep_addr & 0x0F) * 2) + 1);
 
-    // ── Reset sequence (Linux `ax88179_reset` order, minus LED /
-    // EEE-disable / WoL-check, which are cosmetic) ──
-    // Power up the PHY, then set IPRL; the 500 ms wait follows.
-    for w in RESET_PRE {
-        ax_write_mac(&device, w).await?;
-    }
-    narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(500_000_000)).await;
-    // Clock select (ACS | BCS); the 200 ms wait follows.
-    ax_write_mac(&device, &RESET_CLK).await?;
-    narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(200_000_000)).await;
-    // Ethernet PHY auto-detach: best-effort, never fails bind.
-    auto_detach_best_effort(&device).await;
-    // Station address from the device itself — never invented.
-    let mac = read_station_address(&device).await?;
-    // Bulk-IN config, pause watermarks, offload controls, RX
-    // control, monitor mode, medium mode (giga).
-    for w in RESET_POST {
-        ax_write_mac(&device, w).await?;
-    }
-    // Restart autoneg (read-modify-write: keep negotiated bits,
-    // set ANENABLE | ANRESTART).
-    let bmcr = phy_read(&device, MII_BMCR).await?;
-    phy_write(&device, MII_BMCR, bmcr | BMCR_ANENABLE | BMCR_ANRESTART).await?;
+    let mac = reset_chip(&device).await?;
 
     // ── Record + publication ──
     let idx = {
@@ -841,11 +930,13 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
     // registry-only behavior, which is still correct — just
     // without driver-side filter programming.
     narf_net::iface::set_offloads(&assigned, ax88179_offloads());
+    let wolopts = Arc::new(AtomicU32::new(0));
     let _ = narf_net::iface::set_device_control(
         &assigned,
         TcbArc::new(AxDeviceControl {
             device: device.clone(),
             idx,
+            wolopts: wolopts.clone(),
         }),
     );
     drop(setup);
@@ -866,75 +957,50 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         mac[4],
         mac[5]
     );
-    // Initial link sample, then the RX pump owns the device and
-    // the status task owns the interrupt endpoint (when one
-    // exists — otherwise the BMSR poll is the carrier source).
+    // Initial link sample, then the tasks own the device. Without
+    // an interrupt endpoint the BMSR poll is the carrier source.
     sample_link(&device, idx).await;
-    let pump_dev = device.clone();
-    crate::giveback::spawn_giveback(device.controller_id(), async move {
-        rx_pump(pump_dev, idx).await;
-    });
-    if int_dci.is_some() {
-        let status_dev = device.clone();
-        crate::giveback::spawn_giveback(device.controller_id(), async move {
-            status_task(status_dev, idx).await;
-        });
+    let adapter = usbnet::attach(device.clone(), Box::new(AxChip { idx, wolopts }));
+    let controller = device.controller_id();
+    crate::giveback::spawn_giveback(controller, rx_pump(adapter.clone(), idx, bulk_in_dci));
+    match int_dci {
+        Some(dci) => {
+            crate::giveback::spawn_giveback(controller, status_task(adapter, device, idx, dci));
+        }
+        None => {
+            narf_scheduler::spawn(link_task(adapter, device, idx));
+        }
     }
     Ok(idx)
 }
 
-/// RX pump-stop predicate: the pump runs until its record's flag
-/// clears (device removal — the detach follow-on — clears it) or
-/// the record vanishes.
-fn pump_should_continue(idx: usize) -> bool {
+/// What the tasks do next: they go on until the detach clears `pump_running`,
+/// or the record vanishes.
+fn pump_action(idx: usize) -> crate::attach::NicPumpAction {
     let g = AX_DEVICES.lock();
-    g.get(idx).map(|d| d.pump_running).unwrap_or(false)
+    let running = g.get(idx).is_some_and(|d| d.pump_running);
+    crate::attach::nic_pump_action(false, false, running)
 }
 
-/// Supervised RX pump: post bulk-IN reads, walk each aggregation
+/// Supervised RX pump: walk each aggregation
 /// buffer, hand every frame to the stack. Stops after a bounded
 /// run of consecutive transfer errors (a removed device surfaces
 /// as persistent errors) or when the record's flag clears.
-async fn rx_pump(device: Arc<USBDevice>, idx: usize) {
-    let bulk_in_dci = {
-        let g = AX_DEVICES.lock();
-        let Some(rec) = g.get(idx) else {
-            return;
+async fn rx_pump(adapter: Arc<usbnet::Adapter>, idx: usize, bulk_in_dci: u8) {
+    let address = crate::bulk::in_address(bulk_in_dci);
+    let action = || pump_action(idx);
+    usbnet::pump(&adapter, address, AX_RX_BUF_LEN, action, |data| {
+        let name = {
+            let g = AX_DEVICES.lock();
+            g.get(idx).map(|d| d.iface_name.clone())
         };
-        rec.bulk_in_dci
-    };
-    let mut buf = vec![0u8; AX_RX_BUF_LEN];
-    let mut errors = 0u32;
-    let mut turns = 0u32;
-    while pump_should_continue(idx) {
-        match device.bulk_in(bulk_in_dci, &mut buf).await {
-            Ok(n) if n > 0 => {
-                errors = 0;
-                let name = {
-                    let g = AX_DEVICES.lock();
-                    g.get(idx).map(|d| d.iface_name.clone())
-                };
-                if let Some(name) = name {
-                    let outcome = parse_rx_aggregate(&buf[..n]);
-                    for mut frame in outcome.frames {
-                        narf_net::iface::on_rx_frame_from(&name, &mut frame);
-                    }
-                }
-            }
-            Ok(_) => narf_scheduler::yield_now().await,
-            Err(_) => {
-                errors += 1;
-                if errors >= 16 {
-                    break;
-                }
-                narf_scheduler::yield_now().await;
+        if let Some(name) = name {
+            for mut frame in parse_rx_aggregate(data).frames {
+                narf_net::iface::on_rx_frame_from(&name, &mut frame);
             }
         }
-        turns = turns.wrapping_add(1);
-        if turns % 32 == 0 {
-            sample_link(&device, idx).await;
-        }
-    }
+    })
+    .await;
     let mut g = AX_DEVICES.lock();
     if let Some(rec) = g.get_mut(idx) {
         rec.pump_running = false;
@@ -965,9 +1031,7 @@ fn probe(device: Arc<USBDevice>, _hub_port: Option<(u8, u8)>) -> Result<(), UsbP
 }
 
 /// Detach hook for a slot: tombstone every AX88179 record bound to
-/// it and unregister its net iface. The pump exits at its next
-/// `pump_should_continue` check once `pump_running` clears, and
-/// the status task exits at its next detached check;
+/// it and unregister its net iface. Its tasks end;
 /// TX resolves to `None` instead of retargeting a later device
 /// (records are never removed — the ECM/NCM rule: net-registry
 /// TX cookies are record indices). Unknown slots no-op; repeat
@@ -986,6 +1050,7 @@ fn probe(device: Arc<USBDevice>, _hub_port: Option<(u8, u8)>) -> Result<(), UsbP
 /// contract with an unconditional `Ok(())` (#893: a hook
 /// reports failure with `Err(())`, never by panicking).
 pub fn detach_ax_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
+    usbnet::detach(controller, slot_id);
     let ifaces: Vec<String> = {
         let mut g = AX_DEVICES.lock();
         let mut names = Vec::new();
@@ -1006,26 +1071,19 @@ pub fn detach_ax_slot(controller: u8, slot_id: u8) -> Result<(), ()> {
 }
 
 /// Wholesale variant of [`detach_ax_slot`] for controller
-/// recovery (`attach::detach_all_bindings`): tombstone every
-/// AX88179 binding on `controller` and unregister its net iface,
-/// regardless of slot. Infallible and idempotent, same pump-exit and
-/// never-remove reasoning as [`detach_ax_slot`].
-pub fn detach_all_ax(controller: u8) {
-    let ifaces: Vec<String> = {
-        let mut g = AX_DEVICES.lock();
-        let mut names = Vec::new();
-        for dev in g
-            .iter_mut()
-            .filter(|d| d.controller == controller && !d.detached)
-        {
-            dev.detached = true;
-            dev.pump_running = false;
-            names.push(dev.iface_name.clone());
-        }
-        names
+/// recovery (`attach::detach_all_bindings`): every AX88179 binding on
+/// `controller` goes, but for those of the devices in the slots `keep`, which
+/// go on after the reset.
+pub fn detach_all_ax(controller: u8, keep: &[u8]) {
+    let slots: Vec<u8> = {
+        let g = AX_DEVICES.lock();
+        let live = g
+            .iter()
+            .filter(|d| d.controller == controller && !d.detached);
+        live.map(|d| d.slot_id).collect()
     };
-    for name in ifaces {
-        let _ = narf_net::iface::unregister(&name);
+    for slot_id in slots.into_iter().filter(|slot| !keep.contains(slot)) {
+        let _ = detach_ax_slot(controller, slot_id);
     }
 }
 
@@ -1487,6 +1545,20 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/ax88179", smoke_ax88179_multicast_program);
+
+    /// Wake-on-LAN sets its bits of the monitor mode and keeps the others.
+    fn smoke_ax88179_wol_monitor_mode() -> TestResult {
+        let base = AX_MONITOR_MODE_PMETYPE | AX_MONITOR_MODE_PMEPOL;
+        let both = base | AX_MONITOR_MODE_RWLC | AX_MONITOR_MODE_RWMP;
+        if monitor_mode(base, 0) != base
+            || monitor_mode(base, WAKE_PHY) != base | AX_MONITOR_MODE_RWLC
+            || monitor_mode(base, WAKE_PHY | WAKE_MAGIC) != both
+        {
+            return TestResult::Fail("wrong monitor mode for the options");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/ax88179", smoke_ax88179_wol_monitor_mode);
 
     fn smoke_ax88179_offloads_and_tx_meta() -> TestResult {
         let caps = ax88179_offloads();

@@ -10,6 +10,7 @@
 use crate::{
     amdgpu::AmdGpu,
     amdgpu_discovery as discovery,
+    amdgpu_psp::gfx_cmd_id,
     amdgpu_vram::{Pool, Reservation},
 };
 use core::sync::atomic::{fence, Ordering};
@@ -44,6 +45,11 @@ const COMMAND: u64 = 4096;
 const FENCE: u64 = 8192;
 // linux: n/a (NARF buffer layout: ring + cmd + fence)
 const BUFFER_SIZE: u64 = 12288;
+/// What the display topology application shares with this driver, behind the
+/// ring's own buffers on a PSP that runs it.
+const SHARED: u64 = BUFFER_SIZE;
+// linux: PSP_DTM_SHARED_MEM_SIZE
+const SHARED_SIZE: u64 = 0x4000;
 // linux: n/a (MMIO_REG_HOLE_OFFSET = 0x80000 - PAGE_SIZE in nbio_v2_3.c, 4 KiB pages)
 const HDP_HOLE: u64 = 0x7f000;
 // linux: n/a (NARF bound)
@@ -141,7 +147,8 @@ impl Io for Mmio {
         unsafe { self.regs.write32(self.mp0 + reg as u64 * 4, value) };
     }
     fn read_mem(&mut self, offset: u64) -> u32 {
-        // SAFETY: all offsets below BUFFER_SIZE are internal ring constants.
+        // SAFETY: all offsets are internal constants, below BUFFER_SIZE, or
+        // below SHARED + SHARED_SIZE once `load_applications` checked the size.
         unsafe { self.memory.read32(offset) }
     }
     fn write_mem(&mut self, offset: u64, value: u32) {
@@ -210,6 +217,9 @@ const FENCE_TIMEOUT_MS: u64 = 2000;
 const GFX_CMD_ID_DESTROY_TMR: u32 = 7; // linux: GFX_CMD_ID_DESTROY_TMR
 const GFX_CMD_ID_FB_FW_RESERV_ADDR: u32 = 0x50; // linux: GFX_CMD_ID_FB_FW_RESERV_ADDR
 const GFX_CMD_ID_FB_FW_RESERV_EXT_ADDR: u32 = 0x51; // linux: GFX_CMD_ID_FB_FW_RESERV_EXT_ADDR
+/// The command of the display topology application that unlocks the alternate
+/// scrambler reset (ASSR) on a link encoder.
+const ASSR_ENABLE: u32 = 3; // linux: TA_DTM_COMMAND__TOPOLOGY_ASSR_ENABLE
 const PSP_ERR_UNKNOWN_COMMAND: u32 = 0x100; // linux: PSP_ERR_UNKNOWN_COMMAND
 
 /// What `psp_update_fw_reservation` asks TTM to pin: the PSP firmware
@@ -650,6 +660,12 @@ struct KeptTmr {
     /// that the PSP must not load firmware there.
     idle: bool,
 }
+/// The PSP's sessions with the trusted applications it runs.
+#[derive(Clone, Copy, Debug, Default)]
+struct Applications {
+    asd: Option<u32>,
+    dtm: Option<u32>,
+}
 #[derive(Debug)]
 struct Session<I: Io> {
     engine: Engine<I>,
@@ -674,6 +690,7 @@ struct Session<I: Io> {
     fb_base: u64,
     fb_offset: u64,
     secure_dmub: Option<crate::amdgpu_vram_boot::SecureDmub>,
+    applications: Applications,
 }
 
 /// Disjoint authenticated-memory bounds; never widen them across an intervening
@@ -1479,7 +1496,12 @@ impl Psp {
     ) -> Result<Self, Error> {
         let layout = Layout::resolve(gpu, kind)?;
         let (fb_base, fb_offset) = layout.validate_pool(gpu, &authority, pool)?;
-        let memory = pool.reserve(BUFFER_SIZE).map_err(|_| Error::Allocation)?;
+        let size = if kind == Kind::Phoenix {
+            SHARED + SHARED_SIZE
+        } else {
+            BUFFER_SIZE
+        };
+        let memory = pool.reserve(size).map_err(|_| Error::Allocation)?;
         Ok(Self {
             kind,
             navi48_target: if matches!(kind, Kind::Navi48(_)) {
@@ -1521,6 +1543,7 @@ impl Psp {
                 fb_base,
                 fb_offset,
                 secure_dmub: None,
+                applications: Applications::default(),
             },
         })
     }
@@ -1688,6 +1711,22 @@ impl Psp {
             return Err(Error::Unsupported);
         }
         self.session.load_asd(asd).await
+    }
+    /// `psp_asd_initialize` and `psp_dtm_initialize`: run the applications that
+    /// the display needs, from the validated `_ta.bin` container. The PSP keeps
+    /// them until the TMR goes.
+    pub(crate) async fn load_applications(&mut self, container: &[u8]) -> Result<(), Error> {
+        if self.kind != Kind::Phoenix {
+            return Err(Error::Unsupported);
+        }
+        let images = crate::amdgpu_psp_firmware::Applications::parse(container)
+            .map_err(|_| Error::Invalid)?;
+        self.session.load_applications(images).await
+    }
+    /// `enable_assr`: let the link encoder `backend` use the alternate scrambler
+    /// reset of an eDP panel. False if the PSP refuses.
+    pub(crate) async fn unlock_assr(&mut self, backend: u8) -> Result<bool, Error> {
+        self.session.unlock_assr(backend).await
     }
     /// `amdgpu_vcn_psp_update_sram`: LOAD_IP_FW of VCN 3.0 instance
     /// `instance`'s DPG register list (offset/value dword pairs) as
@@ -2175,16 +2214,89 @@ impl<I: Io> Session<I> {
             return Err(Error::Busy);
         }
         let payload = asd_payload(asd)?;
-        let (address, size) = self.stage(payload).await?;
+        self.load_application(gfx_cmd_id::LOAD_ASD, payload, (0, 0))
+            .await
+            .map(|_| ())
+    }
+    /// `psp_ta_load`: run `image` with the buffer `shared`, address and size.
+    /// Returns the session that the PSP opened.
+    async fn load_application(
+        &mut self,
+        id: u32,
+        image: &[u8],
+        shared: (u64, u32),
+    ) -> Result<u32, Error> {
+        if !self.tmr_ready {
+            return Err(Error::Busy);
+        }
+        let (address, size) = self.stage(image).await?;
         let result = self
             .engine
             .submit(&command(
-                crate::amdgpu_psp::gfx_cmd_id::LOAD_ASD,
-                &[address as u32, (address >> 32) as u32, size, 0, 0, 0],
+                id,
+                &[
+                    address as u32,
+                    (address >> 32) as u32,
+                    size,
+                    shared.0 as u32,
+                    (shared.0 >> 32) as u32,
+                    shared.1,
+                ],
             ))
             .await;
         self.release_payload();
-        result.map(|_| ())
+        result?;
+        // linux-lit: 868=offsetof(struct psp_gfx_cmd_resp, resp.session_id)
+        self.engine.access(|io| io.read_mem(COMMAND + 868))
+    }
+    async fn load_applications(
+        &mut self,
+        images: crate::amdgpu_psp_firmware::Applications<'_>,
+    ) -> Result<(), Error> {
+        if self.engine.memory.size() < SHARED + SHARED_SIZE {
+            return Err(Error::Unsupported);
+        }
+        if self.applications.asd.is_some() || self.applications.dtm.is_some() {
+            return Err(Error::Busy);
+        }
+        if let Some(asd) = images.asd {
+            let session = self
+                .load_application(gfx_cmd_id::LOAD_ASD, asd, (0, 0))
+                .await?;
+            self.applications.asd = Some(session);
+        }
+        self.engine.access(|io| {
+            for offset in (SHARED..SHARED + SHARED_SIZE).step_by(4) {
+                io.write_mem(offset, 0);
+            }
+        })?;
+        let shared = (self.engine.memory.address() + SHARED, SHARED_SIZE as u32);
+        let session = self
+            .load_application(gfx_cmd_id::LOAD_TA, images.dtm, shared)
+            .await?;
+        self.applications.dtm = Some(session);
+        Ok(())
+    }
+    async fn unlock_assr(&mut self, backend: u8) -> Result<bool, Error> {
+        let session = self.applications.dtm.ok_or(Error::Unsupported)?;
+        // linux-lit: 20=sizeof(struct ta_dtm_shared_memory) / 4
+        let mut message = [0u32; 20];
+        // linux-lit: 0=offsetof(struct ta_dtm_shared_memory, cmd_id) / 4
+        message[0] = ASSR_ENABLE;
+        // linux-lit: 2=offsetof(struct ta_dtm_shared_memory, dtm_status) / 4; 1=TA_DTM_STATUS__GENERIC_FAILURE
+        message[2] = 1;
+        // linux-lit: 4=offsetof(struct ta_dtm_shared_memory, dtm_in_message) / 4
+        message[4] = u32::from(backend);
+        self.engine.access(|io| {
+            for (offset, value) in (SHARED..).step_by(4).zip(message) {
+                io.write_mem(offset, value);
+            }
+        })?;
+        self.engine
+            .submit(&command(gfx_cmd_id::INVOKE_CMD, &[session, ASSR_ENABLE]))
+            .await?;
+        // linux-lit: 8=offsetof(struct ta_dtm_shared_memory, dtm_status); 0=TA_DTM_STATUS__SUCCESS
+        Ok(self.engine.access(|io| io.read_mem(SHARED + 8))? == 0)
     }
     /// Whether the SMU firmware the graphics autoload needs is running.
     fn smc_ready(&self) -> bool {
@@ -2637,6 +2749,14 @@ impl<I: Io> Session<I> {
         if self.tmr.is_some() {
             if self.engine.state != State::Ready {
                 return Err(Error::Busy);
+            }
+            // psp_dtm_terminate, psp_asd_terminate: they use the TMR and the
+            // buffer behind the ring.
+            let sessions = [self.applications.dtm.take(), self.applications.asd.take()];
+            for session in sessions.into_iter().flatten() {
+                self.engine
+                    .submit(&command(gfx_cmd_id::UNLOAD_TA, &[session]))
+                    .await?;
             }
             self.engine.submit(&command(7, &[])).await?; // linux-lit: 7=GFX_CMD_ID_DESTROY_TMR
             self.tmr_ready = false;

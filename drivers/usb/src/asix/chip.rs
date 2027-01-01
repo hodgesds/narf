@@ -63,8 +63,11 @@ pub trait Bus: core::fmt::Debug + Send + Sync {
         data: &[u8],
     ) -> core::result::Result<(), UsbError>;
     async fn sleep_ms(&self, ms: u64);
-    /// Let the device wake the host, or no longer.
-    async fn set_wakeup(&self, on: bool) -> core::result::Result<(), UsbError>;
+    /// Set the pipes up again after a reset of the device, which took all of
+    /// their transfers.
+    async fn restart(&self) -> core::result::Result<(), UsbError> {
+        Ok(())
+    }
 
     /// The largest packet of [`Pipe::Out`].
     fn max_packet(&self) -> usize;
@@ -735,18 +738,13 @@ impl Chip {
                 let _ = self.regs.set_medium(mode & !medium::RE).await;
             }
         }
-        if self.monitor != 0 {
-            self.regs.bus.set_wakeup(true).await?;
-        }
+        // Whether the device may wake the host is up to its `power/wakeup`.
         Ok(())
     }
 
     /// `asix_resume`. The adapter may have lost its power, so what was open
     /// is set up anew on every chip and not just the AX88772.
     pub async fn resume(&mut self) -> Result<()> {
-        if self.monitor != 0 {
-            let _ = self.regs.bus.set_wakeup(false).await;
-        }
         if self.model.family == Family::Ax88772 {
             // `ax88772_resume`.
             for _ in 0..3 {

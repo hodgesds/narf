@@ -54,6 +54,11 @@ pub trait LinkIo {
     fn tune(&mut self, lanes: &[u8]) -> impl Future<Output = Result<(), Error>> + Send;
     fn disable(&mut self) -> impl Future<Output = Result<(), Error>> + Send;
     fn delay_us(&mut self, microseconds: u32) -> impl Future<Output = ()> + Send;
+    /// `dp_set_panel_mode`: tell an eDP panel which scrambler reset the source
+    /// uses. Other sinks have no such mode.
+    fn panel_mode(&mut self) -> impl Future<Output = Result<(), Error>> + Send {
+        core::future::ready(Ok(()))
+    }
 }
 fn supported_rate(rate: u8) -> bool {
     matches!(rate, 6 | 10 | 20 | 30)
@@ -93,28 +98,48 @@ async fn set_pattern(io: &mut impl LinkIo, pattern: u8, dpia: bool) -> Result<()
     )
     .await
 }
+/// How one attempt sets the sink up.
+#[derive(Clone, Copy, Debug)]
+struct Sink {
+    dpia: bool,
+    /// DPCD DOWNSPREAD_CTRL.
+    spread: u8,
+    /// The index for LINK_RATE_SET, on an eDP 1.4 link that has its rate from
+    /// the panel's own table. LINK_BW_SET is 0 then.
+    rate_set: Option<u8>,
+    /// The training pattern for channel equalization.
+    equalization: u8,
+}
 async fn attempt(
     io: &mut impl LinkIo,
     settings: Settings,
     caps: &[u8; 16],
-    limits: Limits,
+    sink: Sink,
 ) -> Result<(), Error> {
     io.configure(settings).await?;
     if caps[0] >= 0x11 {
         io.write(0x600, &[1]).await?;
         io.delay_us(1000).await;
     }
-    // 8b/10b, no spread. DSC/FEC are not advertised by this SST path.
-    io.write(0x107, &[0, 1]).await?;
+    io.panel_mode().await?;
+    // 8b/10b. DSC/FEC are not advertised by this SST path.
+    io.write(0x107, &[sink.spread, 1]).await?;
     io.write(
         0x100,
         &[
-            settings.rate,
+            if sink.rate_set.is_some() {
+                0
+            } else {
+                settings.rate
+            },
             settings.lanes | if settings.enhanced { 0x80 } else { 0 },
         ],
     )
     .await?;
-    set_pattern(io, 1, limits.dpia).await?;
+    if let Some(index) = sink.rate_set {
+        io.write(0x115, &[index]).await?;
+    }
+    set_pattern(io, 1, sink.dpia).await?;
     let interval = caps[14] & 0x7f;
     if interval > 4 {
         return Err(Error::Invalid);
@@ -123,7 +148,7 @@ async fn attempt(
     let mut same = 0;
     let mut recovered = false;
     for _ in 0..20 {
-        if !limits.dpia {
+        if !sink.dpia {
             io.tune(&levels[..settings.lanes as usize]).await?;
             io.write(0x103, &levels[..settings.lanes as usize]).await?;
         }
@@ -153,16 +178,9 @@ async fn attempt(
     if !recovered {
         return Err(Error::ClockRecovery);
     }
-    let pattern = if settings.rate == 30 && caps[3] & 0x80 != 0 {
-        7
-    } else if settings.rate >= 20 && caps[2] & 0x40 != 0 {
-        3
-    } else {
-        2
-    };
-    set_pattern(io, pattern, limits.dpia).await?;
+    set_pattern(io, sink.equalization, sink.dpia).await?;
     for _ in 0..6 {
-        if !limits.dpia {
+        if !sink.dpia {
             io.tune(&levels[..settings.lanes as usize]).await?;
             io.write(0x103, &levels[..settings.lanes as usize]).await?;
         }
@@ -178,7 +196,7 @@ async fn attempt(
             return Err(Error::ClockRecovery);
         }
         if done(&status, settings.lanes, 7) && status[2] & 1 != 0 {
-            set_pattern(io, 0, limits.dpia).await?;
+            set_pattern(io, 0, sink.dpia).await?;
             return Ok(());
         }
         levels = adjustment(&status, settings.lanes);
@@ -224,7 +242,19 @@ pub async fn train(
             if !fits(settings, limits) {
                 continue;
             }
-            match attempt(io, settings, &caps, limits).await {
+            let sink = Sink {
+                dpia: limits.dpia,
+                spread: 0,
+                rate_set: None,
+                equalization: if rate == 30 && caps[3] & 0x80 != 0 {
+                    7
+                } else if rate >= 20 && caps[2] & 0x40 != 0 {
+                    3
+                } else {
+                    2
+                },
+            };
+            match attempt(io, settings, &caps, sink).await {
                 Ok(()) => return Ok(settings),
                 Err(error) => {
                     // Attempt both cleanups, even if the sink disappeared.
@@ -241,6 +271,60 @@ pub async fn train(
         }
     }
     Err(last)
+}
+
+/// The link a panel ran on before it was turned off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelLink {
+    pub settings: Settings,
+    /// DOWNSPREAD_CTRL as read.
+    pub spread: u8,
+    /// The LINK_RATE_SET index, on a link whose LINK_BW_SET is 0.
+    pub rate_set: Option<u8>,
+    /// Receiver caps 0x0..0xF.
+    pub caps: [u8; 16],
+}
+/// `LINK_TRAINING_ATTEMPTS`.
+const PANEL_ATTEMPTS: u32 = 4;
+/// `perform_link_training_with_retries` for a panel: the same link each time,
+/// without a fallback, since only that one is known to carry its mode. The
+/// wait after a failure grows by 50 ms (`LINK_TRAINING_RETRY_DELAY`).
+///
+/// A failure of the last attempt leaves the source on and sending, as in
+/// Linux: the panel may recover and show the stream anyway.
+pub async fn retrain(io: &mut impl LinkIo, link: &PanelLink) -> Result<(), Error> {
+    if !matches!(link.settings.lanes, 1 | 2 | 4) || link.caps[14] & 0x7f > 4 {
+        return Err(Error::Invalid);
+    }
+    let sink = Sink {
+        dpia: false,
+        spread: link.spread,
+        rate_set: link.rate_set,
+        // decide_eq_training_pattern: the best one both ends have, at any rate.
+        equalization: if link.caps[3] & 0x80 != 0 {
+            7
+        } else if link.caps[2] & 0x40 != 0 {
+            3
+        } else {
+            2
+        },
+    };
+    for failed in 1..PANEL_ATTEMPTS {
+        if attempt(io, link.settings, &link.caps, sink).await.is_ok() {
+            return Ok(());
+        }
+        // Attempt both cleanups, even if the sink disappeared.
+        let _ = io.write(0x102, &[0]).await;
+        io.disable().await?;
+        io.delay_us(50_000 * (failed + 1)).await;
+    }
+    let result = attempt(io, link.settings, &link.caps, sink).await;
+    if result.is_err() {
+        // dpcd_exit_training_mode and dp_transition_to_video_idle.
+        let _ = io.write(0x102, &[0]).await;
+        io.pattern(0).await?;
+    }
+    result
 }
 
 #[cfg(feature = "kernel-test")]

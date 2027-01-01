@@ -76,12 +76,6 @@ const VMD_CFGBAR: u8 = 0;
 const VMD_MEMBAR1: u8 = 2;
 const VMD_MEMBAR2: u8 = 4;
 
-/// VMCONFIG register offset; bit 1 is MSI_RMP_DIS (set = child
-/// MSIs bypass remapping; this driver always remaps, as Linux
-/// does for every ID in the table).
-const VMD_VMCONFIG_OFFSET: u16 = 0x44;
-const VMD_VMCONFIG_MSI_REMAP_DISABLE: u32 = 1 << 1;
-
 /// Cap on host vectors one bridge's remap domain owns (the
 /// built-in driver's `VMD_MAX_BRIDGE_VECTORS`).
 const VMD_MAX_BRIDGE_VECTORS: u16 = 64;
@@ -260,6 +254,21 @@ pub fn module_vmd_child_bus_publish(owner: u64, token: u64) -> Result<(u64, u16,
     Ok((generation, segment, child_count))
 }
 
+/// The bridge of `owner`'s live child bus `generation`, with the probe grant of
+/// it and the segment of its children, for its power management.
+pub fn module_vmd_bridge(
+    owner: u64,
+    generation: u64,
+) -> Option<(BusDevice, Cap<BusDeviceCap, Write>, u16)> {
+    let (token, segment) = CHILD_BUSES
+        .lock()
+        .iter()
+        .find(|e| e.owner == owner && e.generation == generation)
+        .map(|e| (e.token, e.segment))?;
+    let (device, cap) = super::module_device_authority(owner, token).ok()?;
+    Some((device, cap, segment))
+}
+
 /// Decode one MEMBAR aperture; unprogrammed/I/O/failed BARs yield
 /// `None` (one fewer aperture, as in the built-in driver).
 ///
@@ -323,13 +332,9 @@ unsafe fn setup_irq_domain(
             // the built-in VMD driver.
             unsafe { table.activate_vector(i as u16, v, None) }.map_err(|_| -5)?;
         }
-        // VMCONFIG read-modify-write: clear MSI_RMP_DIS, preserve
-        // firmware-owned fields.
-        let cur = crate::pci::read_config32(cap, device, VMD_VMCONFIG_OFFSET).map_err(|_| -5)?;
-        let new = cur & !VMD_VMCONFIG_MSI_REMAP_DISABLE;
-        if new != cur {
-            crate::pci::write_config32(cap, device, VMD_VMCONFIG_OFFSET, new).map_err(|_| -5)?;
-        }
+        // This driver always remaps, as Linux does for every ID in the
+        // table.
+        crate::vmd_irq::enable_msi_remapping(cap, device).map_err(|_| -5)?;
         crate::vmd_irq::register_bridge_domain(segment, first_vec, &vectors).map_err(|_| -5)?;
         registered = true;
         // SAFETY: entries programmed, demux installed; enable last.

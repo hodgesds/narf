@@ -210,6 +210,42 @@ struct QSlot {
     st: UnsafeCell<QState>,
 }
 
+/// `ccp5other_config` and `ccp5_config`.
+fn configure<P: Platform>(plat: &P, variant: Variant) {
+    if variant == Variant::V5b {
+        plat.write32(CMD5_TRNG_CTL, 0x0001_2D57);
+        plat.write32(CMD5_CONFIG_0, 0x0000_0003);
+        for _ in 0..12 {
+            let rnd = plat.read32(TRNG_OUT_REG);
+            plat.write32(CMD5_AES_MASK, rnd);
+        }
+        plat.write32(CMD5_QUEUE_MASK, 0x0000_001F);
+        plat.write32(CMD5_QUEUE_PRIO, 0x0000_5B6D);
+        plat.write32(CMD5_CMD_TIMEOUT, 0);
+        plat.write32(LSB_PRIVATE_MASK_LO, 0x3FFF_FFFF);
+        plat.write32(LSB_PRIVATE_MASK_HI, 0x0000_03FF);
+        plat.write32(CMD5_CLK_GATE_CTL, 0x0010_8823);
+    }
+    plat.write32(CMD5_REQID_CONFIG, 0);
+}
+
+/// Turn a queue off, its interrupts masked and acknowledged.
+fn stop_queue<P: Platform>(plat: &P, q: u32) {
+    plat.write32(queue_reg(q, Q_INT_ENABLE), 0);
+    plat.write32(queue_reg(q, Q_CONTROL), 0);
+    let _ = plat.read32(queue_reg(q, Q_INT_STATUS2));
+    let _ = plat.read32(queue_reg(q, Q_STATUS));
+    plat.write32(queue_reg(q, Q_INT_STATUS), SUPPORTED_INTERRUPTS);
+}
+
+/// Point a queue at its empty ring and let it run.
+fn start_queue<P: Platform>(plat: &P, info: &QueueInfo, qcontrol: u32) {
+    plat.write32(queue_reg(info.id, Q_TAIL_LO), info.ring as u32);
+    plat.write32(queue_reg(info.id, Q_HEAD_LO), info.ring as u32);
+    plat.write32(queue_reg(info.id, Q_CONTROL), qcontrol);
+    plat.write32(queue_reg(info.id, Q_INT_ENABLE), SUPPORTED_INTERRUPTS);
+}
+
 /// A brought-up CCP: its queues and the host behind them.
 pub struct Engine<P: Platform> {
     plat: P,
@@ -219,6 +255,11 @@ pub struct Engine<P: Platform> {
     q: [QSlot; QUEUES],
     rr: AtomicUsize,
     stopped: AtomicBool,
+    /// Between [`Self::suspend`] and [`Self::resume`], which hold every
+    /// queue's busy flag.
+    suspended: AtomicBool,
+    /// `LSB_PUBLIC_MASK_LO` and `_HI`.
+    lsb_mask: (u32, u32),
     commands: AtomicU64,
     errors: AtomicU64,
     cmd_timeout_ns: AtomicU64,
@@ -249,21 +290,7 @@ impl<P: Platform> Engine<P> {
     /// before the first queue is programmed, so a failure leaves no
     /// queue pointing at freed memory.
     pub fn init(plat: P, variant: Variant) -> Result<Self, InitError> {
-        if variant == Variant::V5b {
-            plat.write32(CMD5_TRNG_CTL, 0x0001_2D57);
-            plat.write32(CMD5_CONFIG_0, 0x0000_0003);
-            for _ in 0..12 {
-                let rnd = plat.read32(TRNG_OUT_REG);
-                plat.write32(CMD5_AES_MASK, rnd);
-            }
-            plat.write32(CMD5_QUEUE_MASK, 0x0000_001F);
-            plat.write32(CMD5_QUEUE_PRIO, 0x0000_5B6D);
-            plat.write32(CMD5_CMD_TIMEOUT, 0);
-            plat.write32(LSB_PRIVATE_MASK_LO, 0x3FFF_FFFF);
-            plat.write32(LSB_PRIVATE_MASK_HI, 0x0000_03FF);
-            plat.write32(CMD5_CLK_GATE_CTL, 0x0010_8823);
-        }
-        plat.write32(CMD5_REQID_CONFIG, 0);
+        configure(&plat, variant);
         let qmr = plat.read32(Q_MASK_REG);
         if qmr == u32::MAX {
             return Err(InitError::NoAccess);
@@ -273,11 +300,7 @@ impl<P: Platform> Engine<P> {
             return Err(InitError::NoQueues);
         }
         for q in (0..MAX_HW_QUEUES).filter(|q| available & (1 << q) != 0) {
-            plat.write32(queue_reg(q, Q_INT_ENABLE), 0);
-            plat.write32(queue_reg(q, Q_CONTROL), 0);
-            let _ = plat.read32(queue_reg(q, Q_INT_STATUS2));
-            let _ = plat.read32(queue_reg(q, Q_STATUS));
-            plat.write32(queue_reg(q, Q_INT_STATUS), SUPPORTED_INTERRUPTS);
+            stop_queue(&plat, q);
         }
         let lo = plat.read32(LSB_PRIVATE_MASK_LO);
         let hi = plat.read32(LSB_PRIVATE_MASK_HI);
@@ -298,6 +321,8 @@ impl<P: Platform> Engine<P> {
             }; QUEUES],
             rr: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+            lsb_mask: (lo, hi),
             commands: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             cmd_timeout_ns: AtomicU64::new(CMD_TIMEOUT_NS),
@@ -349,13 +374,7 @@ impl<P: Platform> Engine<P> {
             st.info.ring = ring_bus;
             st.qcontrol =
                 (QUEUE_SIZE_VAL << Q_SIZE_SHIFT) | ((((ring_bus >> 32) & 0xffff) as u32) << 16);
-            let id = st.info.id;
-            let qcontrol = st.qcontrol;
-            eng.plat.write32(queue_reg(id, Q_TAIL_LO), ring_bus as u32);
-            eng.plat.write32(queue_reg(id, Q_HEAD_LO), ring_bus as u32);
-            eng.plat.write32(queue_reg(id, Q_CONTROL), qcontrol);
-            eng.plat
-                .write32(queue_reg(id, Q_INT_ENABLE), SUPPORTED_INTERRUPTS);
+            start_queue(&eng.plat, &st.info, st.qcontrol);
         }
         Ok(eng)
     }
@@ -438,12 +457,11 @@ impl<P: Platform> Engine<P> {
             .all(|s| !s.busy.load(Ordering::Acquire))
     }
 
-    /// Refuse new requests, wait (bounded) for the running ones, then
-    /// mask the queues' interrupts and stop them. Returns whether
-    /// every queue went idle, i.e. whether the device can no longer
-    /// touch the engine's buffers.
-    pub fn stop(&self) -> bool {
-        self.stopped.store(true, Ordering::Release);
+    /// Wait (bounded) for the running requests, then take the queues' busy
+    /// flags and keep them: no request can use a queue again, including an
+    /// `acquire` that looked before the caller said no. Returns how many
+    /// queues it took, from the first on.
+    fn take_queues(&self) -> usize {
         let deadline = self.plat.now_ns().saturating_add(
             self.cmd_timeout_ns
                 .load(Ordering::Relaxed)
@@ -451,21 +469,71 @@ impl<P: Platform> Engine<P> {
         );
         while !self.idle() {
             if self.plat.now_ns() >= deadline {
-                return false;
+                return 0;
             }
             self.plat.delay_ns(10_000);
         }
+        self.q[..self.n]
+            .iter()
+            .take_while(|q| {
+                q.busy
+                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            })
+            .count()
+    }
+
+    /// `ccp_dev_suspend`: let the running requests finish and give no queue
+    /// to another one until [`Self::resume`]. `false`, with nothing changed,
+    /// when they do not finish.
+    pub fn suspend(&self) -> bool {
+        self.suspended.store(true, Ordering::Release);
+        let taken = self.take_queues();
+        if taken == self.n {
+            return true;
+        }
+        for q in &self.q[..taken] {
+            q.busy.store(false, Ordering::Release);
+        }
+        self.suspended.store(false, Ordering::Release);
+        false
+    }
+
+    /// `ccp_dev_resume`, with the registers that D3 lost programmed again. An
+    /// engine that does not sleep is left alone.
+    pub fn resume(&self) {
+        if !self.suspended.load(Ordering::Acquire) {
+            return;
+        }
+        configure(&self.plat, self.variant);
+        for q in (0..MAX_HW_QUEUES).filter(|q| self.available & (1 << q) != 0) {
+            stop_queue(&self.plat, q);
+        }
+        self.plat.write32(LSB_PUBLIC_MASK_LO, self.lsb_mask.0);
+        self.plat.write32(LSB_PUBLIC_MASK_HI, self.lsb_mask.1);
+        for q in &self.q[..self.n] {
+            // SAFETY: the suspend holds the busy flag.
+            let st = unsafe { &mut *q.st.get() };
+            st.qidx = 0;
+            start_queue(&self.plat, &st.info, st.qcontrol);
+        }
+        self.suspended.store(false, Ordering::Release);
+        for q in &self.q[..self.n] {
+            q.busy.store(false, Ordering::Release);
+        }
+    }
+
+    /// Refuse new requests, wait (bounded) for the running ones, then
+    /// mask the queues' interrupts and stop them. Returns whether
+    /// every queue went idle, i.e. whether the device can no longer
+    /// touch the engine's buffers.
+    pub fn stop(&self) -> bool {
+        self.stopped.store(true, Ordering::Release);
+        // A suspend holds the queues already.
+        if !self.suspended.swap(false, Ordering::AcqRel) && self.take_queues() != self.n {
+            return false;
+        }
         for i in 0..self.n {
-            // Take each idle queue's busy flag and keep it: no request
-            // can use the queue again, including an `acquire` that read
-            // `stopped` before the store above.
-            if self.q[i]
-                .busy
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-            {
-                return false;
-            }
             // SAFETY: the busy flag is ours.
             let st = unsafe { &*self.q[i].st.get() };
             self.plat.write32(queue_reg(st.info.id, Q_INT_ENABLE), 0);
@@ -486,6 +554,10 @@ impl<P: Platform> Engine<P> {
     pub fn trng_word(&self) -> Option<u32> {
         if self.stopped() {
             return None;
+        }
+        if self.suspended.load(Ordering::Acquire) {
+            // In D3 the register reads as all ones, which is not random.
+            return Some(0);
         }
         match self.plat.read32(TRNG_OUT_REG) {
             u32::MAX => None,
@@ -553,6 +625,10 @@ impl<P: Platform> Engine<P> {
         loop {
             if self.stopped() {
                 return Err(CcpError::Stopped);
+            }
+            if self.suspended.load(Ordering::Acquire) {
+                // The caller spins, and no queue comes free in a sleep.
+                return Err(CcpError::QueueFull);
             }
             let first = self.rr.load(Ordering::Relaxed) % self.n;
             for i in 0..self.n {

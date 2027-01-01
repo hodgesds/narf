@@ -26,9 +26,10 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use narf_bus::MmioRegion;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_arena::TcbArc;
 
-use crate::uart_8250::UartBase;
+use crate::uart_8250::{Uart8250, UartBase};
 
 /// Which UART hardware family a registry entry describes.
 ///
@@ -79,6 +80,43 @@ pub struct UartInfo {
     /// The register window the port's probe claimed. `None` for a
     /// port-I/O UART; an MMIO entry without one cannot be driven.
     pub regs: Option<MmioRegion>,
+}
+
+/// The power of a port that sleeps while nobody has it open (`uart_change_pm`).
+pub trait PortPower: Send + Sync {
+    /// The port runs when this returns.
+    fn get(&self);
+    fn put(&self);
+}
+
+type Powered = (UartBase, TcbArc<dyn PortPower>);
+static POWER: SharedRegistryLock<Vec<Powered>> = SharedRegistryLock::new(Vec::new());
+
+/// The port whose handles have the address `base` needs `power` to be used.
+pub fn set_power(base: UartBase, power: TcbArc<dyn PortPower>) {
+    POWER.lock().push((base, power));
+}
+
+fn power(uart: &Uart8250) -> Option<TcbArc<dyn PortPower>> {
+    let ports = POWER.lock();
+    let port = ports.iter().find(|(base, _)| *base == uart.base);
+    port.map(|(_, power)| power.clone())
+}
+
+/// A user of the port `uart` came, who has not accessed it yet: a handle from
+/// [`Uart8250::from_entry`] may be of a port that sleeps. It may wait for the
+/// port's power.
+pub fn opened(uart: &Uart8250) {
+    if let Some(power) = power(uart) {
+        power.get();
+    }
+}
+
+/// A user of [`opened`] went.
+pub fn closed(uart: &Uart8250) {
+    if let Some(power) = power(uart) {
+        power.put();
+    }
 }
 
 static REGISTRY: IrqSafeSpinLock<Vec<UartInfo>> = IrqSafeSpinLock::new(Vec::new());

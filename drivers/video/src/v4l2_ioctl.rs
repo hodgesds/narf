@@ -3545,11 +3545,16 @@ fn remember(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, taken: &[u32], wanted: &[(u
 /// stream has those set again that programs set or tried, of all its chains and in the
 /// order of its units. If it refuses one, the rest is left, and it streams nevertheless.
 async fn restore_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
+    let forgets = dev.lock().camera.forgets_controls;
+    if forgets {
+        set_controls_again(dev).await;
+    }
+}
+
+/// `uvc_ctrl_restore_values` for the camera of `dev`, which forgot its controls.
+pub(crate) async fn set_controls_again(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
     let (units, chains) = {
         let g = dev.lock();
-        if !g.camera.forgets_controls {
-            return;
-        }
         (g.camera.entities.clone(), g.chains.clone())
     };
     let chains: Vec<Arc<IrqSafeSpinLock<VideoDevice>>> =

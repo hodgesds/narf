@@ -20,7 +20,7 @@ use crate::defs::{
 // ── A fake configuration space ──────────────────────────────────────
 
 /// Conventional configuration space as dwords.
-struct Cfg([u32; 64]);
+pub(crate) struct Cfg([u32; 64]);
 
 impl Cfg {
     fn put(&mut self, off: u16, bytes: &[u8]) {
@@ -48,7 +48,7 @@ impl Cfg {
 
     /// What the module's `narf_pci_config_read32` sees: nothing below the
     /// standard header's end.
-    fn read(&self, off: u16) -> Option<u32> {
+    pub(crate) fn read(&self, off: u16) -> Option<u32> {
         if !(0x40..=0xFC).contains(&off) || off % 4 != 0 {
             return None;
         }
@@ -59,7 +59,7 @@ impl Cfg {
 /// QEMU's modern virtio-blk-pci layout (capabilities are prepended, so the
 /// list runs MSI-X 0x98 → pci-cfg 0x84 → notify 0x70 → device 0x60 → ISR
 /// 0x50 → common 0x40), all structures in BAR 4.
-fn qemu() -> Cfg {
+pub(crate) fn qemu() -> Cfg {
     let mut cfg = Cfg([0; 64]);
     cfg.virtio_cap(0x40, 0x00, 1, 4, 0x0000, 0x1000);
     cfg.virtio_cap(0x50, 0x40, 3, 4, 0x1000, 0x1000);

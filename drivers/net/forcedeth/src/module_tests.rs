@@ -14,6 +14,8 @@ use std::vec::Vec;
 /// BAR0, as the model numbers mapped BARs.
 const BAR: u64 = 1;
 const RX_RING: usize = 128;
+/// Where the model keeps the configuration space.
+const CONFIG: u64 = 0;
 
 // Descriptor bits (Linux NV_TX*/NV_RX* and NV_TX2*/NV_RX2*).
 const V1_TX_LAST: u32 = 1 << 16;
@@ -48,6 +50,19 @@ fn inject(packet: &[u8], flaglen: u32) {
 
 fn advance_ms(ms: u64) {
     hw::CLOCK.fetch_add(ms * 1_000_000, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn narf_pci_config_write32(_: u64, offset: u16, value: u32) -> i32 {
+    let mut m = hw::MODEL.lock().unwrap();
+    m.regs.insert((CONFIG, u64::from(offset)), value);
+    0
+}
+
+/// The function was in D3cold: its registers are gone.
+fn lose_registers() {
+    let mut m = hw::MODEL.lock().unwrap();
+    m.regs.retain(|&(bar, _), _| bar != BAR);
 }
 
 #[test]
@@ -265,6 +280,36 @@ fn nforce3_desc_v2_polled(token: u64) {
         assert_eq!(m.tx_completed, 65);
     }
 
+    // nv_suspend: the transmitter stops, the receiver stays on with the
+    // station filter and no buffer. nv_resume brings every register back.
+    assert_eq!(hw::suspend(), 0);
+    assert_eq!(hw::transmit(token, &frame(60, 13)), -100);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!((m.reg(BAR, 0x084) & 1, m.reg(BAR, 0x094) & 1), (0, 1));
+        assert_eq!(m.reg(BAR, 0x08c), 0x007f_0020, "ALWAYS|MYADDR");
+        assert_eq!(m.reg(BAR, 0x200), 0, "no wake-up filter");
+        assert_eq!(m.fd_rx_armed(), 0);
+        assert!(!m.carrier);
+    }
+    lose_registers();
+    assert_eq!(hw::resume(), 0);
+    let woken = frame(64, 14);
+    inject(&woken, V2_RX_VALID | 64);
+    hw::poll(token);
+    assert_eq!(hw::transmit(token, &woken), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.reg(BAR, 0xa8), 0x3322_1100, "station address");
+        assert_ne!(m.reg(BAR, 0x10c) & 0x8000, 0);
+        assert_eq!(m.reg(BAR, 0x090), 1564);
+        assert_eq!(m.reg(BAR, 0x110), 0x1_0064);
+        assert!(m.carrier);
+        assert_eq!(m.rx.last(), Some(&woken));
+        assert_eq!(m.sent.last(), Some(&woken));
+        assert!(!m.regs.contains_key(&(CONFIG, 0x68)), "no DEV_NEED_MSI_FIX");
+    }
+
     crate::module_probe::exit();
     let m = hw::MODEL.lock().unwrap();
     assert_eq!(m.reg(BAR, 0xa8), 0x2233_4455, "nv_restore_mac_addr");
@@ -361,6 +406,37 @@ fn mcp65_desc_v3_msi_gigabit(token: u64) {
         let m = hw::MODEL.lock().unwrap();
         assert_eq!(m.rx, expected);
         assert_eq!(m.fd_rx_armed(), RX_RING - 1);
+    }
+
+    // nv_set_wol knows the magic packet only and leaves the rest alone. The
+    // filter and the interrupts are there again after a sleep.
+    assert_eq!(hw::wol(), (0x20, 0));
+    assert_eq!(hw::set_wol(0x20), 0);
+    assert_eq!(hw::set_wol(0x01), 0);
+    assert_eq!(hw::wol(), (0x20, 0x20));
+    assert_eq!(hw::suspend(), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.wakeup, Some(true));
+        assert_eq!(m.reg(BAR, 0x200), 0x1111, "NVREG_WAKEUPFLAGS_ENABLE");
+        assert_eq!((m.reg(BAR, 0x004), m.reg(BAR, 0x030)), (0, 0));
+        assert_eq!(m.reg(BAR, 0x094) & 1, 1);
+    }
+    lose_registers();
+    assert_eq!(hw::resume(), 0);
+    hw::poll(token);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.reg(BAR, 0x200), 0x1111);
+        assert_eq!((m.reg(BAR, 0x004), m.reg(BAR, 0x030)), (0xdf, 1));
+        assert_eq!(m.reg(CONFIG, 0x68), 0xffff_ffff, "NV_MSI_PRIV_VALUE");
+        assert_eq!((m.speed, m.duplex), (1000, 2));
+        assert_eq!(m.fd_rx_armed(), RX_RING - 1);
+    }
+    assert_eq!(hw::set_wol(0), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!((m.wakeup, m.reg(BAR, 0x200)), (Some(false), 0));
     }
 
     crate::module_probe::exit();

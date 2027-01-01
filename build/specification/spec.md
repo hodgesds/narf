@@ -637,8 +637,25 @@ kernel IPC. CI checks both native-ring feature configurations.
   fetches the pinned firmware `bcm2711-rpi-4-b.dtb`), and the
   verdict is marker-based (Stage 1 banner + 4 CPUs online)
   because the board has no PSCI power-off. Early boot only —
-  no SD/rootfs, network, or power-off coverage.
-- Linker script places kernel per platform (QEMU virt at `0x4008_0000`).
+  no SD/rootfs, network, or power-off coverage. `panther`
+  (Pixel 7, GS201, #5675) keeps the generic `+lse` baseline and
+  instead links at `0x8008_0000` for DRAM at `0x8000_0000`
+  (linker defsyms + `cfg(narf_board_panther)`, own target
+  directory, physical relocation off). Non-debug panther
+  builds select the `[profile.panther]` size profile
+  (opt-level "z", inheriting release otherwise) and
+  right-sized KASLR-reloc/kallsyms reserves (linker defsyms),
+  because the Android boot partition is a hard 64 MiB ceiling
+  the release profile does not fit; generic/raspi4b are
+  unchanged. `cargo narf build android-boot-image` packs that
+  build (default `--config panther`: every non-GS201
+  selectable driver out) or a named raw Image into an Android
+  boot image header v4 with an LZ4-legacy kernel (hash-chain
+  match search in the packer) and a self-signed AVB hash
+  footer for the unlocked `fastboot boot` path. See
+  `docs/PIXEL7_PANTHER.md`.
+- Linker script places kernel per platform (QEMU virt at `0x4008_0000`,
+  panther at `0x8008_0000`).
 - Bootloader: U-Boot/direct FDT or the AA64 removable-media EFI loader;
   devicetree consumed by `boot/`.
 

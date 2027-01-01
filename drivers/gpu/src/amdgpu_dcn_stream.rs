@@ -52,6 +52,7 @@ const BLANK_TIMEOUT_MS: u64 = 101;
 // (regDIG1_DIG_FIFO_CTRL0 0x2191 against DIG0's 0x2091).
 const DIG_FE_CNTL: u64 = 0x208b; // linux: mmDIG0_DIG_FE_CNTL
 const DIG_FIFO_CTRL0: u64 = 0x2091; // linux: mmDIG0_DIG_FIFO_CTRL0
+const DIG_SOURCE_SELECT: u32 = 0x0000_0007; // linux: DIG0_DIG_FE_CNTL__DIG_SOURCE_SELECT_MASK
 const DIG_SYMCLK_FE_ON: u32 = 0x0100_0000; // linux: DIG0_DIG_FE_CNTL__DIG_SYMCLK_FE_ON_MASK
 const DIG_FIFO_ENABLE: u32 = 0x0000_0001; // linux: DIG0_DIG_FIFO_CTRL0__DIG_FIFO_ENABLE_MASK
 const DIG_FIFO_RESET: u32 = 0x0000_0002; // linux: DIG0_DIG_FIFO_CTRL0__DIG_FIFO_RESET_MASK
@@ -381,6 +382,13 @@ impl<I: Io> Engine<I> {
         self.state = State::Streaming;
         Ok(())
     }
+    /// `enc1_dig_connect_to_otg`.
+    fn connect_to_otg(&mut self, otg: u8) -> Result<(), Error> {
+        if otg >= self.profile.pipes() {
+            return Err(Error::Invalid);
+        }
+        self.update(DIG_FE_CNTL, DIG_SOURCE_SELECT, u32::from(otg))
+    }
     /// `enc314_reset_fifo`: drive DIG_FIFO_RESET to `reset` and, while the
     /// front end's symbol clock runs, wait for DIG_FIFO_RESET_DONE to follow
     /// it (Linux: 10 µs × 5000). Without the clock the reset cannot report
@@ -549,6 +557,10 @@ impl Stream {
     pub fn state(&self) -> State {
         self.0.state
     }
+    /// Take the pixels of the timing generator `otg`. DCN 3.1.4.
+    pub(crate) fn connect_to_otg(&mut self, otg: u8) -> Result<(), Error> {
+        self.0.connect_to_otg(otg)
+    }
     /// Describe the stream to the sink and seed its rate ratio. `rate` is the
     /// DPCD link-rate code the link training settled on.
     pub fn program(&mut self, timing: &Timing, depth: Depth, rate: u8) -> Result<(), Error> {
@@ -556,6 +568,12 @@ impl Stream {
         self.0.program_rate(timing.pixel_clock_khz, rate)
     }
     pub async fn unblank(&mut self) -> Result<(), Error> {
+        self.0.unblank().await
+    }
+    /// [`Self::unblank`] for a stream that the caller described register by
+    /// register.
+    pub(crate) async fn unblank_kept(&mut self) -> Result<(), Error> {
+        self.0.state = State::Programmed;
         self.0.unblank().await
     }
     pub async fn blank(&mut self) -> Result<(), Error> {

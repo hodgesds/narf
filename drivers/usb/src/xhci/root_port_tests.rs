@@ -154,6 +154,15 @@ fn smoke_xhci_root_port_suspend_resume() -> TestResult {
         Some(w) if (w & PORTSC_PLS_MASK) >> 5 == 15 => {}
         _ => return TestResult::Fail("USB2 resume does not signal Resume first"),
     }
+    // A USB 2 port stays in Resume until the host moves it to U0.
+    let resuming = PORTSC_PP | PORTSC_CCS | PORTSC_PED | (15 << 5);
+    match port_resume_write_value(resuming, false, false) {
+        Some(w) if (w & PORTSC_PLS_MASK) >> 5 == 0 && w & PORTSC_LWS != 0 => {}
+        _ => return TestResult::Fail("USB2 resume does not end in U0"),
+    }
+    if port_resume_write_value(resuming, false, true).is_some() {
+        return TestResult::Fail("USB2 resume was signalled twice");
+    }
     if port_resume_write_value(u0, true, false).is_some() {
         return TestResult::Fail("resume accepted on a U0 port");
     }

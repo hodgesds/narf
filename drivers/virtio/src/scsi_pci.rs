@@ -28,12 +28,14 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::device_pm::DevicePmError;
 
 use crate::pci::{
     discover, enable_msix_queue_affinity, map_cap, vp_vq_affinity, VirtioCaps, VirtioPciError,
     VirtioRegion, CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::sleep::{park, pm_error, unpark, Parked, QueueSlot, Users, VirtioSleep};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -92,7 +94,6 @@ pub struct VirtioScsiPci {
     notify: VirtioRegion,
     notify_off_multiplier: u32,
     ctrlq: IrqSafeSpinLock<Option<Virtqueue>>,
-    #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
     eventq: IrqSafeSpinLock<Option<Virtqueue>>,
     cmdq: IrqSafeSpinLock<Option<Virtqueue>>,
     cmd_waits: IrqSafeSpinLock<Waits>,
@@ -103,6 +104,8 @@ pub struct VirtioScsiPci {
     next_cmdq: AtomicUsize,
     pub config: Option<crate::scsi_config::ScsiConfig>,
     pub negotiated: u64,
+    commands: Users,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     event_pool: DmaBuffer,
     event_notify_off: u16,
     _ctrl_buf: DmaBuffer,
@@ -247,6 +250,8 @@ impl VirtioScsiPci {
             next_cmdq: AtomicUsize::new(0),
             config,
             negotiated,
+            commands: Users::new(),
+            parked: IrqSafeSpinLock::new(None),
             event_pool,
             event_notify_off,
             _ctrl_buf: ctrl_buf,
@@ -290,6 +295,17 @@ impl VirtioScsiPci {
                 EVENTQ_IDX,
             );
         }
+    }
+
+    /// Every queue with its index.
+    fn queues(&self) -> alloc::vec::Vec<(u16, &QueueSlot)> {
+        let mut queues = alloc::vec![
+            (CTRLQ_IDX, &self.ctrlq),
+            (EVENTQ_IDX, &self.eventq),
+            (CMDQ0_IDX, &self.cmdq),
+        ];
+        queues.extend(self.extra_cmdqs.iter().map(|e| (e.idx, &e.q)));
+        queues
     }
 
     /// Drain hotplug/change events from the eventq, reposting
@@ -381,6 +397,11 @@ impl VirtioScsiPci {
         }
         let mut full_cdb = [0u8; CDB_SIZE];
         full_cdb[..cdb.len()].copy_from_slice(cdb);
+        let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
+        let _user = self
+            .commands
+            .enter_by(narf_time::Deadline::after_ms(timeout.into()))
+            .ok_or(VirtioPciError::NoQueues)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = encode_cmd_req(target, lun, id, wire::VIRTIO_SCSI_S_SIMPLE, full_cdb);
 
@@ -426,7 +447,6 @@ impl VirtioScsiPci {
             let e = &self.extra_cmdqs[sel - 1];
             (&e.q, &e.waits, e.notify_off, e.idx)
         };
-        let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
         let deadline = narf_time::Deadline::after_ms(timeout.into());
         let head = send(queue, waits, &chain, deadline)?;
         // SAFETY: identity-mapped notify region.
@@ -543,6 +563,44 @@ impl VirtioScsiPci {
     }
 }
 
+/// `sd`'s limit for a command (`SD_TIMEOUT`), the longest that a sleep waits.
+const COMMANDS_MS: u64 = 30_000;
+
+impl VirtioSleep for &'static VirtioScsiPci {
+    /// `virtscsi_freeze`, after the commands in progress. A new one waits.
+    fn freeze(&self) -> Result<(), DevicePmError> {
+        if !self.commands.close(COMMANDS_MS) {
+            return Err(DevicePmError::Busy);
+        }
+        // SAFETY: the driver owns the device, and no command is on its way.
+        match unsafe { park(&self.common, &self.queues()) } {
+            Ok(parked) => *self.parked.lock() = Some(parked),
+            Err(error) => {
+                self.commands.open();
+                return Err(pm_error(error));
+            }
+        }
+        let extra = self.extra_cmdqs.iter().map(|e| &e.waits);
+        for waits in [&self.cmd_waits, &self.ctrl_waits].into_iter().chain(extra) {
+            *waits.lock() = Waits::default();
+        }
+        Ok(())
+    }
+
+    /// `virtscsi_restore`.
+    fn restore(&self) -> Result<(), DevicePmError> {
+        let parked = self.parked.lock().take();
+        if let Some(parked) = parked {
+            // SAFETY: the driver owns the device and the queue memory.
+            unsafe { unpark(&self.common, self.negotiated, parked, &self.queues()) }
+                .map_err(pm_error)?;
+            self.post_event_buffers();
+        }
+        self.commands.open();
+        Ok(())
+    }
+}
+
 /// The chains of a queue that somebody waits for, a bit for each head. A
 /// queue has 128 descriptors at most. Taken inside the queue's lock.
 #[derive(Debug, Default)]
@@ -552,8 +610,6 @@ struct Waits {
     /// Given back, and not yet seen by who waits.
     ended: u128,
 }
-
-type Queue = IrqSafeSpinLock<Option<Virtqueue>>;
 
 /// Take what the device has given back off the queue.
 fn collect(q: &mut Virtqueue, waits: &mut Waits) {
@@ -573,7 +629,7 @@ fn collect(q: &mut Virtqueue, waits: &mut Waits) {
 /// Put a chain on the queue, once there is room; its head. The device is still
 /// to be told.
 fn send(
-    queue: &Queue,
+    queue: &QueueSlot,
     waits: &IrqSafeSpinLock<Waits>,
     chain: &[VirtqDesc],
     deadline: narf_time::Deadline,
@@ -600,7 +656,7 @@ fn send(
 }
 
 /// Whether the device has given chain `head` back, which is then free.
-fn has_ended(queue: &Queue, waits: &IrqSafeSpinLock<Waits>, head: u16) -> bool {
+fn has_ended(queue: &QueueSlot, waits: &IrqSafeSpinLock<Waits>, head: u16) -> bool {
     let mut g = queue.lock();
     let Some(q) = g.as_mut() else { return false };
     let mut waits = waits.lock();
@@ -614,7 +670,7 @@ fn has_ended(queue: &Queue, waits: &IrqSafeSpinLock<Waits>, head: u16) -> bool {
 }
 
 /// Wait for chain `head` no longer. Returns whether it has ended after all.
-fn give_up(queue: &Queue, waits: &IrqSafeSpinLock<Waits>, head: u16) -> bool {
+fn give_up(queue: &QueueSlot, waits: &IrqSafeSpinLock<Waits>, head: u16) -> bool {
     let mut g = queue.lock();
     let Some(q) = g.as_mut() else { return false };
     let mut waits = waits.lock();
@@ -632,7 +688,7 @@ fn give_up(queue: &Queue, waits: &IrqSafeSpinLock<Waits>, head: u16) -> bool {
 /// Wait until the device has given chain `head` back, until `deadline` at most.
 /// Other tasks run meanwhile: a command may take as long as its sender said.
 fn ended_by(
-    queue: &Queue,
+    queue: &QueueSlot,
     waits: &IrqSafeSpinLock<Waits>,
     head: u16,
     deadline: narf_time::Deadline,
@@ -865,6 +921,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let _ = unsafe { dev.enable_msix(&cap, &device) };
     let host: &'static VirtioScsiPci = alloc::boxed::Box::leak(alloc::boxed::Box::new(dev));
     *CONTROLLER.lock() = Some(host);
+    crate::sleep::register("virtio_scsi", cap, device, host);
     scan(host, &device);
     Ok(())
 }

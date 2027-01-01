@@ -446,3 +446,302 @@ fn smoke_genet_tx_csum_info() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/genet", smoke_genet_tx_csum_info);
+
+fn no_wait(_: u64) {}
+
+/// A `Genet` over plain memory in place of its registers.
+fn memory_genet() -> Option<(Genet, DmaBuffer)> {
+    let mem = narf_io::alloc_coherent(0x1_0000, DomainId::DRIVER_0).ok()?;
+    let region = MmioRegion {
+        phys: mem.phys_addr(),
+        virt: mem.as_mut_ptr() as u64,
+        len: mem.len() as u64,
+        kind: narf_bus::BarKind::Mmio32 {
+            prefetchable: false,
+        },
+    };
+    let io = MmioIo { region };
+    let ring = || narf_io::alloc_coherent(TOTAL_DESCS * BUF_LENGTH, DomainId::DRIVER_0).ok();
+    let dev = Genet {
+        io,
+        mdio: Mdio::new(io, 1),
+        internal_phy: false,
+        clk: None,
+        dark: AtomicBool::new(false),
+        mac: [0xdc, 0xa6, 0x32, 0x01, 0x02, 0x03],
+        rx_bufs: ring()?,
+        tx_bufs: ring()?,
+        state: IrqSafeSpinLock::new(RingState {
+            tx_prod: 0,
+            rx_cons: 0,
+        }),
+        asleep: AtomicBool::new(false),
+        phy_busy: AtomicBool::new(false),
+        observed: IrqSafeSpinLock::new(PhyLink::up(Some(1000), None)),
+        ifname: IfName::new(),
+    };
+    Some((dev, mem))
+}
+
+/// What a power-on leaves: no register but the revision, and DMA is off.
+fn power_on(io: &MmioIo) {
+    for offset in (0..io.region.len).step_by(4) {
+        io.write32(offset, 0);
+    }
+    io.write32(SYS_REV_CTRL, 6 << 24);
+    for base in [TDMA_REG_BASE, RDMA_REG_BASE] {
+        io.write32(base + engine::DMA_STATUS, engine::DMA_DISABLED);
+    }
+}
+
+/// `bcmgenet_suspend` and `bcmgenet_resume`, with registers that are gone after
+/// the sleep.
+fn smoke_genet_sleep_and_resume() -> TestResult {
+    let Some((dev, _mem)) = memory_genet() else {
+        return TestResult::Skip("no memory for the rings");
+    };
+    let io = dev.io;
+    power_on(&io);
+    let meta = narf_net::TxMeta::default();
+    let rings = engine::start_rings(&io, |i| dev.buf_addr(&dev.rx_bufs, i));
+    *dev.state.lock() = rings;
+    engine::enable_mac(&io);
+    if dev.tx(&[1; 60], meta).is_err() || io.read32(TDMA_PROD_INDEX) != 1 {
+        return TestResult::Fail("the model does not transmit");
+    }
+
+    // The link observer has the PHY: the sleep waits and then gives up.
+    let busy = dev.claim_phy();
+    if dev.sleep() != Err(DevicePmError::Busy) || dev.tx(&[1; 60], meta).is_err() {
+        return TestResult::Fail("a refused sleep did not leave a running port");
+    }
+    drop(busy);
+
+    if dev.sleep().is_err() {
+        return TestResult::Fail("genet did not go to sleep");
+    }
+    let rx_ring_on = (1 << (DEFAULT_Q as u32 + DMA_RING_BUF_EN_SHIFT)) | DMA_EN;
+    if io.read32(UMAC_CMD) & (CMD_TX_EN | CMD_RX_EN) != 0
+        || io.read32(TDMA_REG_BASE + DMA_CTRL) & rx_ring_on != 0
+        || io.read32(RDMA_REG_BASE + DMA_CTRL) & rx_ring_on != 0
+    {
+        return TestResult::Fail("the MAC or its DMA runs in the sleep");
+    }
+    if io.read32(GENET_INTRL2_0_OFF + INTRL2_CPU_MASK_SET) != !0
+        || io.read32(GENET_INTRL2_0_OFF + INTRL2_CPU_MASK_CLEAR) != 0
+    {
+        return TestResult::Fail("an interrupt source is open in the sleep");
+    }
+    // `BMCR_PDOWN`.
+    if io.read32(MDIO_CMD) != mdio_write_cmd(1, 0, 0x0800) | MDIO_START_BUSY {
+        return TestResult::Fail("the PHY was not told to power down");
+    }
+    // Nobody touches the registers meanwhile, whatever they say.
+    power_on(&io);
+    io.write32(RDMA_PROD_INDEX, 1);
+    dev.napi_complete();
+    dev.observe_link();
+    if dev.tx(&[2; 60], meta) != Err(GenetError::LinkDown)
+        || dev.rx_desc(&mut [0; 64]).is_some()
+        || dev.rx_pending()
+        || io.read32(GENET_INTRL2_0_OFF + INTRL2_CPU_MASK_CLEAR) != 0
+        || io.read32(MDIO_CMD) != 0
+        || io.read32(TDMA_PROD_INDEX) != 0
+    {
+        return TestResult::Fail("the datapath ran in the sleep");
+    }
+
+    // A MAC that does not answer stays off.
+    io.write32(SYS_REV_CTRL, !0);
+    if dev.wake() != Err(DevicePmError::DriverError) || dev.tx(&[2; 60], meta).is_ok() {
+        return TestResult::Fail("a MAC that is gone came back");
+    }
+    power_on(&io);
+    // A second resume finds nothing to do.
+    if [dev.wake(), dev.wake()] != [Ok(()); 2] {
+        return TestResult::Fail("genet did not resume");
+    }
+    let last = GENET_RX_OFF + (TOTAL_DESCS as u64 - 1) * DMA_DESC_SIZE;
+    if (io.read32(UMAC_MAC0), io.read32(UMAC_MAC1)) != (0xdca6_3201, 0x0203)
+        || io.read32(UMAC_CMD) & (CMD_TX_EN | CMD_RX_EN) != CMD_TX_EN | CMD_RX_EN
+        || io.read32(RDMA_REG_BASE + DMA_CTRL) & rx_ring_on != rx_ring_on
+        || io.read32(TDMA_REG_BASE + DMA_CTRL) & rx_ring_on != rx_ring_on
+        || io.read32(last + DMA_DESC_LENGTH_STATUS) != rx_desc_status()
+        || io.read32(last + DMA_DESC_ADDRESS_LO)
+            != dev.buf_addr(&dev.rx_bufs, TOTAL_DESCS - 1) as u32
+    {
+        return TestResult::Fail("resume did not program the port again");
+    }
+    if dev.rx_pending() || dev.tx(&[3; 60], meta).is_err() || io.read32(TDMA_PROD_INDEX) != 1 {
+        return TestResult::Fail("the rings do not start empty after a sleep");
+    }
+    if *dev.observed.lock() != PhyLink::DOWN {
+        return TestResult::Fail("the link of before the sleep was kept");
+    }
+    // An engine that never stops holds the sleep up for a limited time.
+    io.write32(TDMA_REG_BASE + engine::DMA_STATUS, 0);
+    if engine::stop(&io, no_wait) || io.read32(UMAC_CMD) & (CMD_TX_EN | CMD_RX_EN) != 0 {
+        return TestResult::Fail("a DMA engine that runs was taken for a stopped one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/genet", smoke_genet_sleep_and_resume);
+
+/// The main clock of a model.
+#[derive(Debug, Default)]
+struct MainClock(AtomicBool);
+
+impl narf_clk::ClockProvider for MainClock {
+    fn rate(&self, _: &[u32]) -> Result<u64, ClockError> {
+        Err(ClockError::RateUnknown)
+    }
+    fn enable(&self, _: &[u32]) -> Result<(), ClockError> {
+        self.0.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn disable(&self, _: &[u32]) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// `bcmgenet_suspend_noirq` and `bcmgenet_resume_noirq` for an internal PHY:
+/// `GENET_POWER_PASSIVE` and the main clock.
+fn smoke_genet_internal_phy_sleeps_without_power() -> TestResult {
+    use narf_power::device_pm::DevicePmOps;
+    let Some((mut dev, _mem)) = memory_genet() else {
+        return TestResult::Skip("no memory for the rings");
+    };
+    let main = Arc::new(MainClock::default());
+    let clk = Clock::from_provider(main.clone(), Vec::new());
+    if clk.prepare_enable().is_err() {
+        return TestResult::Fail("the clock of the model does not run");
+    }
+    dev.internal_phy = true;
+    dev.clk = Some(clk);
+    let io = dev.io;
+    let runs = || main.0.load(Ordering::Acquire);
+    // EXT_EXT_PWR_MGMT: PHY_EN, RD, SD, RX and TX, IDDQ_GLBL_PWR, DLL and BIAS.
+    const POWER: u64 = 0x80;
+    const DOWN: u32 = 0x001f_0083;
+    power_on(&io);
+    // Bits that are not of the power stay: EXT_ENERGY_DET_MASK goes.
+    io.write32(POWER, 1 << 9);
+    if dev.suspend_noirq().is_err() || !runs() || io.read32(POWER) != 1 << 9 {
+        return TestResult::Fail("a port that runs lost its power");
+    }
+
+    if DevicePmOps::suspend(&dev).is_err() || !runs() || io.read32(POWER) != 1 << 9 {
+        return TestResult::Fail("the power went before the interrupts");
+    }
+    if dev.suspend_noirq().is_err() || runs() || io.read32(POWER) != DOWN | 1 << 9 {
+        return TestResult::Fail("the PHY or the clock runs in the sleep");
+    }
+    io.write32(POWER, DOWN | 1 << 12 | 1 << 9);
+    if dev.wake() != Err(DevicePmError::DriverError) {
+        return TestResult::Fail("the MAC was used without its clock");
+    }
+    if dev.resume_noirq().is_err() || !runs() || io.read32(POWER) != 1 << 9 {
+        return TestResult::Fail("the PHY or the clock did not come back");
+    }
+    if DevicePmOps::resume(&dev).is_err()
+        || io.read32(SYS_PORT_CTRL) != PORT_MODE_INT_EPHY
+        || io.read32(UMAC_CMD) & (CMD_TX_EN | CMD_RX_EN) != CMD_TX_EN | CMD_RX_EN
+    {
+        return TestResult::Fail("the port did not resume");
+    }
+
+    // The order of `bcmgenet_power_up`: the reset ends 1 ms after the power came.
+    let writes = IrqSafeSpinLock::new(Vec::new());
+    let log = PowerLog(&writes);
+    engine::internal_phy_power(&log, no_wait, true);
+    engine::internal_phy_power(&log, no_wait, false);
+    if *writes.lock() != [(POWER, 1 << 8), (POWER, 0), (POWER, DOWN)] {
+        return TestResult::Fail("the power of the PHY changes in another order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/genet",
+    smoke_genet_internal_phy_sleeps_without_power
+);
+
+/// Registers that read 0 and write down what they get.
+struct PowerLog<'a>(&'a IrqSafeSpinLock<Vec<(u64, u32)>>);
+
+impl GenetIo for PowerLog<'_> {
+    fn read32(&self, _: u64) -> u32 {
+        0
+    }
+    fn write32(&self, offset: u64, value: u32) {
+        self.0.lock().push((offset, value));
+    }
+}
+
+/// `devm_clk_get_optional(dev, "enet")`.
+fn smoke_genet_main_clock_of_the_node() -> TestResult {
+    const CLOCK: u32 = 0x6e67;
+    let (one, reg, clock) = (be(&[1]), be(&[0, 0x1000]), be(&[CLOCK]));
+    let zero = be(&[0]);
+    let node = |name, names| TreeNode {
+        name,
+        props: names,
+        children: &[],
+    };
+    let named: &[(&str, &[u8])] = &[
+        ("reg", &reg[..]),
+        ("clocks", &clock[..]),
+        ("clock-names", b"enet\0"),
+    ];
+    let other: &[(&str, &[u8])] = &[
+        ("reg", &reg[..]),
+        ("clocks", &clock[..]),
+        ("clock-names", b"enet-wol\0"),
+    ];
+    let fixed = be(&[125_000_000]);
+    let provider: &[(&str, &[u8])] = &[
+        ("compatible", b"fixed-clock\0"),
+        ("#clock-cells", &zero[..]),
+        ("clock-frequency", &fixed[..]),
+        ("phandle", &clock[..]),
+    ];
+    let tree = build_rooted(
+        &[("#address-cells", &one[..]), ("#size-cells", &one[..])],
+        &[
+            node("clock", provider),
+            node("ethernet@0", named),
+            node("ethernet@1", other),
+            node("ethernet@2", &[]),
+        ],
+    );
+    let main = enet_clock(&tree, "/ethernet@0");
+    let none = ["/ethernet@1", "/ethernet@2"].map(|path| enet_clock(&tree, path));
+    narf_clk::unregister_provider(CLOCK);
+    if !matches!(main, Ok(Some(clk)) if clk.phandle() == Some(CLOCK)) {
+        return TestResult::Fail("the main clock was not found");
+    }
+    if !matches!(none, [Ok(None), Ok(None)]) {
+        return TestResult::Fail("another clock was taken for the main one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/genet", smoke_genet_main_clock_of_the_node);
+
+/// `genphy_resume` and `genphy_config_aneg`: out of the power-down first, then
+/// `BMCR_ANENABLE | BMCR_ANRESTART`.
+fn smoke_genet_phy_power() -> TestResult {
+    let written = IrqSafeSpinLock::new(Vec::new());
+    let write = |bmcr: u16| -> Result<(), ()> {
+        written.lock().push(bmcr);
+        Ok(())
+    };
+    let done = engine::phy_power(false, no_wait, write).is_ok()
+        && engine::phy_power(true, no_wait, write).is_ok();
+    if !done || *written.lock() != [0x0800, 0, 0x1200] {
+        return TestResult::Fail("the PHY gets the wrong BMCR values");
+    }
+    if engine::phy_power(true, no_wait, |_| Err(())).is_ok() {
+        return TestResult::Fail("a PHY that does not answer was not reported");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/genet", smoke_genet_phy_power);

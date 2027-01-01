@@ -391,6 +391,76 @@ fn call_handler_in<T>(
     .map_err(|_| FieldAccessError::Timeout)?
 }
 
+/// Runs before AML reads or writes `port`, the first port of the access, in a
+/// range of [`claim_system_io`]. It may sleep. The access follows in any case.
+pub type SystemIoHook = fn(port: u16);
+
+/// The ports that a driver shares with the AML of its device.
+struct SystemIoClaim {
+    device: TcbString,
+    first: u16,
+    last: u16,
+    hook: SystemIoHook,
+    domain: DomainId,
+}
+
+static SYSTEM_IO_CLAIMS: IrqSafeSpinLock<TcbVec<SystemIoClaim>> =
+    IrqSafeSpinLock::new(TcbVec::new());
+
+/// Tell a driver when AML uses the ports `first..=last` through a SystemIO
+/// region below the ACPI device `device`: what Linux drivers get from an
+/// `acpi_install_address_space_handler` for `ACPI_ADR_SPACE_SYSTEM_IO` on their
+/// device. `hook` runs nested in `domain`, and AML then does the access itself.
+/// A second claim of the same device replaces the first.
+pub fn claim_system_io(device: &str, first: u16, last: u16, hook: SystemIoHook, domain: DomainId) {
+    let claim = SystemIoClaim {
+        device: TcbString::copy_from_str(device),
+        first,
+        last,
+        hook,
+        domain,
+    };
+    let mut claims = SYSTEM_IO_CLAIMS.lock();
+    if let Some(at) = claims.iter().position(|c| c.device.as_str() == device) {
+        claims[at] = claim;
+    } else {
+        claims.push(claim);
+    }
+}
+
+/// Whether a SystemIO region of the namespace has one of the ports
+/// `first..=last` (`acpi_check_address_range`).
+pub fn system_io_region_overlaps(first: u16, last: u16) -> bool {
+    REGIONS.lock().iter().any(|region| {
+        region.space == RegionSpace::SystemIO
+            && region.length != 0
+            && region.offset <= u64::from(last)
+            && region.offset.saturating_add(region.length - 1) >= u64::from(first)
+    })
+}
+
+/// Tell the driver that shares `port` with the AML of `region`, if there is one.
+fn before_system_io(region: &OpRegionInfo, port: u16) -> Result<(), FieldAccessError> {
+    let claim = SYSTEM_IO_CLAIMS
+        .lock()
+        .iter()
+        .find(|c| {
+            (c.first..=c.last).contains(&port)
+                && region
+                    .path
+                    .strip_prefix(c.device.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+        .map(|c| (c.hook, c.domain));
+    let Some((hook, domain)) = claim else {
+        return Ok(());
+    };
+    call_handler_in(domain, || {
+        hook(port);
+        Ok(())
+    })
+}
+
 /// Hold the interpreter over one field access: ACPICA's "op_region access
 /// code assumes that the interpreter is locked" (nseval.c), which keeps the
 /// steps of an index/data pair, a bank select or a read-modify-write together.
@@ -1664,6 +1734,7 @@ fn read_unit(
             if port > 0xFFFF {
                 return Err(FieldAccessError::Unsupported);
             }
+            before_system_io(region, port as u16)?;
             // SAFETY: AML asserted port is valid.
             Ok(unsafe { io_in(port as u16, width) })
         }
@@ -1754,6 +1825,7 @@ fn write_unit(
             if port > 0xFFFF {
                 return Err(FieldAccessError::Unsupported);
             }
+            before_system_io(region, port as u16)?;
             // SAFETY: AML asserted port is valid.
             unsafe {
                 io_out(port as u16, width, val);
@@ -2254,3 +2326,7 @@ mod pcc_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "oregion_serial_tests.rs"]
 mod serial_tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "oregion_system_io_tests.rs"]
+mod system_io_tests;

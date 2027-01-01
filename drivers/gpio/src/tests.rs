@@ -21,7 +21,9 @@ use narf_bus::MmioRegion;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::PhysAddr;
 
-use crate::amd_fch::{__dispatch_for_test, __reset_dispatch_for_test, recognised_hid, AmdFchGpio};
+use crate::amd_fch::{
+    __dispatch_for_test, __reset_dispatch_for_test, named_window, recognised_hids, AmdFchGpio,
+};
 use crate::intel_pch::{
     __new_for_test as intel_new_for_test, __probe_community_for_test as intel_probe_community,
     recognised_hids as intel_recognised_hids, IntelPchGpio, IntelPchGpioConfig,
@@ -62,8 +64,8 @@ fn make_synthetic_mmio() -> (PhysAddr, u64) {
 }
 
 fn smoke_gpio_recognises_amdi0030() -> TestResult {
-    if recognised_hid() != "AMDI0030" {
-        return TestResult::Fail("AMDI0030 should be the recognised HID");
+    if !recognised_hids().contains(&"AMDI0030") {
+        return TestResult::Fail("AMDI0030 should be a recognised HID");
     }
     TestResult::Pass
 }
@@ -302,6 +304,329 @@ fn smoke_gpio_unregister_irq_clears_bits() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers-gpio", smoke_gpio_unregister_irq_clears_bits);
+
+/// `amd_gpio_suspend`, `amd_gpio_hibernate` and `amd_gpio_resume`: in the sleep
+/// only a pin that may wake the system interrupts, without its debounce filter,
+/// and afterwards every pin in use is as it was. One that nobody uses is left
+/// alone.
+fn smoke_amd_gpio_sleep_masks_what_may_not_wake() -> TestResult {
+    use narf_power::device_pm::DevicePmOps;
+    const VECTOR: u8 = 48;
+    const DELIVERY: u32 = 1 << 12;
+    const WAKE: u32 = (1 << 13) | (1 << 14);
+    const PENDING: u32 = 3 << 28;
+    const OUTPUT: u32 = 1 << 23;
+    const HIGH: u32 = 1 << 22;
+    const DEBOUNCE: u32 = 0xe5;
+    __reset_dispatch_for_test();
+    let (p, l) = make_synthetic_mmio();
+    let drv = AmdFchGpio::new(
+        "sleep".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        Some(VECTOR),
+    );
+    let base = p.kernel_mut_ptr::<u32>();
+    // SAFETY: in-bounds dwords of the leaked 256-dword buffer.
+    let read = |pin: usize| unsafe { core::ptr::read_volatile(base.add(pin)) };
+    // SAFETY: as above.
+    let write = |pin: usize, value: u32| unsafe { core::ptr::write_volatile(base.add(pin), value) };
+    fn dummy(_pin: u16) {}
+    let level = GpioIrqConfig {
+        level_triggered: true,
+        polarity: 1,
+    };
+    let (touchpad, lid, led, unused) = (8, 9, 10, 11);
+    for pin in [touchpad, lid] {
+        write(pin, DEBOUNCE);
+        if drv
+            .register_irq(pin as u16, GpioPull::None, level, dummy)
+            .is_err()
+        {
+            return TestResult::Fail("register_irq returned error");
+        }
+    }
+    // The write that clears a pending status sets it in this memory.
+    write(touchpad, read(touchpad) & !PENDING);
+    write(led, OUTPUT);
+    write(unused, DELIVERY | DEBOUNCE);
+    let _ = drv.set_pin(led as u16, true);
+    if drv.set_irq_wake(lid as u16, true).is_err()
+        || !narf_interrupts::wake::wake_armed(VECTOR)
+        || read(lid) & WAKE != WAKE
+        || read(touchpad) & WAKE != 0
+    {
+        return TestResult::Fail("the wake setting of a pin");
+    }
+    let awake = [touchpad, lid, led, unused].map(read);
+    let _ = drv.suspend_late();
+    let asleep = [touchpad, lid, led, unused].map(read);
+    // While asleep: an ACPI method turns the LED off, the lid's event has been
+    // served, and so has one of the touchpad from before the sleep.
+    let _ = drv.set_pin(led as u16, false);
+    let _ = drv.rearm_irq(lid as u16);
+    let _ = drv.rearm_irq(touchpad as u16);
+    let still_masked = read(touchpad) & DELIVERY == 0;
+    let _ = drv.resume_early();
+    let back = [touchpad, lid, led, unused].map(read);
+    // No pin is set to wake the system from S4.
+    let _ = drv.freeze_late();
+    let frozen = read(lid) & DELIVERY == 0;
+    let _ = drv.thaw_early();
+    let thawed = read(lid) == awake[1];
+    let _ = drv.set_irq_wake(lid as u16, false);
+    if read(lid) & WAKE != 0 || narf_interrupts::wake::wake_armed(VECTOR) {
+        return TestResult::Fail("the wake setting was not taken back");
+    }
+    if asleep[0] != awake[0] & !(DELIVERY | 0xff) || !still_masked {
+        return TestResult::Fail("a pin that may not wake the system still interrupts");
+    }
+    if asleep[1] != awake[1] & !0xff {
+        return TestResult::Fail("the pin that wakes the system: only its debounce goes");
+    }
+    if asleep[2] != awake[2] || asleep[3] != awake[3] {
+        return TestResult::Fail("an output or an unused pin changed for the sleep");
+    }
+    if back != [awake[0], awake[1], awake[2] & !HIGH, awake[3]] {
+        return TestResult::Fail("the pins are not as they were before the sleep");
+    }
+    if !frozen || !thawed {
+        return TestResult::Fail("hibernation masks what may not wake from S4");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-gpio", smoke_amd_gpio_sleep_masks_what_may_not_wake);
+
+/// A pin whose interrupt the dispatch has masked when the system goes to sleep is
+/// unmasked by its consumer in the sleep, and stays so afterwards.
+fn smoke_amd_gpio_rearm_in_the_sleep_is_kept() -> TestResult {
+    use narf_power::device_pm::DevicePmOps;
+    const DELIVERY: u32 = 1 << 12;
+    __reset_dispatch_for_test();
+    let (p, l) = make_synthetic_mmio();
+    let drv = AmdFchGpio::new(
+        "rearm".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        Some(48),
+    );
+    let pin = p.kernel_mut_ptr::<u32>().wrapping_add(9);
+    fn dummy(_pin: u16) {}
+    let level = GpioIrqConfig {
+        level_triggered: true,
+        polarity: 1,
+    };
+    if drv.register_irq(9, GpioPull::None, level, dummy).is_err()
+        || drv.set_irq_wake(9, true).is_err()
+    {
+        return TestResult::Fail("setting the pin up failed");
+    }
+    // SAFETY: an in-bounds dword of the leaked 256-dword buffer.
+    let read = || unsafe { core::ptr::read_volatile(pin) };
+    // The dispatch of a level interrupt masks it.
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(pin, read() & !DELIVERY) };
+    let _ = drv.suspend_late();
+    let _ = drv.rearm_irq(9);
+    let armed_asleep = read() & DELIVERY != 0;
+    let _ = drv.resume_early();
+    let armed_awake = read() & DELIVERY != 0;
+    let _ = drv.set_irq_wake(9, false);
+    if !armed_asleep {
+        return TestResult::Fail("the pin that wakes the system stayed masked");
+    }
+    if !armed_awake {
+        return TestResult::Fail("the resume masked the interrupt again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-gpio", smoke_amd_gpio_rearm_in_the_sleep_is_kept);
+
+/// The wake IRQ of a device is armed after the late suspend has masked its pin.
+/// It comes on when the core says so, wakes the system also if the dispatch had
+/// masked it before the sleep, and is off again until the resume.
+fn smoke_amd_gpio_wake_pin_is_armed_in_the_sleep() -> TestResult {
+    use narf_bus::wakeup::WakeLine;
+    use narf_power::device_pm::DevicePmOps;
+    const DELIVERY: u32 = 1 << 12;
+    const WAKE: u32 = (1 << 13) | (1 << 14);
+    __reset_dispatch_for_test();
+    let (p, l) = make_synthetic_mmio();
+    let drv = Arc::new(AmdFchGpio::new(
+        "wake-pin".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        Some(48),
+    ));
+    let pin = p.kernel_mut_ptr::<u32>().wrapping_add(9);
+    fn dummy(_pin: u16) {}
+    let level = GpioIrqConfig {
+        level_triggered: true,
+        polarity: 1,
+    };
+    if drv.register_irq(9, GpioPull::None, level, dummy).is_err() {
+        return TestResult::Fail("register_irq returned error");
+    }
+    // SAFETY: an in-bounds dword of the leaked 256-dword buffer.
+    let read = || unsafe { core::ptr::read_volatile(pin) } & (DELIVERY | WAKE);
+    // A touch before the late suspend: the dispatch masks the pin.
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(pin, core::ptr::read_volatile(pin) & !DELIVERY) };
+    let line = crate::WakePin::new(drv.clone(), 9);
+    let _ = drv.suspend_late();
+    let masked = read() == 0;
+    let armed = line.set_wake(true) && read() == WAKE;
+    line.enable();
+    let on = read() == DELIVERY | WAKE;
+    line.set_wake(false);
+    let off = read() == 0;
+    let _ = drv.resume_early();
+    if !masked || !armed || !on {
+        return TestResult::Fail("the pin does not wake the system");
+    }
+    if !off || read() != DELIVERY {
+        return TestResult::Fail("the pin is not an ordinary one after the sleep");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers-gpio",
+    smoke_amd_gpio_wake_pin_is_armed_in_the_sleep
+);
+
+/// `amd_gpio_check_wake`: on a machine where the controller shares the line of
+/// the SCI, a pin with its wake status set woke the system. An interrupt alone
+/// did not, and the look changes nothing.
+fn smoke_amd_gpio_tells_which_wakeup_is_its_own() -> TestResult {
+    const INTERRUPT: u32 = 1 << 28;
+    const WAKE: u32 = 1 << 29;
+    const SUMMARY_LOW: usize = 0x2f8 / 4;
+    const PIN: usize = 9;
+    let (p, l) = make_synthetic_mmio();
+    let drv = AmdFchGpio::new(
+        "wake".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        None,
+    );
+    let base = p.kernel_mut_ptr::<u32>();
+    // SAFETY: in-bounds dwords of the leaked 256-dword buffer.
+    let write = |at: usize, value: u32| unsafe { core::ptr::write_volatile(base.add(at), value) };
+    if drv.caused_wake() {
+        return TestResult::Fail("a quiet controller woke the system");
+    }
+    write(SUMMARY_LOW, 1 << (PIN / 4));
+    write(PIN, INTERRUPT);
+    if drv.caused_wake() {
+        return TestResult::Fail("an interrupt that may not wake woke the system");
+    }
+    write(PIN, INTERRUPT | WAKE);
+    // SAFETY: an in-bounds dword of the same buffer.
+    let pin = || unsafe { core::ptr::read_volatile(base.add(PIN)) };
+    if !drv.caused_wake() || pin() != INTERRUPT | WAKE {
+        return TestResult::Fail("the pin that woke the system was not seen, or was changed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-gpio", smoke_amd_gpio_tells_which_wakeup_is_its_own);
+
+/// `amd_get_named_res`: the firmware names its windows in a `_DSD` property.
+fn smoke_amd_gpio_finds_the_window_by_its_name() -> TestResult {
+    use narf_aml::Value;
+    let text = |s: &str| Value::String(narf_aml::SharedString::from(s));
+    let property = |value: Value| {
+        let pair = narf_aml::shared_vec_of([text("pinctrl-resource-names"), value]);
+        let properties = narf_aml::shared_vec_of([Value::Package(pair)]);
+        Value::Package(narf_aml::shared_vec_of([
+            Value::Buffer(narf_aml::shared_bytes(
+                &narf_aml::serial_bus::DEVICE_PROPERTIES_UUID,
+            )),
+            Value::Package(properties),
+        ]))
+    };
+    let names = narf_aml::shared_vec_of([text("gpio"), text("iomux"), text("rgpio")]);
+    let list = property(Value::Package(names));
+    if named_window(&list, "rgpio") != Some(2) || named_window(&list, "gpi").is_some() {
+        return TestResult::Fail("the wrong window of a list");
+    }
+    // A single string is a list of one.
+    if named_window(&property(text("rgpio")), "rgpio") != Some(0) {
+        return TestResult::Fail("a property with one name");
+    }
+    if named_window(&Value::Integer(0), "rgpio").is_some() {
+        return TestResult::Fail("a window without a property");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-gpio", smoke_amd_gpio_finds_the_window_by_its_name);
+
+/// The RGPIO bank: its pins follow those of the main one, have registers in a
+/// window of their own, sleep, and wake the system as the others do.
+fn smoke_amd_gpio_rgpio_bank() -> TestResult {
+    use narf_power::device_pm::DevicePmOps;
+    const DELIVERY: u32 = 1 << 12;
+    const INTERRUPT: u32 = 1 << 28;
+    const WAKE: u32 = 1 << 29;
+    const STATUS: usize = 0xf4 / 4;
+    const N: usize = 5;
+    const PIN: u16 = 256 + N as u16;
+    __reset_dispatch_for_test();
+    FIRE_COUNT.store(0, Ordering::SeqCst);
+    let ((main, len), (rgpio, _)) = (make_synthetic_mmio(), make_synthetic_mmio());
+    let window = |at: PhysAddr, len| MmioRegion::over_memory(at.raw(), len);
+    let mut drv = AmdFchGpio::new("rgpio".to_string(), window(main, len), None);
+    if drv.read_pin(PIN) != Err(GpioError::InvalidPin) {
+        return TestResult::Fail("a pin of a bank that is not there");
+    }
+    let mut short = AmdFchGpio::new("short".to_string(), window(main, len / 2), None);
+    if drv.add_rgpio(window(rgpio, 0xf4)) || short.add_rgpio(window(rgpio, 0x100)) {
+        return TestResult::Fail("a window that does not fit was taken");
+    }
+    if !drv.add_rgpio(window(rgpio, 0x100)) || drv.pin_count() != 272 {
+        return TestResult::Fail("the bank was not added");
+    }
+    let base = rgpio.kernel_mut_ptr::<u32>();
+    // SAFETY: in-bounds dwords of the leaked 256-dword buffer.
+    let read = |at: usize| unsafe { core::ptr::read_volatile(base.add(at)) };
+    // SAFETY: as above.
+    let write = |at: usize, value: u32| unsafe { core::ptr::write_volatile(base.add(at), value) };
+    let edge = GpioIrqConfig {
+        level_triggered: false,
+        polarity: 0,
+    };
+    // Leaked: the dispatch table keeps its address.
+    let drv: &'static AmdFchGpio = Box::leak(Box::new(drv));
+    if drv
+        .register_irq(PIN, GpioPull::None, edge, fire_handler)
+        .is_err()
+        || read(N) & DELIVERY == 0
+    {
+        return TestResult::Fail("the pin's own register was not set");
+    }
+    // The write that clears a status sets it in this memory.
+    write(N, read(N) & !(INTERRUPT | WAKE));
+
+    let _ = drv.suspend_late();
+    let masked = read(N) & DELIVERY == 0;
+    let _ = drv.resume_early();
+    if !masked || read(N) & DELIVERY == 0 {
+        return TestResult::Fail("the pin interrupts in the sleep, or not after it");
+    }
+
+    write(N, read(N) | INTERRUPT | WAKE);
+    if drv.caused_wake() {
+        return TestResult::Fail("a pin without its status bit woke the system");
+    }
+    write(STATUS, 1 << N);
+    if !drv.caused_wake() {
+        return TestResult::Fail("the pin that woke the system was not seen");
+    }
+    let status = __dispatch_for_test();
+    let fired =
+        FIRE_COUNT.load(Ordering::SeqCst) == 1 && FIRE_PIN.load(Ordering::SeqCst) == u32::from(PIN);
+    __reset_dispatch_for_test();
+    if status != IrqStatus::Handled || !fired {
+        return TestResult::Fail("the interrupt of the pin did not reach its handler");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-gpio", smoke_amd_gpio_rgpio_bank);
 
 static FIRE_COUNT: AtomicU32 = AtomicU32::new(0);
 static FIRE_PIN: AtomicU32 = AtomicU32::new(u32::MAX);

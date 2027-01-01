@@ -67,6 +67,8 @@ mod runtime;
 #[cfg(feature = "builtin")]
 pub mod security;
 #[cfg(feature = "builtin")]
+mod sleep;
+#[cfg(feature = "builtin")]
 pub mod switch;
 #[cfg(feature = "builtin")]
 pub mod sysfs;
@@ -89,6 +91,11 @@ pub mod codec;
 
 #[cfg(feature = "module")]
 mod module_probe;
+
+#[cfg(all(test, feature = "module"))]
+extern crate std;
+#[cfg(all(test, feature = "module"))]
+mod module_tests;
 
 narf_driver! {
     name: "usb4-nhi",

@@ -34,6 +34,14 @@ struct Fake {
     table: Option<u64>,
     table_words: [u32; (METRICS_SIZE / 4) as usize],
     fch_clears: u32,
+    /// Seconds to the RTC's alarm, taken by `rtc_alarm_off`.
+    alarm_in: Option<i64>,
+    /// The words that went into the smart trace buffer.
+    marks: Vec<u32>,
+    /// The buffer in DRAM: its address and length.
+    stb: Option<(u64, u64)>,
+    /// The mailbox of the buffer, and its replies by argument.
+    s2d: Option<(amd_smu::MailboxRegs, Vec<(u32, u32)>)>,
 }
 impl Fake {
     fn new(info: CpuInfo, answer: u32) -> Self {
@@ -54,6 +62,10 @@ impl Fake {
             table: None,
             table_words: [0; (METRICS_SIZE / 4) as usize],
             fch_clears: 0,
+            alarm_in: None,
+            marks: Vec::new(),
+            stb: None,
+            s2d: None,
         }
     }
     /// (argument, message) pairs, in order.
@@ -88,6 +100,15 @@ impl SmuMailbox for Fake {
                 self.regs[self.info.argument as usize / 4] = reply;
             }
         }
+        let Some((port, replies)) = &self.s2d else {
+            return;
+        };
+        if offset == port.message {
+            let arg = self.regs[port.argument as usize / 4];
+            let reply = replies.iter().find(|(a, _)| *a == arg);
+            self.regs[port.response as usize / 4] = reply.map_or(0xfe, |_| RESULT_OK);
+            self.regs[port.argument as usize / 4] = reply.map_or(0, |(_, reply)| *reply);
+        }
     }
     fn now_ns(&mut self) -> u64 {
         self.now += 1_000_000;
@@ -116,6 +137,32 @@ impl Mailbox for Fake {
     }
     fn clear_fch_scratch_bit0(&mut self) {
         self.fch_clears += 1;
+    }
+    fn rtc_alarm_in(&mut self) -> Result<Option<i64>, i32> {
+        Ok(self.alarm_in)
+    }
+    fn rtc_alarm_off(&mut self) -> Result<(), i32> {
+        self.alarm_in = None;
+        Ok(())
+    }
+    fn smn_write(&mut self, address: u32, value: u32) -> bool {
+        self.marks.push(value);
+        address == stb::STB_PMI_0
+    }
+    /// The FIFO counts its words.
+    fn smn_read(&mut self, _address: u32) -> Option<u32> {
+        self.fch_clears += 1;
+        Some(self.fch_clears)
+    }
+    fn map_stb(&mut self, phys: u64, len: u64) -> bool {
+        self.stb = Some((phys, len));
+        true
+    }
+    /// Each byte is the number of its 64 KiB.
+    fn copy_stb(&mut self, offset: u64, out: &mut [u8]) {
+        for (slot, at) in out.iter_mut().zip(offset..) {
+            *slot = (at >> 16) as u8;
+        }
     }
 }
 fn state(cpu: u16) -> State {
@@ -371,8 +418,8 @@ kernel_test_in!(
 /// `fwbug_list` matches every listed field by substring, in its order.
 /// `s2idle_bug_mmio` clears the FCH PM scratch byte's bit 0 at restore.
 /// Cezanne's prepare reads the SMU version for its RTC gate after the
-/// logging setup, as Linux does, and sends the hint with 1, since no RTC
-/// alarm is ever pending in NARF.
+/// logging setup, as Linux does, and sends the hint with 1 when no RTC
+/// alarm is pending.
 fn amd_pmc_quirks_follow_pmc_quirks() -> TestResult {
     let dmi = |sys: &str, product: &str, board_vendor: &str, board: &str, bios: &str| Dmi {
         sys_vendor: sys.into(),
@@ -423,6 +470,7 @@ fn amd_pmc_quirks_follow_pmc_quirks() -> TestResult {
         return TestResult::Fail("the s2idle_bug_mmio restore quirk");
     }
     let (mut mb, mut st) = pmc(cpu_id::CZN, 0x0040_3500);
+    st.reaches_s0i3 = true;
     if prepare(&mut mb, &mut st).is_err()
         || mb.messages()[mb.messages().len() - 2..]
             != [(0, SMU_MSG_GETSMUVERSION), (1, MSG_OS_HINT_RN)]
@@ -433,6 +481,100 @@ fn amd_pmc_quirks_follow_pmc_quirks() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_quirks_follow_pmc_quirks);
+
+/// `amd_pmc_verify_czn_rtc`: from SMU 64.53 the seconds to the alarm go into the
+/// hint's upper half and the RTC's interrupt is off; an alarm that does not fit
+/// fails the hint and stays. A sleep that does not reach S0i3, where alone the SMU
+/// can wake the machine, leaves the alarm to the RTC. Without a listed quirk, only
+/// Cezanne's IRQ1 may not wake the machine.
+fn amd_pmc_hands_the_rtc_alarm_to_cezanne() -> TestResult {
+    let shallow = pmc(cpu_id::CZN, 0x0040_3500);
+    if shallow.1.reaches_s0i3 {
+        return TestResult::Fail("S0i3 is reached only when the sleep says so");
+    }
+    let hint_in = |reaches_s0i3: bool, version: u32, alarm_in: Option<i64>| {
+        let (mut mb, mut st) = pmc(cpu_id::CZN, version);
+        st.reaches_s0i3 = reaches_s0i3;
+        mb.alarm_in = alarm_in;
+        let sent = prepare(&mut mb, &mut st).map(|()| mb.messages()[mb.messages().len() - 1]);
+        (sent, mb.alarm_in)
+    };
+    let hint = |version, alarm_in| hint_in(true, version, alarm_in);
+    let sent = |arg| Ok((arg, MSG_OS_HINT_RN));
+    if hint_in(false, 0x0040_3500, Some(20)) != (sent(1), Some(20))
+        || hint_in(false, 0x0040_3500, Some(0x1_0000)) != (sent(1), Some(0x1_0000))
+    {
+        return TestResult::Fail("the RTC lost an alarm that nothing else can raise");
+    }
+    if hint(0x0040_3500, Some(20)) != (sent(20 << 16 | 1), None) {
+        return TestResult::Fail("the alarm was not handed to the SMU");
+    }
+    if hint(0x0040_3400, Some(20)) != (sent(1), Some(20))
+        || hint(0x0040_3500, Some(-3)) != (sent(1), Some(-3))
+    {
+        return TestResult::Fail("an old SMU or a past alarm must leave the RTC alone");
+    }
+    for seconds in [4, 0x1_0000] {
+        let refused = (Err(PmcError::Rtc(EINVAL)), Some(seconds));
+        if hint(0x0040_3500, Some(seconds)) != refused {
+            return TestResult::Fail("an alarm the SMU cannot take must fail the hint");
+        }
+    }
+    let listed = |spurious_8042| {
+        Some(Quirk {
+            spurious_8042,
+            ..Quirk::default()
+        })
+    };
+    if !disable_8042_wakeup(cpu_id::CZN, None)
+        || disable_8042_wakeup(cpu_id::CB, None)
+        || !disable_8042_wakeup(cpu_id::CB, listed(true))
+        || disable_8042_wakeup(cpu_id::CZN, listed(false))
+    {
+        return TestResult::Fail("which machines keep IRQ1 from waking them");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_hands_the_rtc_alarm_to_cezanne
+);
+
+/// The hook says anew at each sleep whether the SoC can reach S0i3: one sleep
+/// hands the alarm over, the next, lighter one does not.
+fn amd_pmc_prepare_takes_the_depth_of_this_sleep() -> TestResult {
+    let (mb, st) = pmc(cpu_id::CZN, 0x0040_3500);
+    match TEST_PMC.lock.try_lock() {
+        Some(mut slot) => {
+            *slot = Some(Bound {
+                mmio: mb,
+                state: st,
+            })
+        }
+        None => return TestResult::Fail("test PMC lock held at start"),
+    }
+    let hint = |reaches_s0i3| {
+        TEST_PMC.with_suspend(|bound| bound.mmio.alarm_in = Some(20));
+        lps0_prepare(&TEST_PMC, reaches_s0i3);
+        TEST_PMC.with_suspend(|bound| (bound.mmio.messages().last().copied(), bound.mmio.alarm_in))
+    };
+    let deep = hint(true);
+    let light = hint(false);
+    if let Some(mut slot) = TEST_PMC.lock.try_lock() {
+        *slot = None;
+    }
+    if deep != Some((Some((20 << 16 | 1, MSG_OS_HINT_RN)), None)) {
+        return TestResult::Fail("a sleep that reaches S0i3 left the alarm with the RTC");
+    }
+    if light != Some((Some((1, MSG_OS_HINT_RN)), Some(20))) {
+        return TestResult::Fail("a lighter sleep took the RTC's alarm away");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_prepare_takes_the_depth_of_this_sleep
+);
 
 /// `/sys/kernel/debug/amd_pmc` texts, laid out from Linux 7.4-rc6
 /// `smu_fw_info_show`, `s0ix_stats_show` and `amd_pmc_idlemask_read`: the
@@ -595,7 +737,7 @@ fn amd_pmc_s2idle_hooks_use_the_suspend_hold() -> TestResult {
     }
     DELAYS.lock().clear();
     let result = (|| {
-        lps0_prepare(&TEST_PMC);
+        lps0_prepare(&TEST_PMC, false);
         lps0_check(&TEST_PMC, record_delay);
         if TEST_PMC.lock.is_locked() || *DELAYS.lock() != [(SUSPEND_DELAY_US, false)] {
             return TestResult::Fail("without a hold the delay must run with the lock dropped");
@@ -697,4 +839,265 @@ fn amd_pmc_spinning_lock_waiter_services_masked_work() -> TestResult {
 kernel_test_in!(
     "drivers/platform/amd_pmc",
     amd_pmc_spinning_lock_waiter_services_masked_work
+);
+
+/// `mp1_stb.c`: the marks of a suspend cycle, in order, and none after a hint
+/// that failed.
+fn amd_pmc_marks_a_sleep_in_the_trace_buffer() -> TestResult {
+    let (mut mb, mut st) = pmc(cpu_id::YC, 0x004c_4a00);
+    let _ = prepare(&mut mb, &mut st);
+    let _ = check(&mut mb, &mut st);
+    let _ = restore(&mut mb, &mut st);
+    if mb.marks != [0xc600_0001, 0xc600_0003, 0xc600_0002] {
+        return TestResult::Fail("the marks of prepare, check and restore");
+    }
+    let mut mb = Fake::new(st.info, 0xff);
+    if prepare(&mut mb, &mut st).is_ok() || !mb.marks.is_empty() {
+        return TestResult::Fail("a failed hint left a mark");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_marks_a_sleep_in_the_trace_buffer
+);
+
+/// `amd_stb_s2d_init`: which SoC spills the buffer to DRAM, on which mailbox and
+/// with which message, and what the firmware may answer.
+fn amd_pmc_finds_the_trace_buffer() -> TestResult {
+    use amd_smu::MailboxRegs;
+    use cpu_id::*;
+    use stb::{Cpu, Source};
+    let port = |message, argument, response| MailboxRegs {
+        message,
+        argument,
+        response,
+    };
+    let s2d = port(0xa20, 0xa88, 0xa80);
+    let gnr = port(0x524, 0xa40, 0x570);
+    let good = [(1, 0x10_0000), (2, 0x5000_0000), (3, 0x4), (5, 0x200_0000)];
+    // The source, and the message and the registers that it was asked by.
+    let find = |root, family, model, regs: MailboxRegs, replies: &[(u32, u32)]| {
+        let mut st = state(root);
+        let mut mb = Fake::new(st.info, RESULT_OK);
+        mb.regs[regs.response as usize / 4] = RESULT_OK;
+        mb.s2d = Some((regs, replies.to_vec()));
+        let source = stb::init(&mut mb, &mut st, Cpu { family, model });
+        let message = mb.writes.iter().find(|(reg, _)| *reg == regs.message);
+        (source, message.map(|(_, id)| *id), mb.stb)
+    };
+    for (root, family, model, regs, message) in [
+        (YC, 0x19, 0x44, s2d, 0x9b),
+        (CB, 0x19, 0x61, s2d, 0xbe),
+        (CB, 0x1a, 0x44, gnr, 0x9b),
+        (PS, 0x19, 0x74, s2d, 0x85),
+        (M20H_ROOT, 0x1a, 0x24, s2d, 0xde),
+        (M60H_ROOT, 0x1a, 0x70, s2d, 0xf1),
+    ] {
+        let found = find(root, family, model, regs, &good);
+        let mapped = Some((0x4_5000_0000, 0x200_0000));
+        if found != (Ok(Source::Dram), Some(message), mapped) {
+            return TestResult::Fail("the mailbox of the spill to DRAM");
+        }
+    }
+    if find(CZN, 0x19, 0x50, s2d, &good) != (Ok(Source::Fifo), None, None) {
+        return TestResult::Fail("an SoC without the spill reads the FIFO");
+    }
+    // No size of the DRAM: the default. A wrong size or address: no buffer.
+    let (_, _, mapped) = find(PS, 0x19, 0x74, s2d, &good[..3]);
+    if mapped != Some((0x4_5000_0000, 0x100_0000)) {
+        return TestResult::Fail("the default size of the DRAM");
+    }
+    let small = [(1, 0x1000)];
+    let nowhere = [(1, 0x10_0000), (2, 0), (3, 0)];
+    for replies in [&small[..], &nowhere[..]] {
+        let (source, _, mapped) = find(PS, 0x19, 0x74, s2d, replies);
+        if source.is_ok() || mapped.is_some() {
+            return TestResult::Fail("a buffer that the firmware does not have");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_finds_the_trace_buffer);
+
+/// `stb_read`: the FIFO in order; from DRAM the samples so far, a ring that has
+/// wrapped from its oldest byte on, or, with `dump_custom_stb`, everything before
+/// the reserved part.
+fn amd_pmc_reads_the_trace_buffer() -> TestResult {
+    static LOG_PMC: Pmc<Fake> = Pmc::new();
+    let port = amd_smu::MailboxRegs {
+        message: 0xa20,
+        argument: 0xa88,
+        response: 0xa80,
+    };
+    let bind = |samples: u32| {
+        let (mut mb, mut st) = pmc(cpu_id::PS, 0x004c_4a00);
+        mb.regs[0xa80 / 4] = RESULT_OK;
+        let replies = [
+            (1, 0x10_0000),
+            (2, 0x5000_0000),
+            (3, 0),
+            (4, samples),
+            (5, 0x14_0000),
+        ];
+        mb.s2d = Some((port, replies.to_vec()));
+        let cpu = stb::Cpu {
+            family: 0x19,
+            model: 0x74,
+        };
+        let found = stb::init(&mut mb, &mut st, cpu).is_ok();
+        *amd_smu::lock(&LOG_PMC.lock, WaitMode::Spin) = Some(Bound {
+            mmio: mb,
+            state: st,
+        });
+        found
+    };
+    let dram = |whole| narf_scheduler::block_on_spin(stb::read_dram(&LOG_PMC, whole));
+    let result = (|| {
+        if !bind(0x1_8000) {
+            return Err("the buffer was not found");
+        }
+        let log = dram(false).map_err(|_| "reading some samples failed")?;
+        if log.len() != 0x1_8000 || log[0] != 0 || log[0x1_7fff] != 1 {
+            return Err("the samples so far");
+        }
+        // The last push was 128 KiB into the second round.
+        let _ = bind(0x12_0000);
+        let log = dram(false).map_err(|_| "reading a full ring failed")?;
+        let ends = [log[0], log[0xd_ffff], log[0xe_0000], log[0xf_ffff]];
+        if log.len() != 0x10_0000 || ends != [2, 15, 0, 1] {
+            return Err("a ring that has wrapped");
+        }
+        let log = dram(true).map_err(|_| "reading everything failed")?;
+        if log.len() != 0x4_0000 || log[0x3_ffff] != 3 {
+            return Err("the whole buffer without its reserved part");
+        }
+        let marked = LOG_PMC.with_lock(WaitMode::Spin, |bound| bound.mmio.marks.clone());
+        if marked != Some(alloc::vec![stb::DUMMY_PC; 2]) {
+            return Err("a read leaves its mark");
+        }
+        let fifo = narf_scheduler::block_on_spin(stb::read_fifo(&LOG_PMC))
+            .map_err(|_| "reading the FIFO failed")?;
+        if fifo.len() != 0x4000 || fifo[..8] != [1, 0, 0, 0, 2, 0, 0, 0] {
+            return Err("the words of the FIFO");
+        }
+        Ok(())
+    })();
+    *amd_smu::lock(&LOG_PMC.lock, WaitMode::Spin) = None;
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_reads_the_trace_buffer);
+
+/// `/sys/module/amd_pmc/parameters`: `dump_custom_stb` takes effect at once, and
+/// both parameters are 0644.
+fn amd_pmc_trace_buffer_parameters() -> TestResult {
+    stb::install_params();
+    let Some(params) = narf_filesystem::sysfs::find_module_kobject("amd_pmc")
+        .and_then(|module| module.get_child("parameters"))
+    else {
+        return TestResult::Fail("no parameters");
+    };
+    let modes = ["enable_stb", "dump_custom_stb"].map(|name| params.attr_mode(name));
+    let before = stb::dump_whole();
+    let stored = params.attr_store("dump_custom_stb", b"1") == Some(Ok(()));
+    let on = stb::dump_whole() && params.attr_show("dump_custom_stb").as_deref() == Some("Y\n");
+    let _ = params.attr_store("dump_custom_stb", if before { b"1" } else { b"0" });
+    if modes != [Some(0o644); 2] || !stored || !on || stb::dump_whole() != before {
+        return TestResult::Fail("the parameters of the trace buffer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_trace_buffer_parameters);
+
+/// An MP2 with a log: `valid` is its mark, and it answers a command after `busy`
+/// reads, or never.
+struct FakeMp2 {
+    valid: u32,
+    busy: Option<u32>,
+    asked: bool,
+    writes: Vec<(u32, u32)>,
+    regions: Vec<usize>,
+}
+impl mp2::Port for FakeMp2 {
+    fn read(&mut self, reg: u32) -> u32 {
+        match (reg, self.busy.as_mut()) {
+            (mp2::P2C_MSG1, _) => self.valid,
+            (_, Some(0)) if self.asked => 0xffff_f02a,
+            (_, Some(left)) if self.asked => {
+                *left -= 1;
+                0x12a
+            }
+            _ => 0,
+        }
+    }
+    fn write(&mut self, reg: u32, value: u32) {
+        self.asked |= reg == mp2::C2P_MSG0;
+        self.writes.push((reg, value));
+    }
+    fn region(&mut self, len: usize) -> Option<u64> {
+        self.regions.push(len);
+        Some(0x1_2345_6000)
+    }
+    fn copy(&mut self, out: &mut [u8]) {
+        out.fill(0x5a);
+    }
+}
+
+/// `mp2_stb.c`: the MP2 is asked for its log once, by the length that it tells,
+/// and only if it has one.
+fn amd_pmc_reads_the_trace_buffer_of_the_boot_before() -> TestResult {
+    use narf_filesystem::FsError;
+    // Two reads: what they gave, what was written, and the memory it took.
+    let ask = |valid, busy: Option<u32>| {
+        let port = FakeMp2 {
+            valid,
+            busy,
+            asked: false,
+            writes: Vec::new(),
+            regions: Vec::new(),
+        };
+        let timeout_ms = busy.map_or(1, |_| mp2::RESP_TIMEOUT_MS);
+        let mut mp2 = mp2::Mp2::new(port, timeout_ms);
+        let results = [(); 2].map(|()| {
+            narf_scheduler::block_on_spin(mp2.read())
+                .map(|log| (log.len(), log.iter().all(|b| *b == 0x5a)))
+        });
+        (results, mp2.port.writes, mp2.port.regions)
+    };
+    let command = [
+        (mp2::C2P_MSG1, 0x2345_6000),
+        (mp2::C2P_MSG1 + 4, 1),
+        (mp2::C2P_MSG0, 0x3a),
+    ];
+    for (valid, len) in [(0x1_000a, 0x800), (0x4_000a, 0x4000)] {
+        let (results, writes, regions) = ask(valid, Some(3));
+        if results != [Ok((len, true)); 2] || writes != command || regions != [len] {
+            return TestResult::Fail("the log and the one command for it");
+        }
+    }
+    for (valid, error) in [
+        (0x1_000b, FsError::BadChecksum),
+        (0x2_000a, FsError::InvalidData),
+    ] {
+        let (results, writes, regions) = ask(valid, Some(0));
+        if results != [Err(error); 2] || !writes.is_empty() || !regions.is_empty() {
+            return TestResult::Fail("an MP2 without a log was asked for it");
+        }
+    }
+    // No answer: a second read asks again, with the same memory.
+    let (results, writes, regions) = ask(0x1_000a, None);
+    if results != [Err(FsError::OperationNotSupported); 2]
+        || writes.len() != 2 * command.len()
+        || regions != [0x800]
+    {
+        return TestResult::Fail("an MP2 that does not answer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_reads_the_trace_buffer_of_the_boot_before
 );

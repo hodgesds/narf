@@ -53,9 +53,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
 
+use narf_bus::wakeup::WakeupDevice;
 use narf_filesystem::sysfs::{
     get_or_create_child, get_root, kobject_add_attr, kobject_add_uevent_attr,
-    kobject_add_writable_attr, kobject_emit_uevent, Kobject,
+    kobject_add_writable_attr, kobject_emit_uevent, pm_wakeup_attr_group, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
@@ -355,6 +356,28 @@ pub fn client_dev_name(nr: u32, addr: u8) -> String {
     format!("{nr}-{addr:04x}")
 }
 
+/// `dev_name(&client->dev)` (`i2c_dev_set_name`): `i2c-<acpi_dev_name>` with an
+/// ACPI companion.
+pub(crate) fn dev_name_of(client: &I2cClient) -> String {
+    if client.acpi_handle().is_some() {
+        return format!("i2c-{}", client.kind());
+    }
+    let nr = registry::adapter_of(client.bus()).map_or(0, |adapter| adapter.nr());
+    client_dev_name(nr, client.addr())
+}
+
+/// `wakeup_sysfs_add`, or `wakeup_sysfs_remove`, for the client's device.
+pub(crate) fn client_wakeup_changed(client: &Arc<I2cClient>, device: WakeupDevice, capable: bool) {
+    let dir = CLIENT_DIRS
+        .lock()
+        .iter()
+        .find(|(c, _)| Arc::ptr_eq(c, client))
+        .map(|(_, dir)| dir.clone());
+    if let Some(dir) = dir {
+        pm_wakeup_attr_group(&dir, device, capable);
+    }
+}
+
 /// `device_register(&client->dev)`: the client's sysfs device.
 pub fn client_added(client: &Arc<I2cClient>) {
     let Some(adapter) = registry::adapter_of(client.bus()) else {
@@ -370,11 +393,7 @@ pub fn client_added(client: &Arc<I2cClient>) {
     {
         return;
     }
-    // i2c_dev_set_name: `i2c-<acpi_dev_name>` with an ACPI companion.
-    let name = match client.acpi_handle() {
-        Some(_) => format!("i2c-{}", client.kind()),
-        None => client_dev_name(adapter.nr(), client.addr()),
-    };
+    let name = dev_name_of(client);
     let dir = get_or_create_child(&entry.dir, &name);
     let path = dir.path();
     let kind = client.kind().to_string();
@@ -395,6 +414,9 @@ pub fn client_added(client: &Arc<I2cClient>) {
     if let Some(handle) = client.acpi_handle() {
         // device_add → acpi_device_notify → acpi_bind_one.
         let _ = narf_filesystem::sysfs::acpi_bus::acpi_bind_one(&dir, handle);
+    }
+    if let Some(device) = client.wakeup_device() {
+        pm_wakeup_attr_group(&dir, device, true);
     }
     CLIENT_DIRS.lock().push((client.clone(), dir.clone()));
     kobject_emit_uevent(&dir, UeventAction::Add);

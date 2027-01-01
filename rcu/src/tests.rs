@@ -308,6 +308,13 @@ impl DropLog {
         let log = self.0.lock();
         log.len() == count && log.iter().enumerate().all(|(at, &id)| at == id)
     }
+
+    /// Whether each of the nodes `0..count` was destroyed once, in any order.
+    fn has_each_once(&self, count: usize) -> bool {
+        let mut ids = self.0.lock().clone();
+        ids.sort_unstable();
+        ids.into_iter().eq(0..count)
+    }
 }
 
 /// An entry queued while a batch runs must request a new wake, because the
@@ -940,11 +947,10 @@ fn smoke_rcu_retiring_a_lot_pushes_the_grace_period() -> TestResult {
     if many != 1 {
         return TestResult::Fail("requests do not follow the growth of the list");
     }
-    if log.len() != N {
+    // Check membership across concurrent callbacks here. The private
+    // bucket test covers the ordering of a queued prefix and direct drain.
+    if !log.has_each_once(N) {
         return TestResult::Fail("the retired objects were not each destroyed once");
-    }
-    if !log.is_in_order(N) {
-        return TestResult::Fail("the retired objects were destroyed out of order");
     }
     TestResult::Pass
 }

@@ -1,0 +1,18 @@
+[connection]
+id=usb-gadget
+type=ethernet
+autoconnect=true
+autoconnect-priority=10
+
+[ethernet]
+# Device-side CDC-NCM gadget interface as presented by the DWC3 lane
+# (#5682). If the gadget driver names it differently, NetworkManager's
+# default wired autoconnect still covers it; this profile just makes
+# the D1 tether deterministic. The build hook chmods this file 0600.
+interface-name=usb0
+
+[ipv4]
+method=auto
+
+[ipv6]
+method=auto

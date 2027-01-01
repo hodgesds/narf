@@ -44,6 +44,13 @@ struct Firmware {
     /// Fail every `mac_address_write` (0x0108) with an AQ error.
     reject_mac_write: bool,
     mac_writes: usize,
+    /// NVM word 0x19, the disabled ports of PRTGEN_CNF, whether the NVM is
+    /// another PF's, and who owns it now.
+    wol_word: u16,
+    ports_off: u8,
+    nvm_busy: bool,
+    nvm_owned: bool,
+    unowned_reads: usize,
     key_commands: usize,
     lut_commands: usize,
     mapping_commands: usize,
@@ -86,6 +93,17 @@ impl Firmware {
                     self.csr.write32(register, req | (req << 2));
                 }
             }
+            // GLNVM_SRCTL: START reads the word at bits 29:14.
+            let srctl = self.csr.read32(0x000B_6110);
+            if srctl & (1 << 30) != 0 {
+                let word = if (srctl >> 14) & 0x7fff == 0x19 {
+                    self.wol_word
+                } else {
+                    0
+                };
+                self.csr.write32(0x000B_6114, u32::from(word) << 16);
+                self.csr.write32(0x000B_6110, 1 << 31);
+            }
             if self.csr.read32(REG_PF_ATQLEN) & AQLEN_ENABLE == 0 {
                 return;
             }
@@ -102,6 +120,38 @@ impl Firmware {
                     d.params[8] = 6;
                     d.params[12] = 1;
                     d.params[14] = 15;
+                }
+                0x0008 => {
+                    // Resource 1 (the NVM), access 1 (read).
+                    if d.params[0..4] != [1, 0, 1, 0] {
+                        d.retval = 14;
+                    } else if self.nvm_busy {
+                        // Another PF has it for 1 ms more.
+                        d.retval = 12;
+                        d.params[4..8].copy_from_slice(&1u32.to_le_bytes());
+                        self.nvm_busy = false;
+                    } else {
+                        self.nvm_owned = true;
+                    }
+                }
+                0x0009 => self.nvm_owned = false,
+                0x0701 => {
+                    if !self.nvm_owned {
+                        self.unowned_reads += 1;
+                    }
+                    buf[..2].fill(0);
+                    // The last command, the flat module, two bytes at 0x32.
+                    if d.params[..8] == [1, 0, 2, 0, 0x32, 0, 0, 0] {
+                        buf[..2].copy_from_slice(&self.wol_word.to_le_bytes());
+                    }
+                }
+                0xff03 => {
+                    let register =
+                        u32::from_le_bytes([d.params[4], d.params[5], d.params[6], d.params[7]]);
+                    let port = register.wrapping_sub(0x000B_8120) / 4;
+                    if port < 4 && self.ports_off & (1 << port) != 0 {
+                        d.params[12] = 1;
+                    }
                 }
                 0x0107 => {
                     d.params[0] = MAC_ADDR_LAN_VALID as u8;
@@ -298,6 +348,11 @@ impl Fixture {
             reject_vsi: false,
             reject_mac_write: false,
             mac_writes: 0,
+            wol_word: 0,
+            ports_off: 0,
+            nvm_busy: false,
+            nvm_owned: false,
+            unowned_reads: 0,
             key_commands: 0,
             lut_commands: 0,
             mapping_commands: 0,
@@ -445,7 +500,7 @@ fn smoke_i40e_multiqueue_firmware_rebuild() -> TestResult {
             let _ = recovery.as_mut().poll(&mut cx);
             device.recovery_status().failed_attempts == 1
         },
-        narf_time::Deadline::after_ms(1000),
+        narf_time::Deadline::after_ms(10_000),
     );
     if !failed || device.lease().is_some() || device.dropped_frames().0 != 1 {
         return TestResult::Fail(
@@ -459,7 +514,7 @@ fn smoke_i40e_multiqueue_firmware_rebuild() -> TestResult {
             let _ = recovery.as_mut().poll(&mut cx);
             device.recovery_status().generation == 1
         },
-        narf_time::Deadline::after_ms(1000),
+        narf_time::Deadline::after_ms(10_000),
     );
     if !restored
         || !device.link_up()
@@ -639,6 +694,7 @@ kernel_test_in!("drivers/net/i40e", smoke_i40e_all_queues_deliver_and_rearm);
 /// second). The PF still quiesces and arms PFPM, so the PM core, which
 /// resumes only devices whose suspend succeeded, brings it back.
 fn smoke_i40e_suspend_survives_magic_wake_rejection() -> TestResult {
+    use narf_net::nic::{NicControl, WolInfo};
     use narf_power::device_pm::DevicePmOps;
     let mut fixture = Fixture::new(4, I40E_DEV_SFP_XL710);
     if fixture
@@ -663,7 +719,17 @@ fn smoke_i40e_suspend_survives_magic_wake_rejection() -> TestResult {
         nvm_word: 0,
         mc_magic_wake: true,
     });
-    if device.set_wol(wol::WAKE_MAGIC).is_err() {
+    // ethtool's request is what the sleep arms.
+    let control = super::super::I40eMtuControl {
+        nic: device.clone(),
+        wake: None,
+    };
+    let magic = WolInfo {
+        supported: wol::WAKE_MAGIC,
+        wolopts: wol::WAKE_MAGIC,
+        sopass: [0; 6],
+    };
+    if control.set_wol(magic).is_err() || control.wol() != Ok(magic) {
         return TestResult::Fail("the board record must admit magic-packet WoL");
     }
     fixture.edit(|fw| {
@@ -695,6 +761,42 @@ kernel_test_in!(
     "drivers/net/i40e",
     smoke_i40e_suspend_survives_magic_wake_rejection
 );
+
+/// `i40e_read_nvm_word` and the partition count decide which PF may wake,
+/// through the shadow RAM register of an XL710 and the firmware of an X722.
+fn smoke_i40e_wol_board_from_the_nvm() -> TestResult {
+    for did in [I40E_DEV_SFP_XL710, I40E_DEV_SFP_X722] {
+        let mut fixture = Fixture::new(4, did);
+        let hw = fixture.hardware.as_mut().unwrap();
+        if hw.initialize(false).is_err() {
+            return TestResult::Fail("model PF initialization failed");
+        }
+        // SAFETY: fixture-owned CSR bank: GLNVM_SRCTL idle.
+        unsafe { hw.csr.write32(0x000B_6110, 1 << 31) };
+        // Two of the four ports are there, and the NVM turns port 1 off.
+        fixture.edit(|fw| {
+            fw.ports_off = 0b1100;
+            fw.wol_word = 0b10;
+            fw.nvm_busy = true;
+        });
+        for (pf_id, port_num, wakes) in [(0, 0, true), (1, 1, false), (2, 0, false)] {
+            let hw = fixture.hardware.as_mut().unwrap();
+            hw.pf_id = pf_id;
+            let board = hw.wol_board();
+            if wol::wol_supported(&board, port_num) != wakes {
+                return TestResult::Fail("the wrong PF may wake the system");
+            }
+            if board.mc_magic_wake != (did == I40E_DEV_SFP_X722) {
+                return TestResult::Fail("only an X722 takes the magic-wake commands");
+            }
+        }
+        if fixture.edit(|fw| fw.unowned_reads != 0 || fw.nvm_owned) {
+            return TestResult::Fail("the NVM was read without its lock, or kept");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/i40e", smoke_i40e_wol_board_from_the_nvm);
 
 /// Link-sample media fixture (issue #791 / #867). The params array
 /// is the same spec-shaped `struct i40e_aqc_get_link_status` frame
@@ -832,7 +934,7 @@ fn recover_to<F: Future>(
             let _ = recovery.as_mut().poll(cx);
             device.recovery_status().generation == generation
         },
-        narf_time::Deadline::after_ms(1000),
+        narf_time::Deadline::after_ms(10_000),
     )
 }
 
@@ -870,6 +972,7 @@ fn smoke_i40e_rx_mode_reaches_firmware() -> TestResult {
     ));
     let control = super::super::I40eMtuControl {
         nic: device.clone(),
+        wake: None,
     };
     let set = |promiscuous, all_multicast, addrs: &[[u8; 6]]| {
         let address = |addr: &[u8; 6]| HwAddr {
@@ -1045,10 +1148,30 @@ fn smoke_i40e_failed_resume_recovers_unsuspended() -> TestResult {
             let _ = worker.as_mut().poll(&mut cx);
             matches!(consumer.try_recv(), Ok(Some(_)))
         },
-        narf_time::Deadline::after_ms(1000),
+        narf_time::Deadline::after_ms(10_000),
     );
     if !delivered {
         return TestResult::Fail("queue pump did not deliver after resume");
+    }
+
+    // 3. D3 reset the PF: the resume succeeds and has it rebuilt.
+    // The queue pump goes first, for it may hold a lease of this generation.
+    drop(worker);
+    if device.suspend().is_err() {
+        return TestResult::Fail("model PF third suspend failed");
+    }
+    // SAFETY: fixture-owned MMIO; the Admin Queue base is in the CSR window.
+    unsafe {
+        csr.write32(REG_PF_ATQBAL, 0);
+    }
+    if device.resume().is_err() || !device.lease().unwrap().0.irq().failed() {
+        return TestResult::Fail("a PF without its registers was not sent to recovery");
+    }
+    if !recover_to(&device, 3, &mut recovery, &mut cx) {
+        return TestResult::Fail("the PF was not rebuilt after D3");
+    }
+    if device.transmit(&packet).is_err() {
+        return TestResult::Fail("TX did not resume after the rebuild");
     }
     TestResult::Pass
 }

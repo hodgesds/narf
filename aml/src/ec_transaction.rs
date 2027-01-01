@@ -278,6 +278,20 @@ impl Ec {
         }
     }
 
+    /// [`dispatch_in_band`].
+    fn dispatch_in_band(&mut self, io: &mut dyn EcIo) {
+        let Some(gpe) = self.gpe() else {
+            return;
+        };
+        let latched = narf_acpi::gpe_wake::gpe_status(gpe)
+            .is_some_and(|flags| flags & narf_acpi::events::ACPI_EVENT_FLAG_STATUS_SET != 0);
+        if latched {
+            // Before the look, so that what comes after it latches again.
+            let _ = narf_acpi::gpe_wake::acpi_clear_gpe(gpe);
+            self.advance(io, false);
+        }
+    }
+
     /// The command is over, answered or not.
     fn finish(&mut self, io: &mut dyn EcIo) -> Option<u8> {
         let t = self.curr.take()?;
@@ -376,6 +390,17 @@ pub fn interrupt() {
     if let Some(events) = ec.events {
         let mut io = events.ports;
         ec.advance(&mut io, true);
+    }
+}
+
+/// The look at the EC in `acpi_ec_dispatch_gpe`, for suspend-to-idle, where the
+/// EC's interrupt runs no handler: if its GPE is latched, clear that and look
+/// for events, which `submit` is told of.
+pub fn dispatch_in_band() {
+    let mut ec = EC.lock();
+    if let Some(events) = ec.events {
+        let mut io = events.ports;
+        ec.dispatch_in_band(&mut io);
     }
 }
 

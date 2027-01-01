@@ -171,6 +171,8 @@ jobs:
       run_net_smoke: ${{ steps.affected.outputs.run_net_smoke }}
       run_feature_matrix: ${{ steps.affected.outputs.run_feature_matrix }}
       subsystems: ${{ steps.affected.outputs.subsystems }}
+      run_host_tests: ${{ steps.affected.outputs.run_host_tests }}
+      host_test_packages: ${{ steps.affected.outputs.host_test_packages }}
       kernel_test_groups: ${{ steps.groups.outputs.groups }}
     steps:
       - uses: actions/checkout@v5
@@ -226,6 +228,18 @@ jobs:
           echo "kernel-test groups: $groups"
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
+      # The cargo-narf binary this job already built, for the
+      # prebuilt-image jobs (kernel-test groups/shards/gpu,
+      # apic-gapped, musl-demo, net-smoke): they compile nothing, so
+      # they download this instead of installing the toolchain.
+      - name: Upload cargo-narf binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-narf-bin
+          path: target/debug/cargo-narf
+          if-no-files-found: error
+          retention-days: 1
+
       # Tier summary: every gate named RUN or SKIPPED for this
       # event, so a green run with skipped gates cannot be read as
       # those gates passing (watch rule: skipped != passed).
@@ -238,6 +252,8 @@ jobs:
           DOCS_ONLY: ${{ steps.affected.outputs.docs_only }}
           MODULE_ONLY: ${{ steps.affected.outputs.module_only }}
           RUN_CLIPPY: ${{ steps.affected.outputs.run_clippy }}
+          RUN_HOST_TESTS: ${{ steps.affected.outputs.run_host_tests }}
+          HOST_TEST_PACKAGES: ${{ steps.affected.outputs.host_test_packages }}
           RUN_BOOT_SMOKE: ${{ steps.affected.outputs.run_boot_smoke }}
           RUN_KERNEL_TEST: ${{ steps.affected.outputs.run_kernel_test }}
           RUN_GPU: ${{ steps.affected.outputs.run_gpu_tests }}
@@ -285,6 +301,7 @@ jobs:
             echo "|---|---|"
             echo "| cargo fmt --check | RUN |"
             gate "clippy-kernel" "$RUN_CLIPPY"
+            gate "host-tests (${HOST_TEST_PACKAGES:-full suite})" "$RUN_HOST_TESTS"
             gate "build-module" "$RUN_BUILD_MODULE"
             gate "boot-smoke" "$RUN_BOOT_SMOKE"
             gate "boot-smoke firmware/packaging legs" "$RUN_FIRMWARE_BOOT"
@@ -349,7 +366,7 @@ jobs:
   host-tests:
     name: host unit tests
     needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.module_only != 'true' }}
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_host_tests == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -358,8 +375,22 @@ jobs:
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
 
+      # Package selection from `ci affected`: suite packages in the
+      # change's reverse-dependency closure, plus cargo-narf on any
+      # non-doc change (its source guards scan the whole tree).
+      # Empty selection with the job running means the whole suite
+      # (full runs: main, nightly, manual, infra/hub changes).
       - name: Host unit-test gate
-        run: cargo narf test host-test
+        env:
+          HOST_TEST_PACKAGES: ${{ needs.changes.outputs.host_test_packages }}
+        run: |
+          if [ -n "$HOST_TEST_PACKAGES" ]; then
+            echo "host-test packages: $HOST_TEST_PACKAGES"
+            cargo narf test host-test --packages "$HOST_TEST_PACKAGES"
+          else
+            echo "host-test packages: <full suite>"
+            cargo narf test host-test
+          fi
 
   # verification/btrfs-host: the host-side crash-cut harness (btrfs
   # check oracle) existed but no CI job ran it (#3611), so a btrfs
@@ -872,11 +903,27 @@ jobs:
       # and encrypted-root boots also follow their own drivers); main and the scheduled runs always do.
       #
       # Keep the debug link gate separate from which packages need linting.
+      # The debug link gate's image is also the plain boot-smoke
+      # image on firmware runs: build it once with the boot-smoke
+      # feature and boot that, instead of a debug build nobody boots
+      # plus a separate release build for the smoke. Debug
+      # assertions ride along; the release profile still boots in
+      # the iso/efi/package legs below (and as the plain smoke on
+      # non-firmware runs).
       - name: cargo narf build build (debug / ${{ matrix.arch }})
         if: needs.changes.outputs.run_firmware_boot == 'true'
-        run: cargo narf build build --arch=${{ matrix.arch }} --debug
+        run: cargo narf build build --arch=${{ matrix.arch }} --debug --features boot-smoke
+
+      - name: cargo narf test boot-smoke (debug image)
+        if: needs.changes.outputs.run_firmware_boot == 'true'
+        env:
+          XTASK_BOOT_SMOKE_TIMEOUT_SECS: "900"
+        run: |
+          cargo narf test boot-smoke --arch=${{ matrix.arch }} --debug \
+            --prebuilt "target/${{ matrix.arch }}-unknown-none/debug/narf-frame"
 
       - name: cargo narf test boot-smoke
+        if: needs.changes.outputs.run_firmware_boot != 'true'
         run: cargo narf test boot-smoke --arch=${{ matrix.arch }}
 
       # Pi 4 board boot: the same boot-smoke build at the Cortex-A72
@@ -1067,11 +1114,12 @@ jobs:
   musl-build:
     name: musl-demo build (x86_64)
     needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_musl_demo == 'true' }}
+    # Also builds for net-smoke alone: the two share one image.
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && (needs.changes.outputs.run_musl_demo == 'true' || needs.changes.outputs.run_net_smoke == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     outputs:
-      groups: ${{ steps.groups.outputs.groups }}
+      groups: ${{ steps.groups.outputs.groups || steps.groups-none.outputs.groups }}
     steps:
       - uses: actions/checkout@v5
 
@@ -1091,9 +1139,13 @@ jobs:
             musl-tools clang lld linux-libc-dev
 
       # Build the same kernel image `cargo narf smoke musl-demo` would boot (boot-init +
-      # firmware-allow-unsigned, with the demo binaries embedded).
+      # firmware-allow-unsigned, with the demo binaries embedded), plus
+      # `qemu-net` so net-smoke boots this same artifact instead of
+      # building its own. musl-demo suppresses the qemu-net bring-up
+      # (netserve/redis/static config) with the `no_qemu_net` cmdline
+      # flag, so its boots are unchanged.
       - name: Build kernel image
-        run: cargo narf build build --arch=x86_64 --features boot-init,firmware-allow-unsigned
+        run: cargo narf build build --arch=x86_64 --features boot-init,firmware-allow-unsigned,qemu-net
 
       - name: Upload kernel artifact
         uses: actions/upload-artifact@v4
@@ -1103,7 +1155,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # net-smoke-only run: no musl groups, but the output must still
+      # be valid JSON for the (skipped) musl-demo matrix.
+      - name: No musl groups (net-smoke only)
+        if: needs.changes.outputs.run_musl_demo != 'true'
+        id: groups-none
+        run: echo "groups=[]" >> "$GITHUB_OUTPUT"
+
       - name: Enumerate subsystem groups
+        if: needs.changes.outputs.run_musl_demo == 'true'
         id: groups
         env:
           CI_EVENT: ${{ github.event_name }}
@@ -1140,8 +1200,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Rust + shared compiler cache
-        uses: ./.github/actions/setup-rust-cache
+      # Prebuilt image + prebuilt cargo-narf: nothing compiles here.
+      - name: Set up prebuilt cargo-narf (no toolchain)
+        uses: ./.github/actions/setup-prebuilt-narf
 
       # apt's qemu is shadowed by the newer build below, but installing it
       # pulls the shared runtime libs (libslirp0, pixman, glib) the built
@@ -1172,23 +1233,25 @@ jobs:
           XTASK_RI_PROMPT_TIMEOUT_SECS: "900"
           XTASK_RI_ECHO_TIMEOUT_SECS: "900"
         run: |
-          cargo narf smoke musl-demo \
+          cargo-narf smoke musl-demo \
             --group "${{ matrix.group }}" \
             --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
   net-smoke:
     name: net-smoke (x86_64, off-box serving)
-    needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_net_smoke == 'true' }}
+    # Boots the shared musl-build artifact (boot-init +
+    # firmware-allow-unsigned + qemu-net) instead of building its
+    # own kernel; musl-build sits behind lint-gate, so clippy still
+    # gates this job.
+    needs: [changes, musl-build]
+    if: ${{ !cancelled() && needs.musl-build.result == 'success' && needs.changes.outputs.run_net_smoke == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Rust + shared compiler cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          components: rust-src llvm-tools-preview
+      - name: Set up prebuilt cargo-narf (no toolchain)
+        uses: ./.github/actions/setup-prebuilt-narf
 
       - name: Install host build deps
         run: |
@@ -1199,17 +1262,19 @@ jobs:
             mtools \
             dosfstools \
             e2fsprogs \
-            ovmf \
-            musl-tools \
-            clang \
-            lld \
-            linux-libc-dev
+            ovmf
 
       # Ubuntu ships QEMU 8.2, which aborts under MTTCG + virtio-net + SLIRP
       # with the re-entrant-BQL assertion. Build a newer QEMU (>= 9.0, past
       # the fix) so net-smoke can run under real MTTCG. Cached after first build.
       - name: Set up newer QEMU (past the 8.2 MTTCG BQL bug)
         uses: ./.github/actions/setup-qemu
+
+      - name: Download kernel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: musl-kernel
+          path: prebuilt
 
       # Off-box network serving: boot with the `qemu-net` static config +
       # a QEMU user-mode `hostfwd`, then connect a REAL host TCP socket to
@@ -1247,7 +1312,7 @@ jobs:
           # handler writes an ELF core (NT_PRSTATUS + a PT_LOAD of the kernel
           # stack) out COM2 (see frame/src/x86_64/trap.rs).
           NARF_QEMU_COM2_FILE: "${{ runner.temp }}/netsmoke-core.bin"
-        run: cargo narf smoke net-smoke --arch=x86_64
+        run: cargo-narf smoke net-smoke --arch=x86_64 --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
       # Drop the core file unless it actually holds a crash dump (QEMU creates
       # it empty when no core is written), so the upload only fires on a crash.
       - name: keep core only if non-empty
@@ -1497,6 +1562,24 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # Every kernel-test `.ko` fixture, built once here: the group /
+      # shard / gpu / apic-gapped jobs stage them from the bundle
+      # (NARF_PREBUILT_FIXTURES) instead of each rebuilding the subset
+      # its boot loads — and compile nothing, so they skip the
+      # toolchain entirely.
+      - name: Build kernel-test fixtures (${{ matrix.arch }})
+        run: |
+          cargo narf ci build-test-fixtures --arch=${{ matrix.arch }} \
+            --out "$RUNNER_TEMP/kernel-test-fixtures"
+
+      - name: Upload kernel-test fixtures
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-test-fixtures-${{ matrix.arch }}
+          path: ${{ runner.temp }}/kernel-test-fixtures
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Upload stack-frame verdict
         uses: actions/upload-artifact@v4
         with:
@@ -1540,13 +1623,13 @@ jobs:
       matrix:
         arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
         group: ${{ fromJSON(needs.changes.outputs.kernel_test_groups) }}
+    env:
+      NARF_PREBUILT_FIXTURES: ${{ github.workspace }}/prebuilt-fixtures
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Rust + shared compiler cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          components: rust-src llvm-tools-preview
+      - name: Set up prebuilt cargo-narf (no toolchain)
+        uses: ./.github/actions/setup-prebuilt-narf
 
       - name: Install host build deps
         run: |
@@ -1559,9 +1642,7 @@ jobs:
             dosfstools \
             e2fsprogs \
             btrfs-progs \
-            ovmf \
-            musl-tools \
-            linux-libc-dev
+            ovmf
 
       # Ubuntu's QEMU 8.2 flakes the kernel-test suite on GHA; build
       # a newer one (same workaround as the serial job).
@@ -1574,6 +1655,12 @@ jobs:
         with:
           name: kernel-test-image-${{ matrix.arch }}
           path: prebuilt
+
+      - name: Download kernel-test fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-test-fixtures-${{ matrix.arch }}
+          path: prebuilt-fixtures
 
       # One group, one verdict file for the aggregate. --split
       # boots once per include entry, each capped by
@@ -1608,7 +1695,7 @@ jobs:
             x86_64:*btrfs*) export NARF_QEMU_SMP=6 ;;
           esac
           echo "kernel-test group $GROUP_LABEL ($GROUP_ARCH): subsystems=${GROUP_SUBSYSTEMS:-<all>} exclude=$GROUP_EXCLUDE"
-          cargo narf test test "${args[@]}" 2>&1 | tee result/group.log
+          cargo-narf test test "${args[@]}" 2>&1 | tee result/group.log
           rc=${PIPESTATUS[0]}
           python3 - "$GROUP_ARCH" "$GROUP_LABEL" "$rc" <<'PYEOF'
           import json, re, sys
@@ -1804,10 +1891,11 @@ jobs:
   # the xAPIC step below. `timeout-minutes` is the backstop for a
   # hang upstream of cargo narf's own cap.
   #
-  # The apic-gapped, native-ring and user-mode shards build their
-  # own feature variants -- a full frame recompile each -- so they
-  # live in the kernel-test-shard-* jobs below, one job per
-  # shard in parallel, instead of serially inside this job's cap.
+  # The native-ring and user-mode shards build their own feature
+  # variants -- a full frame recompile each -- so they live in the
+  # kernel-test-shard-* jobs below, one job per shard in parallel,
+  # instead of serially inside this job's cap. The apic-gapped shard
+  # boots the shared image and lives there too.
   kernel-test-shards:
     name: kernel-test (config shards) / ${{ matrix.arch }}
     needs: [changes, lint-gate, kernel-test-build]
@@ -1821,13 +1909,13 @@ jobs:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(needs.changes.outputs.test_arches) }}
+    env:
+      NARF_PREBUILT_FIXTURES: ${{ github.workspace }}/prebuilt-fixtures
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Rust + shared compiler cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          components: rust-src llvm-tools-preview
+      - name: Set up prebuilt cargo-narf (no toolchain)
+        uses: ./.github/actions/setup-prebuilt-narf
 
       - name: Install host build deps
         run: |
@@ -1840,9 +1928,7 @@ jobs:
             dosfstools \
             e2fsprogs \
             btrfs-progs \
-            ovmf \
-            musl-tools \
-            linux-libc-dev
+            ovmf
 
       - name: Set up newer QEMU (past the 8.2 instability)
         if: matrix.arch == 'x86_64'
@@ -1853,6 +1939,12 @@ jobs:
         with:
           name: kernel-test-image-${{ matrix.arch }}
           path: prebuilt
+
+      - name: Download kernel-test fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-test-fixtures-${{ matrix.arch }}
+          path: prebuilt-fixtures
 
       # QEMU's `virt` machine carries virtio-mmio transports in its DTB but
       # leaves them empty, and every standard flavour presents virtio over
@@ -1867,7 +1959,7 @@ jobs:
       # Scoped to the one subsystem that covers it — this is a guard against
       # regression, not a second full run. aarch64 only: x86_64's q35 has no
       # virtio-mmio bus to populate.
-      - name: cargo narf test test — virtio-mmio transport populated
+      - name: cargo-narf test test — virtio-mmio transport populated
         if: ${{ !cancelled() && matrix.arch == 'aarch64' && needs.changes.outputs.run_virtio_mmio == 'true' }}
         timeout-minutes: 15
         env:
@@ -1878,7 +1970,7 @@ jobs:
           XTASK_QEMU_TIMEOUT_SECS: "600"
           NARF_QEMU_EXTRA: "-device virtio-rng-device -global virtio-mmio.force-legacy=false"
         run: |
-          cargo narf test test --arch=aarch64 --features cgroup-all,container \
+          cargo-narf test test --arch=aarch64 --features cgroup-all,container \
             --subsystem verification --kernel-tests-only \
             --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
@@ -1897,7 +1989,7 @@ jobs:
       # path (a 1 GiB boot never carves), and clears the 4 GiB line that the
       # reach-ceiling assertions are about. Scoped to the two subsystems that
       # own this code, so it is a guard rather than a second full run.
-      - name: cargo narf test test — large-memory frame placement
+      - name: cargo-narf test test — large-memory frame placement
         if: ${{ !cancelled() && needs.changes.outputs.run_large_memory == 'true' }}
         timeout-minutes: 20
         env:
@@ -1907,7 +1999,7 @@ jobs:
           XTASK_QEMU_TIMEOUT_SECS: "900"
           NARF_QEMU_MEM_MB: "8192"
         run: |
-          cargo narf test test --arch=${{ matrix.arch }} --features cgroup-all,container \
+          cargo-narf test test --arch=${{ matrix.arch }} --features cgroup-all,container \
             --subsystem memory,memory/kaslr --kernel-tests-only \
             --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
@@ -1938,7 +2030,7 @@ jobs:
       # QEMU locally under KVM), so 600s is ~300x headroom for GHA's TCG
       # while still failing fast. `timeout-minutes` is a second backstop in
       # case the hang is upstream of cargo narf's own cap.
-      - name: cargo narf test test — xAPIC fallback, SMP shootdown, SMT siblings
+      - name: cargo-narf test test — xAPIC fallback, SMP shootdown, SMT siblings
         if: ${{ !cancelled() && matrix.arch == 'x86_64' && needs.changes.outputs.run_xapic == 'true' }}
         timeout-minutes: 15
         env:
@@ -1946,7 +2038,7 @@ jobs:
           NARF_QEMU_CPU: "max,-x2apic"
           NARF_QEMU_SMP: "4,cores=2,threads=2"
         run: |
-          cargo narf test test --arch=x86_64 --features cgroup-all,container \
+          cargo-narf test test --arch=x86_64 --features cgroup-all,container \
             --subsystem interrupts,scheduler/core_sched --kernel-tests-only \
             --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
@@ -1962,7 +2054,7 @@ jobs:
       # `run_second_nic`: the e1000 driver, the net hub, or the bus
       # changed, a frame/verification change re-linked the test
       # harness, or the run is full.
-      - name: cargo narf test test — second legacy NIC, two-device e1000
+      - name: cargo-narf test test — second legacy NIC, two-device e1000
         if: ${{ !cancelled() && matrix.arch == 'x86_64' && needs.changes.outputs.run_second_nic == 'true' }}
         timeout-minutes: 15
         env:
@@ -1971,7 +2063,7 @@ jobs:
           XTASK_QEMU_TIMEOUT_SECS: "600"
           XTASK_QEMU_SECOND_NIC: "1"
         run: |
-          cargo narf test test --arch=x86_64 --features cgroup-all,container \
+          cargo-narf test test --arch=x86_64 --features cgroup-all,container \
             --subsystem drivers/net/e1000 --kernel-tests-only \
             --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
@@ -2040,58 +2132,60 @@ jobs:
   # and its exact original gate.)
   kernel-test-shard-apic-gapped:
     name: kernel-test (config shards) / x86_64 / apic-gapped
-    needs: [changes, lint-gate]
-    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && needs.changes.outputs.run_xapic == 'true' && contains(needs.changes.outputs.test_arches, 'x86_64') }}
+    # Boots the shared kernel-test image (cgroup-all,container is a
+    # superset of this shard's old plain build; the APIC-ID-gapped
+    # topology is a QEMU machine shape, not a kernel feature), so
+    # no second frame compile and no toolchain. The stack-frame
+    # verdict for this image is the frame-gate job's.
+    needs: [changes, lint-gate, kernel-test-build]
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.kernel-test-build.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' && needs.changes.outputs.run_xapic == 'true' && contains(needs.changes.outputs.test_arches, 'x86_64') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 30
+    env:
+      NARF_PREBUILT_FIXTURES: ${{ github.workspace }}/prebuilt-fixtures
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Rust + shared compiler cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          components: rust-src llvm-tools-preview
-
-      - name: Add swap for the largest crates
-        uses: ./.github/actions/add-swap
+      - name: Set up prebuilt cargo-narf (no toolchain)
+        uses: ./.github/actions/setup-prebuilt-narf
 
       - name: Install host build deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             qemu-system-x86 \
-            qemu-system-arm \
             cpio \
             mtools \
             dosfstools \
             e2fsprogs \
             btrfs-progs \
-            ovmf \
-            musl-tools \
-            linux-libc-dev
+            ovmf
 
       - name: Set up newer QEMU (past the 8.2 instability)
         uses: ./.github/actions/setup-qemu
 
-      - name: cargo narf test test — APIC-ID-gapped SMP topology
-        # Build (~40m) + guest cap (600s) + fixture staging.
-        timeout-minutes: 70
+      - name: Download kernel-test image
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-test-image-x86_64
+          path: prebuilt
+
+      - name: Download kernel-test fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-test-fixtures-x86_64
+          path: prebuilt-fixtures
+
+      - name: cargo-narf test test — APIC-ID-gapped SMP topology
+        timeout-minutes: 25
         env:
-          NARF_FRAME_BUDGET_VERDICT: ${{ runner.temp }}/frame-gate.txt
           XTASK_QEMU_TIMEOUT_SECS: "600"
           NARF_QEMU_SMP: "6,sockets=2,cores=3"
         run: |
-          cargo narf test test --arch=x86_64 --kernel-tests-only \
-            --subsystem interrupts,scheduler/bridge,drivers/nvme/mq
-
-      # Also after failed tests: the two findings are separate.
-      - name: Stack-frame verdict
-        if: ${{ !cancelled() }}
-        env:
-          VERDICT: ${{ runner.temp }}/frame-gate.txt
-        run: |
-          cat "$VERDICT"
-          ! grep -q 'problem(s)' "$VERDICT"
+          cargo-narf test test --arch=x86_64 --features cgroup-all,container \
+            --kernel-tests-only \
+            --subsystem interrupts,scheduler/bridge,drivers/nvme/mq \
+            --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 
   kernel-test-shard-native-ring:
     name: kernel-test (config shards) / ${{ matrix.arch }} / native-ring
@@ -2268,13 +2362,13 @@ jobs:
     # this job boots the shared kernel-test-build artifact with
     # --prebuilt (fan-out L3).
     timeout-minutes: 45
+    env:
+      NARF_PREBUILT_FIXTURES: ${{ github.workspace }}/prebuilt-fixtures
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Rust + shared compiler cache
-        uses: ./.github/actions/setup-rust-cache
-        with:
-          components: rust-src llvm-tools-preview
+      - name: Set up prebuilt cargo-narf (no toolchain)
+        uses: ./.github/actions/setup-prebuilt-narf
 
       - name: Install host build deps
         # Same set as the kernel-test job: the kernel-test image pulls
@@ -2289,9 +2383,7 @@ jobs:
             mtools \
             dosfstools \
             e2fsprogs \
-            ovmf \
-            musl-tools \
-            linux-libc-dev
+            ovmf
 
       # Same QEMU instability workaround as the kernel-test job.
       - name: Set up newer QEMU (past the 8.2 instability)
@@ -2304,7 +2396,13 @@ jobs:
           name: kernel-test-image-${{ matrix.arch }}
           path: prebuilt
 
-      - name: cargo narf test test — GPU fixtures only
+      - name: Download kernel-test fixtures
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-test-fixtures-${{ matrix.arch }}
+          path: prebuilt-fixtures
+
+      - name: cargo-narf test test — GPU fixtures only
         env:
           XTASK_QEMU_TIMEOUT_SECS: "1800"
           PART: ${{ matrix.part }}
@@ -2324,7 +2422,7 @@ jobs:
           case "${{ matrix.arch }}" in
             x86_64) export NARF_QEMU_SMP=4 ;;
           esac
-          cargo narf test test --arch=${{ matrix.arch }} --features cgroup-all,container \
+          cargo-narf test test --arch=${{ matrix.arch }} --features cgroup-all,container \
             "${tests[@]}" --kernel-tests-only \
             --prebuilt "$GITHUB_WORKSPACE/prebuilt/narf-frame"
 

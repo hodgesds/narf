@@ -2770,6 +2770,10 @@ impl Sdhci {
         // Acknowledge any present-change edges first; the level
         // below is authoritative.
         let _edges = self.ack_card_events();
+        if self.emmc.lock().is_some() {
+            // Soldered, and no SD card: the sequence below would reset it.
+            return None;
+        }
         if self.card_inserted() {
             if self.card.lock().is_some() {
                 return None;
@@ -3291,6 +3295,9 @@ mod fixture_tests;
 /// gating (#839). The logic lives here so the data-path / init
 /// regions of this file stay untouched by the PM lane.
 pub mod pm;
+
+/// The hosts in the ACPI tables of Intel chips.
+pub mod acpi;
 
 /// Devicetree platform probe (`brcm,bcm2711-emmc2` /
 /// `brcm,bcm2835-sdhci`, Raspberry Pi SD-card root).

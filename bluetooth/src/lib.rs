@@ -87,6 +87,7 @@ pub mod l2cap_server;
 pub mod mesh;
 pub mod mesh_provisioning;
 pub mod mgmt;
+pub mod nitrous_bcm4389;
 pub mod opcode;
 /// Per-controller power-management state: park causes (mgmt
 /// power-off, system suspend, USB autosuspend) + idle timeout.

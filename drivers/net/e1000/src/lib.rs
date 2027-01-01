@@ -55,12 +55,20 @@ pub(crate) mod mtu;
 /// `.ko` build.
 #[cfg(feature = "module")]
 mod module_probe;
+#[cfg(feature = "module")]
+#[path = "../../module_sleep.rs"]
+mod sleep;
+#[cfg(feature = "module")]
+#[path = "../../module_wake.rs"]
+mod wake;
 
 narf_driver! {
     name: "e1000",
     module: {
         version: "0.1.0",
-        license: "GPL-2.0-or-later",
+        // The module compiles `e1000_wol.rs`, a GPL-2.0-only Linux port, so the
+        // `.ko` as a whole is GPL-2.0-only.
+        license: "GPL-2.0-only",
         author: "narf",
         description: "Intel 8254x/8257x (e1000/e1000e) NIC",
         target_domain: "net",
@@ -81,3 +89,6 @@ fn do_register() {
 fn do_register() {
     module_probe::register();
 }
+
+#[cfg(all(test, feature = "module"))]
+extern crate std;

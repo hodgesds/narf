@@ -35,9 +35,10 @@ use narf_capabilities::{Cap, Grant, Write};
 
 use crate::acpi_device_pm::{
     AcpiDevice, AcpiFirmware, AcpiPm, ACPI_STATE_D0, ACPI_STATE_D1, ACPI_STATE_D2,
-    ACPI_STATE_D3_COLD, ACPI_STATE_D3_HOT, ACPI_STATE_UNKNOWN,
+    ACPI_STATE_D3_COLD, ACPI_STATE_D3_HOT, ACPI_STATE_S0, ACPI_STATE_UNKNOWN,
 };
-use crate::pci_pm::{PciPlatformWake, PciState};
+use crate::pci_pm::{FirmwareDelays, PciPlatformWake, PciState};
+use crate::pci_sysfs_acpi::PCI_ACPI_DSM_GUID;
 use crate::pci_wake::{self, Namespace, PowerOp, Topology, WakeError};
 use crate::Power;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
@@ -75,6 +76,37 @@ pub struct AcpiPciPlatform {
     /// The companions `acpi_pci_propagate_wakeup` walks: the upstream
     /// bridges' (nearest first), then the host bridge's.
     upstream: TcbVec<TcbArc<AcpiDevice>>,
+    /// `pci_acpi_optimize_delay`, read once.
+    delays: FirmwareDelays,
+}
+
+/// `pci_acpi_optimize_delay` for the companion at `path`, below the host bridge
+/// at `root`.
+fn optimize_delay(fw: &dyn AcpiFirmware, root: &str, path: &str) -> FirmwareDelays {
+    /// `DSM_PCI_POWER_ON_RESET_DELAY`, `DSM_PCI_DEVICE_READINESS_DURATIONS`.
+    const RESET_DELAY: u64 = 8;
+    const READINESS: u64 = 9;
+    /// `PCI_PM_D3COLD_WAIT`, `PCI_PM_D3HOT_WAIT`.
+    const D3COLD_WAIT_MS: u64 = 100;
+    const D3HOT_WAIT_MS: u64 = 10;
+    let dsm = |device, function| fw.evaluate_dsm(device, PCI_ACPI_DSM_GUID, 3, function);
+    let mut delays = FirmwareDelays::default();
+    // `ignore_reset_delay`: the firmware waited for every function itself.
+    if matches!(dsm(root, RESET_DELAY), Some(Value::Integer(1))) {
+        delays.d3cold_ms = Some(0);
+    }
+    if let Some(Value::Package(durations)) = dsm(path, READINESS) {
+        if let [reset, _, _, d3hot, _] = durations.as_slice() {
+            // In microseconds, and only where that is less than the default.
+            let less = |value: &Value, default| match value {
+                Value::Integer(us) => Some(us / 1_000).filter(|ms| *ms < default),
+                _ => None,
+            };
+            delays.d3cold_ms = less(reset, D3COLD_WAIT_MS).or(delays.d3cold_ms);
+            delays.d3hot_ms = less(d3hot, D3HOT_WAIT_MS);
+        }
+    }
+    delays
 }
 
 impl fmt::Debug for AcpiPciPlatform {
@@ -147,12 +179,22 @@ impl AcpiPciPlatform {
                     .collect::<Vec<_>>()
             }))
             .ok()?;
+        let delays = matched
+            .exact_endpoint
+            .as_deref()
+            .and_then(|path| {
+                platform
+                    .invoke(PowerOp(|| optimize_delay(pm.fw().as_ref(), &root, path)))
+                    .ok()
+            })
+            .unwrap_or_default();
         Some(TcbArc::new(Self {
             pm,
             platform,
             device,
             companion,
             upstream: upstream.into_iter().collect(),
+            delays,
         }))
     }
 
@@ -180,6 +222,21 @@ impl AcpiPciPlatform {
                 Value::Integer(u64::from(enable)),
             ],
         );
+    }
+
+    /// Whether property `wanted` in the `_DSD` of `device` is 1.
+    fn property_is_one(&self, device: &AcpiDevice, wanted: &str) -> bool {
+        let dsd = self
+            .pm
+            .fw()
+            .evaluate(&alloc::format!("{}._DSD", device.path()))
+            .ok()
+            .flatten();
+        dsd.is_some_and(|dsd| {
+            narf_aml::serial_bus::dsd_device_properties(&dsd)
+                .iter()
+                .any(|(name, value)| name == wanted && matches!(value, Value::Integer(1)))
+        })
     }
 
     /// `acpi_pci_propagate_wakeup(dev->bus, enable)`: the nearest upstream
@@ -321,6 +378,69 @@ impl PciPlatformWake for AcpiPciPlatform {
         if let Some(adev) = self.companion.as_ref() {
             self.with_power((), || self.pm.acpi_remove_pm_notifier(adev));
         }
+    }
+
+    /// `acpi_pci_bridge_d3`.
+    fn bridge_d3(&self) -> bool {
+        self.with_power(false, || {
+            let shallow = |adev: &AcpiDevice| {
+                self.pm
+                    .acpi_dev_power_state_for_wake(adev)
+                    .is_some_and(|state| state <= ACPI_STATE_D2)
+            };
+            if let Some(adev) = self.companion.as_deref() {
+                // With `_S0W`, that object decides.
+                if shallow(adev) {
+                    return false;
+                }
+                if adev.power_manageable() {
+                    return true;
+                }
+            }
+            // `pcie_find_root_port`: the last bridge below the host bridge,
+            // or the port itself.
+            let bridges = &self.upstream[..self.upstream.len().saturating_sub(1)];
+            let root = match bridges.last() {
+                Some(root) if shallow(root) => return false,
+                Some(root) => root,
+                None => match self.companion.as_ref() {
+                    Some(adev) => adev,
+                    None => return false,
+                },
+            };
+            // Without a wakeup GPE it cannot report a card from D3.
+            root.can_wakeup() && self.property_is_one(root, "HotPlugSupportInD3")
+        })
+    }
+
+    fn delays(&self) -> FirmwareDelays {
+        self.delays
+    }
+
+    fn storage_d3(&self) -> bool {
+        self.with_power(false, || {
+            self.companion
+                .as_ref()
+                .is_some_and(|adev| self.property_is_one(adev, "StorageD3Enable"))
+        })
+    }
+
+    /// `acpi_pci_need_resume`.
+    fn need_resume(&self, bridge: bool, may_wakeup: bool) -> bool {
+        let asleep = crate::acpi_device_pm::acpi_target_system_state() != ACPI_STATE_S0;
+        // Firmware may be confused by a bridge that sleeps before S3.
+        if bridge && asleep {
+            return true;
+        }
+        let Some(adev) = self.companion.as_ref().filter(|c| c.power_manageable()) else {
+            return false;
+        };
+        if let Some(wakeup) = adev.wakeup() {
+            if may_wakeup != (wakeup.prepare_count != 0) {
+                return true;
+            }
+        }
+        asleep && adev.dsw_present()
     }
 
     fn d3cold_supported(&self) -> bool {
@@ -499,6 +619,19 @@ impl PciPlatformWake for DeferredAcpiPciPlatform {
     }
     fn d3cold_supported(&self) -> bool {
         self.get().is_some_and(|p| p.d3cold_supported())
+    }
+    fn bridge_d3(&self) -> bool {
+        self.get().is_some_and(|p| p.bridge_d3())
+    }
+    fn need_resume(&self, bridge: bool, may_wakeup: bool) -> bool {
+        self.get()
+            .is_some_and(|p| p.need_resume(bridge, may_wakeup))
+    }
+    fn delays(&self) -> FirmwareDelays {
+        self.get().map(|p| p.delays()).unwrap_or_default()
+    }
+    fn storage_d3(&self) -> bool {
+        self.get().is_some_and(|p| p.storage_d3())
     }
     fn pr3_present(&self) -> Option<bool> {
         if pci_wake::delegated_authority().is_err() {

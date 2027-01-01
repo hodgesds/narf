@@ -317,6 +317,20 @@ pool. Failed unmap invalidation pins the owner instead of recycling pages.
   with its block devices, partitions and `/dev/nvme*` nodes, and fails the
   resume rather than serving a different disk under the old registrations; the
   new controller binds on the next probe.
+  The PCI layer then puts the function into D3. In suspend-to-idle `suspend`
+  can keep the controller on instead (`imp::sleep`, the host-managed half of
+  Linux `nvme_suspend`): the queues stay, the controller goes to power state
+  NPSS, and the PCI state saved through `PciDevPm` keeps the PCI layer from the
+  function. That needs NPSS above 0, ASPM on both ends of the link and no
+  `NVME_QUIRK_SIMPLE_SUSPEND`. The quirks (`imp::quirks`) come from the PCI ID,
+  the machine, `acpi_storage_d3` (an AMD machine with low-power S0, or
+  `StorageD3Enable` in `_DSD`; not with `nvme.noacpi`, nor with
+  `NVME_QUIRK_FORCE_NO_SIMPLE_SUSPEND`), `nvme.quirks=VID:DID:name,^name-…` on
+  the command line, and the model and firmware. `no_apst`, `no_deepest_ps` and
+  `disable_write_zeroes` act too. A controller that refuses
+  the state is shut down after all. `resume` sets the old power state again, or
+  resets the controller when that fails. Hibernation always shuts down
+  (`nvme_simple_suspend`).
   From the start of `suspend` new requests are held back (Linux
   `nvme_start_freeze` / `nvme_quiesce_io_queues`), and the commands at the
   device get up to 30 s to finish (`nvme_wait_freeze_timeout`); the teardown

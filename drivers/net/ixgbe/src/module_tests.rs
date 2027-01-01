@@ -35,6 +35,7 @@ const IXGBE_TDH0: u64 = 0x06010;
 const IXGBE_TDT0: u64 = 0x06018;
 const IXGBE_TXDCTL0: u64 = 0x06028;
 const IXGBE_MAXFRS: u64 = 0x04268;
+const IXGBE_DMATXCTL: u64 = 0x04A80;
 const IXGBE_FCTRL: u64 = 0x05080;
 const IXGBE_RXCTRL: u64 = 0x03000;
 const IXGBE_CTRL_EXT: u64 = 0x00018;
@@ -48,10 +49,17 @@ const IXGBE_RAL0: u64 = 0x0A200;
 const IXGBE_RAH0: u64 = 0x0A204;
 const IXGBE_CTRL: u64 = 0x00000;
 const IXGBE_EERD: u64 = 0x10010;
+const IXGBE_FWSM: u64 = 0x10148;
+const IXGBE_AUTOC2: u64 = 0x042A8;
+const IXGBE_MSCA: u64 = 0x0425C;
+const IXGBE_MSRWD: u64 = 0x04260;
 const IXGBE_SECRXSTAT: u64 = 0x08D04;
+const IXGBE_WUC: u64 = 0x05800;
+const IXGBE_WUFC: u64 = 0x05808;
 
 const IXGBE_CTRL_LNK_RST: u32 = 0x0000_0008;
 const IXGBE_CTRL_RST: u32 = 0x0400_0000;
+const IXGBE_DMATXCTL_TE: u32 = 0x1;
 const IXGBE_CTRL_GIO_DIS: u32 = 0x0000_0004;
 const IXGBE_CTRL_EXT_DRV_LOAD: u32 = 0x1000_0000;
 const IXGBE_TXDCTL_ENABLE: u32 = 0x0200_0000;
@@ -68,7 +76,18 @@ const IXGBE_GPIE_MSIX_MODE: u32 = 0x0000_0010;
 const IXGBE_GPIE_EIAME: u32 = 0x4000_0000;
 const IXGBE_LINKS_UP: u32 = 0x4000_0000;
 const IXGBE_LINKS_SPEED_10G: u32 = 0x3000_0000;
+const IXGBE_WUC_PME_EN: u32 = 0x0000_0002;
+const IXGBE_WUFC_MAG: u32 = 0x0000_0002;
 const IXGBE_EERD_DONE: u32 = 0x0000_0002;
+const IXGBE_FWSM_FW_MODE_PT: u32 = 0x0000_0004;
+const IXGBE_AUTOC2_LINK_DISABLE_ON_D3_MASK: u32 = 0x5000_0000;
+const IXGBE_AUTOC2_LINK_DISABLE_MASK: u32 = 0x7000_0000;
+const IXGBE_MSCA_WRITE: u32 = 0x0400_0000;
+const IXGBE_MSCA_READ: u32 = 0x0C00_0000;
+const IXGBE_MSCA_MDI_COMMAND: u32 = 0x4000_0000;
+/// `MDIO_CTRL1` of `MDIO_MMD_VEND1`, and the low-power bit in it.
+const PHY_VEND1_CTRL1: u32 = 30 << 16;
+const IXGBE_MDIO_PHY_SET_LOW_POWER_MODE: u16 = 0x0800;
 const IXGBE_RXDADV_ERR_CE: u32 = 0x0100_0000;
 const IXGBE_RXDADV_ERR_OSE: u32 = 0x1000_0000;
 const IXGBE_RXDADV_ERR_TCPE: u32 = 0x4000_0000;
@@ -76,6 +95,8 @@ const IXGBE_RXD_STAT_DD: u32 = 0x01;
 const IXGBE_RXD_STAT_EOP: u32 = 0x02;
 
 const DEV_82599_KX4: u16 = 0x10F7;
+const DEV_82599_KR: u16 = 0x1517;
+const DEV_X540: u16 = 0x1528;
 const DMA_BASE: u64 = 0x7_0000_0000;
 const DMA_SPAN: u64 = 1 << 16;
 const MAC: [u8; 6] = [0x00, 0x1b, 0x21, 0xaa, 0xbb, 0xcc];
@@ -86,6 +107,10 @@ const MAC: [u8; 6] = [0x00, 0x1b, 0x21, 0xaa, 0xbb, 0xcc];
 struct Port {
     did: u16,
     regs: BTreeMap<u64, u32>,
+    /// NVM words other than 0: without any, no LESM and no DEVICE_CAPS bits.
+    eeprom: BTreeMap<u16, u16>,
+    /// The PHY at MDIO address 0, by MMD << 16 | register.
+    phy: BTreeMap<u32, u16>,
     dma: Vec<Vec<u8>>,
     tx_complete: bool,
     msix: bool,
@@ -100,6 +125,13 @@ struct Port {
     tx_frames: Vec<Vec<u8>>,
     rx_frames: Vec<Vec<u8>>,
     txdctl_writes: Vec<u32>,
+    /// How often the MAC was reset.
+    resets: u32,
+    /// `narf_register_device_pm`, `narf_netif_set_ethtool_callback`.
+    sleep_callback: usize,
+    ethtool_callback: usize,
+    /// `device_set_wakeup_enable` as the driver left it.
+    wakeup: Option<bool>,
 }
 
 struct Model {
@@ -151,12 +183,32 @@ impl Port {
     fn write(&mut self, off: u64, value: u32) {
         let stored = match off {
             IXGBE_CTRL if value & (IXGBE_CTRL_RST | IXGBE_CTRL_LNK_RST) != 0 => {
-                // The reset self-clears and takes GIO_DIS with it.
+                // The reset self-clears and takes GIO_DIS and the receive
+                // filter with it.
+                self.resets += 1;
+                self.regs.remove(&IXGBE_FCTRL);
                 value & !(IXGBE_CTRL_RST | IXGBE_CTRL_LNK_RST | IXGBE_CTRL_GIO_DIS)
             }
             IXGBE_EERD => {
-                // Every NVM word reads 0: no LESM, no DEVICE_CAPS bits.
-                IXGBE_EERD_DONE
+                let word = self.eeprom.get(&((value >> 2) as u16 & 0x3FFF));
+                IXGBE_EERD_DONE | (u32::from(word.copied().unwrap_or(0)) << 16)
+            }
+            IXGBE_MSCA => {
+                let at = value & 0x001F_FFFF;
+                let here = value & 0x03E0_0000 == 0;
+                match value & IXGBE_MSCA_READ {
+                    IXGBE_MSCA_READ => {
+                        let known = self.phy.get(&at).copied().unwrap_or(0);
+                        let data = if here { known } else { 0xFFFF };
+                        self.regs.insert(IXGBE_MSRWD, u32::from(data) << 16);
+                    }
+                    IXGBE_MSCA_WRITE if here => {
+                        let data = self.reg(IXGBE_MSRWD) as u16;
+                        self.phy.insert(at, data);
+                    }
+                    _ => {}
+                }
+                value & !IXGBE_MSCA_MDI_COMMAND
             }
             IXGBE_TXDCTL0 => {
                 self.txdctl_writes.push(value);
@@ -517,6 +569,54 @@ extern "C" fn narf_netif_set_link_info(
     0
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32 {
+    assert_eq!(cookie, dev);
+    with_port(dev, |p| p.sleep_callback = callback);
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn narf_pci_pm_op(dev: u64, op: u32, arg: u32) -> i32 {
+    assert_eq!(op, 4, "device_set_wakeup_enable");
+    with_port(dev, |p| p.wakeup = Some(arg != 0));
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_set_ethtool_callback(
+    dev: u64,
+    ifindex: u32,
+    version: u32,
+    callback: usize,
+    cookie: u64,
+    _: *const u8,
+    names_len: usize,
+) -> i32 {
+    assert_eq!((version, cookie, names_len), (2, dev, 0));
+    with_port(dev, |p| {
+        assert_eq!(ifindex, p.ifindex);
+        p.ethtool_callback = callback;
+    });
+    0
+}
+
+/// `ETH_OP_SET_WOL`.
+fn set_wol(token: u64, wolopts: u32) -> i32 {
+    let mut info = [0u8; 16];
+    info[4..8].copy_from_slice(&wolopts.to_ne_bytes());
+    let mut len = 0;
+    ethtool(
+        token,
+        27,
+        info.as_ptr(),
+        info.len(),
+        core::ptr::null_mut(),
+        0,
+        &mut len,
+    )
+}
+
 fn send(token: u64, frame: &[u8]) -> i32 {
     net_tx(token, frame.as_ptr(), frame.len())
 }
@@ -794,6 +894,144 @@ fn link_down_is_published_and_gates_tx() {
         Some((1, 10_000, 2))
     );
     assert_eq!(send(token, &[0u8; 60]), 0);
+}
+
+/// `__ixgbe_shutdown` and `ixgbe_resume`, with registers that are gone after
+/// the sleep.
+#[test]
+fn a_sleep_arms_the_magic_packet_and_resume_programs_the_port_again() {
+    let _g = serial();
+    let token = new_port(DEV_82599_KX4);
+    with_port(token, |p| p.msix = true);
+    assert_eq!(probe_c(token, 0), 0);
+    let state = device_state(token).unwrap();
+    // Every KX4 board wakes, by the magic packet at first.
+    assert_eq!(state.wol(), (0x2e, 0x20));
+    with_port(token, |p| {
+        assert_eq!(p.sleep_callback, system_sleep as usize);
+        assert_eq!(p.ethtool_callback, ethtool as usize);
+        assert_eq!(p.wakeup, Some(true));
+    });
+    assert_eq!(set_wol(token, 1), -95, "no link change");
+    assert_eq!(send(token, &[1u8; 60]), 0);
+
+    let resets = with_port(token, |p| p.resets);
+    // A pass that runs is waited for.
+    state.rx_busy.store(true, Ordering::Release);
+    assert_eq!(system_sleep(token, 1, 0), 1);
+    state.rx_busy.store(false, Ordering::Release);
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    assert_eq!(send(token, &[2u8; 60]), -100);
+    assert_eq!(set_wol(token, 0), -16);
+    let rings = with_port(token, |p| {
+        // `ixgbe_down`.
+        assert!(p.resets > resets);
+        assert_eq!(p.reg(IXGBE_DMATXCTL) & IXGBE_DMATXCTL_TE, 0);
+        assert_eq!(p.reg(IXGBE_FCTRL) & IXGBE_FCTRL_UPE, 0);
+        assert_eq!(p.reg(IXGBE_WUFC), IXGBE_WUFC_MAG);
+        assert_eq!(p.reg(IXGBE_WUC), IXGBE_WUC_PME_EN);
+        assert_eq!(p.reg(IXGBE_RXCTRL) & IXGBE_RXCTRL_RXEN, 0);
+        assert_eq!(p.reg(IXGBE_TXDCTL0) & IXGBE_TXDCTL_ENABLE, 0);
+        assert_eq!(p.reg(IXGBE_RXDCTL0) & IXGBE_RXDCTL_ENABLE, 0);
+        assert_eq!(p.reg(IXGBE_CTRL_EXT) & IXGBE_CTRL_EXT_DRV_LOAD, 0);
+        assert_ne!(p.reg(IXGBE_CTRL) & IXGBE_CTRL_GIO_DIS, 0);
+        assert_ne!(p.reg(IXGBE_FCTRL) & IXGBE_FCTRL_MPE, 0);
+        assert_eq!(p.reg(IXGBE_AUTOC2) & IXGBE_AUTOC2_LINK_DISABLE_MASK, 0);
+        assert_eq!(p.link.last(), Some(&(0, 0, 0)));
+        let rings = (p.tx_ring(), p.rx_ring());
+        p.regs.clear();
+        p.regs
+            .insert(IXGBE_LINKS, IXGBE_LINKS_UP | IXGBE_LINKS_SPEED_10G);
+        rings
+    });
+    // The poller and the vector touch nothing meanwhile.
+    assert_eq!(datapath_poll(token), 0);
+    assert_eq!(datapath_irq(token), 0);
+    assert_eq!(with_port(token, |p| p.regs.len()), 1);
+
+    assert_eq!(system_sleep(token, 2, 0), 0);
+    with_port(token, |p| {
+        assert_eq!((p.reg(IXGBE_WUFC), p.reg(IXGBE_WUC)), (0, 0));
+        assert_eq!((p.tx_ring(), p.rx_ring()), rings);
+        assert_eq!((p.reg(IXGBE_TDH0), p.reg(IXGBE_TDT0)), (0, 0));
+        assert_eq!(p.reg(IXGBE_RDT0), (RX_RING_LEN - 1) as u32);
+        assert_eq!(p.reg(IXGBE_MAXFRS) >> 16, 1518);
+        assert_ne!(p.reg(IXGBE_RXCTRL) & IXGBE_RXCTRL_RXEN, 0);
+        assert_ne!(p.reg(IXGBE_CTRL_EXT) & IXGBE_CTRL_EXT_DRV_LOAD, 0);
+        assert_eq!(
+            p.reg(IXGBE_RAL0).to_le_bytes(),
+            [MAC[0], MAC[1], MAC[2], MAC[3]]
+        );
+        assert_eq!(p.reg(IXGBE_RAH0) >> 31, 1);
+        assert_eq!(p.reg(IXGBE_IVAR0) & 0xFFFF, 0x8080);
+        assert_eq!((p.reg(IXGBE_EIAC), p.reg(IXGBE_EIMS_EX0)), (1, 1));
+        let dd_eop = IXGBE_RXD_STAT_DD | IXGBE_RXD_STAT_EOP;
+        p.rx_complete(0, dd_eop, 60, &[3; 60]);
+    });
+    assert_eq!(datapath_poll(token), 0);
+    assert_eq!(send(token, &[4u8; 60]), 0);
+    with_port(token, |p| {
+        assert_eq!(p.link.last(), Some(&(1, 10_000, 2)));
+        assert_eq!(p.rx_frames, std::vec![std::vec![3u8; 60]]);
+        assert_eq!(p.tx_frames.last(), Some(&std::vec![4u8; 60]));
+    });
+
+    // With no filter nothing is armed.
+    assert_eq!(set_wol(token, 0), 0);
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    with_port(token, |p| {
+        assert_eq!(p.wakeup, Some(false));
+        assert_eq!((p.reg(IXGBE_WUFC), p.reg(IXGBE_WUC)), (0, 0));
+    });
+    assert_eq!(system_sleep(token, 2, 0), 0);
+}
+
+/// `ixgbe_stop_mac_link_on_d3_82599`: a port that does not wake drops its link
+/// in D3 where the EEPROM lets the core clock stop, unless the firmware needs
+/// the link.
+#[test]
+fn a_sleep_without_wake_options_drops_the_link_in_d3() {
+    let _g = serial();
+    let token = new_port(DEV_82599_KR);
+    // EEPROM control word 2, core clock disable.
+    with_port(token, |p| p.eeprom.insert(1, 2));
+    assert_eq!(probe_c(token, 0), 0);
+    let autoc2 = |mask: u32| with_port(token, |p| p.reg(IXGBE_AUTOC2)) & mask;
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    assert_eq!(
+        autoc2(IXGBE_AUTOC2_LINK_DISABLE_MASK),
+        IXGBE_AUTOC2_LINK_DISABLE_ON_D3_MASK
+    );
+    assert_eq!(system_sleep(token, 2, 0), 0);
+    assert_eq!(autoc2(IXGBE_AUTOC2_LINK_DISABLE_MASK), 0);
+
+    with_port(token, |p| p.regs.insert(IXGBE_FWSM, IXGBE_FWSM_FW_MODE_PT));
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    assert_eq!(autoc2(IXGBE_AUTOC2_LINK_DISABLE_MASK), 0);
+    assert_eq!(system_sleep(token, 2, 0), 0);
+}
+
+/// `ixgbe_set_copper_phy_power`: the X540's PHY sleeps with a port that does
+/// not wake, and the link service powers it up again.
+#[test]
+fn a_sleep_without_wake_options_powers_the_x540_phy_down() {
+    let _g = serial();
+    let token = new_port(DEV_X540);
+    with_port(token, |p| {
+        // STAT2 "present" and the ID of the PMA/PMD.
+        p.phy
+            .extend([(0x1_0008, 0x8000), (0x1_0002, 0x0154), (0x1_0003, 0x0200)]);
+    });
+    assert_eq!(probe_c(token, 0), 0);
+    let low_power = || {
+        let ctrl1 = with_port(token, |p| p.phy.get(&PHY_VEND1_CTRL1).copied());
+        ctrl1.unwrap_or(0) & IXGBE_MDIO_PHY_SET_LOW_POWER_MODE != 0
+    };
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    assert!(low_power());
+    assert_eq!(system_sleep(token, 2, 0), 0);
+    assert_eq!(datapath_poll(token), 0);
+    assert!(!low_power());
 }
 
 #[test]

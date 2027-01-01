@@ -78,6 +78,12 @@ pub mod bcm2835_mbox;
 /// Pi 4): two mark-space channels registered into the
 /// `narf_pwm` controller registry by DT phandle.
 pub mod bcm2835_pwm;
+/// BCM4775 GNSS model for panther (Pixel 7 D4, #5729):
+/// DT admission, GPIO handshake, opaque-SSP fail-closed
+/// gate, NMEA GGA/RMC fix decode.
+pub mod bcm4775_gnss;
+#[cfg(target_arch = "x86_64")]
+mod button_pm;
 #[cfg(target_arch = "x86_64")]
 pub mod buttons;
 #[cfg(target_arch = "x86_64")]
@@ -95,6 +101,10 @@ pub mod ec_hotkeys;
 pub mod edac;
 pub mod fan;
 pub mod gpio_dt;
+/// GS201 clock providers (CMU_TOP/APM/MISC + stock vendor
+/// node, Pixel 7 Wave A #5677): DT-bound, ignore-unused by
+/// default; binds nothing where the nodes are absent.
+pub mod gs201_clk;
 /// Alder Lake GNA / Shared SRAM / eSPI — identified, bind refused
 /// until a real driver exists (#3828 census slice A).
 #[cfg(target_arch = "x86_64")]
@@ -396,6 +406,11 @@ pub fn register_initcalls() {
     // Stage::Device walk registers the provider before
     // PL011/I2C/SPI/SDHCI resolve their clocks.
     bcm2835_cprman::register_dt_driver();
+    // gs201-clk: claim the GS201/GS101 CMU clock-controller
+    // nodes (and the stock vendor node) on DT boards (Pixel
+    // 7); binds nothing where absent. Parent rates resolve
+    // lazily by phandle, so CMU probe order does not matter.
+    gs201_clk::register_dt_driver();
     // bcm2835-aux-clk: claim the AUX gate-clock node on
     // DT boards (Pi 4); binds nothing where absent. The
     // node sits ahead of its consumers (mini-UART,
@@ -464,6 +479,7 @@ pub fn register_initcalls() {
     });
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "acpi-buttons", || {
+        button_pm::init();
         buttons::init();
         InitResult::Ok
     });

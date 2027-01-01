@@ -740,7 +740,8 @@ fresh wake already takes, and a task's creation, as Linux's
 run — is oldest, allocation-free. It samples a CPU only while that CPU is
 inside its executor (`dbg_cpu_in_executor`: `run_forever`,
 `run_until_empty` or a `poll_one_round`, task polls included; a per-CPU
-depth and entry cycle written on executor entry and exit, never per poll),
+depth and entry cycle written on executor entry and exit and after a sleep of the
+system, never per poll),
 and counts no stamp from before the entry. `dbg_task_origin` names a queued or parked
 task's future and spawn site; `origin_comm` is the kthread-style name the
 reports print for a kernel task.
@@ -2412,12 +2413,13 @@ reports runnable work-kind counts, RT reservation, next deadline, state, and
 cumulative hard-IRQ/NMI cycles. It is a governor input, never a frequency
 control callback.
 
-#### 3.5.1 Parking secondary CPUs for hibernation
+#### 3.5.1 Parking secondary CPUs for a sleep of the system
 
 ```rust
 pub fn cpu_park(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
 pub fn cpu_unpark(id: CpuId, cap: &Cap<CpuLifecycle, Invoke>) -> Result<(), HotPlugError>;
 pub struct PhysicalHooks { pub stop: unsafe fn(u32), pub restart: unsafe fn(u32) -> bool }
+pub fn set_parked_idle(idle: fn() -> bool);            // how a parked CPU waits, by power/
 pub fn set_physical_hooks(hooks: PhysicalHooks);       // installed by frame/ after start_aps
 pub unsafe fn stop_parked(id: CpuId) -> bool;          // x86_64: INIT, then smp::mark_offline
 pub unsafe fn restart_parked(id: CpuId) -> bool;       // x86_64: trampoline again, INIT-SIPI-SIPI
@@ -2438,6 +2440,13 @@ it may be stopped. So a parked CPU holds no lock and runs no task.
 idle bit) on entry, and the restarted executor picks up its queue. A restart
 works in a restored hibernation image too: the trampoline is reinstalled
 first, because low memory may hold the boot kernel's copy.
+
+Suspend-to-idle parks the CPUs and does not stop them. A parked CPU stays online,
+takes interrupts and halts between them. While the system is suspended to idle it
+waits as the function of `set_parked_idle` does instead, which is called with
+interrupts off, holds no lock when it waits, and returns false for the plain halt.
+`touch_stall_watchdog()` (`touch_all_softlockup_watchdogs`) says that no CPU
+served its queue on purpose up to now; the stall watchdog counts from there.
 
 ### 3.6 Workqueues (`narf_scheduler::workqueue`, Linux `kernel/workqueue.c`)
 

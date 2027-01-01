@@ -192,6 +192,12 @@ fn leds_changed(_: u16) {
 /// Global registry of bound USB keyboards.
 static USB_KEYBOARDS: crate::xhci::PerController<Vec<UsbKeyboard>> = crate::per_controller_vec!();
 
+/// Whether a report-protocol keyboard is bound on `slot_id`.
+pub(super) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    let bound = USB_KEYBOARDS.of(controller).lock();
+    bound.iter().any(|b| b.slot_id == slot_id)
+}
+
 /// Lock-free count of bound keyboards.
 pub static ATTACHED_USB_KBD_COUNT: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);

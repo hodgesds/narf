@@ -27,7 +27,7 @@ narf-event-bus   = { path = "../event_bus" }
 narf-kernel-test = { path = "../verification/kernel-test" }
 
 [features]
-kernel-test = []
+kernel-test = ["narf-acpi/kernel-test"]
 
 [lints]
 workspace = true

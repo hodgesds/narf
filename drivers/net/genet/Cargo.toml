@@ -19,10 +19,10 @@ path = "src/lib.rs"
 default = ["builtin"]
 module = ["dep:narf-module-rt"]
 builtin = [
-    "dep:narf-drivers-net-core", "dep:narf-bus", "dep:narf-console", "dep:narf-interrupts",
+    "dep:narf-drivers-net-core", "dep:narf-bus", "dep:narf-clk", "dep:narf-console", "dep:narf-interrupts",
     "dep:narf-drivers", "dep:narf-firmware-fdt", "dep:narf-io",
     "dep:narf-kernel-test", "dep:narf-lib", "dep:narf-memory",
-    "dep:narf-net", "dep:narf-scheduler", "dep:narf-time", "dep:narf-regulator",
+    "dep:narf-net", "dep:narf-power", "dep:narf-scheduler", "dep:narf-time", "dep:narf-regulator",
 ]
 
 [dependencies]
@@ -30,6 +30,7 @@ narf-module-rt = { path = "../../../modules/rt", optional = true }
 narf-driver-macros = { path = "../../../driver-macros" }
 narf-drivers-net-core = { path = "../core", optional = true }
 narf-bus          = { path = "../../../bus", optional = true }
+narf-clk          = { path = "../../../clk", optional = true }
 narf-console      = { path = "../../../console", optional = true }
 narf-drivers      = { path = "../..", optional = true }
 narf-firmware-fdt = { path = "../../../firmware/fdt", optional = true }
@@ -39,6 +40,7 @@ narf-kernel-test  = { path = "../../../verification/kernel-test", optional = tru
 narf-lib          = { path = "../../../lib", optional = true }
 narf-memory       = { path = "../../../memory", optional = true }
 narf-net          = { path = "../../../net", optional = true }
+narf-power        = { path = "../../../power", optional = true }
 narf-scheduler    = { path = "../../../scheduler", optional = true }
 narf-time         = { path = "../../../time", optional = true }
 narf-regulator    = { path = "../../../regulator", optional = true }

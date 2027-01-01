@@ -29,6 +29,11 @@ pub const fn dci_for(ep_addr: u8) -> u8 {
     }
 }
 
+/// The address of the IN endpoint `dci`.
+pub(crate) const fn in_address(dci: u8) -> u8 {
+    0x80 | (dci >> 1)
+}
+
 /// Issue a bulk-OUT transfer on the endpoint identified by `ep_addr`.
 /// Returns the number of bytes the controller reports as transferred
 /// (i.e. `data.len() - residue`).

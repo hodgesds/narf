@@ -555,3 +555,22 @@ kernel_test_in!(
     "drivers/gpu/dcn-stream",
     stream_blank_defers_to_vblank_and_resets_steering_after_stop
 );
+
+/// The front end takes the pixels of the named generator, and nothing else of
+/// its control register changes.
+fn stream_connects_its_front_end_to_the_otg() -> TestResult {
+    let mut e = engine(1);
+    let control = (DIG_FE_CNTL + STRIDE) as usize;
+    e.io.values[control] = 0x0100_0004;
+    if e.connect_to_otg(2).is_err() || e.io.values[control] != 0x0100_0002 {
+        return TestResult::Fail("the source of the front end");
+    }
+    if e.connect_to_otg(4) != Err(Error::Invalid) {
+        return TestResult::Fail("a generator that is not there");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-stream",
+    stream_connects_its_front_end_to_the_otg
+);

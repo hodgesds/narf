@@ -153,6 +153,10 @@ pub(crate) trait Camera: Send + Sync {
     type Transfer: Send + Sync;
     /// Its nodes; `None` once it is gone.
     fn nodes(&self) -> Option<Vec<usize>>;
+    /// How often it was reset and went on, which ends every transfer.
+    fn resets(&self) -> u32 {
+        0
+    }
     /// Have the controller ask for up to `len` bytes at `endpoint`.
     fn begin(
         &self,
@@ -188,12 +192,22 @@ pub(crate) async fn listen<C: Camera>(camera: C, endpoint: EndpointConfig, butto
     );
     let mut transfer: Option<C::Transfer> = None;
     let (mut failed, mut seen) = (false, 0);
+    let mut resets = camera.resets();
     while let Some(nodes) = camera.nodes() {
         let (used, times) = uses(&nodes);
         // What the camera has to say is heard after a use too that is over already.
         let wanted = (used || times != seen) && !crate::uvc::pm_quiesced();
         seen = times;
         failed &= wanted;
+        let now = camera.resets();
+        if now != resets {
+            // `uvc_status_resume`: what waited is gone, and the next one is as good as
+            // the first.
+            (resets, failed) = (now, false);
+            if let Some(transfer) = transfer.take() {
+                camera.stop(transfer).await;
+            }
+        }
         if wanted && !failed && transfer.is_none() {
             transfer = camera.begin(endpoint, STATUS_LEN).await;
             failed = transfer.is_none();
@@ -308,6 +322,7 @@ pub(crate) const OPEN_TRIES: u32 = 100;
 mod tests {
     use super::*;
     use alloc::collections::VecDeque;
+    use core::sync::atomic::{AtomicU32, Ordering};
     use narf_drivers_video::uvc::ControlId;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
@@ -370,6 +385,8 @@ mod tests {
         said: &'a IrqSafeSpinLock<VecDeque<Result<Vec<u8>, ()>>>,
         /// How many transfers were begun, and how many taken back.
         transfers: &'a IrqSafeSpinLock<(u32, u32)>,
+        /// How often somebody still asks for its resets before there is one.
+        until_reset: &'a AtomicU32,
     }
 
     impl Camera for Fake<'_> {
@@ -379,6 +396,13 @@ mod tests {
             let used = self.used.lock().pop_front()?;
             narf_drivers_video::devfs_bridge::__use_for_test(self.node, used);
             Some(alloc::vec![self.node])
+        }
+
+        fn resets(&self) -> u32 {
+            let left = self.until_reset.load(Ordering::Relaxed);
+            self.until_reset
+                .store(left.saturating_sub(1), Ordering::Relaxed);
+            u32::from(left == 0)
         }
 
         async fn begin(&self, endpoint: EndpointConfig, len: usize) -> Option<()> {
@@ -404,7 +428,7 @@ mod tests {
 
     /// A transfer waits at the endpoint as long as the camera is in use, and is
     /// taken back when the last use ends. After a failure there is none before the
-    /// next use.
+    /// next use, or the reset that caused it.
     fn smoke_uvc_status_listens_while_the_camera_is_used() -> TestResult {
         use narf_drivers_video::devfs_bridge::{
             __use_for_test, get_device, register_video, unregister_video,
@@ -424,6 +448,7 @@ mod tests {
             companion: None,
         };
         let value = |value: u8| Ok(alloc::vec![1, 2, 0, 2, 0, value, 0]);
+        let until_reset = AtomicU32::new(u32::MAX);
         let run = |used: &[bool], said: Vec<Result<Vec<u8>, ()>>| {
             let used = IrqSafeSpinLock::new(used.iter().copied().collect());
             let said = IrqSafeSpinLock::new(VecDeque::from(said));
@@ -433,6 +458,7 @@ mod tests {
                 used: &used,
                 said: &said,
                 transfers: &transfers,
+                until_reset: &until_reset,
             };
             narf_scheduler::block_on_spin(listen(camera, endpoint, None));
             let counts = *transfers.lock();
@@ -443,6 +469,9 @@ mod tests {
         let ends = run(&[true, false, false], Vec::new());
         let fails = run(&[true; 3], alloc::vec![value(6), Err(()), value(7)]);
         let again = run(&[true, true, false, true], alloc::vec![Err(()), value(8)]);
+        // Once before the first transfer, and once with it.
+        until_reset.store(2, Ordering::Relaxed);
+        let reset = run(&[true; 3], alloc::vec![Err(()), value(9)]);
         __use_for_test(node, false);
         unregister_video(node);
         if unused != ((0, 0), Some(0)) {
@@ -456,6 +485,9 @@ mod tests {
         }
         if again != ((2, 1), Some(8)) {
             return TestResult::Fail("the next use should listen anew");
+        }
+        if reset != ((3, 2), Some(9)) {
+            return TestResult::Fail("a camera that was reset should be heard again");
         }
         TestResult::Pass
     }

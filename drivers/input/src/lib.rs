@@ -19,12 +19,15 @@ pub mod alps;
 pub mod alps_otp_plan;
 pub mod alps_resolution;
 pub mod amd_sfh;
+pub mod cirrus_cs40l26a;
+pub mod focaltech_ft3658;
 pub mod goodix;
 pub mod goodix_berlin;
 pub mod goodix_berlin_dt;
 pub mod goodix_berlin_irq;
 pub mod goodix_gt9xx_config;
 pub mod goodix_gt9xx_irq;
+pub mod gpio_keys;
 pub mod hid_desc_validate;
 pub mod hid_elan;
 pub mod hid_generic;
@@ -44,6 +47,7 @@ pub mod hid_rmi;
 pub mod hid_sensor;
 pub mod hid_sensor_pub;
 pub mod i2c_hid;
+mod i2c_hid_acpi;
 pub mod i2c_hid_bind;
 pub mod i2c_hid_keyboard;
 pub mod i2c_hid_pm;
@@ -56,6 +60,8 @@ pub mod i2c_hid_transport;
 pub mod i8042;
 #[cfg(target_arch = "x86_64")]
 pub mod i8042_mouse;
+#[cfg(target_arch = "x86_64")]
+mod i8042_pm;
 pub mod iio_core;
 pub mod intel_ish;
 pub mod playstation;
@@ -187,9 +193,9 @@ fn register_i8042_initcalls() {
         if !init_ok {
             return InitResult::NotPresent;
         }
-        // Device-PM registration (#770): suspend disables both PS/2
-        // channels, resume re-scans + re-enables them. Covers the
-        // mouse channel too (same controller, same "i8042" entry).
+        // Device-PM registration (#770): what suspend does to both PS/2
+        // channels, and resume, which re-scans + re-enables them. Covers
+        // the mouse channel too (same controller, same "i8042" entry).
         i8042::register_device_pm();
         // Polled receive for a prompt that runs before interrupts are on.
         let _ = narf_input::register_keyboard_poller(i8042::poll);
@@ -199,6 +205,7 @@ fn register_i8042_initcalls() {
         // dispatch table is safe (just stores a fn ptr).
         let irq_ok = install_isa_irq(1, "i8042-kbd", on_irq1_safe);
         narf_input::I8042_KBD_IRQ_ROUTED.store(irq_ok, core::sync::atomic::Ordering::Release);
+        i8042_pm::KBD.start(i8042_pm::keyboard_wakes_by_default());
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
@@ -226,6 +233,7 @@ fn register_i8042_initcalls() {
         // dispatch table.
         let irq_ok = install_isa_irq(12, "i8042-aux", on_irq12_safe);
         narf_input::I8042_MOUSE_IRQ_ROUTED.store(irq_ok, core::sync::atomic::Ordering::Release);
+        i8042_pm::AUX.start(false);
         i8042_mouse::start_recovery_task();
         let _ = writeln!(
             narf_console::Writer,

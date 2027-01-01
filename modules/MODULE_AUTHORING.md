@@ -231,7 +231,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_kfree` | `(*mut u8, usize, usize) -> ()` | must repeat the exact size and align |
 | `narf_monotonic_ns` | `() -> u64` | monotonic clock |
 | `narf_register_pci_driver` | `(*const u8, usize, u16, u16, usize) -> i32` | register a PCI ID and C-ABI probe callback |
-| `narf_register_usb_driver` | `(*const u8, usize, u16, u16, u16, u8, u8, u8, usize) -> i32` | name, `match_flags`, vendor, product, interface class/subclass/protocol, probe; flags as Linux `usb_device_id` (1 VID/PID, 2 class, 4 subclass, 8 protocol). Offered only devices no built-in driver claimed; `-ENODEV` without a USB stack |
+| `narf_register_usb_driver` | `(*const u8, usize, u16, u16, u16, u8, u8, u8, usize) -> i32` | name, `match_flags`, vendor, product, interface class/subclass/protocol, probe; flags as Linux `usb_device_id` (1 VID/PID, 2 class, 4 subclass, 8 protocol), plus 16 for a driver that goes on after a reset of the device (see [System sleep and shutdown](#system-sleep-and-shutdown)) and 32 for one whose device may suspend while nobody uses it (`narf_usb_autopm_get`). Offered only devices no built-in driver claimed; `-ENODEV` without a USB stack |
 | `narf_register_sdio_driver` | `(*const u8, usize, u16, u16, u8, usize) -> i32` | register an SDIO function-driver match: vendor/device ids, function F1..=F7, C-ABI probe callback |
 | `narf_register_dt_driver` | `(*const u8, usize, *const u8, usize, usize) -> i32` | register a Devicetree driver match on one `compatible` string; C-ABI probe callback |
 | `narf_pci_prepare_probe` | `(u64) -> i32` | park inherited PCI decoding/mastering and enter D0 before BAR/DMA setup; refused once live resources exist |
@@ -261,7 +261,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_usb_netif_set_ipv4` | `(u64, u32, *const u8, *const u8, u32) -> i32` | stamp out-of-band IPv4 address/gateway/MTU (MBIM bearer) and raise carrier; requires `NetIface` |
 | `narf_usb4_native_control` | `(u64, *mut u32) -> i32` | cached platform USB4 `_OSC` grant mask (USB3/DP/PCIe/XDomain bits) for a live PCI NHI token; `-19` refused/foreign; requires `BusDevice` |
 | `narf_pci_firmware_query` | `(u64, u32, u32, *mut u8, usize, *mut usize) -> i32` | fixed Intel Wi-Fi BIOS query on the calling module's bound PCI device; requires `BusDevice`; source 1 ACPI key 1..12, source 2 Intel Wi-Fi DSM function 0..255, source 3 EFI catalog key 1..17; see below |
-| `narf_mlx4_reset` | `(u64) -> i32` | claim/reset a fresh ConnectX-3 PF, restoring kernel-captured PCI state |
+| `narf_mlx4_reset` | `(u64) -> i32` | claim/reset a fresh ConnectX-3 PF, or one whose RESUME callback runs, restoring kernel-captured PCI state |
 | `narf_msix_enable` | `(u64) -> i32` | discover/retain MSI-X; `-95` when unsupported; requires `BusDevice` |
 | `narf_device_pm_register` | `(u64, usize) -> i32` | register a NIC PM callback `extern "C" fn(device, event) -> errno`, pinned through the live module/domain gate; requires `BusDevice` |
 | `narf_pci_power` | `(u64, u32, u32) -> i32` | saved PCI/MSI-X lifecycle for module NICs: park, D3hot, restore D0, enable DMA, query PME / ASPM policy, disable unsafe endpoint L1; requires `BusDevice` |
@@ -394,6 +394,9 @@ So the surface is small and grows deliberately. Today:
 | `narf_blk_fill` | `(u64, u64, usize, *const u8, usize) -> i32` | inside a read request: copy module memory into the request (USB drivers) |
 | `narf_blk_fetch` | `(u64, u64, usize, *mut u8, usize) -> i32` | inside a write request: copy request bytes into module memory (USB drivers) |
 | `narf_usb_wait` | `(u64, u64, u64) -> i32` | wait up to 1 s for a callback-less bulk/interrupt request, polling it inline |
+| `narf_usb_autopm_get` | `(u64, usize, u64, *mut u64) -> i32` | keep the device awake, and wake it if runtime PM has suspended it (Linux `usb_autopm_get_interface`): completion, cookie, request id. The request ends once the device is awake; its length is 1 if the device was reset for that. Without it a request to a suspended device is `-113`. Requests to a disk of the driver need none |
+| `narf_usb_autopm_put` | `(u64) -> i32` | the end of one `narf_usb_autopm_get`; `-22` without one |
+| `narf_usb_needs_remote_wakeup` | `(u64, u32) -> i32` | 1 if the device has to wake the host by itself while it is suspended (Linux `needs_remote_wakeup`); one that cannot stays awake |
 | `narf_udelay` | `(u64) -> i32` | busy-wait 1 ns–1 s while the kernel sleep pumps keep ticking |
 | `narf_preempt_disable` / `narf_preempt_enable` | `() -> ()` | keep the CPU for the calling upcall, as the holder of a lock that others spin for must; nests; undone when the upcall returns |
 | `narf_sleep_lock_begin` / `narf_sleep_lock_end` | `() -> ()` | around a lock the upcall may sleep with, from before the attempt until after the release; nests; undone when the upcall returns |
@@ -1129,7 +1132,7 @@ kernel enters it through the module call gate, in task context, as
 | `event` | When | `arg` | Return |
 |---|---|---|---|
 | 1 suspend | async system-PM prepare, before device interrupts are gated | 0 suspend-to-idle, 3 S3, 4 S4 | 0 done, 1 still running, or `-errno` |
-| 2 resume | after the synchronous device resume restored the transport | 0 | as suspend |
+| 2 resume | after the synchronous device resume restored the transport | 0, or 1 for a USB device that was reset | as suspend |
 | 3 shutdown | reboot / power-off | 0 | ignored |
 
 Suspend and resume are polled. Start the work on the module's executor on
@@ -1143,6 +1146,26 @@ system otherwise idle: drive your executor yourself (as `narf_module_exit`
 does) until the device is in reset, within a fixed budget. The registration
 goes inert when the device context is retired. `ath11k.ko` is the first
 user (`drivers/wireless/ath11k/src/ath11k/iface_module.rs`).
+
+A PCI function sleeps in D3, as Linux's PCI bus has it: after suspend returned
+0 for every device the kernel saves its configuration and puts it there, and
+before resume it is in D0 again with its configuration, MSI and MSI-X. Program
+the registers behind the BARs again on resume and touch none of them in
+between. A function that the driver left in a low-power state is not touched.
+D3 arms PME when the driver enabled wakeup (`narf_pci_pm_op`).
+
+If the device has disks (`narf_blk_register`), register the callback before
+them. The kernel then holds new requests back from before suspend until after
+resume, except for S4, and no request runs when suspend is called.
+
+A USB device may lose its state in the sleep. By default it is unbound then and
+probed again. A driver that can go on (Linux `reset_resume`) sets flag 16 in
+`narf_register_usb_driver`. If the same device is still there, the kernel
+resets it, sets its configuration and the endpoints of the last
+`narf_usb_configure` again, and resume gets `arg` 1. Everything else that the
+driver told the device is lost. An error from that resume has the device probed
+again. A driver with a request still pending or with an alternate setting
+selected is always probed again. `drivers/usb/storage` is the worked example.
 
 ## Live DMA rings and unload
 

@@ -3,7 +3,6 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
-use narf_aml::Value;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// A `_DSM` that answers function 0 with a fixed mask per UUID (or fails)
@@ -32,6 +31,9 @@ fn name(uuid: [u8; 16]) -> &'static str {
     }
 }
 impl Dsm for Fake {
+    fn path(&self) -> &str {
+        "\\_SB.PEP"
+    }
     fn call(&mut self, uuid: [u8; 16], revision: u64, function: u32) -> Option<Value> {
         if function == 0 {
             let (_, mask) = self.masks.iter().find(|(u, _)| *u == uuid)?;
@@ -134,3 +136,86 @@ fn lps0_masks_quirks_and_intel() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/lps0", lps0_masks_quirks_and_intel);
+
+fn package<const N: usize>(values: [Value; N]) -> Value {
+    Value::Package(narf_aml::shared_vec_of(values))
+}
+fn text(value: &str) -> Value {
+    Value::String(value.into())
+}
+const fn int(value: u64) -> Value {
+    Value::Integer(value)
+}
+fn constraint(path: &str, min_dstate: u8) -> Constraint {
+    Constraint {
+        path: String::from(path),
+        min_dstate,
+    }
+}
+
+/// `lpi_device_get_constraints_amd` and `lpi_device_get_constraints`: the entries
+/// that are enabled and complete, in the firmware's two shapes.
+fn lps0_constraints_follow_the_firmware_lists() -> TestResult {
+    let amd = [
+        int(0),
+        int(3),
+        package([
+            package([int(1), text("\\_SB_.PCI0.GP17.XHC0"), int(0), int(3)]),
+            package([int(0), text("\\_SB_.PCI0.GP17.XHC1"), int(0), int(3)]),
+            package([int(1), text("\\_SB_.PCI0.GP17.ACP_"), int(0), int(4)]),
+            package([int(1), text("\\_SB_.PCI0.LPC0"), int(0), int(0)]),
+            package([int(1)]),
+        ]),
+        // "Duplicate constraints list".
+        package([package([int(1), text("\\_SB_.PCI0.GPP0"), int(0), int(3)])]),
+    ];
+    if constraints_amd(&amd)
+        != [
+            constraint("\\_SB.PCI0.GP17.XHC0", 3),
+            constraint("\\_SB.PCI0.GP17.ACP", 4),
+        ]
+    {
+        return TestResult::Fail("AMD's list");
+    }
+    let intel = [
+        package([
+            text("\\_SB_.PCI0.XHC_"),
+            int(1),
+            package([int(0), package([int(0xff), int(3)])]),
+        ]),
+        package([
+            text("\\_SB_.PCI0.SATA"),
+            int(0),
+            package([int(0), package([int(0xff), int(3)])]),
+        ]),
+        // "Incomplete constraint defined".
+        package([text("\\_SB_.PCI0.HECI"), int(1), package([int(0)])]),
+    ];
+    if constraints_intel(&intel) != [constraint("\\_SB.PCI0.XHC", 3)] {
+        return TestResult::Fail("Intel's list");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/lps0", lps0_constraints_follow_the_firmware_lists);
+
+/// `lpi_check_constraints`: a device that is not down far enough is named with
+/// both states, and one that is down says nothing.
+fn lps0_names_the_device_that_is_up() -> TestResult {
+    if constraint_message(3, true, 0).as_deref()
+        != Some("LPI: Constraint not met; min power state:D3hot current power state:D0")
+    {
+        return TestResult::Fail("a device in D0 was not named");
+    }
+    // A device in an unknown state is not known to be up.
+    if [3, 4, 0xff]
+        .into_iter()
+        .any(|state| constraint_message(3, true, state).is_some())
+    {
+        return TestResult::Fail("a device that is down was named");
+    }
+    if constraint_message(3, false, 0).as_deref() != Some("LPI: Device not power manageable") {
+        return TestResult::Fail("a device without power management");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/lps0", lps0_names_the_device_that_is_up);

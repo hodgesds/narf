@@ -15,13 +15,27 @@
 //! A module build links ONLY these KSYMTAB imports — no kernel crates — so the
 //! `.ko`'s undefined-symbol set stays within the exported ABI (cargo narf's `nm -u`
 //! gate enforces it).
+//!
+//! A system sleep stops the port and arms the wake-up filters as the built-in
+//! driver does (`e1000_wol.rs`); resume resets the controller and builds the
+//! rings again (`__e1000_shutdown`, `e1000_resume`).
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use crate::sleep;
+use crate::wake::{self, WakeOnLan};
+
+/// Wake-on-LAN of a classic 8254x, as the built-in driver has it.
+#[path = "e1000_wol.rs"]
+mod wol;
 
 /// Intel.
 const E1000_VENDOR: u16 = 0x8086;
 /// 82540EM — QEMU's default e1000.
 const E1000_DEV_82540EM: u16 = 0x100E;
+/// Boards of the built-in driver that `wol` treats in a way of their own.
+const E1000_DEV_82544GC: u16 = 0x100C;
+const E1000_DEV_82545EM: u16 = 0x100F;
 
 // e1000 register offsets and legacy descriptor bits. This deliberately mirrors
 // the built-in driver's minimal 82540 path without importing its Rust ABI.
@@ -45,6 +59,9 @@ const E1000_TDT: u64 = 0x3818;
 const E1000_RAL0: u64 = 0x5400;
 const E1000_RAH0: u64 = 0x5404;
 
+// The names of the built-in driver, for `wol`.
+use self::{E1000_CTRL as REG_CTRL, E1000_RCTL as REG_RCTL, E1000_STATUS as REG_STATUS};
+
 const RAH_AV: u32 = 1 << 31;
 
 const CTRL_SLU: u32 = 1 << 6;
@@ -56,6 +73,8 @@ const RCTL_UPE: u32 = 1 << 3;
 const RCTL_MPE: u32 = 1 << 4;
 const RCTL_BAM: u32 = 1 << 15;
 const RCTL_SECRC: u32 = 1 << 26;
+/// The receive word without its enable bit: this datapath takes every frame.
+const RCTL_CONFIG: u32 = RCTL_UPE | RCTL_MPE | RCTL_BAM | RCTL_SECRC;
 const RXD_STAT_DD: u8 = 1 << 0;
 const RXD_STAT_EOP: u8 = 1 << 1;
 const TXD_CMD_EOP: u8 = 1 << 0;
@@ -96,6 +115,13 @@ struct DeviceState {
     /// recovery reset (Linux `e1000_init_hw` -> `e1000_init_rx_addrs`).
     ral: AtomicU32,
     rah: AtomicU32,
+    /// Between the suspend and the resume of a system sleep.
+    asleep: AtomicBool,
+    /// `device_can_wakeup`, the filters that the EEPROM asks for
+    /// (`eeprom_wol`) and the ones to arm (`wol`).
+    can_wake: AtomicBool,
+    eeprom_wol: AtomicU32,
+    wufc: AtomicU32,
     tx_bufs: [AtomicU64; TX_RING_LEN],
     tx_addrs: [AtomicU64; TX_RING_LEN],
     rx_bufs: [AtomicU64; RX_RING_LEN],
@@ -119,6 +145,10 @@ impl DeviceState {
             irq_armed: AtomicBool::new(false),
             ral: AtomicU32::new(0),
             rah: AtomicU32::new(0),
+            asleep: AtomicBool::new(false),
+            can_wake: AtomicBool::new(false),
+            eeprom_wol: AtomicU32::new(0),
+            wufc: AtomicU32::new(0),
             tx_bufs: [const { AtomicU64::new(0) }; TX_RING_LEN],
             tx_addrs: [const { AtomicU64::new(0) }; TX_RING_LEN],
             rx_bufs: [const { AtomicU64::new(0) }; RX_RING_LEN],
@@ -332,12 +362,7 @@ fn program_rings(dev: u64, bar: u64, tx_ring_addr: u64, rx_ring_addr: u64) -> Re
     mmio_write(dev, bar, E1000_RDLEN, (RX_RING_LEN * DESC_LEN) as u32)?;
     mmio_write(dev, bar, E1000_RDH, 0)?;
     mmio_write(dev, bar, E1000_RDT, (RX_RING_LEN - 1) as u32)?;
-    mmio_write(
-        dev,
-        bar,
-        E1000_RCTL,
-        RCTL_EN | RCTL_UPE | RCTL_MPE | RCTL_BAM | RCTL_SECRC,
-    )
+    mmio_write(dev, bar, E1000_RCTL, RCTL_EN | RCTL_CONFIG)
 }
 
 /// Recover from a TX descriptor that never completed (Linux
@@ -442,6 +467,7 @@ fn service_reset(state: &DeviceState, dev: u64, bar: u64) -> i32 {
             0
         }
         Err(errno) => {
+            state.reset_pending.store(false, Ordering::Release);
             log("e1000(.ko): TX timeout reset failed; datapath stays down\n");
             errno
         }
@@ -461,8 +487,12 @@ fn transmit_frame(state: &DeviceState, frame: &[u8]) -> i32 {
     {
         return -11; // -EAGAIN
     }
-    // Re-check under `tx_busy`: a timeout or reset may have closed the
-    // datapath after the unlocked check above.
+    // Re-check under `tx_busy`: a timeout, a reset or a system sleep may have
+    // closed the datapath after the unlocked check above.
+    if state.asleep.load(Ordering::Acquire) {
+        state.tx_busy.store(false, Ordering::Release);
+        return -100; // -ENETDOWN
+    }
     if !state.ready.load(Ordering::Acquire) {
         state.tx_busy.store(false, Ordering::Release);
         return -90;
@@ -642,6 +672,10 @@ extern "C" fn datapath_poll(dev_token: u64) -> i32 {
 }
 
 fn datapath_poll_locked(state: &DeviceState, dev_token: u64) -> i32 {
+    if state.asleep.load(Ordering::Acquire) {
+        // The poller stays for after the sleep. The registers stay alone.
+        return 0;
+    }
     let bar = state.bar0.load(Ordering::Acquire);
     if state.reset_pending.load(Ordering::Acquire) {
         let rc = service_reset(state, dev_token, bar);
@@ -783,6 +817,7 @@ extern "C" fn probe_c(dev_token: u64, _reserved: u64) -> i32 {
         return -5;
     }
 
+    init_wake(state, dev_token, bar0);
     if let Err(errno) = init_dma_rings(state, dev_token, bar0) {
         return errno;
     }
@@ -861,8 +896,187 @@ extern "C" fn probe_c(dev_token: u64, _reserved: u64) -> i32 {
         return -5;
     }
 
+    if let Err(errno) = sleep::register(dev_token, system_sleep) {
+        return errno;
+    }
+    if wake::offer(dev_token, ifindex, state, ethtool).is_err() {
+        log("e1000(.ko): no ethtool operations; wake on LAN keeps its default\n");
+    }
+
     log("e1000(.ko): DMA rings + copy-mode netif live in selected frame\n");
     0
+}
+
+/// The registers of one 82540EM, as `wol` drives them. A register that cannot be
+/// read has every bit set, as one of a device that is gone.
+#[derive(Debug)]
+struct Bank {
+    dev: u64,
+    bar: u64,
+}
+
+impl wol::Registers for Bank {
+    fn read32(&self, offset: u64) -> u32 {
+        mmio_read(self.dev, self.bar, offset).unwrap_or(u32::MAX)
+    }
+    fn write32(&self, offset: u64, value: u32) {
+        let _ = mmio_write(self.dev, self.bar, offset, value);
+    }
+    fn delay_us(&self, us: u64) {
+        // SAFETY: mask 0 with expected 1 never matches, so this is a delay
+        // through the kernel's responsive wait primitive.
+        let _ = unsafe {
+            narf_mmio_wait32(
+                self.dev,
+                self.bar,
+                E1000_STATUS,
+                0,
+                1,
+                us.saturating_mul(1_000),
+            )
+        };
+    }
+}
+
+fn classic(dev: u64, bar: u64) -> wol::Classic<Bank> {
+    wol::Classic {
+        regs: Bank { dev, bar },
+        did: E1000_DEV_82540EM,
+    }
+}
+
+/// The Wake-on-LAN half of `e1000_probe`: the magic packet wakes when the
+/// EEPROM says so.
+fn init_wake(state: &DeviceState, dev: u64, bar: u64) {
+    let eeprom_wol = classic(dev, bar).eeprom_wol();
+    // A function that has no PME refuses the flag.
+    let can_wake = wake::set_wakeup_enable(dev, false);
+    state.can_wake.store(can_wake, Ordering::Release);
+    state.eeprom_wol.store(eeprom_wol, Ordering::Release);
+    state.wufc.store(eeprom_wol, Ordering::Release);
+}
+
+/// `e1000_get_wol` and `e1000_set_wol`.
+impl WakeOnLan for DeviceState {
+    fn wol(&self) -> (u32, u32) {
+        let nic = classic(
+            self.dev_token.load(Ordering::Acquire),
+            self.bar0.load(Ordering::Acquire),
+        );
+        nic.wol(
+            self.eeprom_wol.load(Ordering::Acquire),
+            self.can_wake.load(Ordering::Acquire),
+            self.wufc.load(Ordering::Acquire),
+        )
+    }
+
+    fn set_wol(&self, wolopts: u32) -> Result<bool, i32> {
+        let (supported, _) = self.wol();
+        if supported == 0 || !self.can_wake.load(Ordering::Acquire) {
+            return if wolopts == 0 { Ok(false) } else { Err(-95) };
+        }
+        if wolopts & !supported != 0 {
+            return Err(-95);
+        }
+        self.wufc.store(wol::filters(wolopts), Ordering::Release);
+        Ok(wolopts != 0)
+    }
+}
+
+extern "C" fn ethtool(
+    token: u64,
+    op: u32,
+    request: *const u8,
+    request_len: usize,
+    reply: *mut u8,
+    reply_cap: usize,
+    reply_len: *mut usize,
+) -> i32 {
+    let Some(state) = device_state(token) else {
+        return -19;
+    };
+    if state.asleep.load(Ordering::Acquire) {
+        return -16;
+    }
+    let call = wake::Call {
+        op,
+        request,
+        request_len,
+        reply,
+        reply_cap,
+        reply_len,
+    };
+    // SAFETY: the arguments of this very callback.
+    unsafe { wake::answer(token, state, &call) }
+}
+
+/// The callback of a system sleep.
+extern "C" fn system_sleep(token: u64, event: u32, _arg: u32) -> i32 {
+    let Some(state) = device_state(token) else {
+        return -19;
+    };
+    let bar = state.bar0.load(Ordering::Acquire);
+    match event {
+        sleep::SUSPEND => suspend(state, token, bar),
+        sleep::RESUME => resume(state, token, bar),
+        _ => 0,
+    }
+}
+
+/// `__e1000_shutdown`: stop the port and arm the wake-up filters.
+fn suspend(state: &DeviceState, dev: u64, bar: u64) -> i32 {
+    // No pass starts from here on; wait for those that run.
+    state.asleep.store(true, Ordering::Release);
+    let (Some(_tx), Some(_rx)) = (sleep::claim(&state.tx_busy), sleep::claim(&state.rx_busy))
+    else {
+        return sleep::AGAIN;
+    };
+    if !state.ready.load(Ordering::Acquire) && !state.reset_pending.load(Ordering::Acquire) {
+        // A port that is down has nothing to stop.
+        state.asleep.store(false, Ordering::Release);
+        return 0;
+    }
+    if let Err(errno) = quiesce_device(dev, bar) {
+        log("e1000(.ko): the port did not stop for a sleep\n");
+        let _ = wake_up(state, dev, bar);
+        return errno;
+    }
+    let wufc = if state.can_wake.load(Ordering::Acquire) {
+        state.wufc.load(Ordering::Acquire)
+    } else {
+        0
+    };
+    classic(dev, bar).suspend(wufc, RCTL_CONFIG);
+    // As in Linux, the last word is ethtool's, not that of sysfs.
+    wake::set_wakeup_enable(dev, wufc != 0);
+    0
+}
+
+/// `e1000_resume`.
+fn resume(state: &DeviceState, dev: u64, bar: u64) -> i32 {
+    if !state.asleep.load(Ordering::Acquire) {
+        return 0;
+    }
+    match wake_up(state, dev, bar) {
+        Ok(()) => 0,
+        Err(errno) => errno,
+    }
+}
+
+/// Reset the controller, build the rings again as after a transmit timeout and
+/// let the passes run. A port that does not start stays down.
+fn wake_up(state: &DeviceState, dev: u64, bar: u64) -> Result<(), i32> {
+    let started = reset_controller(state, dev, bar);
+    if started.is_ok() {
+        classic(dev, bar).resume();
+    } else {
+        log("e1000(.ko): no restart after a sleep; interface down\n");
+        let _ = quiesce_device(dev, bar);
+    }
+    state.reset_pending.store(false, Ordering::Release);
+    state.ready.store(started.is_ok(), Ordering::Release);
+    state.asleep.store(false, Ordering::Release);
+    started
 }
 
 /// Register e1000's primary match through the kernel ABI.
@@ -932,3 +1146,7 @@ pub fn exit() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "module_tests.rs"]
+mod tests;

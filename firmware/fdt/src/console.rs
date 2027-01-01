@@ -81,6 +81,11 @@ pub enum ConsoleKind {
     Pl011,
     /// `brcm,bcm2835-aux-uart`, the BCM2835/BCM2711 mini-UART.
     Bcm2835Aux,
+    /// No usable UART: the tree describes none the early console
+    /// can drive (Pixel 7/GS201: Exynos UARTs, disabled, no
+    /// PL011 — #5675). The framebuffer console is the output;
+    /// nothing may poke a guessed UART address.
+    None,
 }
 
 /// The boot console UART, whichever family `stdout-path` named (or

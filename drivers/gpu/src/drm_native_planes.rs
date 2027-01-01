@@ -445,6 +445,7 @@ pub fn plane_state(card: &Card, id: u32) -> Option<PlaneState> {
         src_h: src.3,
         in_fence_fd: None,
         props: Some(p.props),
+        damage: Default::default(),
     })
 }
 
@@ -1485,6 +1486,7 @@ pub fn setcrtc_planes(
         src_h: mode.1,
         in_fence_fd: None,
         props: Some(primary.props),
+        damage: Default::default(),
     };
     let overlays: Vec<PlaneState> = overlay_ids(card)
         .into_iter()
@@ -1583,6 +1585,7 @@ mod tests {
             src_h: src.1,
             in_fence_fd: None,
             props: None,
+            damage: Default::default(),
         }
     }
 
@@ -2214,6 +2217,7 @@ mod tests {
             src_h: size.1,
             in_fence_fd: None,
             props: None,
+            damage: Default::default(),
         }
     }
     fn mode_1080p(_: u32) -> Option<crate::Mode> {

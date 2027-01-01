@@ -342,7 +342,12 @@ aarch64 ACPI boot (#3222): `aarch64::early_efi_rsdp` records the EFI
 handoff + configuration tables before `parse_raw` so the frame can
 parse MADT/GTDT/SPCR and consume ACPI live (ACPI-preferred, DT
 fallback); `aarch64::select_spcr_console` adopts an SPCR PL011 as
-the boot console when the boot page tables map it Device.
+the boot console when the boot page tables map it Device. A
+devicetree with no usable UART and no EFI handoff selects no
+UART at all (`ConsoleKind::None`, Pixel 7/GS201 #5675), and a
+presentable, geometry-valid `simple-framebuffer` node becomes
+`BootInfo::framebuffer` with its region reserved out of the
+allocator.
 
 ## 4. Invariants & safety properties
 

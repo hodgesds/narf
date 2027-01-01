@@ -30,6 +30,7 @@ use crate::pci::{
 use crate::queue::{
     keepable, settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE,
 };
+use crate::sleep::{park, unpark, Calls, Parked, QueueSlot, Users};
 
 /// `VIRTIO_VSOCK_F_STREAM` (bit 0): stream socket type support.
 /// Negotiated when offered (#4106); the negotiated state is
@@ -231,6 +232,10 @@ pub struct VirtioVsockPci {
     rx_notify_off: u16,
     tx_notify_off: u16,
     pub irq_vector: Option<u8>,
+    negotiated: u64,
+    /// The packets in progress. A system sleep waits for them.
+    users: Users,
+    parked: IrqSafeSpinLock<Option<Parked>>,
     /// F_STREAM was negotiated at bring-up.
     pub stream_negotiated: bool,
     msix: Option<narf_bus::MsixTable>,
@@ -251,6 +256,8 @@ impl core::fmt::Debug for VirtioVsockPci {
 /// and combine them on receive.
 const RX_PREPOST: u16 = 16;
 const RX_BUF_LEN: u32 = 1024;
+/// How long a sender waits for the device.
+const SEND_MS: u64 = 1_000;
 
 impl VirtioVsockPci {
     /// Full bring-up: walk caps, reset, negotiate VERSION_1,
@@ -369,6 +376,9 @@ impl VirtioVsockPci {
             rx_notify_off,
             tx_notify_off,
             irq_vector: None,
+            negotiated,
+            users: Users::new(),
+            parked: IrqSafeSpinLock::new(None),
             stream_negotiated,
             msix: None,
             ready: true,
@@ -391,6 +401,51 @@ impl VirtioVsockPci {
         Ok(v)
     }
 
+    fn queues(&self) -> [(u16, &QueueSlot); 3] {
+        [
+            (0, &self.rx_queue),
+            (1, &self.tx_queue),
+            (2, &self.ev_queue),
+        ]
+    }
+
+    /// `virtio_vsock_freeze`, after the packets in progress. A sender gets
+    /// `NoQueues` until the restore.
+    pub(crate) fn freeze(&self) -> Result<(), VirtioPciError> {
+        if !self.users.close(2 * SEND_MS) {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
+        // SAFETY: the driver owns the device, and nobody uses it.
+        match unsafe { park(&self.common, &self.queues()) } {
+            Ok(parked) => {
+                *self.parked.lock() = Some(parked);
+                Ok(())
+            }
+            Err(error) => {
+                self.users.open();
+                Err(error)
+            }
+        }
+    }
+
+    /// `virtio_vsock_restore`.
+    pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
+        let Some(parked) = self.parked.lock().take() else {
+            return Ok(());
+        };
+        // SAFETY: the driver owns the device and the queue memory.
+        unsafe { unpark(&self.common, self.negotiated, parked, &self.queues()) }?;
+        if let Some(q) = self.rx_queue.lock().as_mut() {
+            let len = 4096 / u32::from(RX_PREPOST);
+            q.post_receive(self.rx_pool.dma_addr().raw(), RX_PREPOST, len);
+        }
+        let off = u64::from(self.rx_notify_off) * u64::from(self.notify_off_multiplier);
+        // SAFETY: identity-mapped notify region.
+        unsafe { self.notify.write16(off, 0) };
+        self.users.open();
+        Ok(())
+    }
+
     /// Send a single vsock packet — `hdr` carries the destination
     /// (`dst_cid`/`dst_port`) and op; `payload` is the data, which
     /// may be empty for control ops (REQUEST/RESPONSE/RST/SHUTDOWN).
@@ -401,6 +456,7 @@ impl VirtioVsockPci {
             return Err(VirtioPciError::QueueTooSmall);
         }
         hdr.len = payload.len() as u32;
+        let _user = self.users.enter().ok_or(VirtioPciError::NoQueues)?;
         let _gate = self.tx_gate.lock();
         // Free what earlier timed-out packets left with the device.
         settle_abandoned(&self.tx_queue);
@@ -455,7 +511,7 @@ impl VirtioVsockPci {
                 };
                 matches!(elem, Some((id, _)) if id == head as u32)
             },
-            narf_time::Deadline::after_ms(1_000),
+            narf_time::Deadline::after_ms(SEND_MS),
         );
         if q_err {
             return Err(VirtioPciError::NoQueues);
@@ -479,6 +535,7 @@ impl VirtioVsockPci {
     /// Re-posts the descriptor for further use, and passes over a packet
     /// that is no vsock packet.
     pub fn recv(&self) -> Option<(VsockHdr, alloc::vec::Vec<u8>)> {
+        let _user = self.users.enter()?;
         for _ in 0..RX_PREPOST {
             let (id, len) = {
                 let mut g = self.rx_queue.lock();
@@ -551,6 +608,9 @@ impl VirtioVsockPci {
 
     /// Drain any device-posted events on the eventq.
     pub fn drain_events(&self) -> usize {
+        let Some(_user) = self.users.enter() else {
+            return 0;
+        };
         let mut n = 0;
         loop {
             let elem = {
@@ -637,6 +697,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // SAFETY: same.
     let _ = unsafe { dev.enable_msix(&cap, &device) };
     *CONTROLLER.lock() = Some(Arc::new(dev));
+    let sleep = Calls {
+        freeze: || with_controller(VirtioVsockPci::freeze).unwrap_or(Ok(())),
+        restore: || with_controller(VirtioVsockPci::restore).unwrap_or(Ok(())),
+    };
+    crate::sleep::register("virtio-vsock", cap, device, sleep);
     Ok(())
 }
 

@@ -578,3 +578,151 @@ fn smoke_power_acpi_pci_link_allocate_from_prs() -> TestResult {
     }
 }
 kernel_test_in!("power/acpi", smoke_power_acpi_pci_link_allocate_from_prs);
+
+/// `_DSD` with property `name` = 1 in the package of `uuid`.
+fn dsd(uuid: [u8; 16], name: &str) -> Obj {
+    let property = Value::Package(narf_aml::shared_vec_of([
+        Value::String(narf_aml::SharedString::from(name)),
+        Value::Integer(1),
+    ]));
+    pkg(&[
+        Value::Buffer(narf_aml::shared_bytes(&uuid)),
+        Value::Package(narf_aml::shared_vec_of([property])),
+    ])
+}
+
+/// `acpi_pci_bridge_d3` for root port RP01, which has a wakeup GPE: the
+/// firmware's word on hot-plug in D3, its power methods, and `_S0W`.
+fn smoke_power_acpi_pci_bridge_d3() -> TestResult {
+    // 6211e2c0-58a3-4af3-90e1-927a4e0c55a4.
+    const HOTPLUG_IN_D3: [u8; 16] = [
+        0xc0, 0xe2, 0x11, 0x62, 0xa3, 0x58, 0xf3, 0x4a, 0x90, 0xe1, 0x92, 0x7a, 0x4e, 0x0c, 0x55,
+        0xa4,
+    ];
+    let bridge_d3 = |extra: &[(&'static str, Obj)]| {
+        let model = namespace(false);
+        for (path, object) in extra {
+            model.set(path, object.clone());
+        }
+        AcpiPciPlatform::with_pm(
+            Arc::new(AcpiPm::new(model)),
+            crate::bootstrap_power_authority(),
+            device(0, 0x1c),
+            0,
+            0,
+            &[0x1c << 3],
+        )
+        .map(|p| p.bridge_d3())
+    };
+    let dsd = (
+        "\\_SB.PCI0.RP01._DSD",
+        dsd(HOTPLUG_IN_D3, "HotPlugSupportInD3"),
+    );
+    let ps0 = ("\\_SB.PCI0.RP01._PS0", Obj::Method);
+    for (extra, want) in [
+        (alloc::vec![], false),
+        (alloc::vec![dsd.clone()], true),
+        (alloc::vec![ps0.clone()], true),
+        (
+            alloc::vec![dsd.clone(), ("\\_SB.PCI0.RP01._S0W", int(3))],
+            true,
+        ),
+        (alloc::vec![dsd, ("\\_SB.PCI0.RP01._S0W", int(2))], false),
+        (alloc::vec![ps0, ("\\_SB.PCI0.RP01._S0W", int(0))], false),
+    ] {
+        if bridge_d3(&extra) != Some(want) {
+            return TestResult::Fail("the port's D3 differs from acpi_pci_bridge_d3");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/acpi", smoke_power_acpi_pci_bridge_d3);
+
+/// `StorageD3Enable`, and `acpi_pci_need_resume` for a function that is
+/// suspended at run time with its wakeup off.
+fn smoke_power_acpi_pci_storage_d3_and_need_resume() -> TestResult {
+    use crate::acpi_device_pm::tests::Target;
+    // 5025030f-842f-4ab4-a561-99a5189762d0.
+    const NEEDS_D3: [u8; 16] = [
+        0x0f, 0x03, 0x25, 0x50, 0x2f, 0x84, 0xb4, 0x4a, 0xa5, 0x61, 0x99, 0xa5, 0x18, 0x97, 0x62,
+        0xd0,
+    ];
+    let Some(plain) = platform(&namespace(true), 0) else {
+        return TestResult::Fail("no ACPI platform");
+    };
+    let model = namespace(true);
+    model.set(
+        "\\_SB.PCI0.RP01.PXSX._DSD",
+        dsd(NEEDS_D3, "StorageD3Enable"),
+    );
+    model.set("\\_SB.PCI0.RP01.PXSX._PS0", Obj::Method);
+    let Some(p) = platform(&model, 0) else {
+        return TestResult::Fail("no ACPI platform");
+    };
+    if plain.storage_d3() || !p.storage_d3() {
+        return TestResult::Fail("StorageD3Enable was misread");
+    }
+    // Suspend-to-idle: only a wakeup setting that does not fit.
+    if plain.need_resume(false, true) || p.need_resume(false, false) || !p.need_resume(false, true)
+    {
+        return TestResult::Fail("need_resume at S0 differs from acpi_pci_need_resume");
+    }
+    let _target = Target;
+    crate::acpi_device_pm::acpi_pm_start(crate::acpi_device_pm::ACPI_STATE_S3);
+    // The device has `_DSW`, and firmware expects bridges in D0.
+    if !p.need_resume(false, false)
+        || !plain.need_resume(true, false)
+        || plain.need_resume(false, false)
+    {
+        return TestResult::Fail("need_resume at S3 differs from acpi_pci_need_resume");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_pci_storage_d3_and_need_resume
+);
+
+/// `pci_acpi_optimize_delay`: the host bridge's word on the reset, and the
+/// durations of the function itself, which win and only ever shorten.
+fn smoke_power_acpi_pci_delays() -> TestResult {
+    use crate::pci_pm::FirmwareDelays;
+    let delays = |extra: &[(&'static str, Obj)]| {
+        let model = namespace(true);
+        for (path, object) in extra {
+            model.set(path, object.clone());
+        }
+        platform(&model, 0).map(|p| p.delays())
+    };
+    let durations = |values: [u64; 5]| {
+        (
+            "\\_SB.PCI0.RP01.PXSX._DSM#9",
+            pkg(&values.map(Value::Integer)),
+        )
+    };
+    let reset = ("\\_SB.PCI0._DSM#8", int(1));
+    for (extra, d3hot_ms, d3cold_ms) in [
+        (alloc::vec![], None, None),
+        (alloc::vec![reset.clone()], None, Some(0)),
+        (
+            alloc::vec![durations([50_000, 0, 0, 3_999, 0])],
+            Some(3),
+            Some(50),
+        ),
+        (
+            alloc::vec![reset, durations([250_000, 0, 0, 10_000, 0])],
+            None,
+            Some(0),
+        ),
+    ] {
+        let want = FirmwareDelays {
+            d3hot_ms,
+            d3cold_ms,
+        };
+        if delays(&extra) != Some(want) {
+            return TestResult::Fail("the delays differ from pci_acpi_optimize_delay");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/acpi", smoke_power_acpi_pci_delays);

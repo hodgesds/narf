@@ -30,6 +30,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 mod aarch64_initrd;
 mod affected;
+/// Android boot image v4 packer for Pixel 7 (`panther`) bring-up (#5675).
+mod android_boot;
 /// `verification/specification/spec.md` §8's statistics, split out because
 /// they are the only part of cargo narf with unit tests — a wrong t-distribution
 /// tail invalidates every number that passes through it, silently.
@@ -154,6 +156,12 @@ pub(crate) enum BuildCmd {
     /// the host loader at `kexec -c -l` time, never embedded.
     #[command(name = "bzimage")]
     BzImage(bzimage_image::Args),
+    /// Pack the Pixel 7 (`panther`) Android boot image (header v4,
+    /// LZ4-legacy kernel, self-signed AVB hash footer) for the
+    /// unlocked `fastboot boot` path. Builds `--board panther`
+    /// unless `--kernel-image` names an already-flattened Image.
+    #[command(name = "android-boot-image")]
+    AndroidBootImage(android_boot::Args),
     /// Produce a bootable image.
     Image(BuildArgs),
     /// Produce a GRUB bundle. BIOS boots the generated Multiboot2 ELF
@@ -174,11 +182,11 @@ pub(crate) enum TestCmd {
     /// Cross-compile and run kernel tests under QEMU.
     Test(TestArgs),
     /// Run the fast, hardware-independent unit-test suite on the host.
-    HostTest,
+    HostTest(HostTestArgs),
     /// Cross-compile and boot under QEMU as a real init pass (no
     /// kernel-test feature), parsing serial output for panic markers
     /// and known success markers.
-    BootSmoke(BuildArgs),
+    BootSmoke(BootSmokeArgs),
 }
 
 #[derive(Subcommand)]
@@ -203,7 +211,7 @@ pub(crate) enum RunCmd {
 #[derive(Subcommand)]
 pub(crate) enum SmokeCmd {
     /// Live TCP/UDP/DNS network-stack smoke over virtio-net.
-    NetSmoke(BuildArgs),
+    NetSmoke(NetSmokeArgs),
     /// Off-box redis smoke over virtio-net.
     RedisSmoke(BuildArgs),
     /// Boot a CachyOS-layout btrfs root as an NVMe disk and wait for
@@ -302,6 +310,10 @@ pub(crate) enum CiCmd {
     /// NARF-written image (the kernel-test aggregate job runs this
     /// on the image the btrfs group uploaded).
     BtrfsPostflight(BtrfsPostflightArgs),
+    /// Build every kernel-test `.ko` fixture once into a directory
+    /// mirroring the guest paths, so prebuilt-image jobs stage them
+    /// without a toolchain (see `NARF_PREBUILT_FIXTURES`).
+    BuildTestFixtures(BuildTestFixturesArgs),
     /// Plan, validate, or prepare independently versioned crates for release.
     CrateRelease(crate_release::Args),
 }
@@ -329,6 +341,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
             BuildCmd::AttachModuleSignature(a) => Cmd::AttachModuleSignature(a),
             BuildCmd::EfiImage(a) => Cmd::EfiImage(a),
             BuildCmd::BzImage(a) => Cmd::BzImage(a),
+            BuildCmd::AndroidBootImage(a) => Cmd::AndroidBootImage(a),
             BuildCmd::Image(a) => Cmd::Image(a),
             BuildCmd::GrubImage(a) => Cmd::GrubImage(a),
             BuildCmd::IsoBoot(a) => Cmd::IsoBoot(a),
@@ -337,7 +350,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
         },
         TopCommand::Test(c) => match c {
             TestCmd::Test(a) => Cmd::Test(a),
-            TestCmd::HostTest => Cmd::HostTest,
+            TestCmd::HostTest(a) => Cmd::HostTest(a),
             TestCmd::BootSmoke(a) => Cmd::BootSmoke(a),
         },
         TopCommand::Run(c) => match c {
@@ -389,6 +402,7 @@ fn to_flat(cmd: TopCommand) -> Cmd {
             CiCmd::EmbeddedBudget(a) => Cmd::EmbeddedBudget(a),
             CiCmd::KernelTestGroups(a) => Cmd::KernelTestGroups(a),
             CiCmd::BtrfsPostflight(a) => Cmd::BtrfsPostflight(a),
+            CiCmd::BuildTestFixtures(a) => Cmd::BuildTestFixtures(a),
             CiCmd::CrateRelease(a) => Cmd::CrateRelease(a),
         },
         TopCommand::Disk(c) => match c {
@@ -399,6 +413,46 @@ fn to_flat(cmd: TopCommand) -> Cmd {
         TopCommand::Report(a) => Cmd::Report(a),
         TopCommand::Pkg(_) => unreachable!("pkg is dispatched in main() before to_flat()"),
     }
+}
+
+#[derive(clap::Args, Clone, Default)]
+pub(crate) struct HostTestArgs {
+    /// Comma-separated host-suite packages to run (see
+    /// `HOST_TEST_PACKAGES`); unset runs the whole suite. CI passes
+    /// the affected selection from `cargo narf ci affected`.
+    #[arg(long)]
+    packages: Option<String>,
+}
+
+#[derive(clap::Args, Clone)]
+pub(crate) struct BootSmokeArgs {
+    #[command(flatten)]
+    build: BuildArgs,
+    /// Boot this prebuilt kernel ELF instead of building one. The
+    /// image must already carry the `boot-smoke` feature.
+    #[arg(long)]
+    prebuilt: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Clone)]
+pub(crate) struct NetSmokeArgs {
+    #[command(flatten)]
+    build: BuildArgs,
+    /// Boot this prebuilt kernel ELF instead of building one. The
+    /// image must already carry `boot-init`, `firmware-allow-unsigned`
+    /// and `qemu-net` (the shared musl-demo image does).
+    #[arg(long)]
+    prebuilt: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Clone)]
+pub(crate) struct BuildTestFixturesArgs {
+    #[arg(long)]
+    arch: Arch,
+    /// Directory to write the fixture bundle into, mirroring the
+    /// guest paths (`lib/modules/...`).
+    #[arg(long)]
+    out: PathBuf,
 }
 
 #[derive(clap::Args)]
@@ -434,7 +488,7 @@ enum Cmd {
     /// This intentionally names an allowlist: crates that require the
     /// kernel linker script, privileged instructions, or QEMU belong in
     /// `cargo narf test test`, not in this gate.
-    HostTest,
+    HostTest(HostTestArgs),
     /// Collect diagnostics and file a bug report on GitHub
     /// (host-side Linux path only; see `crate::report`).
     Report(crate::report::ReportArgs),
@@ -453,6 +507,7 @@ enum Cmd {
     KernelTestGroups(KernelTestGroupsArgs),
     /// Host-side btrfs write-interop postflight on one image.
     BtrfsPostflight(BtrfsPostflightArgs),
+    BuildTestFixtures(BuildTestFixturesArgs),
     /// Plan, validate, or prepare independently versioned crates for release.
     /// This never uploads a crate or creates a git commit.
     CrateRelease(crate_release::Args),
@@ -483,6 +538,8 @@ enum Cmd {
     EfiImage(efi_image::Args),
     /// Emit a kexec-loadable bzImage (x86_64) from the kernel ELF.
     BzImage(bzimage_image::Args),
+    /// Pack the Pixel 7 (`panther`) Android boot image.
+    AndroidBootImage(android_boot::Args),
     /// Cross-compile and boot under QEMU.
     Run(BuildArgs),
     /// Cross-compile and run kernel tests under QEMU.
@@ -498,7 +555,7 @@ enum Cmd {
     /// and known success markers. Catches regressions that smoke
     /// tests miss because smokes exercise modules in isolation
     /// rather than the full boot flow.
-    BootSmoke(BuildArgs),
+    BootSmoke(BootSmokeArgs),
     /// Cross-compile and boot the mounted /mnt rootfs's
     /// `/lib/systemd/systemd` as REAL PID 1 (sets
     /// `init=/usr/lib/systemd/systemd` on the kernel cmdline, which makes
@@ -606,7 +663,7 @@ enum Cmd {
     /// `hostfwd` rules, round-trip payloads from the host through the guest
     /// server, and require the guest to resolve `example.com` through SLIRP's
     /// DNS proxy. Proves bidirectional TCP/UDP and DNS over virtio-net.
-    NetSmoke(BuildArgs),
+    NetSmoke(NetSmokeArgs),
     /// The same live TCP/UDP/DNS smoke over an exclusively module-driven
     /// QEMU e1000. Builds and ABI-stamps e1000.ko, stages it in an initramfs,
     /// loads it into an operator-selected driver frame before PCI probing,
@@ -1556,7 +1613,15 @@ pub(crate) struct BuildArgs {
     /// `-machine raspi4b` with an external DTB (see
     /// `raspi4b::boot_smoke`); every other command still boots on
     /// the generic `virt` machine, so the `-lse` baseline can be
-    /// exercised there too.
+    /// exercised there too. `panther` is the Pixel 7 (GS201,
+    /// Cortex-X1/A78/A55, ARMv8.2+): same target and `+lse`
+    /// baseline, but linked for DRAM at 0x8000_0000
+    /// (`KERNEL_LOAD_BASE` 0x8008_0000, physical relocation off),
+    /// built into its own target directory, and (non-debug)
+    /// built with the size profile (`[profile.panther]`,
+    /// opt-level "z") so the packed image fits the 64 MiB
+    /// Android boot partition. Requires `--arch=aarch64`;
+    /// conflicts with `--native`/`--kasan`.
     #[arg(long, value_enum, default_value_t = Board::Generic)]
     board: Board,
 
@@ -1884,7 +1949,10 @@ enum Arch {
 /// `aarch64-unknown-none` target, linker script, and boot path as
 /// generic aarch64 — only the CPU feature baseline differs.
 /// Daniel's call (2026-12-13, tracker #3565): drop `+lse` for the
-/// Pi target; every other aarch64 target is unchanged.
+/// Pi target; every other aarch64 target is unchanged. `panther`
+/// (Pixel 7, #5675) keeps the generic baseline and instead moves
+/// the link/load address to its DRAM window; see
+/// `kernel_rustflags`.
 #[derive(Clone, Copy, ValueEnum, Default, Debug, PartialEq, Eq)]
 enum Board {
     /// Standing per-arch baseline (aarch64: ARMv8.1 `+lse`).
@@ -1894,6 +1962,10 @@ enum Board {
     /// Raspberry Pi 4 (BCM2711, Cortex-A72, ARMv8.0): no LSE.
     #[value(name = "raspi4b")]
     Raspi4b,
+    /// Pixel 7 (GS201, Cortex-X1/A78/A55, ARMv8.2+): `+lse`,
+    /// DRAM at 0x8000_0000, linked at 0x8008_0000.
+    #[value(name = "panther")]
+    Panther,
 }
 
 impl Board {
@@ -1905,7 +1977,7 @@ impl Board {
     /// LL/SC fallbacks).
     fn aarch64_lse_feature(self) -> &'static str {
         match self {
-            Board::Generic => "target-feature=+lse",
+            Board::Generic | Board::Panther => "target-feature=+lse",
             Board::Raspi4b => "target-feature=-lse",
         }
     }
@@ -1924,6 +1996,17 @@ fn validate_board(arch: Arch, board: Board, native: bool, kasan: bool) -> Result
     }
     if board == Board::Raspi4b && kasan {
         bail!("--board raspi4b conflicts with --kasan (x86_64-only)");
+    }
+    if board == Board::Panther && arch != Arch::Aarch64 {
+        bail!("--board panther is the Pixel 7 (GS201) and requires --arch=aarch64");
+    }
+    if board == Board::Panther && native {
+        bail!(
+            "--board panther conflicts with --native: target-cpu=native describes the build host, not the GS201"
+        );
+    }
+    if board == Board::Panther && kasan {
+        bail!("--board panther conflicts with --kasan (x86_64-only)");
     }
     Ok(())
 }
@@ -1957,6 +2040,7 @@ fn variant_target_dir(root: &Path, board: Board, kasan: bool) -> PathBuf {
         match board {
             Board::Generic => root.join("target"),
             Board::Raspi4b => root.join("target").join("board-raspi4b"),
+            Board::Panther => root.join("target").join("board-panther"),
         }
     }
 }
@@ -4593,15 +4677,74 @@ fn effective_qemu_queues() -> usize {
 }
 
 fn workspace_root() -> Result<PathBuf> {
-    let manifest = std::env::var("CARGO_MANIFEST_DIR")
-        .context("CARGO_MANIFEST_DIR not set — run via `cargo narf`")?;
-    let root = Path::new(&manifest)
-        .parent()
-        .ok_or_else(|| anyhow!("manifest dir has no parent"))?
-        .parent()
-        .ok_or_else(|| anyhow!("manifest dir has no grandparent"))?
-        .to_path_buf();
-    Ok(root)
+    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
+        if !manifest.is_empty() {
+            let root = Path::new(&manifest)
+                .parent()
+                .ok_or_else(|| anyhow!("manifest dir has no parent"))?
+                .parent()
+                .ok_or_else(|| anyhow!("manifest dir has no grandparent"))?
+                .to_path_buf();
+            return Ok(root);
+        }
+    }
+    // The prebuilt CI binary is invoked directly as `cargo-narf`, not
+    // through cargo, so CARGO_MANIFEST_DIR is unset. It still runs inside
+    // a checkout: find the root from GITHUB_WORKSPACE or the cwd.
+    if let Ok(github_workspace) = std::env::var("GITHUB_WORKSPACE") {
+        if let Some(root) = workspace_root_from(Path::new(&github_workspace)) {
+            return Ok(root);
+        }
+    }
+    let cwd = std::env::current_dir().context("cannot read current directory")?;
+    workspace_root_from(&cwd).ok_or_else(|| {
+        anyhow!(
+            "CARGO_MANIFEST_DIR not set and no NARF checkout found from {} — \
+             run via `cargo narf` or from inside the checkout",
+            cwd.display()
+        )
+    })
+}
+
+/// The checkout root at or above `start`, identified by the cargo-narf
+/// manifest under it. `None` when `start` is outside a checkout.
+fn workspace_root_from(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| {
+            dir.join("Cargo.toml").is_file() && dir.join("build/cargo-narf/Cargo.toml").is_file()
+        })
+        .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod workspace_root_tests {
+    use super::*;
+
+    #[test]
+    fn finds_root_from_nested_dir_and_rejects_outside() {
+        let base = std::env::temp_dir().join(format!(
+            "narf-workspace-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let nested = base.join("build/cargo-narf/src");
+        std::fs::create_dir_all(&nested).expect("create nested");
+        std::fs::write(base.join("Cargo.toml"), "").expect("root manifest");
+        std::fs::write(base.join("build/cargo-narf/Cargo.toml"), "").expect("tool manifest");
+        assert_eq!(workspace_root_from(&nested), Some(base.clone()));
+        assert_eq!(workspace_root_from(&base), Some(base.clone()));
+        let outside = base.join("elsewhere");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        // A lone Cargo.toml without the cargo-narf manifest is no checkout:
+        // remove the markers and the same tree no longer resolves.
+        std::fs::remove_file(base.join("build/cargo-narf/Cargo.toml")).expect("remove marker");
+        assert_eq!(workspace_root_from(&nested), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 /// Args for `cargo narf build build-module`.
@@ -7247,6 +7390,42 @@ fn kernel_rustflags(root: &Path, arch: Arch, board: Board) -> Vec<String> {
             "link-arg=--build-id=sha1".into(),
         ]),
     }
+    if arch == Arch::Aarch64 && board == Board::Panther {
+        // Pixel 7 (#5675): DRAM starts at 0x8000_0000 and the
+        // first reserved carveout is at 0x9000_0000, so the image
+        // links at 0x8008_0000 (the generic text_offset above the
+        // DRAM base) and must not physically relocate — the
+        // generic DTB picker's fallback probes and target window
+        // assume QEMU/Pi RAM. KIMAGE_VOFFSET shifts down by the
+        // same 0x4000_0000 the load base moved up, so the image
+        // VA, slide window, and module window are bit-identical
+        // to generic; `kaslr::KERNEL_LINK_BASE` follows via the
+        // cfg. The cfg also moves the linear-map end and image
+        // window base in narf-memory. Generic/raspi4b flags are
+        // untouched.
+        f.extend([
+            "--cfg".into(),
+            "narf_board_panther".into(),
+            "-C".into(),
+            "link-arg=--defsym=NARF_KERNEL_LOAD_BASE=0x80080000".into(),
+            "-C".into(),
+            "link-arg=--defsym=NARF_KIMAGE_VOFFSET=0xffffff7f40000000".into(),
+            "-C".into(),
+            "link-arg=--defsym=NARF_KASLR_PHYS_ENABLE=0".into(),
+            // Right-sized table reserves for the 64 MiB boot
+            // partition: measured filled sizes at opt-level 3
+            // were ~1.2 MiB reloc / ~3.4 MiB kallsyms against
+            // the generic 4 MiB / 8 MiB reserves. The zero
+            // tails compress to almost nothing, so this trims
+            // Image/RAM footprint, not packed size; the patch
+            // pass fails the build loudly if a table outgrows
+            // its reserve as GS201 drivers land.
+            "-C".into(),
+            "link-arg=--defsym=NARF_KASLR_RELOC_RESERVE=0x200000".into(),
+            "-C".into(),
+            "link-arg=--defsym=NARF_KALLSYMS_RESERVE=0x500000".into(),
+        ]);
+    }
     f
 }
 
@@ -7411,6 +7590,55 @@ mod board_profile_tests {
     }
 
     #[test]
+    fn panther_moves_load_base_and_keeps_lse() {
+        let generic = flags(Arch::Aarch64, Board::Generic);
+        let panther = flags(Arch::Aarch64, Board::Panther);
+        // Generic flags are a strict prefix: panther only appends.
+        assert_eq!(&panther[..generic.len()], &generic[..]);
+        let joined = panther.join(" ");
+        assert!(joined.contains("target-feature=+lse"), "{joined}");
+        assert!(joined.contains("narf_board_panther"), "{joined}");
+        assert!(
+            joined.contains("--defsym=NARF_KERNEL_LOAD_BASE=0x80080000"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--defsym=NARF_KIMAGE_VOFFSET=0xffffff7f40000000"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--defsym=NARF_KASLR_PHYS_ENABLE=0"),
+            "{joined}"
+        );
+        // Right-sized reserves for the boot partition; generic
+        // keeps the linker script's 4 MiB / 8 MiB defaults.
+        assert!(
+            joined.contains("--defsym=NARF_KASLR_RELOC_RESERVE=0x200000"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("--defsym=NARF_KALLSYMS_RESERVE=0x500000"),
+            "{joined}"
+        );
+        assert!(!flags(Arch::Aarch64, Board::Generic)
+            .join(" ")
+            .contains("RESERVE"));
+    }
+
+    #[test]
+    fn panther_selects_size_profile() {
+        // Non-debug panther is the only size-profile build;
+        // generic/raspi4b stay release, debug stays debug on
+        // every board, native keeps its profile.
+        assert_eq!(kernel_profile(Board::Panther, false, false), "panther");
+        assert_eq!(kernel_profile(Board::Panther, false, true), "debug");
+        assert_eq!(kernel_profile(Board::Generic, false, false), "release");
+        assert_eq!(kernel_profile(Board::Raspi4b, false, false), "release");
+        assert_eq!(kernel_profile(Board::Generic, true, false), "native");
+        assert_eq!(kernel_profile(Board::Generic, false, true), "debug");
+    }
+
+    #[test]
     fn x86_64_flags_ignore_board() {
         // Validation rejects raspi4b+x86_64 before any build; the
         // flag set itself must not grow an aarch64 feature token.
@@ -7446,6 +7674,11 @@ mod board_profile_tests {
         assert!(validate_board(Arch::X86_64, Board::Raspi4b, false, false).is_err());
         assert!(validate_board(Arch::Aarch64, Board::Raspi4b, true, false).is_err());
         assert!(validate_board(Arch::Aarch64, Board::Raspi4b, false, true).is_err());
+        // Panther is aarch64-only and never native/kasan either.
+        assert!(validate_board(Arch::Aarch64, Board::Panther, false, false).is_ok());
+        assert!(validate_board(Arch::X86_64, Board::Panther, false, false).is_err());
+        assert!(validate_board(Arch::Aarch64, Board::Panther, true, false).is_err());
+        assert!(validate_board(Arch::Aarch64, Board::Panther, false, true).is_err());
     }
 
     #[test]
@@ -7469,6 +7702,10 @@ mod board_profile_tests {
             variant_target_dir(root, Board::Generic, true),
             Path::new("/narf/target/kasan")
         );
+        assert_eq!(
+            variant_target_dir(root, Board::Panther, false),
+            Path::new("/narf/target/board-panther")
+        );
     }
 
     #[test]
@@ -7477,6 +7714,8 @@ mod board_profile_tests {
         assert_eq!(plain.board, Board::Generic);
         let pi = BuildArgs::parse_from(["cargo-narf", "--arch=aarch64", "--board=raspi4b"]);
         assert_eq!(pi.board, Board::Raspi4b);
+        let panther = BuildArgs::parse_from(["cargo-narf", "--arch=aarch64", "--board=panther"]);
+        assert_eq!(panther.board, Board::Panther);
     }
 }
 
@@ -7852,6 +8091,100 @@ mod config_module_tests {
     }
 }
 
+/// `cargo narf build android-boot-image`: pack the panther kernel
+/// into an Android boot image v4 with a self-signed AVB hash
+/// footer (see `android_boot`). Without `--kernel-image` this
+/// builds `--arch=aarch64 --board=panther` (the caller's other
+/// build flags stand) and flattens the ELF exactly as the Pi
+/// smoke does; with it, the named raw arm64 Image is packed
+/// as-is (repacking a stock or synthetic kernel). The packed
+/// image is verified against its own footer before it is
+/// written, and both sizes are reported against the 64 MiB boot
+/// partition. Host-side only: nothing here touches a device.
+fn android_boot_image(args: &android_boot::Args) -> Result<()> {
+    let root = workspace_root()?;
+    let image = match &args.kernel_image {
+        Some(path) => std::fs::read(path)
+            .with_context(|| format!("reading kernel Image {}", path.display()))?,
+        None => {
+            let mut build = args.build.clone();
+            build.arch = Arch::Aarch64;
+            build.board = Board::Panther;
+            // The full driver set does not fit the 64 MiB boot
+            // partition (measured: 211 MiB Image, 92 MiB
+            // LZ4-legacy), and neither did the embedded
+            // DT-board preset at release opt-level (79,511,648
+            // bytes packed). Default to the panther preset
+            // (every non-GS201 selectable driver out; the
+            // board's size profile does the rest); an explicit
+            // --config still wins.
+            if build.config.is_none() {
+                build.config = Some("panther".to_string());
+            }
+            // cargo_build returns the profile output directory.
+            let elf_path = cargo_build(&build, &root)?.join(&build.package);
+            let elf = std::fs::read(&elf_path)
+                .with_context(|| format!("reading kernel ELF {}", elf_path.display()))?;
+            raspi4b::flatten_image(&elf)?
+        }
+    };
+    anyhow::ensure!(
+        image.len() > 64 && &image[56..60] == b"ARM\x64",
+        "kernel is not an arm64 Image (no ARM\\x64 magic at offset 56)"
+    );
+    let key = android_boot::load_or_generate_key(args.key.as_ref())?;
+    let params = android_boot::PackParams {
+        cmdline: &args.cmdline,
+        rollback_index: args.rollback_index,
+        fingerprint: &args.fingerprint,
+        security_patch: &args.security_patch,
+        os_version: &args.os_version,
+        partition_size: args.partition_size,
+        salt: android_boot::random_salt(),
+    };
+    let boot = android_boot::pack_boot_image(&image, &key, &params)?;
+    android_boot::verify_boot_image(&boot).context("packed boot image failed self-verification")?;
+    let kernel_size = u32::from_le_bytes(boot[8..12].try_into().unwrap()) as usize;
+    anyhow::ensure!(
+        android_boot::lz4_legacy_decompress(&boot[4096..4096 + kernel_size])? == image,
+        "packed kernel does not round-trip through LZ4-legacy decompression"
+    );
+    if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
+    }
+    std::fs::write(&args.output, &boot)
+        .with_context(|| format!("writing {}", args.output.display()))?;
+    println!(
+        "cargo narf build android-boot-image: Image {} bytes, LZ4-legacy kernel {} bytes, \
+         boot.img {} bytes (partition {} bytes) -> {}",
+        image.len(),
+        kernel_size,
+        boot.len(),
+        args.partition_size,
+        args.output.display()
+    );
+    Ok(())
+}
+
+/// Cargo profile name for one kernel build, pure over its
+/// inputs so the selection is fixture-testable. `native` and
+/// `debug` keep their meanings; a non-debug panther build
+/// selects the size profile (`[profile.panther]`, opt-level
+/// "z") because the 64 MiB Android boot partition is a hard
+/// size ceiling the release profile does not fit (#5675).
+/// Every other board stays on `release`, bit-identical.
+fn kernel_profile(board: Board, native: bool, debug: bool) -> &'static str {
+    if native {
+        "native"
+    } else if debug {
+        "debug"
+    } else if board == Board::Panther {
+        "panther"
+    } else {
+        "release"
+    }
+}
+
 fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
     validate_board(args.arch, args.board, args.native, args.kasan)?;
     // Rustflags variants (raspi4b board, KASAN) build into their
@@ -7938,10 +8271,14 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         }
         cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"));
     }
-    if args.native {
-        cmd.arg("--profile").arg("native");
-    } else if !args.debug {
-        cmd.arg("--release");
+    match kernel_profile(args.board, args.native, args.debug) {
+        "debug" => {}
+        "release" => {
+            cmd.arg("--release");
+        }
+        profile => {
+            cmd.arg("--profile").arg(profile);
+        }
     }
     let mut features = if args.kasan {
         if args.features.is_empty() {
@@ -7996,13 +8333,7 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
         bail!("cargo build failed with status {status}");
     }
 
-    let profile = if args.native {
-        "native"
-    } else if args.debug {
-        "debug"
-    } else {
-        "release"
-    };
+    let profile = kernel_profile(args.board, args.native, args.debug);
     let out = target_dir.join(args.arch.triple()).join(profile);
 
     // KASLR: fill the relocation table reserved by the linker script.
@@ -8787,6 +9118,118 @@ enum BootOutcome {
     },
 }
 
+/// A kernel-test `.ko` fixture from the prebuilt bundle
+/// (`NARF_PREBUILT_FIXTURES`, built once by
+/// `cargo narf ci build-test-fixtures`), mirroring the guest path.
+/// `None` when no bundle is set: build it here, as before. A bundle
+/// missing the file is an error the caller reports as unavailable —
+/// the same tolerance a failed fixture build has always had.
+fn prebuilt_fixture(guest: &str) -> Option<Result<Vec<u8>>> {
+    let dir = std::env::var_os("NARF_PREBUILT_FIXTURES")?;
+    let path = PathBuf::from(dir).join(guest);
+    Some(
+        std::fs::read(&path)
+            .with_context(|| format!("reading prebuilt fixture {}", path.display())),
+    )
+}
+
+/// Build every kernel-test `.ko` fixture once into `out`, mirroring
+/// guest paths, for the prebuilt-image CI jobs. A fixture that does
+/// not build is logged and left out, matching `run_boot`'s tolerance;
+/// the manifest names what the bundle actually carries.
+fn build_test_fixtures_cmd(args: &BuildTestFixturesArgs) -> Result<()> {
+    let root = workspace_root()?;
+    let mut built: Vec<String> = Vec::new();
+    let mut stage = |guest: &str, what: &str, bytes: Result<Vec<u8>>| match bytes {
+        Ok(bytes) => {
+            let path = args.out.join(guest);
+            let staged = path
+                .parent()
+                .map(std::fs::create_dir_all)
+                .transpose()
+                .and_then(|_| std::fs::write(&path, &bytes));
+            match staged {
+                Ok(()) => {
+                    println!("fixture bundle: {guest} ({} bytes)", bytes.len());
+                    built.push(guest.to_string());
+                }
+                Err(e) => println!("fixture bundle: {what} not staged ({e})"),
+            }
+        }
+        Err(e) => println!("fixture bundle: {what} unavailable ({e})"),
+    };
+    for compress in [false, true] {
+        let guest = if compress {
+            "lib/modules/narf_test_module.ko.lz4"
+        } else {
+            "lib/modules/narf_test_module.ko"
+        };
+        let ko_args = BuildModuleArgs {
+            arch: args.arch,
+            board: Board::Generic,
+            package: "narf-test-module".into(),
+            manifest_path: None,
+            out: None,
+            features: Vec::new(),
+            no_default_features: false,
+            kernel_abi: None,
+            symvers: Vec::new(),
+            compress,
+            signature: None,
+            public_key: None,
+            mldsa_signature: None,
+            mldsa_public_key: None,
+        };
+        stage(
+            guest,
+            "test module",
+            build_module(&ko_args, &root).and_then(|ko| Ok(std::fs::read(&ko)?)),
+        );
+    }
+    let rt_smoke = BuildModuleArgs {
+        arch: args.arch,
+        board: Board::Generic,
+        package: "narf-module-rt-smoke".into(),
+        manifest_path: None,
+        out: None,
+        features: Vec::new(),
+        no_default_features: false,
+        kernel_abi: None,
+        symvers: Vec::new(),
+        compress: false,
+        signature: None,
+        public_key: None,
+        mldsa_signature: None,
+        mldsa_public_key: None,
+    };
+    stage(
+        "lib/modules/narf_module_rt_smoke.ko",
+        "runtime smoke module",
+        build_module(&rt_smoke, &root).and_then(|ko| Ok(std::fs::read(&ko)?)),
+    );
+    for (package, guest, what) in RAW_DRIVER_MODULE_FIXTURES {
+        stage(guest, what, build_module_fixture(package, args.arch, &root));
+    }
+    for (package, guest, what) in COMPRESSED_DRIVER_MODULE_FIXTURES {
+        if *package == "narf-accel" && args.arch != Arch::X86_64 {
+            continue;
+        }
+        stage(
+            &format!("lib/modules/test-fixtures/{guest}.ko.lz4"),
+            what,
+            build_compressed_module_fixture(package, args.arch, &root),
+        );
+    }
+    std::fs::create_dir_all(&args.out)?;
+    std::fs::write(args.out.join("manifest.txt"), built.join("\n") + "\n")?;
+    println!(
+        "fixture bundle: {} fixtures in {}",
+        built.len(),
+        args.out.display()
+    );
+    Ok(())
+}
+
 /// Boot the kernel under QEMU and report how the boot ended, without
 /// judging the result. `timeout_secs` is the host deadline for this one
 /// boot (the whole-phase cap for a single boot; the per-group cap for a
@@ -8880,11 +9323,15 @@ fn run_boot(
             };
             build_module(&ko_args, &root).and_then(|ko| Ok(std::fs::read(&ko)?))
         };
-        match build_fixture(false) {
+        match prebuilt_fixture("lib/modules/narf_test_module.ko")
+            .unwrap_or_else(|| build_fixture(false))
+        {
             Ok(bytes) => fixtures.push(("lib/modules/narf_test_module.ko".into(), bytes)),
             Err(e) => println!("cargo narf: raw test module unavailable ({e})"),
         }
-        match build_fixture(true) {
+        match prebuilt_fixture("lib/modules/narf_test_module.ko.lz4")
+            .unwrap_or_else(|| build_fixture(true))
+        {
             Ok(bytes) => fixtures.push(("lib/modules/narf_test_module.ko.lz4".into(), bytes)),
             Err(e) => println!("cargo narf: compressed test module unavailable ({e})"),
         }
@@ -8907,7 +9354,9 @@ fn run_boot(
             mldsa_signature: None,
             mldsa_public_key: None,
         };
-        match build_module(&rt_smoke, &root).and_then(|ko| Ok(std::fs::read(&ko)?)) {
+        match prebuilt_fixture("lib/modules/narf_module_rt_smoke.ko").unwrap_or_else(|| {
+            build_module(&rt_smoke, &root).and_then(|ko| Ok(std::fs::read(&ko)?))
+        }) {
             Ok(bytes) => fixtures.push(("lib/modules/narf_module_rt_smoke.ko".into(), bytes)),
             Err(e) => println!("cargo narf: runtime smoke module unavailable ({e})"),
         }
@@ -8932,7 +9381,9 @@ fn run_boot(
             if !needed(package, what) {
                 continue;
             }
-            match build_module_fixture(package, args.arch, &root) {
+            match prebuilt_fixture(guest)
+                .unwrap_or_else(|| build_module_fixture(package, args.arch, &root))
+            {
                 Ok(bytes) if !fixtures.iter().any(|(name, _)| name == guest) => {
                     fixtures.push(((*guest).into(), bytes));
                 }
@@ -8952,7 +9403,9 @@ fn run_boot(
             if !needed(package, what) {
                 continue;
             }
-            match build_compressed_module_fixture(package, args.arch, &root) {
+            match prebuilt_fixture(&format!("lib/modules/test-fixtures/{guest}.ko.lz4"))
+                .unwrap_or_else(|| build_compressed_module_fixture(package, args.arch, &root))
+            {
                 Ok(bytes) => {
                     fixtures.push((format!("lib/modules/test-fixtures/{guest}.ko.lz4"), bytes))
                 }
@@ -9659,7 +10112,7 @@ mod kernel_test_split_tests {
 /// Success criteria: all expected markers seen within the timeout, no
 /// panic marker observed.
 /// Failure: any panic marker, OR timeout without all success markers.
-fn boot_smoke_cmd(args: &BuildArgs) -> Result<()> {
+fn boot_smoke_cmd(args: &BootSmokeArgs) -> Result<()> {
     // Force the `boot-smoke` feature on so the kernel triggers a clean
     // ACPI S5 / PSCI SYSTEM_OFF transition after the real init flow drains.
     // Same pattern as the kernel-test harness — no kill-after-timeout
@@ -9667,13 +10120,17 @@ fn boot_smoke_cmd(args: &BuildArgs) -> Result<()> {
     // The raspi4b board has no PSCI to power off through and loads a
     // raw Image rather than the ELF, so its smoke is the marker-based
     // harness in `raspi4b::boot_smoke` (same build, same feature).
-    let mut args = args.clone();
+    let prebuilt = args.prebuilt.clone();
+    let mut args = args.build.clone();
     ensure_feature(&mut args.features, "boot-smoke");
 
     let root = workspace_root()?;
-    let out_dir = cargo_build(&args, &root)?;
-
-    let kernel = out_dir.join(&args.package);
+    // A prebuilt image (CI's debug link-gate build) is booted as-is;
+    // it must already carry the `boot-smoke` feature.
+    let kernel = match &prebuilt {
+        Some(kernel) => kernel.clone(),
+        None => cargo_build(&args, &root)?.join(&args.package),
+    };
     if !kernel.exists() {
         bail!(
             "expected kernel binary at {} — did `cargo build` succeed?",
@@ -11250,6 +11707,22 @@ fn run_case_with_retry(
 }
 
 fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
+    // The shared CI image carries `qemu-net` for net-smoke; musl-demo
+    // boots must not spawn netserve/redis or take the static SLIRP
+    // config, so suppress that bring-up by cmdline.
+    {
+        let existing = std::env::var("XTASK_QEMU_APPEND").unwrap_or_default();
+        if !existing.split_whitespace().any(|f| f == "no_qemu_net") {
+            std::env::set_var(
+                "XTASK_QEMU_APPEND",
+                if existing.is_empty() {
+                    "no_qemu_net".to_string()
+                } else {
+                    format!("{existing} no_qemu_net")
+                },
+            );
+        }
+    }
     if !matches!(args.build.arch, Arch::X86_64) {
         bail!("musl-demo is x86_64 only (hello_musl is not built for aarch64)");
     }
@@ -12542,8 +13015,8 @@ enum NetSmokeNic {
 /// [`Cmd::E1000ModuleNetSmoke`], and [`Cmd::IgbNetSmoke`]. All variants drive
 /// the same host-to-guest TCP/UDP echo and guest-to-SLIRP DNS checks; only the
 /// NIC ownership and QEMU backend differ.
-fn net_smoke_cmd(args: &BuildArgs) -> Result<()> {
-    net_smoke_cmd_with_nic(args, NetSmokeNic::Virtio)
+fn net_smoke_cmd(args: &NetSmokeArgs) -> Result<()> {
+    net_smoke_cmd_with_nic(&args.build, NetSmokeNic::Virtio, args.prebuilt.as_deref())
 }
 
 /// `cargo narf smoke ftdi-module-serial-smoke` — see [`Cmd::FtdiModuleSerialSmoke`].
@@ -12873,14 +13346,18 @@ fn module_block_smoke(args: &BuildArgs, smoke: &ModuleBlockSmoke) -> Result<()> 
 }
 
 fn e1000_module_net_smoke_cmd(args: &BuildArgs) -> Result<()> {
-    net_smoke_cmd_with_nic(args, NetSmokeNic::E1000Module)
+    net_smoke_cmd_with_nic(args, NetSmokeNic::E1000Module, None)
 }
 
 fn igb_net_smoke_cmd(args: &BuildArgs) -> Result<()> {
-    net_smoke_cmd_with_nic(args, NetSmokeNic::Igb)
+    net_smoke_cmd_with_nic(args, NetSmokeNic::Igb, None)
 }
 
-fn net_smoke_cmd_with_nic(args: &BuildArgs, nic: NetSmokeNic) -> Result<()> {
+fn net_smoke_cmd_with_nic(
+    args: &BuildArgs,
+    nic: NetSmokeNic,
+    prebuilt: Option<&Path>,
+) -> Result<()> {
     use std::io::{Read, Write};
     use std::net::{TcpStream, UdpSocket};
     use std::sync::{Arc, Mutex};
@@ -12970,8 +13447,12 @@ fn net_smoke_cmd_with_nic(args: &BuildArgs, nic: NetSmokeNic) -> Result<()> {
             "cargo narf smoke igb-net-smoke: QEMU -device igb (82576) on the legacy n1 backend"
         );
     }
-    let out_dir = cargo_build(&build, &root)?;
-    let kernel = out_dir.join(&build.package);
+    // A prebuilt image (CI's shared musl-demo kernel, which carries
+    // boot-init + firmware-allow-unsigned + qemu-net) is booted as-is.
+    let kernel = match prebuilt {
+        Some(kernel) => kernel.to_path_buf(),
+        None => cargo_build(&build, &root)?.join(&build.package),
+    };
     if !kernel.exists() {
         bail!(
             "expected kernel binary at {} — did `cargo build` succeed?",
@@ -19960,7 +20441,7 @@ pub(crate) fn main() -> Result<()> {
 
 fn run_flat(cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::HostTest => host_test_cmd(),
+        Cmd::HostTest(args) => host_test_cmd(&args),
         Cmd::Report(args) => crate::report::run_report(args),
         Cmd::Passthrough(args) => passthrough_cmd(&args),
         Cmd::Relocs(args) => {
@@ -20016,6 +20497,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
             affected::affected_cmd(&args, &root)
         }
         Cmd::KernelTestGroups(args) => ci_kernel_test_groups_cmd(&args),
+        Cmd::BuildTestFixtures(args) => build_test_fixtures_cmd(&args),
         Cmd::BtrfsPostflight(args) => {
             // Unlike the in-job postflight, a missing image here is
             // an error, not a skip: the aggregate only invokes this
@@ -20035,6 +20517,7 @@ fn run_flat(cmd: Cmd) -> Result<()> {
         }
         Cmd::EfiImage(args) => efi_image::run(&args),
         Cmd::BzImage(args) => bzimage_image::run(&args),
+        Cmd::AndroidBootImage(args) => android_boot_image(&args),
         Cmd::BuildModule(args) => {
             if !ci_build_module_selected(
                 &args.package,
@@ -20155,7 +20638,10 @@ fn run_flat(cmd: Cmd) -> Result<()> {
                 // in isolation, not the full init flow. Strip the
                 // kernel-test feature explicitly so the real init runs.
                 args.features = without_kernel_test_features(&args.features);
-                boot_smoke_cmd(&args)?;
+                boot_smoke_cmd(&BootSmokeArgs {
+                    build: args.clone(),
+                    prebuilt: None,
+                })?;
                 // Verify NARF's on-disk btrfs writes are still Linux-consistent.
                 verify_btrfs_write_interop()
             })();
@@ -20260,7 +20746,47 @@ fn run_flat(cmd: Cmd) -> Result<()> {
     }
 }
 
-fn host_test_cmd() -> Result<()> {
+/// Every package `cargo narf test host-test` can run. `ci affected`
+/// selects the subset a diff can affect; unset `--packages` runs all.
+pub(crate) const HOST_TEST_PACKAGES: &[&str] = &[
+    "narf-lib",
+    "narf-boot-protocol",
+    "narf-hid",
+    "narf-bpf-isa",
+    "narf-bpf-verifier",
+    "narf-bpf-jit",
+    "narf-bpf-btf",
+    "narf-kallsyms",
+    "narf-firmware-lookup",
+    "cargo-narf",
+    "narf-module-rt",
+    "narf-drivers-video-uvcvideo",
+    "narf-crypto",
+    "narf-driver-macros",
+    "narf-login-core",
+];
+
+fn host_test_cmd(args: &HostTestArgs) -> Result<()> {
+    let selected: Option<std::collections::BTreeSet<&str>> = match &args.packages {
+        None => None,
+        Some(list) => {
+            let set: std::collections::BTreeSet<&str> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            if set.is_empty() {
+                bail!("host-test --packages is empty; omit it to run the whole suite");
+            }
+            for package in &set {
+                if !HOST_TEST_PACKAGES.contains(package) {
+                    bail!("host-test: unknown package `{package}`");
+                }
+            }
+            Some(set)
+        }
+    };
+    let want = |package: &str| selected.as_ref().is_none_or(|set| set.contains(package));
     let root = workspace_root()?;
     let suites: &[(&str, &[&str])] = &[
         (
@@ -20343,9 +20869,36 @@ fn host_test_cmd() -> Result<()> {
     ];
 
     for (name, args) in suites {
+        // Package selection: the shared suite keeps only selected
+        // `-p` packages; a single-package suite runs only when its
+        // package is selected. Skipped suites are named, not silent.
+        let mut run_args: Vec<&str> = Vec::new();
+        let mut i = 0;
+        let mut suite_packages = 0;
+        while i < args.len() {
+            if args[i] == "-p" && i + 1 < args.len() {
+                suite_packages += 1;
+                if want(args[i + 1]) {
+                    run_args.push(args[i]);
+                    run_args.push(args[i + 1]);
+                }
+                i += 2;
+            } else {
+                run_args.push(args[i]);
+                i += 1;
+            }
+        }
+        if suite_packages == 0 && !want("narf-login-core") {
+            eprintln!("host-test: {name} SKIPPED (not selected — not a pass)");
+            continue;
+        }
+        if suite_packages > 0 && !run_args.contains(&"-p") {
+            eprintln!("host-test: {name} SKIPPED (not selected — not a pass)");
+            continue;
+        }
         eprintln!("host-test: {name}");
         let status = Command::new("cargo")
-            .args(*args)
+            .args(&run_args)
             .current_dir(&root)
             .status()
             .with_context(|| format!("failed to launch {name}"))?;

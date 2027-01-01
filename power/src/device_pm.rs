@@ -80,7 +80,9 @@
 //! first registration of a device is that device's own. Its place in the
 //! device tree is the PCI bridge above it, plus its device links. A later
 //! registration of the same device is a child of the first, like the
-//! class devices a Linux probe creates. `power.async_suspend` of a PCI
+//! class devices a Linux probe creates. In front of it, a PCI function has a
+//! registration of the bus itself ([`crate::pci_bus_pm`]), whose child the
+//! driver's is. `power.async_suspend` of a PCI
 //! function starts set, as `pci_pm_init` sets it, unless a PCI fixup
 //! clears it. `power/async` of the function changes it. A second
 //! registration of a device, and one without a device, are sync unless
@@ -141,6 +143,11 @@ pub trait DevicePmOps: Send + Sync {
     /// `pm_runtime_suspended(dev)`: the direct-complete gate the core
     /// checks itself, as `device_prepare` does.
     fn runtime_suspended(&self) -> bool {
+        false
+    }
+    /// The callbacks bring the PCI bus layer with them, or the driver keeps
+    /// the power of its function to itself: [`crate::pci_bus_pm`] adds none.
+    fn handles_pci_power(&self) -> bool {
         false
     }
     /// `device_may_wakeup(dev)`: a wakeup-enabled device never
@@ -434,6 +441,8 @@ struct Topology {
     parent: Option<TcbString>,
     /// [`set_device_pm_async`] for a registration without a bus device.
     async_opt_in: bool,
+    /// The bus's own registration of a function ([`set_bus_entries`]).
+    bus: bool,
 }
 
 /// One driver's suspend/resume handlers. Either the fn-pointer
@@ -484,10 +493,11 @@ impl DevicePmEntry {
         if crate::pm_debug::debug_messages() {
             narf_console::write_str(&alloc::format!("PM: {} {} ...\n", phase.label(), self.name));
         }
-        crate::pm_debug::trace_device(&self.name, phase.label());
+        crate::pm_trace::device_begin(&self.name, phase.label());
         let _transition = TransitionTask::enter();
         let start = narf_time::wall::monotonic_ns();
         let result = self.run_inner(phase);
+        crate::pm_trace::device_done(phase.label(), result.map_or_else(|e| e.errno(), |()| 0));
         crate::pm_debug::show_device_time(
             &self.name,
             phase.label(),
@@ -687,6 +697,57 @@ pub fn register_device_pm_ops(name: &str, ops: TcbArc<dyn DevicePmOps>) {
     register_entry(entry);
 }
 
+/// Replace the bus's own registrations, one for each function: its name, its
+/// address and its callbacks, ports before what is below them. They go in front
+/// of all others, so that a driver, whose registration is a child of its
+/// function's, suspends before it and resumes after it.
+pub(crate) fn set_bus_entries(entries: Vec<(String, narf_bus::BusAddr, TcbArc<dyn DevicePmOps>)>) {
+    fn unreachable() -> Result<(), DeviceSuspendError> {
+        Err(DeviceSuspendError::DriverError)
+    }
+    let mut all: TcbVec<DevicePmEntry> = entries
+        .into_iter()
+        .map(|(name, addr, ops)| DevicePmEntry {
+            name,
+            suspend: unreachable,
+            resume: unreachable,
+            domain: ops.domain(),
+            ops: Some(ops),
+            hibernation: None,
+            phases: Default::default(),
+            topo: Topology {
+                devices: [addr].into(),
+                bus: true,
+                ..Topology::default()
+            },
+        })
+        .collect();
+    let mut old = TcbVec::new();
+    let mut registry = REGISTRY.lock();
+    for entry in core::mem::take(&mut *registry) {
+        if entry.topo.bus {
+            old.push(entry);
+        } else {
+            all.push(entry);
+        }
+    }
+    *registry = all;
+    drop(registry);
+    // Their callbacks may hold the last reference to a function.
+    drop(old);
+}
+
+/// Whether each registration of a driver for the bus device `addr` handles the
+/// power of its PCI function itself.
+pub(crate) fn owners(addr: narf_bus::BusAddr) -> Vec<bool> {
+    REGISTRY
+        .lock()
+        .iter()
+        .filter(|e| !e.topo.bus && e.topo.devices.contains(&addr))
+        .map(|e| e.ops.as_ref().is_some_and(|ops| ops.handles_pci_power()))
+        .collect()
+}
+
 /// Apply `f` to the registration `name`; `false` when there is none.
 fn with_topology(name: &str, f: impl FnOnce(&mut Topology)) -> bool {
     match REGISTRY.lock().iter_mut().find(|e| e.name == name) {
@@ -810,12 +871,18 @@ impl FanoutReport {
 /// [`resume_all_devices`] (`dpm_resume_end`) then resumes the devices
 /// that did suspend.
 pub fn suspend_all_devices() -> FanoutReport {
-    suspend_transition(SLEEP)
+    suspend_transition(SLEEP, true)
+}
+/// `dpm_suspend_start(PMSG_SUSPEND)` alone: every `suspend`, and no late or
+/// noirq phase. `pm_test` `devices` ends there, before the platform has any part
+/// in the sleep. [`resume_all_devices`] resumes the devices.
+pub(crate) fn suspend_devices_start() -> FanoutReport {
+    suspend_transition(SLEEP, false)
 }
 /// `dpm_suspend(PMSG_FREEZE)` + `dpm_suspend_end(PMSG_FREEZE)` before the
 /// hibernation snapshot, in reverse registration order.
 pub fn freeze_all_devices() -> FanoutReport {
-    suspend_transition(FREEZE)
+    suspend_transition(FREEZE, true)
 }
 /// `dpm_resume_start(PMSG_THAW)` + `dpm_resume(PMSG_THAW)` +
 /// `dpm_complete(PMSG_THAW)` after the snapshot, or after a failed image
@@ -826,12 +893,56 @@ pub fn thaw_all_devices() -> FanoutReport {
 /// `dpm_suspend_start(PMSG_HIBERNATE)` + `dpm_suspend_end` before the
 /// platform's S4 entry, in reverse order.
 pub fn poweroff_all_devices() -> FanoutReport {
-    suspend_transition(HIBERNATE)
+    suspend_transition(HIBERNATE, true)
 }
 /// `dpm_resume_start(PMSG_RESTORE)` + `dpm_resume_end(PMSG_RESTORE)` in the
 /// restored image, in forward order.
 pub fn restore_all_devices() -> FanoutReport {
     resume_transition(HIBERNATE)
+}
+
+/// The platform's part of a sleep transition, between the devices' late and
+/// noirq phases (`suspend_enter`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlatformNoirq {
+    /// `platform_suspend_prepare_late`, then `suspend_device_irqs`.
+    pub prepare: fn(),
+    /// `resume_device_irqs`, then `platform_resume_early`.
+    pub restore: fn(),
+}
+
+/// The one of the transition in progress, and whether it was prepared.
+static PLATFORM_NOIRQ: IrqSafeSpinLock<(Option<PlatformNoirq>, bool)> =
+    IrqSafeSpinLock::new((None, false));
+
+/// Set the platform's part for the sleep transition that begins, or none for
+/// the next ones. The passes run it at its place and undo it exactly when they
+/// got that far.
+pub(crate) fn set_platform_noirq(platform: Option<PlatformNoirq>) {
+    *PLATFORM_NOIRQ.lock() = (platform, false);
+}
+
+fn platform_prepare_noirq() {
+    let prepare = {
+        let mut platform = PLATFORM_NOIRQ.lock();
+        platform.1 = true;
+        platform.0.map(|p| p.prepare)
+    };
+    if let Some(prepare) = prepare {
+        prepare();
+    }
+}
+
+fn platform_restore_noirq() {
+    let restore = {
+        let mut platform = PLATFORM_NOIRQ.lock();
+        core::mem::take(&mut platform.1)
+            .then_some(platform.0.map(|p| p.restore))
+            .flatten()
+    };
+    if let Some(restore) = restore {
+        restore();
+    }
 }
 
 /// Record `result` for `entry`: the first error of any phase is the
@@ -979,9 +1090,16 @@ fn complete_prepared(snap: &[DevicePmEntry]) {
     }
 }
 
-fn suspend_transition(t: Transition) -> FanoutReport {
-    if crate::pm_sync::pm_async_enabled() != 0 {
-        if let Some(report) = dpm_async::suspend_transition(t) {
+/// `is_async`: the trace knows one device at a time.
+fn async_allowed() -> bool {
+    crate::pm_sync::pm_async_enabled() != 0 && !crate::pm_trace::enabled()
+}
+
+/// The suspend side of `t`: `dpm_suspend_start`, and with `end` also
+/// `dpm_suspend_end`.
+fn suspend_transition(t: Transition, end: bool) -> FanoutReport {
+    if async_allowed() {
+        if let Some(report) = dpm_async::suspend_transition(t, end) {
             return report;
         }
     }
@@ -1024,6 +1142,9 @@ fn suspend_transition(t: Transition) -> FanoutReport {
         }
         entry.set(SUSPENDED, true);
     }
+    if !end {
+        return report;
+    }
     // The late / noirq unwind is dpm_resume_early / dpm_resume_noirq with
     // resume_event(state): PMSG_RECOVER for PMSG_FREEZE, so
     // pm_hibernate_is_recovering() reads true while it runs.
@@ -1052,10 +1173,13 @@ fn suspend_transition(t: Transition) -> FanoutReport {
     // dpm_suspend_noirq: device_wakeup_arm_wake_irqs first; its unwind,
     // dpm_resume_noirq, disarms them after the noirq resumes.
     narf_bus::wakeup::device_wakeup_arm_wake_irqs();
+    platform_prepare_noirq();
+    narf_bus::wakeup::device_wakeup_enable_wake_irqs();
     if !suspend_phase(&snap, t.suspend[2], NOIRQ, LATE, &mut report) {
         unwind(
             &|report| {
                 resume_flagged(&snap, t.resume[0], NOIRQ, report);
+                platform_restore_noirq();
                 narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
                 resume_flagged(&snap, t.resume[1], LATE, report);
             },
@@ -1067,7 +1191,7 @@ fn suspend_transition(t: Transition) -> FanoutReport {
 }
 
 fn resume_transition(t: Transition) -> FanoutReport {
-    if crate::pm_sync::pm_async_enabled() != 0 {
+    if async_allowed() {
         if let Some(report) = dpm_async::resume_transition(t) {
             return report;
         }
@@ -1081,6 +1205,7 @@ fn resume_transition(t: Transition) -> FanoutReport {
     // dpm_resume_start: dpm_resume_noirq (then device_wakeup_disarm_wake_irqs),
     // then dpm_resume_early.
     resume_flagged(&snap, t.resume[0], NOIRQ, &mut report);
+    platform_restore_noirq();
     narf_bus::wakeup::device_wakeup_disarm_wake_irqs();
     resume_flagged(&snap, t.resume[1], LATE, &mut report);
     // dpm_resume: the devices whose suspend succeeded (device_resume's
@@ -1114,6 +1239,7 @@ pub fn resume_all_devices() -> FanoutReport {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     narf_bus::wakeup_count::pm_wakeup_clear();
+    crate::pci_bus_pm::set_started(false);
     REGISTRY.lock().clear();
 }
 
@@ -1131,17 +1257,19 @@ mod dpm_async_tests;
 pub fn __test_isolate_registry() -> TestRegistryGuard {
     // An alarm of an earlier smoke must not end this one's suspend.
     narf_bus::wakeup_count::pm_wakeup_clear();
-    TestRegistryGuard(core::mem::take(&mut *REGISTRY.lock()))
+    let bus = crate::pci_bus_pm::set_started(false);
+    TestRegistryGuard(core::mem::take(&mut *REGISTRY.lock()), bus)
 }
 
 #[doc(hidden)]
 #[derive(Debug)]
 #[must_use]
-pub struct TestRegistryGuard(TcbVec<DevicePmEntry>);
+pub struct TestRegistryGuard(TcbVec<DevicePmEntry>, bool);
 
 impl Drop for TestRegistryGuard {
     fn drop(&mut self) {
         let fixtures = core::mem::replace(&mut *REGISTRY.lock(), core::mem::take(&mut self.0));
+        crate::pci_bus_pm::set_started(self.1);
         // Test operations may have a re-entrant Drop, just like real drivers.
         drop(fixtures);
     }

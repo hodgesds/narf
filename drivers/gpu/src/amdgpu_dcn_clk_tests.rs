@@ -227,6 +227,7 @@ fn fixture() -> (Pool, Engine<Fake>) {
             levels: None,
             dprefclk_khz: DPREFCLK_KHZ,
             pstate_supported: true,
+            watermarks: None,
         },
     )
 }
@@ -786,4 +787,135 @@ fn dcn_clk_rembrandt_phoenix_wck_ratios_follow_each_pstate() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/dcn-clk",
     dcn_clk_rembrandt_phoenix_wck_ratios_follow_each_pstate
+);
+
+/// `dcn314_update_clocks` around a sleep without a display. PMFW gets both
+/// permissions before the lower clocks. The way back takes them away before
+/// any clock is raised, and then every clock is sent again.
+fn dcn_clk_low_power_and_back_follow_linux() -> TestResult {
+    let (_pool, mut engine) = started();
+    // A BIOS without DCFCLK DPM refuses the minimum, which changes nothing.
+    engine.io.reject = Some((MSG_SET_HARD_MIN_DCFCLK, 0xff));
+    let left = Clocks {
+        dppclk_khz: 100_000,
+        ..Clocks::default()
+    };
+    if run(engine.enter_low_power()) != Ok(left)
+        || engine.io.messages()
+            != [
+                (0x15, 0x700),
+                (0x17, 0),
+                (0x12, 7),
+                (0x07, 0),
+                (0x08, 0),
+                (0x04, 100),
+                (0x06, 100),
+            ]
+    {
+        return TestResult::Fail("the way into the low power state");
+    }
+    engine.io.reject = None;
+    engine.io.writes.clear();
+    let request = Clocks {
+        dispclk_khz: 300_000,
+        dppclk_khz: 300_000,
+        dcfclk_khz: 400_000,
+        deep_sleep_dcfclk_khz: 8_000,
+        dtbclk_enabled: false,
+    };
+    // The cache as it was before the sleep must not hide a clock.
+    engine.clocks = request;
+    if run(engine.leave_low_power()).is_err()
+        || run(engine.apply(request, false, &mut Unattached)).is_err()
+        || engine.io.messages()
+            != [
+                (0x15, 0),
+                (0x12, 0),
+                (0x07, 400),
+                (0x08, 8),
+                (0x04, 300),
+                (0x06, 300),
+            ]
+    {
+        return TestResult::Fail("the way back");
+    }
+    // PMFW that refuses leaves the display engine on.
+    engine.io.reject = Some((MSG_SET_IDLE_OPTIMIZATIONS, 0xff));
+    if run(engine.enter_low_power()) != Err(Error::Rejected(0xff)) {
+        return TestResult::Fail("a refusal counted as entered");
+    }
+    engine.mailbox = Mailbox::Dcn315;
+    engine.io.writes.clear();
+    if run(engine.enter_low_power()) != Err(Error::Unsupported) || !engine.io.writes.is_empty() {
+        return TestResult::Fail("DCN 3.1.5 got DCN 3.1.4's messages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-clk",
+    dcn_clk_low_power_and_back_follow_linux
+);
+
+/// Every resume tells PMFW which watermark set belongs to which DCFCLK. The
+/// ranges cover all clocks without a hole.
+fn dcn_clk_watermark_table_goes_to_pmfw_again() -> TestResult {
+    let (_pool, mut engine) = fixture();
+    engine.watermarks = Some([0; WATERMARK_WORDS]);
+    if run(engine.read_levels()).is_err() {
+        return TestResult::Fail("levels");
+    }
+    engine.io.writes.clear();
+    let address = engine.table.address();
+    if run(engine.leave_low_power()).is_err()
+        || engine.io.messages()
+            != [
+                (0x15, 0),
+                (0x12, 0),
+                (0x0e, (address >> 32) as u32),
+                (0x0f, address as u32),
+                (0x11, 1),
+            ]
+    {
+        return TestResult::Fail("the table did not go out");
+    }
+    let any = 0xffff_0000;
+    let row = |min: u32, max: u32, set: u32| [any, min | max << 16, set];
+    let mut want = [[any, any, 0], [0; 3], [0; 3], [0; 3]].concat();
+    // Three levels, and one more row for the DF p-state none of them reaches.
+    want.extend(row(0, 400, 0));
+    want.extend(row(401, 600, 1));
+    want.extend(row(601, 800, 2));
+    want.extend(row(801, 0xffff, 3));
+    want.extend([0; 7]);
+    if engine.io.table[..WATERMARK_WORDS] != want[..] {
+        return TestResult::Fail("the ranges");
+    }
+    // One level that has the highest DF p-state: one row for everything.
+    let mut words = table_words();
+    words[72] = u32::from_le_bytes([1, 3, 3, 3]);
+    words[73] = 1;
+    let levels = match parse(&words) {
+        Ok(levels) => levels,
+        Err(_) => return TestResult::Fail("the small table"),
+    };
+    let table = watermark_ranges(&words, &levels);
+    if table[12..15] != row(0, 0xffff, 0) || table[15..] != [0; 16] {
+        return TestResult::Fail("one level");
+    }
+    // PMFW may refuse the table, which stops no resume.
+    engine.io.reject = Some((MSG_TRANSFER_TABLE_DRAM2SMU, 0xff));
+    if run(engine.notify_watermarks()).is_err() {
+        return TestResult::Fail("a refusal is no error");
+    }
+    // DCN 3.1.2 and 3.1.5 have no such table here.
+    engine.watermarks = None;
+    engine.io.writes.clear();
+    if run(engine.notify_watermarks()).is_err() || !engine.io.writes.is_empty() {
+        return TestResult::Fail("another chip got the table");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-clk",
+    dcn_clk_watermark_table_goes_to_pmfw_again
 );

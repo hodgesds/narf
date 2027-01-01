@@ -167,7 +167,6 @@ pub struct State {
     pub medium: u16,
     pub hash: Option<[u8; 8]>,
     pub monitor: u8,
-    pub wakeup: bool,
     pub gpios: Vec<u16>,
     pub resets: Vec<u16>,
     pub phy_select: Option<u16>,
@@ -220,7 +219,6 @@ impl Adapter {
             medium: 0,
             hash: None,
             monitor: 0,
-            wakeup: false,
             gpios: Vec::new(),
             resets: Vec::new(),
             phy_select: None,
@@ -421,10 +419,6 @@ impl Bus for Adapter {
     /// The model is ready at once; the time is only noted.
     async fn sleep_ms(&self, ms: u64) {
         self.with(|s| s.slept_ms += ms);
-    }
-    async fn set_wakeup(&self, on: bool) -> Result<(), UsbError> {
-        self.with(|s| s.wakeup = on);
-        Ok(())
     }
 
     fn max_packet(&self) -> usize {

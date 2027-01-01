@@ -21,6 +21,13 @@
 //! 4 KiB module buffer per device: a block larger than that is one command
 //! whose data phase takes several transfers.
 //!
+//! Over a system sleep the kernel holds new requests back and waits for the
+//! running one. The PM callback then has the stick write its cache to the
+//! medium, as the built-in binder does, and refuses the sleep if that fails. A
+//! stick that was reset meanwhile keeps its disk (Linux `usb-storage`'s
+//! `reset_resume`): the kernel sets its endpoints up again, and the callback
+//! clears its unit attentions and waits until it is ready.
+//!
 //! Deliberately small, the module-ABI proof for USB storage: LUN 0 only,
 //! READ/WRITE(10) (media up to 2 TiB), and no BOT reset recovery. A stall or
 //! phase error takes the device offline (requests then fail) rather than
@@ -38,6 +45,11 @@ const NAME: &[u8] = b"usb-storage";
 /// `narf_register_usb_driver` match flags: interface class, subclass and
 /// protocol.
 const MATCH_INTERFACE: u16 = (1 << 1) | (1 << 2) | (1 << 3);
+/// Its flag for a driver that goes on after a reset of the device.
+const DRIVER_RESET_RESUME: u16 = 1 << 4;
+/// Its flag for a driver whose device may suspend while nobody uses it. The
+/// kernel keeps the device awake during the requests to its disk.
+const DRIVER_SUPPORTS_AUTOSUSPEND: u16 = 1 << 5;
 /// Standard `SET_CONFIGURATION`.
 const STD_REQ_SET_CONFIGURATION: u8 = 0x09;
 
@@ -69,6 +81,24 @@ const BLK_WRITE: u32 = 1;
 const BLK_FLUSH: u32 = 2;
 const BLK_FLAG_VOLATILE_CACHE: u64 = 1 << 0;
 
+// `narf_register_device_pm` events, the answer while a phase still runs, the
+// hibernation target of SUSPEND, and RESUME's word for a device that was reset.
+const PM_SUSPEND: u32 = 1;
+const PM_RESUME: u32 = 2;
+const PM_IN_PROGRESS: i32 = 1;
+const PM_TARGET_S4: u32 = 4;
+const PM_WAS_RESET: u32 = 1;
+/// How long the stick may take to empty its cache, all tries together
+/// (`SD_TIMEOUT` times `SD_FLUSH_TIMEOUT_MULTIPLIER`). The kernel ends a phase
+/// after 120 s.
+const FLUSH_NS: u64 = 60_000_000_000;
+/// `sd_sync_cache`: it may fail three times.
+const FLUSH_TRIES: u32 = 4;
+/// How long the stick may take to become ready after a reset, and how often it
+/// is asked.
+const READY_NS: u64 = 30_000_000_000;
+const READY_POLL_NS: u64 = 100_000_000;
+
 // Bring-up stages.
 const ST_CONFIGURE: u32 = 1;
 const ST_SET_CONFIG: u32 = 2;
@@ -80,6 +110,7 @@ unsafe extern "C" {
     fn narf_preempt_disable();
     fn narf_preempt_enable();
     fn narf_printk(ptr: *const u8, len: usize) -> i32;
+    fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn narf_register_usb_driver(
         name: *const u8,
@@ -150,11 +181,24 @@ struct Device {
     stage: AtomicU32,
     setup_urb: AtomicU64,
     lba_size: AtomicU32,
+    /// The medium can be changed (INQUIRY's RMB bit).
+    removable: AtomicBool,
     tag: AtomicU32,
     /// Serialises SCSI commands (bring-up and block requests).
     busy: AtomicBool,
     /// Guards `stage`/`setup_urb` between a submit and its completion.
     setup_lock: AtomicBool,
+    /// When the running PM phase has to end; 0 when none runs. A phase holds
+    /// `busy` from its first call to its last.
+    pm_until: AtomicU64,
+    /// When the phase looks at the stick again.
+    pm_next: AtomicU64,
+    /// How often SYNCHRONIZE CACHE has failed in this phase.
+    pm_failures: AtomicU32,
+    /// The request for the CSW of the running SYNCHRONIZE CACHE, 0 for none,
+    /// and that command's tag.
+    flush_urb: AtomicU64,
+    flush_tag: AtomicU32,
 }
 
 /// Take a lock word. Its holder is not preempted: a task that the timer put in
@@ -189,9 +233,15 @@ impl Device {
             stage: AtomicU32::new(0),
             setup_urb: AtomicU64::new(0),
             lba_size: AtomicU32::new(0),
+            removable: AtomicBool::new(false),
             tag: AtomicU32::new(1),
             busy: AtomicBool::new(false),
             setup_lock: AtomicBool::new(false),
+            pm_until: AtomicU64::new(0),
+            pm_next: AtomicU64::new(0),
+            pm_failures: AtomicU32::new(0),
+            flush_urb: AtomicU64::new(0),
+            flush_tag: AtomicU32::new(0),
         }
     }
 
@@ -212,6 +262,13 @@ impl Device {
 
     fn release(&self) {
         self.busy.store(false, Ordering::Release);
+    }
+
+    /// Take the device out of use after `rc`, which may have left the bulk pipes
+    /// mid-transport.
+    fn offline(&self, rc: i32) -> i32 {
+        self.stage.store(ST_FAILED, Ordering::Release);
+        rc
     }
 }
 
@@ -399,14 +456,19 @@ fn command(dev: &Device, cdb: &Cdb, data: Data<'_>) -> Result<usize, i32> {
     if bulk(token, bulk_in, &mut csw)? != codec::CSW_LEN {
         return Err(EIO);
     }
-    let Some(status) = codec::decode_csw(&csw) else {
+    csw_result(&csw, tag).map(|()| moved)
+}
+
+/// What the CSW of the command with `tag` says.
+fn csw_result(csw: &[u8; codec::CSW_LEN], tag: u32) -> Result<(), i32> {
+    let Some(status) = codec::decode_csw(csw) else {
         return Err(EIO);
     };
     if status.tag != tag {
         return Err(EIO);
     }
     match status.status {
-        codec::CSW_PASSED => Ok(moved),
+        codec::CSW_PASSED => Ok(()),
         codec::CSW_FAILED => Err(ECHECK),
         _ => Err(EIO),
     }
@@ -417,6 +479,16 @@ fn with_buffer<R>(slot: usize, f: impl FnOnce(&mut [u8; XFER]) -> R) -> Option<R
     let buffer = BUFFERS.get(slot)?;
     // SAFETY: the caller holds this device's `busy` flag (see `Buffer`).
     Some(f(unsafe { &mut *buffer.0.get() }))
+}
+
+/// Why the last command ended in `ECHECK`: `codec::decode_sense`.
+fn request_sense(dev: &Device, slot: usize) -> Result<(u8, u8, u8), i32> {
+    with_buffer(slot, |buf| {
+        let (sense, _) = buf.split_at_mut(18);
+        command(dev, &codec::request_sense(18), Data::In(&mut *sense))
+            .map(|_| codec::decode_sense(sense))
+    })
+    .ok_or(ENODEV)?
 }
 
 /// TEST UNIT READY until the medium is ready (clearing the UNIT ATTENTION
@@ -431,11 +503,7 @@ fn scsi_bring_up(dev: &Device, slot: usize) -> Result<(u32, u64), i32> {
                 break;
             }
             Err(ECHECK) => {
-                with_buffer(slot, |buf| {
-                    let (sense, _) = buf.split_at_mut(18);
-                    command(dev, &codec::request_sense(18), Data::In(sense))
-                })
-                .ok_or(ENODEV)??;
+                request_sense(dev, slot)?;
             }
             Err(rc) => return Err(rc),
         }
@@ -443,11 +511,15 @@ fn scsi_bring_up(dev: &Device, slot: usize) -> Result<(u32, u64), i32> {
     if !ready {
         return Err(EAGAIN);
     }
-    let peripheral = with_buffer(slot, |buf| {
+    let (peripheral, removable) = with_buffer(slot, |buf| {
         let (response, _) = buf.split_at_mut(36);
-        command(dev, &codec::inquiry(36), Data::In(&mut *response)).map(|_| response[0])
+        command(dev, &codec::inquiry(36), Data::In(&mut *response)).map(|_| match *response {
+            [peripheral, flags, ..] => (peripheral, flags & 0x80 != 0),
+            _ => (0xFF, false),
+        })
     })
     .ok_or(ENODEV)??;
+    dev.removable.store(removable, Ordering::Relaxed);
     // Peripheral qualifier 0, device type 0: a direct-access block device.
     if peripheral != 0 {
         return Err(ENODEV);
@@ -499,6 +571,13 @@ fn publish(dev: &Device, slot: usize) {
         BLK_FLAG_VOLATILE_CACHE,
     ];
     let token = dev.token.load(Ordering::Acquire);
+    // Before the disk, which the kernel must hold back for a sleep.
+    // SAFETY: `on_pm` stays mapped until the kernel retires this context.
+    if unsafe { narf_register_device_pm(token, on_pm as usize, cookie(slot)) } != 0 {
+        dev.offline(EIO);
+        log(b"usb-storage(.ko): PM registration failed\n");
+        return;
+    }
     // `usb-msc<N>`, the built-in binder's naming: the first free 0..=9.
     let mut name = *b"usb-msc0";
     let mut rc = EEXIST;
@@ -551,7 +630,7 @@ extern "C" fn on_request(cookie: u64, request: u64, op: u32, lba: u64, count: u3
             // stall or phase error wants a reset recovery this driver does
             // not do). CHECK CONDITION is a clean answer and keeps it live.
             if rc != ECHECK {
-                dev.stage.store(ST_FAILED, Ordering::Release);
+                dev.offline(rc);
             }
             EIO
         }
@@ -602,6 +681,172 @@ fn run_request(
     } else {
         Err(EIO)
     }
+}
+
+fn now() -> u64 {
+    // SAFETY: reads a clock.
+    unsafe { narf_monotonic_ns() }
+}
+
+/// `narf_register_device_pm` callback. `cookie` is the device slot. The kernel
+/// calls again while this returns `PM_IN_PROGRESS`, so a slow stick does not
+/// keep the CPU.
+extern "C" fn on_pm(cookie: u64, event: u32, arg: u32) -> i32 {
+    let slot = cookie as usize;
+    let Some(dev) = DEVICES.get(slot) else {
+        return ENODEV;
+    };
+    match event {
+        // The hibernation image may go to this stick.
+        PM_SUSPEND if arg != PM_TARGET_S4 => pm_phase(dev, slot, FLUSH_NS, empty_cache),
+        PM_RESUME if arg == PM_WAS_RESET => pm_phase(dev, slot, READY_NS, become_ready),
+        _ => 0,
+    }
+}
+
+/// One call of a phase that may take `limit_ns`. `step` gives its result, or
+/// `None` while it is not over.
+fn pm_phase(
+    dev: &Device,
+    slot: usize,
+    limit_ns: u64,
+    step: impl FnOnce(&Device, usize) -> Option<Result<(), i32>>,
+) -> i32 {
+    if dev.pm_until.load(Ordering::Acquire) == 0 {
+        if dev.stage.load(Ordering::Acquire) != ST_READY {
+            return 0;
+        }
+        if !dev.claim() {
+            return PM_IN_PROGRESS;
+        }
+        dev.pm_next.store(0, Ordering::Relaxed);
+        dev.pm_failures.store(0, Ordering::Relaxed);
+        dev.pm_until
+            .store(now().saturating_add(limit_ns), Ordering::Release);
+    }
+    let Some(result) = step(dev, slot) else {
+        return PM_IN_PROGRESS;
+    };
+    dev.pm_until.store(0, Ordering::Release);
+    dev.release();
+    match result {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+/// `sd_suspend`: SYNCHRONIZE CACHE, and the wait for its end. The built-in
+/// binder asks the mode pages first whether there is a cache. A stick may stall
+/// that question, which this driver could not clear, so it always flushes.
+fn empty_cache(dev: &Device, slot: usize) -> Option<Result<(), i32>> {
+    let urb = dev.flush_urb.load(Ordering::Acquire);
+    if urb == 0 {
+        return match send_flush(dev) {
+            Ok(()) => None,
+            Err(rc) => Some(Err(dev.offline(rc))),
+        };
+    }
+    let token = dev.token.load(Ordering::Acquire);
+    let in_time = now() < dev.pm_until.load(Ordering::Acquire);
+    let mut csw = [0u8; codec::CSW_LEN];
+    let mut n = 0usize;
+    // SAFETY: `csw` names its writable bytes; `n` is writable.
+    let status = unsafe { narf_usb_poll(token, urb, csw.as_mut_ptr(), csw.len(), &mut n) };
+    if status == EAGAIN && in_time {
+        return None;
+    }
+    dev.flush_urb.store(0, Ordering::Release);
+    if status == EAGAIN {
+        // SAFETY: `urb` is this module's own request. The kernel owns it until
+        // it is terminal, and the device is not used any more.
+        unsafe {
+            let _ = narf_usb_cancel(token, urb);
+        }
+        return Some(Err(dev.offline(ETIMEDOUT)));
+    }
+    let ended = match status {
+        0 if n == codec::CSW_LEN => csw_result(&csw, dev.flush_tag.load(Ordering::Relaxed)),
+        0 => Err(EIO),
+        rc => Err(rc),
+    };
+    let why = match ended {
+        Ok(()) => return Some(Ok(())),
+        Err(ECHECK) => request_sense(dev, slot),
+        Err(rc) => Err(rc),
+    };
+    match why {
+        // A write protected medium took no data (DATA PROTECT).
+        Ok((key, asc, ascq)) if key == 7 || codec::cache_is_out(key, asc, ascq) => Some(Ok(())),
+        Ok(_) => {
+            let failures = dev.pm_failures.fetch_add(1, Ordering::Relaxed);
+            // The next call sends it again.
+            (failures >= FLUSH_TRIES - 1 || !in_time).then_some(Err(EIO))
+        }
+        Err(rc) => Some(Err(dev.offline(rc))),
+    }
+}
+
+/// Send SYNCHRONIZE CACHE and submit the request for its CSW.
+fn send_flush(dev: &Device) -> Result<(), i32> {
+    let token = dev.token.load(Ordering::Acquire);
+    let bulk_in = dev.bulk_in.load(Ordering::Relaxed) as u8;
+    let bulk_out = dev.bulk_out.load(Ordering::Relaxed) as u8;
+    let tag = dev.tag.fetch_add(1, Ordering::Relaxed);
+    let mut cbw = codec::cbw(tag, 0, false, 0, &codec::synchronize_cache10());
+    if bulk(token, bulk_out, &mut cbw)? != codec::CBW_LEN {
+        return Err(EIO);
+    }
+    let mut urb = 0u64;
+    // SAFETY: an IN request takes no pointer; `urb` is writable; no callback.
+    let rc = unsafe {
+        narf_usb_submit(
+            token,
+            bulk_in,
+            core::ptr::null(),
+            codec::CSW_LEN,
+            0,
+            0,
+            &mut urb,
+        )
+    };
+    if rc != 0 {
+        return Err(rc);
+    }
+    dev.flush_tag.store(tag, Ordering::Relaxed);
+    dev.flush_urb.store(urb, Ordering::Release);
+    Ok(())
+}
+
+/// The stick was reset. Its unit attentions say nothing new to the users of the
+/// disk, and it may have to spin up. If it says that its removable medium was
+/// changed, the disk is another one: an error has the kernel probe the stick
+/// again.
+fn become_ready(dev: &Device, slot: usize) -> Option<Result<(), i32>> {
+    if now() < dev.pm_next.load(Ordering::Relaxed) {
+        return None;
+    }
+    for _ in 0..READY_TRIES {
+        let why = match command(dev, &codec::test_unit_ready(), Data::None) {
+            Ok(_) => return Some(Ok(())),
+            Err(ECHECK) => request_sense(dev, slot),
+            Err(rc) => Err(rc),
+        };
+        match why {
+            Ok((6, 0x28, 0)) if dev.removable.load(Ordering::Relaxed) => {
+                return Some(Err(dev.offline(EIO)));
+            }
+            Ok((6, ..)) => {}
+            Ok((2, 4, 1)) if now() < dev.pm_until.load(Ordering::Acquire) => {
+                dev.pm_next
+                    .store(now().saturating_add(READY_POLL_NS), Ordering::Relaxed);
+                return None;
+            }
+            // The next request says what is wrong.
+            Ok(_) => return Some(Ok(())),
+            Err(rc) => return Some(Err(dev.offline(rc))),
+        }
+    }
+    Some(Ok(()))
 }
 
 const fn cookie(slot: usize) -> u64 {
@@ -746,7 +991,7 @@ pub fn register() {
         narf_register_usb_driver(
             NAME.as_ptr(),
             NAME.len(),
-            MATCH_INTERFACE,
+            MATCH_INTERFACE | DRIVER_RESET_RESUME | DRIVER_SUPPORTS_AUTOSUSPEND,
             0,
             0,
             codec::INTERFACE_CLASS,

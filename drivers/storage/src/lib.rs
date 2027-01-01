@@ -39,6 +39,8 @@ pub use narf_drivers_storage_rtsx::rtsx;
 pub use narf_drivers_storage_sdhci::sdhci;
 #[cfg(feature = "smartpqi")]
 pub use narf_drivers_storage_smartpqi::smartpqi;
+#[cfg(feature = "ufs")]
+pub use narf_drivers_storage_ufs as ufs_glue;
 #[cfg(feature = "vmd")]
 pub use narf_drivers_storage_vmd::vmd;
 
@@ -108,8 +110,9 @@ mod vmd_domain_tests;
 /// [`register_initcalls`] below — so the list IS the registered
 /// set by construction, and a driver added to that fn without its
 /// entry here trips the census the same way a missing
-/// `STORAGE_GROUP_NAMES` entry would. `sdhci` owns three names
-/// (its Subsys registration plus the two Late monitors); `rtsx`,
+/// `STORAGE_GROUP_NAMES` entry would. `sdhci` owns four names
+/// (its Subsys registration, the Device probe of its ACPI hosts and
+/// the two Late monitors); `rtsx`,
 /// `mptfusion` and `pvscsi` own two each; `vmd` owns the Device-stage `intel-vmd`.
 pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     #[cfg(feature = "ahci")]
@@ -130,6 +133,8 @@ pub const SELECTED_INITCALL_NAMES: &[&str] = &[
     "pvscsi",
     #[cfg(feature = "sdhci")]
     "sdhci",
+    #[cfg(feature = "sdhci")]
+    "sdhci-acpi",
     #[cfg(feature = "rtsx")]
     "rtsx",
     #[cfg(feature = "mptfusion")]
@@ -154,6 +159,11 @@ pub fn register_initcalls() {
     // composition time, not an initcall, so the census is unchanged.
     // The bus's Stage::Device DT walk binds the flash node.
     narf_drivers_storage_mtd::physmap::register_dt_driver();
+    // GS201 UFS (panther, #5687): same composition-time DT-match
+    // idiom. The probe records the node only — no MMIO, no DMA —
+    // until the clock/regulator/SysMMU providers land.
+    #[cfg(feature = "ufs")]
+    narf_drivers_storage_ufs::register_dt_driver();
     // SPI NOR and SPI NAND: SPI core driver-list state, likewise. They
     // bind as the SPI core creates the devices.
     narf_drivers_storage_mtd::spi_drivers::register_spi_drivers();
@@ -218,6 +228,12 @@ pub fn register_initcalls() {
     #[cfg(feature = "sdhci")]
     narf_init::register(Stage::Subsys, "sdhci", || {
         narf_drivers_storage_sdhci::register();
+        InitResult::Ok
+    });
+    // The SD hosts in the ACPI tables. Each needs its `_PS0` first.
+    #[cfg(feature = "sdhci")]
+    narf_init::register(Stage::Device, "sdhci-acpi", || {
+        narf_drivers_storage_sdhci::probe_acpi();
         InitResult::Ok
     });
     #[cfg(feature = "rtsx")]

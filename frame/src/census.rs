@@ -517,7 +517,7 @@ pub fn capture() {
 // `bcm2835-gpio` (after `amd-fch-gpio`), `bcm2835-i2c` (after
 // `lpss-i2c`), `bcm2835-spi` / `bcm2835-aux-spi` (after
 // `cadence-spi`), and `brcmstb-pcie` (before `pci-probe-all`).
-// The aarch64-only `pi-firmware-fb` is NOT added. Cross-check:
+// The aarch64-only `firmware-fb` (then `pi-firmware-fb`) is NOT added. Cross-check:
 // main run 49295142881's kernel-test (gpu) x86_64 boot at
 // 3165bfba executed early 3 / core 3 / postcore 2 / arch 1 /
 // subsys 184 / fs 10 / device 43 / late 101, exactly this
@@ -572,7 +572,10 @@ pub fn capture() {
 // DELTA (2026-12-22, pvpanic): Subsys gains `pvpanic` (after `tpm`),
 // Device gains `pvpanic-acpi` (before `intel-pmc-core`).
 // DELTA (2026-12-24, sleep states): PostCore gains `sleep-state-gates`
-// (after `cpu-idle`).
+// (after `cpu-idle`), Late gains `pm-trace` (after
+// `suspend-stats-debugfs`).
+// DELTA (2026-12-24, sleep order): `usb-bus-pm` moves from Subsys to
+// PostCore (before `cpu-idle`).
 // DELTA (2026-12-24, vmgenid): Device gains `vmgenid` (after `pvpanic-acpi`).
 // DELTA (2026-12-25, five merges at once): Subsys gains
 // `usb-hid-touchpad-pm` (after `usb-serial-pm`), `fingerprint-bus-bind`
@@ -597,6 +600,11 @@ pub fn capture() {
 // unconditionally; the run's census-mismatch lines (subsys 222 -> 223
 // at the watchdog divergence, late 108 -> 109 at the mem-pump
 // divergence) are exactly these two insertions and nothing else.
+//
+// DELTA (2026-12-29, sleep of the Bay Trail devices): Subsys gains `pmc-atom`
+// (after `lps0`), and `serial-lpss` moves behind `devfreq`, as `narf-power` finds
+// those ports. Device gains `sdhci-acpi`, Late `sdhci-acpi-sdio` and
+// `clk-disable-unused`. `pci-serial-pm`, `usbnet-pm` and `pci-bus-pm` came before.
 //
 // The recording is reality, not an ideal: `itco_wdt`,
 // `usb-r8152`, `usb-ax88179`, `usb-lan95xx` and `usb-asix` each register twice at
@@ -625,11 +633,12 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "dmi-scan",
     ], // core: 4
     &[
+        "usb-bus-pm",
         "cpu-idle",
         "sleep-state-gates",
         "syscore-ops",
         "thermal-registry",
-    ], // postcore: 4
+    ], // postcore: 5
     &["mce"], // arch: 1
     &[
         "modules-abi",
@@ -710,6 +719,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-serial-devfs",
         "usb-serial-pm",
         "usb-hid-touchpad-pm",
+        "usbnet-pm",
         "usb-ccid-devfs",
         "usb-fp-devfs",
         "usb-cdc-acm-devfs",
@@ -813,7 +823,6 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "amd-ccp",
         "leds/fw-dt",
         "serial-8250",
-        "serial-lpss",
         "serial-pci",
         "serial-acpi",
         #[cfg(not(feature = "bcm2835-aux-uart-no-builtin"))]
@@ -844,7 +853,10 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         #[cfg(not(feature = "btintel-pcie-no-builtin"))]
         "btintel-pcie",
         "devfreq",
+        "pci-serial-pm",
+        "serial-lpss",
         "lps0",
+        "pmc-atom",
         "s3-resume-hook",
         "cpu-pstate",
         #[cfg(not(feature = "intel-npu-no-builtin"))]
@@ -884,6 +896,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "amd-fch-i2c",
         "lpss-i2c",
         "bcm2835-i2c",
+        "sdhci-acpi",
         "intel-vmd",
         "usb4-nhi",
         "fingerprint",
@@ -940,6 +953,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-input-pump",
         "virtio-iommu-event-pump",
         "virtio-mem-config-pump",
+        "sdhci-acpi-sdio",
         "acpi-gpio-events",
         "typec-usb-role-class",
         "usbpd-ucsi-acpi",
@@ -995,7 +1009,10 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "bluetooth-devfs",
         "bluetooth-sysfs",
         "bluetooth-mgmt",
+        "pci-bus-pm",
         "suspend-stats-debugfs",
+        "pm-trace",
+        "clk-disable-unused",
         "hibernate-resume",
         "hibernate-e2e",
         "power-monitor",
@@ -1116,6 +1133,7 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
     "nbd",
     "pvscsi",
     "sdhci",
+    "sdhci-acpi",
     "rtsx",
     "mptfusion-monitor",
     "pvscsi-monitor",

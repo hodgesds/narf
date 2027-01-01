@@ -202,6 +202,35 @@ fn module_datapath_events_reset_and_exit() {
     assert_eq!(hw::MODEL.lock().unwrap().vmx_activations, 3);
     assert_eq!(hw::MODEL.lock().unwrap().tx_resets, 2);
 
+    // A system sleep: no interrupt during it, then the same activation again
+    // with empty rings.
+    let before = hw::MODEL.lock().unwrap().vmx_writes.len();
+    assert_eq!(hw::suspend(), 0);
+    assert_eq!(hw::transmit(1, &frame(5)), -100);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.vmx_intr_ctrl() & 1, 1, "intrCtrl lacks DISABLE_ALL");
+        assert!(!m.carrier);
+        m.vmx_active = false;
+    }
+    assert_eq!(hw::resume(), 0);
+    assert_eq!(hw::poll(1), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        let quiesce = write_position(&m, before, VD, 0x20, QUIESCE_DEV);
+        let reset = write_position(&m, quiesce, VD, 0x20, RESET_DEV);
+        assert_activation_order(&m, reset);
+        assert_eq!(m.vmx_activations, 4);
+        assert_eq!(m.vmx_intr_ctrl() & 1, 0);
+        assert!(m.carrier);
+    }
+    assert_eq!(hw::transmit(1, &frame(5)), 0);
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(
+        hw::MODEL.lock().unwrap().sent.last().unwrap()[..],
+        frame(5)[..]
+    );
+
     // Module exit: quiesce and reset before releasing the DMA retention;
     // the poller then stops with the interface down.
     let before = hw::MODEL.lock().unwrap().vmx_writes.len();
@@ -226,7 +255,7 @@ fn module_datapath_events_reset_and_exit() {
     assert_eq!(hw::probe(2), 0);
     {
         let m = hw::MODEL.lock().unwrap();
-        assert_eq!(m.vmx_activations, 4);
+        assert_eq!(m.vmx_activations, 5);
         assert!(!m.irq && m.budgeted);
         assert_eq!(m.vmx_intr_ctrl() & 1, 1, "intrCtrl keeps DISABLE_ALL");
     }

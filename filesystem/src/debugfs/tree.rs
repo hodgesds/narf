@@ -52,6 +52,9 @@ pub type ReadAtFn = dyn Fn(u64, &mut [u8]) -> Result<usize, FsError> + Send + Sy
 /// A binary file's positioned write; the bytes it took.
 pub type WriteAtFn = dyn Fn(u64, &[u8]) -> Result<usize, FsError> + Send + Sync;
 
+/// Takes the whole content of a binary file.
+pub type CaptureFn = dyn Fn() -> FsFuture<'static, Vec<u8>> + Send + Sync;
+
 enum Show {
     Sync(Box<ShowFn>),
     Async(Box<ShowAsyncFn>),
@@ -69,6 +72,8 @@ enum Body {
         read: Arc<ReadAtFn>,
         write: Option<Arc<WriteAtFn>>,
     },
+    /// A binary file taken whole, as a text file is rendered.
+    Capture(Box<CaptureFn>),
 }
 
 /// A file to create with [`DebugDir::create_file`]: its mode (Linux
@@ -166,6 +171,22 @@ impl DebugFile {
                 read: published::read(read),
                 write: None,
             },
+        }
+    }
+
+    /// A binary file with an `open` that fills a buffer and a `read` from it.
+    /// `capture` runs on a read at offset 0, and may wait. Later offsets
+    /// continue what it took.
+    pub fn capture<F>(mode: u16, capture: F) -> Self
+    where
+        F: Fn() -> FsFuture<'static, Vec<u8>> + Send + Sync + 'static,
+    {
+        let capture = Published::new(capture);
+        Self {
+            mode,
+            size: 0,
+            at_open: false,
+            body: Body::Capture(shared_box(move || capture.bytes_async(|capture| capture()))),
         }
     }
 
@@ -617,14 +638,25 @@ impl DirOps for TreeDir {
 }
 
 /// One open of a tree file. A text file keeps the rendering its read at
-/// offset 0 made, so reading on continues the same text (`seq_read`).
+/// offset 0 made, so reading on continues the same text (`seq_read`). A
+/// captured file keeps its content in the same way.
 struct OpenFile {
     node: Arc<FileNode>,
-    text: IrqSafeSpinLock<Option<Arc<String>>>,
+    text: IrqSafeSpinLock<Option<Arc<Vec<u8>>>>,
 }
 
 impl OpenFile {
-    async fn rendered(&self, offset: u64) -> Result<Arc<String>, FsError> {
+    /// What a callback of the file gives later. A removal waits for a poll that
+    /// runs, and ends the callback at the next one (`debugfs_enter_cancellation`).
+    async fn finish<T>(&self, mut content: FsFuture<'static, T>) -> Result<T, FsError> {
+        core::future::poll_fn(|cx| {
+            let polled = self.node.gate.run(|| Future::poll(content.as_mut(), cx));
+            polled.unwrap_or(Poll::Ready(Err(REMOVED)))
+        })
+        .await
+    }
+
+    async fn rendered(&self, offset: u64) -> Result<Arc<Vec<u8>>, FsError> {
         let cached = if offset == 0 && !self.node.at_open {
             None
         } else {
@@ -633,23 +665,26 @@ impl OpenFile {
         if let Some(text) = cached {
             return Ok(text);
         }
-        let Body::Text { show, .. } = &self.node.body else {
-            return Err(FsError::InvalidData);
-        };
-        let text = match show {
-            Some(Show::Sync(show)) => self.node.run(show)?,
-            Some(Show::Async(show)) => {
-                let mut text = self.node.run(|| Ok(show()))?;
-                // A removal waits for a poll that runs, and ends the show at the
-                // next one (`debugfs_enter_cancellation`).
-                core::future::poll_fn(|cx| {
-                    let polled = self.node.gate.run(|| Future::poll(text.as_mut(), cx));
-                    polled.unwrap_or(Poll::Ready(Err(REMOVED)))
-                })
-                .await?
+        let text = match &self.node.body {
+            Body::Text {
+                show: Some(Show::Sync(show)),
+                ..
+            } => self.node.run(show)?.into_bytes(),
+            Body::Text {
+                show: Some(Show::Async(show)),
+                ..
+            } => {
+                let text = self.node.run(|| Ok(show()))?;
+                self.finish(text).await?.into_bytes()
+            }
+            Body::Capture(capture) => {
+                let content = self.node.run(|| Ok(capture()))?;
+                self.finish(content).await?
             }
             // Linux: a fops without .read fails the read with EINVAL.
-            None => return Err(FsError::InvalidData),
+            Body::Text { show: None, .. } | Body::Binary { .. } => {
+                return Err(FsError::InvalidData);
+            }
         };
         let text = Arc::new(text);
         *self.text.lock() = Some(text.clone());
@@ -673,7 +708,7 @@ impl FileOps for OpenFile {
             } if self.node.at_open => show,
             _ => return Ok(None),
         };
-        let text = Arc::new(self.node.run(show)?);
+        let text = Arc::new(self.node.run(show)?.into_bytes());
         Ok(Some(TcbArc::new(OpenFile {
             node: self.node.clone(),
             text: IrqSafeSpinLock::new(Some(text)),
@@ -686,7 +721,7 @@ impl FileOps for OpenFile {
         }
         Box::pin(async move {
             let text = self.rendered(offset).await?;
-            Ok(copy_at(text.as_bytes(), offset, buf))
+            Ok(copy_at(&text, offset, buf))
         })
     }
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {

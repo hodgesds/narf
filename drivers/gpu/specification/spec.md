@@ -337,13 +337,26 @@ fixed-mode KMS card when no native display driver registered one.
   - The CRTC starts enabled in that mode, as fbdev emulation leaves
     simpledrm's.
 - Dumb buffers, ADDFB/ADDFB2, SETCRTC, PAGE_FLIP (with flip-complete
-  events) and DIRTYFB present by CPU copy into the boot framebuffer, under
-  the scanout lease above. DIRTYFB copies only the rows its clip rectangles
-  cover. The first copy takes the framebuffer from the console. The
-  device's last close gives it back.
-  - LINUX-GAP: simpledrm is `DRIVER_ATOMIC`. This card takes legacy KMS
-    only, as the bochs card does, and `DRM_CLIENT_CAP_ATOMIC` is
-    `EOPNOTSUPP`.
+  events), DIRTYFB and atomic commits present by CPU copy into the boot
+  framebuffer, under the scanout lease above. The first copy takes the
+  framebuffer from the console. The device's last close gives it back.
+  - The card is `DRIVER_ATOMIC` as Linux's simpledrm is (#5683):
+    `DRM_CLIENT_CAP_ATOMIC` is accepted, and the primary plane carries
+    `FB_DAMAGE_CLIPS` (`drm_plane_enable_fb_damage_clips`). A
+    full-screen unscaled commit copies only the merged damage
+    rectangle (`drm_atomic_helper_damage_merged` → `drm_fb_blit`); an
+    empty damage copies nothing; a positioned/scaled plane or a commit
+    without clips presents whole. DIRTYFB likewise copies the clip
+    rectangles' bounding box, in both axes.
+  - Flush model: the copy lands through the scanout's
+    write-combining mapping, then the scanout owner's flush hook runs
+    (virtio-gpu TRANSFER+FLUSH, native frontbuffer tracking). A plain
+    DT simple-framebuffer has no hook and needs none the kernel knows
+    of — the bootloader left the controller scanning the buffer out.
+    No display-controller trigger register is written; community
+    claims about one on GS201/DECON are unverified, and DECON KMS
+    owns it when it replaces this card with the same uAPI shape
+    (one CRTC/encoder/connector, XRGB8888 primary, fixed mode).
   - A console adopted onto another scanout (an AMD external DP stream)
     no longer matches the boot framebuffer, so the card's copies are
     dropped.
@@ -474,9 +487,11 @@ publishes no KMS state, so such a card answered every KMS ioctl with
 - Every other family registers its card as before.
 
 The `drivers/gpu/simpledrm` kernel tests cover the publication rule, the
-amdgpu rule, the fixed mode, the parent lookup, the platform sysfs topology,
-and, on x86_64 over the live scanout, the KMS ioctls, presentation, master
-arbitration and takeover.
+amdgpu rule, the fixed mode (including the 1080x2400 portrait panel
+shape and malformed-geometry refusals), the parent lookup, the platform
+sysfs topology, and, on x86_64 over the live scanout, the KMS ioctls,
+presentation, master arbitration and takeover. The DIRTYFB rectangle
+and FB_DAMAGE_CLIPS merge are covered in `drivers/gpu/drm/fb_legacy`.
 
 ### DRM connector sysfs, probe state and hotplug uevents
 
@@ -17198,8 +17213,143 @@ GATE: RLC power gating on, `AllowGfxOff` 100 ms later through the
 ring and doorbell writes wake GFX, and the client path reads no GC register
 (writeback fences, packet TLB flushes, cached `GB_ADDR_CONFIG` for
 `READ_MMR_REG`, SMUIO timestamps). Reset UNGATEs first. Model-tested only;
-no APU hardware ran it. Phoenix suspend/resume remains unsupported and is
-refused before hardware changes when clients exist.
+no APU hardware ran it.
+
+Suspend-to-idle leaves the GFX of a natively driven Phoenix to GFXOFF and keeps
+its queues, page tables and firmware. Nothing runs on it meanwhile (`prepare_phoenix_idle`, the async phase
+`amdgpu-phoenix-graphics`):
+- a bring-up or reset that still runs ends first (`graphics_owner`), so that its
+  queues and its display are there to be stopped;
+- sink discovery is held back (`amdgpu_usbc::hold_scans`), and runs afresh after
+  the resume;
+- `amdgpu_gfx11_submit::hold_for_suspend` waits for the jobs on both rings, 10 s
+  at most. Jobs not on a ring yet stay queued, and so does what they fence. A
+  job that hangs meanwhile is the hang watcher's. Once the rings are empty the
+  watcher and the IH service stand still, and a reset that was asked for waits
+  for the resume. Host IH interrupts stay disabled, as they always are here;
+- `amdgpu_phoenix_kms::suspend` stops the commits, lets the flip in flight land
+  and blanks the pipe. This alone keeps timing, link, panel power and backlight
+  level. New
+  commits wait in the mailbox. The vblank count goes on after the resume where
+  it was. The pause for a suspend and the pause for a GPU reset are apart
+  (`SUSPENDED`, `STATE`): commits reach the hardware when neither holds, and the
+  end of one leaves the other alone;
+- a delayed GFXOFF allow is delivered (`amdgpu_device_prepare`), so GFX powers
+  itself down.
+
+If one of these fails, the ones before it are undone and the suspend is refused
+with `Busy`. The state is kept in `LEFT_ON`. While it is there the synchronous
+PM callbacks (`left_on`) touch nothing: no stream, no firmware, no PMFW message.
+They refuse only if a GPU reset began behind the held rings. The resume drops
+the state, which lets the jobs run, brings the picture back and looks for sinks.
+It runs also if another device refused the suspend.
+
+No PMFW gets a message to power GFX down or up around a suspend, on this chip or
+an older APU. Linux sends none: ids 0x14 and 0x15 are other messages there.
+
+The s0ix path follows if `amdgpu_acpi_is_s0ix_active` holds (`s0ix_now`: GFXOFF
+allowed, the FADT's low-power S0, a bound AMD PMC). Without it the engines stay
+as they are. `PhoenixColdBoot::suspend_s0ix` first forces the clocks of IH,
+ATHUB, MMHUB, HDP and NBIO on (`amdgpu_phoenix_gating`,
+`amdgpu_device_set_cg_state(UNGATE)`), and then stops, in the order of
+`amdgpu_device_ip_suspend_phase2`:
+- IH (`ih_v6_0_hw_fini`): the self-interrupt timer and the ring off, both
+  pointers 0, 1 ms;
+- MMHUB (`gmc_v11_0_hw_fini`): every context with its fault interrupts, the L1
+  TLB, the advanced driver model and the L2 cache off, `L2_CNTL3` 0. The GFX hub
+  is not written;
+- the doorbell aperture, then the self-ring one (`soc21_common_hw_fini`).
+
+GFX, SDMA, MES, the PSP and the SMU get nothing, as in Linux. VCN and JPEG are
+power gated all the time, since nothing here drives them.
+`PhoenixColdBoot::resume_s0ix` starts them again in place: NBIO, HDP remap and
+the doorbell aperture (`soc21_common_hw_init`), MMHUB on the same tables with the
+client contexts and their faults, an HDP and TLB flush, IH on the same ring from
+offset 0, the PMFW versions and driver table (`smu_resume`), the self-ring
+aperture, and the clock gating of the five blocks. The late init of a bring-up
+gates them too, and a mode 2 reset ungates them. `amdgpu.cg_mask` applies, except
+to MMHUB, where Linux asks no flag either. Each client VMID is then flushed and its PASID mapped again before its
+next job (`amdgpu_vmid_reset_all`). A stop that fails is undone the same way and
+the suspend is refused. If the engines do not come back in place, the GPU goes
+through the recovery a hang takes (`Held::recover`): mode 2 reset and rebuild,
+the queued jobs end canceled.
+
+The display goes off before the engines and comes back after them
+(`display_off`, `display_on`, `amdgpu_phoenix_panel`). NARF took over the
+panel's mode from firmware, so `Panel::read` reads it back while it is lit,
+before each sleep: the timing from the OTG, the phase and modulo of the DP DTO,
+encoder, depth and lanes, and from the panel itself its link rate, LINK_RATE_SET
+index, spread and receiver caps, how it takes its level and which one it has
+(PWM from DMCUB, else AMD's or eDP's own registers over AUX), and whether it
+decodes a compressed stream. It also keeps an image of the registers that
+firmware set once and no mode set writes.
+
+A plain progressive RGB mode on one pipe, which the mode math accepts, is lit
+again by the mode set of this driver. Any other mode is kept as its registers
+(`amdgpu_phoenix_mode`): DSC, YCbCr, a scaled picture, a varying rate, two to
+four pipes side by side (ODM), or no KMS client that shows the picture. The
+blocks are those that Linux's DCN 3.1.4 writes in a mode set, and they go back
+in its order: clock dividers, pixel clock, buffers and watermarks, DSC, ODM, OTG,
+planes, mixer, output, HUBP, with the pipes dark and the OTG stopped. Status and
+locks are left out. The clocks are at their highest level then. The coefficients
+of a scaler come from its taps and ratio, and the picture parameter set of a
+compressed stream from the encoder's registers (`picture_parameters`), sent as
+the packets 11 to 14 (`enc3_dp_set_dsc_pps_info_packet`). A link that ran with
+FEC gets it announced before the training and turned on after it, as in Linux.
+
+Another output that firmware lit goes off with the panel: pipes, stream, OTG and
+transmitter. It stays off, and sink discovery sets it up after the wake.
+
+The panel keeps its power, with a dark pipe and one log line that names the
+reason (`Why`), if
+- its picture's pipes or encoders cannot be told from the registers, or a VSC
+  packet describes its colors;
+- the board names no panel with AUX and hot plug on that encoder;
+- the panel does not answer, or its link is not up;
+- no power sequencer reports its power;
+- the clock manager does not answer.
+
+The sleep then follows Linux's last mode set (`dcn31_reset_back_end_for_pipe`):
+the external stream and the outputs that only firmware lit off; a panel that refreshes itself (PSR, Panel Replay) told
+to stop; backlight off, by the pin and over AUX, with 150 ms more for OLED;
+stream blank, the receiver's end of the
+picture (T9), receiver asleep, OTG off, PHY off, panel power off; the clocks of
+the pipes off and their domains gated; PMFW allowed every Z state, DTBCLK off,
+the idle optimizations of no display, and low clocks (`dcn314_update_clocks`),
+which DMCUB is told too.
+`narf_power::suspend::display_engine_off` is then true until the resume.
+
+The wake follows `dm_resume`: DMCUB checked, or booted again from the TMR; its
+DCN restore if it asks for it (`dcn31_z10_restore`); the D0 notice; PMFW's
+permissions taken back; the table that names a watermark set for each DCFCLK
+(`dcn314_notify_wm_ranges`, which also goes out when the clock manager starts);
+every register of the image that lost its value written
+back, with the domains on in between; then a full mode set. The PWM registers
+come first, the pipe and its timing next, the panel's power at least 500 ms after
+it went off (T12), the hot plug line (300 ms at most), the source's identity in
+DPCD 0x300 (`dpcd_set_source_specific_data`), link training on the very link from
+before (four attempts and no fallback, as in Linux), the level of a panel that
+takes it over AUX (`edp_set_backlight_level_nits`), the stream, the newest
+picture, the backlight once the panel reports the picture (T7), and the dither of
+the pipe as it was. Self refresh stays off: nothing here runs the source's half
+of it. Before each training the PSP is asked to unlock the encoder for a panel with
+the alternate scrambler reset (`edp_set_panel_assr`, `enable_assr`): the command
+TOPOLOGY_ASSR_ENABLE to its display topology application (DTM). ASD and DTM come
+from `psp_13_0_4_ta.bin`. The PSP loads them as the last step of a boot
+(`psp_asd_initialize`, `psp_dtm_initialize`) and unloads them before the TMR
+goes. Without the file, or if the PSP refuses, the panel is told the mode that
+DP_DPHY_INTERNAL_CTRL really holds, so both ends still agree. A link that does
+not train still gets the stream, as in Linux. A wake that fails starts again from DMCUB, three times, and then every 2 s
+up to ten times beside the running system. The external stream comes back if a
+sink with the same EDID answers. If not, the held back discovery sets up what is
+there now.
+
+The PCI function is not touched. amdgpu uses neither D3 nor BACO in s0ix.
+
+None of the display part ran on hardware.
+
+S3 and S4 are refused before the hardware is touched. The entry
+without the async phase (`s2idle::suspend_to_idle`) is refused too.
 
 A generation-bound service polls/drains the selected IH6 rings in bounded batches
 (Phoenix ring0 only)
@@ -17891,7 +18041,8 @@ order is the substance: watermarks raised and the compressed buffer shrunk
 (`dcn20_prepare_bandwidth`), clocks and dividers with the OTG's DP DTO, then
 timing, then the plane
 programmed and deliberately blanked, then the pipe with this surface's
-deadlines, then the timing generator — which from that point sends blanked
+deadlines, then the timing generator, whose pixels the DIG front end is told to
+take on DCN 3.1.4 (`enc1_dig_connect_to_otg`) — which from that point sends blanked
 frames, which is what a sink needs to see during training — then link training,
 then the stream attributes at the rate training settled on, and only then the
 pipe, encoder and formatter unblanked in that order so the sink never sees a

@@ -335,6 +335,7 @@ pub mod amdgpu_dmub_firmware;
 pub mod amdgpu_rdna2_dmub;
 #[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_smn;
+pub mod panthor;
 pub mod vc4;
 /// Compatibility alias for the original Navi22 API.
 #[cfg(feature = "amdgpu")]
@@ -351,6 +352,8 @@ pub mod amdgpu_dpm;
 pub mod amdgpu_dpm_level;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dsc;
+#[cfg(feature = "amdgpu")]
+mod amdgpu_edp;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_mst_dsc;
 #[path = "amdgpu_fence_navi22.rs"]
@@ -775,7 +778,11 @@ pub(crate) mod amdgpu_phoenix_client;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_phoenix_firmware;
 #[cfg(feature = "amdgpu")]
+mod amdgpu_phoenix_gating;
+#[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_phoenix_kms;
+#[cfg(feature = "amdgpu")]
+mod amdgpu_phoenix_panel;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_raphael_boot;
 #[cfg(feature = "amdgpu")]
@@ -909,6 +916,7 @@ pub mod drm_native_planes;
 pub mod drm_registry;
 pub mod drm_sysfs_bridge;
 pub mod drm_uapi;
+pub mod gs201_decon;
 #[cfg(feature = "intel")]
 pub(crate) mod intel_dp_aux;
 #[cfg(feature = "intel")]
@@ -1233,6 +1241,8 @@ mod drm_ioctl_smokes;
 mod drm_kwin_replay_tests;
 #[cfg(all(feature = "amdgpu", feature = "kernel-test"))]
 mod drm_rdna2_fb_tests;
+#[cfg(feature = "kernel-test")]
+mod gs201_decon_tests;
 
 #[cfg(all(feature = "kernel-test", feature = "amdgpu", target_arch = "x86_64"))]
 mod drm_sync_tests;

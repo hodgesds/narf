@@ -963,3 +963,48 @@ kernel_test_in!(
     "power",
     smoke_power_pci_pm_async_prepared_wow_d3hot_when_wake_from_d3cold_unsupported
 );
+
+/// A driver with `LATE_SYSTEM_SLEEP_PM_OPS`.
+struct LateDriver(Log);
+
+impl DevicePmOps for LateDriver {
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    fn suspend_late(&self) -> Result<(), DevicePmError> {
+        self.0.lock().push(Op::Driver("late"));
+        Ok(())
+    }
+    fn resume_early(&self) -> Result<(), DevicePmError> {
+        self.0.lock().push(Op::Driver("early"));
+        Ok(())
+    }
+}
+
+/// The late and early callbacks of a driver run in every transition, also where
+/// the PCI bus has none.
+fn smoke_power_pci_pm_late_callbacks_of_the_driver() -> TestResult {
+    type Phases = fn(&PciSystemPm) -> Result<(), DevicePmError>;
+    let f = fixture(56, Some(pmc(0b01001)), 0x0000, false);
+    let layer = PciSystemPm::new(f.pci.clone(), TcbArc::new(LateDriver(f.log.clone())));
+    let transitions: [(Phases, Phases); 3] =
+        [(suspend3, resume3), (freeze3, thaw3), (poweroff3, restore3)];
+    let driver_ops = |ran: Result<(), DevicePmError>| {
+        let ops = taken(&f.log).into_iter();
+        let ops: Vec<Op> = ops.filter(|op| matches!(op, Op::Driver(_))).collect();
+        ran.map(|()| ops)
+    };
+    for (down, up) in transitions {
+        if driver_ops(down(&layer)) != Ok(alloc::vec![Op::Driver("late")]) {
+            return TestResult::Fail("the late callback of the driver");
+        }
+        if driver_ops(up(&layer)) != Ok(alloc::vec![Op::Driver("early")]) {
+            return TestResult::Fail("the early callback of the driver");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power", smoke_power_pci_pm_late_callbacks_of_the_driver);

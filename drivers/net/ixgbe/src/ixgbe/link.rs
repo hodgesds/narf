@@ -72,8 +72,9 @@ use super::{narf_scheduler, narf_time};
 use super::fc;
 use super::hic;
 use super::phy;
+use super::pm::XDCTL_ENABLE_PM;
 use super::queues::{
-    rx_queue_regs, tx_queue_regs, RegBank, RxQueueRegs, MAX_RX_QUEUES, MAX_TX_QUEUES,
+    rx_queue_regs, tx_queue_regs, QueueConfig, RegBank, RxQueueRegs, MAX_RX_QUEUES, MAX_TX_QUEUES,
 };
 use super::sfp;
 use super::{
@@ -183,6 +184,8 @@ pub const PCI_DEVICE_STATUS: u16 = 0xAA;
 pub const PCI_DEVICE_STATUS_TRANSACTION_PENDING: u16 = 0x0020;
 pub const PCI_DEVICE_CONTROL2: u16 = 0xC8;
 pub const PCIDEVCTRL2_TIMEO_MASK: u16 = 0xF;
+pub const PCIDEVCTRL2_50_100US: u16 = 0x1;
+pub const PCIDEVCTRL2_1_2MS: u16 = 0x2;
 pub const PCIDEVCTRL2_65_130MS: u16 = 0x6;
 pub const PCIDEVCTRL2_260_520MS: u16 = 0x9;
 pub const PCIDEVCTRL2_1_2S: u16 = 0xA;
@@ -210,6 +213,7 @@ pub const AUTOC2_UPPER_MASK: u32 = 0xFFFF_0000;
 pub const AUTOC2_10G_SERIAL_PMA_PMD_MASK: u32 = 0x0003_0000;
 pub const AUTOC2_10G_SFI: u32 = 2 << 16;
 pub const AUTOC2_LINK_DISABLE_MASK: u32 = 0x7000_0000;
+pub const AUTOC2_LINK_DISABLE_ON_D3: u32 = 0x5000_0000;
 pub const ANLP1_AN_STATE_MASK: u32 = 0x000F_0000;
 pub const LINKS_KX_AN_COMP: u32 = 0x8000_0000;
 
@@ -229,6 +233,9 @@ pub const SMARTSPEED_MAX_RETRIES: u32 = 3;
 
 // EEPROM words (Linux ixgbe_type.h).
 pub const EEPROM_FW_PTR: u16 = 0x0F;
+/// EEPROM control word 2, and "core clock disable" in it.
+pub const EEPROM_CTRL_2: u16 = 1;
+pub const EEPROM_CCD_BIT: u16 = 2;
 pub const EEPROM_FW_LESM_PARAMETERS_PTR: u16 = 0x2;
 pub const EEPROM_FW_LESM_STATE_1: u16 = 0x1;
 pub const EEPROM_FW_LESM_STATE_ENABLED: u16 = 0x8000;
@@ -855,6 +862,12 @@ impl PciCfg for NoPciCfg {
     }
 }
 
+impl<C: PciCfg> PciCfg for Option<C> {
+    fn read16(&mut self, offset: u16) -> Option<u16> {
+        self.as_mut()?.read16(offset)
+    }
+}
+
 /// Linux `ixgbe_pcie_timeout_poll`: 100 µs polls covering the PCIe
 /// completion timeout the function is set to (Device Control 2),
 /// plus 10%.
@@ -950,6 +963,79 @@ async fn stop_adapter<B: RegBank, D: Delay, C: PciCfg>(
     let _ = bank.read32(REG_STATUS);
     d.msleep(2).await;
     disable_pcie_primary(bank, d, cfg)
+}
+
+/// Linux `ixgbe_get_completion_timeout`: how long a read of the host's memory
+/// may take, in microseconds, 2 s at most.
+fn completion_timeout_us<C: PciCfg>(cfg: &mut C) -> u32 {
+    let devctl2 = cfg.read16(PCI_DEVICE_CONTROL2).unwrap_or(0) & PCIDEVCTRL2_TIMEO_MASK;
+    match devctl2 {
+        PCIDEVCTRL2_17_34S | PCIDEVCTRL2_4_8S | PCIDEVCTRL2_1_2S => 2_000_000,
+        PCIDEVCTRL2_260_520MS => 520_000,
+        PCIDEVCTRL2_65_130MS => 130_000,
+        PCIDEVCTRL2_1_2MS => 2_000,
+        PCIDEVCTRL2_50_100US => 100,
+        _ => 32_000,
+    }
+}
+
+/// Wait until every queue whose control register is in `queues` is off. The
+/// waits grow (1, 3, 5 .. 19 times `step_us`) and take 100 times it in all.
+async fn wait_queues_off<B: RegBank, D: Delay>(
+    bank: &mut B,
+    d: &mut D,
+    step_us: u32,
+    queues: impl Iterator<Item = u64> + Clone,
+) {
+    for wait_us in (1..20).step_by(2).map(|turn| turn * step_us) {
+        if wait_us < 1000 {
+            d.udelay(wait_us);
+        } else {
+            d.msleep(wait_us.div_ceil(1000)).await;
+        }
+        if queues
+            .clone()
+            .all(|queue| bank.read32(queue) & XDCTL_ENABLE_PM == 0)
+        {
+            return;
+        }
+    }
+}
+
+/// The part of `ixgbe_down` before its reset: the receiver and its queues stop
+/// (`ixgbe_disable_rx`), then the interrupts, the transmit queues and the DMA
+/// engine (`ixgbe_irq_disable`, `ixgbe_disable_tx`). A queue that goes on is left
+/// to the reset.
+pub async fn stop_queues<B: RegBank, D: Delay, C: PciCfg>(
+    bank: &mut B,
+    d: &mut D,
+    cfg: &mut C,
+    queues: &QueueConfig,
+) {
+    let step_us = completion_timeout_us(cfg) / 100;
+    let rx = (0..queues.num_rx).filter_map(rx_queue_regs);
+    let rx = rx.map(|queue| queue.rxdctl);
+    let tx = (0..queues.num_tx).filter_map(tx_queue_regs);
+    let tx = tx.map(|queue| queue.txdctl);
+
+    bank.clear_bits(REG_RXCTRL, RXCTRL_RXEN);
+    for queue in rx.clone() {
+        let v = bank.read32(queue);
+        bank.write32(queue, (v & !RXDCTL_ENABLE) | RXDCTL_SWFLSH);
+    }
+    wait_queues_off(bank, d, step_us, rx).await;
+
+    bank.write32(REG_EIMC, 0xFFFF_FFFF);
+    let _ = bank.read32(REG_STATUS);
+
+    for queue in tx.clone() {
+        bank.write32(queue, TXDCTL_SWFLSH);
+    }
+    // Without a link the reset flushes what is left.
+    if bank.read32(REG_LINKS) & LINKS_UP != 0 {
+        wait_queues_off(bank, d, step_us, tx).await;
+    }
+    bank.clear_bits(REG_DMATXCTL, DMATXCTL_TE);
 }
 
 /// Linux `ixgbe_clear_tx_pending`, run before a double reset: hold
@@ -1475,6 +1561,18 @@ pub async fn start_mac_link_82599<B: RegBank, D: Delay>(
     }
     d.msleep(50).await;
     status
+}
+
+/// Linux `ixgbe_stop_mac_link_on_d3_82599`, for a port that does not wake the
+/// system: the MAC drops the link in D3 where the EEPROM lets the core clock
+/// stop. The next reset takes the bits back.
+pub fn stop_link_on_d3<B: RegBank, D: Delay>(bank: &mut B, d: &mut D) {
+    if mng_present(bank) {
+        return;
+    }
+    if eeprom_read(bank, d, EEPROM_CTRL_2).is_ok_and(|word| word & EEPROM_CCD_BIT != 0) {
+        bank.set_bits(REG_AUTOC2, AUTOC2_LINK_DISABLE_ON_D3);
+    }
 }
 
 /// Linux `ixgbe_disable_tx_laser_multispeed_fiber` (SDP3 high = dark).

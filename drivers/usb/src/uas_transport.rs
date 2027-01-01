@@ -733,6 +733,19 @@ impl UasShared {
     fn tmf_tag(&self) -> u32 {
         self.usable
     }
+
+    /// The device was reset and its pipes are set up again as `now` says. The
+    /// queue starts over, if they are the ones that every logical unit knows.
+    /// No command may be running.
+    pub(crate) fn restart_as(&self, now: &UasShared) -> bool {
+        let pipes = |s: &UasShared| (s.slot_id, s.dcis, s.interface, s.alt_setting, s.usable);
+        let same = pipes(self) == pipes(now);
+        if same {
+            let queue = now.core.lock().clone();
+            *self.core.lock() = queue;
+        }
+        same
+    }
 }
 
 /// RAII claim on an AtomicBool, released on drop.
@@ -1946,4 +1959,29 @@ mod tests {
     }
     #[cfg(feature = "kernel-test")]
     narf_kernel_test::kernel_test_in!("drivers/usb/uas", smoke_uas_live_exchange_fixture);
+
+    /// After a reset of the device its queue starts over, without the commands
+    /// that the reset ended. A device whose pipes are others is not taken.
+    #[cfg(feature = "kernel-test")]
+    fn smoke_uas_queue_restarts_after_reset() -> narf_kernel_test::TestResult {
+        use narf_kernel_test::TestResult;
+        let (_, shared) = fixture_shared();
+        shared.teardown();
+        let fits = |dcis, usable| {
+            UasShared::new(1, dcis, 0, 1, usable).is_some_and(|now| shared.restart_as(&now))
+        };
+        if fits([2, 3, 5, 6], 7) || fits([2, 3, 5, 4], 6) {
+            return TestResult::Fail("other pipes were taken for the same ones");
+        }
+        let state = || shared.core.lock().state();
+        if state() == TransportState::Running {
+            return TestResult::Fail("the queue runs without its pipes");
+        }
+        if !fits([2, 3, 5, 4], 7) || state() != TransportState::Running {
+            return TestResult::Fail("the queue did not start over");
+        }
+        TestResult::Pass
+    }
+    #[cfg(feature = "kernel-test")]
+    narf_kernel_test::kernel_test_in!("drivers/usb/uas", smoke_uas_queue_restarts_after_reset);
 }

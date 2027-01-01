@@ -79,7 +79,8 @@ pub(crate) struct Needs {
     /// re-sampled at this interval.
     pub poll_every_ms: Option<u64>,
     /// Monotonic ns at which a failed step (a controller recovery that
-    /// could not run) is retried.
+    /// could not run) is retried, or the root ports are looked at again
+    /// (`Xhci::compliance_check_at`).
     pub retry_at_ns: Option<u64>,
 }
 

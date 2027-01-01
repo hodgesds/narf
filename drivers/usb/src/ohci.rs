@@ -161,6 +161,8 @@ impl HcRhPortStatus {
     pub const PORT_SUSPEND_STATUS_CHANGE: u32 = 1 << 18;
     pub const OVERCURRENT_CHANGE: u32 = 1 << 19;
     pub const PORT_RESET_STATUS_CHANGE: u32 = 1 << 20;
+    /// Bits cleared by W1C masks.
+    pub const RWC_MASK: u32 = 0x1F << 16;
 
     pub fn connected(self) -> bool {
         self.0 & Self::CURRENT_CONNECT_STATUS != 0

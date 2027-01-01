@@ -13,7 +13,8 @@
 //! DMA rings below 4 GiB, node properties through
 //! `narf_dt_property`, and publication through the shared wired-NIC
 //! module platform. Both builds share the register map and pure
-//! encoders in `defs.rs`.
+//! encoders in `defs.rs` and the register programs in `engine.rs`,
+//! those of a system sleep among them.
 //!
 //! Module-mode difference, stated plainly: no GIC-SPI binding
 //! export exists yet, so the `.ko` polls with INTRL2 masked (the
@@ -29,6 +30,8 @@ use narf_driver_macros::narf_driver;
 extern crate alloc;
 
 pub mod defs;
+/// The register programs, the same in both builds.
+mod engine;
 
 #[cfg(feature = "builtin")]
 pub use narf_drivers_net_core::*;
@@ -51,7 +54,7 @@ narf_driver! {
         author: "narf",
         description: "Broadcom GENET v5 Ethernet (BCM2711)",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write",
+        required_caps: "BusDevice:Write,Clock:Write,NetIface:Write,DmaBuffer:Write",
     },
     register: do_register => i32,
     exit: module_probe::exit,
@@ -70,5 +73,8 @@ fn do_register() -> i32 {
 
 #[cfg(all(test, feature = "module"))]
 extern crate std;
+#[cfg(all(test, feature = "module"))]
+#[path = "../../module_test_support.rs"]
+mod module_test_support;
 #[cfg(all(test, feature = "module"))]
 mod module_tests;

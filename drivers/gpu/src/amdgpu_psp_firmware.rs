@@ -39,6 +39,9 @@ pub const PSP13_0_10_TA: &str = "amdgpu/psp_13_0_10_ta.bin";
 pub const PSP13_0_7_SOS: &str = "amdgpu/psp_13_0_7_sos.bin";
 /// PSP 13.0.7 trusted application, loaded by `psp_init_ta_microcode`.
 pub const PSP13_0_7_TA: &str = "amdgpu/psp_13_0_7_ta.bin";
+/// PSP 13.0.4 (Phoenix, Hawk Point) trusted applications, loaded by
+/// `psp_init_ta_microcode` beside the TOC.
+pub const PSP13_0_4_TA: &str = "amdgpu/psp_13_0_4_ta.bin";
 pub const STAGING_SIZE: usize = 1024 * 1024; // linux: PSP_1_MEG
 const MAX_CONTAINER: usize = 8 * STAGING_SIZE; // linux: n/a (NARF bound)
 
@@ -295,5 +298,73 @@ impl<'a> Image<'a> {
     /// descriptor ordering in a PSP14 container does not change boot ordering.
     pub fn components(&self) -> impl Iterator<Item = (Component, &'a [u8])> + '_ {
         self.components.iter().flatten().copied()
+    }
+}
+
+/// The trusted applications of a `_ta.bin` container that this driver runs
+/// (`parse_ta_v1_microcode`, `parse_ta_v2_microcode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Applications<'a> {
+    /// The secure OS's own application, which a v1 container does not have.
+    pub(crate) asd: Option<&'a [u8]>,
+    /// Display topology management.
+    pub(crate) dtm: &'a [u8],
+}
+impl<'a> Applications<'a> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        // linux-lit: 36=offsetof(struct ta_firmware_header_v2_0, ta_fw_bin)
+        if bytes.len() < 36 || bytes.len() > MAX_CONTAINER {
+            return Err(Error::Invalid);
+        }
+        // linux-lit: 0=offsetof(struct common_firmware_header, size_bytes)
+        if word(bytes, 0) as usize != bytes.len() {
+            return Err(Error::Invalid);
+        }
+        // linux-lit: 24=offsetof(struct common_firmware_header, ucode_array_offset_bytes)
+        let start = word(bytes, 24) as usize;
+        let image = |offset: u32, size: u32| {
+            let from = start.checked_add(offset as usize)?;
+            let image = bytes.get(from..from.checked_add(size as usize)?)?;
+            (!image.is_empty() && image.len() <= STAGING_SIZE).then_some(image)
+        };
+        // linux-lit: 8=offsetof(struct common_firmware_header, header_version_major)
+        match u16::from_le_bytes([bytes[8], bytes[9]]) {
+            1 => {
+                // linux-lit: 92=sizeof(struct ta_firmware_header_v1_0)
+                if bytes.len() < 92 {
+                    return Err(Error::Invalid);
+                }
+                // linux-lit: 72=offsetof(struct ta_firmware_header_v1_0, dtm.offset_bytes); 76=offsetof(struct ta_firmware_header_v1_0, dtm.size_bytes)
+                let dtm = image(word(bytes, 72), word(bytes, 76));
+                Ok(Self {
+                    asd: None,
+                    dtm: dtm.ok_or(Error::Invalid)?,
+                })
+            }
+            2 => {
+                // linux-lit: 32=offsetof(struct ta_firmware_header_v2_0, ta_fw_bin_count)
+                let count = word(bytes, 32) as usize;
+                // linux-lit: 26=UCODE_MAX_PSP_PACKAGING
+                if count >= 26 {
+                    return Err(Error::Invalid);
+                }
+                // linux-lit: 36=offsetof(struct ta_firmware_header_v2_0, ta_fw_bin); 16=sizeof(struct psp_fw_bin_desc)
+                let table = bytes.get(36..36 + count * 16).ok_or(Error::Invalid)?;
+                let find = |kind: u32| {
+                    let entry = table
+                        .chunks_exact(16)
+                        .rfind(|entry| word(entry, 0) == kind)?;
+                    // linux-lit: 8=offsetof(struct psp_fw_bin_desc, offset_bytes); 12=offsetof(struct psp_fw_bin_desc, size_bytes)
+                    Some(image(word(entry, 8), word(entry, 12)).ok_or(Error::Invalid))
+                };
+                Ok(Self {
+                    // linux-lit: 1=TA_FW_TYPE_PSP_ASD
+                    asd: find(1).transpose()?,
+                    // linux-lit: 5=TA_FW_TYPE_PSP_DTM
+                    dtm: find(5).ok_or(Error::Invalid)??,
+                })
+            }
+            _ => Err(Error::Unsupported),
+        }
     }
 }

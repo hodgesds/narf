@@ -332,6 +332,43 @@ pub fn set_power<B: RegBank, D: Delay>(
     write_reg(bank, d, info, phy.addr, MMD_VEND1, MDIO_CTRL1, reg)
 }
 
+/// Linux `hw->phy.ops.set_phy_power`, which only the copper X540 and X550 have
+/// here. `known` keeps the PHY that the search finds.
+pub fn set_port_power<B: RegBank, D: Delay>(
+    bank: &mut B,
+    d: &mut D,
+    info: &MacInfo,
+    known: &mut Option<PhyInfo>,
+    on: bool,
+) -> Result<(), LinkError> {
+    if info.kind != MacKind::X540 && info.did != super::IXGBE_DEV_X550 {
+        return Ok(());
+    }
+    let phy = match *known {
+        Some(phy) => phy,
+        None => *known.insert(identify(bank, d, info)?),
+    };
+    set_power(bank, d, info, &phy, on)
+}
+
+/// The PHY's part of `ixgbe_up_complete` on the X550, whose link no link
+/// service sets up: power, and a new negotiation of what the PHY advertises.
+pub fn restart_x550<B: RegBank, D: Delay>(
+    bank: &mut B,
+    d: &mut D,
+    info: &MacInfo,
+    known: &mut Option<PhyInfo>,
+) -> Result<(), LinkError> {
+    if info.did != super::IXGBE_DEV_X550 {
+        return Ok(());
+    }
+    set_port_power(bank, d, info, known, true)?;
+    match known {
+        Some(phy) => restart_autoneg(bank, d, info, phy),
+        None => Ok(()),
+    }
+}
+
 /// Read-modify-write one advertisement register: clear `mask`, then
 /// set `value` (a subset of `mask`).
 fn update_adv<B: RegBank, D: Delay>(
@@ -405,7 +442,16 @@ pub fn setup_link<B: RegBank, D: Delay>(
         ADVERTISE_100FULL | ADVERTISE_100HALF,
         if adv100 { ADVERTISE_100FULL } else { 0 },
     )?;
-    // Manageability vetoes the restart.
+    restart_autoneg(bank, d, info, phy)
+}
+
+/// The tail of `ixgbe_setup_phy_link_generic`. Manageability vetoes it.
+fn restart_autoneg<B: RegBank, D: Delay>(
+    bank: &mut B,
+    d: &mut D,
+    info: &MacInfo,
+    phy: &PhyInfo,
+) -> Result<(), LinkError> {
     if link::check_reset_blocked(bank) {
         return Ok(());
     }

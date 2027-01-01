@@ -845,6 +845,9 @@ struct HidGeneric {
     work: IrqSafeSpinLock<Work>,
     multipliers: Arc<Vec<Multiplier>>,
     battery: Option<Battery>,
+    settings: Settings,
+    /// The LEDs of each node.
+    leds: Vec<Arc<Leds>>,
     /// The device's own driver. Whoever decodes takes it too.
     special: IrqSafeSpinLock<Option<Box<dyn Special>>>,
     this: Weak<Self>,
@@ -857,6 +860,45 @@ impl Drop for HidGeneric {
     fn drop(&mut self) {
         for (id, _) in &self.nodes {
             ROUTER.unregister_device(*id);
+        }
+    }
+}
+
+/// What a device has to be told before its reports are as the driver reads
+/// them, and again after a reset.
+struct Settings {
+    hid: Arc<HidDevice>,
+    parsed: ReportDescriptor,
+    /// `hdev->quirks`.
+    flags: u32,
+    /// The mode of a touch device.
+    touch: Option<u8>,
+    multipliers: Arc<Vec<Multiplier>>,
+}
+
+impl Settings {
+    /// Send them, in tasks.
+    fn send(&self) {
+        let (hid, parsed) = (&self.hid, &self.parsed);
+        if let Some(mode) = self.touch {
+            // Built-in domain scoping (#4011 S4): HID service tasks
+            // declare DRIVER_3 ("input"); they talk to their own device
+            // over its transport and the input core's FRAME-heap state.
+            narf_scheduler::spawn_in_domain(
+                set_touch_modes(hid.clone(), parsed.clone(), mode),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
+        }
+        if !self.multipliers.is_empty() {
+            narf_scheduler::spawn_in_domain(
+                scroll::raise(
+                    hid.clone(),
+                    parsed.clone(),
+                    self.multipliers.clone(),
+                    self.flags,
+                ),
+                narf_lib::id::DomainId::DRIVER_3,
+            );
         }
     }
 }
@@ -1010,6 +1052,7 @@ pub(crate) fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
     }
 
     let mut nodes = Vec::new();
+    let mut leds = Vec::new();
     // Where each draft went; one nothing was found for has no node.
     let mut places = Vec::new();
     let mut types = false;
@@ -1034,6 +1077,7 @@ pub(crate) fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         let output = Output {
             leds: Arc::new(Leds::new(hid.clone(), &parsed, draft.leds)),
         };
+        leds.push(output.leds.clone());
         places.push(Some(nodes.len()));
         nodes.push(ROUTER.register_device_with(
             draft.caps,
@@ -1058,26 +1102,19 @@ pub(crate) fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         }
         None => false,
     });
-    if let Some(mode) = touch {
-        // Built-in domain scoping (#4011 S4): HID service tasks
-        // declare DRIVER_3 ("input"); they talk to their own device
-        // over its transport and the input core's FRAME-heap state.
-        narf_scheduler::spawn_in_domain(
-            set_touch_modes(hid.clone(), parsed.clone(), mode),
-            narf_lib::id::DomainId::DRIVER_3,
-        );
-    }
-    if !multipliers.is_empty() {
-        narf_scheduler::spawn_in_domain(
-            scroll::raise(hid.clone(), parsed.clone(), multipliers.clone(), flags),
-            narf_lib::id::DomainId::DRIVER_3,
-        );
-    }
+    let numbered = parsed.is_numbered(FieldKind::Input);
+    let settings = Settings {
+        hid: hid.clone(),
+        parsed,
+        flags,
+        touch,
+        multipliers: multipliers.clone(),
+    };
+    settings.send();
     if types {
         // The console reads every device with such keys, all the time.
         hid.hw_open();
     }
-    let numbered = parsed.is_numbered(FieldKind::Input);
     Some(Arc::new_cyclic(|this| HidGeneric {
         numbered,
         nodes,
@@ -1087,6 +1124,8 @@ pub(crate) fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
         }),
         multipliers,
         battery,
+        settings,
+        leds,
         special: IrqSafeSpinLock::new(special),
         this: this.clone(),
         watching: AtomicBool::new(false),
@@ -1471,13 +1510,7 @@ impl OutputSink for Output {
         } else {
             self.leds.lit.fetch_and(!bit, Ordering::AcqRel);
         }
-        // `schedule_work(&hid->led_work)`: sending may wait.
-        if !self.leds.queued.swap(true, Ordering::AcqRel) {
-            narf_scheduler::spawn_in_domain(
-                self.leds.clone().send(),
-                narf_lib::id::DomainId::DRIVER_3,
-            );
-        }
+        self.leds.show();
     }
 
     /// `hidinput_open`.
@@ -1529,6 +1562,13 @@ impl Leds {
             lit: AtomicU16::new(0),
             queued: AtomicBool::new(false),
             sending: Mutex::new(()),
+        }
+    }
+
+    /// `schedule_work(&hid->led_work)`: sending may wait.
+    fn show(self: &Arc<Self>) {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            narf_scheduler::spawn_in_domain(self.clone().send(), narf_lib::id::DomainId::DRIVER_3);
         }
     }
 
@@ -2084,6 +2124,15 @@ impl HidDriver for HidGeneric {
         if let Some(mut reports) = self.take_reports(Some(data)) {
             self.decode(&mut reports, data);
             self.put_back(reports);
+        }
+    }
+
+    /// `hid_generic_reset_resume`, `mt_reset_resume`, and what
+    /// `input_dev_resume` does for the LEDs.
+    fn reset_resume(&self) {
+        self.settings.send();
+        for leds in self.leds.iter().filter(|leds| !leds.reports.is_empty()) {
+            leds.show();
         }
     }
 }

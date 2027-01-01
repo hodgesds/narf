@@ -82,6 +82,7 @@ pub(crate) mod ap_station;
 pub(crate) mod ap_stop;
 pub mod ap_tx;
 pub(crate) mod ap_wire;
+pub mod bcm4389;
 pub mod boot;
 pub mod bus;
 #[cfg(feature = "builtin")]

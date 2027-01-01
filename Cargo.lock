@@ -1482,6 +1482,9 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-modules",
+ "narf-power",
+ "narf-scheduler",
+ "narf-time",
  "sha2",
  "zeroize",
 ]
@@ -1767,6 +1770,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]
@@ -1864,6 +1868,7 @@ dependencies = [
  "narf-capabilities",
  "narf-clk",
  "narf-console",
+ "narf-drivers-psp",
  "narf-filesystem",
  "narf-firmware-fdt",
  "narf-firmware-smbios",
@@ -1872,6 +1877,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]
@@ -2134,6 +2140,8 @@ dependencies = [
 name = "narf-drivers-net-core"
 version = "7.0.0"
 dependencies = [
+ "narf-bus",
+ "narf-capabilities",
  "narf-io",
  "narf-ipc",
  "narf-lib",
@@ -2199,6 +2207,7 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-net-core",
  "narf-filesystem",
+ "narf-firmware-smbios",
  "narf-interrupts",
  "narf-io",
  "narf-ipc",
@@ -2287,6 +2296,7 @@ name = "narf-drivers-net-genet"
 version = "7.0.0"
 dependencies = [
  "narf-bus",
+ "narf-clk",
  "narf-console",
  "narf-driver-macros",
  "narf-drivers",
@@ -2299,6 +2309,7 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
+ "narf-power",
  "narf-regulator",
  "narf-scheduler",
  "narf-time",
@@ -2458,6 +2469,7 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]
@@ -2469,6 +2481,7 @@ dependencies = [
  "narf-arch",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-driver-macros",
  "narf-driver-runtime",
@@ -2509,6 +2522,7 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]
@@ -2560,6 +2574,7 @@ dependencies = [
  "narf-memory",
  "narf-module-rt",
  "narf-net",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]
@@ -2600,12 +2615,14 @@ version = "7.0.0"
 dependencies = [
  "narf-arch",
  "narf-block",
+ "narf-boot",
  "narf-bus",
  "narf-capabilities",
  "narf-console",
  "narf-driver-macros",
  "narf-drivers",
  "narf-filesystem",
+ "narf-firmware-smbios",
  "narf-init",
  "narf-interrupts",
  "narf-io",
@@ -2741,8 +2758,12 @@ dependencies = [
 name = "narf-drivers-psp"
 version = "7.0.0"
 dependencies = [
+ "narf-bus",
+ "narf-io",
  "narf-kernel-test",
  "narf-lib",
+ "narf-scheduler",
+ "narf-time",
 ]
 
 [[package]]
@@ -2793,6 +2814,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-power",
  "narf-regulator",
  "narf-scheduler",
  "narf-time",
@@ -2869,6 +2891,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]
@@ -2897,6 +2920,7 @@ dependencies = [
  "narf-drivers-storage-rtsx",
  "narf-drivers-storage-sdhci",
  "narf-drivers-storage-smartpqi",
+ "narf-drivers-storage-ufs",
  "narf-drivers-storage-vmd",
  "narf-filesystem",
  "narf-init",
@@ -3170,6 +3194,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-storage-ufs"
+version = "7.0.0"
+dependencies = [
+ "narf-bus",
+ "narf-drivers-storage-core",
+ "narf-firmware-fdt",
+ "narf-io",
+ "narf-kernel-test",
+ "narf-lib",
+]
+
+[[package]]
 name = "narf-drivers-storage-vmd"
 version = "7.0.0"
 dependencies = [
@@ -3188,6 +3224,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
 ]
@@ -3266,6 +3303,7 @@ dependencies = [
  "narf-filesystem",
  "narf-firmware",
  "narf-firmware-fdt",
+ "narf-firmware-smbios",
  "narf-hid",
  "narf-init",
  "narf-input",
@@ -3435,6 +3473,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-net",
+ "narf-power",
  "narf-scheduler",
  "narf-time",
  "zeroize",
@@ -4265,6 +4304,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-pinctrl",
  "narf-power",
  "narf-regulator",
  "narf-scheduler",
@@ -4488,9 +4528,11 @@ dependencies = [
  "narf-boot",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-crypto",
  "narf-ctap2",
+ "narf-drivers-serial",
  "narf-drivers-tpm",
  "narf-efi",
  "narf-event-bus",
@@ -4504,6 +4546,7 @@ dependencies = [
  "narf-lib",
  "narf-memory",
  "narf-power-core",
+ "narf-rcu",
  "narf-scheduler",
  "narf-time",
  "zeroize",

@@ -657,14 +657,41 @@ pub fn unregister_touchpad_evdev(controller: u8, slot_id: u8) {
     }
 }
 
-/// Unregister every touchpad bound on `controller`. Called on a
-/// controller recovery epoch change.
-pub fn unregister_all_touchpads(controller: u8) {
+/// Whether a touchpad is bound on `slot_id`.
+pub(crate) fn is_bound(controller: u8, slot_id: u8) -> bool {
+    let pads = TOUCHPADS.of(controller).lock();
+    pads.iter().any(|p| p.slot_id == slot_id)
+}
+
+/// `hid_reset_resume` for the touchpad `dev`, up to its modes, which
+/// [`TouchpadSystemPm`] writes. False if the pad cannot go on.
+pub(crate) async fn reset_resume(xhci_dev: &Xhci, dev: &crate::usbdev::UsbDev, cfg: &[u8]) -> bool {
+    let pad = {
+        let pads = TOUCHPADS.of(xhci_dev.id()).lock();
+        pads.iter().find(|p| p.slot_id == dev.slot).cloned()
+    };
+    let Some(pad) = pad else {
+        return false;
+    };
+    // `mt_reset_resume`: the pad forgot its fingers.
+    pad.release_contacts();
+    crate::hid::raw::restart_published(dev, cfg, pad.interface_num)
+        .await
+        .is_some()
+        && xhci_dev
+            .arm_interrupt_in(dev.slot, pad.interrupt_in_dci, PTP_REPORT_BUF_BYTES as u32)
+            .is_ok()
+}
+
+/// Unregister every touchpad bound on `controller`, but those in the slots
+/// `keep` stay. Called on a controller recovery epoch change.
+pub fn unregister_all_touchpads(controller: u8, keep: &[u8]) {
     let slots: alloc::vec::Vec<u8> = TOUCHPADS
         .of(controller)
         .lock()
         .iter()
         .map(|p| p.slot_id)
+        .filter(|slot| !keep.contains(slot))
         .collect();
     for slot in slots {
         unregister_touchpad_evdev(controller, slot);
@@ -755,9 +782,7 @@ async fn power_touchpads(xhci_dev: &Xhci, suspend: bool) -> usize {
             pad.gate.hold(PumpGate::SLEEP);
             suspend_pad(pad, &io).await
         } else {
-            // A pad that lost its address over the sleep is enumerated and
-            // bound again, which writes the modes at the bind. One that is
-            // still bound here kept it.
+            // The rest of `mt_reset_resume` is the same (`reset_resume`).
             let done = resume_pad(pad, &io, false).await;
             pad.gate.release(PumpGate::SLEEP);
             done
@@ -768,7 +793,8 @@ async fn power_touchpads(xhci_dev: &Xhci, suspend: bool) -> usize {
 }
 
 /// System suspend and resume of the USB touchpads: Precision Touchpads
-/// (Linux `hid-multitouch`) and RMI4 ones (`hid-rmi`). Prepare runs before
+/// (Linux `hid-multitouch`) and RMI4 ones (`hid-rmi`). The Wacom tablets
+/// (`wacom`) have a resume alone. Prepare runs before
 /// the controllers halt, resume after they run again.
 struct TouchpadSystemPm;
 
@@ -781,11 +807,12 @@ impl TouchpadSystemPm {
                 crate::hid::rmi_elan::suspend_touchpads(xhci.id()).await
             } else {
                 crate::hid::rmi_elan::resume_touchpads(xhci.id()).await
+                    + crate::hid::wacom::resume_tablets(xhci.as_ref()).await
             };
             if failed > 0 {
                 let _ = writeln!(
                     narf_console::Writer,
-                    "  usb-hid-touchpad: controller {}: {} touchpad(s) refused the {} reports",
+                    "  usb-hid-touchpad: controller {}: {} touchpad(s) or tablet(s) refused the {} reports",
                     xhci.id(),
                     failed,
                     if suspend { "suspend" } else { "resume" },

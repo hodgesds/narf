@@ -476,12 +476,6 @@ pub unsafe fn read_and_clear_slot_status(cfg_phys: u64, pcie_off: u8) -> u16 {
 /// zero at the same time, and one may be set between the read and the clear of
 /// another (Linux `pciehp_isr`).
 fn slot_events(mut look: impl FnMut() -> u16) -> u16 {
-    const EVENTS: u16 = slot_bits::ATTENTION_BUTTON_PRESSED
-        | slot_bits::POWER_FAULT_DETECTED
-        | slot_bits::MRL_SENSOR_CHANGED
-        | slot_bits::PRESENCE_DETECT_CHANGED
-        | slot_bits::COMMAND_COMPLETED
-        | slot_bits::DATA_LINK_STATE_CHANGED;
     let mut events = 0;
     let mut status = 0;
     // An event that does not go away, as of a fault that lasts, is no new one.
@@ -491,8 +485,8 @@ fn slot_events(mut look: impl FnMut() -> u16) -> u16 {
             // The port does not answer.
             return 0;
         }
-        events |= status & EVENTS;
-        if status & EVENTS == 0 {
+        events |= event_bits(status);
+        if event_bits(status) == 0 {
             break;
         }
     }
@@ -521,6 +515,66 @@ pub unsafe fn enable_slot_irqs(cfg_phys: u64, pcie_off: u8, bits: u16) {
             cur | bits,
         );
     }
+}
+
+/// `ctrl->pending_events`: the events that [`take_slot_events`] took and
+/// [`hotplug_isr`] has not seen, by the configuration space of the port.
+static TAKEN_EVENTS: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u16)>> =
+    IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+
+/// The event bits of Slot Status, those that [`slot_control_enable`] turns on
+/// and those that firmware may have. None if the port is gone.
+const fn event_bits(status: u16) -> u16 {
+    if status == u16::MAX {
+        return 0;
+    }
+    status
+        & (slot_bits::ATTENTION_BUTTON_PRESSED
+            | slot_bits::POWER_FAULT_DETECTED
+            | slot_bits::MRL_SENSOR_CHANGED
+            | slot_bits::PRESENCE_DETECT_CHANGED
+            | slot_bits::COMMAND_COMPLETED
+            | slot_bits::DATA_LINK_STATE_CHANGED)
+}
+
+/// `pciehp_isr` for a port on an INTx line, which is asserted for as long as an
+/// event is in Slot Status: take the events out and keep them for
+/// [`hotplug_isr`]. Returns whether there were any.
+pub(crate) fn take_slot_events(port: &crate::BusDevice) -> bool {
+    use crate::pci_cfg::{self as cfg, exp};
+    let crate::BusKind::Pcie { cfg_phys, .. } = port.kind else {
+        return false;
+    };
+    // The slot interrupts only if it is told to.
+    let enabled = cfg::pcie_read16(port, exp::SLTCTL)
+        .is_some_and(|c| c & slot_bits::HOT_PLUG_INTERRUPT_ENABLE != 0);
+    if !enabled {
+        return false;
+    }
+    let events = cfg::pcie_read16(port, exp::SLTSTA).map_or(0, event_bits);
+    if events == 0 {
+        return false;
+    }
+    cfg::pcie_write16(port, exp::SLTSTA, events);
+    keep_events(cfg_phys.raw(), events);
+    true
+}
+
+fn keep_events(port: u64, events: u16) {
+    let mut taken = TAKEN_EVENTS.lock();
+    match taken.iter_mut().find(|t| t.0 == port) {
+        Some(t) => t.1 |= events,
+        None => taken.push((port, events)),
+    }
+}
+
+/// The events kept for the port, once.
+fn taken_events(port: u64) -> u16 {
+    TAKEN_EVENTS
+        .lock()
+        .iter_mut()
+        .find(|t| t.0 == port)
+        .map_or(0, |t| core::mem::take(&mut t.1))
 }
 
 /// Hot-plug ISR — runs in IRQ context. Walks every PCIe
@@ -565,6 +619,7 @@ pub fn hotplug_isr() {
         }
         // SAFETY: same.
         let sts = slot_events(|| unsafe { read_and_clear_slot_status(cfg_phys, pcie_off) });
+        let sts = sts | taken_events(cfg_phys);
         // Attention / MRL / power-fault (#1847): counted, and a
         // power fault cuts slot power when a controller is
         // present — leaving a faulted slot powered is the unsafe
@@ -1076,4 +1131,31 @@ mod attention_tests {
         TestResult::Pass
     }
     kernel_test_in!("bus/hotplug", smoke_boot_slot_needs_power);
+
+    /// The events of a slot on an INTx line reach the worker once.
+    fn smoke_taken_slot_events() -> TestResult {
+        // No port has its configuration space here.
+        const PORT: u64 = 1;
+        let live = SLOT_STATUS_PRESENCE_DETECT_STATE | SLOT_STATUS_MRL_SENSOR_STATE;
+        if event_bits(live) != 0 || event_bits(u16::MAX) != 0 {
+            return TestResult::Fail("the state of a slot is no event");
+        }
+        if event_bits(live | slot_bits::PRESENCE_DETECT_CHANGED | 0x0100)
+            != slot_bits::PRESENCE_DETECT_CHANGED | 0x0100
+        {
+            return TestResult::Fail("an event would hold the line");
+        }
+        keep_events(PORT, slot_bits::PRESENCE_DETECT_CHANGED);
+        keep_events(PORT, slot_bits::POWER_FAULT_DETECTED);
+        if taken_events(PORT)
+            != slot_bits::PRESENCE_DETECT_CHANGED | slot_bits::POWER_FAULT_DETECTED
+        {
+            return TestResult::Fail("an event was lost");
+        }
+        if taken_events(PORT) != 0 {
+            return TestResult::Fail("an event was reported twice");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/hotplug", smoke_taken_slot_events);
 }

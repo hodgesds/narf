@@ -63,6 +63,7 @@ fn read_byte(region: &OpRegionInfo, address: u64) -> Result<u8, FieldAccessError
             Ok(unsafe { pointer.read_volatile() })
         }
         RegionSpace::SystemIO => {
+            super::before_system_io(region, address as u16)?;
             // SAFETY: checked x86 byte port inside the declared region.
             Ok(unsafe { super::io_in(address as u16, 1) } as u8)
         }
@@ -83,6 +84,7 @@ fn write_byte(region: &OpRegionInfo, address: u64, value: u8) -> Result<(), Fiel
             Ok(())
         }
         RegionSpace::SystemIO => {
+            super::before_system_io(region, address as u16)?;
             // SAFETY: checked x86 byte port inside the declared region.
             unsafe { super::io_out(address as u16, 1, u64::from(value)) };
             Ok(())

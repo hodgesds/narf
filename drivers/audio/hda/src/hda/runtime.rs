@@ -65,6 +65,8 @@ pub struct IntelHda {
     busy: AtomicBool,
     pub(super) irq: Arc<State>,
     route: Option<Route>,
+    /// The claimed PCI function; `None` for a fixture.
+    function: Option<(BusDevice, Cap<BusDeviceCap, Write>)>,
     pub irq_vector: Option<u8>,
     counts: (u8, u8, u8),
     codecs: Vec<CodecInfo>,
@@ -400,6 +402,47 @@ const AMP_OUT_MUTE: u32 = 0xB080;
 /// `AC_PIN_SENSE_PRESENCE`).
 const PIN_SENSE_PRESENCE: u32 = 1 << 31;
 
+/// Linux azx_init_pci: the preset's PCI config writes on the claimed
+/// function, at probe and after every wake, since D3 may reset them. TCSEL
+/// (0x44, Intel-defined) is cleared only where the preset allows it; the snoop
+/// enables are the ATI SB byte (0x42) or NVIDIA's coherency bytes (0x4e
+/// transreg, 0x4d input, 0x4c output).
+fn init_pci(
+    device: &BusDevice,
+    cap: &Cap<BusDeviceCap, Write>,
+    preset: &ControllerPreset,
+) -> Result<(), HdaError> {
+    if preset.no_tcsel && !matches!(preset.snoop, SnoopKind::Ati | SnoopKind::Nvidia) {
+        return Ok(());
+    }
+    cap.check_live().map_err(|_| HdaError::DeviceFailed)?;
+    let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind else {
+        return Ok(());
+    };
+    // SAFETY: claimed function's vendor-specific config bytes, not status
+    // dwords (inner unsafe below).
+    let write = |offset: u64, mask: u8, value: u8| -> Result<(), HdaError> {
+        // SAFETY: claimed function's config byte, as above.
+        unsafe {
+            let p = narf_bus::ecam::ptr_for(cfg_phys, offset).ok_or(HdaError::BarMapFailed)?;
+            p.write_volatile((p.read_volatile() & !mask) | (value & mask));
+        }
+        Ok(())
+    };
+    if !preset.no_tcsel {
+        write(0x44, 0x07, 0)?;
+    }
+    match preset.snoop {
+        SnoopKind::Ati => write(0x42, 0x07, 0x02),
+        SnoopKind::Nvidia => {
+            write(0x4e, 0x0f, 0x0f)?;
+            write(0x4d, 0x01, 0x01)?;
+            write(0x4c, 0x01, 0x01)
+        }
+        SnoopKind::Default | SnoopKind::Off => Ok(()),
+    }
+}
+
 impl IntelHda {
     /// The DMA address ceiling the preset imposes
     /// (`AZX_DCAPS_NO_64BIT` on NVIDIA), for stream rings.
@@ -418,40 +461,8 @@ impl IntelHda {
         if bar.len < 0x100 {
             return Err(HdaError::BarMapFailed);
         }
-        // Linux azx_init_pci: the preset's PCI config writes on the
-        // claimed function. TCSEL (0x44, Intel-defined) is cleared
-        // only where the preset allows it; the snoop enables are
-        // the ATI SB byte (0x42) or NVIDIA's coherency bytes
-        // (0x4e transreg, 0x4d input, 0x4c output).
         let preset = controller_preset(device.id.vendor, device.id.device);
-        if !preset.no_tcsel || matches!(preset.snoop, SnoopKind::Ati | SnoopKind::Nvidia) {
-            cap.check_live().map_err(|_| HdaError::DeviceFailed)?;
-            if let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind {
-                // SAFETY: claimed function's vendor-specific config
-                // bytes, not status dwords (inner unsafe below).
-                let write = |offset: u64, mask: u8, value: u8| -> Result<(), HdaError> {
-                    // SAFETY: claimed function's config byte, as above.
-                    unsafe {
-                        let p = narf_bus::ecam::ptr_for(cfg_phys, offset)
-                            .ok_or(HdaError::BarMapFailed)?;
-                        p.write_volatile((p.read_volatile() & !mask) | (value & mask));
-                    }
-                    Ok(())
-                };
-                if !preset.no_tcsel {
-                    write(0x44, 0x07, 0)?;
-                }
-                match preset.snoop {
-                    SnoopKind::Ati => write(0x42, 0x07, 0x02)?,
-                    SnoopKind::Nvidia => {
-                        write(0x4e, 0x0f, 0x0f)?;
-                        write(0x4d, 0x01, 0x01)?;
-                        write(0x4c, 0x01, 0x01)?;
-                    }
-                    SnoopKind::Default | SnoopKind::Off => {}
-                }
-            }
-        }
+        init_pci(device, cap, &preset)?;
         let dma = narf_bus::dma::configure(device).map_err(|_| HdaError::DmaAllocFailed)?;
         // SAFETY: The caller exclusively owns this function and its DMA engines;
         // the BAR is mapped above and dma belongs to the same requester.
@@ -466,6 +477,7 @@ impl IntelHda {
             Route::new(device, cap, dev.irq.clone())
         };
         dev.irq_vector = dev.route.as_ref().map(|r| r.vector);
+        dev.function = Some((*device, *cap));
         // SAFETY: Controller owns this live BAR; fixed register offsets are inside the validated window.
         unsafe {
             bar.write32(
@@ -538,6 +550,7 @@ impl IntelHda {
             busy: AtomicBool::new(false),
             irq: State::new(bar, Kind::Hda),
             route: None,
+            function: None,
             irq_vector: None,
             counts,
             codecs: Vec::new(),
@@ -2223,6 +2236,10 @@ impl IntelHda {
     /// restarted, so an earlier timeout no longer describes them.
     fn restart_controller(&self) -> Result<(), HdaError> {
         let _lease = self.acquire_command_blocking()?;
+        // `hda_intel_init_chip`.
+        if let Some((device, cap)) = &self.function {
+            init_pci(device, cap, &self.preset)?;
+        }
         // The codecs are already known; the wake does not re-probe them.
         reset_link(self.bar0)?;
         // `azx_int_clear` clears STATESTS after the link reset, and
@@ -3189,6 +3206,9 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     // over every probed controller. Registration is idempotent on
     // the name, so re-probe is safe.
     narf_power::device_pm::register_device_pm_ops("hda", TcbArc::new(HdaSystemPm));
+    // A deferred or retried probe does not run inside the bus's probe, so the
+    // registration does not know its function yet.
+    narf_power::device_pm::device_pm_add_device("hda", device.addr);
     Ok(())
 }
 

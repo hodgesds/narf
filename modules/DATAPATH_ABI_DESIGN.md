@@ -109,7 +109,7 @@ added to the `kernel_abi!{}` block. `dev` = device token the probe received.
 **Stage 1 — PCI + MMIO**
 ```
 narf_pci_prepare_probe(dev) -> i32                 // park inherited DMA/decode, checked D0 entry
-narf_mlx4_reset(dev) -> i32                       // fresh ConnectX-3 PF reset + PCI restore
+narf_mlx4_reset(dev) -> i32                       // fresh or resuming ConnectX-3 PF reset + PCI restore
 narf_pci_enable(dev, cmd_bits: u16) -> i32          // set/readback Command, cap-checked
 narf_bar_map(dev, bar_idx: u8) -> u64               // -> mmio handle (0 = fail)
 narf_mmio_read32(dev, mmio: u64, off: u64, out: *mut u32) -> i32
@@ -159,7 +159,8 @@ narf_spawn_poller(dev, cb: usize, cookie: u64) -> i32
   // cb is the address of extern "C" fn(u64) -> i32; non-zero retires the pump
 narf_register_device_pm(dev, cb: usize, cookie: u64) -> i32
   // cb is extern "C" fn(cookie: u64, event: u32, arg: u32) -> i32: system
-  // suspend (1, arg = 0/3/4 target) and resume (2), polled while cb returns 1,
+  // suspend (1, arg = 0/3/4 target) and resume (2, arg = 1 if a USB device was
+  // reset), polled while cb returns 1,
   // and shutdown (3, synchronous). See modules/src/module_pm.rs.
 ```
 
@@ -614,6 +615,9 @@ narf_usb_serial_register(dev, family, kick, cookie, out_port) -> i32
 narf_usb_serial_tx(dev, port, buf, len, out_len) -> i32
 narf_usb_serial_rx(dev, port, data, len) -> i32
 narf_usb_wait(dev, urb, timeout_ns) -> i32
+narf_usb_autopm_get(dev, callback, cookie, out_urb) -> i32
+narf_usb_autopm_put(dev) -> i32
+narf_usb_needs_remote_wakeup(dev, on) -> i32
 narf_usb_set_interface(dev, iface, alt, callback, cookie, out_urb) -> i32
 narf_usb_video_register(dev, vs_iface, event, cookie, out_node) -> i32
 narf_usb_video_request(dev, node, out[4]) -> i32
@@ -696,6 +700,10 @@ All of them require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_u
   next extension.
   A storage module instead publishes a disk through the
   [block datapath](#block-datapath).
+- **Runtime PM.** A driver that registers with flag 32 supports autosuspend.
+  Its device may suspend after its idle time if no request is pending, no disk
+  request runs and nobody holds a `narf_usb_autopm_get`. That call is a
+  request too, because it may have to wake the device first.
 - **Synchronous waits for synchronous callers.** A block request callback
   must finish its request before returning, and it may run inside an
   executor poll, so it cannot wait for the per-context pump task.
@@ -780,6 +788,9 @@ reach both the bus DMA table and the block registry.
   (`narf_bus::module_context_retired`: unplug, reprobe, declined probe), and
   the disks registered for that one device are retired the same way, so an
   unplugged stick's disk disappears instead of failing in place.
+- **System sleep.** The disks of a device with a PM callback take no request
+  from before its suspend until after its resume, and the suspend waits for a
+  running one (`hold_token`, `release_token`, called by `module_pm.rs`).
 
 The NVMe module uses one admin and one I/O queue, polled with `narf_dma_wait8`,
 and publishes namespace 1. It uses a 64 KiB data buffer and a fixed PRP list.
@@ -802,7 +813,8 @@ bring-up (TEST UNIT READY, INQUIRY, READ CAPACITY(10)) and every block
 request then run synchronously as CBW → data → CSW over callback-less bulk
 requests waited with `narf_usb_wait`, at most 4 KiB per command (one
 transfer). `narf-drivers-usb/msc-module-only` steps the built-in binder
-aside. `usb-storage-module-block-smoke` proves it with the same
+aside. Its PM callback flushes the stick before a sleep, and it keeps the disk
+if the stick was reset meanwhile. `usb-storage-module-block-smoke` proves it with the same
 write/read-back/image check as the NVMe smoke, over QEMU's `usb-storage`.
 
 `virtio_blk.ko` (`drivers/virtio/blk`, `narf-drivers-virtio-blk`) is a

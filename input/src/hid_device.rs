@@ -137,6 +137,11 @@ pub trait HidTransport: Send + Sync + core::fmt::Debug {
 pub trait HidDriver: Send + Sync {
     /// One input report, as received.
     fn report(&self, data: &[u8]);
+
+    /// `hid_driver::reset_resume`: the device was reset over a system sleep and
+    /// has forgotten what the driver set. Must not wait: a request to the
+    /// device goes into a task.
+    fn reset_resume(&self) {}
 }
 
 /// `hid_driver::probe`: `None` for a device the driver does not want.
@@ -320,6 +325,14 @@ impl HidDevice {
         let bound = late.is_none();
         in_driver(|| drop(late));
         bound
+    }
+
+    /// `hid_driver_reset_resume`: tell the driver that the device was reset.
+    pub fn reset_resume(&self) {
+        let driver = self.driver.lock().clone();
+        if let Some(driver) = driver {
+            driver.reset_resume();
+        }
     }
 
     /// `hid_hw_open`: someone reads the device; the first one opens it.

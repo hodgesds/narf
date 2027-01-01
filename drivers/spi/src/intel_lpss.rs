@@ -9,6 +9,9 @@
 //   ssp_get_clk_div, pxa2xx_spi_fw_translate_cs.
 //   Copyright (C) 2005 Stephen Street / StreetFire Sound Labs
 //   Copyright (C) 2013, 2021 Intel Corporation
+// - drivers/acpi/x86/lpss.c (GPL-2.0-only): acpi_lpss_suspend and
+//   acpi_lpss_resume.
+//   Copyright (C) 2013, Intel Corporation
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc7/drivers/spi/spi-pxa2xx.c
 // Modified for NARF. Attribution updated 2026-12-22.
 
@@ -78,9 +81,14 @@
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_bus::MmioRegion;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::acpi_device_pm::{acpi_dev_resume, acpi_dev_suspend};
+use narf_power::device_pm::{DevicePmError, DevicePmOps};
+use narf_power::lpss_iosf;
 
 use crate::{SpiBus, SpiError, SpiMode};
 
@@ -124,6 +132,9 @@ const SSDR: u64 = 0x10;
 // Offsets from the variant's private register block (`lpss_platforms`).
 const LPSS_PRIV_CLOCK_GATE: u64 = 0x38;
 const LPSS_CS_CONTROL: u64 = 0x18;
+/// `LPSS_PRV_REG_COUNT` (drivers/acpi/x86/lpss.c): the private registers that
+/// a sleep loses.
+const LPSS_PRV_REG_COUNT: usize = 9;
 
 /// `enum pxa_ssp_type`, for the variants ACPI describes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -203,6 +214,10 @@ pub struct IntelLpssSpi {
     mode: AtomicU32,
     cs: AtomicU32,
     speed_hz: AtomicU32,
+    /// `SPI_CONTROLLER_SUSPENDED`.
+    suspended: AtomicBool,
+    /// `prv_reg_ctx`.
+    private: IrqSafeSpinLock<[u32; LPSS_PRV_REG_COUNT]>,
 }
 
 impl core::fmt::Debug for IntelLpssSpi {
@@ -223,6 +238,8 @@ impl IntelLpssSpi {
             mode: AtomicU32::new(SpiMode::Mode0 as u32),
             cs: AtomicU32::new(0),
             speed_hz: AtomicU32::new(50_000_000),
+            suspended: AtomicBool::new(false),
+            private: IrqSafeSpinLock::new([0; LPSS_PRV_REG_COUNT]),
         }
     }
 
@@ -346,6 +363,7 @@ impl IntelLpssSpi {
         if len == 0 {
             return Ok(());
         }
+        self.check_running()?;
         self.cs_control(true);
         let done = self.clock_bytes(tx, rx, len);
         self.cs_control(false);
@@ -369,6 +387,23 @@ impl IntelLpssSpi {
             }
         }
         self.busy_wait_not_busy()
+    }
+
+    fn check_running(&self) -> Result<(), SpiError> {
+        if self.suspended.load(Ordering::Acquire) {
+            return Err(SpiError::Suspended);
+        }
+        Ok(())
+    }
+
+    /// The registers that the window reaches of the private block that a sleep
+    /// loses.
+    fn private_registers(&self) -> impl Iterator<Item = u64> {
+        let regs = self.regs;
+        (self.variant.priv_offset()..)
+            .step_by(4)
+            .take(LPSS_PRV_REG_COUNT)
+            .filter(move |&off| regs.contains(off, 4))
     }
 
     fn busy_wait_status(&self, mask: u32, want: u32) -> Result<(), SpiError> {
@@ -398,6 +433,7 @@ impl SpiBus for IntelLpssSpi {
     }
 
     fn set_mode(&self, mode: SpiMode) -> Result<(), SpiError> {
+        self.check_running()?;
         self.mode.store(mode as u32, Ordering::Relaxed);
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe {
@@ -418,6 +454,7 @@ impl SpiBus for IntelLpssSpi {
         if scr > SSCR0_SCR_MASK >> 8 {
             return Err(SpiError::FrequencyOutOfRange);
         }
+        self.check_running()?;
         self.speed_hz.store(hz, Ordering::Relaxed);
         // SAFETY: Valid MMIO bounds or trusted driver environment
         unsafe {
@@ -469,6 +506,94 @@ impl SpiBus for IntelLpssSpi {
     /// task on the CPU, for a whole message, so keep that short.
     fn max_message_size(&self) -> usize {
         4096
+    }
+}
+
+// ── System sleep ───────────────────────────────────────────────────
+
+/// How long a message in progress may keep the bus.
+const MESSAGE_MS: u64 = 500;
+
+/// `pxa2xx_spi_pm_ops`, and what the ACPI LPSS driver does around it in the
+/// late suspend and the early resume. `acpi` is the ACPI device.
+pub(crate) struct LpssSpiPm {
+    pub(crate) spi: Arc<IntelLpssSpi>,
+    pub(crate) acpi: Option<String>,
+}
+
+impl DevicePmOps for LpssSpiPm {
+    /// `pxa2xx_spi_suspend`: end the message in progress, refuse more, and turn
+    /// the port off.
+    fn suspend(&self) -> Result<(), DevicePmError> {
+        let lock = crate::registry::entry(self.spi.name()).map(|(_, lock)| lock);
+        let mut bus = None;
+        if let Some(lock) = &lock {
+            narf_scheduler::responsive_spin_until(
+                || {
+                    bus = lock.try_lock();
+                    bus.is_some()
+                },
+                narf_time::Deadline::after_ms(MESSAGE_MS),
+            );
+            if bus.is_none() {
+                return Err(DevicePmError::Busy);
+            }
+        }
+        self.spi.suspended.store(true, Ordering::Release);
+        // SAFETY: Valid MMIO bounds or trusted driver environment
+        unsafe { self.spi.disable_ssp() };
+        Ok(())
+    }
+
+    /// `acpi_lpss_suspend`.
+    fn suspend_late(&self) -> Result<(), DevicePmError> {
+        let mut private = self.spi.private.lock();
+        for (off, value) in self.spi.private_registers().zip(private.iter_mut()) {
+            // SAFETY: Valid MMIO bounds or trusted driver environment
+            *value = unsafe { self.spi.read32(off) };
+        }
+        drop(private);
+        let status = self.acpi.as_deref().map_or(0, acpi_dev_suspend);
+        if self.acpi.is_some() {
+            lpss_iosf::enter_d3_state();
+        }
+        if status != 0 {
+            // The core does not resume a device whose late suspend failed.
+            let _ = self.resume_early();
+            return Err(DevicePmError::DriverError);
+        }
+        Ok(())
+    }
+
+    /// `acpi_lpss_resume`.
+    fn resume_early(&self) -> Result<(), DevicePmError> {
+        if let Some(path) = &self.acpi {
+            lpss_iosf::exit_d3_state();
+            if acpi_dev_resume(path) != 0 {
+                return Err(DevicePmError::DriverError);
+            }
+            // acpi_lpss_d3_to_d0_delay: Braswell needs none.
+            if self.spi.variant != LpssVariant::Bsw {
+                let deadline = narf_time::Deadline::after_ms(10);
+                narf_scheduler::responsive_spin_until(|| false, deadline);
+            }
+        }
+        let private = *self.spi.private.lock();
+        for (off, value) in self.spi.private_registers().zip(private) {
+            // SAFETY: Valid MMIO bounds or trusted driver environment
+            unsafe { self.spi.write32(off, value) };
+        }
+        Ok(())
+    }
+
+    /// `pxa2xx_spi_resume`. Linux programs the port with each message; here
+    /// the clock and the mode are set again.
+    fn resume(&self) -> Result<(), DevicePmError> {
+        self.spi.init().map_err(|_| DevicePmError::DriverError)?;
+        self.spi.suspended.store(false, Ordering::Release);
+        self.spi
+            .set_freq(self.spi.speed_hz.load(Ordering::Relaxed))
+            .map_err(|_| DevicePmError::DriverError)
     }
 }
 
@@ -551,7 +676,13 @@ fn probe_one(path: &str, variant: LpssVariant) -> Option<()> {
         return None;
     }
     claim.keep();
-    crate::registry::register_unique(drv);
+    crate::registry::register_unique(drv.clone());
+    lpss_iosf::init();
+    let pm = LpssSpiPm {
+        spi: drv,
+        acpi: Some(path.to_string()),
+    };
+    narf_power::device_pm::register_device_pm_ops(path, TcbArc::new(pm));
     let _ = writeln!(
         narf_console::Writer,
         "  intel-lpss-spi: {} registered mmio={:#x}+{:#x}",

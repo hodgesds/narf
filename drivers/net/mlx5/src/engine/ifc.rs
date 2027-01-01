@@ -58,7 +58,9 @@ pub fn be16(buf: &[u8], off: usize) -> u16 {
 
 pub const OP_QUERY_HCA_CAP: u16 = 0x100;
 pub const OP_INIT_HCA: u16 = 0x102;
+pub const OP_TEARDOWN_HCA: u16 = 0x103;
 pub const OP_ENABLE_HCA: u16 = 0x104;
+pub const OP_DISABLE_HCA: u16 = 0x105;
 pub const OP_QUERY_PAGES: u16 = 0x107;
 pub const OP_MANAGE_PAGES: u16 = 0x108;
 pub const OP_SET_HCA_CAP: u16 = 0x109;
@@ -66,26 +68,39 @@ pub const OP_QUERY_ISSI: u16 = 0x10a;
 pub const OP_SET_ISSI: u16 = 0x10b;
 pub const OP_SET_DRIVER_VERSION: u16 = 0x10d;
 pub const OP_CREATE_MKEY: u16 = 0x200;
+pub const OP_DESTROY_MKEY: u16 = 0x202;
 pub const OP_CREATE_EQ: u16 = 0x301;
+pub const OP_DESTROY_EQ: u16 = 0x302;
 pub const OP_CREATE_CQ: u16 = 0x400;
+pub const OP_DESTROY_CQ: u16 = 0x401;
 pub const OP_QUERY_VPORT_STATE: u16 = 0x750;
 pub const OP_QUERY_NIC_VPORT_CONTEXT: u16 = 0x754;
 pub const OP_MODIFY_NIC_VPORT_CONTEXT: u16 = 0x755;
 pub const OP_ALLOC_PD: u16 = 0x800;
+pub const OP_DEALLOC_PD: u16 = 0x801;
 pub const OP_ALLOC_UAR: u16 = 0x802;
+pub const OP_DEALLOC_UAR: u16 = 0x803;
 pub const OP_ACCESS_REG: u16 = 0x805;
 pub const OP_ALLOC_TRANSPORT_DOMAIN: u16 = 0x816;
+pub const OP_DEALLOC_TRANSPORT_DOMAIN: u16 = 0x817;
 pub const OP_CREATE_TIR: u16 = 0x900;
+pub const OP_DESTROY_TIR: u16 = 0x902;
 pub const OP_CREATE_SQ: u16 = 0x904;
 pub const OP_MODIFY_SQ: u16 = 0x905;
+pub const OP_DESTROY_SQ: u16 = 0x906;
 pub const OP_QUERY_SQ: u16 = 0x907;
 pub const OP_CREATE_RQ: u16 = 0x908;
 pub const OP_MODIFY_RQ: u16 = 0x909;
+pub const OP_DESTROY_RQ: u16 = 0x90a;
 pub const OP_CREATE_TIS: u16 = 0x912;
+pub const OP_DESTROY_TIS: u16 = 0x914;
 pub const OP_SET_FLOW_TABLE_ROOT: u16 = 0x92f;
 pub const OP_CREATE_FLOW_TABLE: u16 = 0x930;
+pub const OP_DESTROY_FLOW_TABLE: u16 = 0x931;
 pub const OP_CREATE_FLOW_GROUP: u16 = 0x933;
+pub const OP_DESTROY_FLOW_GROUP: u16 = 0x934;
 pub const OP_SET_FLOW_TABLE_ENTRY: u16 = 0x936;
+pub const OP_DELETE_FLOW_TABLE_ENTRY: u16 = 0x938;
 
 // ── Small enumerations ─────────────────────────────────────────────────
 
@@ -215,6 +230,31 @@ pub fn out_object(out: &[u8]) -> u32 {
 /// `enable_hca_in` (function_id 0, this PF).
 pub fn enable_hca() -> Vec<u8> {
     input(0x10, OP_ENABLE_HCA, 0)
+}
+
+/// `teardown_hca_in` with the graceful profile (`mlx5_cmd_teardown_hca`).
+pub fn teardown_hca() -> Vec<u8> {
+    input(0x10, OP_TEARDOWN_HCA, 0)
+}
+
+/// `disable_hca_in` (function_id 0, this PF).
+pub fn disable_hca() -> Vec<u8> {
+    input(0x10, OP_DISABLE_HCA, 0)
+}
+
+/// A DESTROY_* or DEALLOC_* command that names its object at bit 0x48, as
+/// those of a UAR, PD, transport domain, mkey, CQ, SQ, RQ, TIR and TIS do.
+pub fn destroy(opcode: u16, object: u32) -> Vec<u8> {
+    let mut buf = input(0x10, opcode, 0);
+    set(&mut buf, 0, Field(0x48, 24), u64::from(object));
+    buf
+}
+
+/// `destroy_eq_in`: the number is a byte.
+pub fn destroy_eq(eqn: u8) -> Vec<u8> {
+    let mut buf = input(0x10, OP_DESTROY_EQ, 0);
+    set(&mut buf, 0, Field(0x58, 8), u64::from(eqn));
+    buf
 }
 
 pub fn query_issi() -> (Vec<u8>, usize) {
@@ -748,6 +788,35 @@ pub fn set_flow_table_root(table_id: u32) -> Vec<u8> {
     let mut buf = input(0x40, OP_SET_FLOW_TABLE_ROOT, 0);
     set(&mut buf, 0, Field(0x80, 8), 0);
     set(&mut buf, 0, Field(0xa8, 24), u64::from(table_id));
+    buf
+}
+
+/// `set_flow_table_root_in` with op_mod 1: no table is the root
+/// (`mlx5_cmd_update_root_ft`, `disconnect`).
+pub fn disconnect_flow_table_root() -> Vec<u8> {
+    input(0x40, OP_SET_FLOW_TABLE_ROOT, 1)
+}
+
+/// `destroy_flow_table_in` for the NIC RX namespace.
+pub fn destroy_flow_table(table_id: u32) -> Vec<u8> {
+    let mut buf = input(0x40, OP_DESTROY_FLOW_TABLE, 0);
+    set(&mut buf, 0, Field(0xa8, 24), u64::from(table_id));
+    buf
+}
+
+/// `destroy_flow_group_in`.
+pub fn destroy_flow_group(table_id: u32, group_id: u32) -> Vec<u8> {
+    let mut buf = input(0x40, OP_DESTROY_FLOW_GROUP, 0);
+    set(&mut buf, 0, Field(0xa8, 24), u64::from(table_id));
+    put_be32(&mut buf, 0x18, group_id);
+    buf
+}
+
+/// `delete_fte_in`.
+pub fn delete_fte(table_id: u32, index: u32) -> Vec<u8> {
+    let mut buf = input(0x40, OP_DELETE_FLOW_TABLE_ENTRY, 0);
+    set(&mut buf, 0, Field(0xa8, 24), u64::from(table_id));
+    put_be32(&mut buf, 0x20, index);
     buf
 }
 

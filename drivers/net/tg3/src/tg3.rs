@@ -19,6 +19,11 @@
 
 //! Broadcom Tigon3 (`tg3`) Gigabit Ethernet driver — BCM57xx family.
 //!
+//! The match table of the built-in driver. The BCM5750, 5752, 5755 and 5787
+//! families go to `crate::netdev`, which runs them in full. [`Tg3Nic`] is for
+//! the other chips: it brings one as far as its reset and starts none of its
+//! engines, so no frame passes and a system sleep finds nothing to stop.
+//!
 //! NARF Stage-4 cut. Targets the wired NetXtreme controllers shipped
 //! on Dell / HP / Lenovo desktop and laptop boards (BCM5700 .. 5764M
 //! roughly 2002-2012). The chip line carried into the NetXtreme II
@@ -100,6 +105,17 @@ pub const BCM_5764M: u16 = 0x1684;
 pub const BCM_5780: u16 = 0x166A;
 pub const BCM_5781: u16 = 0x166E;
 pub const BCM_5782: u16 = 0x1696;
+pub const BCM_5722: u16 = 0x165A;
+pub const BCM_5750: u16 = 0x1676;
+pub const BCM_5751F: u16 = 0x167E;
+pub const BCM_5753: u16 = 0x16F7;
+pub const BCM_5753M: u16 = 0x16FD;
+pub const BCM_5753F: u16 = 0x16FE;
+pub const BCM_5756: u16 = 0x1674;
+pub const BCM_5786: u16 = 0x169A;
+pub const BCM_5787: u16 = 0x169B;
+pub const BCM_5787M: u16 = 0x1693;
+pub const BCM_5787F: u16 = 0x167F;
 
 /// Every Broadcom device id this driver claims. Maintained as a
 /// single `const` so the registration loop and the match-table
@@ -126,7 +142,24 @@ pub const SUPPORTED_DEVICE_IDS: &[u16] = &[
     BCM_5780,
     BCM_5781,
     BCM_5782,
+    BCM_5722,
+    BCM_5750,
+    BCM_5751F,
+    BCM_5753,
+    BCM_5753M,
+    BCM_5753F,
+    BCM_5756,
+    BCM_5786,
+    BCM_5787,
+    BCM_5787M,
+    BCM_5787F,
 ];
+
+/// Whether the driver runs the chips behind `device` in full. An odd chip
+/// revision or board among them is one for [`Tg3Nic`] still.
+pub fn has_datapath(device: u16) -> bool {
+    crate::datapath::PCI_DEVICES.contains(&device)
+}
 
 // ── Register offsets ────────────────────────────────────────────────
 //
@@ -1893,6 +1926,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
         return Ok(());
     }
+    if has_datapath(device.id.device) {
+        const ENODEV: i32 = -19;
+        match crate::netdev::probe(device, cap, name_for(device.id.device)) {
+            Ok(()) => return Ok(()),
+            // A chip revision or a board that it does not run.
+            Err(ENODEV) => {}
+            Err(_) => return Err(narf_bus::ProbeError::BadDevice),
+        }
+    }
     // MEM_SPACE + BUS_MASTER are required: the chip DMAs the BD
     // rings + frame buffers, and we map BAR0 as MMIO. Leave INTx
     // open here — Stage 2 flips INTX_DISABLE on once MSI/MSI-X is
@@ -2019,6 +2061,12 @@ async fn tg3_rx_pump(device: TcbArc<Tg3Nic>, mut rx_prod: Producer<Frame, RX_RIN
             narf_scheduler::yield_now().await;
             continue;
         };
+        if device.suspended.load(Ordering::Acquire) {
+            // The registers do not answer in D3.
+            drop(pass);
+            narf_time::sleep_ms(1).await;
+            continue;
+        }
         let up = device.live_link_up();
         let received = device.receive();
         drop(pass);
@@ -2079,6 +2127,7 @@ pub fn register_pci_driver() {
             },
             probe,
         });
+        narf_bus::register_pci_shutdown(name_for(did), crate::netdev::shutdown);
     }
 }
 
@@ -2108,6 +2157,17 @@ fn name_for(did: u16) -> &'static str {
         BCM_5780 => "tg3:BCM5780",
         BCM_5781 => "tg3:BCM5781",
         BCM_5782 => "tg3:BCM5782",
+        BCM_5722 => "tg3:BCM5722",
+        BCM_5750 => "tg3:BCM5750",
+        BCM_5751F => "tg3:BCM5751F",
+        BCM_5753 => "tg3:BCM5753",
+        BCM_5753M => "tg3:BCM5753M",
+        BCM_5753F => "tg3:BCM5753F",
+        BCM_5756 => "tg3:BCM5756",
+        BCM_5786 => "tg3:BCM5786",
+        BCM_5787 => "tg3:BCM5787",
+        BCM_5787M => "tg3:BCM5787M",
+        BCM_5787F => "tg3:BCM5787F",
         _ => "tg3:BCM57xx",
     }
 }

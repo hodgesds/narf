@@ -52,6 +52,12 @@ mod traffic;
 
 #[cfg(feature = "module")]
 mod module_probe;
+#[cfg(feature = "module")]
+#[path = "../../module_sleep.rs"]
+mod sleep;
+#[cfg(feature = "module")]
+#[path = "../../module_wake.rs"]
+mod wake;
 
 narf_driver! {
     name: "igc",
@@ -80,3 +86,6 @@ fn do_register() {
 fn do_register() {
     module_probe::register();
 }
+
+#[cfg(all(test, feature = "module"))]
+extern crate std;

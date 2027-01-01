@@ -294,6 +294,9 @@ PME_Status bit 2), WUS at 0x05810 (RW1C, same bits + MNG 8),
 IP4AT at 0x05840 + 8*n (n = 0..3) and IP6AT at 0x05880 + 4*n.
 `Ixgbe::configure_wol` arms (clear status, program WUFC, set
 PME_En) and records the config; `wol_status` decodes WUS.
+ethtool reaches it through `Ixgbe::set_wol` (Linux `ixgbe_set_wol`, and
+`ixgbe_set_wol_e610` for the E610): it keeps the filters, and the system
+suspend arms them.
 Per-part rule (Linux `ixgbe_wol_supported`): 82599 by device and
 PCI subsystem ID — 0x10FB on the listed boards (560FLR, LOM SNAP6,
 SFP WOL0 and SFP 2OCP on function 0 only; SP 560FLR, SFP, RNDC,
@@ -301,7 +304,8 @@ ECNA DP, SFP 1OCP and the two LOM OEM boards on any function),
 0x1557 on the OCP1 board, 0x10F8 except the KX4/KR mezzanine, and
 every 0x10F7; X540/X550/X550EM_x only when the board record
 permits (Linux EEPROM-cap rule — see §13g). A port allowed to wake
-keeps its current AUTOC link mode across resets (§13m). Nothing arms by default: without a permitting record,
+keeps its current AUTOC link mode across resets (§13m). Such a port starts
+with the magic packet, as `ixgbe_probe` leaves it. Without a permitting record,
 X540+ stays unarmed, and X550's LOM/board gating IS the record.
 IPAV is programmed (§13h): the datasheet
 prints its address as 0x5838 (leading zero dropped in
@@ -311,14 +315,32 @@ the valid-bit layout.
 ## 12b. Power management and detach
 
 `drivers/net/ixgbe/src/ixgbe/pm.rs` implements the PM plans on
-a fake bank (fixtures assert the register conversations):
-`suspend_plan` masks all interrupts (EIMC = all-ones), clears
-RXEN (RXCTRL 0x03000 bit 0), disables queue 0 (RXDCTL/TXDCTL
-ENABLE bit 25 cleared), clears wake status, and arms WoL when
-given a config; `resume_rebuild_plan` rebuilds the DMA rings
+a fake bank (fixtures assert the register conversations).
+A suspend, in both builds, begins as `ixgbe_down` does. `link::stop_queues`
+clears RXEN (RXCTRL 0x03000 bit 0), flushes and disables the receive queues,
+masks the interrupts (EIMC = all-ones), then the transmit queues and
+DMATXCTL.TE. It waits for the queues for as long as the PCIe completion timeout
+allows, 2 s at most. The MAC reset follows, so no ring address stays in the chip.
+A reset that fails is reported and stops no sleep.
+`pm::set_wake` then arms WoL when given a config: broadcast and multicast
+reception (`ixgbe_set_rx_mode`), no bus requests (CTRL.GIO_DIS), WUFC and WUC.
+`resume_rebuild_plan` rebuilds the DMA rings
 in place (see §13l) and re-enables RXEN and the misc vector
-(EIMS = 1); `detach_plan` suspends with no WoL and clears
-CTRL_EXT DRV_LOAD (bit 28, set at bring-up).
+(EIMS = 1), after the MAC reset of `resume`; `detach_plan` masks, stops the
+receiver and queue 0 and clears CTRL_EXT DRV_LOAD (bit 28, set at bring-up).
+
+`pm::suspend_link` follows, in both builds, as `__ixgbe_shutdown` does. The
+SFP+ optics are lit for a wake-up and dark without one. An 82599 that does not
+wake drops its link in D3 when EEPROM word 1 has the core clock disable bit and
+no management firmware runs (`link::stop_link_on_d3`,
+`ixgbe_stop_mac_link_on_d3_82599`). The copper PHY of an X540 or X550 that does
+not wake goes to low power (`phy::set_port_power`,
+`ixgbe_set_copper_phy_power`). The E610 asks its firmware for the same, and to
+negotiate at low power in D3cold (`e610.rs`: `ixgbe_set_phy_power_e610`,
+`ixgbe_enter_lplu_e610`). On resume the MAC reset clears the D3 bits, the link
+task lights the optics and powers the X540's PHY, and `resume` powers the PHY of
+the X550 and the E610, which have no link task. A PHY that does not answer is
+reported and stops no sleep.
 `Ixgbe::suspend(wol)` / `resume()` / `prepare_detach()` drive
 the plans and the `quiesced` flag, which makes `tx`/`tx_frame`
 refuse and RX report nothing while set (pumps cannot be
@@ -911,18 +933,13 @@ rejection and the mask-then-compare order (so 0x14 masks to
 0x4 and permits). The default record permits nothing;
 `configure_wol` and `suspend` gate on `wol_allowed`, and the
 ethtool snapshot's `wol_supported` reflects the gated verdict.
-Setting a record arms nothing by itself. One deliberate
-difference from Linux: Linux arms magic-packet-only by default
-at probe when `wol_enabled` (`adapter->wol = IXGBE_WUFC_MAG`
-at `:11916-11917`); NARF arms only on an explicit
-`configure_wol` / suspend-with-config call — no probe-time
-default arming.
+Probe fills the record from EEPROM word 0x2c and, when the port may
+wake, keeps magic-packet-only for the system suspend
+(`adapter->wol = IXGBE_WUFC_MAG` at `:11916-11917`). Setting a record
+later arms nothing by itself. The rule covers X550EM_A and the E610.
 
-Remainders: X540/X550 datasheet re-grounding (this section is
-Linux-only); an EEPROM word-0x2c reader via the existing EERD
-helper so the record can one day come from hardware instead of
-board configuration; X550EM_A / E610 DIDs (same Linux rule
-applies when they land). The 82599 per-subsystem-ID table is
+Remainder: X540/X550 datasheet re-grounding (this section is
+Linux-only). The 82599 per-subsystem-ID table is
 ported (§12); a port it allows to wake sets `MacInfo::wol_enabled`,
 which keeps the link mode across resets as Linux's
 `hw->wol_enabled` does.
@@ -1016,7 +1033,7 @@ program base / length / head / tail, then set enable).
 NARF maps that shape onto what it retains: the driver owns
 the ring buffers for the device's lifetime (`tx_ring` /
 `rx_ring` / `tx_pool` / `rx_slots` are struct fields, never
-freed on suspend), so `Ixgbe::resume` zeroes the TX ring,
+freed on suspend), so the resume zeroes the TX ring,
 re-arms every RX descriptor from its slot's current buffer
 (slots rotate as frames are handed up — current contents,
 not bring-up order, are the truth), resets the pump cursors,
@@ -1024,19 +1041,24 @@ and `pm::resume_rebuild_plan` reprograms one ring per
 configured queue (never a hardcoded queue 0 — the plan takes
 one DMA base per queue, which is what composes with
 per-queue rings), restores SRRCTL / FCTRL / RXEN, and
-unmasks the misc vector. The rebuild is unconditional and
-idempotent: reprogramming rings from retained buffers is
-correct whether or not the suspend actually lost device
-state, so no lost-vs-preserved detection is needed.
+unmasks the misc vector. The function sleeps in D3 and may
+lose every register, so the resume first resets the MAC as
+Linux does, and shares the whole program with the TX
+recovery (`recover_inner`): RAR, RSS, VLAN, VMDq, DCB, Flow
+Director, IPsec and MSI-X routing come back from the recorded
+state, and the link task redoes the SFP+ / AUTOC / PHY setup.
+The link task and the RX pump's link sampling keep off the
+registers while the device sleeps.
+
+VFs stop before the sleep and before every reset (`vmdq::vfs_down`:
+no VF is clear to send, VFRE / VFTE go off, each driver gets
+`PF_CONTROL_MSG`). Afterwards CTRL_EXT.PFRSTD is set and each driver
+is told again (`vmdq::vfs_up`); it answers with RESET, which programs
+its pool and address from the VF table. A link change tells them too.
+The PCI layer restores the SR-IOV capability (`pci_state`).
 
 Deliberate differences from Linux, each documented so the
 maintainer can overrule:
-- NO `CTRL.RST` on resume. A reset would wipe non-DMA
-  config this rebuild does not restore (RAR, RSS tables,
-  VLAN tables, IVAR routing), leaving a worse-than-before
-  datapath. The rebuild overwrites exactly the datapath
-  state it owns; registers it does not touch keep their
-  pre-suspend values when the device preserves them.
 - NO re-probe path. Re-probe would need a platform PM
   re-enumeration hook plus controller replacement under
   live pump `Arc` clones; neither exists in-tree. The
@@ -1051,18 +1073,6 @@ must equal the ring length; per-queue base counts must
 match the queue counts; every queue's register block must
 resolve. Any violation returns `Err` with the device still
 quiesced.
-
-Remainders (not silently dropped):
-- Non-DMA state is NOT restored: RAR, RSS tables, VLAN
-  tables, and the MSI-X interrupt scheme keep pre-suspend
-  values only if the device preserved them. A suspend that
-  loses non-DMA state still needs a re-probe — or a future
-  full-reconfigure lane that restores those tables from the
-  driver's retained config (`mac`, `rss_cfg`,
-  `vlan_filter`, `msix`).
-- No `CTRL.RST` means a device that wedges across suspend
-  (rather than merely losing state) is not reset by this
-  path; that recovery belongs to the same future lane.
 
 ## 13m. 82599 (X520) / X540 link bring-up
 
@@ -1331,8 +1341,6 @@ Per the v0.1 exclusion list, still open after this stream:
 - Per-queue statistics counters (QPRC/QPTC) — landed (§13i);
   QPRDC (per-queue drops) and QBRC/QBTC (per-queue bytes) remain
   as follow-ups.
-- Resume full-reconfigure (RAR / RSS / VLAN / MSI-X restore)
-  for suspends that lose non-DMA state — see §13l.
 - IPv6 TSO (the TSO context constructor is v4-only; the parser
   rejects non-IPv4 frames — a v6 constructor + parser leg is a
   separate change).

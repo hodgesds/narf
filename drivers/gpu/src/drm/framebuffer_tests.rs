@@ -373,6 +373,43 @@ kernel_test_in!(
     dirtyfb_damage_follows_drm_atomic_helper_dirtyfb
 );
 
+/// The rectangle a CPU-copy presenter copies for DIRTYFB (#5683):
+/// the clips' bounding box clamped to the frame, in both axes — a
+/// narrow damage band on a 1080-wide panel must not copy full rows.
+fn dirtyfb_rect_is_the_clamped_bounding_box() -> TestResult {
+    use super::fb_cmd::{DirtyCmd, Rect};
+    // No clips: the whole frame.
+    if DirtyCmd::parse(&dirty(0, 0, 0))
+        .unwrap()
+        .rect(&[], 1080, 2400)
+        != Some(Rect::new(0, 0, 1080, 2400))
+    {
+        return TestResult::Fail("clipless DIRTYFB rect is not the frame");
+    }
+    let cmd = DirtyCmd::parse(&dirty(0, 3, 0x1000)).unwrap();
+    let rects = clips(&[[100, 200, 300, 400], [50, 300, 2000, 500], [10, 10, 10, 90]]);
+    if cmd.rect(&rects, 1080, 2400) != Some(Rect::new(50, 200, 1080, 500)) {
+        return TestResult::Fail("DIRTYFB rect bounding box/clamp wrong");
+    }
+    // Clips covering nothing: no rectangle, nothing copied.
+    let cmd = DirtyCmd::parse(&dirty(0, 2, 0x1000)).unwrap();
+    let rects = clips(&[[2000, 0, 2100, 10], [5, 5, 5, 90]]);
+    if cmd.rect(&rects, 1080, 2400).is_some() {
+        return TestResult::Fail("empty DIRTYFB damage has a rectangle");
+    }
+    // ANNOTATE_COPY destinations only.
+    let copy = DirtyCmd::parse(&dirty(1, 4, 0x1000)).unwrap();
+    let pairs = clips(&[[0, 0, 8, 8], [0, 100, 8, 108], [1, 1, 2, 2], [3, 3, 4, 4]]);
+    if copy.rect(&pairs, 1080, 2400) != Some(Rect::new(0, 0, 8, 8)) {
+        return TestResult::Fail("annotated copy rect took a source clip");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm/fb_legacy",
+    dirtyfb_rect_is_the_clamped_bounding_box
+);
+
 fn fb_damage_clips_blob_and_merge_follow_drm_damage_helper() -> TestResult {
     use super::fb_cmd::{Damage, Rect};
     let blob = |rects: &[[i32; 4]]| -> alloc::vec::Vec<u8> {
