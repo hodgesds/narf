@@ -148,6 +148,9 @@ pub enum SensorError {
     UncalibratedCompass,
     /// Malformed sourced payload (truncated/oversized axes).
     MalformedPayload,
+    /// Sample timestamp older than the last published sample
+    /// for its kind: out-of-order delivery refuses.
+    OutOfOrderSample,
 }
 
 /// One raw sample. Values are unscaled protocol units until a
@@ -210,6 +213,10 @@ pub struct AocSensors {
     subscriptions: Vec<Subscription>,
     next_id: u64,
     devices: Vec<(SensorKind, IioDevice)>,
+    /// Last published timestamp per kind (monotonic guard).
+    last_timestamp: Vec<(SensorKind, u64)>,
+    /// Last delivery time per subscription id (rate pacing).
+    last_delivery: Vec<(u64, u64)>,
     registry: IioRegistry,
     published: Vec<(SensorKind, u32)>,
 }
@@ -223,6 +230,8 @@ impl AocSensors {
             subscriptions: Vec::new(),
             next_id: 1,
             devices: Vec::new(),
+            last_timestamp: Vec::new(),
+            last_delivery: Vec::new(),
             registry: IioRegistry::new(),
             published: Vec::new(),
         }
@@ -241,6 +250,8 @@ impl AocSensors {
         };
         if generation_changed {
             self.subscriptions.clear();
+            self.last_timestamp.clear();
+            self.last_delivery.clear();
             for (_, dev) in &mut self.devices {
                 let _ = dev.set_buffer_enabled(false);
             }
@@ -381,6 +392,19 @@ impl AocSensors {
         if sample.raw.len() != sample.kind.axes().len() {
             return Err(SensorError::MalformedPayload);
         }
+        if let Some((_, last)) = self.last_timestamp.iter().find(|(k, _)| *k == sample.kind) {
+            if sample.timestamp_ms < *last {
+                return Err(SensorError::OutOfOrderSample);
+            }
+        }
+        match self
+            .last_timestamp
+            .iter_mut()
+            .find(|(k, _)| *k == sample.kind)
+        {
+            Some((_, last)) => *last = sample.timestamp_ms,
+            None => self.last_timestamp.push((sample.kind, sample.timestamp_ms)),
+        }
         if self.published_id(sample.kind).is_none() {
             if let Ok(id) = self.registry.register(sample.kind.iio_name()) {
                 self.published.push((sample.kind, id));
@@ -442,6 +466,51 @@ impl AocSensors {
 impl Default for AocSensors {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl AocSensors {
+    /// Subscription ids due a delivery at `now_ms` under
+    /// their subscribed rates: a subscription is due when at
+    /// least `1000 / rate_hz` ms elapsed since its last
+    /// delivery (first delivery is always due). Marking is
+    /// separate ([`Self::mark_delivered`]) so a caller that
+    /// fails to deliver does not silently consume the slot.
+    pub fn due_subscriptions(&self, now_ms: u64) -> Vec<u64> {
+        self.subscriptions
+            .iter()
+            .filter(|sub| {
+                let period_ms = (1000 / u64::from(sub.rate_hz)).max(1);
+                match self.last_delivery.iter().find(|(id, _)| *id == sub.id) {
+                    None => true,
+                    Some((_, last)) => now_ms.saturating_sub(*last) >= period_ms,
+                }
+            })
+            .map(|sub| sub.id)
+            .collect()
+    }
+
+    /// Record a delivery to one subscription at `now_ms`.
+    pub fn mark_delivered(&mut self, id: u64, now_ms: u64) -> Result<(), SensorError> {
+        if !self.subscriptions.iter().any(|s| s.id == id) {
+            return Err(SensorError::UnknownSubscription);
+        }
+        match self.last_delivery.iter_mut().find(|(i, _)| *i == id) {
+            Some((_, last)) => *last = now_ms,
+            None => self.last_delivery.push((id, now_ms)),
+        }
+        Ok(())
+    }
+
+    /// Age of the newest sample for `kind` at `now_ms`, or
+    /// `None` if none published this generation. Consumers
+    /// (auto-rotate, brightness) use this to distrust stale
+    /// streams instead of acting on old direction/light.
+    pub fn sample_age_ms(&self, kind: SensorKind, now_ms: u64) -> Option<u64> {
+        self.last_timestamp
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, last)| now_ms.saturating_sub(*last))
     }
 }
 
@@ -820,6 +889,62 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/aoc_sensors", smoke_auto_rotate_hysteresis);
+
+    fn smoke_sensors_monotonic_and_pacing() -> TestResult {
+        let mut sensors = AocSensors::new();
+        sensors.set_gate(AocGate::Running { generation: 1 });
+        let fast = match sensors.subscribe(SensorKind::Accel, 100, 200) {
+            Ok(id) => id,
+            Err(_) => return TestResult::Fail("subscribe fast"),
+        };
+        let slow = match sensors.subscribe(SensorKind::Light, 1, 200) {
+            Ok(id) => id,
+            Err(_) => return TestResult::Fail("subscribe slow"),
+        };
+        // Both due initially; after delivery at t=0 the 100Hz
+        // sub is due again at t=10, the 1Hz sub not until 1000.
+        if sensors.due_subscriptions(0).len() != 2 {
+            return TestResult::Fail("initial due");
+        }
+        if sensors.mark_delivered(fast, 0).is_err()
+            || sensors.mark_delivered(slow, 0).is_err()
+            || sensors.mark_delivered(9999, 0).is_ok()
+        {
+            return TestResult::Fail("mark delivered");
+        }
+        let due = sensors.due_subscriptions(10);
+        if due != alloc::vec![fast] {
+            return TestResult::Fail("pacing window");
+        }
+        if sensors.due_subscriptions(1000).len() != 2 {
+            return TestResult::Fail("slow due at 1s");
+        }
+        // Out-of-order sample refuses; equal timestamp admits.
+        let sample = match sensors.decode(SensorKind::Accel, &[1, 2, 3], 500, true) {
+            Ok(s) => s,
+            Err(_) => return TestResult::Fail("decode"),
+        };
+        if sensors.publish(&sample).is_err() {
+            return TestResult::Fail("publish");
+        }
+        let older = SensorSample {
+            timestamp_ms: 499,
+            ..sample.clone()
+        };
+        if sensors.publish(&older) != Err(SensorError::OutOfOrderSample) {
+            return TestResult::Fail("out-of-order admitted");
+        }
+        if sensors.sample_age_ms(SensorKind::Accel, 750) != Some(250)
+            || sensors.sample_age_ms(SensorKind::Gyro, 750).is_some()
+        {
+            return TestResult::Fail("sample age");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/aoc_sensors",
+        smoke_sensors_monotonic_and_pacing
+    );
 
     fn smoke_sensors_registry_and_extraction() -> TestResult {
         let mut s = running();
