@@ -79,6 +79,13 @@
 //! programmed: manual gating only, and the ignore-unused
 //! default means manual gating is enable-only in practice.
 //!
+//! Leaf CMUs (PERIC0/1, HSI0/2, DPU, #5730) bind through
+//! [`LeafProvider`]: DT-generic, parents by binding name,
+//! `samsung,sysreg` modelled by the fail-closed
+//! [`HwacgSeam`], every id unknown and never gated until
+//! GS201 leaf register evidence exists. The stock tree
+//! states no leaf nodes, so on panther nothing extra binds.
+//!
 //! Hardware validation: none yet. Fixture/model tests only;
 //! the first silicon run should compare reported rates
 //! against a known-good tree before trusting a divisor
@@ -107,6 +114,26 @@ pub const COMPATIBLE_GS201_CMU_APM: &str = "google,gs201-cmu-apm";
 pub const COMPATIBLE_GS201_CMU_MISC: &str = "google,gs201-cmu-misc";
 /// Stock vendor clock-controller compatible (panther DTB).
 pub const COMPATIBLE_VENDOR: &str = "samsung,gs201-clock";
+/// Mainline CMU_PERIC0 compatible.
+pub const COMPATIBLE_GS101_CMU_PERIC0: &str = "google,gs101-cmu-peric0";
+/// Mainline CMU_PERIC1 compatible.
+pub const COMPATIBLE_GS101_CMU_PERIC1: &str = "google,gs101-cmu-peric1";
+/// Mainline CMU_HSI0 compatible.
+pub const COMPATIBLE_GS101_CMU_HSI0: &str = "google,gs101-cmu-hsi0";
+/// Mainline CMU_HSI2 compatible.
+pub const COMPATIBLE_GS101_CMU_HSI2: &str = "google,gs101-cmu-hsi2";
+/// Mainline CMU_DPU compatible.
+pub const COMPATIBLE_GS101_CMU_DPU: &str = "google,gs101-cmu-dpu";
+/// NARF-defined GS201 alias for CMU_PERIC0.
+pub const COMPATIBLE_GS201_CMU_PERIC0: &str = "google,gs201-cmu-peric0";
+/// NARF-defined GS201 alias for CMU_PERIC1.
+pub const COMPATIBLE_GS201_CMU_PERIC1: &str = "google,gs201-cmu-peric1";
+/// NARF-defined GS201 alias for CMU_HSI0.
+pub const COMPATIBLE_GS201_CMU_HSI0: &str = "google,gs201-cmu-hsi0";
+/// NARF-defined GS201 alias for CMU_HSI2.
+pub const COMPATIBLE_GS201_CMU_HSI2: &str = "google,gs201-cmu-hsi2";
+/// NARF-defined GS201 alias for CMU_DPU.
+pub const COMPATIBLE_GS201_CMU_DPU: &str = "google,gs201-cmu-dpu";
 
 /// Gate enable bit in every GS101-family gate register
 /// (Linux gate tables pass `21` for all three CMUs here).
@@ -142,6 +169,16 @@ pub enum CmuKind {
     Apm,
     /// CMU_MISC: GIC/watchdog/MCT-adjacent clocks.
     Misc,
+    /// CMU_PERIC0: USI/I3C peripheral clocks (leaf CMU).
+    Peric0,
+    /// CMU_PERIC1: USI peripheral clocks (leaf CMU).
+    Peric1,
+    /// CMU_HSI0: USB/DisplayPort clocks (leaf CMU).
+    Hsi0,
+    /// CMU_HSI2: PCIe/UFS/MMC clocks (leaf CMU).
+    Hsi2,
+    /// CMU_DPU: display clocks (leaf CMU).
+    Dpu,
     /// Stock `samsung,gs201-clock`: vendor ids, ACPM-owned.
     Vendor,
 }
@@ -153,6 +190,36 @@ impl CmuKind {
             CmuKind::Top => TOP_CLOCKS,
             CmuKind::Apm => APM_CLOCKS,
             CmuKind::Misc => MISC_CLOCKS,
+            // Leaf CMUs have no descriptor table yet: see
+            // `LeafProvider` for the evidence argument.
+            CmuKind::Peric0
+            | CmuKind::Peric1
+            | CmuKind::Hsi0
+            | CmuKind::Hsi2
+            | CmuKind::Dpu
+            | CmuKind::Vendor => &[],
+        }
+    }
+
+    /// Leaf CMUs derive from CMU_TOP and carry a
+    /// `samsung,sysreg` HWACG block in the binding.
+    pub fn is_leaf(self) -> bool {
+        matches!(
+            self,
+            CmuKind::Peric0 | CmuKind::Peric1 | CmuKind::Hsi0 | CmuKind::Hsi2 | CmuKind::Dpu
+        )
+    }
+
+    /// Parent `clock-names` the binding states for this
+    /// kind, in order. Empty for the vendor node.
+    pub fn binding_parent_names(self) -> &'static [&'static str] {
+        match self {
+            CmuKind::Top | CmuKind::Apm => &["oscclk"],
+            CmuKind::Misc => &["bus", "sss"],
+            CmuKind::Peric0 | CmuKind::Peric1 => &["oscclk", "bus", "ip"],
+            CmuKind::Hsi0 => &["oscclk", "bus", "dpgtc", "usb31drd", "usbdpdbg"],
+            CmuKind::Hsi2 => &["oscclk", "bus", "pcie", "ufs", "mmc"],
+            CmuKind::Dpu => &["oscclk", "bus"],
             CmuKind::Vendor => &[],
         }
     }
@@ -688,6 +755,127 @@ impl narf_clk::ClockProvider for VendorProvider {
     // set_rate/round_rate default to Unsupported / rate;
     // disable/unprepare default to no-ops: never gate an
     // unknown clock.
+}
+
+/// Why a HWACG request was refused.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HwacgError {
+    /// The node stated no `samsung,sysreg` phandle.
+    MissingSysreg,
+    /// A sysreg phandle is not register evidence: no QCH /
+    /// bus-component register layout for GS201 is evidenced
+    /// in-tree, so programming auto-gating would be guessing
+    /// constants. Bootloader state stays untouched.
+    NoRegisterEvidence,
+}
+
+/// Hardware automatic clock gating seam for a leaf CMU.
+///
+/// The binding requires `samsung,sysreg` on every non-TOP
+/// CMU and upstream GS101 later grew HWACG programming
+/// against it, but the stock panther tree states no leaf
+/// CMU nodes at all (only sysreg blocks, e.g.
+/// `google,gs201-sysreg-hsi2`), and no GS201 QCH register
+/// layout is evidenced here. So the seam models exactly
+/// what is known — the sysreg phandle, bootloader state
+/// left alone — and refuses every request to change it.
+/// The day a register layout is evidenced on silicon, this
+/// is the one place that learns to program it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HwacgSeam {
+    /// `samsung,sysreg` phandle from the CMU node.
+    pub sysreg_phandle: Option<u32>,
+}
+
+impl HwacgSeam {
+    /// Ask to enable hardware auto-gating. Always refused
+    /// today; see [`HwacgError`].
+    pub fn request_auto(&self) -> Result<(), HwacgError> {
+        match self.sysreg_phandle {
+            None => Err(HwacgError::MissingSysreg),
+            Some(_) => Err(HwacgError::NoRegisterEvidence),
+        }
+    }
+
+    /// Ask to disable hardware auto-gating (force manual).
+    /// Also refused: clearing bits whose layout is unknown
+    /// is the same guess with the opposite sign.
+    pub fn request_manual(&self) -> Result<(), HwacgError> {
+        self.request_auto()
+    }
+}
+
+/// A leaf-CMU provider (PERIC0/1, HSI0/2, DPU, #5730).
+///
+/// Evidence discipline, same as the vendor node: the stock
+/// panther DT contains no leaf-CMU nodes — consumers name
+/// the single vendor clock-controller — so there is no
+/// in-tree evidence that GS101 leaf register offsets, gate
+/// ids, or critical-clock sets carry over to GS201, and
+/// upstream marks several leaf clocks critical /
+/// ignore-unused precisely because gating them hangs the
+/// SoC. Inventing a descriptor table from the GS101 one
+/// would risk exactly that hang on silicon we cannot test.
+///
+/// So this provider binds the DT node generically
+/// (compatible, `reg`, parents by binding name,
+/// `samsung,sysreg`), resolves every specifier id as an
+/// unknown clock — prepare/enable succeed without touching
+/// hardware, rate is `RateUnknown`, disable/unprepare
+/// never gate (`clk_ignore_unused` is not just the default
+/// here, it is the only policy) — and records the parents
+/// so a consumer can still state e.g. its bus rate via
+/// [`LeafProvider::parent_rate`]. No MMIO window is claimed.
+/// The remainder is explicit: leaf descriptor tables land
+/// when GS201 register evidence (datasheet or silicon
+/// readout) supports them, behind this same binding.
+#[derive(Debug)]
+pub struct LeafProvider {
+    /// Which leaf CMU this node describes.
+    pub kind: CmuKind,
+    /// External parents from DT, binding names preserved.
+    pub parents: Vec<ParentClock>,
+    /// HWACG seam for this CMU's sysreg block.
+    pub hwacg: HwacgSeam,
+}
+
+impl LeafProvider {
+    /// Rate of a named DT parent (`oscclk`, `bus`, `ip`,
+    /// ...), when the tree wired it and its provider can
+    /// state a rate.
+    pub fn parent_rate(&self, name: &str) -> Result<u64, ClockError> {
+        self.parents
+            .iter()
+            .find(|parent| parent.name == name)
+            .ok_or(ClockError::RateUnknown)?
+            .rate()
+    }
+}
+
+impl narf_clk::ClockProvider for LeafProvider {
+    fn rate(&self, specifier: &[u32]) -> Result<u64, ClockError> {
+        match specifier {
+            // Unknown id: no evidenced id->gate mapping, so
+            // no rate is stated rather than a guessed one.
+            [_] => Err(ClockError::RateUnknown),
+            _ => Err(ClockError::InvalidSpecifier),
+        }
+    }
+
+    fn prepare(&self, specifier: &[u32]) -> Result<(), ClockError> {
+        match specifier {
+            [_] => Ok(()),
+            _ => Err(ClockError::InvalidSpecifier),
+        }
+    }
+
+    fn enable(&self, specifier: &[u32]) -> Result<(), ClockError> {
+        self.prepare(specifier)
+    }
+
+    // set_rate defaults to Unsupported; disable/unprepare
+    // default to no-ops: an unknown (possibly critical)
+    // leaf clock is never gated.
 }
 
 /// CMU_TOP descriptors, ids 1..=223 (`google,gs101.h`).
@@ -2522,6 +2710,8 @@ pub struct DtGs201 {
     pub kind: CmuKind,
     /// Vendor node only: `acpm-ipc-channel`, when stated.
     pub acpm_ipc_channel: Option<u32>,
+    /// `samsung,sysreg` phandle (HWACG block), when stated.
+    pub sysreg_phandle: Option<u32>,
     /// External parents from `clocks`/`clock-names`, already
     /// mapped to internal Linux clock names.
     pub parents: Vec<ParentClock>,
@@ -2537,6 +2727,9 @@ pub enum DtError {
     BadClockCells,
     /// No `phandle`: consumers could never name this provider.
     NoPhandle,
+    /// Leaf CMU without the binding-required
+    /// `samsung,sysreg` phandle.
+    MissingSysreg,
 }
 
 fn kind_of(props: fdt::PropIter<'_>) -> Option<CmuKind> {
@@ -2551,6 +2744,16 @@ fn kind_of(props: fdt::PropIter<'_>) -> Option<CmuKind> {
             (COMPATIBLE_GS201_CMU_APM, CmuKind::Apm),
             (COMPATIBLE_GS101_CMU_MISC, CmuKind::Misc),
             (COMPATIBLE_GS201_CMU_MISC, CmuKind::Misc),
+            (COMPATIBLE_GS101_CMU_PERIC0, CmuKind::Peric0),
+            (COMPATIBLE_GS201_CMU_PERIC0, CmuKind::Peric0),
+            (COMPATIBLE_GS101_CMU_PERIC1, CmuKind::Peric1),
+            (COMPATIBLE_GS201_CMU_PERIC1, CmuKind::Peric1),
+            (COMPATIBLE_GS101_CMU_HSI0, CmuKind::Hsi0),
+            (COMPATIBLE_GS201_CMU_HSI0, CmuKind::Hsi0),
+            (COMPATIBLE_GS101_CMU_HSI2, CmuKind::Hsi2),
+            (COMPATIBLE_GS201_CMU_HSI2, CmuKind::Hsi2),
+            (COMPATIBLE_GS101_CMU_DPU, CmuKind::Dpu),
+            (COMPATIBLE_GS201_CMU_DPU, CmuKind::Dpu),
             (COMPATIBLE_VENDOR, CmuKind::Vendor),
         ] {
             if fdt::compatible_matches(value, compat) {
@@ -2594,6 +2797,7 @@ pub fn find_dt(blob: &[u8]) -> Vec<(String, Result<DtGs201, DtError>)> {
         let mut clocks = None;
         let mut clock_names = None;
         let mut acpm_ipc_channel = None;
+        let mut sysreg_phandle = None;
         for (name, value) in props {
             match name {
                 "reg" => reg = translator.translate_reg(cells, value, 0),
@@ -2606,6 +2810,11 @@ pub fn find_dt(blob: &[u8]) -> Vec<(String, Result<DtGs201, DtError>)> {
                 "clock-names" => clock_names = Some(Vec::from(value)),
                 "acpm-ipc-channel" => {
                     acpm_ipc_channel = value
+                        .get(..4)
+                        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                }
+                "samsung,sysreg" => {
+                    sysreg_phandle = value
                         .get(..4)
                         .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
                 }
@@ -2639,6 +2848,13 @@ pub fn find_dt(blob: &[u8]) -> Vec<(String, Result<DtGs201, DtError>)> {
                             // first for CMU_TOP/APM; MISC parents
                             // must be named to be trusted.
                             None if index == 0 && kind != CmuKind::Misc => String::from("oscclk"),
+                            // Leaf parents keep binding order
+                            // when unnamed: oscclk, bus, ...
+                            None if kind.is_leaf() => kind
+                                .binding_parent_names()
+                                .get(index)
+                                .map(|name| String::from(*name))
+                                .unwrap_or_default(),
                             None => String::new(),
                         };
                         ParentClock::dt(name, spec.phandle, spec.cells)
@@ -2646,37 +2862,58 @@ pub fn find_dt(blob: &[u8]) -> Vec<(String, Result<DtGs201, DtError>)> {
                     .collect()
             })
             .unwrap_or_default();
-        let entry = parse_dt_node(
-            full.clone(),
+        let entry = parse_dt_node(RawDtNode {
+            path: full.clone(),
             reg,
             clock_cells,
-            fdt::prop_phandle(props),
+            phandle: fdt::prop_phandle(props),
             kind,
             acpm_ipc_channel,
+            sysreg_phandle,
             parents,
-        );
+        });
         found.push((full, entry));
     });
     found
 }
 
-fn parse_dt_node(
+/// Unvalidated DT node fields, as walked.
+struct RawDtNode {
     path: String,
     reg: Option<(u64, u64)>,
     clock_cells: Option<u32>,
     phandle: Option<u32>,
     kind: CmuKind,
     acpm_ipc_channel: Option<u32>,
+    sysreg_phandle: Option<u32>,
     parents: Vec<ParentClock>,
-) -> Result<DtGs201, DtError> {
-    // The vendor provider never touches registers, so its
-    // window only has to exist; mainline-shaped CMUs must
-    // cover every register the tables name.
-    let min_window = if kind == CmuKind::Vendor {
+}
+
+fn parse_dt_node(raw: RawDtNode) -> Result<DtGs201, DtError> {
+    let RawDtNode {
+        path,
+        reg,
+        clock_cells,
+        phandle,
+        kind,
+        acpm_ipc_channel,
+        sysreg_phandle,
+        parents,
+    } = raw;
+    // The vendor and leaf providers never touch registers,
+    // so their windows only have to exist; table-driven
+    // CMUs must cover every register the tables name.
+    let min_window = if kind == CmuKind::Vendor || kind.is_leaf() {
         4
     } else {
         REG_WINDOW_MIN
     };
+    // The binding requires `samsung,sysreg` on leaf CMUs;
+    // without it the HWACG seam has nothing to model and
+    // the node is refused rather than half-bound.
+    if kind.is_leaf() && sysreg_phandle.is_none() {
+        return Err(DtError::MissingSysreg);
+    }
     let (reg, reg_size) = reg
         .filter(|(_, size)| *size >= min_window)
         .ok_or(DtError::BadReg)?;
@@ -2691,6 +2928,7 @@ fn parse_dt_node(
         phandle,
         kind,
         acpm_ipc_channel,
+        sysreg_phandle,
         parents,
     })
 }
@@ -2717,6 +2955,16 @@ pub fn register_dt_driver() {
             COMPATIBLE_GS201_CMU_TOP,
             COMPATIBLE_GS201_CMU_APM,
             COMPATIBLE_GS201_CMU_MISC,
+            COMPATIBLE_GS101_CMU_PERIC0,
+            COMPATIBLE_GS101_CMU_PERIC1,
+            COMPATIBLE_GS101_CMU_HSI0,
+            COMPATIBLE_GS101_CMU_HSI2,
+            COMPATIBLE_GS101_CMU_DPU,
+            COMPATIBLE_GS201_CMU_PERIC0,
+            COMPATIBLE_GS201_CMU_PERIC1,
+            COMPATIBLE_GS201_CMU_HSI0,
+            COMPATIBLE_GS201_CMU_HSI2,
+            COMPATIBLE_GS201_CMU_DPU,
             COMPATIBLE_VENDOR,
         ],
         probe: dt_probe,
@@ -2747,6 +2995,30 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
              unknown ids never gated",
             node.path,
             node.acpm_ipc_channel,
+        );
+        narf_clk::register_provider(node.phandle, narf_lib::sync::shared_arc(provider));
+        BOUND.lock().push(node);
+        return Ok(());
+    }
+    if node.kind.is_leaf() {
+        // No MMIO claim: leaf tables are not evidenced for
+        // GS201 yet (see LeafProvider), so nothing here may
+        // touch the window or the sysreg block.
+        let provider = LeafProvider {
+            kind: node.kind,
+            parents: node.parents.clone(),
+            hwacg: HwacgSeam {
+                sysreg_phandle: node.sysreg_phandle,
+            },
+        };
+        let _ = writeln!(
+            narf_console::Writer,
+            "  gs201-clk {}: {:?} leaf CMU bound ({} parents, sysreg {:?}, \
+             unknown ids never gated, HWACG bootloader-left)",
+            node.path,
+            node.kind,
+            node.parents.len(),
+            node.sysreg_phandle,
         );
         narf_clk::register_provider(node.phandle, narf_lib::sync::shared_arc(provider));
         BOUND.lock().push(node);

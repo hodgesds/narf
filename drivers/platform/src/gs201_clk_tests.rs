@@ -535,3 +535,164 @@ fn smoke_gs201_table_shapes() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/gs201_clk", smoke_gs201_table_shapes);
+
+fn smoke_gs201_leaf_never_gates() -> TestResult {
+    for kind in [
+        CmuKind::Peric0,
+        CmuKind::Peric1,
+        CmuKind::Hsi0,
+        CmuKind::Hsi2,
+        CmuKind::Dpu,
+    ] {
+        let p = LeafProvider {
+            kind,
+            parents: vec![
+                ParentClock::fixed("oscclk", 24_576_000),
+                ParentClock::fixed("bus", 200_000_000),
+            ],
+            hwacg: HwacgSeam {
+                sysreg_phandle: Some(0x88),
+            },
+        };
+        for id in [0u32, 1, 42, 10_000] {
+            if p.rate(&[id]) != Err(ClockError::RateUnknown)
+                || p.prepare(&[id]).is_err()
+                || p.enable(&[id]).is_err()
+            {
+                return TestResult::Fail("leaf id resolves, rate unknown");
+            }
+            p.disable(&[id]);
+            p.unprepare(&[id]);
+        }
+        if p.set_rate(&[1], 100_000_000) != Err(ClockError::Unsupported)
+            || p.rate(&[]) != Err(ClockError::InvalidSpecifier)
+        {
+            return TestResult::Fail("leaf set_rate/malformed refuse");
+        }
+        if p.parent_rate("bus") != Ok(200_000_000)
+            || p.parent_rate("ip") != Err(ClockError::RateUnknown)
+        {
+            return TestResult::Fail("leaf parent rates by binding name");
+        }
+        // HWACG: sysreg presence is not register evidence.
+        if p.hwacg.request_auto() != Err(HwacgError::NoRegisterEvidence)
+            || p.hwacg.request_manual() != Err(HwacgError::NoRegisterEvidence)
+        {
+            return TestResult::Fail("hwacg refuses without evidence");
+        }
+    }
+    let bare = HwacgSeam {
+        sysreg_phandle: None,
+    };
+    if bare.request_auto() != Err(HwacgError::MissingSysreg) {
+        return TestResult::Fail("hwacg without sysreg refuses");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/gs201_clk", smoke_gs201_leaf_never_gates);
+
+/// Leaf-shaped tree: PERIC0 with sysreg, HSI2 without
+/// (refused), DPU with unnamed parents in binding order.
+fn leaf_tree() -> Vec<u8> {
+    let two = be(&[2]);
+    let one = be(&[1]);
+    let zero = be(&[0]);
+    let osc_hz = be(&[24_576_000]);
+    let osc_phandle = be(&[7]);
+    let peric_reg = be(&[0, 0x1080_0000, 0x8000]);
+    let peric_phandle = be(&[20]);
+    let peric_sysreg = be(&[0x72]);
+    let peric_clocks = be(&[7, 10, 126, 10, 127]);
+    let hsi2_reg = be(&[0, 0x1440_0000, 0x8000]);
+    let hsi2_phandle = be(&[21]);
+    let dpu_reg = be(&[0, 0x1c20_0000, 0x8000]);
+    let dpu_phandle = be(&[22]);
+    let dpu_sysreg = be(&[0x73]);
+    let dpu_clocks = be(&[7, 10, 130]);
+    build_rooted(
+        &[("#address-cells", &two[..]), ("#size-cells", &one[..])],
+        &[
+            TreeNode {
+                name: "ext_24_5m",
+                props: &[
+                    ("compatible", b"fixed-clock\0"),
+                    ("#clock-cells", &zero[..]),
+                    ("clock-frequency", &osc_hz[..]),
+                    ("phandle", &osc_phandle[..]),
+                ],
+                children: &[],
+            },
+            TreeNode {
+                name: "clock-controller@10800000",
+                props: &[
+                    ("compatible", b"google,gs101-cmu-peric0\0"),
+                    ("reg", &peric_reg[..]),
+                    ("#clock-cells", &one[..]),
+                    ("clocks", &peric_clocks[..]),
+                    ("clock-names", b"oscclk\0bus\0ip\0"),
+                    ("samsung,sysreg", &peric_sysreg[..]),
+                    ("phandle", &peric_phandle[..]),
+                ],
+                children: &[],
+            },
+            TreeNode {
+                name: "clock-controller@14400000",
+                props: &[
+                    ("compatible", b"google,gs201-cmu-hsi2\0"),
+                    ("reg", &hsi2_reg[..]),
+                    ("#clock-cells", &one[..]),
+                    ("phandle", &hsi2_phandle[..]),
+                ],
+                children: &[],
+            },
+            TreeNode {
+                name: "clock-controller@1c200000",
+                props: &[
+                    ("compatible", b"google,gs201-cmu-dpu\0"),
+                    ("reg", &dpu_reg[..]),
+                    ("#clock-cells", &one[..]),
+                    ("clocks", &dpu_clocks[..]),
+                    ("samsung,sysreg", &dpu_sysreg[..]),
+                    ("phandle", &dpu_phandle[..]),
+                ],
+                children: &[],
+            },
+        ],
+    )
+}
+
+fn smoke_gs201_dt_leaf_parse() -> TestResult {
+    let nodes = find_dt(&leaf_tree());
+    if nodes.len() != 3 {
+        return TestResult::Fail("three leaf nodes");
+    }
+    let peric = match &nodes[0].1 {
+        Ok(node) => node,
+        Err(_) => return TestResult::Fail("peric0 parses"),
+    };
+    if peric.kind != CmuKind::Peric0
+        || peric.sysreg_phandle != Some(0x72)
+        || peric.parents.len() != 3
+        || peric.parents[1].name != "bus"
+        || peric.parents[2].name != "ip"
+    {
+        return TestResult::Fail("peric0 fields and parents");
+    }
+    // Leaf CMU without samsung,sysreg refuses.
+    if nodes[1].1 != Err(DtError::MissingSysreg) {
+        return TestResult::Fail("hsi2 without sysreg refuses");
+    }
+    let dpu = match &nodes[2].1 {
+        Ok(node) => node,
+        Err(_) => return TestResult::Fail("dpu parses"),
+    };
+    if dpu.kind != CmuKind::Dpu
+        || dpu.parents.len() != 2
+        || dpu.parents[0].name != "oscclk"
+        || dpu.parents[1].name != "bus"
+    {
+        return TestResult::Fail("dpu unnamed parents in binding order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/platform/gs201_clk", smoke_gs201_dt_leaf_parse);

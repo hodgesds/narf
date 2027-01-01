@@ -101,6 +101,11 @@ pub mod ec_hotkeys;
 pub mod edac;
 pub mod fan;
 pub mod gpio_dt;
+/// GS201 ACPM transport seam (#5730): DT census of the IPC
+/// block / MFD buses / channel consumers plus the
+/// fail-closed, mockable transport trait for the S2MP
+/// regulator and DVFS lanes; binds nothing where absent.
+pub mod gs201_acpm;
 /// GS201 clock providers (CMU_TOP/APM/MISC + stock vendor
 /// node, Pixel 7 Wave A #5677): DT-bound, ignore-unused by
 /// default; binds nothing where the nodes are absent.
@@ -417,6 +422,10 @@ pub fn register_initcalls() {
     // 7); binds nothing where absent. Parent rates resolve
     // lazily by phandle, so CMU probe order does not matter.
     gs201_clk::register_dt_driver();
+    // gs201-acpm: census the ACPM IPC/MFD nodes on DT
+    // boards (Pixel 7); records routing only, claims no
+    // MMIO and sends nothing.
+    gs201_acpm::register_dt_driver();
     // gs201-power: claim the GS201 S2MP PMIC and exynos-pd
     // nodes on DT boards (Pixel 7); binds nothing where
     // absent. Probe is read-only census + locked-rail
