@@ -574,6 +574,15 @@ fn smoke_gs201_leaf_never_gates() -> TestResult {
         {
             return TestResult::Fail("leaf parent rates by binding name");
         }
+        // Descriptor evidence: GS101 bases on record,
+        // GS201 table unproven, gating refused.
+        let evidence = match p.descriptor_evidence() {
+            Some(evidence) => evidence,
+            None => return TestResult::Fail("leaf evidence present"),
+        };
+        if evidence.gs201_descriptor_proven || evidence.may_gate {
+            return TestResult::Fail("leaf gating stays refused");
+        }
         // HWACG: sysreg presence is not register evidence.
         if p.hwacg.request_auto() != Err(HwacgError::NoRegisterEvidence)
             || p.hwacg.request_manual() != Err(HwacgError::NoRegisterEvidence)
@@ -696,3 +705,37 @@ fn smoke_gs201_dt_leaf_parse() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/gs201_clk", smoke_gs201_dt_leaf_parse);
+
+fn smoke_gs201_leaf_evidence_bases() -> TestResult {
+    // Upstream gs101.dtsi leaf bases (evidence for GS101
+    // only; see leaf_descriptor_evidence).
+    for (kind, cmu, sysreg) in [
+        (CmuKind::Peric0, 0x1080_0000, 0x1082_0000),
+        (CmuKind::Peric1, 0x10c0_0000, 0x10c2_0000),
+        (CmuKind::Hsi0, 0x1100_0000, 0x1102_0000),
+        (CmuKind::Hsi2, 0x1440_0000, 0x1442_0000),
+        (CmuKind::Dpu, 0x1c00_0000, 0x1c02_0000),
+    ] {
+        let evidence = match leaf_descriptor_evidence(kind) {
+            Some(evidence) => evidence,
+            None => return TestResult::Fail("leaf evidence"),
+        };
+        if evidence.gs101_cmu_base != cmu
+            || evidence.gs101_sysreg_base != sysreg
+            || evidence.gs201_descriptor_proven
+            || evidence.may_gate
+        {
+            return TestResult::Fail("leaf evidence fields");
+        }
+    }
+    for kind in [CmuKind::Top, CmuKind::Apm, CmuKind::Misc, CmuKind::Vendor] {
+        if leaf_descriptor_evidence(kind).is_some() {
+            return TestResult::Fail("non-leaf has no leaf evidence");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/gs201_clk",
+    smoke_gs201_leaf_evidence_bases
+);
