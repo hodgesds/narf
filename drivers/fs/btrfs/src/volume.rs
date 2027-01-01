@@ -2583,6 +2583,43 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .store(true, core::sync::atomic::Ordering::Release);
     }
 
+    /// A successful device read can return a torn superblock, especially
+    /// after a failed FUA write. Check the original bytes before changing
+    /// bytenr, clearing a log pointer or stamping a fresh checksum.
+    /// Adapted from NARF's scan_member in drivers/fs/btrfs/src/volume.rs
+    /// (https://github.com/hodgesds/narf at 507ab0ff50). Here the mounted
+    /// filesystem already determines the checksum algorithm and identity.
+    fn check_super_source(
+        &self,
+        devid: u64,
+        source: u64,
+        raw: &[u8],
+        verify: bool,
+    ) -> Result<(u64, u64), FsError> {
+        if raw.len() != format::SUPERBLOCK_SIZE
+            || format::le64(raw, format::SUPERBLOCK_BYTENR_OFFSET)? != source
+            || Superblock::checksum_type(raw)? != self.csum_type
+            || (verify
+                && !crate::checksum::verify(
+                    self.csum_type,
+                    &raw[format::CSUM_SIZE..],
+                    &raw[..format::CSUM_SIZE],
+                )?)
+        {
+            return Err(FsError::InvalidData);
+        }
+        let (sb, _) = Superblock::decode_header(raw)?;
+        if sb.fsid != self.fsid()
+            || sb.devid != devid
+            || !self.has_device(devid, &sb.dev_uuid)
+            || sb.sectorsize != self.sectorsize
+            || sb.nodesize != self.nodesize
+        {
+            return Err(FsError::InvalidData);
+        }
+        Ok((sb.generation, sb.num_devices))
+    }
+
     /// Persist `BTRFS_SUPER_FLAG_ERROR` into the last durable superblock
     /// image, best-effort (Linux `btrfs_handle_fs_error` sets the flag and
     /// calls `write_all_supers`). Without it the abort is in-memory only:
@@ -2607,12 +2644,23 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // have. Only the flag changes; generation and roots stay at the
         // last durable commit.
         let (devid, source) = self.state.lock().superblock_source;
-        let mut raw = alloc::vec![0u8; format::SUPERBLOCK_SIZE];
+        let mut raw = Vec::new();
+        if raw.try_reserve_exact(format::SUPERBLOCK_SIZE).is_err() {
+            return;
+        }
+        raw.resize(format::SUPERBLOCK_SIZE, 0);
         if self
             .read_physical_unkillable(devid, source, &mut raw)
             .await
             .is_err()
         {
+            return;
+        }
+        // A failed primary write may have written none, some or all of
+        // its sectors. Never turn a damaged or unacknowledged image into
+        // the authoritative copy on every mirror. Leave recovery to mount.
+        let durable = (self.durable_gen(), self.devices.lock().len() as u64);
+        if self.check_super_source(devid, source, &raw, true) != Ok(durable) {
             return;
         }
         let off = crate::rw_gate::OFF_SUPER_FLAGS;
@@ -2625,6 +2673,44 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         };
         if flags & crate::rw_gate::SUPER_FLAG_ERROR != 0 {
             return;
+        }
+        // write_all_supers substitutes the live dev_item of each member.
+        // A failed chunk allocation can already have advanced bytes_used.
+        // Refuse the best-effort rewrite if it would mix generations.
+        let d = format::SUPERBLOCK_DEV_ITEM_OFFSET;
+        let mut other = Vec::new();
+        let mut members = Vec::new();
+        {
+            let devices = self.devices.lock();
+            if members.try_reserve_exact(devices.len()).is_err() {
+                return;
+            }
+            members.extend(devices.iter().map(|(&id, m)| (id, *m.dev_item.lock())));
+        }
+        for (id, item) in members {
+            let disk = if id == devid {
+                &raw
+            } else {
+                if other.is_empty() {
+                    if other.try_reserve_exact(format::SUPERBLOCK_SIZE).is_err() {
+                        return;
+                    }
+                    other.resize(format::SUPERBLOCK_SIZE, 0);
+                }
+                let at = format::SUPERBLOCK_OFFSET;
+                if self
+                    .read_physical_unkillable(id, at, &mut other)
+                    .await
+                    .is_err()
+                    || self.check_super_source(id, at, &other, true) != Ok(durable)
+                {
+                    return;
+                }
+                &other
+            };
+            if disk[d..d + format::SUPERBLOCK_DEV_ITEM_SIZE] != item {
+                return;
+            }
         }
         raw[off..off + 8]
             .copy_from_slice(&(flags | crate::rw_gate::SUPER_FLAG_ERROR).to_le_bytes());
@@ -6874,9 +6960,23 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         if let Some((raw, _)) = self.staged_super.lock().as_ref() {
             return Ok(raw.clone());
         }
+        // Capture the floor before I/O. A concurrent commit can advance
+        // it while an ordinary reader is fetching the still-valid image.
+        let durable = self.durable_gen();
         let (devid, source) = self.state.lock().superblock_source;
         let mut raw = vec![0u8; format::SUPERBLOCK_SIZE];
         self.read_physical_on(devid, source, &mut raw).await?;
+        let gen = self.check_super_source(devid, source, &raw, self.verify_checksums);
+        let failure = match gen {
+            Err(_) => Some(crate::repair::DEV_STAT_CORRUPTION_ERRS),
+            Ok((gen, _)) if gen < durable => Some(crate::repair::DEV_STAT_GENERATION_ERRS),
+            Ok(_) => None,
+        };
+        if let Some(index) = failure {
+            self.abort_transaction();
+            self.dev_stats.inc_and_print(devid, index);
+            return Err(FsError::InvalidData);
+        }
         let mut restamp = false;
         if source != format::SUPERBLOCK_OFFSET {
             let at = format::SUPERBLOCK_BYTENR_OFFSET;
