@@ -1508,9 +1508,20 @@ pub fn aq_pci_probe(
     // no routable INTx line) the probe continues with one notional
     // vector in the Linux polling mode instead of failing -ENOSPC.
     let irqvecs = pci_alloc_irq_vectors(&pdev, 1, numvecs).unwrap_or(1);
-    let nic = TcbArc::new(AqNic::new(board, hw, Some(pdev), irqvecs));
+    let nic = allocate_nic(board, hw, pdev, irqvecs);
 
     aq_pci_probe_finish(nic, board, device.id.vendor, device.id.device)
+}
+
+// Keep the by-value NIC out of the probe frame alongside MSI-X setup.
+#[inline(never)]
+fn allocate_nic(
+    board: &'static AqBoardRevision,
+    hw: AqHw,
+    pdev: AqPciDev,
+    irqvecs: u32,
+) -> TcbArc<AqNic> {
+    TcbArc::new(AqNic::new(board, hw, Some(pdev), irqvecs))
 }
 
 /// Registration half of [`aq_pci_probe`], out of line so its

@@ -1212,6 +1212,9 @@ impl AqNicInner {
 impl AqNic {
     /// A NIC for `board` over `hw` (`aq_pci_probe` after
     /// `aq_pci_probe_get_hw_by_id` and the `aq_hw_s` allocation).
+    // Keep the inner state and netdev temporaries out of the caller's
+    // frame while it allocates the TCB-owned NIC.
+    #[inline(never)]
     pub fn new(
         board: &'static AqBoardRevision,
         hw: AqHw,

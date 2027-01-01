@@ -382,6 +382,15 @@ struct QdiscDev {
     queue: u16,
 }
 
+impl QdiscDev {
+    // Keep the by-value temporary in the lookup path. A sender with
+    // a snapshot needs no such space on its stack during transmission.
+    #[inline(never)]
+    fn lookup(&self) -> Option<Box<crate::iface::NetIfaceSnapshot>> {
+        crate::iface::lookup_in(self.net_ns_id, &self.name).map(Box::new)
+    }
+}
+
 #[derive(Debug, Default)]
 struct QdiscState {
     /// `q->gso_skb`: frames the driver refused, sent first.
@@ -1468,9 +1477,7 @@ impl TxQueue {
                 Some(s)
             }
             _ => {
-                // Boxed: a snapshot by value is KiB of this
-                // frame, on the frame gate's worst path.
-                looked_up = crate::iface::lookup_in(dev.net_ns_id, &dev.name).map(Box::new);
+                looked_up = dev.lookup();
                 looked_up.as_deref()
             }
         };
