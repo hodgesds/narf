@@ -60,6 +60,7 @@ pub mod bcm2835aux;
 pub mod cadence;
 /// SPI devices from firmware and the drivers that bind them.
 pub mod client;
+pub mod exynos_spi;
 pub mod intel_lpss;
 /// Intel PCH SPI *flash* controller — the BIOS-flash hardware
 /// sequencer at `00:1f.5`, distinct from the LPSS SSP masters above.
@@ -433,6 +434,19 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Device, "bcm2835-spi", || {
+        if narf_bus::probe_all_dt() == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
+    });
+    // Exynos SPI (GS201/panther): claim the compatibles at
+    // Subsys; the Device walk binds enabled DT nodes.
+    narf_init::register(Stage::Subsys, "exynos-spi-dt", || {
+        exynos_spi::register_dt_driver();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Device, "exynos-spi", || {
         if narf_bus::probe_all_dt() == 0 {
             InitResult::NotPresent
         } else {
