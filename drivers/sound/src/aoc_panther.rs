@@ -434,6 +434,163 @@ impl Aoc {
     }
 }
 
+/// PCM stream parameters, all caller-supplied: this slice
+/// asserts no panther sample rate, channel map, or format
+/// the DT does not describe. The CS35L41 codec/protection
+/// slice and ASoC machine remain named remainders (#5731).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmParams {
+    /// Sample rate, Hz. Nonzero; value is wiring policy.
+    pub rate_hz: u32,
+    /// Channel count. Nonzero.
+    pub channels: u32,
+    /// Bits per sample: 16, 24, or 32 (container = bits).
+    pub bits: u32,
+    /// Frames per period. Power of two, nonzero.
+    pub period_frames: u32,
+    /// Periods in the ring. At least 2 (double-buffer floor).
+    pub periods: u32,
+}
+
+impl PcmParams {
+    /// Bytes per frame, checked.
+    pub fn frame_bytes(&self) -> Result<u32, AocError> {
+        if self.rate_hz == 0 || self.channels == 0 {
+            return Err(AocError::WrongState);
+        }
+        if !matches!(self.bits, 16 | 24 | 32) {
+            return Err(AocError::WrongState);
+        }
+        self.channels
+            .checked_mul(self.bits / 8)
+            .ok_or(AocError::WrongState)
+    }
+
+    /// Ring size in bytes, checked; period must be a nonzero
+    /// power of two and the ring at least double-buffered.
+    pub fn ring_bytes(&self) -> Result<u64, AocError> {
+        if self.period_frames == 0 || !self.period_frames.is_power_of_two() {
+            return Err(AocError::WrongState);
+        }
+        if self.periods < 2 {
+            return Err(AocError::WrongState);
+        }
+        u64::from(self.frame_bytes()?)
+            .checked_mul(u64::from(self.period_frames))
+            .and_then(|v| v.checked_mul(u64::from(self.periods)))
+            .ok_or(AocError::WrongState)
+    }
+}
+
+/// PCM stream lifecycle over the AoC channel. A stream is
+/// stamped with the AoC generation at open; an AoC reset
+/// invalidates it and every operation then refuses until
+/// the stream is reopened against the new generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmState {
+    /// Opened, not started.
+    Open,
+    /// Running: periods are being consumed/produced.
+    Running,
+    /// Draining: no new periods accepted, finish queued.
+    Draining,
+    /// Stopped (underrun or explicit stop).
+    Stopped,
+}
+
+/// One modelled PCM stream (playback or capture; direction
+/// is wiring's, the accounting is identical).
+#[derive(Debug)]
+pub struct PcmStream {
+    params: PcmParams,
+    generation: u64,
+    state: PcmState,
+    /// Periods completed since start.
+    pub periods_done: u64,
+    /// Underruns observed since start.
+    pub underruns: u64,
+}
+
+impl PcmStream {
+    /// Open a stream against a running AoC. Refused unless
+    /// the AoC is `Running`: no audio path exists around the
+    /// firmware/GSA gates.
+    pub fn open(aoc: &Aoc, params: PcmParams) -> Result<PcmStream, AocError> {
+        if aoc.state() != AocState::Running {
+            return Err(AocError::WrongState);
+        }
+        params.ring_bytes()?;
+        Ok(PcmStream {
+            params,
+            generation: aoc.generation(),
+            state: PcmState::Open,
+            periods_done: 0,
+            underruns: 0,
+        })
+    }
+
+    /// Current state.
+    pub const fn state(&self) -> PcmState {
+        self.state
+    }
+
+    /// Parameters the stream was opened with.
+    pub const fn params(&self) -> PcmParams {
+        self.params
+    }
+
+    fn check_generation(&self, aoc: &Aoc) -> Result<(), AocError> {
+        if aoc.state() != AocState::Running || aoc.generation() != self.generation {
+            return Err(AocError::WrongState);
+        }
+        Ok(())
+    }
+
+    /// Start (or restart after stop) the stream.
+    pub fn start(&mut self, aoc: &Aoc) -> Result<(), AocError> {
+        self.check_generation(aoc)?;
+        if !matches!(self.state, PcmState::Open | PcmState::Stopped) {
+            return Err(AocError::WrongState);
+        }
+        self.state = PcmState::Running;
+        Ok(())
+    }
+
+    /// Record one completed period. Only while running or
+    /// draining; a period completing after stop is a wiring
+    /// bug and refuses rather than being counted.
+    pub fn period_done(&mut self, aoc: &Aoc) -> Result<(), AocError> {
+        self.check_generation(aoc)?;
+        if !matches!(self.state, PcmState::Running | PcmState::Draining) {
+            return Err(AocError::WrongState);
+        }
+        self.periods_done += 1;
+        Ok(())
+    }
+
+    /// Begin draining: queued periods finish, none accepted.
+    pub fn drain(&mut self, aoc: &Aoc) -> Result<(), AocError> {
+        self.check_generation(aoc)?;
+        if self.state != PcmState::Running {
+            return Err(AocError::WrongState);
+        }
+        self.state = PcmState::Draining;
+        Ok(())
+    }
+
+    /// Underrun: count it and stop. Restart is explicit;
+    /// the stream never silently resumes on stale audio.
+    pub fn underrun(&mut self) {
+        self.underruns += 1;
+        self.state = PcmState::Stopped;
+    }
+
+    /// Stop from any state.
+    pub fn stop(&mut self) {
+        self.state = PcmState::Stopped;
+    }
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -609,4 +766,55 @@ mod tests {
         "drivers/sound/aoc_panther",
         smoke_aoc_timeout_reset_recovery
     );
+
+    fn smoke_aoc_pcm_stream() -> TestResult {
+        let mut aoc = match running() {
+            Some(a) => a,
+            None => return TestResult::Fail("running"),
+        };
+        let params = PcmParams {
+            rate_hz: 48_000,
+            channels: 2,
+            bits: 16,
+            period_frames: 256,
+            periods: 4,
+        };
+        if params.ring_bytes() != Ok(256 * 4 * 4) {
+            return TestResult::Fail("ring math");
+        }
+        let bad = PcmParams {
+            period_frames: 250,
+            ..params
+        };
+        if PcmStream::open(&aoc, bad).is_ok() {
+            return TestResult::Fail("non-power-of-two period admitted");
+        }
+        let mut stream = match PcmStream::open(&aoc, params) {
+            Ok(s) => s,
+            Err(_) => return TestResult::Fail("open"),
+        };
+        if stream.params() != params {
+            return TestResult::Fail("params not retained");
+        }
+        if stream.period_done(&aoc).is_ok() {
+            return TestResult::Fail("period before start counted");
+        }
+        if stream.start(&aoc).is_err() || stream.period_done(&aoc).is_err() {
+            return TestResult::Fail("start/period");
+        }
+        if stream.drain(&aoc).is_err() || stream.period_done(&aoc).is_err() {
+            return TestResult::Fail("drain");
+        }
+        stream.underrun();
+        if stream.state() != PcmState::Stopped || stream.underruns != 1 {
+            return TestResult::Fail("underrun");
+        }
+        // AoC reset invalidates the stream generation.
+        aoc.on_watchdog_irq();
+        if aoc.reset().is_err() || stream.start(&aoc).is_ok() {
+            return TestResult::Fail("stale-generation stream restarted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/sound/aoc_panther", smoke_aoc_pcm_stream);
 }
