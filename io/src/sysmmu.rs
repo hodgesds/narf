@@ -136,6 +136,13 @@ pub enum RequesterKey {
     /// Constructing the evidence is the gate; see
     /// [`UfsTranslationEvidence`].
     SecureSideProven,
+    /// DWC3 in host mode, whose translation path has been
+    /// proven with cited evidence. GS201 DT gives DWC3 no
+    /// `iommus` [image], so there is no unit to name today;
+    /// this key exists so a proven path has a domain identity
+    /// that is neither the gadget restricted pool nor identity.
+    /// See [`Dwc3TranslationEvidence`].
+    Dwc3HostProven,
 }
 
 /// The 9 `samsung,sysmmu-group` groups in the panther DT [image].
@@ -397,6 +404,9 @@ pub enum Error {
     BadInterruptCount,
     /// UFS translation evidence absent or uncited.
     UfsPathUnproven,
+    /// DWC3 host translation evidence absent or uncited: host
+    /// DMA stays denied (no pool exception, no identity).
+    Dwc3PathUnproven,
     /// PCIe channel / unit mismatch.
     ChannelMismatch,
 }
@@ -948,6 +958,31 @@ impl UfsTranslationEvidence {
     }
 }
 
+/// Cited evidence that DWC3 host-mode DMA translates for the
+/// AP (a SysMMU unit association proven on silicon, or a
+/// secure-side path with cited vendor source). Without it
+/// DWC3 host DMA is denied outright (#5682 remainder): the
+/// D0/D1 gadget restricted-pool exception never covers host
+/// mode, and identity DMA is not a policy this API produces.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Dwc3TranslationEvidence {
+    citation: &'static str,
+}
+
+impl Dwc3TranslationEvidence {
+    /// `None` for an empty/blank citation: unproven is unproven.
+    pub fn new(citation: &'static str) -> Option<Self> {
+        if citation.trim().is_empty() {
+            return None;
+        }
+        Some(Self { citation })
+    }
+
+    pub const fn citation(&self) -> &'static str {
+        self.citation
+    }
+}
+
 /// DMA consumers the policy table names (#5680 §4).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Consumer {
@@ -964,8 +999,11 @@ pub enum Consumer {
     Simplefb,
     /// DWC3 gadget: restricted-pool exception, D0/D1, gadget only.
     Dwc3Gadget,
-    /// DWC3 host mode: never under the gadget exception.
-    Dwc3Host,
+    /// DWC3 host mode: never under the gadget exception;
+    /// translated only, with cited translation evidence.
+    Dwc3Host {
+        evidence: Option<Dwc3TranslationEvidence>,
+    },
     /// D4 / out-of-programme accelerators (AoC, MFC, G2D, ISP,
     /// TPU/GXP, modem): denied until a per-device lane re-opens
     /// them with translation.
@@ -993,8 +1031,10 @@ pub struct Authorization {
 /// attached GPU-MMU domain (a SysMMU domain does not count);
 /// DECON KMS needs `Translated` + attached DPU group; DWC3 gadget
 /// needs the restricted-pool grant and only at D0/D1; simplefb
-/// needs the pinned carveout and only at D0/D1; DWC3 host and D4
-/// accelerators are denied here outright.
+/// needs the pinned carveout and only at D0/D1; DWC3 host needs
+/// `Translated` + attached proven-host domain + cited evidence
+/// (pool/carveout/identity never authorise it); D4 accelerators
+/// are denied here outright.
 pub fn authorize_consumer(
     consumer: Consumer,
     tier: Tier,
@@ -1073,6 +1113,12 @@ pub fn authorize_consumer(
                 untranslated_bypass_risk: true,
             })
         }
-        Consumer::Dwc3Host | Consumer::Accelerator(_) => Err(Error::PolicyDenied),
+        Consumer::Dwc3Host { evidence } => {
+            if evidence.is_none() {
+                return Err(Error::Dwc3PathUnproven);
+            }
+            translated(RequesterKey::Dwc3HostProven)
+        }
+        Consumer::Accelerator(_) => Err(Error::PolicyDenied),
     }
 }

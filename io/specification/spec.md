@@ -237,7 +237,10 @@ pub mod sysmmu {
     //! register/PTE semantics unestablished, never invented),
     //! fault = blocked, no retry into identity. Consumer lines:
     //! UFS/PCIe-Wi-Fi/DECON/GPU mandatory translation, DWC3 gadget
-    //! restricted pool + simplefb carveout D0/D1 sunsetted only.
+    //! restricted pool + simplefb carveout D0/D1 sunsetted only,
+    //! DWC3 host translated-only with cited
+    //! `Dwc3TranslationEvidence` + attached `Dwc3HostProven`
+    //! domain (pool/identity never authorise host, #5682).
     pub enum DmaPolicy { Deny, Translated,
         RestrictedPool(RestrictedPoolGrant),
         PinnedCarveout { sunset: &'static str } }
