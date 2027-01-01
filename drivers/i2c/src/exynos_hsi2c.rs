@@ -434,7 +434,9 @@ impl<R: Hsi2cRegs> ExynosHsi2c<R> {
     }
 
     fn trans_error(status: u32) -> Option<I2cError> {
-        if status & (TRANS_NO_DEV | TRANS_NO_DEV_ACK) != 0 {
+        if status & TRANS_ERRORS == 0 {
+            None
+        } else if status & (TRANS_NO_DEV | TRANS_NO_DEV_ACK) != 0 {
             Some(I2cError::Nack)
         } else if status & TRANS_ABORT != 0 {
             Some(I2cError::ArbLost)
@@ -623,6 +625,6 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     Ok(())
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(test)]
 #[path = "exynos_hsi2c_tests.rs"]
 mod tests;
