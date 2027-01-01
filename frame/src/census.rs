@@ -820,6 +820,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "hwmon-gs201-thermal",
         "watchdog-bcm2835",
         "watchdog-i6300esb",
+        "watchdog-gs201",
         "rng200-bcm2711",
         "amd-ccp",
         "leds/fw-dt",
@@ -876,7 +877,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 229
+    ], // subsys: 230
     &[
         "modules-sysfs",
         "dynamic-debug-control",
@@ -943,6 +944,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "psmouse-extensions",
         "pstore",
         "brcmstb-pcie",
+        "gs201-pcie",
         "pcieport",
         "pci-probe-all",
         "ipmi-si",
@@ -952,7 +954,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ina226",
         "ina219",
         "sht3x",
-    ], // device: 58
+    ], // device: 59
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",

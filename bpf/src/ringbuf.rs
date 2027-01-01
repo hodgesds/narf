@@ -421,6 +421,13 @@ impl RingBuf {
         2 + (self.data_size / PAGE) as usize
     }
 
+    /// Window addresses for the live-backing test. Access requires the
+    /// storage scope and the original tag on architectures with MTE.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn test_mmap_window(&self) -> (u64, u64) {
+        (self.control_va, self.data_va)
+    }
+
     /// Physical frame addresses backing a userspace `mmap`, in the order
     /// userspace expects: the consumer page, the producer page, then each data
     /// page. One entry per 4 KiB page, exactly [`mmap_page_count`] long.

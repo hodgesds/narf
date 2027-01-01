@@ -49,7 +49,7 @@ impl Daemon {
     }
 
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64, FsError> {
-        wait_sync(self.file.ioctl_user(cmd, arg, &self.memory))
+        wait_sync(self.file.ioctl_user_scoped(cmd, arg, &self.memory))
     }
 
     fn set_up(&self, name: &[u8], ff_effects_max: u32) -> Result<u64, FsError> {
@@ -109,13 +109,14 @@ struct Client {
 
 impl Client {
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64, FsError> {
-        wait_sync(self.file.ioctl_user(cmd, arg, &self.memory))
+        wait_sync(self.file.ioctl_user_scoped(cmd, arg, &self.memory))
     }
 
     /// `EVIOCSFF`, started and not waited for.
     fn upload(&self, effect: &FfEffect) -> FsFuture<'_, u64> {
         self.memory.put(ARG, effect.as_bytes());
-        self.file.ioctl_user(evdev::eviocsff(48), ARG, &self.memory)
+        self.file
+            .ioctl_user_scoped(evdev::eviocsff(48), ARG, &self.memory)
     }
 
     fn uploaded_id(&self) -> i16 {

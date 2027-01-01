@@ -329,8 +329,9 @@ mod tests {
                 unsafe { narf_arch::Domain::exit_domain(saved) };
             }
         }
-        // The same scope with FRAME open, so that the fault can be taken.
-        let scope_pkrs = closed_pkrs & !(KEY_MASK << frame);
+        // Keep FRAME and the TCB trap tables and stacks accessible
+        // for exception delivery. DRIVER_0 stays denied for the probe.
+        let scope_pkrs = pks::pkrs_for_irq(DomainId::DRIVER_1.raw());
         let recovery: u64;
         // SAFETY: LEA of a local label.
         unsafe {

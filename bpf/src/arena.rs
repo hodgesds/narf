@@ -762,6 +762,9 @@ mod smokes {
                 return None;
             }
             let phys = self.file.mmap_fault(page * 4096).ok()?;
+            // The direct map carries the same protection key as the
+            // program's arena window. Enter only for the mapped read.
+            let _scope = crate::storage::enter_storage();
             let p = PhysAddr::new(phys).kernel_ptr::<u8>();
             let mut buf = [0u8; 8];
             // SAFETY: `phys` came from `mmap_fault`, so it is a frame this arena
