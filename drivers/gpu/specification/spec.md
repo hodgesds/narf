@@ -57,7 +57,11 @@ device addresses. The image owner retains both tables and image backing.
 
 The built-in AMDGPU driver's single selected PCI function owns one immutable
 `DmaDevice` configuration. PCI probe enters D0 and attaches that requester
-before granting bus mastering. AMDGPU coherent allocations (firmware, rings,
+before granting bus mastering. Probe serializes selection, enables BAR
+decoding for discovery and leaves bus mastering parked until discovery
+succeeds. A repeat probe must match the selected PCI address and device.
+A production allocation without a configured requester fails.
+AMDGPU coherent allocations (firmware, rings,
 writeback, GART and command staging) use its IOMMU domain and the supported
 GPUs' 44-bit DMA mask (Linux `gmc_v9_0` before GC9.4.2, and
 `gmc_v10_0`/`gmc_v11_0`/`gmc_v12_0`);
@@ -67,6 +71,25 @@ system chunks, pinned user pages and foreign dma-buf pages are mapped into
 that same requester domain; CPU mappings continue to use physical frames.
 Each placement retains its IOVAs through its final address lease and GART
 retirement. Failed invalidation retains the backing pages/pins/exporter lease.
+
+The GART window reserves space for the mapping, future frees and deferred
+backing before writing an entry. A binding becomes live only after its HDP
+flush. A failed write or flush keeps the owner until translation retirement.
+Settlement releases owners in bounded batches outside the window lock.
+VM range removal reserves the full retirement list before the first edit.
+Final handle cleanup rechecks object identity after reserving batch storage.
+
+DRM atomic commits reserve request lists ahead of the card and event locks.
+Each object can add its old and new CRTC to the event set. A single scanout
+pin fits inline. Preparation can return ENOMEM before changing display state.
+AMD scanout resolves distinct framebuffer IDs in first-use order into
+preallocated storage. At commit it rechecks DRM master and walks the same
+owned request against current plane state without allocating. A changed
+target or an ID reused for a different buffer returns EBUSY before the
+commit changes state or publishes events.
+Native AMD ADDFB2 checks the primary and overlay format lists in place.
+CLOSEFB can return ENOMEM before releasing a displayed framebuffer's owner.
+Connector publication rechecks inventory bounds after unlocked allocation.
 
 `GemPlacement::gpu_run(offset)` supplies a device address and a contiguous
 run verified against the retained per-page requester IOVAs. User GEM_VA,
@@ -100,10 +123,18 @@ verified mapping and lifetime protocol before that handoff is supported.
 Native AMD scheduler fences expose cancellable progress notifications for
 DRM timeline waits, KMS input fences and imported or exported sync files.
 A waiting syncobj subscribes to the current payload under its publication
-lock. Replacement wakes its waiters after lock release. Point-indexed eventfd registrations attach to the published fence.
+lock. A missing readiness cell is allocated outside that lock and installed
+with a fresh payload sample. If hint allocation fails, the waiter uses the
+bounded retry. Replacement wakes its waiters after lock release.
+Point-indexed eventfd registrations attach to the published fence.
 Availability signals directly. Completion follows the captured fence across
 reset or replacement. WAIT_ANY arms all pending points. WAIT_ALL can park on
 one missing point at a time. Both retain a bounded retry for foreign fences.
+
+RDNA2 queues its first GFX workload hint on a driver task. Submission
+does not wait for the PMFW reply. The task checks the engine generation
+after acquiring the mailbox, and the SMU drains any outstanding reply
+before issuing another command.
 
 On RDNA2 and Navi31, an active FULLSCREEN_3D workload hint stays in effect
 for at least one second after the most recent GFX submission and while a GFX
@@ -544,7 +575,9 @@ last probed status and EDID. Replacing a card's mode state
   also sends `HOTPLUG=1`.
 - `hotplug_event(N)` and `connector_hotplug_event(N, id)` are
   `drm_sysfs_hotplug_event` and `drm_sysfs_connector_hotplug_event`.
-- amdgpu Navi48 calls `hpd_irq_event` on every publication (`with_card`).
+- The amdgpu Navi22 and Navi48 display drivers call `hpd_irq_event` after
+  each KMS publication. A compositor that starts while a display is
+  disconnected receives the reconnect event even if the EDID is unchanged.
   Intel calls it when HDMI publishes or withdraws a sink
   (`publish_hdmi_for_bar`, `withdraw_hdmi_for_bar`).
 - No other driver publishes a connector that hotplugs:
@@ -554,7 +587,6 @@ last probed status and EDID. Replacing a card's mode state
   - virtio-gpu handles no `VIRTIO_GPU_EVENT_DISPLAY` config event, so its
     one `Virtual` connector is fixed.
   - bochs, simpledrm and Phoenix publish fixed connectors.
-  - Navi22's `with_card` does not call `hpd_irq_event` yet.
 - `/sys/class/drm/version` is `drm 1.1.0 20060810`. On x86_64, a minor
   whose PCI parent holds the boot framebuffer (`sysfb::parent_pci`) has
   `boot_display` (`1`). Without a firmware framebuffer no minor gets it,
@@ -5468,6 +5500,12 @@ GC version rejects its `DEV_INFO`. This identifies the device; acceleration
 continues to report unavailable. Navi 22 firmware, GMC/GFX10 execution and
 DCN3.0 display bring-up are not enabled by this probe path.
 
+`amdgpu::info_snapshot()` keeps discovery available after a boot owner
+claims the hardware. It reserves space for the IP table outside the
+controller spinlock and rechecks the length before copying the table
+and metadata under one lock. A missing controller returns `FsError::NotFound`
+and a failed reservation returns `FsError::OutOfMemory`.
+
 A bound Navi 22's `AMDGPU_INFO` replies come from `amdgpu_info_navi22`
 (`query`, `query_with(snapshot, Submission, query, payload)`), which mirrors
 `amdgpu_kms.c` for this ASIC: DEV_INFO (`chip_rev`/`external_rev = rev + 0x32`,
@@ -8202,7 +8240,13 @@ amdgpu always offers atomic; CURSOR_PLANE_HOTSPOT stays VirtGPU-only.
 Navi22's native card still uses legacy KMS.
 An atomic MODE_ID blob is held to the same gate (`accepts_mode_blob`, at
 check time, so TEST_ONLY probes see it). Cards without native outputs are
-unaffected. A DRM client switching the CRTC off (SETCRTC without a
+unaffected. Native HDMI validation reserves space for the routes of all
+outputs, including unchanged DP connectors, and the format requests outside
+the card spinlock. After hotplug it rechecks capacity against the locked
+card before admission. TEST_ONLY needs no presentation buffers. Committed
+CRTC color blobs stay referenced until their bytes can be copied unlocked.
+
+A DRM client switching the CRTC off (SETCRTC without a
 framebuffer, or an atomic commit changing ACTIVE) records the request with
 `platform::request_display_active`; KMS shows the CRTC disabled with the sink
 still connected. The display monitor converges on its next pass: off
@@ -11599,7 +11643,11 @@ A legacy cursor BO update captures only its own open's handle through
 MOVE-only request inherits the cursor plane's current framebuffer.
 
 Placement admission precedes the inherited-state snapshot, then the KMS
-spinlock is released before any wait or migration. Before migration, the
+spinlock is released before any wait or migration. When an atomic request's
+GEM targets are all in this card's VRAM under that admission, the real
+commit performs the full check once before event reservation or pinning.
+A failed snapshot or a target requiring migration takes the ordinary path
+and resolves the targets again after validation. Before migration, the
 owned request passes the commit's ordinary checks: atomic/property requests
 use a TEST_ONLY view, SETCRTC/PAGE_FLIP/SETPLANE stop at their existing pin
 boundary, and cursor requests validate own-open source/shape and native
@@ -12142,6 +12190,15 @@ Legacy PAGE_FLIP with DRM_MODE_PAGE_FLIP_ASYNC: EINVAL without async flips
 (before the CRTC lookup) or with a TARGET flag (amdgpu_dm's CRTC has
 `page_flip` only); a framebuffer of another format (as before) or modifier
 is EINVAL.
+
+`check_async_properties` and OBJ_GETPROPERTIES read the same committed
+IDs and values into one stack snapshot under the card lock. The largest
+supported layout fits 12 core plane properties, one Intel extension and
+eight AMD extensions. The bound applies to the object's properties, never
+to the number of writes in the request. Changes allowed on a non-cursor
+plane stay legal across repeated writes. For every other property the
+first change fails, so every accepted write still equals the committed
+value. Neither the snapshot nor the comparison needs a heap vector.
 
 An accepted async commit's hardware flips are amdgpu_dm_commit_planes'
 flip_immediate: `drm_ioctl_bridge::present_native_planes_as` /
@@ -13158,8 +13215,13 @@ HPD/DMUB-outbox and SMU11 thermal/CTF/MP1 ids.
 SDMA engines, the sources Linux's fence driver arms with `amdgpu_irq_get` (the
 KIQ stays polled). `Stage::FenceInterrupts`, the final ColdBoot stage, runs it
 with the queue routes subscribed before unmasking. One task handles `GFX_EOP`,
-`SDMA0_TRAP` through `SDMA3_TRAP`, and the three CP faults. Its sources share
-a mailbox waiter and polling fallback timer. Each retains its own bounded FIFO.
+`SDMA0_TRAP` through `SDMA3_TRAP`, and the three CP faults. With MSI or MSI-X
+the fence task takes over the boot drain and consumes its mailboxes in the
+same poll after releasing the IH engine and mailbox locks. The handoff samples
+the ring once. Other subscribers still receive their own wakes. Replacing the
+drain on resume preserves the fence subscription and its wake path.
+Polled delivery uses a shared mailbox waiter and fallback timer.
+Each source retains its own bounded FIFO.
 The task visits ready sources round-robin and calls
 `amdgpu_fence_navi22::notify` for the decoded engine (`notify_all` on a
 terminal IH error). VCN/JPEG traps use a separate task with the same mailbox
@@ -13851,10 +13913,13 @@ decode IBs (at most
 (8-byte alignment, 4 dwords, header and create buffers inside the mapping,
 buffer indices inside the claimed length; `NeedsVcn0` when VCN0 is
 harvested and the codec is not H.264/HEVC/VP9), on every instance; decode
-sessions follow `amdgpu_uvd_cs_msg`'s handle rules per client (create: free
-handle or EINVAL/ENOSPC, `MAX_SESSIONS` 40; decode/destroy: own handle or
-EINVAL/ENOENT), all or nothing per job and rolled back when the job never
-reaches the ring, and forgotten when the client's `VmState` drops; JPEG IBs
+sessions follow the per-client handle rules of `amdgpu_uvd_cs_msg` with
+up to 40 sessions. Create requires a free handle. Decode and destroy reject
+another client's handle. The media owner publishes a staged batch only on
+successful ring submission. Closing a VM removes its sessions from both
+views. Withdrawal discards pending edits. A missed fence IRQ triggers a
+writeback recheck within the one-millisecond polling budget, subject to the
+existing throttle deadline. JPEG IBs
 pass `amdgpu_jpeg_dec_parse_cs` on the kernel copy and, stricter than Linux,
 name none but the decoder's registers (`check_jpeg_ib` refuses GPCOM, the
 address configuration, the encoder, JRBC ring and IB, VMIDs, LMI addresses,
@@ -14258,6 +14323,9 @@ first pass reports its streams again. It is a no-op before the first
 modeset. `Pipeline::disable` and `Group::disable` run it
 (`modeset::zero_streams`) after a completed teardown, once every OTG is off;
 a refusal is logged and the teardown stands, as DC only logs DAL failures.
+A timed-out zero-stream notification leaves the clock floors intact. The
+next DAL transaction must drain the late reply before writing the mailbox.
+Clock programming failures remain terminal.
 Before this, PMFW still counted the stopped stream while the display was
 dark. DCN30's bounding box uses DCFCLK as its fabric clock; separate
 SOC/FCLK floors and the unused DF C-state message are not sent. Refused display-count/deep-sleep notifications are logged
@@ -14950,14 +15018,14 @@ console's publication on the owned front is withdrawn; lastclose
 (`amdgpu_native_kms::restore_displays` →
 `amdgpu_navi22_platform::release_client_scanout_async`) flips back to the
 owned front (`ColdBoot::return_display_to_owned`), releases the pin and
-republishes the console. Every presenter flip is armed under the owner and
-its latch awaited without it, as amdgpu_dm's commit worker waits for
-flip_done holding no display lock: `ColdBoot::arm_display_flip(kind,
-external)` → `Scanout::arm(ArmedKind::{Back, External}, ..) -> Armed`
-programs the surface, then `ColdBoot::poll_display_flip(&armed)` →
-`Scanout::poll_armed` (one non-blocking pflip/VUPDATE acknowledge and
-pending check, retaking the owner every `POLL_US`) completes it. Each
-`Scanout` has an epoch: a relight, recovery, stop or withdraw while armed
+republishes the console. The presenter arms the flip and calls
+`Scanout::poll_armed` immediately with the owner held. If the hardware
+latch is pending, it releases the owner while waiting for a flip interrupt
+or a timer. The fallback interval is 50 µs for an immediate flip and
+100 µs for a synchronized flip. On wake it reacquires the owner and checks
+the epoch and hardware state before retiring any pin. The render wait
+reuses the WRITE fence set until the reservation generation changes.
+Each `Scanout` has an epoch: a relight, recovery, stop or withdraw while armed
 makes `poll_armed` refuse (`Busy`) and the frame is dropped with its event
 completed; timeout and device loss fail the present. A pinned GEM frame that
 cannot be scanned out in place has its SRC rectangle copied by the GPU, not
@@ -15458,6 +15526,11 @@ paths; only the tables differ.
   only once no job that could walk it is left; the TLB sequence advances
   before. There is no limit on their number: like a GTT buffer's pages, tables
   count against half of RAM (`amdgpu_gem::charge_table`), and are ENOMEM beyond.
+  The VM keeps child indices and detached table owners in the shared arena
+  (`TcbMap` and `TcbChunks`). A page walk can create several directory levels
+  under one lock. The indices, retirement list and queued edits grow in
+  bounded blocks without drawing on the calling driver's atomic slab reserve.
+  Each parent retains the child before publishing its device address.
 - GEM_VA:
   `DRM_IOCTL_AMDGPU_GEM_VA` accepts both the legacy 40-byte and modern 64-byte
   (DRM >= 3.64) layouts, waiting on `input_fence_syncobj_handles` and signaling
@@ -15639,7 +15712,10 @@ retired; what waits for it goes (`Submitter::gone`) once no job before it on
 its ring is left, since an address space keeps only the last ticket of each
 context.
 A wrapped ticket allocator returns `Busy` on a still-tracked handle.
-On RDNA2, ring-space and VMID waits recheck writeback on a 1 ms timer
+On RDNA2, publication reuses the IRQ observations and checks deferred holds.
+The full writeback sample expires after 1 ms even under continuous interrupts.
+Device-wide queries also refresh it on a change. Ring-space waits sample only
+the throttled ring. Ring-space and VMID waits recheck writeback on a 1 ms timer
 fallback while keeping their overall deadlines. GFX11 uses its own poll
 interval. The per-entity software queues grow independently of hardware queue depth. Each
 backend enforces its engine's ring capacity and in-flight resource limits.

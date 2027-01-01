@@ -719,7 +719,7 @@ fn vcn_navi22_cs_suspend_keeps_the_session_table() -> TestResult {
     if MEDIA.lock().is_some() {
         return TestResult::Skip("a card registered its media rings");
     }
-    let before = *SESSIONS.lock();
+    let before = SESSIONS.lock().active;
     let mut table = Sessions::new();
     let create = Message {
         kind: MSG_CREATE,
@@ -728,12 +728,12 @@ fn vcn_navi22_cs_suspend_keeps_the_session_table() -> TestResult {
     if table.apply(create, 1).is_err() {
         return TestResult::Fail("session create");
     }
-    *SESSIONS.lock() = table;
+    SESSIONS.lock().active = table;
     suspend();
-    let kept = *SESSIONS.lock() == table && rings() == 0;
+    let kept = SESSIONS.lock().active == table && rings() == 0;
     unregister();
-    let emptied = SESSIONS.lock().count() == 0;
-    *SESSIONS.lock() = before;
+    let emptied = SESSIONS.lock().active.count() == 0;
+    SESSIONS.lock().active = before;
     if !kept {
         return TestResult::Fail("suspend dropped the sessions or kept the rings");
     }

@@ -206,6 +206,44 @@ struct ReservationEntry {
     fence: DmaResvFence,
     usage: DmaResvUsage,
 }
+impl ReservationEntry {
+    fn replaced_by(&self, fence: &DmaResvFence, usage: DmaResvUsage) -> bool {
+        self.fence.same_context(fence) && self.usage >= usage && fence.seqno >= self.fence.seqno
+    }
+}
+
+// Extends NARF's two-phase reservation snapshots (https://github.com/hodgesds/narf,
+// filesystem/src/dma_buf.rs at 3b27c6607e, based on Linux dma-resv.c).
+// A submission commonly replaces the sole writer on each buffer. Keep its
+// reference inline in both the observation and the deferred drop. Only the
+// shared reservation itself needs the full context and sequence metadata.
+enum FenceBatch<T> {
+    One(T),
+    Many(Vec<T>),
+}
+impl<T> FenceBatch<T> {
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::One(entry) => core::slice::from_ref(entry),
+            Self::Many(entries) => entries,
+        }
+    }
+}
+
+struct Observation {
+    fence: TcbArc<dyn DrmFence>,
+    usage: DmaResvUsage,
+    done: bool,
+}
+impl Observation {
+    fn capture(entry: &ReservationEntry) -> Self {
+        Self {
+            fence: entry.fence.fence.clone(),
+            usage: entry.usage,
+            done: false,
+        }
+    }
+}
 
 /// Completed observations and an addition generation from one reservation.
 /// Construct outside all driver admission locks: polling foreign fences may
@@ -213,28 +251,33 @@ struct ReservationEntry {
 pub struct DmaResvSnapshot<'a> {
     owner: &'a DmaResv,
     generation: u64,
-    entries: Vec<(ReservationEntry, bool)>,
+    entries: FenceBatch<Observation>,
 }
 impl core::fmt::Debug for DmaResvSnapshot<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DmaResvSnapshot")
             .field("generation", &self.generation)
-            .field("entries", &self.entries.len())
+            .field("entries", &self.entries.as_slice().len())
             .finish_non_exhaustive()
     }
 }
 impl DmaResvSnapshot<'_> {
     pub fn has_fences(&self, usage: DmaResvUsage) -> bool {
-        self.entries
-            .iter()
-            .any(|(entry, done)| !done && entry.usage <= usage)
+        self.pending(usage).next().is_some()
     }
     /// Pending fences at the requested usage when this snapshot was sampled.
     pub fn pending(&self, usage: DmaResvUsage) -> impl Iterator<Item = &TcbArc<dyn DrmFence>> {
         self.entries
+            .as_slice()
             .iter()
-            .filter(move |(entry, done)| !done && entry.usage <= usage)
-            .map(|(entry, _)| &entry.fence.fence)
+            .filter(move |entry| !entry.done && entry.usage <= usage)
+            .map(|entry| &entry.fence)
+    }
+    fn completed(&self, entry: &ReservationEntry) -> bool {
+        self.entries
+            .as_slice()
+            .iter()
+            .any(|old| old.done && TcbArc::ptr_eq(&old.fence, &entry.fence.fence))
     }
     /// Check under the exporter admission lock before CPU access or an
     /// implicit GPU admission. All exporter mutation paths must share it.
@@ -246,11 +289,12 @@ impl DmaResvSnapshot<'_> {
 /// Removed references, retained until after the exporter's admission lock is
 /// dropped. Dropping an arbitrary fence can enter another device's driver.
 #[must_use = "drop retired fences only after releasing driver admission locks"]
-#[derive(Debug)]
-pub struct DmaResvRetired(Vec<ReservationEntry>);
-impl Drop for DmaResvRetired {
-    fn drop(&mut self) {
-        self.0.clear();
+pub struct DmaResvRetired(FenceBatch<TcbArc<dyn DrmFence>>);
+impl core::fmt::Debug for DmaResvRetired {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DmaResvRetired")
+            .field("count", &self.0.as_slice().len())
+            .finish()
     }
 }
 
@@ -321,23 +365,43 @@ impl DmaResv {
         Self::default()
     }
 
+    fn capture(&self) -> (u64, FenceBatch<Observation>) {
+        // Capture the generation in the same critical section as the list.
+        // An addition between unlocking and reading the generation would
+        // otherwise make a stale list pass the admission check.
+        let mut many = Vec::new();
+        loop {
+            let fences = self.fences.lock();
+            let generation = self.generation.load(core::sync::atomic::Ordering::Acquire);
+            if let [entry] = fences.as_slice() {
+                break (generation, FenceBatch::One(Observation::capture(entry)));
+            }
+            let len = fences.len();
+            if len > many.capacity() {
+                drop(fences);
+                many.reserve_exact(len);
+                continue;
+            }
+            many.extend(fences.iter().map(Observation::capture));
+            break (generation, FenceBatch::Many(many));
+        }
+    }
+
     /// Snapshot under the reservation lock, then invoke foreign callbacks
     /// only after releasing it. Identity metadata was captured at insertion.
     pub fn snapshot(&self) -> DmaResvSnapshot<'_> {
-        // Snapshot storage is reserved with the reservation lock
-        // released; the locked section only clones entries.
-        let entries = tcb_vec_snapshot_pre_reserved(&self.fences);
-        let generation = self.generation.load(core::sync::atomic::Ordering::Acquire);
+        let (generation, mut entries) = self.capture();
+        let captured = match &mut entries {
+            FenceBatch::One(entry) => core::slice::from_mut(entry),
+            FenceBatch::Many(entries) => entries.as_mut_slice(),
+        };
+        for entry in captured {
+            entry.done = entry.fence.is_signalled();
+        }
         DmaResvSnapshot {
             owner: self,
             generation,
-            entries: entries
-                .into_iter()
-                .map(|entry| {
-                    let done = entry.fence.fence.is_signalled();
-                    (entry, done)
-                })
-                .collect(),
+            entries,
         }
     }
 
@@ -376,22 +440,33 @@ impl DmaResv {
             core::ptr::eq(self, snapshot.owner),
             "reservation snapshot owner"
         );
+        // A single replacement needs neither a spare arena slot nor a
+        // retirement vector. Recheck the live slot even for a stale snapshot.
+        if let (FenceBatch::One(_), [(fence, usage)]) = (&snapshot.entries, additions) {
+            let mut fences = self.fences.lock();
+            if let [old] = fences.as_mut_slice() {
+                if snapshot.completed(old) || old.replaced_by(fence, *usage) {
+                    let retired = core::mem::replace(&mut old.fence, fence.clone());
+                    old.usage = *usage;
+                    self.note_additions(additions);
+                    return DmaResvRetired(FenceBatch::One(retired.fence));
+                }
+            }
+        }
         // Retired-entry storage and fence-list growth are reserved
         // before the reservation lock is taken, so publishing a
         // batch allocates nothing under it.
         let mut retired = Vec::new();
-        let _ = retired.try_reserve_exact(snapshot.entries.len() + additions.len());
+        let _ = retired.try_reserve_exact(snapshot.entries.as_slice().len() + additions.len());
         tcb_reserve_outside_lock(&self.fences, additions.len());
         let mut fences = self.fences.lock();
         if additions.is_empty() {
-            return DmaResvRetired(retired);
+            return DmaResvRetired(FenceBatch::Many(retired));
         }
         let mut index = 0;
         while index < fences.len() {
-            if snapshot.entries.iter().any(|(old, done)| {
-                *done && TcbArc::ptr_eq(&old.fence.fence, &fences[index].fence.fence)
-            }) {
-                retired.push(fences.remove(index));
+            if snapshot.completed(&fences[index]) {
+                retired.push(fences.remove(index).fence.fence);
             } else {
                 index += 1;
             }
@@ -401,16 +476,18 @@ impl DmaResv {
                 fence: fence.clone(),
                 usage: *usage,
             };
-            if let Some(slot) = fences.iter_mut().find(|old| {
-                old.fence.same_context(fence)
-                    && old.usage >= *usage
-                    && fence.seqno >= old.fence.seqno
-            }) {
-                retired.push(core::mem::replace(slot, entry));
+            if let Some(slot) = fences.iter_mut().find(|old| old.replaced_by(fence, *usage)) {
+                retired.push(core::mem::replace(slot, entry).fence.fence);
             } else {
                 fences.push(entry);
             }
         }
+        self.note_additions(additions);
+        DmaResvRetired(FenceBatch::Many(retired))
+    }
+
+    // Called with the reservation locked, after installing every addition.
+    fn note_additions(&self, additions: &[(DmaResvFence, DmaResvUsage)]) {
         if additions
             .iter()
             .any(|(_, usage)| *usage == DmaResvUsage::Kernel)
@@ -419,7 +496,6 @@ impl DmaResv {
         }
         self.generation
             .fetch_add(additions.len() as u64, core::sync::atomic::Ordering::AcqRel);
-        DmaResvRetired(retired)
     }
 
     /// Linux dma_resv_add_fence: same-context later/stronger replacement and
@@ -442,15 +518,15 @@ impl DmaResv {
     }
     /// Linux dma_resv_get_fences: no foreign callback under the lock.
     pub fn fences(&self, usage: DmaResvUsage) -> Vec<TcbArc<dyn DrmFence>> {
-        let candidates: Vec<_> = tcb_vec_snapshot_pre_reserved(&self.fences)
-            .into_iter()
-            .filter(|entry| entry.usage <= usage)
-            .map(|entry| entry.fence.fence.clone())
-            .collect();
-        candidates
-            .into_iter()
-            .filter(|f| !f.is_signalled())
-            .collect()
+        // A VM looking for kernel work usually finds only a client writer.
+        // Move matching references straight to the result, polling unlocked.
+        let pending = |entry: Observation| {
+            (entry.usage <= usage && !entry.fence.is_signalled()).then_some(entry.fence)
+        };
+        match self.capture().1 {
+            FenceBatch::One(entry) => pending(entry).into_iter().collect(),
+            FenceBatch::Many(entries) => entries.into_iter().filter_map(pending).collect(),
+        }
     }
 }
 

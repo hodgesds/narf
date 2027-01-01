@@ -46,7 +46,7 @@ use crate::amdgpu_dcn401_spl::{Rect, Rotation};
 use crate::amdgpu_navi48_boot::{DrmPlaneState, OverlayPlane, PlaneGeometry, PlaneSetup};
 use crate::drm::atomic::{AtomicState, PlaneState};
 use crate::drm::card::{Card, NativePlane, PlaneProps};
-use crate::drm_ioctl_bridge::refused;
+use crate::drm_ioctl_bridge::{refused, CrtcIds, ObjectProperties};
 use alloc::vec::Vec;
 use narf_filesystem::FsError;
 
@@ -388,6 +388,21 @@ pub fn cursor_of(card: &Card, crtc_id: u32) -> Option<&NativePlane> {
         .find(|p| p.cursor_of == Some(crtc_id))
 }
 
+/// Just the inherited (CRTC_ID, FB_ID) for prepare_fb and the old-CRTC
+/// check. As in plane_state, a native primary follows the CRTC's actual
+/// front, including after a legacy flip. Geometry is irrelevant here.
+pub(crate) fn plane_binding(
+    card: &Card,
+    plane: &NativePlane,
+) -> Option<(Option<u32>, Option<u32>)> {
+    if let Some(id) = plane.primary_of {
+        let fb = card.crtc(id).ok()?.primary_fb;
+        Some((fb.map(|_| id), fb))
+    } else {
+        Some((plane.crtc_id, plane.fb_id))
+    }
+}
+
 /// Plane `id`'s current state as an atomic request starts from it
 /// (drm_atomic_get_plane_state): a primary's CRTC and framebuffer are its
 /// CRTC's, and an unplaced primary shows the framebuffer at the mode.
@@ -402,17 +417,14 @@ pub fn plane_state(card: &Card, id: u32) -> Option<PlaneState> {
             } else {
                 // drm_atomic_helper_set_config: the mode's size, at the
                 // CRTC's framebuffer offset.
-                let f = fb.and_then(|id| card.framebuffer(id).ok());
-                let w = crtc
+                let (w, h) = crtc
                     .mode
-                    .map(|m| m.width)
-                    .or(f.map(|f| f.width))
-                    .unwrap_or(0);
-                let h = crtc
-                    .mode
-                    .map(|m| m.height)
-                    .or(f.map(|f| f.height))
-                    .unwrap_or(0);
+                    .map(|m| (m.width, m.height))
+                    .or_else(|| {
+                        let fb = card.framebuffer(fb?).ok()?;
+                        Some((fb.width, fb.height))
+                    })
+                    .unwrap_or_default();
                 ((crtc.x, crtc.y, w, h), (0, 0, w, h))
             };
             (fb.map(|_| c), fb, src, dst)
@@ -526,63 +538,53 @@ pub fn set_property(
 /// Plane `id`'s properties and values as OBJ_GETPROPERTIES lists them
 /// after the core plane properties.
 pub fn object_properties(card: &Card, id: u32) -> Option<(Vec<u32>, Vec<u64>)> {
-    let p = card.native_plane(id)?;
+    let mut out = ObjectProperties::default();
+    append_object_properties(card, card.native_plane(id)?, &mut out).ok()?;
+    let (ids, values) = out.slices();
+    Some((ids.to_vec(), values.to_vec()))
+}
+
+/// Append at most eight driver properties to the core plane snapshot.
+pub(crate) fn append_object_properties(
+    card: &Card,
+    p: &NativePlane,
+    out: &mut ObjectProperties,
+) -> Result<(), FsError> {
     let props = p.props;
-    let mut ids = Vec::new();
-    let mut values = Vec::new();
     if p.is_cursor() {
-        // amdgpu_dm_plane_init for DRM_PLANE_TYPE_CURSOR: the blend mode and
-        // immutable zpos only (no rotation, no color properties), then
-        // IN_FORMATS (and, as the other planes, IN_FORMATS_ASYNC) of
-        // ARGB8888 with LINEAR.
-        ids.extend([
-            CURSOR_BLEND_PROP_ID,
-            CURSOR_ZPOS_PROP_ID,
-            IN_FORMATS_PROP_ID,
-        ]);
-        values.extend([
-            u64::from(props.blend),
-            u64::from(CURSOR_ZPOS),
-            u64::from(in_formats_blob_id(id)),
-        ]);
-        if card.gfx12_modifiers {
-            ids.push(IN_FORMATS_ASYNC_PROP_ID);
-            values.push(u64::from(in_formats_async_blob_id(id)));
-        }
-        return Some((ids, values));
-    }
-    if p.primary_of.is_none() {
-        ids.push(ALPHA_PROP_ID);
-        values.push(u64::from(props.alpha));
-    }
-    ids.extend([BLEND_PROP_ID]);
-    values.push(u64::from(props.blend));
-    if p.primary_of.is_none() {
-        ids.push(ZPOS_PROP_ID);
-    } else if props.zpos == DCN30_PRIMARY_ZPOS {
-        ids.push(DCN30_PRIMARY_ZPOS_PROP_ID);
+        // amdgpu_dm_plane_init: cursors only have blend, immutable zpos
+        // and the format blobs (ARGB8888 with LINEAR).
+        out.push(CURSOR_BLEND_PROP_ID, u64::from(props.blend))?;
+        out.push(CURSOR_ZPOS_PROP_ID, u64::from(CURSOR_ZPOS))?;
     } else {
-        ids.push(PRIMARY_ZPOS_PROP_ID);
+        if p.primary_of.is_none() {
+            out.push(ALPHA_PROP_ID, u64::from(props.alpha))?;
+        }
+        out.push(BLEND_PROP_ID, u64::from(props.blend))?;
+        let zpos = if p.primary_of.is_none() {
+            ZPOS_PROP_ID
+        } else if props.zpos == DCN30_PRIMARY_ZPOS {
+            DCN30_PRIMARY_ZPOS_PROP_ID
+        } else {
+            PRIMARY_ZPOS_PROP_ID
+        };
+        out.push(zpos, u64::from(props.zpos))?;
+        if has_yuv(card, p.id) {
+            out.push(COLOR_ENCODING_PROP_ID, u64::from(props.color_encoding))?;
+            out.push(COLOR_RANGE_PROP_ID, u64::from(props.color_range))?;
+        }
+        out.push(ROTATION_PROP_ID, u64::from(props.rotation))?;
     }
-    values.push(u64::from(props.zpos));
-    if has_yuv(card, id) {
-        ids.extend([COLOR_ENCODING_PROP_ID, COLOR_RANGE_PROP_ID]);
-        values.extend([
-            u64::from(props.color_encoding),
-            u64::from(props.color_range),
-        ]);
-    }
-    ids.push(ROTATION_PROP_ID);
-    values.push(u64::from(props.rotation));
-    if formats_of(card, id).is_some() {
-        ids.push(IN_FORMATS_PROP_ID);
-        values.push(u64::from(in_formats_blob_id(id)));
+    if formats_of(card, p.id).is_some() {
+        out.push(IN_FORMATS_PROP_ID, u64::from(in_formats_blob_id(p.id)))?;
         if card.gfx12_modifiers {
-            ids.push(IN_FORMATS_ASYNC_PROP_ID);
-            values.push(u64::from(in_formats_async_blob_id(id)));
+            out.push(
+                IN_FORMATS_ASYNC_PROP_ID,
+                u64::from(in_formats_async_blob_id(p.id)),
+            )?;
         }
     }
-    Some((ids, values))
+    Ok(())
 }
 
 /// What a native plane property's GETPROPERTY reports: its name, flags
@@ -798,6 +800,28 @@ pub fn check(
     state: &AtomicState,
     mode_of: impl Fn(u32) -> Option<crate::Mode>,
 ) -> Result<Vec<DisplayPlanes>, FsError> {
+    let mut out = Vec::new();
+    check_into(
+        card,
+        state,
+        mode_of,
+        &mut out,
+        CrtcIds::new(state.crtcs.len() + state.planes.len())?,
+        CrtcIds::new(state.planes.len())?,
+    )?;
+    Ok(out)
+}
+
+/// Atomic commits supply room for one result per CRTC before locking the card.
+pub(crate) fn check_into(
+    card: &Card,
+    state: &AtomicState,
+    mode_of: impl Fn(u32) -> Option<crate::Mode>,
+    out: &mut Vec<DisplayPlanes>,
+    mut crtcs: CrtcIds,
+    mut cursor_crtcs: CrtcIds,
+) -> Result<(), FsError> {
+    out.clear();
     // Cursor planes alone: drm_atomic_plane_check and the cursor checks;
     // the synthesized primaries are checked by the bridge.
     if !card.has_native_kms_planes() {
@@ -805,7 +829,7 @@ pub fn check(
             let Some(native) = card.native_plane(p.id).filter(|n| n.is_cursor()) else {
                 continue;
             };
-            let old = plane_state(card, p.id).and_then(|s| s.crtc_id);
+            let old = plane_binding(card, native).and_then(|(crtc, _)| crtc);
             if old.is_some() && p.crtc_id.is_some() && old != p.crtc_id {
                 return Err(refused(
                     "cursor plane CRTC_ID: moved straight to another CRTC (drm_atomic_plane_check)",
@@ -813,16 +837,18 @@ pub fn check(
             }
             check_cursor_plane(card, native, p)?;
         }
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut crtcs: Vec<u32> = state.crtcs.iter().map(|c| c.id).collect();
-    // The CRTCs only a cursor plane brings in.
-    let mut cursor_crtcs: Vec<u32> = Vec::new();
+    // Direct moves between CRTCs fail below. Each plane can therefore
+    // contribute at most one distinct ID, just like an explicit CRTC.
+    for c in &state.crtcs {
+        crtcs.insert(c.id)?;
+    }
     for p in &state.planes {
         let Some(native) = card.native_plane(p.id) else {
             continue;
         };
-        let old = plane_state(card, p.id).and_then(|s| s.crtc_id);
+        let old = plane_binding(card, native).and_then(|(crtc, _)| crtc);
         // drm_atomic_plane_check: no direct move between CRTCs, and a
         // primary only on its own CRTC.
         if old.is_some() && p.crtc_id.is_some() && old != p.crtc_id {
@@ -837,7 +863,9 @@ pub fn check(
         }
         if native.is_cursor() {
             check_cursor_plane(card, native, p)?;
-            cursor_crtcs.extend(old.into_iter().chain(p.crtc_id));
+            if let Some(id) = old.or(p.crtc_id) {
+                cursor_crtcs.insert(id)?;
+            }
             continue;
         }
         if let Some(fb) = p.fb_id {
@@ -851,14 +879,16 @@ pub fn check(
                 return Err(refused("plane FB_ID: framebuffer format not in the plane's format list (drm_atomic_plane_check)"));
             }
         }
-        crtcs.extend(old.into_iter().chain(p.crtc_id));
+        if let Some(id) = old.or(p.crtc_id) {
+            crtcs.insert(id)?;
+        }
     }
-    crtcs.sort_unstable();
-    crtcs.dedup();
+    crtcs.sort();
+    let crtcs = crtcs.ids();
     // A CRTC a cursor plane brings in gets dm_crtc_helper_atomic_check
     // (its primary whenever it is enabled), and DC no planes: a cursor
     // update is FAST.
-    for crtc_id in cursor_crtcs {
+    for &crtc_id in cursor_crtcs.ids() {
         if crtcs.contains(&crtc_id) {
             continue;
         }
@@ -879,8 +909,7 @@ pub fn check(
             return Err(refused("cursor plane on an enabled CRTC without its primary plane (dm_crtc_helper_atomic_check)"));
         }
     }
-    let mut out = Vec::new();
-    for crtc_id in crtcs {
+    for &crtc_id in crtcs {
         let Ok(crtc) = card.crtc(crtc_id) else {
             continue;
         };
@@ -889,41 +918,61 @@ pub fn check(
             .iter()
             .find(|c| c.id == crtc_id)
             .map_or(crtc.enabled, |c| c.enable);
-        let primary_id = card
-            .native_planes
-            .iter()
-            .find(|p| p.primary_of == Some(crtc_id))
-            .map(|p| p.id);
-        let primary = primary_id.and_then(|id| final_state(card, state, id));
-        let overlays: Vec<PlaneState> = overlay_ids(card)
-            .into_iter()
-            .filter_map(|id| final_state(card, state, id))
-            .filter(|p| p.crtc_id == Some(crtc_id) && p.fb_id.is_some())
-            .collect();
-        let primary = primary.filter(|p| p.fb_id.is_some());
         if !enabled {
-            // amdgpu_dm leaves a disabled CRTC's planes out of DC (it adds
-            // none for a CRTC that is not enabled); nothing to check.
             continue;
         }
-        // dm_crtc_helper_atomic_check: an enabled CRTC needs its primary.
-        let Some(primary) = primary else {
-            return Err(refused("enabled CRTC without a framebuffer on its primary plane (dm_crtc_helper_atomic_check)"));
-        };
-        let mode =
-            mode_of(crtc_id).ok_or_else(|| refused("enabled CRTC has no mode after the commit"))?;
-        for p in core::iter::once(&primary).chain(&overlays) {
-            check_plane(p, (mode.width, mode.height))?;
+        // Atomic commits preallocate every potentially enabled CRTC.
+        // Standalone callers of check() need room only for enabled ones.
+        let display = checked_display(card, state, crtc_id, mode_of(crtc_id))?;
+        if out.len() == out.capacity() {
+            out.try_reserve_exact(1).map_err(|_| FsError::OutOfMemory)?;
         }
-        out.push(display_planes(
-            card,
-            crtc_id,
-            &primary,
-            &overlays,
-            (mode.width, mode.height),
-        )?);
+        out.push(display);
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Check an enabled CRTC, including a connector-only update that needs its
+/// committed planes while the rest of the atomic state is already checked.
+pub(crate) fn checked_display(
+    card: &Card,
+    state: &AtomicState,
+    crtc_id: u32,
+    mode: Option<crate::Mode>,
+) -> Result<DisplayPlanes, FsError> {
+    let primary_id = card
+        .native_planes
+        .iter()
+        .find(|p| p.primary_of == Some(crtc_id))
+        .map(|p| p.id);
+    let primary = primary_id.and_then(|id| final_state(card, state, id));
+    let mut storage: [PlaneState; MAX_OVERLAYS] = core::array::from_fn(|_| PlaneState::default());
+    let mut len = 0;
+    for plane in card
+        .native_planes
+        .iter()
+        .filter(|p| p.is_overlay())
+        .filter_map(|n| final_state(card, state, n.id))
+        .filter(|p| p.crtc_id == Some(crtc_id) && p.fb_id.is_some())
+    {
+        *storage
+            .get_mut(len)
+            .ok_or_else(|| refused("too many overlay planes"))? = plane;
+        len += 1;
+    }
+    let overlays = &storage[..len];
+    let primary = primary.filter(|p| p.fb_id.is_some());
+    // dm_crtc_helper_atomic_check: an enabled CRTC needs its primary.
+    let Some(primary) = primary else {
+        return Err(refused(
+            "enabled CRTC without a framebuffer on its primary plane (dm_crtc_helper_atomic_check)",
+        ));
+    };
+    let mode = mode.ok_or_else(|| refused("enabled CRTC has no mode after the commit"))?;
+    for p in core::iter::once(&primary).chain(overlays) {
+        check_plane(p, (mode.width, mode.height))?;
+    }
+    display_planes(card, crtc_id, &primary, overlays, (mode.width, mode.height))
 }
 
 /// A cursor plane's framebuffer as dm_check_cursor_fb reads it: its size,
@@ -1051,30 +1100,33 @@ pub struct CursorChange {
 /// before `commit`). A cursor neither shown before nor after changes
 /// nothing (handle_cursor_update returns early).
 pub fn cursor_changes(card: &Card, state: &AtomicState) -> Vec<CursorChange> {
-    state
-        .planes
-        .iter()
-        .filter_map(|p| {
-            let native = card.native_plane(p.id).filter(|n| n.is_cursor())?;
-            if p.fb_id.is_none() && native.fb_id.is_none() {
-                return None;
-            }
-            let crtc_id = if p.fb_id.is_some() {
-                p.crtc_id
-            } else {
-                native.crtc_id
-            }?;
-            Some(CursorChange {
-                plane: p.id,
-                crtc_id,
-                fb_id: p.fb_id,
-                position: (p.crtc_x, p.crtc_y),
-                released_fb: native
-                    .fb_id
-                    .filter(|&f| native.internal_fb && p.fb_id != Some(f)),
-            })
+    changed_cursors(card, state).collect()
+}
+
+pub(crate) fn changed_cursors<'a>(
+    card: &'a Card,
+    state: &'a AtomicState,
+) -> impl Iterator<Item = CursorChange> + 'a {
+    state.planes.iter().filter_map(move |p| {
+        let native = card.native_plane(p.id).filter(|n| n.is_cursor())?;
+        if p.fb_id.is_none() && native.fb_id.is_none() {
+            return None;
+        }
+        let crtc_id = if p.fb_id.is_some() {
+            p.crtc_id
+        } else {
+            native.crtc_id
+        }?;
+        Some(CursorChange {
+            plane: p.id,
+            crtc_id,
+            fb_id: p.fb_id,
+            position: (p.crtc_x, p.crtc_y),
+            released_fb: native
+                .fb_id
+                .filter(|&f| native.internal_fb && p.fb_id != Some(f)),
         })
-        .collect()
+    })
 }
 
 /// A cursor framebuffer's premultiplied ARGB8888 pixels, row by row, read
@@ -1106,8 +1158,6 @@ pub fn cursor_content(
     }
     let row = u64::from(w) * 4;
     let end = u64::from(fb.offsets[0]) + u64::from(h - 1) * u64::from(fb.pitch) + row;
-    let mut pixels = Vec::with_capacity((w * h) as usize);
-    let mut line = alloc::vec![0u8; row as usize];
     if fb.bo.is_some() {
         let pin = pin?;
         if end > pin.byte_len() {
@@ -1127,6 +1177,11 @@ pub fn cursor_content(
     if end > backing.byte_len as u64 {
         return None;
     }
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact((w * h) as usize).ok()?;
+    let mut line = Vec::new();
+    line.try_reserve_exact(row as usize).ok()?;
+    line.resize(row as usize, 0u8);
     for y in 0..h {
         let at = backing.phys + u64::from(fb.offsets[0]) + u64::from(y) * u64::from(fb.pitch);
         // SAFETY: the dumb buffer's frames are kernel-owned and mapped; the
@@ -1200,8 +1255,14 @@ fn display_planes(
     };
     let zpos = |p: &PlaneState| p.props.map_or(0, |r| r.zpos);
     // Normalized order: by zpos, then plane id.
-    let mut order: Vec<&PlaneState> = core::iter::once(primary).chain(overlays).collect();
-    order.sort_by_key(|p| (zpos(p), p.id));
+    let mut planes = [primary; MAX_OVERLAYS + 1];
+    let order = planes
+        .get_mut(..=overlays.len())
+        .ok_or_else(|| refused("too many overlay planes"))?;
+    for (dst, plane) in order[1..].iter_mut().zip(overlays) {
+        *dst = plane;
+    }
+    order.sort_unstable_by_key(|p| (zpos(p), p.id));
     let primary_at = order
         .iter()
         .position(|p| p.id == primary.id)
@@ -1299,8 +1360,6 @@ fn display_planes(
 /// framebuffer (an overlay's; a primary's is its CRTC's), rectangles and
 /// properties.
 pub fn commit(card: &mut Card, state: &AtomicState) {
-    // The CRTCs whose primary this commit switches off.
-    let mut off: Vec<u32> = Vec::new();
     for p in &state.planes {
         let Some(native) = card.native_planes.iter_mut().find(|n| n.id == p.id) else {
             continue;
@@ -1326,18 +1385,13 @@ pub fn commit(card: &mut Card, state: &AtomicState) {
                 native.fb_id = None;
                 native.src = (0, 0, 0, 0);
                 native.dst = (0, 0, 0, 0);
-                off.push(crtc);
+                if let Some(c) = card.crtcs.iter_mut().find(|c| c.id == crtc) {
+                    c.primary_fb = None;
+                }
             }
         }
         if let Some(props) = p.props {
             native.props = props;
-        }
-    }
-    // The primary's framebuffer is its CRTC's `primary_fb`
-    // (`plane_state`): a primary switched off shows none.
-    for crtc in off {
-        if let Ok(c) = card.crtc_mut(crtc) {
-            c.primary_fb = None;
         }
     }
 }
@@ -1448,11 +1502,15 @@ pub fn setcrtc_planes(
 /// Each enabled CRTC's planes as the card now holds them (after a commit,
 /// a framebuffer removal or a SETCRTC), for the displays to light with.
 pub fn displays(card: &Card) -> Vec<DisplayPlanes> {
+    committed_displays(card).collect()
+}
+
+pub(crate) fn committed_displays(card: &Card) -> impl Iterator<Item = DisplayPlanes> + '_ {
     let empty = AtomicState::default();
     card.crtcs
         .iter()
         .filter(|c| c.enabled)
-        .filter_map(|c| {
+        .filter_map(move |c| {
             let mode = c.mode?;
             let primary_id = card
                 .native_planes
@@ -1467,7 +1525,6 @@ pub fn displays(card: &Card) -> Vec<DisplayPlanes> {
                 .collect();
             display_planes(card, c.id, &primary, &overlays, (mode.width, mode.height)).ok()
         })
-        .collect()
 }
 
 #[cfg(feature = "kernel-test")]

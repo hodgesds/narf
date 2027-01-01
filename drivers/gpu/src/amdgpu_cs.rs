@@ -170,6 +170,54 @@ pub struct Submission {
     pub fence_buffer: Option<Arc<crate::amdgpu_gart::FenceBuffer>>,
 }
 
+// NARF (https://github.com/hodgesds/narf), drivers/gpu/src/amdgpu_navi22_cs.rs
+// at 948971b0ae. Share the RDNA2 queue payload and short IB conversion.
+impl Submission {
+    /// The ioctl has resolved handles, syncobjs and legacy waits. The job
+    /// owns its dependency fences separately. Copy only what the ring needs,
+    /// before reserving a ticket so allocation failure leaves no hole.
+    pub(crate) fn for_queue(&self) -> Result<Self, FsError> {
+        let mut ibs = Vec::new();
+        ibs.try_reserve_exact(self.ibs.len())
+            .map_err(|_| FsError::OutOfMemory)?;
+        ibs.extend_from_slice(&self.ibs);
+        Ok(Self {
+            ctx_id: self.ctx_id,
+            ibs,
+            user_fence: self.user_fence,
+            fence_buffer: self.fence_buffer.clone(),
+            in_syncobjs: Vec::new(),
+            out_syncobjs: Vec::new(),
+            bo_handles: None,
+            dependencies: Vec::new(),
+        })
+    }
+
+    /// Keep a preamble and a few command buffers inline. Larger requests
+    /// use the same native conversion and retain their original ring limits.
+    pub(crate) fn native_ibs<'a, T>(
+        &self,
+        inline: &'a mut [T],
+    ) -> Result<alloc::borrow::Cow<'a, [T]>, FsError>
+    where
+        T: Copy + for<'ib> From<&'ib Ib>,
+    {
+        use alloc::borrow::Cow;
+        let converted = self.ibs.iter().map(T::from);
+        if let Some(slots) = inline.get_mut(..self.ibs.len()) {
+            for (slot, ib) in slots.iter_mut().zip(converted) {
+                *slot = ib;
+            }
+            return Ok(Cow::Borrowed(slots));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.ibs.len())
+            .map_err(|_| FsError::OutOfMemory)?;
+        out.extend(converted);
+        Ok(Cow::Owned(out))
+    }
+}
+
 /// One `drm_amdgpu_cs_chunk_syncobj { handle, flags, point }` (a binary
 /// `drm_amdgpu_cs_chunk_sem` is point 0, flags 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -930,6 +978,7 @@ fn resolve_job(
 pub struct JobFence {
     engine: Arc<dyn Submitter>,
     card: u32,
+    signalled: core::sync::atomic::AtomicBool,
     seq: u64,
     /// The submitting address space (`VmState::owner`), Linux's scheduler
     /// fence owner (`amdgpu_sync_get_owner`).
@@ -957,10 +1006,10 @@ impl crate::drm::syncobj::DmaFence for JobFence {
     }
 
     fn is_signalled(&self) -> bool {
-        self.engine.signalled(self.seq)
+        self.poll_signalled()
     }
     fn wait(&self, timeout_ns: u64) -> bool {
-        if self.engine.signalled(self.seq) {
+        if self.poll_signalled() {
             return true;
         }
         let deadline = narf_time::monotonic_ns().saturating_add(timeout_ns);
@@ -996,6 +1045,24 @@ impl crate::drm::syncobj::DmaFence for JobFence {
     }
 }
 impl JobFence {
+    // Based on NARF's shared JobFence (https://github.com/hodgesds/narf,
+    // drivers/gpu/src/amdgpu_cs.rs at 3b27c6607e).
+    // One job fence is shared by every BO on its list. Once the engine
+    // reports a terminal result, later observations need no ledger lock.
+    // This is the dma-fence signal only. Retirement and the error code
+    // still come from the engine, including across recovery.
+    fn poll_signalled(&self) -> bool {
+        use core::sync::atomic::Ordering;
+        if self.signalled.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.engine.signalled(self.seq) {
+            return false;
+        }
+        self.signalled.store(true, Ordering::Release);
+        true
+    }
+
     fn new(engine: &Arc<dyn Submitter>, card: u32, seq: u64, owner: u64) -> TcbArc<Self> {
         Self::on_timeline(engine, card, seq, owner, None)
     }
@@ -1010,6 +1077,7 @@ impl JobFence {
             timeline,
             engine: engine.clone(),
             card,
+            signalled: core::sync::atomic::AtomicBool::new(false),
             seq,
             owner,
             self_weak: self_weak.clone(),
@@ -1035,7 +1103,7 @@ impl narf_filesystem::DrmFence for JobFence {
     fn is_signalled(&self) -> bool {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        self.engine.signalled(self.seq)
+        self.poll_signalled()
     }
     fn is_submit_ready(&self) -> bool {
         let _instance_scope =
@@ -1404,7 +1472,7 @@ fn syncs_to(owner: Option<u64>, own: u64, explicit: bool) -> bool {
 async fn admit_submission<'a>(
     card: u32,
     vm: &VmState,
-    objects: &[&'a narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>],
+    objects: impl Iterator<Item = &'a TcbArc<crate::amdgpu_gem::GemObject>> + Clone,
     started: u64,
 ) -> Result<SubmissionAdmission<'a>, FsError> {
     let mut poll_cap = crate::fixture_poll_budget::FixturePollCap::for_deadline_ms(5000);
@@ -1414,9 +1482,12 @@ async fn admit_submission<'a>(
         if vm.clear_abandoned() {
             return Err(FsError::NoDevice);
         }
-        let mut snapshots = Vec::with_capacity(objects.len());
+        let mut snapshots = Vec::new();
+        snapshots
+            .try_reserve_exact(objects.size_hint().0)
+            .map_err(|_| FsError::OutOfMemory)?;
         let mut implicit = Vec::new();
-        for &object in objects {
+        for object in objects.clone() {
             let snapshot = object.dma_buf().resv.snapshot();
             pending.extend(snapshot.pending(DmaResvUsage::Kernel).cloned());
             let explicit = object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC) != 0;
@@ -1567,15 +1638,27 @@ async fn dispatch_on(
     // amdgpu_cs_parser_bos: a BO list handle, or the BO_HANDLES chunk, not
     // both (EINVAL); an unknown list is ENOENT. Every listed BO is one this
     // open holds (ENOENT). LINUX-GAP: the list sets no residency.
-    let listed: Vec<narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>> =
+    // A named list is immutable. Holding its Arc pins the exact version
+    // looked up here, including across concurrent replacement or deletion.
+    let named;
+    let mut resolved = Vec::new();
+    let listed: &[TcbArc<crate::amdgpu_gem::GemObject>] =
         match (&submission.bo_handles, bo_list_handle) {
             (Some(_), h) if h != 0 => return Err(FsError::InvalidData),
-            (Some(handles), _) => handles
-                .iter()
-                .map(|&h| gem.lookup(h).ok_or(FsError::NotFound))
-                .collect::<Result<_, _>>()?,
-            (None, 0) => Vec::new(),
-            (None, h) => open.bo_lists.get(h)?.as_ref().clone(),
+            (Some(handles), _) => {
+                resolved
+                    .try_reserve_exact(handles.len())
+                    .map_err(|_| FsError::OutOfMemory)?;
+                for &handle in handles {
+                    resolved.push(gem.lookup(handle).ok_or(FsError::NotFound)?);
+                }
+                &resolved
+            }
+            (None, 0) => &[],
+            (None, h) => {
+                named = open.bo_lists.get(h)?;
+                &named
+            }
         };
     // amdgpu_cs_p2_syncobj_out / _timeline_signal: unknown handles EINVAL.
     let out: Vec<(
@@ -1681,17 +1764,18 @@ async fn dispatch_on(
     // reservation. The listed BOs and the user fence BO receive the job's
     // write fence. AMDGPU_SYNC_NE_OWNER skips this VM's own job fences.
     let own = vm.owner();
-    let locked: Vec<&narf_lib::tcb_arena::TcbArc<crate::amdgpu_gem::GemObject>> =
-        listed.iter().chain(user_fence.as_ref()).collect();
+    // Slice and Option iterators have exact bounds. Reuse the same order
+    // for every admission attempt and for publishing the new writer.
+    let locked = listed.iter().chain(user_fence.as_ref());
     // Hold admission from the final fence check through queue publication,
     // note_job and reservation-fence attachment so a relocator sees the job.
     // Retired foreign references may enter their driver on drop. Declare
     // them before admission so every exit releases the card gate first.
     let mut retired = Vec::new();
     retired
-        .try_reserve_exact(locked.len())
+        .try_reserve_exact(locked.size_hint().0)
         .map_err(|_| FsError::OutOfMemory)?;
-    let mut admission = admit_submission(card, vm, &locked, started).await?;
+    let mut admission = admit_submission(card, vm, locked.clone(), started).await?;
     // An edit of this address space that is still queued then goes before the
     // job, which waits for it in its ring's queue.
     vm.make_edits();
@@ -1699,7 +1783,7 @@ async fn dispatch_on(
     deps.append(&mut admission.implicit);
     // One time for all buffers: the card's other clients wait for this gate.
     let moves_until = narf_time::monotonic_ns().saturating_add(crate::amdgpu_vm::RELOCATE_WAIT_NS);
-    for object in &listed {
+    for object in listed {
         if engine.resetting() {
             // The reset needs the gate held here.
             return Err(FsError::Canceled);
@@ -1760,7 +1844,7 @@ async fn dispatch_on(
     );
     // amdgpu_cs_submit: the job is each locked buffer's writer.
     let addition = [(DmaResvFence::new(job.clone()), DmaResvUsage::Write)];
-    for (object, snapshot) in locked.iter().zip(&admission.snapshots) {
+    for (object, snapshot) in locked.zip(&admission.snapshots) {
         retired.push(object.dma_buf().resv.add_prepared(snapshot, &addition));
     }
     // The job's fence in its reservation is what holds Linux's uf_bo in place.

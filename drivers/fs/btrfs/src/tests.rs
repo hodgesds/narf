@@ -13415,6 +13415,8 @@ struct RecordingDevice {
     inner: TcbArc<WritableSparseDevice>,
     log: narf_lib::sync::IrqSafeSpinLock<Vec<DevOp>>,
     fail_flush: core::sync::atomic::AtomicBool,
+    /// Fail just the next primary FUA after writing its first sector.
+    tear_primary: core::sync::atomic::AtomicBool,
     /// A copy of the image at each primary-superblock FUA write: the state
     /// a power cut just after that write would leave behind.
     super_snapshots: narf_lib::sync::IrqSafeSpinLock<Vec<TcbArc<WritableSparseDevice>>>,
@@ -13436,6 +13438,15 @@ impl narf_block::BlockDeviceSync for RecordingDevice {
     }
     fn write_fua(&self, lba: u64, n: u16, data: &[u8]) -> Result<(), narf_block::BlockIoError> {
         self.log.lock().push(DevOp::WriteFua { lba, n });
+        if lba * 512 == format::SUPERBLOCK_OFFSET
+            && n == 8
+            && self
+                .tear_primary
+                .swap(false, core::sync::atomic::Ordering::AcqRel)
+        {
+            self.inner.write(lba, 1, &data[..512])?;
+            return Err(narf_block::BlockIoError::DriverError);
+        }
         self.inner.write(lba, n, data)?;
         if lba * 512 == format::SUPERBLOCK_OFFSET {
             self.super_snapshots
@@ -13475,6 +13486,7 @@ fn recording(sparse: &[u8]) -> TcbArc<RecordingDevice> {
         inner: writable_sparse(sparse),
         log: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
         fail_flush: core::sync::atomic::AtomicBool::new(false),
+        tear_primary: core::sync::atomic::AtomicBool::new(false),
         super_snapshots: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
     })
 }

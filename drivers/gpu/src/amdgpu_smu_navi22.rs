@@ -1236,7 +1236,12 @@ impl<I: Io> Engine<I> {
                 .access(|io| io.read(RESPONSE))
                 .and_then(mailbox_complete)
             {
-                Ok(true) | Err(Error::Rejected(_)) => {
+                reply @ (Ok(true) | Err(Error::Rejected(_))) => {
+                    use core::fmt::Write;
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: SMU11 late runtime reply {reply:?}, mailbox available"
+                    );
                     self.state = if display_power_ready {
                         State::DisplayPowerReady
                     } else {
@@ -1999,7 +2004,12 @@ impl<I: Io> Engine<I> {
             self.profiles.put(profile);
         }
         let result = self.bump_profiles(None).await;
-        if result.is_err() {
+        if let Err(error) = result {
+            use core::fmt::Write;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: SMU11 workload {profile:?} enable={enable} rollback {error:?}"
+            );
             if enable {
                 self.profiles.put(profile);
             } else {

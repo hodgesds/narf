@@ -970,6 +970,16 @@ impl DrmEventQueue {
         (0, false)
     }
 
+    /// Ensure an accepted commit cannot fail growing the completion
+    /// queue. Include reservations still owned by async display workers.
+    pub(crate) fn prepare_flip_events(&mut self, count: usize) -> Result<(), DrmEventQueueFull> {
+        self.ensure_flip_event_space(count)?;
+        let charged = (Self::EVENT_SPACE_BYTES - self.event_space) / Self::FLIP_EVENT_BYTES;
+        self.events
+            .try_reserve(charged.saturating_sub(self.events.len()) + count)
+            .map_err(|_| DrmEventQueueFull)
+    }
+
     pub(crate) fn ensure_flip_event_space(
         &self,
         event_count: usize,
@@ -1067,16 +1077,7 @@ impl FlipEventReservation {
             if events.closed {
                 return Err(DrmEventQueueFull);
             }
-            events.ensure_flip_event_space(1)?;
-            // Reserve storage for every charged event, including reservations
-            // not yet published by the asynchronous display worker.
-            let charged = (DrmEventQueue::EVENT_SPACE_BYTES - events.event_space)
-                / DrmEventQueue::FLIP_EVENT_BYTES
-                + 1;
-            events
-                .events
-                .try_reserve(charged)
-                .map_err(|_| DrmEventQueueFull)?;
+            events.prepare_flip_events(1)?;
             events.event_space -= DrmEventQueue::FLIP_EVENT_BYTES;
         }
         Ok(Self {
@@ -2468,6 +2469,10 @@ impl Card {
     /// Register a small KMS property blob of the kernel's own and return its
     /// object id.
     pub(crate) fn create_property_blob(&mut self, data: Vec<u8>) -> Result<u32, CardError> {
+        self.create_kernel_blob(data)
+    }
+
+    fn create_kernel_blob(&mut self, data: impl IntoIterator<Item = u8>) -> Result<u32, CardError> {
         self.add_property_blob(
             narf_lib::tcb_arena::TcbArc::new(data.into_iter().collect()),
             narf_memory::KernelCharge::default(),
@@ -2610,9 +2615,9 @@ impl Card {
         {
             return blob;
         }
-        let Ok(blob) =
-            self.create_property_blob(crate::drm::ioctl::mode_info_bytes(&timing).to_vec())
-        else {
+        // Copy the legacy timing straight into shared blob storage. A
+        // temporary Vec here would draw on the atomic heap under the lock.
+        let Ok(blob) = self.create_kernel_blob(crate::drm::ioctl::mode_info_bytes(&timing)) else {
             return 0;
         };
         // A kernel blob: no file owns or can destroy it; the committed mode
@@ -3043,20 +3048,6 @@ impl Card {
             && matches!(format, 0x3432_5258 | 0x3432_5241 | 0x3631_4752)
     }
 
-    /// Every format any plane takes, primaries then overlays not already
-    /// listed (drm_any_plane_has_format, for the amdgpu framebuffer
-    /// checks).
-    #[cfg(feature = "amdgpu")]
-    fn all_plane_formats(&self) -> Vec<u32> {
-        let mut out: Vec<u32> = self.plane_formats.unwrap_or(&[]).to_vec();
-        for &format in self.overlay_formats.unwrap_or(&[]) {
-            if !out.contains(&format) {
-                out.push(format);
-            }
-        }
-        out
-    }
-
     /// ADDFB2 with the whole `drm_mode_fb_cmd2`: handles, pitches, offsets
     /// and modifiers. The native amdgpu card (`gfx12_modifiers`) runs
     /// drm_internal_framebuffer_create's and amdgpu's checks
@@ -3229,7 +3220,14 @@ impl Card {
         // Phoenix's inherited pitch/extent are checked at plane admission,
         // before any scanout pin or hardware write, not at ADDFB2.
         let dcc = object.flags & u64::from(crate::amdgpu_uapi::AMDGPU_GEM_CREATE_GFX12_DCC) != 0;
-        let formats = self.all_plane_formats();
+        // check_amdgpu_fb only asks whether the requested fourcc is
+        // advertised. Borrow a matching primary list or let it check the
+        // overlays. Building the union here can grow a Vec under mode.lock().
+        let formats = self
+            .plane_formats
+            .filter(|primary| primary.contains(&cmd.pixel_format))
+            .or(self.overlay_formats)
+            .unwrap_or(&[]);
         // The linear-primary card is GFX10.3 (Navi22): its BOs carry the
         // GFX9+ tiling-flag layout, not GFX12's.
         let layout = if linear {
@@ -3244,7 +3242,7 @@ impl Card {
         let modifier = m::check_amdgpu_fb(
             cmd,
             &info,
-            &formats,
+            formats,
             object.tiling_flags(),
             dcc,
             object.byte_len,
@@ -3254,7 +3252,7 @@ impl Card {
         // The linear-primary card is GFX10.3 (Navi22): only LINEAR without
         // DCC reaches it — its primary takes 8888, its overlays the wider
         // list (already enforced by `check_amdgpu_fb` above).
-        if linear && (modifier != 0 || dcc || !self.takes_format(cmd.pixel_format)) {
+        if linear && (modifier != 0 || dcc) {
             return Err(CardError::UnknownFormat);
         }
         let format = PixelFormat::from_fourcc(cmd.pixel_format).ok_or(CardError::UnknownFormat)?;
@@ -3532,15 +3530,19 @@ impl Card {
 
     /// CRTCs whose primary is a framebuffer open `owner` made.
     pub fn crtcs_showing_owner(&self, owner: u64) -> Vec<u32> {
+        self.showing_owner(owner).collect()
+    }
+
+    /// File teardown snapshots native displays without allocating under the card lock.
+    pub(crate) fn showing_owner(&self, owner: u64) -> impl Iterator<Item = u32> + '_ {
         self.crtcs
             .iter()
-            .filter(|c| {
+            .filter(move |c| {
                 c.primary_fb
                     .and_then(|id| self.framebuffer(id).ok())
                     .is_some_and(|fb| fb.owner() == Some(owner))
             })
             .map(|c| c.id)
-            .collect()
     }
     /// drm_fb_release for open `owner`: remove every framebuffer on its fb
     /// list, made from one of its GEM handles or through the generic ADDFB
@@ -3657,6 +3659,13 @@ impl Card {
         if !self.fb_shown(fb_id) {
             return self.rmfb(fb_id);
         }
+        if fb.bo.is_none() && fb.creator.is_none() {
+            return Ok(None);
+        }
+        // A failed CLOSEFB must leave ownership intact so the fd can retry.
+        self.closed_fbs
+            .try_reserve(1)
+            .map_err(|_| CardError::OutOfMemory)?;
         if let Some(fb) = self.framebuffers.get_mut(fb_id) {
             match fb.bo.as_mut() {
                 Some(bo) => bo.owner = CLOSED_FB_OWNER,
@@ -3688,15 +3697,25 @@ impl Card {
     /// dumb backings to buddy-free.
     pub fn collect_closed_fbs(&mut self) -> Vec<(u64, u8)> {
         let mut freed = Vec::new();
-        for id in core::mem::take(&mut self.closed_fbs) {
+        self.reap_closed_fbs(|phys, order| freed.push((phys, order)));
+        freed
+    }
+
+    /// Keep the list's storage and hand backing pages directly to the
+    /// caller. Reaping an old scanout cannot depend on a new allocation.
+    pub(crate) fn reap_closed_fbs(&mut self, mut free: impl FnMut(u64, u8)) {
+        let mut i = 0;
+        while i < self.closed_fbs.len() {
+            let id = self.closed_fbs[i];
             if self.fb_shown(id) {
-                self.closed_fbs.push(id);
-            } else {
-                // One that a closing open's modeset removed is gone already.
-                freed.extend(self.rmfb(id).ok().flatten());
+                i += 1;
+                continue;
+            }
+            self.closed_fbs.swap_remove(i);
+            if let Ok(Some((phys, order))) = self.rmfb(id) {
+                free(phys, order);
             }
         }
-        freed
     }
 
     /// drm_client_modeset_commit for the console (lastclose with no master):

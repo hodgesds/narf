@@ -14,48 +14,73 @@ pub(super) struct Pair {
     pub ibs: [Vec<Ib>; 2],
     pub leader: usize,
 }
-/// Classify without hardware writes, including before dependency waits and
-/// BO promotion. A same-ring request retains its existing submit path.
-pub(super) fn plan(engine: &dyn Engine, submission: &Submission) -> Result<Option<Pair>, FsError> {
-    let first = submission.ibs.first().ok_or(FsError::InvalidData)?;
-    let first_ring = engine
-        .ring_for(first.ip_type, first.ip_instance, first.ring)
-        .ok_or(FsError::Unsupported)?;
-    let mut rings = Vec::new();
-    rings
-        .try_reserve(submission.ibs.len())
-        .map_err(|_| FsError::OutOfMemory)?;
-    for ib in &submission.ibs {
+// NARF (https://github.com/hodgesds/narf), drivers/gpu/src/amdgpu_navi48_gang.rs
+// at 948971b0ae. The two queues bound the routing scratch, including at
+// validation time when we do not yet need to own either list of IBs.
+pub(super) struct Routes {
+    rings: [u32; 2 * queues::MAX_JOB_IBS],
+    counts: [usize; 2],
+}
+pub(super) fn classify(
+    engine: &dyn Engine,
+    submission: &Submission,
+) -> Result<Option<Routes>, FsError> {
+    let mut routes = Routes {
+        rings: [0; 2 * queues::MAX_JOB_IBS],
+        counts: [0; 2],
+    };
+    for (i, ib) in submission.ibs.iter().enumerate() {
         let ring = engine
             .ring_for(ib.ip_type, ib.ip_instance, ib.ring)
             .ok_or(FsError::Unsupported)?;
         if matches!(ring, MEDIA_RING | JPEG_RING) && submission.user_fence.is_some() {
             return Err(FsError::InvalidData);
         }
-        rings.push(ring);
+        // Finish checking ring and media errors before the size check.
+        if let Some(slot) = routes.rings.get_mut(i) {
+            *slot = ring;
+        }
     }
-    if rings.iter().all(|&ring| ring == first_ring) {
-        if submission.ibs.len() > queues::MAX_JOB_IBS {
+    let rings = routes
+        .rings
+        .get(..submission.ibs.len())
+        .ok_or(FsError::Unsupported)?;
+    let first = rings.first().ok_or(FsError::InvalidData)?;
+    if rings.iter().all(|ring| ring == first) {
+        if rings.len() > queues::MAX_JOB_IBS {
             return Err(FsError::Unsupported);
         }
         return Ok(None);
     }
-    if rings.iter().any(|&ring| ring > 1) {
-        return Err(FsError::Unsupported);
-    }
-    let mut ibs = [Vec::new(), Vec::new()];
-    for (ib, ring) in submission.ibs.iter().zip(&rings) {
-        let bucket = &mut ibs[*ring as usize];
-        if bucket.len() == queues::MAX_JOB_IBS {
+    for &ring in rings {
+        let count = routes
+            .counts
+            .get_mut(ring as usize)
+            .ok_or(FsError::Unsupported)?;
+        *count += 1;
+        if *count > queues::MAX_JOB_IBS {
             return Err(FsError::Unsupported);
         }
-        bucket.try_reserve(1).map_err(|_| FsError::OutOfMemory)?;
-        bucket.push(*ib);
     }
-    Ok(Some(Pair {
-        ibs,
-        leader: *rings.last().ok_or(FsError::InvalidData)? as usize,
-    }))
+    Ok(Some(routes))
+}
+
+pub(super) fn plan(engine: &dyn Engine, submission: &Submission) -> Result<Option<Pair>, FsError> {
+    let Some(routes) = classify(engine, submission)? else {
+        return Ok(None);
+    };
+    let mut ibs = [Vec::new(), Vec::new()];
+    for (bucket, count) in ibs.iter_mut().zip(routes.counts) {
+        bucket
+            .try_reserve_exact(count)
+            .map_err(|_| FsError::OutOfMemory)?;
+    }
+    let mut leader = 0;
+    for (ib, ring) in submission.ibs.iter().zip(routes.rings) {
+        leader = ring as usize;
+        ibs[leader].push(*ib);
+    }
+    Ok(Some(Pair { ibs, leader }))
 }
 /// One gang waiting for the gang drainer: both constituent tickets were
 /// reserved at queue time and the leader already returned to the ioctl,
@@ -64,7 +89,8 @@ pub(super) fn plan(engine: &dyn Engine, submission: &Submission) -> Result<Optio
 pub(super) struct QueuedGang {
     pub order: crate::amdgpu_cs::LaneOrder,
     pub vm: crate::amdgpu_vm::VmState,
-    pub submission: Submission,
+    pub ctx_id: u32,
+    pub fence_buffer: Option<alloc::sync::Arc<crate::amdgpu_gart::FenceBuffer>>,
     pub health: narf_lib::tcb_arena::TcbArc<Health>,
     pub deps: Vec<TcbArc<dyn narf_filesystem::DrmFence>>,
     pub update: Option<TcbArc<crate::amdgpu_vm::Update>>,
@@ -212,16 +238,8 @@ impl Submitter {
             } else if let Err(error) = ready {
                 Some(error)
             } else {
-                // Pair is not Copy (its IB buckets are Vecs); rebuild the
-                // buckets for the emit from the queued job's own copy by
-                // cloning the small per-ring IB lists.
-                let pair = Pair {
-                    ibs: [job.pair.ibs[0].clone(), job.pair.ibs[1].clone()],
-                    leader: job.pair.leader,
-                };
-                this.submit_gang(&job.vm, &job.submission, &job.health, pair, tickets)
-                    .await
-                    .err()
+                // The claim keeps both validated IB lists alive through emit.
+                this.submit_gang(job).await.err()
             };
             if let Some(error) = failed {
                 this.fail_gang(tickets, error);
@@ -240,20 +258,17 @@ impl Submitter {
     /// error is pre-publication only; the caller records it on both
     /// tickets. A publication failure keeps the accepted receipt, as
     /// before.
-    pub(super) async fn submit_gang(
-        &self,
-        vm: &crate::amdgpu_vm::VmState,
-        submission: &Submission,
-        health: &narf_lib::tcb_arena::TcbArc<Health>,
-        pair: Pair,
-        tickets: [u64; 2],
-    ) -> Result<(), FsError> {
+    async fn submit_gang(&self, job: &QueuedGang) -> Result<(), FsError> {
+        let vm = &job.vm;
+        let health = &job.health;
+        let pair = &job.pair;
+        let tickets = job.tickets;
         if vm.geometry() != crate::amdgpu_vm::Geometry::GMC12 {
             return Err(FsError::InvalidData);
         }
         let pd_addr = vm.root_pde().ok_or(FsError::InvalidData)?;
         let pasid = vm.pasid().ok_or(FsError::NoSpace)?;
-        let entity = (vm.owner(), submission.ctx_id);
+        let entity = (vm.owner(), job.ctx_id);
         let requests = core::array::from_fn::<_, 2, _>(|ring| amdgpu_vmid::GrabRequest {
             owner: vm.owner(),
             pd_addr,
@@ -264,18 +279,10 @@ impl Submitter {
         if pair.leader > 1 {
             return Err(FsError::InvalidData);
         }
-        let make_job = |ring: usize| {
-            let ibs = &pair.ibs[ring];
-            if ibs.is_empty() || ibs.len() > queues::MAX_JOB_IBS {
-                return Err(FsError::InvalidData);
-            }
-            let mut addresses = [(0, 0); queues::MAX_JOB_IBS];
-            for (slot, ib) in addresses.iter_mut().zip(ibs) {
-                *slot = (crate::amdgpu_vm::sign_extend(ib.va_start), ib.length_dw);
-            }
-            queues::Job::new(0, pasid, pd_addr, &addresses[..ibs.len()]).ok_or(FsError::InvalidData)
-        };
-        let mut jobs = [make_job(0)?, make_job(1)?];
+        let mut jobs = [
+            super::client_job(pasid, pd_addr, &pair.ibs[0])?,
+            super::client_job(pasid, pd_addr, &pair.ibs[1])?,
+        ];
         let order = if pair.leader == 0 { [1, 0] } else { [0, 1] };
         let deadline =
             narf_time::monotonic_ns().saturating_add(crate::amdgpu_ring_watch::JOB_TIMEOUT_NS);
@@ -331,11 +338,9 @@ impl Submitter {
                 jobs[ring].flush = grant.needs_flush;
                 jobs[ring].map_pasid = grant.map_pasid;
                 jobs[ring].ctx_switch = *self.contexts[ring].lock() != entity;
-                jobs[ring].mem_sync =
-                    pair.ibs[ring][0].flags & crate::amdgpu_uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC != 0;
                 vmids.commit(requests[ring], grant, tickets[ring]);
             }
-            let buffer = submission.fence_buffer.as_ref();
+            let buffer = job.fence_buffer.as_ref();
             let writes = match crate::amdgpu_gart::writes(self.card, buffer, tickets[pair.leader]) {
                 // Running jobs use every entry: wait, as for a VMID.
                 Err(FsError::OutOfMemory) => {

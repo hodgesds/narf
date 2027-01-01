@@ -303,15 +303,17 @@ fn smoke_scheduler_user_tick_report_skips_nested_rounds() -> TestResult {
     fn spawn_tick() {
         BEFORE.store(0, Ordering::Relaxed);
         AFTER.store(0, Ordering::Relaxed);
-        let cpu = narf_lib::percpu::current_cpu();
-        // This CPU reports an epoch; a retirement then opens the next.
+        // Establish a live epoch outside the nested round. Open the next
+        // one inside the probe, so a callback polled ahead of this task
+        // cannot report it before we sample the tick.
         narf_rcu::report_quiescent();
-        {
-            let guard = narf_rcu::pin();
-            narf_rcu::defer_drop(narf_rcu::Owned::new(0u64), &guard);
-        }
-        narf_rcu::advance_epoch_if_pending();
-        crate::spawn(async move {
+        crate::spawn(async {
+            let cpu = narf_lib::percpu::current_cpu();
+            {
+                let guard = narf_rcu::pin();
+                narf_rcu::defer_drop(narf_rcu::Owned::new(0u64), &guard);
+            }
+            narf_rcu::advance_epoch_if_pending();
             BEFORE.store(narf_rcu::__test_last_quiescent(cpu), Ordering::Relaxed);
             narf_lib::sync::without_interrupts(crate::rcu_user_tick);
             AFTER.store(narf_rcu::__test_last_quiescent(cpu), Ordering::Relaxed);

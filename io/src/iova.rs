@@ -10,7 +10,7 @@
 //! and size-aligned to the next
 //! power of two when asked (`alloc_iova(.., size_aligned = true)`, the
 //! mode `iommu_dma_alloc_iova` always uses). The rbtree becomes a
-//! sorted arena vec of ranges; the per-CPU rcache is not modelled.
+//! TCB arena B-tree of ranges; the per-CPU rcache is not modelled.
 //!
 //! **No reuse before IOTLB invalidation completes.** The allocator itself
 //! only frees what it is told to; the ordering lives in
@@ -21,9 +21,7 @@
 //! ([`IovaAllocator::quarantine`]) — a stale IOTLB entry could still
 //! translate it.
 
-extern crate alloc;
-
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{Entry, TcbMap};
 
 const DMA32_PFN: u64 = u32::MAX as u64 >> 12;
 
@@ -68,10 +66,13 @@ pub struct IovaAllocator {
     start_pfn: u64,
     /// One past the last pfn the domain's page table can translate.
     end_pfn: u64,
-    /// Live, pending, tearing-down, quarantined and reserved
-    /// ranges: `(pfn_lo, pfn_hi, state)` (hi inclusive), sorted
-    /// by `pfn_lo`.
-    ranges: TcbVec<(u64, u64, RangeState)>,
+    /// First PFN to (inclusive last PFN, state). GPU page streams insert
+    /// below the previous key. A sorted vector moved the whole occupied
+    /// prefix on each insert, even with a cached search position.
+    /// Restores NARF's ordered lookup (https://github.com/hodgesds/narf,
+    /// io/src/iova.rs at 59b942240a) using lib/src/tcb_map.rs so nodes stay
+    /// in the shared arena across requester and driver domain changes.
+    ranges: TcbMap<u64, (u64, RangeState)>,
     /// Ranges parked forever because their invalidation did not complete.
     quarantined: u64,
     /// Separate cursors for PCI's initial 32-bit search and wider mappings.
@@ -87,7 +88,7 @@ impl IovaAllocator {
         Self {
             start_pfn: start_pfn.max(1),
             end_pfn,
-            ranges: TcbVec::new(),
+            ranges: TcbMap::new(),
             quarantined: 0,
             search: [
                 SearchCache {
@@ -104,34 +105,6 @@ impl IovaAllocator {
         }
     }
 
-    fn insert_range(&mut self, lo: u64, hi: u64, state: RangeState) {
-        let at = self.ranges.partition_point(|&(l, _, _)| l < lo);
-        if at < self.ranges.len() && self.ranges[at].0 == lo {
-            self.ranges[at].1 = hi;
-            self.ranges[at].2 = state;
-        } else {
-            self.ranges.insert(at, (lo, hi, state));
-        }
-    }
-
-    fn remove_range(&mut self, lo: u64) -> Option<(u64, RangeState)> {
-        let at = self.ranges.binary_search_by_key(&lo, |&(l, _, _)| l).ok()?;
-        let (_, hi, state) = self.ranges.remove(at);
-        Some((hi, state))
-    }
-
-    fn get_range(&self, lo: u64) -> Option<(u64, RangeState)> {
-        let at = self.ranges.binary_search_by_key(&lo, |&(l, _, _)| l).ok()?;
-        let (_, hi, state) = self.ranges[at];
-        Some((hi, state))
-    }
-
-    fn get_range_mut(&mut self, lo: u64) -> Option<(&mut u64, &mut RangeState)> {
-        let at = self.ranges.binary_search_by_key(&lo, |&(l, _, _)| l).ok()?;
-        let (_, hi, state) = &mut self.ranges[at];
-        Some((hi, state))
-    }
-
     /// Permanently reserve `[pfn_lo, pfn_hi]` (Linux `reserve_iova`), e.g.
     /// the x86 MSI doorbell window. Overlap with an existing range is
     /// merged into one reservation.
@@ -141,16 +114,17 @@ impl IovaAllocator {
         }
         let mut lo = pfn_lo;
         let mut hi = pfn_hi;
-        while let Some(at) = self
-            .ranges
-            .iter()
-            .position(|&(l, h, _)| l <= pfn_hi && h >= pfn_lo)
-        {
-            let (l, h, _) = self.ranges.remove(at);
+        // Ranges are disjoint. Once the last possible overlap ends below
+        // the reservation, so do all of its predecessors.
+        while let Some((&l, &(h, _))) = self.ranges.range(..=pfn_hi).next_back() {
+            if h < pfn_lo {
+                break;
+            }
+            self.ranges.remove(&l);
             lo = lo.min(l);
             hi = hi.max(h);
         }
-        self.insert_range(lo, hi, RangeState::Reserved);
+        self.ranges.insert(lo, (hi, RangeState::Reserved));
     }
 
     /// [`Self::reserve`], unless a page of the range is in use: then `false`,
@@ -159,8 +133,10 @@ impl IovaAllocator {
     pub fn try_reserve(&mut self, pfn_lo: u64, pfn_hi: u64) -> bool {
         let used = self
             .ranges
-            .iter()
-            .any(|&(l, h, state)| l <= pfn_hi && h >= pfn_lo && state != RangeState::Reserved);
+            .range(..=pfn_hi)
+            .rev()
+            .take_while(|(_, &(hi, _))| hi >= pfn_lo)
+            .any(|(_, &(_, state))| state != RangeState::Reserved);
         if !used {
             self.reserve(pfn_lo, pfn_hi);
         }
@@ -171,8 +147,8 @@ impl IovaAllocator {
     pub(crate) fn live_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.ranges
             .iter()
-            .filter(|&&(_, _, state)| state == RangeState::Live)
-            .map(|&(lo, hi, _)| (lo, hi - lo + 1))
+            .filter(|(_, &(_, state))| state == RangeState::Live)
+            .map(|(&lo, &(hi, _))| (lo, hi - lo + 1))
     }
 
     /// Allocate `pages` pfns whose last pfn is `<= limit_pfn`, highest
@@ -222,20 +198,17 @@ impl IovaAllocator {
     fn alloc_from(&mut self, pages: u64, limit: u64, align: u64) -> Option<u64> {
         // Walk gaps from the top down: each gap is (gap_lo, gap_hi).
         let mut gap_hi = limit;
-        // Index of the last range with `lo <= limit`, walking down.
-        let mut cursor = self.ranges.partition_point(|&(lo, _, _)| lo <= limit);
+        let mut ranges = self.ranges.range(..=limit).rev();
         // A range straddling `limit` caps the first gap below it.
         loop {
             #[cfg(feature = "kernel-test")]
             {
                 self.search_steps += 1;
             }
-            let (gap_lo, next_hi) = if cursor > 0 {
-                let (lo, hi, _) = self.ranges[cursor - 1];
+            let (gap_lo, next_hi) = if let Some((&lo, &(hi, _))) = ranges.next() {
                 if hi >= gap_hi {
                     // Range covers the top of the gap; move below it.
                     gap_hi = lo.checked_sub(1)?;
-                    cursor -= 1;
                     continue;
                 }
                 (hi + 1, Some(lo))
@@ -245,12 +218,12 @@ impl IovaAllocator {
             if gap_hi >= gap_lo && gap_hi - gap_lo + 1 >= pages {
                 let start = (gap_hi + 1 - pages) & !(align - 1);
                 if start >= gap_lo && start >= self.start_pfn {
-                    self.insert_range(start, start + pages - 1, RangeState::Pending);
+                    self.ranges
+                        .insert(start, (start + pages - 1, RangeState::Pending));
                     return Some(start);
                 }
             }
             let lo = next_hi?;
-            cursor -= 1;
             gap_hi = lo.checked_sub(1)?;
         }
     }
@@ -264,11 +237,15 @@ impl IovaAllocator {
         if pages == 0 || pfn < self.start_pfn || last >= self.end_pfn {
             return false;
         }
-        let at = self.ranges.partition_point(|&(lo, _, _)| lo <= last);
-        if at > 0 && self.ranges[at - 1].1 >= pfn {
+        if self
+            .ranges
+            .range(..=last)
+            .next_back()
+            .is_some_and(|(_, &(hi, _))| hi >= pfn)
+        {
             return false;
         }
-        self.insert_range(pfn, last, RangeState::Pending);
+        self.ranges.insert(pfn, (last, RangeState::Pending));
         true
     }
 
@@ -276,13 +253,17 @@ impl IovaAllocator {
     /// must already have completed IOTLB invalidation for it. Returns the
     /// freed page count, or `None` if `pfn` does not start a range.
     pub fn free(&mut self, pfn: u64) -> Option<u64> {
-        let (hi, state) = self.remove_range(pfn)?;
-        if matches!(state, RangeState::Quarantined | RangeState::Reserved) {
-            // Terminal: put it back rather than recycle an IOVA whose
-            // invalidation never completed, or that was never allocated.
-            self.insert_range(pfn, hi, state);
+        let Entry::Occupied(entry) = self.ranges.entry(pfn) else {
+            return None;
+        };
+        if matches!(
+            entry.get().1,
+            RangeState::Quarantined | RangeState::Reserved
+        ) {
+            // Terminal ranges stay in the tree, including failed invalidations.
             return None;
         }
+        let (hi, _) = entry.remove();
         // Called only after completed invalidation. Move the cursor up so
         // higher released gaps are immediately reusable, and drop negative
         // search results because freeing can make a previously failed fit work.
@@ -306,7 +287,7 @@ impl IovaAllocator {
     /// invalidation did not complete, so reuse could alias a stale
     /// translation. Returns the parked page count.
     pub fn quarantine(&mut self, pfn: u64) -> Option<u64> {
-        let (hi, state) = self.get_range_mut(pfn)?;
+        let (hi, state) = self.ranges.get_mut(&pfn)?;
         let pages = *hi - pfn + 1;
         if *state != RangeState::Quarantined {
             *state = RangeState::Quarantined;
@@ -320,7 +301,7 @@ impl IovaAllocator {
     /// `false` if the range is absent or not pending (a teardown
     /// claim won the race; the caller must tear its leaves down).
     pub fn mark_live(&mut self, pfn: u64) -> bool {
-        match self.get_range_mut(pfn) {
+        match self.ranges.get_mut(&pfn) {
             Some((_, state @ RangeState::Pending)) => {
                 *state = RangeState::Live;
                 true
@@ -346,7 +327,7 @@ impl IovaAllocator {
     }
 
     fn claim_teardown_from(&mut self, pfn: u64, allow_pending: bool) -> Option<u64> {
-        let (hi, state) = self.get_range_mut(pfn)?;
+        let (hi, state) = self.ranges.get_mut(&pfn)?;
         match state {
             RangeState::Live => {
                 *state = RangeState::TearingDown;
@@ -367,7 +348,7 @@ impl IovaAllocator {
 
     /// Size in pages of the range starting at `pfn`.
     pub fn range_pages(&self, pfn: u64) -> Option<u64> {
-        self.get_range(pfn).map(|(hi, _)| hi - pfn + 1)
+        self.ranges.get(&pfn).map(|&(hi, _)| hi - pfn + 1)
     }
 
     /// Number of ranges (allocations + reservations).

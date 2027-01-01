@@ -299,8 +299,12 @@ fn cs_admission_rechecks_kernel_fences_after_releasing_placement() -> TestResult
     let first = TcbArc::new(Fence(AtomicBool::new(false)));
     let second = TcbArc::new(Fence(AtomicBool::new(false)));
     vm.depend_on(alloc::vec![first.clone()]);
-    let mut admission =
-        core::pin::pin!(admit_submission(CARD, &vm, &[], narf_time::monotonic_ns()));
+    let mut admission = core::pin::pin!(admit_submission(
+        CARD,
+        &vm,
+        core::iter::empty(),
+        narf_time::monotonic_ns()
+    ));
     let mut cx = Context::from_waker(Waker::noop());
     if admission.as_mut().poll(&mut cx).is_ready() {
         return TestResult::Fail("admission passed pending kernel work");
@@ -422,8 +426,13 @@ fn cs_refuses_a_space_that_maps_an_abandoned_clear() -> TestResult {
         )
     };
     let refused = || {
-        narf_scheduler::block_on_spin(admit_submission(CARD, &vm, &[], narf_time::monotonic_ns()))
-            .err()
+        narf_scheduler::block_on_spin(admit_submission(
+            CARD,
+            &vm,
+            core::iter::empty(),
+            narf_time::monotonic_ns(),
+        ))
+        .err()
     };
     const VA: u64 = 0x2_0000_0000;
     let (given_up, cleared) = (create(), create());
@@ -433,8 +442,12 @@ fn cs_refuses_a_space_that_maps_an_abandoned_clear() -> TestResult {
     assert!(gem_va(uapi::AMDGPU_VA_OP_MAP, given_up, VA).is_ok());
     assert!(gem_va(uapi::AMDGPU_VA_OP_MAP, cleared, VA + 0x1_0000).is_ok());
     {
-        let mut admission =
-            core::pin::pin!(admit_submission(CARD, &vm, &[], narf_time::monotonic_ns()));
+        let mut admission = core::pin::pin!(admit_submission(
+            CARD,
+            &vm,
+            core::iter::empty(),
+            narf_time::monotonic_ns()
+        ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(admission.as_mut().poll(&mut cx).is_pending());
         fences[0].0.store(2, Ordering::Release);

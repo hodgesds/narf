@@ -23,7 +23,8 @@
 use super::pt::Node;
 use super::*;
 use core::sync::atomic::{AtomicU8, Ordering};
-use narf_lib::tcb_arena::{TcbArc, TcbDeque, TcbVec, TcbWeak};
+use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
+use narf_lib::tcb_map::TcbQueue;
 
 const QUEUED: u8 = 0;
 const MADE: u8 = 1;
@@ -126,7 +127,9 @@ impl narf_filesystem::DrmFence for Update {
 #[derive(Debug)]
 struct Edit {
     /// The jobs that may still use the translations it takes away.
-    jobs: Vec<u64>,
+    // The worker and the placement owner sample the front under the lock.
+    // Both can retain the same immutable tickets without allocating there.
+    jobs: TcbArc<TcbVec<u64>>,
     /// The ranges to clear, by address and size.
     clear: Vec<(u64, u64)>,
     /// The entries to add then, in a tree of their own.
@@ -145,7 +148,7 @@ impl Drop for Edit {
 /// The edits of an address space that wait, in order.
 #[derive(Debug, Default)]
 pub(super) struct Edits {
-    queue: TcbDeque<Edit>,
+    queue: TcbQueue<Edit>,
     /// A task makes them ([`serve`]).
     served: bool,
 }
@@ -261,13 +264,14 @@ impl VmInner {
         tables: Option<Node>,
         removed: TcbVec<TcbArc<MappedObject>>,
     ) {
-        self.edits.lock().queue.push_back(Edit {
-            jobs,
+        let edit = Edit {
+            jobs: TcbArc::new(jobs.into()),
             clear,
             tables,
             removed,
             update: Update::new(),
-        });
+        };
+        self.edits.lock().queue.push_back(edit);
     }
 
     /// Cut the entries of the edits that are queued at page `page`, as
@@ -355,7 +359,7 @@ impl VmInner {
         let mut clear = Vec::new();
         if replace {
             self.cut_range(va, size)?;
-            removed = self.clear(va, size);
+            removed = self.clear(va, size)?;
             clear.push((va, size));
         }
         self.insert(mapping, object, false)?;

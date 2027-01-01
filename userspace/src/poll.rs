@@ -30,6 +30,7 @@ use narf_filesystem::FileOps;
 
 use crate::errno::{to_ret, *};
 use crate::fd;
+use crate::task::{PollFile, PollFileSlot};
 
 // ── Re-export POLL_* constants ───────────────────────────────────────
 pub use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_NVAL, POLL_OUT, POLL_PRI};
@@ -81,19 +82,7 @@ fn do_poll_until(task_id: u64, fds: &mut [PollFd], deadline_ns: Option<u64>) -> 
         // `poll_fd_readiness` / `EpollInstance::poll_readiness`.
         let mut n_ready = 0usize;
         for part in fds.chunks_mut(POLL_CHUNK) {
-            let files: Vec<Option<(TcbArc<dyn FileOps>, u64)>> = fd::with_table(task_id, |t| {
-                part.iter()
-                    .map(|item| {
-                        if item.fd < 0 {
-                            None
-                        } else {
-                            let entry = t.get(item.fd as u32)?;
-                            Some((entry.ops.clone(), t.offset(item.fd as u32)?))
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+            let files = live_poll_files(task_id, part);
             // The readiness given to the caller takes any per-open change edge
             // in it. In particular, procfs mountinfo reports POLLPRI|POLLERR
             // once per namespace change; leaving that edge pending after
@@ -394,7 +383,7 @@ pub(crate) fn poll_scan(task_id: u64, fds: &mut [PollFd]) -> usize {
 
 /// `do_pollfd` for each of `fds` that `files` has a slot for, `None` being a
 /// closed descriptor.
-fn scan_files(fds: &mut [PollFd], files: &[Option<(TcbArc<dyn FileOps>, u64)>]) -> usize {
+fn scan_files(fds: &mut [PollFd], files: &[PollFileSlot]) -> usize {
     let mut n_ready = 0usize;
     for (item, slot) in fds.iter_mut().zip(files) {
         if item.fd < 0 {
@@ -408,12 +397,14 @@ fn scan_files(fds: &mut [PollFd], files: &[Option<(TcbArc<dyn FileOps>, u64)>]) 
                 item.revents = POLL_NVAL as u16;
                 n_ready += 1;
             }
-            Some((o, offset)) => {
+            Some(file) => {
                 // ERR/HUP/NVAL are always returned, even if the caller didn't
                 // ask for them (POSIX).
                 let always = (POLL_ERR | POLL_HUP | POLL_NVAL) as u16;
                 let interest = item.events | always;
-                let mask = o.poll_readiness_for(*offset, u32::from(interest));
+                let mask = file
+                    .ops
+                    .poll_readiness_for(file.offset, u32::from(interest));
                 let ready = (mask as u16) & interest;
                 item.revents = ready;
                 if ready != 0 {
@@ -421,7 +412,7 @@ fn scan_files(fds: &mut [PollFd], files: &[Option<(TcbArc<dyn FileOps>, u64)>]) 
                     // return this result to the poll caller. Retire a
                     // source-local edge now; readiness-only park probes must
                     // use installed_poll_files_ready(), which is passive.
-                    o.acknowledge_poll_readiness(ready as u32);
+                    file.ops.acknowledge_poll_readiness(ready as u32);
                     n_ready += 1;
                 }
             }
@@ -440,11 +431,7 @@ const POLL_CHUNK: usize = 64;
 /// poll registers on, rechecks, and finally leaves exactly the files it holds
 /// (Linux `do_sys_poll` resolves each fd once and `poll_freewait` removes the
 /// entries from the same files' queues).
-fn resolve_poll_files(
-    task_id: u64,
-    fds: &[PollFd],
-    at: usize,
-) -> Vec<Option<(TcbArc<dyn FileOps>, u64)>> {
+fn resolve_poll_files(task_id: u64, fds: &[PollFd], at: usize) -> Vec<PollFileSlot> {
     let part = &fds[at..fds.len().min(at + POLL_CHUNK)];
     // Snapshot ops under the lock, poll OUTSIDE it — a nested epoll fd's
     // `poll_readiness` re-enters the fd-table lock (see `do_poll`).
@@ -460,38 +447,41 @@ fn resolve_poll_files(
         let held = t.poll_files.lock();
         (held.len() == fds.len()).then(|| held[at..at + part.len()].to_vec())
     });
-    let files: Vec<Option<(TcbArc<dyn FileOps>, u64)>> = fd::with_table(task_id, |t| {
+    if let Some(mut files) = entry_files {
+        // Keep the held file and wait key even if a sibling closed or
+        // reused the fd. Only the offset of the same live file can change.
+        let _ = fd::with_table(task_id, |t| {
+            for (item, slot) in part.iter().zip(&mut files) {
+                let Some(file) = slot else { continue };
+                let fd = item.fd as u32;
+                if t.get(fd).is_some_and(|e| TcbArc::ptr_eq(&e.ops, &file.ops)) {
+                    if let Some(offset) = t.offset(fd) {
+                        file.offset = offset;
+                    }
+                }
+            }
+        });
+        return files;
+    }
+    live_poll_files(task_id, part)
+}
+
+/// A scan without a blocking poll's held set does not retain waiters.
+fn live_poll_files(task_id: u64, part: &[PollFd]) -> Vec<PollFileSlot> {
+    fd::with_table(task_id, |t| {
         part.iter()
-            .enumerate()
-            .map(|(i, item)| {
-                if item.fd < 0 {
-                    return None;
-                }
-                let live = t
-                    .get(item.fd as u32)
-                    .and_then(|e| Some((e.ops.clone(), t.offset(item.fd as u32)?)));
-                match (&entry_files, live) {
-                    // Still open: poll the file we resolved at entry, at its
-                    // CURRENT offset. In Linux the offset lives inside the
-                    // very `struct file` being polled, so it stays live —
-                    // that is what keeps `/dev/kmsg` re-evaluating as its
-                    // reader drains.
-                    (Some(entry), Some((_, offset))) => {
-                        entry[i].as_ref().map(|(ops, _, _)| (ops.clone(), offset))
-                    }
-                    // Closed since entry: keep polling the file we hold, at
-                    // the offset it had. This is the whole point — the fd
-                    // number is gone but the file is not.
-                    (Some(entry), None) => {
-                        entry[i].as_ref().map(|(ops, off, _)| (ops.clone(), *off))
-                    }
-                    (None, live) => live,
-                }
+            .map(|item| {
+                let fd = u32::try_from(item.fd).ok()?;
+                Some(PollFile {
+                    ops: t.get(fd)?.ops.clone(),
+                    offset: t.offset(fd)?,
+                    events: item.events,
+                    waiter: task_id,
+                })
             })
             .collect()
     })
-    .unwrap_or_default();
-    files
+    .unwrap_or_default()
 }
 
 /// Earliest absolute monotonic-ns deadline at which any fd becomes ready with
@@ -610,8 +600,8 @@ pub(crate) fn abort_interrupted(task_id: u64, uc: &crate::user_task::UserTaskCtx
             if files.is_empty() {
                 break;
             }
-            for (ops, _, _) in files.iter().flatten() {
-                ops.disarm_readiness(task_id);
+            for file in files.iter().flatten() {
+                file.ops.disarm_readiness(file.waiter);
             }
             at += files.len();
         }
@@ -629,8 +619,8 @@ pub(crate) fn release_waits(task_id: u64) {
         return;
     };
     let files = core::mem::take(&mut *t.poll_files.lock());
-    for (ops, _, _) in files.iter().flatten() {
-        ops.disarm_readiness(task_id);
+    for file in files.iter().flatten() {
+        file.ops.disarm_readiness(file.waiter);
     }
     let selected = t.select_park.lock().take();
     drop((files, selected));
@@ -707,9 +697,11 @@ pub(crate) fn installed_poll_files_ready(task_id: u64) -> bool {
         }
         // `.flatten()` skips the `None` slots — an ignored negative-fd entry
         // (poll skips it), never ready.
-        for (ops, offset, events) in files.iter().flatten() {
-            let interest = (*events as u16) | always;
-            let mask = ops.poll_readiness_for(*offset, u32::from(interest)) as u16;
+        for file in files.iter().flatten() {
+            let interest = file.events | always;
+            let mask = file
+                .ops
+                .poll_readiness_for(file.offset, u32::from(interest)) as u16;
             if mask & interest != 0 {
                 return true;
             }
@@ -737,18 +729,23 @@ pub(crate) fn install_poll_files(task_id: u64, fds: &[PollFd]) -> Result<(), i64
     }
     let mut resolved: Vec<crate::task::PollFileSlot> = Vec::new();
     resolved.try_reserve_exact(fds.len()).map_err(|_| ENOMEM)?;
+    // Linux fs/select.c gives each poll_wait its own queue entry. NARF
+    // readiness cells replace a waiter on a repeated key (lib/src/readiness.rs,
+    // https://github.com/hodgesds/narf at 6d7d1c5d63). In particular, OpenSSH
+    // polls one socket for input and again with no output events. The second
+    // entry must not replace the first one's read wakeup. Reuse the task id
+    // for slot zero and reserve independent keys for the remaining slots.
+    let extra = fds.len().saturating_sub(1);
+    let keys = core::iter::once(task_id).chain(crate::epoll::subscription_ids(extra));
     let _ = fd::with_table(task_id, |tbl| {
-        resolved.extend(fds.iter().map(|item| {
-            if item.fd < 0 {
-                None
-            } else {
-                let entry = tbl.get(item.fd as u32)?;
-                Some((
-                    entry.ops.clone(),
-                    tbl.offset(item.fd as u32)?,
-                    item.events as u32,
-                ))
-            }
+        resolved.extend(fds.iter().zip(keys).map(|(item, waiter)| {
+            let fd = u32::try_from(item.fd).ok()?;
+            Some(PollFile {
+                ops: tbl.get(fd)?.ops.clone(),
+                offset: tbl.offset(fd)?,
+                events: item.events,
+                waiter,
+            })
         }));
     });
     if resolved.len() == fds.len() {
@@ -794,7 +791,7 @@ impl ReadinessArms {
 }
 
 /// Queue this task on every polled file's wait queue (`FileOps::arm_readiness`,
-/// Linux `poll_wait`), keyed by its task id. `any_ready` reports that some
+/// Linux `poll_wait`), keyed by the poll entry. `any_ready` reports that some
 /// provider found itself ready while arming, in which case it did NOT stay
 /// registered. `all_armed` distinguishes a fully durable set from a mixed set
 /// that still needs the generic wake path.
@@ -817,14 +814,14 @@ pub(crate) fn arm_readiness_cells(
             if pfd.fd < 0 {
                 continue;
             }
-            let Some((ops, _)) = slot else {
+            let Some(file) = slot else {
                 // Closed with no held file: `poll_scan` reports POLLNVAL and
                 // the poll returns before it can park.
                 all_armed = false;
                 continue;
             };
             let interest = (pfd.events as u32) | POLL_ERR | POLL_HUP | POLL_NVAL;
-            match ops.arm_readiness(task_id, interest, waker) {
+            match file.ops.arm_readiness(file.waiter, interest, waker) {
                 Some(poll) => {
                     if poll.is_ready() {
                         any_ready = true;
@@ -832,7 +829,7 @@ pub(crate) fn arm_readiness_cells(
                 }
                 None => {
                     all_armed = false;
-                    needs_rescan |= ops.poll_requires_rescan();
+                    needs_rescan |= file.ops.poll_requires_rescan();
                 }
             }
         }
@@ -854,8 +851,8 @@ fn disarm_readiness_cells(task_id: u64, fds: &[PollFd]) {
             if pfd.fd < 0 {
                 continue;
             }
-            if let Some((ops, _)) = slot {
-                ops.disarm_readiness(task_id);
+            if let Some(file) = slot {
+                file.ops.disarm_readiness(file.waiter);
             }
         }
     }

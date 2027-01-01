@@ -53,7 +53,8 @@ unsafe fn signal_copy_bytes_to_user(dst: u64, src: &[u8]) -> bool {
 
 /// Stall watchdog: Linux's hung-task detector (`kernel/hung_task.c`) and
 /// soft/hard-lockup detector (`kernel/watchdog.c`), NARF's stranded-wakeup
-/// probes and the RCU CPU-stall warning, all driven from the timer tick.
+/// probes and the RCU CPU-stall warning. Timer ticks sample CPUs and detect
+/// lockups. A kernel task performs registry scans and formats state dumps.
 ///
 /// Each detector reports only a stall, never an idle system: every task
 /// parked in an interruptible wait and every CPU halted prints nothing.
@@ -117,6 +118,16 @@ unsafe fn signal_copy_bytes_to_user(dst: u64, src: &[u8]) -> bool {
 #[cfg(feature = "stall-watchdog")]
 pub fn stall_watchdog_init() {
     stall_wd::init();
+}
+
+#[cfg(feature = "stall-watchdog")]
+pub fn spawn_stall_watchdog() {
+    let tid = narf_scheduler::spawn_stackful_with_spec(
+        stall_wd::worker(),
+        narf_scheduler::TaskSpec::kernel_any(),
+        narf_scheduler::StackfulOptions::default(),
+    );
+    narf_userspace::handlers::set_proc_comm(tid.raw(), "watchdog");
 }
 
 #[cfg(feature = "stall-watchdog")]
@@ -237,6 +248,9 @@ mod stall_wd {
             runnable: RunnableWatch::new(n),
             storm: IrqStormWatch::new(n),
         });
+        // Sample scheduler progress and record parks from the first tick.
+        narf_lib::perf::set_enabled(true);
+        narf_userspace::user_task::enable_poll_wait_recording();
         LOCKUP_CONFIG.start(narf_boot::args().tokens());
         let _ = writeln!(TrapWriter, "STALL-WD: watching {n} CPU(s)");
         STATE.store(Box::into_raw(st), Ordering::Release);
@@ -291,6 +305,7 @@ mod stall_wd {
     }
 
     // Check cadence (whichever CPU ticks first in a window runs it).
+    static DUMP_DUE: AtomicBool = AtomicBool::new(false);
     static LAST_CHECK_CYCLES: AtomicU64 = AtomicU64::new(0);
     /// Check windows run so far (~1 s each).
     static WINDOWS: AtomicU64 = AtomicU64::new(0);
@@ -299,8 +314,6 @@ mod stall_wd {
     static HUNG_LAST_SCAN_NS: AtomicU64 = AtomicU64::new(0);
     /// `sysctl_hung_task_warnings`: reports left (set from [`params`]).
     static HUNG_WARNINGS: AtomicU64 = AtomicU64::new(0);
-    /// Consecutive windows the same stranded set was seen.
-    static STRAND_STREAK: AtomicU64 = AtomicU64::new(0);
     static STRANDED_DUMPED: AtomicBool = AtomicBool::new(false);
     /// Window number of the most recent strand report, so reports are
     /// SPACED rather than capped in total.
@@ -314,9 +327,6 @@ mod stall_wd {
     /// `STRAND_REPORT_SPACING_WINDOWS` windows) while staying available for
     /// the whole run.
     static STRANDED_REPORT_WINDOW: AtomicU64 = AtomicU64::new(0);
-    /// Identity of the last stranded set, so only a PERSISTENT strand
-    /// (the same tasks, window after window) is reported.
-    static LAST_STRANDED_SIG: AtomicU64 = AtomicU64::new(0);
 
     /// Most tasks one dump lists (see [`dump`]).
     const CENSUS_MAX: usize = 32;
@@ -388,6 +398,50 @@ mod stall_wd {
         #[cfg(feature = "unix-latency-trace")]
         if cs & 3 == 3 {
             narf_userspace::task::dbg_profile_sample(narf_scheduler::current_task_id().raw(), rip);
+        }
+        // Closing the last perf event turns off the shared tick counters.
+        // Keep them live even when the watchdog has no scheduled worker.
+        if !narf_lib::perf::enabled() {
+            narf_lib::perf::set_enabled(true);
+        }
+        // The CPU lockup detector must still run if no worker can run.
+        let now = narf_scheduler::narf_time::now_cycles();
+        // ~1 s cadence.
+        let window = narf_scheduler::narf_time::ns_to_cycles(1_000_000_000);
+        let last = LAST_CHECK_CYCLES.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < window {
+            return;
+        }
+        // Only one CPU advances the check per window (CAS the timestamp).
+        if LAST_CHECK_CYCLES
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        lockup_check(
+            st,
+            narf_scheduler::narf_time::monotonic_ns(),
+            &LOCKUP_CONFIG.settings(),
+        );
+    }
+
+    // NARF frame/src/x86_64/trap.rs (6d7d1c5d63), split like Linux
+    // kernel/hung_task.c. The registry snapshot can allocate and reclaim.
+    // Never run it on the interrupted stack, even before IRQ accounting.
+    pub async fn worker() {
+        loop {
+            narf_scheduler::narf_time::sleep_ms(1000).await;
+            if let Some(st) = state() {
+                scan(st);
+            }
+        }
+    }
+
+    fn scan(st: &State) {
+        debug_assert!(!narf_lib::context::in_irq());
+        if DUMP_DUE.swap(false, Ordering::AcqRel) {
+            dump();
         }
         // Starved-accept attribution for the UNIXENQ/UNIXACC latency trace,
         // on its own cadence: the accept starvation it observes happens
@@ -463,32 +517,6 @@ mod stall_wd {
                 }
             }
         }
-        // The per-CPU `narf_lib::perf` software counters (the per-CPU timer
-        // ticks the hard-lockup detector reads, and `syscalls` in the dump)
-        // only increment while perf is ENABLED. The perf-dump tick enables
-        // it, but that's a separate feature; the watchdog must enable it
-        // itself.
-        if !narf_lib::perf::enabled() {
-            narf_lib::perf::set_enabled(true);
-            // The strand detector needs parked tasks to record their poll
-            // fd set; that recording is off by default because it costs
-            // atomic stores on every poll park.
-            narf_userspace::user_task::enable_poll_wait_recording();
-        }
-        let now = narf_scheduler::narf_time::now_cycles();
-        // ~1 s cadence.
-        let window = narf_scheduler::narf_time::ns_to_cycles(1_000_000_000);
-        let last = LAST_CHECK_CYCLES.load(Ordering::Relaxed);
-        if now.wrapping_sub(last) < window {
-            return;
-        }
-        // Only one CPU advances the check per window (CAS the timestamp).
-        if LAST_CHECK_CYCLES
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
         let wc = WINDOWS.fetch_add(1, Ordering::Relaxed) + 1;
         let now_ns = narf_scheduler::narf_time::monotonic_ns();
         let p = params();
@@ -513,7 +541,6 @@ mod stall_wd {
             }
         }
         irq_sample(st);
-        lockup_check(st, now_ns, &LOCKUP_CONFIG.settings());
         runnable_check(st, &p);
         long_run_delay_check(st);
         hung_task_check(now_ns, &p);
@@ -758,14 +785,14 @@ mod stall_wd {
                 // Only a halted CPU is judged on it (an executor lockup).
                 runnable: halted && narf_scheduler::dbg_cpu_runnable(cpu),
             };
-            let task = TaskName(c.last_task.load(Ordering::Relaxed));
+            let task = c.last_task.load(Ordering::Relaxed);
             match st.lockup.observe(cpu, &sample, now_ns, p.thresh_ns) {
                 None => {}
                 Some(Lockup::Soft { .. } | Lockup::Stalled { .. }) if !p.soft => {}
                 Some(Lockup::Soft { stuck_ns, first }) => {
                     let _ = writeln!(
                         TrapWriter,
-                        "BUG: soft lockup - CPU#{cpu} stuck for {}s! [{task}]",
+                        "BUG: soft lockup - CPU#{cpu} stuck for {}s! [task {task}]",
                         stuck_ns / 1_000_000_000
                     );
                     irq_line(cpu);
@@ -777,7 +804,7 @@ mod stall_wd {
                     // for Ns!`: halted over work it was never kicked for.
                     let _ = writeln!(
                         TrapWriter,
-                        "BUG: executor lockup - CPU#{cpu} idle with runnable work for {}s! [{task}]",
+                        "BUG: executor lockup - CPU#{cpu} idle with runnable work for {}s! [task {task}]",
                         stuck_ns / 1_000_000_000
                     );
                     irq_line(cpu);
@@ -787,7 +814,7 @@ mod stall_wd {
                 Some(Lockup::Hard { stuck_ns }) => {
                     let _ = writeln!(
                         TrapWriter,
-                        "CPU{reporter}: Watchdog detected hard LOCKUP on cpu {cpu} (no timer interrupt for {}s) [{task}]",
+                        "CPU{reporter}: Watchdog detected hard LOCKUP on cpu {cpu} (no timer interrupt for {}s) [task {task}]",
                         stuck_ns / 1_000_000_000
                     );
                     irq_line(cpu);
@@ -797,7 +824,7 @@ mod stall_wd {
             }
         }
         if dump_due {
-            dump();
+            DUMP_DUE.store(true, Ordering::Release);
         }
         // `watchdog_hardlockup_check`, whose buddy detector panics on the
         // CPU that found the lockup.
@@ -934,30 +961,19 @@ mod stall_wd {
     /// reported. That is how a compositor can sit parked forever while its
     /// own epoll set reports work and nothing anywhere reports a problem.
     ///
-    /// Ask the narrower question every window instead: is some parked task
-    /// being told it is ready, repeatedly, and still not running? Requiring
-    /// the SAME task to stay in that state across consecutive windows keeps
-    /// the ordinary race — ready between the scan and the wake — from
-    /// reporting anything, since that resolves within one window.
-    /// Report repeatedly, SPACED rather than capped: the first strand is
-    /// not necessarily the interesting one.
+    /// Each task's probe tracks progress between observations. Keep sampling
+    /// epoll through the report cooldown so an empty list breaks its streak.
     fn stranded_check(wc: u64) {
         const STRAND_REPORT_SPACING_WINDOWS: u64 = 60;
+        let stranded = narf_userspace::task::dbg_stranded_wakes();
         let last_report = STRANDED_REPORT_WINDOW.load(Ordering::Relaxed);
         let report_due =
             last_report == 0 || wc.saturating_sub(last_report) >= STRAND_REPORT_SPACING_WINDOWS;
         if !report_due {
             return;
         }
-        let mut stranded = narf_userspace::task::dbg_stranded_wakes();
-        // A glib main loop parks in ppoll, not epoll_wait, so the
-        // epoll-only view above cannot see the compositor at all.
         let poll_waiters = narf_userspace::task::dbg_stranded_poll_waiters();
-        // Any line emitted below opens a fresh spacing interval. Without
-        // this the poll-waiter path never records a report, so
-        // `report_due` stays true and a persistent strand prints on
-        // EVERY window.
-        if !poll_waiters.is_empty() {
+        if !poll_waiters.is_empty() || !stranded.is_empty() {
             STRANDED_REPORT_WINDOW.store(wc, Ordering::Relaxed);
         }
         for (tid, pid, fd, revents, checks, deadline, netio, waitchild, stopped, scans) in
@@ -985,35 +1001,22 @@ mod stall_wd {
                     );
                 }
             }
-            stranded.push((tid, pid, fd as u32));
         }
-        let signature = stranded.iter().fold(0u64, |acc, (tid, _, epfd)| {
-            acc ^ (tid.rotate_left(17) ^ (*epfd as u64))
-        });
-        if !stranded.is_empty() && signature == LAST_STRANDED_SIG.swap(signature, Ordering::Relaxed)
-        {
-            let n = STRAND_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
-            if n >= 3 {
-                STRANDED_REPORT_WINDOW.store(wc, Ordering::Relaxed);
-                STRAND_STREAK.store(0, Ordering::Relaxed);
+        if !stranded.is_empty() {
+            let _ = writeln!(
+                TrapWriter,
+                "STALL-WD: {} epoll wait(s) with a nonempty ready list across three intervals",
+                stranded.len()
+            );
+            for (tid, pid, epfd) in stranded {
                 let _ = writeln!(
                     TrapWriter,
-                    "STALL-WD: {} parked task(s) held a READY epoll set across {n} windows — lost wakeup, not idle",
-                    stranded.len()
+                    "STALL-WD stranded tid={tid} pid={pid} epfd={epfd}"
                 );
-                for (tid, pid, epfd) in stranded {
-                    let _ = writeln!(
-                        TrapWriter,
-                        "STALL-WD stranded tid={tid} pid={pid} epfd={epfd}"
-                    );
-                }
-                if !STRANDED_DUMPED.swap(true, Ordering::Relaxed) {
-                    dump();
-                }
             }
-        } else {
-            STRAND_STREAK.store(0, Ordering::Relaxed);
-            LAST_STRANDED_SIG.store(signature, Ordering::Relaxed);
+            if !STRANDED_DUMPED.swap(true, Ordering::Relaxed) {
+                dump();
+            }
         }
     }
 
@@ -1671,6 +1674,12 @@ extern "C" fn irq_dispatch_body(frame: *mut TrapFrame) {
     narf_interrupts::with_interrupted_state(frame.rip, Some(&user_state), || {
         let tick_vector =
             narf_time::clockevent::TICK_VECTOR.load(core::sync::atomic::Ordering::Acquire);
+        // Keep even the bounded detector on the IRQ stack with neutral
+        // routing. Only the watchdog worker walks task registries.
+        #[cfg(feature = "stall-watchdog")]
+        if frame.vector == u64::from(if tick_vector == 0 { 32 } else { tick_vector }) {
+            stall_wd::tick(frame.cs, frame.rip);
+        }
         if frame.vector == 32 && (tick_vector == 0 || tick_vector == 32) {
             // Hard hrtimers (including perf software clocks) need the original
             // interrupted IP/CPL before expiry. Keep local timer service ahead
@@ -2112,10 +2121,6 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             // the interrupted registers and before the registered handlers.
             // Per-CPU perf counters: tag this tick by interrupted CPL.
             narf_lib::perf::tick((frame.cs & 3) != 3);
-            // Scheduler-stall watchdog: record this CPU's RIP/CPL and, on a
-            // global syscall-progress stall, dump per-CPU state once.
-            #[cfg(feature = "stall-watchdog")]
-            stall_wd::tick(frame.cs, frame.rip);
             #[cfg(feature = "perf-dump")]
             perf_dump::on_tick(frame.rip, frame.cs);
         }
@@ -2358,6 +2363,10 @@ fn dispatch_trap(frame: &mut TrapFrame) {
     // The protection key that the access violated.
     let mut refusing_key = None;
     if frame.vector == 14 {
+        // An in-atomic uaccess must never reach demand paging or reclaim.
+        if frame.cs & 3 == 0 && narf_arch::fixup_user_load32(&mut frame.rip) {
+            return;
+        }
         // Count the fault for the faulting task: the per-CPU total moves
         // here (every #PF, kernel or user — the existing shape), and any
         // task-bound page-faults event tracking the task is attributed

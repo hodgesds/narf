@@ -1543,6 +1543,10 @@ fn scanout_cursor(image: (u32, u32, &[u32]), position: Option<(i32, i32)>) -> bo
 
 // ── DRM cursor plane (amdgpu_dm_crtc_init's DRM_PLANE_TYPE_CURSOR) ────
 
+// NARF (https://github.com/hodgesds/narf), drivers/gpu/src/amdgpu_navi22_platform.rs
+// at cf4190e6f4. Prepare images before publication as on the DCN401 path.
+use crate::amdgpu_navi48_platform::{exchange_cursor_image, CursorImage, CursorUpdate, GemCursor};
+
 /// CRTC 0's DRM cursor plane as last committed: the image to show (None:
 /// off) at CRTC_X/Y, and a GEM framebuffer whose rows are read once its
 /// writes land. Kept apart from OWNER so a commit or move is recorded at
@@ -1550,8 +1554,8 @@ fn scanout_cursor(image: (u32, u32, &[u32]), position: Option<(i32, i32)>) -> bo
 /// next holds OWNER (amdgpu_dm_commit_cursors programs the cursor without
 /// waiting for a vblank).
 struct DrmCursor {
-    image: Option<alloc::sync::Arc<crate::amdgpu_navi48_platform::CursorImage>>,
-    pending: Option<crate::amdgpu_navi48_platform::GemCursor>,
+    image: Option<alloc::sync::Arc<CursorImage>>,
+    pending: Option<GemCursor>,
     position: (i32, i32),
     dirty: bool,
     running: bool,
@@ -1578,12 +1582,14 @@ pub(crate) fn request_display_cursor(
     if display != 0 {
         return false;
     }
-    let spawn = {
+    let update = CursorUpdate::prepare(content, || DRM_CURSOR.lock().image.clone());
+    let (spawn, retired) = {
         let mut c = DRM_CURSOR.lock();
         DRM_CURSOR_OWNED.store(true, Ordering::Release);
-        record_cursor(&mut c, content, position);
-        !core::mem::replace(&mut c.running, true)
+        let retired = record_cursor(&mut c, update, position);
+        (!core::mem::replace(&mut c.running, true), retired)
     };
+    drop(retired);
     if spawn {
         crate::domain::spawn(drm_cursor_task());
     }
@@ -1591,28 +1597,27 @@ pub(crate) fn request_display_cursor(
 }
 
 /// The new cursor state of a commit: a dumb buffer's image as is, a GEM
-/// framebuffer's once read, off, and the position in every case.
+/// framebuffer's once read, off, and the position in every case. Return
+/// displaced pins and images for destruction outside the cursor lock.
 fn record_cursor(
     c: &mut DrmCursor,
-    content: Option<crate::amdgpu_navi48_platform::CursorContent>,
+    update: CursorUpdate,
     position: (i32, i32),
-) {
-    use crate::amdgpu_navi48_platform::CursorContent;
-    match content {
-        Some(CursorContent::Gem(gem)) => c.pending = Some(gem),
-        Some(CursorContent::Image(image)) => {
-            c.pending = None;
-            if c.image.as_deref() != Some(&image) {
-                c.image = Some(alloc::sync::Arc::new(image));
-            }
+) -> (Option<GemCursor>, Option<alloc::sync::Arc<CursorImage>>) {
+    let pending = c.pending.take();
+    let retired = match update {
+        CursorUpdate::Gem(gem) => {
+            c.pending = Some(gem);
+            None
         }
-        None => {
-            c.pending = None;
-            c.image = None;
+        CursorUpdate::Image(mut image) => {
+            exchange_cursor_image(&mut c.image, &mut image);
+            image
         }
-    }
+    };
     c.position = position;
     c.dirty = true;
+    (pending, retired)
 }
 
 async fn drm_cursor_task() {
@@ -1639,11 +1644,12 @@ async fn drm_cursor_task() {
             {
                 narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
             }
-            let image = gem.read();
+            let previous = DRM_CURSOR.lock().image.clone();
+            let mut image = gem.read(previous);
             let mut c = DRM_CURSOR.lock();
             if c.pending.as_ref().is_some_and(|p| p.same(&gem)) {
                 c.pending = None;
-                c.image = image.map(alloc::sync::Arc::new);
+                exchange_cursor_image(&mut c.image, &mut image);
             }
         }
         let mut owner = OWNER.lock().await;
@@ -1678,11 +1684,13 @@ fn apply_drm_cursor(boot: &mut boot::ColdBoot) {
 /// Lastclose: the cursor plane's client is gone; the console's pointer
 /// may use the hardware cursor again.
 fn release_drm_cursor() {
-    let mut c = DRM_CURSOR.lock();
-    c.image = None;
-    c.pending = None;
-    c.dirty = true;
-    DRM_CURSOR_OWNED.store(false, Ordering::Release);
+    let retired = {
+        let mut c = DRM_CURSOR.lock();
+        c.dirty = true;
+        DRM_CURSOR_OWNED.store(false, Ordering::Release);
+        (c.image.take(), c.pending.take())
+    };
+    drop(retired);
 }
 
 /// Put the console on the lit pipe's front buffer, or withdraw it.
@@ -1808,9 +1816,15 @@ async unsafe fn light(
     // not: offer what they admit.
     reconcile_displays(boot, &reports);
     {
+        let lit = result.is_ok().then(|| (route, sink.clone()));
+        let offered = if result.is_ok() {
+            offered_modes(route)
+        } else {
+            Default::default()
+        };
         let mut kms = KMS.lock();
         kms.crtc.shown = None;
-        *LIT_SINK.lock() = result.is_ok().then(|| (route, sink.clone()));
+        *LIT_SINK.lock() = lit;
         if let Ok(output) = result.as_ref() {
             kms.connectors[route].shown_output = output_settings;
             kms.connectors[route].color_relight = false;
@@ -1819,7 +1833,6 @@ async unsafe fn light(
                 .get(..128)
                 .and_then(|e| <[u8; 128]>::try_from(e).ok());
             if let Some(edid) = edid {
-                let offered = kms.connectors[route].modes.clone();
                 kms.crtc.shown = Some((edid, output.timing, offered));
             }
         }
@@ -2374,22 +2387,44 @@ async unsafe fn monitor_pass() {
 
 // ── Multi-stream contexts (KMS CRTCs 1..) ───────────────────────────────
 
+/// OWNER serializes sink detection and modesets. Copy the offered
+/// timings with storage reserved before taking the KMS lock. The lit
+/// timing itself remains available even when there is no room for more.
+fn offered_modes(route: usize) -> alloc::vec::Vec<crate::amdgpu_dml::Timing> {
+    use crate::amdgpu_navi22_kms::KMS;
+    let mut offered = alloc::vec::Vec::new();
+    loop {
+        let kms = KMS.lock();
+        let Some(connector) = kms.connectors.get(route) else {
+            return offered;
+        };
+        let len = connector.modes.len();
+        if len <= offered.capacity() {
+            offered.extend_from_slice(&connector.modes);
+            return offered;
+        }
+        drop(kms);
+        if offered.try_reserve_exact(len).is_err() {
+            return offered;
+        }
+    }
+}
+
 /// The lit context as KMS sees it: (CRTC, connector, timing) per stream,
 /// CRTC k showing stream k.
 fn group_running(
     boot: &boot::ColdBoot,
 ) -> Option<alloc::vec::Vec<(usize, usize, crate::amdgpu_dml::Timing)>> {
     let outputs = boot.group_outputs()?;
+    let mut running = alloc::vec::Vec::new();
+    running.try_reserve_exact(outputs.len()).ok()?;
     let crtcs = GROUP_CRTCS.lock();
     let kms = crate::amdgpu_navi22_kms::KMS.lock();
-    outputs
-        .iter()
-        .zip(crtcs.iter())
-        .map(|(o, &d)| {
-            let n = kms.connectors.iter().position(|c| c.port == o.connector)?;
-            Some((d, n, o.timing))
-        })
-        .collect()
+    for (o, &d) in outputs.iter().zip(crtcs.iter()) {
+        let n = kms.connectors.iter().position(|c| c.port == o.connector)?;
+        running.push((d, n, o.timing));
+    }
+    Some(running)
 }
 /// The CRTC each stream of the lit context shows.
 static GROUP_CRTCS: narf_lib::sync::IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<usize>> =
@@ -2412,6 +2447,10 @@ async unsafe fn converge_group(
     use crate::amdgpu_navi22_kms::{GroupAction, KMS};
     use core::fmt::Write;
     let running = group_running(boot);
+    if running.is_none() && boot.group_outputs().is_some() {
+        // An incomplete inventory must never authorize a second modeset.
+        return true;
+    }
     if running.is_some() {
         use crate::amdgpu_dcn30_hdmi::LinkAction;
         let now = narf_time::wall::monotonic_ns() / 1_000_000;
@@ -2452,10 +2491,17 @@ async unsafe fn converge_group(
             return true;
         }
     }
+    let mut targets = alloc::vec::Vec::new();
+    if targets
+        .try_reserve_exact(crate::amdgpu_navi22_kms::MAX_CRTCS)
+        .is_err()
+    {
+        return boot.group_outputs().is_some();
+    }
     let action = {
         let mut kms = KMS.lock();
         kms.assign_route();
-        kms.next_group(running.as_deref())
+        kms.next_group_into(running.as_deref(), targets)
     };
     let targets = match action {
         GroupAction::Nothing => return running.is_some(),
@@ -2534,6 +2580,13 @@ async unsafe fn converge_group(
     };
     *GROUP_CRTCS.lock() = targets.iter().map(|t| t.0).collect();
     {
+        let mut lists: [_; crate::amdgpu_navi22_kms::MAX_CRTCS] = core::array::from_fn(|d| {
+            targets
+                .iter()
+                .find(|t| t.0 == d)
+                .map(|t| offered_modes(t.1))
+                .unwrap_or_default()
+        });
         let mut kms = KMS.lock();
         for (&(d, n, _), (o, r)) in targets.iter().zip(outputs.iter().zip(&requests)) {
             let edid = r
@@ -2541,11 +2594,7 @@ async unsafe fn converge_group(
                 .edid
                 .get(..128)
                 .and_then(|e| <[u8; 128]>::try_from(e).ok());
-            let offered = kms
-                .connectors
-                .get(n)
-                .map(|c| c.modes.clone())
-                .unwrap_or_default();
+            let offered = core::mem::take(&mut lists[d]);
             kms.connectors[n].shown_output = r.hdmi_settings;
             kms.connectors[n].color_relight = false;
             if let Some(c) = kms.crtc_at_mut(d) {
@@ -3586,8 +3635,8 @@ enum FlipPlan {
     },
 }
 
-/// Arm a flip under `owner`, release OWNER, then poll the latch every
-/// `POLL_US`, retaking OWNER only for each non-blocking check (amdgpu_dm's
+/// Arm and check once under `owner`. Wait for the flip IRQ or fallback
+/// timer with OWNER released, retaking it to check the latch (amdgpu_dm's
 /// commit worker waits for flip_done holding no display lock). Cursor,
 /// console and SDMA work can take OWNER meanwhile.
 ///
@@ -3639,11 +3688,9 @@ async fn flip_unlocked(
                 .await?
         }
     };
-    drop(owner);
     phase(Phase::Latch);
+    // An immediate flip may already have latched by the time we arm.
     loop {
-        narf_time::sleep_us(crate::amdgpu_dcn30_flip::POLL_US).await;
-        let mut owner = OWNER.lock().await;
         let Some(boot) = owner.as_mut() else {
             return Ok(Latch::Dropped);
         };
@@ -3670,6 +3717,20 @@ async fn flip_unlocked(
             LatchStep::Pending => {}
             LatchStep::Dropped => return Ok(Latch::Dropped),
         }
+        let wake = boot.display_scanout()?.flip_wake();
+        drop(owner);
+        let poll = narf_time::Deadline::after_us(if immediate {
+            50
+        } else {
+            crate::amdgpu_dcn30_flip::POLL_US
+        });
+        match wake {
+            Some(wake) => {
+                let _ = narf_time::timeout(poll, wake).await;
+            }
+            None => narf_time::SleepUntil::new(poll.as_instant()).await,
+        }
+        owner = OWNER.lock().await;
     }
 }
 

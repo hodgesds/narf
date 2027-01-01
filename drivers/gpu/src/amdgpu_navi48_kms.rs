@@ -382,8 +382,12 @@ pub fn apply_routed_vrr(
     card.vblank_source = Some(crate::amdgpu_navi48_platform::crtc_vblank);
     card.plane_formats = Some(&PLANE_FORMATS);
     // amdgpu_dm's planes: each CRTC's primary and DCN401's three overlays.
-    let crtc_ids: alloc::vec::Vec<u32> = card.crtcs.iter().map(|c| c.id).collect();
-    card.native_planes = crate::drm_native_planes::planes_for(&card.native_planes, &crtc_ids);
+    let mut ids = [0; MAX_OUTPUTS];
+    let crtc_ids = &mut ids[..card.crtcs.len()];
+    for (id, crtc) in crtc_ids.iter_mut().zip(card.crtcs.iter()) {
+        *id = crtc.id;
+    }
+    card.native_planes = crate::drm_native_planes::planes_for(&card.native_planes, crtc_ids);
     card.overlay_formats = Some(&PLANE_FORMATS);
     // amdgpu_dm_plane_get_plane_modifiers: GFX12 modifiers on every plane.
     card.gfx12_modifiers = true;

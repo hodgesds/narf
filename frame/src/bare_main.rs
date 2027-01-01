@@ -7133,6 +7133,9 @@ fn run_async_demo() -> ! {
     }
     narf_rcu::set_reclaim_offload(rcu_workers, rcu_reclaim_kick);
 
+    #[cfg(all(target_arch = "x86_64", feature = "stall-watchdog"))]
+    x86_64::trap::spawn_stall_watchdog();
+
     // The OOM reaper is likewise persistent and boot-preallocated. Enqueue and
     // final address-space task detach only set a bit and wake this task; they
     // never allocate a fresh kernel stack while the reserve is exhausted.

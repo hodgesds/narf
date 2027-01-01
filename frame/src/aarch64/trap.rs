@@ -708,6 +708,10 @@ fn dispatch_sync(frame: &mut TrapFrame) {
     }
 
     if ec == EC_DATA_ABORT_CURRENT_EL {
+        // An in-atomic uaccess must never reach demand paging or reclaim.
+        if narf_arch::fixup_user_load32(&mut frame.elr) {
+            return;
+        }
         // `frame.elr` is the address of the faulting instruction — `vec.S`
         // saved it from ELR_EL1, and `RESTORE_ALL_GPRS` reloads ELR_EL1 from
         // this same slot on the way out, so rewriting the field is what

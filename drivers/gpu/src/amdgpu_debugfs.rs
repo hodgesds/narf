@@ -268,7 +268,10 @@ fn info_card() -> Option<u32> {
 }
 
 fn show_firmware_info(card: u32, out: &mut String) -> Result<(), FsError> {
-    let snap = crate::amdgpu::info_snapshot().ok_or(FsError::NoDevice)?;
+    let snap = crate::amdgpu::info_snapshot().map_err(|error| match error {
+        FsError::NotFound => FsError::NoDevice,
+        other => other,
+    })?;
     let gc_major =
         crate::amdgpu_discovery::find_ip(&snap.ip_blocks, crate::amdgpu_discovery::HW_ID_GC, 0)
             .map(|gc| gc.major);

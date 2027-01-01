@@ -475,7 +475,7 @@ impl Wake for Poll {
 }
 
 /// Poll period between latch reads while waiting for a flip.
-pub const POLL_US: u64 = 500; // linux: n/a (NARF poll period)
+pub const POLL_US: u64 = 100; // linux: n/a (NARF poll period)
 
 impl<I: Io> Engine<I> {
     /// Wait until the requested surface is the earliest one in use, for at

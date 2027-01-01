@@ -94,17 +94,6 @@ pub(crate) fn sys_futex_requeue(ctx: &mut dyn TrapContext) {
     // compare is the whole point of the argument: it is how a condvar detects
     // that a signaller raced it between reading the word and asking to
     // requeue. Skipping it requeued waiters against a stale view.
-    match futex_read_user_word(src) {
-        Some(cur) if u64::from(cur) == entries[0].val => {}
-        Some(_) => {
-            ctx.set_return(errno_ret(EAGAIN));
-            return;
-        }
-        None => {
-            ctx.set_return(SyscallReturn::ok((-EFAULT) as u64));
-            return;
-        }
-    }
     // Wake up to `nr_wake` waiters on the source and MOVE up to
     // `nr_requeue` more onto the destination's queue without waking them,
     // exactly as FUTEX_CMP_REQUEUE does (`futex_requeue` is that op). A
@@ -113,7 +102,15 @@ pub(crate) fn sys_futex_requeue(ctx: &mut dyn TrapContext) {
     // re-validation, as the classic op does.
     let new_val = futex_read_user_word(dst).unwrap_or(0);
     let (nr_wake, nr_requeue) = (nr_wake as u32, nr_requeue as u32);
-    let done = futex_requeue_waiters_keyed(key1, key2, dst, nr_wake, nr_requeue, new_val);
+    let done = futex_requeue_waiters_keyed(
+        key1,
+        key2,
+        dst,
+        nr_wake,
+        nr_requeue,
+        new_val,
+        Some((src, entries[0].val)),
+    );
     // `futex_requeue` returns `task_count`: woken plus requeued.
     ctx.set_return(match done {
         Ok((woken, moved)) => SyscallReturn::ok((woken + moved) as u64),

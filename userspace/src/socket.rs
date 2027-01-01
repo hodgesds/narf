@@ -18836,6 +18836,48 @@ fn counting_waker(counter: &alloc::sync::Arc<core::sync::atomic::AtomicU32>) -> 
     unsafe { Waker::from_raw(RawWaker::new(raw, &VTABLE)) }
 }
 
+/// Linux perf's tools/perf/bench/sched-messaging.c (ecd997b0189a) starts
+/// 400 workers with a single byte. They all poll the same socket without
+/// consuming the byte. Exercise NARF's socket waiters and counting waker
+/// (github.com/hodgesds/narf, userspace/src/socket.rs at 6d7d1c5d63).
+fn smoke_unix_stream_shared_poll_barrier() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::task::Poll;
+    use narf_filesystem::POLL_IN;
+
+    let (sender, receiver) = SocketFile::unix_stream_pair();
+    let mut counters = Vec::with_capacity(400);
+    for id in 1..=400 {
+        let count = Arc::new(AtomicU32::new(0));
+        if receiver.arm_readiness(id, POLL_IN, &counting_waker(&count)) != Some(Poll::Pending) {
+            return TestResult::Fail("poll waiter failed to arm on the empty socket");
+        }
+        counters.push(count);
+    }
+    if !matches!(
+        sender.dispatch_op(SocketOp::Send {
+            buf: b"x",
+            flags: 0,
+            addr: None,
+        }),
+        SocketOpResult::Ok(1)
+    ) {
+        return TestResult::Fail("shared poll barrier write failed");
+    }
+    for (i, count) in counters.iter().enumerate() {
+        receiver.disarm_readiness(i as u64 + 1);
+        if count.load(Ordering::Relaxed) != 1 {
+            return TestResult::Fail("shared poll barrier missed or duplicated a wake");
+        }
+    }
+    // The last worker can reach poll after the parent's write.
+    match receiver.arm_readiness(401, POLL_IN, &counting_waker(&counters[0])) {
+        Some(Poll::Ready(bits)) if bits & POLL_IN != 0 => TestResult::Pass,
+        _ => TestResult::Fail("late poll waiter missed the unread byte"),
+    }
+}
+kernel_test_in!("userspace/socket", smoke_unix_stream_shared_poll_barrier);
+
 /// A rising level and the write event are one operation, so they must not
 /// select two exclusive readers or notify a persistent observer twice.
 fn smoke_unix_stream_write_selects_one_exclusive_reader() -> TestResult {

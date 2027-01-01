@@ -3850,6 +3850,17 @@ fn tg_check_links(v: &TgView) -> Result<(), &'static str> {
 fn tg_check_task_entries(v: &TgView) -> Result<(), &'static str> {
     let b = &v.base;
     set_task(TG_THREAD_TASK);
+    for tid in [v.pid, v.tid] {
+        let row = tg_read(&alloc::format!("{}/{}/task/{tid}/stat", b, v.pid))?;
+        if row
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            != Some(tid)
+        {
+            return Err("thread stat did not identify the reader-visible member");
+        }
+    }
     let own = tg_stat_ino(&alloc::format!("{}/{}/task/{}/comm", b, v.pid, v.tid))
         .map_err(|_| "/proc/<tgid>/task/<sibling tid> does not resolve")?;
     let leader = tg_stat_ino(&alloc::format!("{}/{}/task/{}/comm", b, v.pid, v.pid))

@@ -162,14 +162,22 @@ fn atomic(objects: &[u32], counts: &[u32], props: &[u32], values: &[u64]) -> Req
         values: values.to_vec(),
     })
 }
+fn snapshot(request: &Request, mode: &ModeState) -> Result<Targets, FsError> {
+    let storage = request.reserve_targets()?;
+    request.targets(storage, &mode.lock())
+}
+
 fn one_target(
     request: &Request,
-    card: &Card,
+    mode: &ModeState,
     object: &narf_lib::tcb_arena::TcbArc<GemObject>,
 ) -> bool {
-    request.targets(card).is_ok_and(|targets| {
-        let objects = targets.objects();
-        objects.len() == 1 && narf_lib::tcb_arena::TcbArc::ptr_eq(&objects[0], object)
+    snapshot(request, mode).is_ok_and(|targets| {
+        let mut objects = targets.objects();
+        objects
+            .next()
+            .is_some_and(|bo| narf_lib::tcb_arena::TcbArc::ptr_eq(bo, object))
+            && objects.next().is_none()
     })
 }
 
@@ -197,7 +205,7 @@ fn kms_linear_primary_retains_gem_and_resolves_atomic_preparation() -> TestResul
         &[PLANE_FB_ID_PROP_ID, PLANE_CRTC_ID_PROP_ID],
         &[u64::from(fb), u64::from(CRTC)],
     );
-    if !one_target(&request, &f.mode.lock(), &object) {
+    if !one_target(&request, &f.mode, &object) {
         return TestResult::Fail("linear atomic FB bypassed placement preparation");
     }
     if request.validate(f.index, &f.mode, MASTER, None).is_err()
@@ -294,6 +302,17 @@ fn kms_linear_card_with_overlays_takes_gem_nv12() -> TestResult {
         ..Default::default()
     };
     let before = f.mode.lock().framebuffers.len();
+    {
+        let mut card = f.mode.lock();
+        let overlays = card.overlay_formats.take();
+        let result = card.addfb2_bo(&cmd, object.clone(), MASTER);
+        card.overlay_formats = overlays;
+        if result != Err(crate::drm::card::CardError::UnknownFormat)
+            || card.framebuffers.len() != before
+        {
+            return TestResult::Fail("NV12 accepted without a plane advertising it");
+        }
+    }
     let Ok(fb) = f.mode.lock().addfb2_bo(&cmd, object.clone(), MASTER) else {
         return TestResult::Fail("linear card with overlays refused GEM NV12");
     };
@@ -364,6 +383,7 @@ fn kms_prepare_exact_inherited_cross_open_and_cursor_targets() -> TestResult {
     cursor.crtc_id = Some(CRTC);
     cursor.fb_id = Some(fc);
     cursor.internal_fb = true;
+    drop(card);
     let inherited = atomic(&[PRIMARY], &[1], &[PLANE_CRTC_X_PROP_ID], &[3]);
     let replaced = atomic(&[PRIMARY], &[1], &[PLANE_FB_ID_PROP_ID], &[u64::from(fb)]);
     let disabled = atomic(&[PRIMARY], &[1], &[PLANE_CRTC_ID_PROP_ID], &[0]);
@@ -412,12 +432,12 @@ fn kms_prepare_exact_inherited_cross_open_and_cursor_targets() -> TestResult {
     );
     let mut plane = vec![0u8; 48];
     plane[8..12].copy_from_slice(&fb.to_le_bytes());
-    if !one_target(&inherited, &card, &a)
-        || !one_target(&property, &card, &a)
-        || !one_target(&last_wins, &card, &a)
-        || !one_target(&replaced, &card, &b)
-        || !one_target(&Request::PageFlip(f.flip(fb)), &card, &b)
-        || !one_target(&Request::SetPlane(plane), &card, &b)
+    if !one_target(&inherited, &f.mode, &a)
+        || !one_target(&property, &f.mode, &a)
+        || !one_target(&last_wins, &f.mode, &a)
+        || !one_target(&replaced, &f.mode, &b)
+        || !one_target(&Request::PageFlip(f.flip(fb)), &f.mode, &b)
+        || !one_target(&Request::SetPlane(plane), &f.mode, &b)
         || !one_target(
             &Request::SetCrtc(
                 DrmModeCrtcUapi {
@@ -426,14 +446,14 @@ fn kms_prepare_exact_inherited_cross_open_and_cursor_targets() -> TestResult {
                 },
                 None,
             ),
-            &card,
+            &f.mode,
             &b,
         )
-        || !one_target(&move_cursor, &card, &c)
-        || !one_target(&new_cursor, &card, &b)
+        || !one_target(&move_cursor, &f.mode, &c)
+        || !one_target(&new_cursor, &f.mode, &b)
         || [disabled, removed, disable_cursor]
             .iter()
-            .any(|r| r.targets(&card).map_or(true, |t| !t.objects().is_empty()))
+            .any(|r| snapshot(r, &f.mode).map_or(true, |t| t.objects().next().is_some()))
     {
         return TestResult::Fail("prepare targets differ from final/inherited plane state");
     }
@@ -773,7 +793,7 @@ fn kms_prepare_commit_rechecks_target_identity_and_master() -> TestResult {
     };
     f.mode.lock().crtcs[0].primary_fb = Some(fa);
     let req = atomic(&[PRIMARY], &[1], &[PLANE_CRTC_X_PROP_ID], &[0]);
-    let targets = req.targets(&f.mode.lock()).unwrap();
+    let targets = snapshot(&req, &f.mode).unwrap();
     let admission = CommitAdmission {
         open: MASTER,
         request: &req,
@@ -837,7 +857,7 @@ fn kms_prepare_commit_rechecks_target_identity_and_master() -> TestResult {
         },
     ];
     for request in &requests {
-        let targets = request.targets(&f.mode.lock()).unwrap();
+        let targets = snapshot(request, &f.mode).unwrap();
         let proof = CommitAdmission {
             open: MASTER,
             request,
@@ -1063,29 +1083,38 @@ fn kms_prepare_invalid_requests_do_not_migrate_or_reclaim() -> TestResult {
     let objects = [PRIMARY];
     let counts = [2u32];
     let props = [PLANE_FB_ID_PROP_ID, u32::MAX];
-    let values = [u64::from(fb), 0];
-    let mut header = DrmModeAtomicUapi {
-        count_objs: 1,
-        objs_ptr: objects.as_ptr() as u64,
-        count_props_ptr: counts.as_ptr() as u64,
-        props_ptr: props.as_ptr() as u64,
-        prop_values_ptr: values.as_ptr() as u64,
-        ..Default::default()
-    };
-    if narf_scheduler::block_on_spin(dispatch(
-        f.index,
-        MASTER,
-        drm_uapi::DRM_IOCTL_MODE_ATOMIC,
-        (&mut header as *mut DrmModeAtomicUapi) as usize,
-        &f.gem,
-        Some(&events),
-        None,
-    )) != Some(Err(FsError::InvalidData))
-        || idle.system()
-        || !target.system()
-        || target.pinned()
-    {
-        return TestResult::Fail("invalid atomic property promoted target or reclaimed idle BO");
+    // The resident front is checked by the real commit alone. The
+    // evicted target must fail validation before any relocation.
+    for id in [fa, fb] {
+        let values = [u64::from(id), 0];
+        let mut header = DrmModeAtomicUapi {
+            count_objs: 1,
+            objs_ptr: objects.as_ptr() as u64,
+            count_props_ptr: counts.as_ptr() as u64,
+            props_ptr: props.as_ptr() as u64,
+            prop_values_ptr: values.as_ptr() as u64,
+            ..Default::default()
+        };
+        if narf_scheduler::block_on_spin(dispatch(
+            f.index,
+            MASTER,
+            drm_uapi::DRM_IOCTL_MODE_ATOMIC,
+            (&mut header as *mut DrmModeAtomicUapi) as usize,
+            &f.gem,
+            Some(&events),
+            None,
+        )) != Some(Err(FsError::InvalidData))
+            || idle.system()
+            || !target.system()
+            || target.pinned()
+            || f.mode.lock().crtcs[0].primary_fb != Some(fa)
+            || !events.lock().is_empty()
+            || gem::try_placement(f.index).is_none()
+        {
+            return TestResult::Fail(
+                "invalid atomic property changed placement, admission or display state",
+            );
+        }
     }
     TestResult::Pass
 }
@@ -1134,7 +1163,7 @@ fn kms_prepare_cursor_uses_native_dumb_alias_in_own_open() -> TestResult {
     let Ok(request) = Request::copy(0xa3, cursor.as_ptr() as usize, &f.gem) else {
         return TestResult::Fail("own native dumb cursor lookup");
     };
-    if !one_target(&request, &f.mode.lock(), &object) || !object.system() {
+    if !one_target(&request, &f.mode, &object) || !object.system() {
         return TestResult::Fail("cursor prepared wrong own-open BO");
     }
     cursor[16..20].copy_from_slice(&32u32.to_le_bytes());
@@ -1357,7 +1386,7 @@ fn kms_linear_native_primary_keeps_target_and_placement() -> TestResult {
         &props,
         &values,
     );
-    if !one_target(&request, &f.mode.lock(), &object) {
+    if !one_target(&request, &f.mode, &object) {
         return TestResult::Fail("primary's framebuffer is no prepare_fb target");
     }
     if request.validate(f.index, &f.mode, MASTER, None).is_err() {
@@ -1459,6 +1488,49 @@ fn kms_plane_admission_sees_the_committed_mode() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/drm_ioctl",
     kms_plane_admission_sees_the_committed_mode
+);
+
+/// A connector-only HDMI update includes the unchanged DP routes too.
+/// Test-only validation needs both lists, but no presentation storage.
+fn kms_reserves_all_routes_before_checking_hdmi() -> TestResult {
+    let mut card = Card::new("amdgpu", "HDMI route sizing", (3, 0, 0));
+    for connector in 1..=6 {
+        card.native.push(crate::drm::card::NativeOutput {
+            connector,
+            color_format: (connector == 1).then_some(crate::amdgpu_hdr::ColorFormat::Auto),
+            edid: None,
+            timings: narf_lib::tcb_arena::TcbVec::new(),
+            broadcast_rgb: None,
+            vrr_capable: None,
+            colorspace: None,
+            hdr_output_metadata: None,
+            max_bpc: None,
+        });
+    }
+    let mode = narf_lib::tcb_arena::TcbArc::new(narf_lib::sync::IrqSafeSpinLock::new(card));
+    let req = AtomicRequest {
+        flags: 0x100,
+        user_data: 0,
+        objects: &[1],
+        prop_counts: &[1],
+        props: &[0x81],
+        values: &[0],
+    };
+    let mut buffers = NativeCommitBuffers::default();
+    let Ok(card) = buffers.lock(&mode, Some(&req), false) else {
+        return TestResult::Fail("reserving HDMI validation storage");
+    };
+    if buffers.routes.capacity() < card.native.len()
+        || buffers.outputs.capacity() < card.native.len()
+        || buffers.presentations.capacity() != 0
+    {
+        return TestResult::Fail("incomplete HDMI route or output storage");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    kms_reserves_all_routes_before_checking_hdmi
 );
 
 /// A commit the check accepts is one the presenter shows

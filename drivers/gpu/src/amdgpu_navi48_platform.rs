@@ -2127,12 +2127,6 @@ impl Submitter {
         let submission = &queued.submission;
         let health = &queued.health;
         let ticket = queued.ticket;
-        let first = submission.ibs.first().ok_or(FsError::InvalidData)?;
-        let ibs: alloc::vec::Vec<(u64, u32)> = submission
-            .ibs
-            .iter()
-            .map(|ib| (crate::amdgpu_vm::sign_extend(ib.va_start), ib.length_dw))
-            .collect();
         let pd_addr = vm.root_pde().ok_or(FsError::InvalidData)?;
         let pasid = vm.pasid().ok_or(FsError::NoSpace)?;
         let request = crate::amdgpu_vmid::GrabRequest {
@@ -2142,15 +2136,12 @@ impl Submitter {
             pasid,
             ring,
         };
-        let mut job = crate::amdgpu_gfx12_queue::Job::new(0, pasid, pd_addr, &ibs)
-            .ok_or(FsError::InvalidData)?;
-        // amdgpu_ib_schedule asks the first IB.
-        job.mem_sync = first.flags & crate::amdgpu_uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC != 0;
+        let mut job = client_job(pasid, pd_addr, &submission.ibs)?;
         // amdgpu_cs_patch_ibs + amdgpu_jpeg_dec_parse_cs: JPEG IBs run as
         // validated kernel copies, read now through the client's mapping.
         let copies = if ring == JPEG_RING {
             let mut copies = alloc::vec::Vec::new();
-            for &(va, dwords) in &ibs {
+            for &(va, dwords) in &job.ibs[..usize::from(job.ib_count)] {
                 let words = crate::amdgpu_vcn_navi22_cs::read_words(vm, va, dwords)?;
                 crate::amdgpu_jpeg_navi48::validate_ib(&words).map_err(|_| FsError::InvalidData)?;
                 copies.push(words);
@@ -2314,12 +2305,34 @@ async fn watchdog(submitter: narf_lib::tcb_arena::TcbArc<Submitter>) {
         submitter.watch().await;
     }
 }
+// Use the bounded address conversion from NARF's gang path
+// (https://github.com/hodgesds/narf, drivers/gpu/src/amdgpu_navi48_gang.rs
+// at 948971b0ae) for every GC12 client ring, including VCN and JPEG.
+fn client_job(
+    pasid: u16,
+    pd_addr: u64,
+    ibs: &[crate::amdgpu_cs::Ib],
+) -> Result<crate::amdgpu_gfx12_queue::Job, narf_filesystem::FsError> {
+    use crate::amdgpu_gfx12_queue::{Job, MAX_JOB_IBS};
+    use narf_filesystem::FsError;
+    let first = ibs.first().ok_or(FsError::InvalidData)?;
+    let mut addresses = [(0, 0); MAX_JOB_IBS];
+    let slots = addresses.get_mut(..ibs.len()).ok_or(FsError::InvalidData)?;
+    for (slot, ib) in slots.iter_mut().zip(ibs) {
+        *slot = (crate::amdgpu_vm::sign_extend(ib.va_start), ib.length_dw);
+    }
+    let mut job = Job::new(0, pasid, pd_addr, slots).ok_or(FsError::InvalidData)?;
+    // Linux amdgpu_ib_schedule takes the flag from the first IB on each ring.
+    job.mem_sync = first.flags & crate::amdgpu_uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC != 0;
+    Ok(job)
+}
+
 impl crate::amdgpu_cs::Submitter for Submitter {
     fn validate_submission(
         &self,
         submission: &crate::amdgpu_cs::Submission,
     ) -> Result<(), narf_filesystem::FsError> {
-        gangs::plan(self, submission).map(|_| ())
+        gangs::classify(self, submission).map(|_| ())
     }
     fn ring_for(&self, ip_type: u32, ip_instance: u32, ring: u32) -> Option<u32> {
         media_clients::native_ring(
@@ -2434,7 +2447,8 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                             gangs::QueuedGang {
                                 order,
                                 vm: vm.clone(),
-                                submission: submission.clone(),
+                                ctx_id: submission.ctx_id,
+                                fence_buffer: submission.fence_buffer.clone(),
                                 health: health.clone(),
                                 deps,
                                 update: vm.last_update(),
@@ -2477,6 +2491,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             if vm.geometry() != crate::amdgpu_vm::Geometry::GMC12 {
                 return Err(FsError::InvalidData);
             }
+            let submission = submission.for_queue()?;
             let ticket = {
                 let seq = self.watch.lock()[ring as usize].reserve()?;
                 u64::from(ring) << 32 | u64::from(seq)
@@ -2489,7 +2504,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             let job = crate::amdgpu_cs::QueuedJob {
                 order: None,
                 vm: vm.clone(),
-                submission: submission.clone(),
+                submission,
                 health: health.clone(),
                 deps,
                 update: vm.last_update(),
@@ -2547,12 +2562,9 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 if narf_time::monotonic_ns() >= deadline_ns {
                     return Ok(false);
                 }
-                // The interrupt worker notifies on completion; a lost IRQ
-                // must not sleep out the whole ticket deadline, so cap
-                // each park at one watchdog interval.
-                let cap =
-                    deadline_ns.min(narf_time::monotonic_ns().saturating_add(SAMPLE_MAX_AGE_NS));
-                crate::amdgpu_fence_navi22::wait_change(observed, cap).await;
+                // Active ticket waits sample the ring on a missed IRQ.
+                // The longer cache lifetime still applies to idle queries.
+                crate::amdgpu_navi22_cs::wait_for_progress(observed, deadline_ns).await;
             }
         })
     }
@@ -6212,6 +6224,55 @@ pub enum CursorContent {
     Image(CursorImage),
     Gem(GemCursor),
 }
+
+// NARF's DCN30 and DCN401 cursor workers (https://github.com/hodgesds/narf,
+// drivers/gpu/src/amdgpu_navi{22,48}_platform.rs at cf4190e6f4) share this
+// handoff. The pixel vector and its Arc must both be ready before taking
+// the cursor lock. A driver over its slab quota cannot grow in atomic context.
+pub(crate) enum CursorUpdate {
+    Image(Option<Arc<CursorImage>>),
+    Gem(GemCursor),
+}
+
+impl CursorUpdate {
+    pub(crate) fn prepare(
+        content: Option<CursorContent>,
+        previous: impl FnOnce() -> Option<Arc<CursorImage>>,
+    ) -> Self {
+        match content {
+            Some(CursorContent::Gem(gem)) => Self::Gem(gem),
+            Some(CursorContent::Image(image)) => Self::Image(image.share(previous())),
+            None => Self::Image(None),
+        }
+    }
+}
+
+impl CursorImage {
+    // Compare the pixels after releasing the lock. An unchanged pointer
+    // image can reuse its allocation even under quota pressure.
+    fn share(self, previous: Option<Arc<Self>>) -> Option<Arc<Self>> {
+        if previous.as_deref() == Some(&self) {
+            return previous;
+        }
+        Arc::try_new(self).ok()
+    }
+}
+
+/// Swap only a changed image. Drop the old (or duplicate) reference after
+/// unlocking. An unreadable or unallocatable cursor is hidden.
+pub(crate) fn exchange_cursor_image(
+    current: &mut Option<Arc<CursorImage>>,
+    incoming: &mut Option<Arc<CursorImage>>,
+) -> bool {
+    match (&*current, &*incoming) {
+        (Some(old), Some(new)) if Arc::ptr_eq(old, new) => return false,
+        (None, None) => return false,
+        _ => {}
+    }
+    core::mem::swap(current, incoming);
+    true
+}
+
 /// A GEM cursor framebuffer: the pin prepare_fb took on its buffer, its
 /// rows' offset and pitch and its size. The cursor task waits for the
 /// buffer's WRITE fences (the plane-state fence
@@ -6228,23 +6289,33 @@ pub struct GemCursor {
 }
 impl GemCursor {
     /// The rows as premultiplied ARGB8888 pixels.
-    pub(crate) fn read(&self) -> Option<CursorImage> {
-        let row = self.width as usize * 4;
-        let mut line = alloc::vec![0u8; row];
-        let mut pixels = Vec::with_capacity((self.width * self.height) as usize);
+    pub(crate) fn read(&self, previous: Option<Arc<CursorImage>>) -> Option<Arc<CursorImage>> {
+        // DCN30 has the larger of the two cursor sizes. The plane already
+        // checked its own limit. Keep row scratch off the domain heap.
+        const MAX: u32 = crate::amdgpu_dcn30_cursor::CURSOR_MAX;
+        if !(1..=MAX).contains(&self.width) || !(1..=MAX).contains(&self.height) {
+            return None;
+        }
+        let mut scratch = [0u8; MAX as usize * 4];
+        let line = &mut scratch[..self.width as usize * 4];
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact((self.width * self.height) as usize)
+            .ok()?;
         for y in 0..self.height {
             let at = u64::from(self.offset) + u64::from(y) * u64::from(self.pitch);
-            self.pin.placement().read_bytes(at, &mut line)?;
+            self.pin.placement().read_bytes(at, line)?;
             pixels.extend(
                 line.chunks_exact(4)
                     .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
             );
         }
-        Some(CursorImage {
+        CursorImage {
             width: self.width,
             height: self.height,
             pixels,
-        })
+        }
+        .share(previous)
     }
     /// The same commit's content: the same pin.
     pub(crate) fn same(&self, other: &Self) -> bool {
@@ -6329,7 +6400,8 @@ pub fn request_display_cursor_content(
     let Some(slot) = DRM_CURSORS.get(usize::from(display)) else {
         return false;
     };
-    let spawn = {
+    let update = CursorUpdate::prepare(content, || slot.lock().image.clone());
+    let (spawn, old_pending, retired) = {
         let mut c = slot.lock();
         // Pair admission with gate_presenters' pending-pin drain.
         if PRESENT_GATED.load(Ordering::Acquire) {
@@ -6337,25 +6409,28 @@ pub fn request_display_cursor_content(
         }
         DRM_CURSOR_OWNED.fetch_or(1 << display, Ordering::AcqRel);
         CONSOLE_CURSOR_STALE.fetch_and(!(1 << display), Ordering::AcqRel);
-        match content {
-            Some(CursorContent::Gem(gem)) => c.pending = Some((gem, position)),
-            Some(CursorContent::Image(image)) => {
-                c.pending = None;
-                if c.image.as_deref() != Some(&image) {
-                    c.image = Some(Arc::new(image));
-                    c.upload = true;
+        let old_pending = c.pending.take();
+        let retired = match update {
+            CursorUpdate::Gem(gem) => {
+                c.pending = Some((gem, position));
+                None
+            }
+            CursorUpdate::Image(mut image) => {
+                if exchange_cursor_image(&mut c.image, &mut image) {
+                    c.upload = c.image.is_some();
                 }
                 c.position = position;
+                image
             }
-            None => {
-                c.pending = None;
-                c.image = None;
-                c.position = position;
-            }
-        }
+        };
         c.dirty = true;
-        !core::mem::replace(&mut c.running, true)
+        (
+            !core::mem::replace(&mut c.running, true),
+            old_pending,
+            retired,
+        )
     };
+    drop((old_pending, retired));
     if spawn {
         crate::domain::spawn(drm_cursor_task(display));
     }
@@ -6366,15 +6441,15 @@ pub fn request_display_cursor_content(
 fn release_drm_cursors() {
     let owned = DRM_CURSOR_OWNED.swap(0, Ordering::AcqRel);
     for display in (0..DRM_CURSORS.len() as u8).filter(|d| owned & (1 << d) != 0) {
-        let (spawn, pending) = {
+        let (spawn, pending, image) = {
             let mut c = DRM_CURSORS[usize::from(display)].lock();
-            c.image = None;
+            let image = c.image.take();
             c.upload = false;
             c.dirty = true;
             let pending = c.pending.take();
-            (!core::mem::replace(&mut c.running, true), pending)
+            (!core::mem::replace(&mut c.running, true), pending, image)
         };
-        drop(pending);
+        drop((pending, image));
         if spawn {
             crate::domain::spawn(drm_cursor_task(display));
         }
@@ -6432,18 +6507,13 @@ async fn drm_cursor_task(display: u8) {
             if PRESENT_GATED.load(Ordering::Acquire) {
                 continue;
             }
-            let image = gem.read();
+            let previous = slot.lock().image.clone();
+            let mut image = gem.read(previous);
             let mut c = slot.lock();
             if c.pending.as_ref().is_some_and(|(p, _)| p.same(&gem)) {
                 c.pending = None;
-                match image {
-                    Some(image) => {
-                        if c.image.as_deref() != Some(&image) {
-                            c.image = Some(Arc::new(image));
-                            c.upload = true;
-                        }
-                    }
-                    None => c.image = None,
+                if exchange_cursor_image(&mut c.image, &mut image) {
+                    c.upload = c.image.is_some();
                 }
                 c.position = position;
             }

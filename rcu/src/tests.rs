@@ -470,6 +470,31 @@ fn smoke_rcu_expired_entries_leave_a_shared_segment() -> TestResult {
 }
 kernel_test_in!("rcu", smoke_rcu_expired_entries_leave_a_shared_segment);
 
+/// A wait can finish after a report queued the oldest segment but before
+/// another report queued the next one. The direct drain must not overtake
+/// the callbacks still queued from the first segment.
+fn smoke_rcu_wait_drains_queued_prefix_first() -> TestResult {
+    use crate::qsbr::{DeferBucket, OffloadQueue};
+    let log = DropLog::with_room_for(5);
+    let mut bucket = DeferBucket::new();
+    let queue = OffloadQueue::new();
+    for (id, epoch) in [1, 1, 2, 2, 3].into_iter().enumerate() {
+        // SAFETY: these nodes are private to the test and never published.
+        unsafe { bucket.push(log.node(id, epoch)) };
+    }
+    // SAFETY: epoch 1 passed, with no readers of any of these nodes.
+    unsafe { queue.push(bucket.advance(2, 0)) };
+    crate::qsbr::__test_reclaim_expired(&mut bucket, &queue, 3);
+    let ordered = log.is_in_order(4) && bucket.len() == 1 && queue.len() == 0;
+    crate::qsbr::__test_reclaim_expired(&mut bucket, &queue, 4);
+    let _ = queue.drain();
+    if !ordered || !log.is_in_order(5) {
+        return TestResult::Fail("explicit wait reordered callbacks or crossed its epoch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("rcu", smoke_rcu_wait_drains_queued_prefix_first);
+
 /// Destructors run in batches: `blimit`, or one in 128 of a longer queue, with
 /// the rest left for the next batch. A flood lifts the limit, until the queue
 /// is short again. The worker's turn is not limited in number.
@@ -922,8 +947,8 @@ fn smoke_rcu_retiring_a_lot_pushes_the_grace_period() -> TestResult {
     if many != 1 {
         return TestResult::Fail("requests do not follow the growth of the list");
     }
-    // An interrupt during the wait may have queued the first of them, and the
-    // wait destroys those behind the others.
+    // Check membership across concurrent callbacks here. The private
+    // bucket test covers the ordering of a queued prefix and direct drain.
     if !log.has_each_once(N) {
         return TestResult::Fail("the retired objects were not each destroyed once");
     }

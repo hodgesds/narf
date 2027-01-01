@@ -266,6 +266,10 @@ timeout. This is a scheduler wake deadline only: the application's absolute
 timeout survives syscall re-execution unchanged. Fully notifying sets keep
 their event-driven wait, including infinite waits without periodic retries.
 An empty or negative-only set waits only for its timeout or a signal.
+Each entry in a blocking poll has its own wait registration, including
+repeated descriptors and descriptors sharing a readiness queue. An entry
+with no requested events still receives errors and hangups while another
+entry for the same socket can wake independently on incoming data.
 
 Device ioctl dispatch passes an `IoctlContext` with guarded process-memory
 copies, the open description's O_NONBLOCK state, retained descriptor lookup
@@ -1517,6 +1521,13 @@ description accepts only Linux's path-safe command whitelist; other commands
 return `EBADF`. `F_GETFL` reads status from the shared open-file description.
 An `ioctl(2)` whose argument names a descriptor returns `EBADF` when that one is
 not open, unless Linux gives another errno for the request.
+GPU ioctls reserve space in both slot arrays under the table lock, then
+allocate storage for the shared open-file description after releasing the
+lock and before reporting the number. Exhausting the descriptor limit gives `EMFILE`.
+Failure to reserve the arrays or description gives `ENOMEM`. A failed copyout
+before installation releases the reservation without a close notification.
+Installation rechecks the reservation under the table lock. The slot arrays,
+descriptions and RCU directory remain accessible after the driver scope ends.
 Ordinary single-fd resolution uses a lazily initialized RCU directory of
 direct-indexed descriptor slots, including for tables shared by `CLONE_FILES`.
 Each task has a separate, cache-line-isolated ownership binding to its table;
@@ -1663,9 +1674,14 @@ before it collects and copies out events, as Linux `ep_poll` removes its wait
 entry before `ep_send_events`: an event that arrives while the task copies its
 events out wakes another sleeper, and no return path, a faulting copy-out
 included, leaves the node queued.
-The stall watchdog runs from the timer interrupt and asks no file whether it is
-ready, which may sleep or take what it reports: it reads the level that a file's
-wait queue publishes, and whether an epoll's ready list is empty.
+A watchdog worker scans parked tasks and prepares state dumps. Timer interrupts
+sample CPU progress and detect lockups. The worker reads the level published by
+a file's wait queue and checks whether an epoll ready list is empty. It avoids
+calling file readiness methods that may sleep or take a lock held by a stalled task.
+The epoll probe reports a wait when its ready list is nonempty at four
+consecutive checks during one park. A new park on the same descriptor or
+an empty list resets the count. A listed event may have been drained
+before collection, so the report alone cannot establish a lost wakeup.
 The task's record of a blocking wait's epoll descriptor, which the park
 routing, the stall watchdog and the park census read as "parked in
 `epoll_wait` on this fd", is scoped to the call as Linux's on-stack `ep_poll`
@@ -3056,15 +3072,21 @@ within one bucket.
 Legacy park-loop registration/refresh searches that bucket by task identity.
 Requeue merges a duplicate legacy registration for the same task/key in place.
 Generation-checked handles prevent stale cancellation from removing a reused
-slot. A requeue updates the saved key and handle under both bucket locks;
-unqueue revalidates that location after locking. A cross-bucket mover goes where
+slot. Aligned 32-bit loads read each futex word in one instruction. An ordinary
+requeue holds both bucket locks in ascending order for the optional comparison,
+wake selection and move. A missing page releases the locks for fault service
+and the comparison repeats under the locks. A failed comparison leaves both
+queues and their wake generations unchanged. Notification follows publication
+of the new locations and release of both locks. Unqueue revalidates the
+location after locking. A cross-bucket mover goes where
 its priority belongs, behind its equals; same-bucket movers keep their
 positions, matching Linux. The
 single-word wait stores its location inline; vector waits allocate a location
-array. Bucket arenas retain their high-water capacity for reuse. Each bucket
-counts the arrivals, and each entry has its number, so a requeue that has to
-sleep between two waiters moves only those that were there when it compared the
-word.
+array. Bucket arenas retain their high-water capacity for reuse. Wait storage,
+bucket growth and wake batches use fallible allocation outside bucket and cache
+locks. The locked operation checks space again before changing the queue.
+Each bucket numbers its arrivals. A PI requeue that sleeps between two waiters
+moves only waiters present when it compared the word.
 
 An absolute timeout of any futex wait belongs to its clock: when
 `CLOCK_REALTIME` is set, the deadline moves with it (Linux `futex_setup_timer`).
@@ -3337,6 +3359,13 @@ to the target's VMA count.
 `Identity` snapshots stop after PID validation and comm/effective credential
 lookup; `Statm` stops after the shared mm counters and exec-time text extent.
 Neither constructs argv, signal dispositions, fd metadata or a thread census.
+`ProcTaskOps::nonleader_tgid` maps an outer Linux TID to its group after
+checking the registered task and both TID bindings. Leaders and unknown
+numbers return `None`. The `ThreadStat(visible_tid)` query resolves the TID
+in the reader's PID namespace, checks membership and reports the member's
+CPU time and faults alongside the group's child counters. A process
+`Stat` query continues to sum the group.
+
 The per-task initialization installs memory's demand-page waiter. A fault
 competing with a live page claim parks its own-stack continuation, without
 holding mm locks, until that claim is published or cancelled. SIGKILL ends

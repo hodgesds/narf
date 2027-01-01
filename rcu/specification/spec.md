@@ -164,7 +164,7 @@ Global default per call site is chosen by the consumer; NARF picks:
   re-kicking each `EXPEDITE_REKICK_NS` (1 ms) while any lags. The
   target's handler calls `take_expedite_request()` and, when it returns
   true, `resched_current()`, so quiescence is reported at that CPU's next
-  poll boundary, or by its next tick from user mode (§3.7). Quiescence is
+  poll boundary or user-mode tick report (§3.7). Quiescence is
   never reported from an interrupt handler. The same marks and interrupts
   serve a grace period that deferred drops have waited for too long
   ("Overdue grace periods", §3.7).
@@ -304,13 +304,13 @@ sleep-pump step during a driver busy-wait) is not a quiescent point:
 the interrupted frame may hold driver gates, locks or raw RCU
 pointers.
 
-**Ticks from user mode (Linux `rcu_sched_clock_irq(user = 1)`).** A task
+**Ticks and user-mode returns (Linux `rcu_sched_clock_irq(user = 1)`).** A task
 computing in user mode reaches no poll boundary, and one preempted there
 returns through the scheduler's suppressed path, so poll boundaries alone
 leave its CPU holding every grace period open. The timer tick reports for it:
 
 ```rust
-// Tick exit path, when the tick interrupted user mode; reached through
+// Tick exit for user mode, or a deferred report at user return, through
 // scheduler::rcu_user_tick(), which leaves out nested rounds.
 pub fn report_quiescent_from_user_tick();
 ```
@@ -320,7 +320,10 @@ pub fn report_quiescent_from_user_tick();
   tasks. The executor frame below the task holds what it polls by ownership.
 - It reports nothing while a `ReadGuard` is live on the CPU, nor inside a
   nested round, for the reason given above. A tick that interrupted kernel
-  code reports nothing: that code may hold references no guard counts.
+  code reports nothing at that point. That code may hold references no
+  guard counts. Short syscalls can take every tick this way. For an own-stack
+  user task the tick sets a per-CPU flag. The next return to user mode on
+  that CPU consumes it after kernel work has unwound, with the same guards.
 - A kernel task preempted while it holds an RCU reference is not protected by
   the executor withholding its report: the next cooperative return on that CPU
   reports, and so does this tick. Preemptible kernel code holds such a
@@ -374,8 +377,8 @@ the way, and reports nothing before it ends.
 
 The request makes the asked CPU reschedule. The switch away from a preempted
 kernel task is not a quiescent state (`scheduler/` §4), so that CPU reports
-when another task returns to its executor cooperatively, or when the tick
-interrupts user mode.
+when another task returns to its executor cooperatively, when the tick
+interrupts user mode, or at a user return with a deferred tick.
 
 LINUX-GAP: Linux's grace-period kthread checks the age. Here that waits for a
 report, so a CPU asks nobody because of the age while it does not itself reach
@@ -524,7 +527,9 @@ rcu::run_offloaded_reclaim_for(worker: usize) -> usize;
   drain all worker queues before returning, so everything retired before
   the wait has been dropped, except an entry that a worker is destroying at
   that moment: its destructor has begun, and may still run when the wait
-  returns. That holds for what was retired on the caller's CPU.
+  returns. That holds for what was retired on the caller's CPU. When a
+  report has already queued an older segment, an explicit wait drains
+  that ready queue before taking newer expired entries from the bucket.
 - `barrier().await` (Linux `rcu_barrier`) waits for all of it: when it returns,
   the destructor of every object retired before the call has run to its end, on
   whichever CPU the object was retired. An entry is in a bucket, on a queue or

@@ -1717,7 +1717,7 @@ fn free_backing(backing: &Backing, byte_len: u64) {
 
 /// The backing of a placement that is gone, kept until VMID 0 has no
 /// translation of it left (`amdgpu_gart::release`).
-struct Unbound {
+pub(crate) struct Unbound {
     backing: Backing,
     dma: Option<narf_io::sg::PageList>,
     byte_len: u64,
@@ -1822,7 +1822,7 @@ impl Drop for GemPlacement {
             ),
             byte_len: self.byte_len,
         };
-        crate::amdgpu_gart::release(&binding, alloc::boxed::Box::new(unbound));
+        crate::amdgpu_gart::release(binding, unbound);
     }
 }
 
@@ -2433,6 +2433,25 @@ pub struct ScanoutPreparation {
     _gate: PlacementGuard,
 }
 
+impl PlacementGuard {
+    /// Take the fast path only when no prepare_fb move or eviction can
+    /// occur. Preserve the same placement exclusion through the real
+    /// commit, where pin_scanout still checks visibility and DCC alignment.
+    pub(crate) fn try_resident_scanout<'a>(
+        self,
+        mut objects: impl Iterator<Item = &'a narf_lib::tcb_arena::TcbArc<GemObject>>,
+    ) -> Result<ScanoutPreparation, Self> {
+        if objects.all(|bo| {
+            bo.card() == Some(self.card())
+                && bo.peek(|p| matches!(p.backing, Backing::Vram { .. } | Backing::Unmapped { .. }))
+        }) {
+            Ok(ScanoutPreparation { _gate: self })
+        } else {
+            Err(self)
+        }
+    }
+}
+
 /// amdgpu_dm_plane_helper_prepare_fb's amdgpu_bo_pin validation, ahead of
 /// the commit that pins: each of `objects` that has left VRAM (suspend's
 /// evict_all, or eviction for another allocation) and is not pinned moves
@@ -2447,29 +2466,23 @@ pub async fn prepare_scanout(
     objects: Vec<narf_lib::tcb_arena::TcbArc<GemObject>>,
 ) -> Result<ScanoutPreparation, FsError> {
     let gate = lock_placement_live(card).await?;
-    prepare_scanout_locked(gate, objects).await
+    prepare_scanout_locked(gate, objects.iter()).await
 }
 
 /// The caller resolves exact commit targets while holding this guard,
 /// outside a KMS spinlock. Errors occur before any KMS state/event change.
-pub(crate) async fn prepare_scanout_locked(
+pub(crate) async fn prepare_scanout_locked<'a>(
     gate: PlacementGuard,
-    mut objects: Vec<narf_lib::tcb_arena::TcbArc<GemObject>>,
+    objects: impl Iterator<Item = &'a narf_lib::tcb_arena::TcbArc<GemObject>> + Clone,
 ) -> Result<ScanoutPreparation, FsError> {
     let card = gate.card();
-    let mut unique: Vec<narf_lib::tcb_arena::TcbArc<GemObject>> = Vec::with_capacity(objects.len());
-    for object in objects.drain(..) {
-        if object.card() != Some(card) {
-            return Err(FsError::InvalidData);
-        }
-        if !unique
-            .iter()
-            .any(|other| narf_lib::tcb_arena::TcbArc::ptr_eq(other, &object))
-        {
-            unique.push(object);
-        }
+    if objects.clone().any(|object| object.card() != Some(card)) {
+        return Err(FsError::InvalidData);
     }
-    for object in &unique {
+    // Only a relocation needs an owned exclusion list. The caller keeps
+    // every target alive through placement and the final KMS check.
+    let mut unique = Vec::new();
+    for object in objects.clone() {
         // amdgpu_bo_pin's userptr refusal, and its refusal of an imported
         // buffer for a VRAM-only (dGPU) display domain.
         if object.is_userptr() {
@@ -2486,6 +2499,19 @@ pub(crate) async fn prepare_scanout_locked(
         // one created for GTT alone is still moved to VRAM (visible VRAM
         // unless NO_CPU_ACCESS) for scanout. The allowed domains keep
         // governing every other move, so they are widened for this move only.
+        if unique.is_empty() {
+            unique
+                .try_reserve_exact(objects.clone().count())
+                .map_err(|_| FsError::OutOfMemory)?;
+            for target in objects.clone() {
+                if !unique
+                    .iter()
+                    .any(|other| narf_lib::tcb_arena::TcbArc::ptr_eq(other, target))
+                {
+                    unique.push(target.clone());
+                }
+            }
+        }
         if let Err(error) = pin_relocate(&gate, object, &unique).await {
             // The commit is refused: let the card's other clients go on
             // before the report walks its buffers and writes the log.

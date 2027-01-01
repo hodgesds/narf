@@ -925,15 +925,14 @@ impl Hub {
     }
 
     fn wake_subscribers(&self) {
-        let wakers: Vec<Waker> = {
+        let mut wakers = [const { None }; SLOTS];
+        {
             let mut table = self.table.lock();
-            table
-                .slots
-                .iter_mut()
-                .filter_map(|s| s.waker.take())
-                .collect()
-        };
-        wakers.into_iter().for_each(Waker::wake);
+            for (dst, slot) in wakers.iter_mut().zip(&mut table.slots) {
+                *dst = slot.waker.take();
+            }
+        }
+        wakers.into_iter().flatten().for_each(Waker::wake);
     }
     /// First terminal reason wins; every parked waiter is woken.
     fn close(&self, reason: Closed) {
@@ -979,8 +978,10 @@ impl Hub {
             Delivery::MsiX { .. } | Delivery::Msi { .. } => None,
         }
     }
-    fn dispatch(&self, ivs: &[Iv]) {
-        let mut wakers = Vec::new();
+    fn dispatch(&self, ivs: &[Iv], inline: Option<&Waker>) {
+        // Dispatch can take each slot's waker only once under this lock.
+        let mut wakers = [const { None }; SLOTS];
+        let mut vacant = wakers.iter_mut();
         {
             let mut table = self.table.lock();
             for iv in ivs {
@@ -994,12 +995,22 @@ impl Hub {
                     self.dropped.fetch_add(1, Ordering::Relaxed);
                 }
                 slot.queue.push_back(*iv);
+                // Leave the vector task's own waiter installed. It polls
+                // immediately after releasing the engine. Other tasks,
+                // including a router retained across resume, need a wake.
+                if let (Some(current), Some(waiter)) = (inline, &slot.waker) {
+                    if current.will_wake(waiter) {
+                        continue;
+                    }
+                }
                 if let Some(waker) = slot.waker.take() {
-                    wakers.push(waker);
+                    if let Some(dst) = vacant.next() {
+                        *dst = Some(waker);
+                    }
                 }
             }
         }
-        wakers.into_iter().for_each(Waker::wake);
+        wakers.into_iter().flatten().for_each(Waker::wake);
     }
     fn stats(&self) -> Stats {
         let load = |v: &AtomicU64| v.load(Ordering::Relaxed);
@@ -1017,7 +1028,10 @@ impl Hub {
 }
 trait Port: Send + Sync {
     fn hub(&self) -> &Hub;
-    fn drain(&self) -> Result<usize, Closed>;
+    fn drain(&self) -> Result<usize, Closed> {
+        self.drain_for(None)
+    }
+    fn drain_for(&self, inline: Option<&Waker>) -> Result<usize, Closed>;
 }
 struct Shared<I: Io> {
     hub: Hub,
@@ -1059,12 +1073,12 @@ impl<I: Io> Port for Shared<I> {
     fn hub(&self) -> &Hub {
         &self.hub
     }
-    fn drain(&self) -> Result<usize, Closed> {
+    fn drain_for(&self, inline: Option<&Waker>) -> Result<usize, Closed> {
         let mut total = 0;
         for _ in 0..RESTARTS {
             // A busy engine: its holder re-checks `pending` once it lets go
             // (`redrain_if_pending`), so this waiter can park.
-            let Some((n, more)) = self.drain_once()? else {
+            let Some((n, more)) = self.drain_once(inline)? else {
                 return Ok(total);
             };
             total += n;
@@ -1089,7 +1103,7 @@ impl<I: Io> Port for Shared<I> {
 impl<I: Io> Shared<I> {
     /// One budgeted pass over the ring under the engine lock: IVs drained
     /// and whether more remain; `None` if another owner holds the engine.
-    fn drain_once(&self) -> Result<Option<(usize, bool)>, Closed> {
+    fn drain_once(&self, inline: Option<&Waker>) -> Result<Option<(usize, bool)>, Closed> {
         self.hub.closed()?;
         let Some(mut engine) = self.engine.try_lock() else {
             return Ok(None);
@@ -1121,7 +1135,7 @@ impl<I: Io> Shared<I> {
             hub.overflows
                 .fetch_add(u64::from(batch.overflow), Ordering::Relaxed);
             hub.drained.fetch_add(batch.count as u64, Ordering::Relaxed);
-            hub.dispatch(&ivs[..batch.count]);
+            hub.dispatch(&ivs[..batch.count], inline);
             total += batch.count;
             more = batch.more;
             if !more {
@@ -1200,6 +1214,58 @@ impl core::fmt::Debug for Handle {
     }
 }
 impl Handle {
+    /// Uses NARF's generation-tagged DrainWake (drivers/gpu/src/amdgpu_ih.rs,
+    /// https://github.com/hodgesds/narf at 52988f71d).
+    /// After the boot trap proof, hand the vector drain to the fence
+    /// router. The new generation samples once even if an edge raced the
+    /// handoff. The mailbox and drain have independent lifetimes: revoking
+    /// the mailbox must leave other sources live, and s0ix can replace
+    /// the drain while preserving subscriptions.
+    pub(crate) fn serve_fences(&self, router: impl Future<Output = ()> + Send + 'static) {
+        let Some(vector) = self.0.hub().vector() else {
+            narf_scheduler::spawn_in_domain(router, narf_lib::id::DomainId::DRIVER_2);
+            return;
+        };
+        let generation = self.0.hub().service.reset();
+        let handle = self.clone();
+        narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
+            vector,
+            async move {
+                handle.drain_and_route(generation, router).await;
+            },
+            narf_lib::id::DomainId::DRIVER_2,
+        );
+    }
+
+    async fn drain_and_route(&self, generation: u64, router: impl Future<Output = ()>) {
+        let mut router = core::pin::pin!(router);
+        let mut draining = true;
+        let mut routing = true;
+        core::future::poll_fn(|cx| {
+            if draining {
+                draining = self
+                    .0
+                    .hub()
+                    .service
+                    .poll_drain(generation, cx, || {
+                        self.0.drain_for(Some(cx.waker())).is_ok()
+                    })
+                    .is_pending();
+            }
+            // Fence retirement may release buffers and re-enter the driver.
+            // Run only after dropping both engine and mailbox locks.
+            if routing {
+                routing = router.as_mut().poll(cx).is_pending();
+            }
+            if draining || routing {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+    }
+
     /// Claim the only route for `source`. Subscribing before IH enable is
     /// allowed; a second live owner is `Busy`.
     pub fn subscribe(&self, source: Source) -> Result<Subscription, Error> {
@@ -1263,7 +1329,68 @@ impl core::fmt::Debug for Subscription {
             .finish_non_exhaustive()
     }
 }
+/// Detached single-source wait for the presenter while it lends OWNER
+/// to other users. Leave the IV queued for Scanout::poll_armed, which
+/// checks the display epoch and the hardware latch under OWNER.
+pub(crate) struct FlipWake {
+    port: Arc<dyn Port>,
+    generation: u64,
+    armed: Option<Waker>,
+}
+
+impl Future for FlipWake {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        let hub = this.port.hub();
+        let mut table = hub.table.lock();
+        let Some(slot) = table
+            .slots
+            .iter_mut()
+            .find(|s| s.generation == this.generation)
+        else {
+            return Poll::Ready(());
+        };
+        if !slot.queue.is_empty() || hub.closed().is_err() {
+            return Poll::Ready(());
+        }
+        if !slot.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            let prior = slot.waker.replace(cx.waker().clone());
+            drop(table);
+            drop(prior);
+            this.armed = Some(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for FlipWake {
+    fn drop(&mut self) {
+        let Some(w) = self.armed.as_ref() else { return };
+        let mut table = self.port.hub().table.lock();
+        if let Some(slot) = table
+            .slots
+            .iter_mut()
+            .find(|s| s.generation == self.generation)
+        {
+            if slot.waker.as_ref().is_some_and(|old| old.will_wake(w)) {
+                let prior = slot.waker.take();
+                drop(table);
+                drop(prior);
+            }
+        }
+    }
+}
+
 impl Subscription {
+    pub(crate) fn flip_wake(&self) -> FlipWake {
+        FlipWake {
+            port: self.inbox.port.clone(),
+            generation: self.generation(),
+            armed: None,
+        }
+    }
+
     pub fn source(&self) -> Source {
         self.source
     }

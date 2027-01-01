@@ -395,6 +395,14 @@ impl Superblock {
     /// Decode a superblock from a ≥4096-byte buffer read at
     /// [`SUPERBLOCK_OFFSET`]. Validates magic and the driver's hard limits.
     pub fn decode(buf: &[u8]) -> Result<Self, FsError> {
+        let (mut sb, chunks) = Self::decode_header(buf)?;
+        sb.sys_chunk_array = chunks.to_vec();
+        Ok(sb)
+    }
+
+    /// Check the same fields without allocating on a commit or abort.
+    /// The system chunk array is returned separately, borrowed from `buf`.
+    pub(crate) fn decode_header(buf: &[u8]) -> Result<(Self, &[u8]), FsError> {
         if buf.len() < SUPERBLOCK_SIZE {
             return Err(FsError::InvalidData);
         }
@@ -426,10 +434,7 @@ impl Superblock {
         }
         let sys_start = SYS_CHUNK_ARRAY_OFFSET;
         let sys_end = sys_start.checked_add(sys_len).ok_or(FsError::InvalidData)?;
-        let sys_chunk_array = buf
-            .get(sys_start..sys_end)
-            .ok_or(FsError::InvalidData)?
-            .to_vec();
+        let chunks = buf.get(sys_start..sys_end).ok_or(FsError::InvalidData)?;
 
         let mut csum = [0u8; CSUM_SIZE];
         csum.copy_from_slice(&buf[OFF_CSUM..OFF_CSUM + CSUM_SIZE]);
@@ -461,7 +466,7 @@ impl Superblock {
             return Err(FsError::Unsupported);
         }
 
-        Ok(Superblock {
+        let sb = Superblock {
             csum,
             fsid,
             devid,
@@ -484,7 +489,8 @@ impl Superblock {
             csum_type,
             root_level: *buf.get(OFF_ROOT_LEVEL).ok_or(FsError::InvalidData)?,
             chunk_root_level: *buf.get(OFF_CHUNK_ROOT_LEVEL).ok_or(FsError::InvalidData)?,
-            sys_chunk_array,
-        })
+            sys_chunk_array: alloc::vec::Vec::new(),
+        };
+        Ok((sb, chunks))
     }
 }

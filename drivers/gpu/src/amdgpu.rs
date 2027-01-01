@@ -90,6 +90,7 @@ use narf_capabilities::{CapError, CapOp};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, Lock as SharedRegistryLock, MmioRegion, Write,
 };
+use narf_filesystem::FsError;
 
 use crate::amdgpu_discovery::{self, IpBlock};
 
@@ -3753,35 +3754,33 @@ fn host_cpu() -> (bool, u16) {
 }
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
-    if CONTROLLER.lock().is_some() {
-        return Ok(());
-    }
     // The class-match backstop catches every PCI VGA controller;
     // reject non-AMD vendors so virtio-gpu / Bochs / Intel VGA
     // fall through to their own drivers.
     if device.id.vendor != AMD_VENDOR {
         return Err(narf_bus::ProbeError::NotForThisDriver);
     }
+    // Serialize the singleton check, requester configuration and
+    // publication. No registry lock is held over allocation or hardware.
+    static PROBE: narf_scheduler::device_lock::SleepingLock<()> =
+        narf_scheduler::device_lock::SleepingLock::new(());
+    let probe = PROBE.lock();
+    if CONTROLLER.lock().is_some() {
+        let current = *PCI_DEVICE.lock();
+        return if current
+            .is_some_and(|gpu| gpu.addr == device.addr && gpu.id.device == device.id.device)
+        {
+            Ok(())
+        } else {
+            Err(narf_bus::ProbeError::NotForThisDriver)
+        };
+    }
     narf_bus::pci::prepare_memory_probe(&cap, &device)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    crate::amdgpu_dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    narf_bus::pci::set_command(
-        &cap,
-        &device,
-        narf_bus::pci::cmd::MEM_SPACE
-            | narf_bus::pci::cmd::BUS_MASTER
-            | narf_bus::pci::cmd::INTX_DISABLE,
-    )
-    .map_err(|error| {
-        use core::fmt::Write as _;
-        let _ = writeln!(
-            narf_console::Writer,
-            "amdgpu: {:04x}:{:04x} enabling PCI command failed: {error:?}",
-            device.id.vendor,
-            device.id.device,
-        );
-        narf_bus::ProbeError::BadDevice
-    })?;
+    // prepare_memory_probe also parks BAR decoding. Discovery needs
+    // memory space, but no device-initiated transfers.
+    narf_bus::pci::set_command(&cap, &device, narf_bus::pci::cmd::MEM_SPACE)
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // SAFETY: caller-authority.
     let mut dev = match unsafe { AmdGpu::bring_up(&device, &cap) } {
         Ok(d) => d,
@@ -3837,6 +3836,19 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         dev.chip.revision,
         dev.chip.rev_id,
     );
+    crate::amdgpu_dma::configure(&device).map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    narf_bus::pci::set_command(&cap, &device, narf_bus::pci::cmd::BUS_MASTER).map_err(|error| {
+        let parked = narf_bus::pci::park_inherited_mastering(&cap, &device);
+        crate::amdgpu_dma::discard_probe(&device);
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: {:04x}:{:04x} enabling bus mastering failed {error:?}, parking {parked:?}",
+            device.id.vendor,
+            device.id.device,
+        );
+        narf_bus::ProbeError::BadDevice
+    })?;
     crate::amdgpu_rdna4::publish(rdna4);
     if rdna4.is_some() {
         crate::amdgpu_info::publish_rdna4_identity(crate::amdgpu_info::Rdna4Identity {
@@ -3848,6 +3860,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     *PCI_AUTHORITY.lock() = Some(cap);
     *PCI_DEVICE.lock() = Some(device);
     *CONTROLLER.lock() = Some(dev);
+    drop(probe);
     // One identity line, before anything can fail. On a machine that gets no
     // picture this is what says whether the driver bound at all, which ASIC
     // table it chose, and therefore which firmware bundle it is about to ask
@@ -4317,11 +4330,26 @@ fn claim_matching<R, E>(
 }
 
 /// Immutable discovery data only; deliberately does not expose GPU registers.
-pub(crate) fn info_snapshot() -> Option<crate::amdgpu_info::Snapshot> {
-    CONTROLLER
-        .lock()
-        .as_ref()
-        .map(crate::amdgpu_info::Snapshot::from_gpu)
+pub(crate) fn info_snapshot() -> Result<crate::amdgpu_info::Snapshot, FsError> {
+    // CONTROLLER forces atomic allocations. Reserve outside the lock, then
+    // recheck the size and copy all fields from the same controller.
+    let mut ip_blocks = Vec::new();
+    loop {
+        let needed = {
+            let controller = CONTROLLER.lock();
+            let gpu = controller.as_ref().ok_or(FsError::NotFound)?;
+            if ip_blocks.capacity() >= gpu.ip_blocks.len() {
+                ip_blocks.extend_from_slice(&gpu.ip_blocks);
+                return Ok(crate::amdgpu_info::Snapshot::from_gpu_with_blocks(
+                    gpu, ip_blocks,
+                ));
+            }
+            gpu.ip_blocks.len()
+        };
+        ip_blocks
+            .try_reserve_exact(needed)
+            .map_err(|_| FsError::OutOfMemory)?;
+    }
 }
 
 /// The size of the VBIOS image probe retained (`adev->bios_size`), if any.
@@ -4391,7 +4419,7 @@ mod navi22_ownership_tests {
             let claimed = is_navi48()
                 && claim_navi22(|_| Ok::<_, ()>(())).is_none()
                 && claim_navi48(|_| Ok::<_, ()>(())) == Some(Ok(()))
-                && info_snapshot().is_some_and(|info| info.did == u32::from(did));
+                && info_snapshot().is_ok_and(|info| info.did == u32::from(did));
             *CONTROLLER.lock() = None;
             DISCRETE_OWNED.store(false, Ordering::Release);
             if !claimed {
@@ -4407,7 +4435,7 @@ mod navi22_ownership_tests {
         let exclusive = with_controller(|_| true).is_none()
             && with_controller_mut(|_| true).is_none()
             && claim_navi48(|_| Ok::<_, ()>(())).is_none()
-            && info_snapshot().is_some_and(|info| info.did == u32::from(NAVI48))
+            && info_snapshot().is_ok_and(|info| info.did == u32::from(NAVI48))
             && is_navi48()
             && amdgpu_suspend_handler()
                 == Err(narf_power::device_pm::DeviceSuspendError::NotImplemented)
@@ -4441,7 +4469,12 @@ mod navi22_ownership_tests {
         }
         // Fake metadata uses null MMIO: any accidental legacy suspend access
         // faults rather than making this test appear to pass through zeros.
-        let gpu = crate::amdgpu_navi22_boot::tests::gpu();
+        let mut gpu = crate::amdgpu_navi22_boot::tests::gpu();
+        // Match the 39-entry discovery table seen during KWin startup.
+        let mut extra = gpu.ip_blocks[0];
+        extra.instance = 1;
+        gpu.ip_blocks.resize(39, extra);
+        let expected = gpu.ip_blocks.clone();
         let mailbox_blocked = gpu.mp1_mailbox_base().is_none();
         *CONTROLLER.lock() = Some(gpu);
         let prior_pm = PM_SUSPENDED.swap(false, Ordering::AcqRel);
@@ -4456,7 +4489,8 @@ mod navi22_ownership_tests {
             && with_controller(|_| true).is_none()
             && with_controller_mut(|_| true).is_none()
             && claim_navi22(|_| Ok::<_, ()>(())).is_none()
-            && info_snapshot().is_some_and(|info| info.did == u32::from(NAVI22))
+            && info_snapshot()
+                .is_ok_and(|info| info.did == u32::from(NAVI22) && info.ip_blocks == expected)
             && is_probed()
             && amdgpu_suspend_handler()
                 == Err(narf_power::device_pm::DeviceSuspendError::NotImplemented);
@@ -4487,7 +4521,7 @@ mod navi22_ownership_tests {
                 && claim_navi22(|_| Ok::<_, ()>(())).is_none()
                 && claim_navi48(|_| Ok::<_, ()>(())).is_none()
                 && claim_navi31(|_| Ok::<_, ()>(())) == Some(Ok(()))
-                && info_snapshot().is_some_and(|info| info.did == u32::from(did));
+                && info_snapshot().is_ok_and(|info| info.did == u32::from(did));
             *CONTROLLER.lock() = None;
             DISCRETE_OWNED.store(false, Ordering::Release);
             if !claimed {
@@ -4505,7 +4539,7 @@ mod navi22_ownership_tests {
             && claim_navi31(|_| Ok::<_, ()>(())).is_none()
             && claim_navi22(|_| Ok::<_, ()>(())).is_none()
             && claim_navi48(|_| Ok::<_, ()>(())).is_none()
-            && info_snapshot().is_some_and(|info| info.did == u32::from(NAVI31))
+            && info_snapshot().is_ok_and(|info| info.did == u32::from(NAVI31))
             && is_navi31();
         *CONTROLLER.lock() = None;
         DISCRETE_OWNED.store(false, Ordering::Release);

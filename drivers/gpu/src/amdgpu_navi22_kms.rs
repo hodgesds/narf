@@ -414,25 +414,35 @@ impl Kms {
     }
     /// Every CRTC that should show a sink: (CRTC, connector, requested mode).
     pub fn targets(&self) -> Vec<(usize, usize, Option<Timing>)> {
-        (0..MAX_CRTCS)
-            .filter_map(|d| {
-                let c = self.crtc_at(d)?;
-                let r = c.route?;
-                (c.active
-                    && self
-                        .connectors
-                        .get(r)
-                        .is_some_and(ConnectorState::lightable))
-                .then_some((d, r, c.requested))
-            })
-            .collect()
+        self.target_iter().collect()
+    }
+
+    fn target_iter(&self) -> impl Iterator<Item = (usize, usize, Option<Timing>)> + '_ {
+        (0..MAX_CRTCS).filter_map(move |d| {
+            let c = self.crtc_at(d)?;
+            let r = c.route?;
+            (c.active
+                && self
+                    .connectors
+                    .get(r)
+                    .is_some_and(ConnectorState::lightable))
+            .then_some((d, r, c.requested))
+        })
     }
     /// The next multi-stream step given the lit context's (CRTC, connector,
     /// timing) per stream. A context is wanted while a CRTC other than 0
     /// should show a sink; it relights whole on any change, as the group
     /// has no incremental add.
     pub fn next_group(&self, running: Option<&[(usize, usize, Timing)]>) -> GroupAction {
-        let targets = self.targets();
+        self.next_group_into(running, Vec::with_capacity(MAX_CRTCS))
+    }
+
+    pub(crate) fn next_group_into(
+        &self,
+        running: Option<&[(usize, usize, Timing)]>,
+        mut targets: Vec<(usize, usize, Option<Timing>)>,
+    ) -> GroupAction {
+        targets.extend(self.target_iter());
         let wanted = targets.iter().any(|t| t.0 != 0);
         match (running, wanted) {
             (Some(_), false) => GroupAction::Unlight,
@@ -454,8 +464,11 @@ impl Kms {
                 }
             }
             (None, true) => {
-                let key: Vec<_> = targets.iter().map(|t| (t.1, t.2)).collect();
-                if self.attempted_group.as_ref() == Some(&key) {
+                if self
+                    .attempted_group
+                    .as_ref()
+                    .is_some_and(|last| last.iter().copied().eq(targets.iter().map(|t| (t.1, t.2))))
+                {
                     GroupAction::Nothing
                 } else {
                     GroupAction::Light(targets)
@@ -553,58 +566,100 @@ pub fn vrr_capable(c: &ConnectorState) -> bool {
 /// connector may drive every CRTC (one DIG per stream, any pipe), as DC's
 /// `possible_crtcs`.
 pub fn publish() {
-    // DRM's atomic checks hold the card lock while inspecting KMS. Capture
-    // owned data here and release KMS before taking that lock: publication
-    // must not introduce the inverse KMS -> card order.
-    let (published, inventory, routes, off) = {
+    if publish_snapshot().is_err() {
+        use core::fmt::Write;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: no memory for connector snapshot, keeping previous KMS publication"
+        );
+    }
+}
+
+fn publish_snapshot() -> Result<(), alloc::collections::TryReserveError> {
+    // Keep every variable-length part in flat pre-reserved storage.
+    // After any unlocked growth recheck the whole inventory together.
+    // Card -> KMS is the atomic check order, so release KMS before
+    // taking the card lock.
+    let mut modes = Vec::new();
+    let mut edids = Vec::new();
+    let mut inventory = Vec::new();
+    let mut vrr = Vec::new();
+    let mut connectors = Vec::new();
+    let mut off = [false; MAX_CRTCS];
+    let published: [_; MAX_CRTCS] = loop {
         let kms = KMS.lock();
-        let published: Vec<_> = (0..MAX_CRTCS)
-            .map(|d| kms.published_at(d).cloned())
-            .collect();
-        let routes: Vec<_> = (0..kms.connectors.len()).map(|n| kms.crtc_of(n)).collect();
-        let off: Vec<_> = (0..MAX_CRTCS)
-            .filter(|&d| {
-                kms.crtc_at(d)
-                    .is_some_and(|c| c.shown.is_some() && !c.active)
-            })
-            .collect();
-        (published, kms.connectors.clone(), routes, off)
-    };
-    let crtcs: Vec<Option<crate::amdgpu_navi48_kms::Sink>> = published
-        .iter()
-        .map(|p| {
-            p.as_ref()
-                .map(|(edid, timing, offered)| crate::amdgpu_navi48_kms::Sink {
-                    edid,
-                    timing,
-                    offered,
-                })
-        })
-        .collect();
-    let connectors: Vec<crate::amdgpu_navi48_kms::RoutedConnector> = inventory
-        .iter()
-        .enumerate()
-        .map(|(n, c)| crate::amdgpu_navi48_kms::RoutedConnector {
-            index: n,
-            kind: c.kind,
-            // The whole EDID, extension blocks included (drm_edid_read).
-            edid: c
-                .present
-                .then_some(c.edid.as_slice())
-                .filter(|e| e.len() >= 128),
-            offered: if c.lightable() { &c.modes } else { &[] },
-            crtc: routes[n],
-            possible_crtcs: (1 << MAX_CRTCS) - 1,
-        })
-        .collect();
-    let vrr: Vec<bool> = inventory.iter().map(vrr_capable).collect();
-    with_card(|card| {
-        apply_card_vrr(card, &crtcs, &connectors, Some(&vrr));
-        for &d in &off {
-            crate::amdgpu_navi48_kms::set_crtc_active(card, d, false);
+        let count = kms.connectors.len();
+        let bytes = kms.connectors.iter().map(|c| c.edid.len()).sum::<usize>();
+        let timings = kms.connectors.iter().map(|c| c.modes.len()).sum::<usize>()
+            + (0..MAX_CRTCS)
+                .filter_map(|d| kms.published_at(d))
+                .map(|p| p.2.len())
+                .sum::<usize>();
+        if modes.capacity() < timings
+            || edids.capacity() < bytes
+            || inventory.capacity() < count
+            || vrr.capacity() < count
+            || connectors.capacity() < count
+        {
+            drop(kms);
+            modes.try_reserve_exact(timings)?;
+            edids.try_reserve_exact(bytes)?;
+            inventory.try_reserve_exact(count)?;
+            vrr.try_reserve_exact(count)?;
+            connectors.try_reserve_exact(count)?;
+            continue;
         }
+        for (n, c) in kms.connectors.iter().enumerate() {
+            let edid = edids.len();
+            if c.present && c.edid.len() >= 128 {
+                edids.extend_from_slice(&c.edid);
+            }
+            let start = modes.len();
+            if c.lightable() {
+                modes.extend_from_slice(&c.modes);
+            }
+            inventory.push((
+                c.kind,
+                kms.crtc_of(n),
+                edid..edids.len(),
+                start..modes.len(),
+            ));
+            vrr.push(vrr_capable(c));
+        }
+        break core::array::from_fn(|d| {
+            off[d] = kms
+                .crtc_at(d)
+                .is_some_and(|c| c.shown.is_some() && !c.active);
+            kms.published_at(d).map(|(edid, timing, offered)| {
+                let start = modes.len();
+                modes.extend_from_slice(offered);
+                (*edid, *timing, start..modes.len())
+            })
+        });
+    };
+    let crtcs = published.each_ref().map(|p| {
+        p.as_ref()
+            .map(|(edid, timing, offered)| crate::amdgpu_navi48_kms::Sink {
+                edid,
+                timing,
+                offered: &modes[offered.clone()],
+            })
     });
+    for (index, (kind, crtc, edid, offered)) in inventory.into_iter().enumerate() {
+        connectors.push(crate::amdgpu_navi48_kms::RoutedConnector {
+            index,
+            kind,
+            crtc,
+            edid: (!edid.is_empty()).then(|| &edids[edid]),
+            offered: &modes[offered],
+            possible_crtcs: (1 << MAX_CRTCS) - 1,
+        });
+    }
+    if let Some(index) = crate::amdgpu_navi22_cs::drm_card() {
+        publish_card(index, &crtcs, &connectors, &vrr, off);
+    }
     ACTIVE.store(true, Ordering::Release);
+    Ok(())
 }
 
 #[cfg(feature = "kernel-test")]
@@ -676,22 +731,33 @@ fn apply_card_vrr(
     // with the DCN-universal format list, and a cursor plane per CRTC
     // after them. What the display lights of them is its own admission
     // (`amdgpu_native_kms::display_admits_planes`).
-    let crtc_ids: alloc::vec::Vec<u32> = card.crtcs.iter().map(|c| c.id).collect();
-    card.native_planes = crate::drm_native_planes::dcn30_planes_for(&previous_planes, &crtc_ids);
+    let mut ids = [0; MAX_CRTCS];
+    let crtc_ids = &mut ids[..card.crtcs.len()];
+    for (id, crtc) in crtc_ids.iter_mut().zip(card.crtcs.iter()) {
+        *id = crtc.id;
+    }
+    card.native_planes = crate::drm_native_planes::dcn30_planes_for(&previous_planes, crtc_ids);
     card.overlay_formats = Some(&crate::amdgpu_navi48_kms::PLANE_FORMATS);
     card.gfx12_modifiers = false;
 }
 
-type CardState = narf_lib::tcb_arena::TcbArc<narf_lib::sync::IrqSafeSpinLock<Card>>;
-fn amdgpu_card() -> Option<(u32, Option<CardState>)> {
-    let index = crate::amdgpu_navi22_cs::drm_card()?;
-    Some((index, crate::drm_registry::mode_state(index)))
-}
-fn with_card(update: impl FnOnce(&mut Card)) {
-    let Some((index, state)) = amdgpu_card() else {
-        return;
+/// Publish one complete RDNA2 display snapshot on the registered card.
+pub(crate) fn publish_card(
+    index: u32,
+    crtcs: &[Option<crate::amdgpu_navi48_kms::Sink<'_>>],
+    connectors: &[crate::amdgpu_navi48_kms::RoutedConnector<'_>],
+    vrr: &[bool],
+    off: [bool; MAX_CRTCS],
+) {
+    let update = |card: &mut Card| {
+        apply_card_vrr(card, crtcs, connectors, Some(vrr));
+        for (d, dark) in off.into_iter().enumerate() {
+            if dark {
+                crate::amdgpu_navi48_kms::set_crtc_active(card, d, false);
+            }
+        }
     };
-    match state {
+    match crate::drm_registry::mode_state(index) {
         Some(state) => update(&mut state.lock()),
         None => {
             // The base amdgpu KMS ABI, as amdgpu_navi48_kms publishes it.
@@ -701,9 +767,15 @@ fn with_card(update: impl FnOnce(&mut Card)) {
                 crate::amdgpu_info_navi22::drm_version(),
             );
             update(&mut card);
-            crate::drm_registry::attach_mode_state(index, card);
+            if !crate::drm_registry::attach_mode_state(index, card) {
+                return;
+            }
         }
     }
+    // As in NARF drivers/gpu/src/amdgpu_navi48_kms.rs::with_card (6d7d1c5d63),
+    // notify after unlocking. The DRM helper takes the card lock to compare
+    // connector status and EDID and only reports changes to userspace.
+    crate::drm_connector_sysfs::hpd_irq_event(index);
 }
 
 // ── DRM requests (level-triggered; the monitor converges) ───────────────

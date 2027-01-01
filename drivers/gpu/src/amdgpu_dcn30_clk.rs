@@ -295,6 +295,9 @@ struct Engine<I: Io> {
     /// The last context's clocks and stream count, which a change of
     /// `memory_dpm` re-applies.
     requested: Option<(DcClocks, u8)>,
+    // Only the advisory zero-stream message can be recovered. Every
+    // command still waits for its reply before touching the mailbox.
+    late_display_off: bool,
     /// The memory DPM opt-in (`amdgpu_navi22_power_policy`'s `MemoryDpm`):
     /// until granted, DC's p-state support is withheld from PMFW and UCLK
     /// stays at its top level, the state `dcn3_update_clocks` sets without
@@ -338,13 +341,26 @@ impl<I: Io> Engine<I> {
         }
     }
     async fn command(&mut self, msg: u32, arg: u32) -> Result<u32, Error> {
-        self.settled().await?;
+        let previous = self.settled().await?;
+        if core::mem::take(&mut self.late_display_off) {
+            use core::fmt::Write;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi22 DAL late NumOfDisplays(0) reply {previous:#x}"
+            );
+        }
         self.access(|io| {
             io.write(RESPONSE, 0);
             io.write(ARGUMENT, arg);
             io.write(MESSAGE, msg);
         })?;
-        let response = self.settled().await?;
+        let response = match self.settled().await {
+            Err(Error::Timeout) if msg == DISPLAYS && arg == 0 => {
+                self.late_display_off = true;
+                return Err(Error::Timeout);
+            }
+            other => other?,
+        };
         // linux-lit: 1=DALSMC_Result_OK
         if response != 1 {
             use core::fmt::Write;
@@ -587,7 +603,14 @@ impl<I: Io> Engine<I> {
         }
         let resume = self.begin_runtime()?;
         let result = self.update_dc(new, displays, safe_to_lower).await;
-        self.state = if result.is_ok() {
+        // A dark display's count notification precedes every change to
+        // clocks. Its late reply need not permanently poison the owner.
+        // A failed floor or a cancelled transition remains terminal.
+        let late_off = displays == 0
+            && safe_to_lower
+            && self.late_display_off
+            && matches!(result, Err(Error::Timeout));
+        self.state = if result.is_ok() || late_off {
             resume
         } else {
             State::Failed
@@ -684,7 +707,8 @@ impl<I: Io> Engine<I> {
 }
 
 /// Exclusive DAL mailbox owner. Retains incomplete operations after future
-/// cancellation; a failed or cancelled transaction requires a GPU restart.
+/// cancellation. A late zero-stream reply is drained on the next
+/// command. Failed clock changes and cancellation require a GPU restart.
 #[derive(Debug)]
 pub struct ClockManager {
     engine: Engine<Mmio>,
@@ -737,6 +761,7 @@ impl ClockManager {
                 },
                 prev_p_state: true,
                 requested: None,
+                late_display_off: false,
                 memory_dpm: false,
             },
             dccg,

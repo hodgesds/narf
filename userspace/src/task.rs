@@ -260,12 +260,29 @@ pub(crate) fn abort_prepared_registration(owner: &Arc<Task>) {
     drop(removed);
 }
 
-/// One entry of [`Task::poll_files`]: the resolved file, the offset it had at
-/// poll entry, and the poll interest (`events`) mask. `None` when the fd named
-/// no open file. The events mask lets the park's authoritative re-check
-/// (`poll::installed_poll_files_ready`) query each fd's readiness for THIS
-/// poll's interest without the caller's userspace `pollfd` array.
-pub type PollFileSlot = Option<(TcbArc<dyn narf_filesystem::FileOps>, u64, u32)>;
+/// One entry of [`Task::poll_files`]. Each pollfd keeps its own wait key
+/// through re-execution and teardown, even when several share one file.
+#[derive(Clone)]
+pub struct PollFile {
+    pub ops: TcbArc<dyn narf_filesystem::FileOps>,
+    pub offset: u64,
+    /// The park recheck needs the requested events without reading userspace.
+    pub events: u16,
+    pub waiter: u64,
+}
+
+impl core::fmt::Debug for PollFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PollFile")
+            .field("offset", &self.offset)
+            .field("events", &self.events)
+            .field("waiter", &self.waiter)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An ignored or invalid descriptor has no file to hold.
+pub type PollFileSlot = Option<PollFile>;
 
 impl Task {
     /// Create and register a task under `tid`. The caller must have
@@ -1731,33 +1748,40 @@ pub fn check_hung_kernel_tasks(now_ns: u64, timeout_ns: u64, warnings: &AtomicU6
     hung
 }
 
-/// Parked tasks whose epoll set already reports a ready descriptor —
-/// `(tid, pid, epfd)` for each.
+/// Return `(tid, pid, epfd)` after four consecutive sightings of a listed
+/// event in a single park. The list can contain stale entries, so this is
+/// evidence to investigate, not proof that an event could be delivered.
 ///
-/// A task in this list has a registration on its set's ready list, which its
-/// own `epoll_wait` would deliver; it is nonetheless asleep. That
-/// is a stranded wakeup, and it is the one thing that distinguishes a
-/// genuinely idle system from a wedged one: both have zero runnable tasks
-/// and a flat forward-progress counter.
-///
-/// Without this, a lost edge on (say) a compositor's Wayland socket looks
-/// exactly like an idle desktop — every CPU halts, the stall watchdog's
-/// `runnable > 0` guard never trips, and nothing is ever reported.
+/// Like the poll probe below (NARF github.com/hodgesds/narf at 6d7d1c5d63,
+/// userspace/src/task.rs), track progress separately for each task. A busy
+/// thread can finish many waits on the same fd between watchdog samples.
 pub fn dbg_stranded_wakes() -> alloc::vec::Vec<(u64, u64, u32)> {
     let tasks = task_registry_snapshot();
     let mut out = alloc::vec::Vec::new();
     for t in tasks {
-        if !t.uctx.parked_in_syscall.load(Ordering::Relaxed) {
-            continue;
-        }
-        // `epoll_wait_fd` is stored biased by one so zero means "not in an
-        // epoll wait" (fd 0 is a legitimate epoll descriptor).
-        let encoded = t.uctx.epoll_wait_fd.load(Ordering::Relaxed);
+        let uc = &t.uctx;
+        let encoded = uc.epoll_wait_fd.load(Ordering::Acquire);
         if encoded == 0 {
             continue;
         }
         let epfd = (encoded - 1) as u32;
-        if crate::epoll::epoll_fd_has_listed(t.tid, epfd) {
+        let samples = &uc.dbg_epoll_ready_samples;
+        let seen = samples.load(Ordering::Relaxed);
+        if !uc.parked_in_syscall.load(Ordering::Relaxed)
+            || !crate::epoll::epoll_fd_has_listed(t.tid, epfd)
+        {
+            samples.store(0, Ordering::Relaxed);
+            continue;
+        }
+        // The task can publish another park during the fd lookup. Never
+        // overwrite its reset with a count carried over from a prior park.
+        let recorded = samples.compare_exchange(
+            seen,
+            seen.saturating_add(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        if recorded.is_ok() && seen >= 3 && uc.epoll_wait_fd.load(Ordering::Acquire) == encoded {
             out.push((t.tid, t.pid.load(Ordering::Relaxed), epfd));
         }
     }

@@ -54,7 +54,6 @@
 //! only around each emit attempt, never across a throttle wait.
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 
@@ -223,6 +222,22 @@ const SAMPLE_MAX_AGE_NS: u64 = 1_000_000; // linux: n/a (NARF poll policy)
 /// Maximum timer interval between writeback checks when a fence IRQ is delayed.
 const POLL_CAP_NS: u64 = 1_000_000; // linux: n/a (NARF poll policy)
 
+/// NARF's Jobs::published reconciles early completions (drivers/gpu/src/
+/// amdgpu_jobs.rs, https://github.com/hodgesds/narf at 52988f71d).
+/// The IRQ router adopts the signalling ring's writeback before waking
+/// waiters. Only a consumer asking for a device-wide snapshot needs to
+/// invalidate that snapshot on every interrupt. Publication already
+/// reconciled the new ticket with the ring's observed sequence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SampleReason {
+    Snapshot,
+    Published,
+}
+
+fn needs_sample(reason: SampleReason, age_ns: u64, changed: bool) -> bool {
+    age_ns >= SAMPLE_MAX_AGE_NS || (reason == SampleReason::Snapshot && changed)
+}
+
 /// `amdgpu_ctx_get_entity` for this ASIC: gfx ring 0, compute rings 0–3 on
 /// the one kernel compute queue, one entity per SDMA engine.
 pub fn ring_id(ip_type: u32, ip_instance: u32, ring: u32) -> Option<usize> {
@@ -360,7 +375,7 @@ pub struct Submitter {
 }
 
 /// The writeback remains authoritative even when the fence IRQ is delayed.
-async fn wait_for_progress(observed: u64, deadline: u64) {
+pub(crate) async fn wait_for_progress(observed: u64, deadline: u64) {
     let next_poll = narf_time::monotonic_ns().saturating_add(POLL_CAP_NS);
     crate::amdgpu_fence_navi22::wait_change(observed, deadline.min(next_poll)).await;
 }
@@ -382,6 +397,10 @@ impl Submitter {
     /// leave a query stale forever). Publication reconciles with the cached
     /// writeback even when an interrupt beat the drainer to the ledger.
     fn progress(&self) -> Option<[u32; RING_IDS]> {
+        self.refresh(SampleReason::Snapshot)
+    }
+
+    fn refresh(&self, reason: SampleReason) -> Option<[u32; RING_IDS]> {
         use core::sync::atomic::Ordering;
         if self.epoch != crate::amdgpu_fence_navi22::generation() {
             self.jobs.lock().finish(FsError::Canceled);
@@ -392,9 +411,14 @@ impl Submitter {
         }
         let now = narf_time::monotonic_ns();
         let changed = crate::amdgpu_fence_navi22::change_sequence();
-        if self.last_change.load(Ordering::Acquire) == changed
-            && now.saturating_sub(self.sampled_at.load(Ordering::Acquire)) < SAMPLE_MAX_AGE_NS
-        {
+        let age = now.saturating_sub(self.sampled_at.load(Ordering::Acquire));
+        if !needs_sample(
+            reason,
+            age,
+            self.last_change.load(Ordering::Acquire) != changed,
+        ) {
+            // An IRQ may have beaten publication. Sweep any resulting
+            // retirements even when no hardware sample is due.
             return jobs::record_progress(&self.jobs, self.card, |_| {});
         }
         let completed = match self.sample_progress() {
@@ -448,6 +472,11 @@ impl Submitter {
             crate::amdgpu_fence_navi22::notify_all();
             return None;
         };
+        // As with a full snapshot, a reset can race the writeback read.
+        if self.epoch != crate::amdgpu_fence_navi22::generation() {
+            self.jobs.lock().finish(FsError::Canceled);
+            return None;
+        }
         jobs::record_progress(&self.jobs, self.card, |jobs| jobs.observe_ring(id, seq))
             .map(|completed| completed[id])
     }
@@ -494,36 +523,15 @@ impl Submitter {
             wait_for_progress(observed, deadline_ns).await;
         }
     }
-    /// Linux `amdgpu_gfx_profile_ring_begin_use` on the GFX ring: the
-    /// first submission of a busy period takes the FULLSCREEN_3D profile
-    /// reference (`SetWorkloadMask` of DEFAULT|3D) and spawns the idle watch;
-    /// later submissions only bump the generation. A failed send rolls
-    /// the period back so the next submission retries; the submission
-    /// itself is never failed by a hint. Runs before admission, holding
-    /// no lock, so the mailbox transaction can never stall the submit
-    /// path's owners.
-    async fn begin_gfx_workload(&self) {
+    /// Queue the advisory FULLSCREEN_3D hint once per busy period. A
+    /// slow mailbox must not hold the first GFX job behind its timeout.
+    fn begin_gfx_workload(&self) {
         use crate::amdgpu_workload_profile::BeginUse;
-        if self.workload.lock().begin_use(narf_time::monotonic_ns()) != BeginUse::SendAndWatch {
-            return;
-        }
-        match switch_gfx_profile(true).await {
-            Ok(()) => {
-                // DRIVER_2: as gfx11's idle watch — sleep, workload
-                // scalars, SMU profile switch; no client state.
-                narf_scheduler::spawn_in_domain(
-                    workload_idle_watch(self.epoch),
-                    narf_lib::id::DomainId::DRIVER_2,
-                );
-            }
-            Err(error) => {
-                use core::fmt::Write;
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "amdgpu: navi22 workload mask set: {error:?}"
-                );
-                self.workload.lock().abort_begin_use();
-            }
+        if self.workload.lock().begin_use(narf_time::monotonic_ns()) == BeginUse::SendAndWatch {
+            narf_scheduler::spawn_in_domain(
+                workload_watch(self.epoch),
+                narf_lib::id::DomainId::DRIVER_2,
+            );
         }
     }
     /// Keep the profile for an outstanding GFX job, including a queued dependency.
@@ -535,14 +543,13 @@ impl Submitter {
         self.progress_ring(0).is_some() && self.jobs.lock().has_pending(0)
     }
 
-    /// Wait for a hardware fence (the throttle's older sequence), by
-    /// sampling writebacks. Unlike [`wait_for`](Self::wait_for), the
-    /// sequence is a ring sequence, not a scheduler ticket.
-    async fn wait_hw(&self, ticket: u64, deadline_ns: u64) -> Result<bool, FsError> {
+    /// A full ring waits only for its own oldest hardware sequence. Other
+    /// rings' writebacks cannot release its submission credit.
+    async fn wait_hw(&self, id: usize, seq: u32, deadline_ns: u64) -> Result<bool, FsError> {
         loop {
             let observed = crate::amdgpu_fence_navi22::change_sequence();
-            let completed = self.progress().ok_or(FsError::NoDevice)?;
-            if job_done(self.epoch, completed, ticket) {
+            let completed = self.progress_ring(id).ok_or(FsError::NoDevice)?;
+            if crate::amdgpu_fence_navi22::signaled(completed, seq) {
                 return Ok(true);
             }
             if narf_time::monotonic_ns() >= deadline_ns {
@@ -658,7 +665,6 @@ impl Submitter {
             return Err(FsError::InvalidData);
         }
         self.jobs.lock().prepare_emit(id)?;
-        let ibs: Vec<Ib> = submission.ibs.iter().map(Ib::from).collect();
         let page_table_base = vm.root_pde().ok_or(FsError::InvalidData)?;
         let pasid = vm.pasid().ok_or(FsError::NoSpace)?;
         let index = ring_index(self.epoch, id);
@@ -678,13 +684,15 @@ impl Submitter {
             self.jobs
                 .lock()
                 .published(job.ticket, u64::from(index) << 32 | u64::from(seq), 0);
-            let _ = self.progress();
+            let _ = self.refresh(SampleReason::Published);
             return Ok(());
         }
         let ring = RINGS[id].ok_or(FsError::InvalidData)?;
         if !fence_slot(id).is_some_and(|slot| self.reader.present(slot)) {
             return Err(FsError::InvalidData);
         }
+        let mut inline = [Ib::default(); 4];
+        let ibs = submission.native_ibs(&mut inline)?;
         // The IB runs in the client's VMID, but the outer ring runs in
         // VMID 0: what it writes for the job is at kernel addresses
         // (`amdgpu_gart::writes`).
@@ -792,7 +800,6 @@ impl Submitter {
             // and without the permit (dropped at the attempt's end).
             // The throttle sequence is a hardware fence, not a
             // scheduler ticket.
-            let oldest = u64::from(index) << 32 | u64::from(throttle);
             if narf_time::monotonic_ns() >= deadline {
                 return Err(FsError::Busy);
             }
@@ -800,11 +807,11 @@ impl Submitter {
                 // The backend refused the same slot after its fence was
                 // observed. Park before retrying an unchanged busy ring.
                 wait_for_progress(observed, deadline).await;
-            } else if !self.wait_hw(oldest, deadline).await? {
+            } else if !self.wait_hw(id, throttle, deadline).await? {
                 return Err(FsError::Busy);
             }
         }
-        let _ = self.progress();
+        let _ = self.refresh(SampleReason::Published);
         Ok(())
     }
 }
@@ -891,11 +898,12 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 // submission of a busy period sends the FULLSCREEN_3D
                 // workload mask and spawns the idle watch. Compute, SDMA
                 // and media submissions never touch the profile.
-                self.begin_gfx_workload().await;
+                self.begin_gfx_workload();
             }
             if vm.geometry() != crate::amdgpu_vm::Geometry::GMC11 {
                 return Err(FsError::InvalidData);
             }
+            let submission = submission.for_queue()?;
             let ticket = self.jobs.lock().reserve(id, health)?;
             let deps = crate::amdgpu_cs::elide_ordered_deps(
                 health.timeline((ticket >> 32) as u32, false),
@@ -905,7 +913,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             let job = crate::amdgpu_cs::QueuedJob {
                 order: None,
                 vm: vm.clone(),
-                submission: submission.clone(),
+                submission,
                 health: health.clone(),
                 deps,
                 update: vm.last_update(),
@@ -1157,8 +1165,15 @@ pub(crate) async fn reset_queue(
 /// installed Navi22 SMU. `Invalid` when no SMU is installed — Raphael's
 /// graphics coordinator shares this submitter and has no SMU 11.0.7
 /// mailbox — so the caller treats it as a skipped send, not a device error.
-async fn switch_gfx_profile(enable: bool) -> Result<(), crate::amdgpu_smu_navi22::Error> {
+async fn switch_gfx_profile(
+    epoch: u64,
+    enable: bool,
+) -> Result<(), crate::amdgpu_smu_navi22::Error> {
     let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    // Recovery can replace the engine while this task waits for SMU.
+    if current(epoch).is_none() {
+        return Err(crate::amdgpu_smu_navi22::Error::Invalid);
+    }
     let smu = slot
         .as_mut()
         .ok_or(crate::amdgpu_smu_navi22::Error::Invalid)?;
@@ -1167,6 +1182,32 @@ async fn switch_gfx_profile(enable: bool) -> Result<(), crate::amdgpu_smu_navi22
         enable,
     )
     .await
+}
+
+async fn workload_watch(epoch: u64) {
+    match switch_gfx_profile(epoch, true).await {
+        Ok(()) => workload_idle_watch(epoch).await,
+        Err(error) => {
+            use core::fmt::Write;
+            if current(epoch).is_none() {
+                return;
+            }
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi22 workload mask set failed {error:?}"
+            );
+            // A failed command undoes its PMFW reference. Coalesce
+            // repeated submissions through the normal idle interval.
+            narf_time::SleepUntil::new(
+                narf_time::Deadline::after_ns(crate::amdgpu_workload_profile::IDLE_TIMEOUT_NS)
+                    .as_instant(),
+            )
+            .await;
+            if let Some(submitter) = current(epoch) {
+                submitter.workload.lock().abort_begin_use();
+            }
+        }
+    }
 }
 
 /// Linux `amdgpu_gfx_profile_idle_work_handler`: after
@@ -1201,7 +1242,7 @@ async fn workload_idle_watch(epoch: u64) {
             ClearStep::Send(generation) => generation,
         };
         drop(submitter);
-        match switch_gfx_profile(false).await {
+        match switch_gfx_profile(epoch, false).await {
             Ok(()) => {
                 let Some(submitter) = current(epoch) else {
                     return;
@@ -1213,7 +1254,7 @@ async fn workload_idle_watch(epoch: u64) {
                         drop(submitter);
                         // A submission raced the clear: re-set the mask,
                         // then keep watching for the next idle second.
-                        if switch_gfx_profile(true).await.is_err() {
+                        if switch_gfx_profile(epoch, true).await.is_err() {
                             // PMFW kept the clear but never got the mask
                             // back; roll the period back so the next
                             // submission re-sends it, and stop watching.
@@ -1397,6 +1438,22 @@ fn withdraw_keeping(keep_media_sessions: bool, keep_vmids: bool) {
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn navi22_publish_reuses_irq_observations_until_poll_deadline() -> TestResult {
+        let fresh = SAMPLE_MAX_AGE_NS - 1;
+        assert!(!needs_sample(SampleReason::Published, fresh, true));
+        assert!(needs_sample(SampleReason::Snapshot, fresh, true));
+        for reason in [SampleReason::Published, SampleReason::Snapshot] {
+            assert!(!needs_sample(reason, fresh, false));
+            assert!(needs_sample(reason, SAMPLE_MAX_AGE_NS, false));
+            assert!(needs_sample(reason, SAMPLE_MAX_AGE_NS, true));
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/rdna2",
+        navi22_publish_reuses_irq_observations_until_poll_deadline
+    );
 
     fn navi22_cs_rejects_mixed_entities_before_submission() -> TestResult {
         let ib = crate::amdgpu_cs::Ib {

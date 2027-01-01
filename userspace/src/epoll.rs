@@ -320,15 +320,25 @@ impl core::fmt::Debug for EpollItem {
     }
 }
 
-/// Monotonic key source for persistent per-fd epoll waiters (Linux
-/// `eppoll_entry`). The top bit is forced set so an epoll subscription key can
-/// never collide with a task-id-keyed `poll(2)`/blocking waiter sharing the same
-/// Readiness cell's waiter map (task ids are small counters, never near 2^63).
-static EPOLL_SUB_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// A shared key space for per-entry poll and epoll waiters. Bit 63 keeps
+/// them separate from task ids and SIGIO subscriptions on the same cell.
+static SUB_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Reserve the whole poll set with one atomic operation. A single-file poll
+/// uses only its task id and needs no additional keys.
+pub(crate) fn subscription_ids(count: usize) -> impl Iterator<Item = u64> {
+    let base = if count == 0 {
+        0
+    } else {
+        SUB_SEQ.fetch_add(count as u64, core::sync::atomic::Ordering::Relaxed)
+    };
+    (0..count as u64).map(move |i| base.wrapping_add(i) | (1u64 << 63))
+}
 
 fn next_sub_id() -> u64 {
-    (EPOLL_SUB_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & (u64::MAX >> 1))
-        | (1u64 << 63)
+    subscription_ids(1)
+        .next()
+        .expect("reserved one subscription")
 }
 
 // ── EpollInstance — the core object ──────────────────────────────────
@@ -2638,9 +2648,8 @@ pub fn epoll_fd_has_ready(task: u64, epfd: u32) -> bool {
         .is_some_and(|inst| inst.has_deliverable(task))
 }
 
-/// Does the ready list of `task`'s epoll `epfd` hold a registration? For the
-/// stall watchdog's timer interrupt: no watched file is polled, no reference to
-/// one is taken and no lock is waited for.
+/// Does the ready list of `task`'s epoll `epfd` hold a registration? The
+/// watchdog worker takes no watched file reference and never polls a provider.
 pub(crate) fn epoll_fd_has_listed(task: u64, epfd: u32) -> bool {
     fd::try_with_table(task, |table| {
         table
@@ -3632,7 +3641,7 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                             // wakeups (immediate re-poll on TCP data instead
                             // of waiting out the deadline).
                             uc.net_io_wait.store(true, Ordering::Release);
-                            uc.epoll_wait_fd.store((epfd as u64) + 1, Ordering::Release);
+                            uc.record_epoll_park(epfd);
                             // Linux's epoll waiter sleeps on `ep->wq` only:
                             // every source wakes it through its own wait queue
                             // (`ep_poll_callback`). When every registration is
@@ -5502,9 +5511,11 @@ mod tests {
             .uctx
             .parked_in_syscall
             .store(true, Ordering::Release);
-        let reported = crate::task::dbg_stranded_wakes()
-            .iter()
-            .any(|&(tid, _, _)| tid == TID);
+        let reported = (0..4).any(|_| {
+            crate::task::dbg_stranded_wakes()
+                .iter()
+                .any(|&(tid, _, _)| tid == TID)
+        });
         fixture
             .task
             .uctx
@@ -5521,6 +5532,67 @@ mod tests {
         "userspace/epoll",
         smoke_epoll_wait_record_ends_with_the_call
     );
+
+    // NARF (github.com/hodgesds/narf, userspace/src/epoll.rs at 6d7d1c5d63)
+    // ParkFixture, with the repeated waits of Linux tools/perf/bench/epoll-wait.c.
+    fn smoke_epoll_watchdog_tracks_one_park() -> TestResult {
+        const TID: u64 = 0xE9_0A_51_03;
+        let Some(fixture) = ParkFixture::new(TID) else {
+            return TestResult::Fail("could not install the epoll fd");
+        };
+        let file = RaceFile::new(0, false, false);
+        let ops = file.clone() as TcbArc<dyn FileOps>;
+        if !fixture.ep.ctl_add(FD, &ops, 0, EPOLLIN, 0, &fixture.ep_ops) {
+            return TestResult::Fail("CTL_ADD failed");
+        }
+        let uc = &fixture.task.uctx;
+        let reported = || {
+            crate::task::dbg_stranded_wakes()
+                .iter()
+                .any(|&(tid, _, fd)| tid == TID && fd == fixture.epfd)
+        };
+        let publish = || {
+            file.mask.store(POLL_IN, Ordering::Release);
+            file.readiness.set(POLL_IN, 0);
+        };
+        let drain = || {
+            file.mask.store(0, Ordering::Release);
+            file.readiness.set(0, POLL_IN);
+            fixture.ep.collect_ready(TID, 1).is_empty()
+        };
+        // Each sample catches an event after it arrives and before collection.
+        // The fd and thread stay the same across every completed wait.
+        uc.parked_in_syscall.store(true, Ordering::Release);
+        for _ in 0..6 {
+            uc.record_epoll_park(fixture.epfd);
+            publish();
+            if reported() {
+                return TestResult::Fail("separate epoll waits counted as one stuck park");
+            }
+            if fixture.ep.collect_ready(TID, 1).len() != 1 || !drain() {
+                return TestResult::Fail("watchdog consumed an event or failed to drain");
+            }
+        }
+        // Even within one park another reader can drain the event.
+        uc.record_epoll_park(fixture.epfd);
+        publish();
+        if reported() || reported() || !drain() || reported() {
+            return TestResult::Fail("a drained ready list was reported as stuck");
+        }
+        publish();
+        for _ in 0..3 {
+            if reported() {
+                return TestResult::Fail("watchdog counted across an empty sample");
+            }
+        }
+        if !reported() || fixture.ep.collect_ready(TID, 1).len() != 1 {
+            return TestResult::Fail(
+                "one continuous park must be reported without consuming the event",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/epoll", smoke_epoll_watchdog_tracks_one_park);
 
     /// `ep_poll` takes its wait entry off the queue before `ep_send_events`
     /// copies anything out, so no return path can leave it queued. NARF

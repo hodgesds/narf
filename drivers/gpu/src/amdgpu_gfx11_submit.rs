@@ -1864,7 +1864,8 @@ impl Navi31Submitter {
             return Err(FsError::InvalidData);
         }
         self.jobs.lock().prepare_emit(id)?;
-        let ibs: Vec<Ib> = submission.ibs.iter().map(Ib::from).collect();
+        let mut inline = [Ib::default(); 4];
+        let ibs = submission.native_ibs(&mut inline)?;
         let page_table_base = vm.root_pde().ok_or(FsError::InvalidData)?;
         let pasid = vm.pasid().ok_or(FsError::NoSpace)?;
         let index = ring_index(self.epoch, id);
@@ -2170,6 +2171,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                 // watch. Compute submissions never touch the profile.
                 self.begin_gfx_workload().await;
             }
+            let submission = submission.for_queue()?;
             let ticket = self.jobs.lock().reserve(id, health)?;
             let deps = crate::amdgpu_cs::elide_ordered_deps(
                 health.timeline((ticket >> 32) as u32, false),
@@ -2179,7 +2181,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
             let job = crate::amdgpu_cs::QueuedJob {
                 order: None,
                 vm: vm.clone(),
-                submission: submission.clone(),
+                submission,
                 health: health.clone(),
                 deps,
                 update: vm.last_update(),

@@ -518,6 +518,95 @@ fn smoke_btrfs_superblock_single_request() -> TestResult {
 }
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_superblock_single_request);
 
+/// A failed FUA wrote only the sector with the checksum. Retrying with
+/// the error flag must not give the torn image a good checksum or overwrite
+/// the intact mirror. A new mount can still select the mirror.
+fn smoke_btrfs_torn_primary_preserves_mirror() -> TestResult {
+    let dev = recording(FIXTURE_MIRROR_SPARSE);
+    let Ok(vol) = mount_recording(&dev) else {
+        return TestResult::Fail("mirror fixture did not mount");
+    };
+    let primary = format::SUPERBLOCK_OFFSET;
+    let mirror = format::SUPERBLOCK_MIRROR_OFFSETS[1];
+    let previous = read_super_at(&dev.inner, mirror);
+    let mut next = read_super_at(&dev.inner, primary);
+    // The label straddles the first sector. Keep the generation unchanged
+    // so only a checksum check can distinguish this from a complete write.
+    next[format::OFF_LABEL] ^= 1;
+    next[format::OFF_LABEL + format::LABEL_SIZE - 1] ^= 1;
+    if crate::checksum::stamp_block(vol.csum_type(), &mut next).is_err() {
+        return TestResult::Fail("could not stamp the test superblock");
+    }
+    dev.tear_primary
+        .store(true, core::sync::atomic::Ordering::Release);
+    if !matches!(poll_once(vol.write_superblock(&next)), Some(Err(_))) || !vol.transaction_aborted()
+    {
+        return TestResult::Fail("the torn primary write did not abort");
+    }
+    let torn = read_super_at(&dev.inner, primary);
+    if torn[..512] != next[..512] || torn[512..] == next[512..] {
+        return TestResult::Fail("the primary did not retain the torn write");
+    }
+    if read_super_at(&dev.inner, mirror) != previous {
+        return TestResult::Fail("the abort propagated a torn primary to its mirror");
+    }
+    if !matches!(
+        poll_once(vol.read_raw_superblock()),
+        Some(Err(FsError::InvalidData))
+    ) {
+        return TestResult::Fail("a torn superblock could seed the next rewrite");
+    }
+    drop(vol);
+    let Ok(recovered) = mount_recording(&dev) else {
+        return TestResult::Fail("the intact mirror could not recover the mount");
+    };
+    if !matches!(poll_once(recovered.read_raw_superblock()), Some(Ok(_))) {
+        return TestResult::Fail("a valid backup failed source verification");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_torn_primary_preserves_mirror
+);
+
+/// The checksum alone cannot distinguish a stale, complete sector set.
+fn smoke_btrfs_stale_super_cannot_seed_commit() -> TestResult {
+    use narf_block::BlockDeviceSync;
+    let dev = recording(FIXTURE_MIRROR_SPARSE);
+    let Ok(vol) = mount_recording(&dev) else {
+        return TestResult::Fail("mirror fixture did not mount");
+    };
+    let primary = format::SUPERBLOCK_OFFSET;
+    let mirror = format::SUPERBLOCK_MIRROR_OFFSETS[1];
+    let backup = read_super_at(&dev.inner, mirror);
+    let mut stale = read_super_at(&dev.inner, primary);
+    stale[72..80].copy_from_slice(&vol.durable_gen().saturating_sub(1).to_le_bytes());
+    if crate::checksum::stamp_block(vol.csum_type(), &mut stale).is_err()
+        || dev.inner.write(primary / 512, 8, &stale).is_err()
+    {
+        return TestResult::Fail("failed to install stale superblock");
+    }
+    if !matches!(
+        poll_once(vol.read_raw_superblock()),
+        Some(Err(FsError::InvalidData))
+    ) || !vol.transaction_aborted()
+    {
+        return TestResult::Fail("accepted a stale superblock after mount");
+    }
+    if poll_once(vol.persist_super_error_flag()).is_none()
+        || read_super_at(&dev.inner, primary) != stale
+        || read_super_at(&dev.inner, mirror) != backup
+    {
+        return TestResult::Fail("error reporting republished a stale generation");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/btrfs",
+    smoke_btrfs_stale_super_cannot_seed_commit
+);
+
 // ── Finding 3: a reused block is detected against its parent ────────
 
 fn smoke_btrfs_verify_child_against_parent() -> TestResult {

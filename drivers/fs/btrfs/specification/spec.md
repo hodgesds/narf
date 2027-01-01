@@ -106,6 +106,13 @@ For an installed `narf.disks=root-rw` root, the accepted on-disk checksum
 algorithms are CRC32C and xxHash64. The selected algorithm covers the
 superblock, metadata blocks and data checksum items on write.
 
+Before reusing a superblock from disk, a verified mount checks its original
+checksum, physical offset, filesystem and member identity, geometry and
+generation. A damaged or stale source aborts the transaction. After an I/O
+failure, the best-effort rewrite of the filesystem error flag always verifies
+the checksum and requires the last durable generation and matching member
+accounting. Otherwise the mount stays aborted and leaves the mirrors intact.
+
 ```rust
 pub mod rw_gate {
     pub const WRITER_INCOMPAT: u64;      // = format::SUPPORTED_INCOMPAT_FLAGS

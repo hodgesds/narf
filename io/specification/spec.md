@@ -480,6 +480,12 @@ impl DmaDevice { pub fn with_iommu_domain(self, d: Arc<IommuDomain>) -> Self;
 impl DmaBuffer { pub fn iommu_domain_id(&self) -> Option<u16>; }
 ```
 
+The IOVA allocator stores disjoint ranges in an arena-backed B-tree keyed by
+first PFN. A top-down stream of GPU page mappings can insert below its last
+key without moving all higher ranges under the domain paging lock. The tree
+holds pending, live, tearing-down, quarantined and reserved ranges. Only live
+ranges are replayed when a requester attaches.
+
 IOVA allocation uses separate cached downward-search positions for 32-bit and
 wider windows (Linux `cached32_node` / `cached_node`). A missed fit below the
 cursor retries the complete mask-bounded window, including upper alignment

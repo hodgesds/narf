@@ -539,7 +539,7 @@ static CP_FAULTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 pub(crate) fn route_fences(
     ih: &crate::amdgpu_ih_navi22::Handle,
 ) -> Result<(), crate::amdgpu_ih_navi22::Error> {
-    use crate::amdgpu_ih_navi22::{source, Delivery};
+    use crate::amdgpu_ih_navi22::source;
     let mut subscriptions = ih.subscriptions();
     for from in [
         source::GFX_EOP,
@@ -593,22 +593,9 @@ pub(crate) fn route_fences(
             }
         }
     };
-    // amdgpu_fence_process runs from the IH vector's hard IRQ
-    // (amdgpu_ih_process → amdgpu_irq_dispatch → gfx_v10_0_eop_irq /
-    // sdma_v5_2_process_trap_irq): the router follows that vector.
-    match ih.delivery() {
-        Delivery::Msi { vector } | Delivery::MsiX { vector } => {
-            // Built-in domain scoping (#4011 S4): DRIVER_2 ("graphics").
-            narf_interrupts::irq_thread::spawn_irq_thread_in_domain(
-                vector,
-                router,
-                narf_lib::id::DomainId::DRIVER_2,
-            );
-        }
-        Delivery::Pending | Delivery::Polling => {
-            narf_scheduler::spawn_in_domain(router, narf_lib::id::DomainId::DRIVER_2);
-        }
-    }
+    // Linux amdgpu_ih_process dispatches gfx_v10_0_eop_irq and
+    // sdma_v5_2_process_trap_irq in the same interrupt service pass.
+    ih.serve_fences(router);
     Ok(())
 }
 /// Device loss and revoked authority stop the boot; any other failure of the

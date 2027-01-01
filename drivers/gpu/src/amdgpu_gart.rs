@@ -256,11 +256,14 @@ struct Window {
     uses: u64,
     /// Pages that had an entry, each with the change that cleared it.
     held: Vec<(u64, Held)>,
+    // One future retirement per mapped range and per client with a
+    // cached entry, even if evicted. Drop cannot allocate or fail.
+    outstanding: usize,
 }
 impl Window {
     /// Adopt what the rings reported. Returns the pages that may go now, to be
     /// dropped without the lock.
-    fn settle(&mut self) -> Vec<Held> {
+    fn settle(&mut self, freed: &mut [Option<Held>]) -> usize {
         // SAFETY: the report page is this window's own, and its first word is
         // aligned.
         let seen = unsafe { core::ptr::read_volatile(self.report.cpu_ptr_at::<u64>(0)) };
@@ -268,16 +271,17 @@ impl Window {
         if seen <= self.changed {
             self.flushed = self.flushed.max(seen);
         }
-        let mut freed = Vec::new();
+        let mut count = 0;
         let mut at = 0;
-        while at < self.held.len() {
+        while at < self.held.len() && count < freed.len() {
             if self.held[at].0 <= self.flushed {
-                freed.push(self.held.swap_remove(at).1);
+                freed[count] = Some(self.held.swap_remove(at).1);
+                count += 1;
             } else {
                 at += 1;
             }
         }
-        freed
+        count
     }
     /// The flush that a job carries if it uses an entry which changed last at
     /// `used`.
@@ -291,14 +295,17 @@ impl Window {
         &mut self,
         card: u32,
         page: u64,
-        bound: &mut Option<Arc<Binding>>,
+        bound: &mut Option<Bound>,
+        candidate: Option<Bound>,
     ) -> Result<(u64, Use), FsError> {
-        if bound.as_ref().is_some_and(|binding| binding.card != card) {
+        if bound.as_ref().is_some_and(|b| b.binding.card != card) {
             return Err(FsError::InvalidData);
         }
         let table = self.table.as_ref().ok_or(FsError::NoDevice)?;
         self.uses += 1;
-        if bound.as_ref().is_none_or(|binding| !binding.is_live()) {
+        if bound.as_ref().is_none_or(|b| !b.binding.is_live()) {
+            let mut fresh = candidate.ok_or(FsError::OutOfMemory)?;
+            let binding = Arc::get_mut(&mut fresh.binding).ok_or(FsError::InvalidData)?;
             let pte = vm::make_pte(page, table.flags)?;
             let free = if self.bindings.len() < FENCE_PAGES {
                 self.free.take(1)
@@ -322,21 +329,25 @@ impl Window {
                     evicted.entry
                 }
             };
-            let binding = Arc::new(Binding {
-                card,
-                entry,
-                live: AtomicBool::new(true),
-                changed: AtomicU64::new(self.changed),
-                users: AtomicU32::new(0),
-                last_use: AtomicU64::new(0),
-            });
+            binding.entry = entry;
+            binding.changed.store(self.changed, Ordering::Relaxed);
             table.write(entry, pte);
             self.fresh = self.fresh.max(entry + 1);
-            self.bindings.push(binding.clone());
-            *bound = Some(binding);
-            table.hdp.flush()?;
+            if bound.is_none() {
+                self.outstanding += 1;
+            }
+            if let Err(error) = table.hdp.flush() {
+                // A write may have reached the hub. Keep a non-live
+                // retirement record with the backing until a later flush.
+                self.clear(entry, 1);
+                *bound = Some(fresh);
+                return Err(error);
+            }
+            binding.live.store(true, Ordering::Release);
+            self.bindings.push(fresh.binding.clone());
+            *bound = Some(fresh);
         }
-        let binding = bound.as_ref().ok_or(FsError::InvalidData)?;
+        let binding = &bound.as_ref().ok_or(FsError::InvalidData)?.binding;
         binding.last_use.store(self.uses, Ordering::Relaxed);
         binding.users.fetch_add(1, Ordering::AcqRel);
         Ok((table.address(binding.entry), Use(binding.clone())))
@@ -359,14 +370,18 @@ impl Window {
             for entry in entry..entry + pages {
                 table.write(entry, 0);
             }
-            // It fails for a lost device alone: the pages then stay held.
-            let _ = table.hdp.flush();
+            // Do not reuse entries after a failed invalidation. A
+            // successful attach rewrites all entries before resuming.
+            if table.hdp.flush().is_err() {
+                self.table = None;
+            }
         }
         self.free.give(entry, pages);
     }
     /// Keep `page`, whose entries went with change `changed`, until a flush
     /// ran that came later. Returns it if one has.
     fn hold(&mut self, changed: u64, page: Held) -> Option<Held> {
+        self.outstanding -= 1;
         if changed <= self.flushed {
             return Some(page);
         }
@@ -375,7 +390,16 @@ impl Window {
     }
     /// Entries for `pages` pages of the driver's own from bus address `memory`
     /// on (`amdgpu_gart_map`). Returns their GPU address and the first entry.
-    fn map(&mut self, memory: u64, pages: u64) -> Result<(u64, u64), FsError> {
+    fn map(
+        &mut self,
+        backing: &mut Option<Box<DmaBuffer>>,
+        pages: u64,
+    ) -> Result<(u64, u64), FsError> {
+        let memory = backing
+            .as_ref()
+            .ok_or(FsError::InvalidData)?
+            .dma_addr()
+            .raw();
         let table = self.table.as_ref().ok_or(FsError::NoDevice)?;
         let entry = self.free.take(pages).ok_or(FsError::NoSpace)?;
         self.changed += 1;
@@ -387,8 +411,13 @@ impl Window {
         };
         let result = extent.write(table).and_then(|()| table.hdp.flush());
         let address = table.address(entry);
+        self.outstanding += 1;
         if let Err(error) = result {
             self.clear(entry, pages);
+            if let Some(memory) = backing.take() {
+                // No report can cover this change yet.
+                let _ = self.hold(self.changed, memory);
+            }
             return Err(error);
         }
         self.ranges.push(extent);
@@ -411,7 +440,7 @@ impl Window {
             return Err(FsError::InvalidData);
         }
         self.changed += 1;
-        for binding in core::mem::take(&mut self.bindings) {
+        for binding in self.bindings.drain(..) {
             binding.end(self.changed);
             self.free.give(binding.entry, 1);
         }
@@ -450,6 +479,52 @@ fn window(card: u32) -> Option<Shared> {
         .map(|(_, window)| window.clone())
 }
 
+// As in NARF lib/src/sync.rs::lock_with_spare_in (4bfd0e3332,
+// https://github.com/hodgesds/narf), grow outside the lock and recheck
+// the final snapshot. Every disjoint free interval except one needs a
+// live allocation separating it from the next.
+fn mapping_room(
+    shared: &Shared,
+    client: bool,
+) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'_, Window>, FsError> {
+    fn grow<T>(
+        shared: &Shared,
+        field: fn(&mut Window) -> &mut Vec<T>,
+        more: usize,
+    ) -> Result<(), FsError> {
+        let mut guard = narf_lib::sync::lock_with_spare_in(|| shared.lock(), field, more);
+        let v = field(&mut guard);
+        if v.capacity() - v.len() < more {
+            return Err(FsError::OutOfMemory);
+        }
+        Ok(())
+    }
+    loop {
+        let w = shared.lock();
+        let free = w.bindings.len() + w.ranges.len() + 2;
+        let retire = w.outstanding + 1;
+        if w.held.capacity() - w.held.len() < retire {
+            drop(w);
+            grow(shared, |w| &mut w.held, retire)?;
+        } else if w.free.0.capacity() < free {
+            let more = free - w.free.0.len();
+            drop(w);
+            grow(shared, |w| &mut w.free.0, more)?;
+        } else if client
+            && w.bindings.len() == w.bindings.capacity()
+            && w.bindings.len() < FENCE_PAGES
+        {
+            drop(w);
+            grow(shared, |w| &mut w.bindings, 1)?;
+        } else if !client && w.ranges.len() == w.ranges.capacity() {
+            drop(w);
+            grow(shared, |w| &mut w.ranges, 1)?;
+        } else {
+            return Ok(w);
+        }
+    }
+}
+
 /// Give card `card`'s window its entries. Call it before the card's queues
 /// take jobs, each time they start: entries of an earlier start are gone, and
 /// a page that had one is given another at its next use.
@@ -476,11 +551,15 @@ fn shared(card: u32, pages: u64) -> Result<Shared, FsError> {
         .map_err(|_| FsError::OutOfMemory)?;
     // SAFETY: the new page is this window's alone; its first word is aligned.
     unsafe { core::ptr::write_volatile(report.cpu_mut_ptr_at::<u64>(0), 0) };
-    let new = Arc::new(IrqSafeSpinLock::new(Window {
+    let mut free = Vec::new();
+    free.try_reserve_exact(1)
+        .map_err(|_| FsError::OutOfMemory)?;
+    free.push((1, pages - 1));
+    let new = Arc::try_new(IrqSafeSpinLock::new(Window {
         table: None,
         pages,
         report,
-        free: Free(alloc::vec![(1, pages - 1)]),
+        free: Free(free),
         fresh: 1,
         bindings: Vec::new(),
         ranges: Vec::new(),
@@ -488,10 +567,15 @@ fn shared(card: u32, pages: u64) -> Result<Shared, FsError> {
         flushed: 0,
         uses: 0,
         held: Vec::new(),
-    }));
-    let mut windows = WINDOWS.lock();
+        outstanding: 0,
+    }))
+    .map_err(|_| FsError::OutOfMemory)?;
+    let mut windows = narf_lib::sync::lock_with_spare(|| WINDOWS.lock(), 1);
     if let Some((_, window)) = windows.iter().find(|(c, _)| *c == card) {
         return Ok(window.clone());
+    }
+    if windows.len() == windows.capacity() {
+        return Err(FsError::OutOfMemory);
     }
     windows.push((card, new.clone()));
     Ok(new)
@@ -508,8 +592,17 @@ pub(crate) fn detach(card: u32) {
 /// Free what the flushes let go that ran on card `card`.
 pub(crate) fn settle(card: u32) {
     if let Some(window) = window(card) {
-        let freed = window.lock().settle();
-        drop(freed);
+        settle_window(&window);
+    }
+}
+
+fn settle_window(window: &Shared) {
+    loop {
+        let mut freed = [const { None }; 16];
+        let n = window.lock().settle(&mut freed);
+        if n < freed.len() {
+            return;
+        }
     }
 }
 
@@ -529,15 +622,10 @@ pub(crate) fn settle_after(card: u32, ticket: u64) {
 /// Asked directly before the job is made, with [`settle`] once it has ended.
 pub(crate) fn kernel_flush(card: u32) -> Option<(u64, u64)> {
     let shared = window(card)?;
-    let (freed, flush) = {
-        let mut window = shared.lock();
-        let freed = window.settle();
-        let table = window.table.as_ref();
-        let table = table.filter(|_| window.changed > window.flushed);
-        (freed, table.map(|table| (table.address(0), window.changed)))
-    };
-    drop(freed);
-    flush
+    settle_window(&shared);
+    let window = shared.lock();
+    let table = window.table.as_ref()?;
+    (window.changed > window.flushed).then(|| (table.address(0), window.changed))
 }
 
 /// System memory of the driver's own, with a range of a card's GART for as long
@@ -550,7 +638,7 @@ pub(crate) struct Range {
     address: u64,
     bytes: u64,
     /// `None` in its drop alone.
-    memory: Option<DmaBuffer>,
+    memory: Option<Box<DmaBuffer>>,
 }
 impl Range {
     /// `bytes` of memory, in whole pages, with entries in `card`'s window.
@@ -562,14 +650,15 @@ impl Range {
         let shared = window(card).ok_or(FsError::NoDevice)?;
         let memory =
             alloc_coherent(bytes as usize, DomainId::DRIVER_2).map_err(|_| FsError::OutOfMemory)?;
-        let bus = memory.dma_addr().raw();
-        let (address, entry) = shared.lock().map(bus, bytes / GPU_PAGE_SIZE)?;
+        let mut memory = Some(Box::try_new(memory).map_err(|_| FsError::OutOfMemory)?);
+        let (address, entry) =
+            mapping_room(&shared, false)?.map(&mut memory, bytes / GPU_PAGE_SIZE)?;
         Ok(Self {
             card,
             entry,
             address,
             bytes,
-            memory: Some(memory),
+            memory,
         })
     }
     /// The address in VMID 0. A job that uses it carries [`kernel_flush`].
@@ -594,7 +683,7 @@ impl Drop for Range {
     fn drop(&mut self) {
         // A range has a window, and windows stay.
         if let (Some(memory), Some(window)) = (self.memory.take(), window(self.card)) {
-            let freed = window.lock().unmap(self.entry, Box::new(memory));
+            let freed = window.lock().unmap(self.entry, memory);
             drop(freed);
         }
     }
@@ -648,7 +737,33 @@ impl Stage {
 
 /// The entry of a one-page backing, if it had one.
 #[derive(Debug)]
-pub(crate) struct Entry(IrqSafeSpinLock<Option<Arc<Binding>>>);
+pub(crate) struct Entry(IrqSafeSpinLock<Option<Bound>>);
+
+pub(crate) struct Bound {
+    binding: Arc<Binding>,
+    retire: Box<Option<crate::amdgpu_gem::Unbound>>,
+}
+impl core::fmt::Debug for Bound {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.binding.fmt(f)
+    }
+}
+impl Bound {
+    fn new(card: u32) -> Result<Self, FsError> {
+        let binding = Arc::try_new(Binding {
+            card,
+            entry: 0,
+            live: AtomicBool::new(false),
+            changed: AtomicU64::new(0),
+            users: AtomicU32::new(0),
+            last_use: AtomicU64::new(0),
+        })
+        .map_err(|_| FsError::OutOfMemory)?;
+        let retire = Box::try_new(None).map_err(|_| FsError::OutOfMemory)?;
+        Ok(Self { binding, retire })
+    }
+}
+
 impl Default for Entry {
     fn default() -> Self {
         Self(IrqSafeSpinLock::new(None))
@@ -656,16 +771,18 @@ impl Default for Entry {
 }
 impl Entry {
     /// The page had an entry. The caller then frees it with [`release`].
-    pub(crate) fn take(&self) -> Option<Arc<Binding>> {
+    pub(crate) fn take(&self) -> Option<Bound> {
         self.0.lock().take()
     }
 }
 
 /// Drop `page`, which `binding` maps, once no translation of it is left.
-pub(crate) fn release(binding: &Binding, page: Held) {
+pub(crate) fn release(mut bound: Bound, page: crate::amdgpu_gem::Unbound) {
+    let binding = &bound.binding;
+    *bound.retire = Some(page);
     // A binding has a window, and windows stay.
     if let Some(window) = window(binding.card) {
-        let freed = window.lock().unbind(binding, page);
+        let freed = window.lock().unbind(binding, bound.retire);
         drop(freed);
     }
 }
@@ -703,10 +820,27 @@ impl FenceBuffer {
         }
         let page = self.mapping.gpu_at(0).ok_or(FsError::InvalidData)?;
         let window = window(card).ok_or(FsError::NoDevice)?;
-        let mut bound = self.mapping.gart_entry().0.lock();
-        let result = window.lock().bind(card, page, &mut bound);
-        drop(bound);
-        let (address, used) = result?;
+        let entry = self.mapping.gart_entry();
+        // Window before entry throughout. A live cache hit does not
+        // allocate. Recheck after dropping both locks for a miss.
+        let cached = {
+            let mut w = window.lock();
+            let mut bound = entry.0.lock();
+            if bound.as_ref().is_some_and(|b| b.binding.is_live()) {
+                Some(w.bind(card, page, &mut bound, None)?)
+            } else {
+                None
+            }
+        };
+        let (address, used) = match cached {
+            Some(hit) => hit,
+            None => {
+                let fresh = Bound::new(card)?;
+                let mut w = mapping_room(&window, true)?;
+                let mut bound = entry.0.lock();
+                w.bind(card, page, &mut bound, Some(fresh))?
+            }
+        };
         let changed = used.0.changed.load(Ordering::Acquire);
         let earlier = self.used.lock().replace(used);
         drop(earlier);
@@ -730,13 +864,8 @@ pub(crate) fn writes(
         used = changed;
     }
     if let Some(window) = window(card) {
-        let (flush, freed) = {
-            let mut window = window.lock();
-            let freed = window.settle();
-            (window.flush(used), freed)
-        };
-        drop(freed);
-        writes.flush = flush;
+        settle_window(&window);
+        writes.flush = window.lock().flush(used);
     }
     Ok(writes)
 }

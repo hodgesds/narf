@@ -903,9 +903,9 @@ fn sync_point_publication_wakes_registered_waiters() -> TestResult {
     let count = Arc::new(Count(AtomicU32::new(0)));
     let waker = Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
-    let mut attached = core.wait_hint(2, true, u64::MAX);
-    let mut canceled = core.wait_hint(2, false, u64::MAX);
-    let mut raced = core.wait_hint(2, true, u64::MAX);
+    let mut attached = core.wait_hint(2, true, u64::MAX).expect("wait hint");
+    let mut canceled = core.wait_hint(2, false, u64::MAX).expect("wait hint");
+    let mut raced = core.wait_hint(2, true, u64::MAX).expect("wait hint");
     assert!(attached.as_mut().poll(&mut cx).is_pending());
     assert!(canceled.as_mut().poll(&mut cx).is_pending());
     drop(canceled);
@@ -921,7 +921,7 @@ fn sync_point_publication_wakes_registered_waiters() -> TestResult {
         Poll::Ready(Ok(true))
     ));
     assert!(!core.find_fence(2).unwrap().is_signalled());
-    let mut pending = core.wait_hint(2, false, u64::MAX);
+    let mut pending = core.wait_hint(2, false, u64::MAX).expect("wait hint");
     assert!(pending.as_mut().poll(&mut cx).is_pending());
     core.replace_fence(None);
     assert_eq!(count.0.load(Ordering::Relaxed), 2);

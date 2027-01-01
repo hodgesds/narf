@@ -52,6 +52,10 @@ pub trait ProcTaskOps: Sync {
     /// `get_proc_task`: it is there, alive or a zombie.
     fn exists(&self, task: u64) -> bool;
 
+    /// Group of a registered non-leader, by outer Linux TID. A leader
+    /// or an unknown number has no separate thread binding.
+    fn nonleader_tgid(&self, tid: u64) -> Option<u64>;
+
     /// Tells `task` from every other that has or had its number
     /// (`struct pid`); 0 if it is not there.
     fn instance(&self, task: u64) -> u64;
@@ -126,6 +130,10 @@ impl Drop for AllowAll {
 struct AllowAllOps;
 
 impl ProcTaskOps for AllowAllOps {
+    fn nonleader_tgid(&self, _tid: u64) -> Option<u64> {
+        None
+    }
+
     fn instance(&self, task: u64) -> u64 {
         task
     }

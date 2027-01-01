@@ -32,6 +32,91 @@ pub use aarch64::uaccess::access_user_u64_guarded;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::smap::access_user_u64_guarded;
 
+// One instruction with a fixed exception fixup, like Linux's
+// arch/{x86,arm64}/include/asm/uaccess.h. Unlike a recoverable copy,
+// this load never services a page fault. A zero-extended u32 cannot
+// collide with the failure sentinel. The error path rejoins the caller
+// through the same return address, including the SMAP close on x86.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".pushsection .text.narf_user_load32,\"ax\"",
+    ".global narf_user_load32",
+    "narf_user_load32:",
+    "mov eax, dword ptr [rdi]",
+    "ret",
+    ".global narf_user_load32_fault",
+    "narf_user_load32_fault:",
+    "mov rax, -1",
+    "ret",
+    ".popsection",
+);
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".pushsection .text.narf_user_load32,\"ax\"",
+    ".balign 4",
+    ".global narf_user_load32",
+    "narf_user_load32:",
+    "ldar w0, [x0]",
+    "ret",
+    ".global narf_user_load32_fault",
+    "narf_user_load32_fault:",
+    "mov x0, #-1",
+    "ret",
+    ".popsection",
+);
+
+unsafe extern "C" {
+    fn narf_user_load32(address: *const u32) -> u64;
+    fn narf_user_load32_fault() -> u64;
+}
+
+/// Redirect only a kernel data fault at the no-fault load instruction.
+/// Call before demand paging or instrumentation that might take a lock.
+#[inline]
+pub fn fixup_user_load32(pc: &mut u64) -> bool {
+    if *pc != narf_user_load32 as *const () as u64 {
+        return false;
+    }
+    *pc = narf_user_load32_fault as *const () as u64;
+    true
+}
+
+/// Load one aligned user word with acquire ordering. Return `None` on
+/// misalignment or a fault, even if the fault could be serviced.
+///
+/// # Safety
+/// The caller must validate all four bytes as a user address in the
+/// current address space. The x86 user-access window must be closed.
+#[inline]
+pub unsafe fn load_user_u32_nofault(address: *const u32) -> Option<u32> {
+    use core::sync::atomic::{compiler_fence, Ordering};
+    if address as usize & 3 != 0 {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    let flags: u64;
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: mask interrupts during the SMAP window. The only faulting
+    // access has a fixed fixup, so no context switch or migration can occur.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("pushfq", "pop {}", "cli", out(reg) flags);
+        x86_64::smap::stac();
+    }
+    // SAFETY: the caller checked the range. Both return paths close SMAP.
+    let value = unsafe { narf_user_load32(address) };
+    // SAFETY: restore the caller's IRQ state after closing the window.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        x86_64::smap::clac();
+        if flags & (1 << 9) != 0 {
+            core::arch::asm!("sti", options(nostack));
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+    u32::try_from(value).ok()
+}
+
 pub use routing::{
     current_domain_byte, current_routing, enter_domain_scope, exit_domain_scope, module_context,
     narf_arch_current_domain, replace_module_context, replace_routing,

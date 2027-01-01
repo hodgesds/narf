@@ -345,6 +345,20 @@ impl ProcTaskOps for TaskOps {
         task_of(task).is_ok()
     }
 
+    fn nonleader_tgid(&self, tid: u64) -> Option<u64> {
+        // Reverse NARF's proc_thread_list mapping (https://github.com/hodgesds/narf,
+        // userspace/src/handlers/compat.inc.rs at 9896421a87). Never fall
+        // back to a numerically matching scheduler task. Check both bindings
+        // and the registered Task in case a reap or exec overlaps lookup.
+        let task = crate::handlers::linux_tid_to_task_raw(tid)?;
+        let group = crate::handlers::task_to_pid_raw(task)?;
+        if group == tid || crate::handlers::task_to_linux_tid_raw(task) != Some(tid) {
+            return None;
+        }
+        crate::task::with_task_ref(task, |t| t.pid.load(Ordering::Relaxed))
+            .filter(|&pid| pid == group)
+    }
+
     /// The scheduler never uses the number of a task again.
     fn instance(&self, task: u64) -> u64 {
         task_of(task).unwrap_or(0)

@@ -157,10 +157,16 @@ The payload is a list of pages under one capability; no bounce buffer. The
 block layer, not the submitter, fits a request to the device: `queue::submit_sg`
 / `split_to_limits` classify it against `QueueLimits` (`fit`) and cut one that
 exceeds `max_transfer_bytes`, `max_segments` or `max_segment_bytes` into
-whole-block children (`child_ranges`, greedy per block, segments merged as
-the device sees them), issued all at once; `SplitCompletion` completes the
-parent when every child has, the first child error winning; dropping the
-parent future drops (cancels) outstanding children. `InvalidRange` is kept for
+whole-block children (`child_ranges`). In identity mode the splitter merges
+adjacent device addresses. With translated DMA, the driver maps a private
+view for its requester after splitting. The splitter checks the payload
+range, page offset and alignment without requiring any device addresses.
+It counts each touched page against the segment limit and bounds each
+child by the single-segment byte limit in case the mapping merges every
+page. Blocked DMA cannot submit. The children are issued all at once.
+`SplitCompletion` completes the parent when every child has, the first
+child error winning. Dropping the parent future drops (cancels)
+outstanding children. `InvalidRange` is kept for
 requests that can never conform: a segment misaligned to `dma_alignment`, a
 single block larger than the transfer limit, a range outside the device or the
 list. `BlockDevice::submit_sg`'s default refuses; devices without

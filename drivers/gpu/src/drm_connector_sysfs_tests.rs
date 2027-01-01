@@ -582,6 +582,64 @@ kernel_test_in!(
     smoke_drm_connector_forced_on_noedid_modes
 );
 
+/// Exercise the driver's publication path using the NARF connector fixture
+/// in drivers/gpu/src/drm_connector_sysfs_tests.rs (6d7d1c5d63). A compositor
+/// opening the card while HDMI is absent needs the reconnect event even
+/// when the monitor returns with exactly the same EDID.
+#[cfg(feature = "amdgpu")]
+fn smoke_navi22_hdmi_reconnect_uevent() -> TestResult {
+    use crate::amdgpu_navi22_kms::{publish_card, MAX_CRTCS};
+    use crate::amdgpu_navi48_kms::{connector_id, RoutedConnector};
+
+    let h = Harness::new(Card::new("amdgpu", "AMD GPU", (3, 0, 0)));
+    let edid = edid_blob(3);
+    let publish = |connected: bool| {
+        let hdmi = RoutedConnector {
+            index: 0,
+            kind: ConnectorType::HdmiA,
+            edid: connected.then_some(edid.as_slice()),
+            offered: &[],
+            crtc: None,
+            possible_crtcs: (1 << MAX_CRTCS) - 1,
+        };
+        publish_card(
+            h.index,
+            &[None; MAX_CRTCS],
+            &[hdmi],
+            &[false],
+            [false; MAX_CRTCS],
+        );
+    };
+    publish(true);
+    register_connectors(h.index);
+    let Some(hdmi) = h.node("HDMI-A-1") else {
+        return TestResult::Fail("missing HDMI connector");
+    };
+    let expected = [format!("{}", connector_id(0))];
+    let mut reader = UeventReader::new();
+    for (connected, status) in [(false, "disconnected\n"), (true, "connected\n")] {
+        if connected && h.state().lock().set_master(1).is_err() {
+            return TestResult::Fail("could not acquire DRM master while disconnected");
+        }
+        publish(connected);
+        if card_events(&h, &mut reader).as_deref() != Some(expected.as_slice())
+            || hdmi.attr_show("status").as_deref() != Some(status)
+        {
+            return TestResult::Fail("Navi22 HDMI change missing or stale");
+        }
+        publish(connected);
+        if card_events(&h, &mut reader).as_deref() != Some(&[][..]) {
+            return TestResult::Fail("unchanged Navi22 publication sent a duplicate event");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "amdgpu")]
+kernel_test_in!(
+    "drivers/gpu/drm_connector_sysfs",
+    smoke_navi22_hdmi_reconnect_uevent
+);
+
 /// `drm_helper_hpd_irq_event`: a connector whose status or EDID changed
 /// gets `HOTPLUG=1 CONNECTOR=<id>`; a pass with nothing new sends nothing;
 /// connectors leaving or joining the card take their devices with them and

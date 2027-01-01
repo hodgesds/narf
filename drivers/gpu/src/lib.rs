@@ -27,6 +27,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 #![feature(arbitrary_self_types)]
+#![feature(allocator_api)]
 
 extern crate alloc;
 

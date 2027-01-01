@@ -241,6 +241,47 @@ kernel_test_in!(
     smoke_drm_atomic_async_test_only_follows_linux
 );
 
+/// The committed plane snapshot is bounded by the plane's properties,
+/// independent of the number of times a request writes them. Exercise a
+/// signed destination and 16.16 source across repeated object entries.
+fn smoke_drm_async_repeated_plane_properties() -> TestResult {
+    use crate::drm_ioctl_bridge::check_async_properties;
+    let (mut card, fbs) = navi22_card(true);
+    card.set_primary_placement(
+        CRTC,
+        Some(crate::drm::card::Placement {
+            src: (7, 0, 1280, 720),
+            dst: (-3, 0, 1280, 720),
+        }),
+    );
+    let mut ids = [FB_ID; 32];
+    let mut values = [u64::from(fbs.next); 32];
+    ids[0] = CRTC_X;
+    values[0] = (-3i64) as u64;
+    ids[1] = 0x57; // SRC_X
+    values[1] = 7 << 16;
+    ids[16] = 0x5f; // IN_FENCE_FD
+    values[16] = u64::MAX;
+    values[17] = u64::from(fbs.shown);
+    ids[31] = CRTC_X;
+    values[31] = values[0];
+    let check = |card: &mut Card, values: &[u64]| {
+        check_async_properties(card, &[PRIMARY, PRIMARY], &[16, 16], &ids, values)
+    };
+    if check(&mut card, &values).is_err() {
+        return TestResult::Fail("repeated async FB_ID and unchanged placement");
+    }
+    values[31] = 0;
+    if check(&mut card, &values) != Err(FsError::InvalidData) {
+        return TestResult::Fail("late async placement change accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_async_repeated_plane_properties
+);
+
 /// Which rule refuses an async request: drm_atomic_set_property's (the
 /// properties, against the request's own earlier values), then
 /// amdgpu_dm_plane_atomic_async_check's (an overlay may flip, a cursor may

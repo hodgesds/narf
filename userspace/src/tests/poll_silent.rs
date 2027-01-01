@@ -124,7 +124,7 @@ impl narf_filesystem::FileOps for Provider {
         }
     }
     fn poll_readiness(&self) -> u32 {
-        narf_filesystem::POLL_OUT
+        narf_filesystem::POLL_OUT | self.cell.as_ref().map_or(0, |cell| cell.mask())
     }
     fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         match self.cell.as_ref() {
@@ -142,6 +142,91 @@ impl narf_filesystem::FileOps for Provider {
         self.deadline
     }
 }
+
+/// OpenSSH's clientloop.c and serverloop.c poll one connection for input
+/// and output separately. With an empty output queue the second events mask
+/// is zero. Deliver input only after ppoll has decided to sleep.
+/// Uses NARF's arm_then_scan fixture (userspace/src/tests/poll_silent.rs,
+/// https://github.com/hodgesds/narf at 6d7d1c5d63).
+fn duplicate_poll_entries_keep_read_wakeup() -> TestResult {
+    let fixture = Fixture::new();
+    let provider = TcbArc::new(Provider {
+        cell: Some(narf_lib::readiness::Readiness::new(0)),
+        rescan: false,
+        deadline: None,
+    });
+    let cell = provider.cell.as_ref().unwrap();
+    let input = fixture.install(provider.clone());
+    let mut fds = [input, PollFd { events: 0, ..input }];
+    let waker = counting_waker();
+    if crate::poll::install_poll_files(TASK, &fds).is_err() {
+        return TestResult::Fail("could not hold the repeated poll descriptor");
+    }
+    if !matches!(arm_then_scan(TASK, &mut fds, &waker), ArmedScan::Park(arms)
+        if arms.all_armed && !arms.needs_rescan)
+    {
+        return TestResult::Fail("an idle socket did not enter an event-driven wait");
+    }
+    let before = WAKES.load(Ordering::SeqCst);
+    cell.set(narf_filesystem::POLL_IN, 0);
+    if WAKES.load(Ordering::SeqCst) == before {
+        return TestResult::Fail("the zero-event pollfd overwrote the read wakeup");
+    }
+    if !matches!(arm_then_scan(TASK, &mut fds, &waker), ArmedScan::Ready(1))
+        || fds[0].revents != input.events
+        || fds[1].revents != 0
+    {
+        return TestResult::Fail("the two poll entries did not retain separate revents");
+    }
+    if cell.waiter_count() != 0 {
+        return TestResult::Fail("a repeated descriptor left a waiter after delivery");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/poll/silent",
+    duplicate_poll_entries_keep_read_wakeup
+);
+
+/// Re-arming after a spurious wake must reuse the same keys across the
+/// 64-entry scan boundary. An interrupted poll releases both aliases.
+fn poll_aliases_across_chunks_disarm_on_interrupt() -> TestResult {
+    let fixture = Fixture::new();
+    let provider = TcbArc::new(Provider {
+        cell: Some(narf_lib::readiness::Readiness::new(0)),
+        rescan: false,
+        deadline: None,
+    });
+    let cell = provider.cell.as_ref().unwrap();
+    let mut fds = [PollFd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; 65];
+    fds[0] = fixture.install(provider.clone());
+    fds[64] = fixture.install(provider.clone());
+    fds[64].events = 0;
+    for _ in 0..2 {
+        if crate::poll::install_poll_files(TASK, &fds).is_err()
+            || !matches!(
+                arm_then_scan(TASK, &mut fds, Waker::noop()),
+                ArmedScan::Park(_)
+            )
+            || cell.waiter_count() != 2
+        {
+            return TestResult::Fail("poll lost or duplicated a registration across scan chunks");
+        }
+    }
+    crate::poll::abort_interrupted(TASK, &fixture._task.uctx);
+    if cell.waiter_count() != 0 || !fixture._task.poll_files.lock().is_empty() {
+        return TestResult::Fail("an interrupted poll left an alias registered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/poll/silent",
+    poll_aliases_across_chunks_disarm_on_interrupt
+);
 
 /// Neither a durable provider nor a constant one (no cell, but nothing can
 /// change its readiness) arms a periodic timer; only a declared no-wake

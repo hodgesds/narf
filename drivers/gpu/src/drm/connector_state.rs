@@ -379,6 +379,17 @@ impl Card {
         modes
     }
 
+    /// Reading the EDID property needs only the blob's presence. Avoid
+    /// cloning or synthesizing its contents while checking an async flip.
+    pub(crate) fn connector_has_edid(&self, id: u32) -> bool {
+        self.connector(id).is_ok_and(|conn| {
+            !self.probed_gone(id)
+                && self
+                    .native_output(id)
+                    .map_or_else(|| !conn.modes.is_empty(), |native| native.edid.is_some())
+        })
+    }
+
     /// `connector->edid_blob_ptr`: the sink's EDID a native driver read,
     /// or the EDID synthesized from the first mode for a card without
     /// one; none for a connector forced off or sensed gone
@@ -425,16 +436,13 @@ impl Card {
     /// takes in all its connectors). A connector never routed keeps the
     /// `On` it was created with.
     pub fn update_legacy_modeset_state(&mut self) {
-        let routing: Vec<(u32, Option<u32>, bool)> = self
-            .connectors
-            .iter()
-            .map(|c| {
-                let crtc = self.routed_crtc(c);
-                let active = crtc.is_some_and(|id| self.crtc(id).is_ok_and(|crtc| crtc.enabled));
-                (c.id, crtc, active)
-            })
-            .collect();
-        for (id, crtc, active) in routing {
+        // Only connector_core changes below. The routes and CRTCs remain
+        // stable, so each flip can read them without a temporary routing Vec.
+        for i in 0..self.connectors.len() {
+            let connector = &self.connectors[i];
+            let id = connector.id;
+            let crtc = self.routed_crtc(connector);
+            let active = crtc.is_some_and(|id| self.crtc(id).is_ok_and(|crtc| crtc.enabled));
             let Some(core) = self.connector_core_mut(id) else {
                 continue;
             };
