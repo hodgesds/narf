@@ -324,8 +324,8 @@ pub fn pcie_unit(channel: u32) -> Option<&'static UnitDesc> {
 }
 
 /// A unit descriptor as parsed from a DT node, before validation.
-/// Discovery (`platform_from_dt`) is a named remainder; this is
-/// the validation it must pass, failing closed on anything the
+/// Discovery is `narf_bus::sysmmu_dt::discover`; this is the
+/// validation it must pass, failing closed on anything the
 /// design does not recognise.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DtUnitDesc<'a> {

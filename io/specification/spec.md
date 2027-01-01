@@ -241,6 +241,13 @@ pub mod sysmmu {
     //! DWC3 host translated-only with cited
     //! `Dwc3TranslationEvidence` + attached `Dwc3HostProven`
     //! domain (pool/identity never authorise host, #5682).
+    //! DT discovery lives in `narf_bus::sysmmu_dt` (#5735
+    //! remainder): whole-blob unit walk validated against the
+    //! inventory (mismatch/duplicate/malformed fail closed,
+    //! missing/unknown units reported), registry only from a
+    //! complete discovery, consumer `iommus` phandle lists
+    //! resolved to one group/channel (mixed refuses), fault
+    //! SPIs routed to their unit (fault-vs-secure [unknown]).
     pub enum DmaPolicy { Deny, Translated,
         RestrictedPool(RestrictedPoolGrant),
         PinnedCarveout { sunset: &'static str } }
