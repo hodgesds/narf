@@ -33,7 +33,12 @@
 //! quarantines the slot (it is not freed for reuse) until an
 //! explicit operator reset, because a device rewriting descriptor
 //! fields is exactly the DMA-integrity failure #5680 exists to
-//! contain.
+//! contain. A timed-out transfer quarantines the same way
+//! ([`Queue::timeout`]): the device may still own the descriptor
+//! and its buffers, so the slot cannot complete late or be reused
+//! until the operator reset that follows a controller reset /
+//! confirmed quiescence. Timeout is not cancellation and frees
+//! nothing.
 //!
 //! Silicon is unrun; this is the host/fixture model the datapath
 //! will drive. Doorbell masks are returned, never rung here.
@@ -80,6 +85,11 @@ pub enum QueueError {
     /// Read-back descriptor differs from the submitted one beyond
     /// the OCS byte; the slot is now quarantined.
     DescriptorTampered,
+    /// Completion arrived for a slot already quarantined by
+    /// timeout. Refused, and the slot stays quarantined: the
+    /// late read-back proves nothing about whether the device
+    /// has stopped touching the descriptor/buffers.
+    LateCompletion,
     /// Queue construction parameters are invalid.
     BadQueueShape,
 }
@@ -101,11 +111,22 @@ pub enum Completion {
     Failed(OcsStatus),
 }
 
+/// Why a slot is quarantined. Both reasons recover only via
+/// [`Queue::operator_reset_quarantine`]; they are kept distinct
+/// so the operator (and a late completion) can tell a device
+/// that rewrote its descriptor from one that merely never
+/// answered.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum QuarantineReason {
+    DescriptorTampered,
+    Timeout,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum SlotState {
     Free,
     InFlight { utrd: Utrd, op: Op },
-    Quarantined,
+    Quarantined(QuarantineReason),
 }
 
 /// Bounded transfer queue over the advertised slot count.
@@ -142,8 +163,16 @@ impl Queue {
     pub fn quarantined(&self) -> usize {
         self.slots
             .iter()
-            .filter(|s| matches!(s, SlotState::Quarantined))
+            .filter(|s| matches!(s, SlotState::Quarantined(_)))
             .count()
+    }
+
+    /// Why `slot` is quarantined, if it is.
+    pub fn quarantine_reason(&self, slot: u8) -> Option<QuarantineReason> {
+        match self.slots.get(slot as usize) {
+            Some(SlotState::Quarantined(reason)) => Some(*reason),
+            _ => None,
+        }
     }
 
     /// Build and occupy a slot for `request`. See module docs
@@ -259,13 +288,16 @@ impl Queue {
             .slots
             .get_mut(slot as usize)
             .ok_or(QueueError::NotInFlight)?;
+        if matches!(state, SlotState::Quarantined(QuarantineReason::Timeout)) {
+            return Err(QueueError::LateCompletion);
+        }
         let SlotState::InFlight { utrd, .. } = *state else {
             return Err(QueueError::NotInFlight);
         };
         let mut expected = utrd;
         expected.ocs = readback.ocs;
         if expected != *readback {
-            *state = SlotState::Quarantined;
+            *state = SlotState::Quarantined(QuarantineReason::DescriptorTampered);
             return Err(QueueError::DescriptorTampered);
         }
         *state = SlotState::Free;
@@ -275,12 +307,39 @@ impl Queue {
         })
     }
 
+    /// Time out the in-flight transfer on `slot`: quarantine it.
+    ///
+    /// The device may still DMA into the descriptor and buffers,
+    /// so nothing is freed and the slot is not reusable; a late
+    /// completion refuses with [`QueueError::LateCompletion`]
+    /// and leaves the quarantine in place. Only
+    /// [`Self::operator_reset_quarantine`] — after a controller
+    /// reset / confirmed quiescence, which this model does not
+    /// perform or claim — recovers the slot. Timing out a free,
+    /// already-quarantined, or out-of-range slot refuses with
+    /// [`QueueError::NotInFlight`] and changes nothing, so a
+    /// double timeout cannot silently re-quarantine or free.
+    pub fn timeout(&mut self, slot: u8) -> Result<(), QueueError> {
+        let state = self
+            .slots
+            .get_mut(slot as usize)
+            .ok_or(QueueError::NotInFlight)?;
+        if !matches!(state, SlotState::InFlight { .. }) {
+            return Err(QueueError::NotInFlight);
+        }
+        *state = SlotState::Quarantined(QuarantineReason::Timeout);
+        Ok(())
+    }
+
     /// Explicit operator reset: frees quarantined slots (and only
     /// quarantined ones — in-flight work is never silently
-    /// dropped). Deliberately not called by any automatic path.
+    /// dropped). The caller owns the controller reset /
+    /// quiescence confirmation that must precede this; the model
+    /// claims neither. Deliberately not called by any automatic
+    /// path.
     pub fn operator_reset_quarantine(&mut self) {
         for slot in &mut self.slots {
-            if matches!(slot, SlotState::Quarantined) {
+            if matches!(slot, SlotState::Quarantined(_)) {
                 *slot = SlotState::Free;
             }
         }

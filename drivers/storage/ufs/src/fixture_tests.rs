@@ -652,6 +652,61 @@ kernel_test_in!(
     fixture_queue_completion_and_quarantine
 );
 
+fn fixture_queue_timeout_quarantine() -> TestResult {
+    use crate::queue::{Completion, QuarantineReason, Queue, QueueError};
+    use narf_drivers_storage_core::ufs::OcsStatus;
+    let mut queue = Queue::new(2, 512).expect("queue");
+    let read = queue_request(Op::Read, Access::UnknownReadOnly);
+    let first = queue.submit(SysMmu::Attached, &read, None).expect("read");
+    let second = queue.submit(SysMmu::Attached, &read, None).expect("read2");
+    // Timeout quarantines: not in flight, not free, reason named.
+    kt_assert_eq!(queue.timeout(first.slot), Ok(()));
+    kt_assert_eq!(queue.in_flight(), 1);
+    kt_assert_eq!(queue.quarantined(), 1);
+    kt_assert_eq!(
+        queue.quarantine_reason(first.slot),
+        Some(QuarantineReason::Timeout)
+    );
+    kt_assert_eq!(queue.quarantine_reason(second.slot), None);
+    // Late completion refuses distinctly and leaves quarantine;
+    // double timeout refuses and changes nothing.
+    let mut done = first.utrd;
+    done.ocs = OcsStatus::Success;
+    kt_assert_eq!(
+        queue.complete(first.slot, &done),
+        Err(QueueError::LateCompletion)
+    );
+    kt_assert_eq!(queue.timeout(first.slot), Err(QueueError::NotInFlight));
+    kt_assert_eq!(queue.quarantined(), 1);
+    // The timed-out slot is not reused: queue is full while the
+    // other slot is in flight, even though one transfer is dead.
+    kt_assert_eq!(
+        queue.submit(SysMmu::Attached, &read, None),
+        Err(QueueError::QueueFull)
+    );
+    // Completing the live slot frees only that slot.
+    let mut done2 = second.utrd;
+    done2.ocs = OcsStatus::Success;
+    kt_assert_eq!(queue.complete(second.slot, &done2), Ok(Completion::Success));
+    let third = queue.submit(SysMmu::Attached, &read, None).expect("read3");
+    kt_assert_ne!(third.slot, first.slot);
+    // Timeout of an out-of-range slot refuses; a free slot on a
+    // fresh queue refuses too.
+    kt_assert_eq!(queue.timeout(31), Err(QueueError::NotInFlight));
+    let mut fresh = Queue::new(1, 512).expect("fresh");
+    kt_assert_eq!(fresh.timeout(0), Err(QueueError::NotInFlight));
+    // Operator reset recovers the timed-out slot and only it:
+    // the live third transfer stays in flight.
+    queue.operator_reset_quarantine();
+    kt_assert_eq!(queue.quarantined(), 0);
+    kt_assert_eq!(queue.quarantine_reason(first.slot), None);
+    kt_assert_eq!(queue.in_flight(), 1);
+    let fourth = queue.submit(SysMmu::Attached, &read, None).expect("read4");
+    kt_assert_eq!(fourth.slot, first.slot);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/ufs", fixture_queue_timeout_quarantine);
+
 // ── Carved narf_rootfs proposal (#5687 remainder) ─────────────────
 
 fn fixture_carve_proposal_matrix() -> TestResult {
