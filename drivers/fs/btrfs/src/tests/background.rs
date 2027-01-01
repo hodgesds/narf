@@ -15,7 +15,7 @@ use narf_scheduler::affinity::{Affinity, CpuId};
 static GO: AtomicBool = AtomicBool::new(false);
 static GO_WAKER: narf_lib::sync::IrqSafeSpinLock<Option<Waker>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
-/// 0 not started, 1 joined, 2 left, 3 could not join.
+/// 0 not started, 1 joined, 2 left, 3 could not join, 4 started on another CPU.
 static HOLDER: AtomicU8 = AtomicU8::new(0);
 static HOLDER_LEFT_ON: AtomicU32 = AtomicU32::new(u32::MAX);
 /// 0 pending, 1 done, 2 deadline, 3 error.
@@ -93,6 +93,10 @@ fn background_join_off_a_stuck_boot_cpu() -> Result<(), &'static str> {
     let held = vol.clone();
     narf_scheduler::spawn_with_spec(
         async move {
+            if narf_lib::percpu::current_cpu() as u32 != me {
+                HOLDER.store(4, Ordering::Release);
+                return;
+            }
             let Ok(op) = held.begin_data_op().await else {
                 HOLDER.store(3, Ordering::Release);
                 return;
@@ -105,7 +109,21 @@ fn background_join_off_a_stuck_boot_cpu() -> Result<(), &'static str> {
         },
         spec,
     );
-    narf_scheduler::poll_one_round();
+    // A scheduler round picks as many times as the initial queue length.
+    // A wake or a task that requeues can take another pick, so one round
+    // does not guarantee that our holder has run. Drive only setup here.
+    let started = wait_for(WAIT_SHORT, || {
+        narf_scheduler::poll_one_round();
+        HOLDER.load(Ordering::Acquire) != 0
+    });
+    if !started {
+        // A late first poll must not park forever holding the transaction.
+        GO.store(true, Ordering::Release);
+        return Err("the background task was never polled on the boot CPU");
+    }
+    if HOLDER.load(Ordering::Acquire) == 4 {
+        return Err("the background task started away from the boot CPU");
+    }
     if HOLDER.load(Ordering::Acquire) != 1 {
         return Err("the background task did not join the transaction on the boot CPU");
     }

@@ -6614,6 +6614,17 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         if buf.len() != self.nodesize() {
             return; // not a metadata node
         }
+        // The write has completed, so a reader can fetch this node from
+        // the device if we cannot cache it. Copy before taking the cache
+        // lock so a fragmented heap can provide scattered pages. A caller
+        // may hold the batch, so reclaim must stay out of the filesystem.
+        let _nofs = narf_memory::context::MemallocScope::nofs();
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(buf.len()).is_err() {
+            return;
+        }
+        copy.extend_from_slice(buf);
+        let node = Arc::new(copy);
         let mut cache = self.nodes.lock();
         // `epoch` is what this write left behind. If it has moved, another
         // write has touched the cache since — publishing now could put our
@@ -6622,7 +6633,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         if cache.epoch != epoch {
             return;
         }
-        let retired = cache.insert(logical, Arc::new(buf.to_vec()));
+        let retired = cache.insert(logical, node);
         drop(cache);
         drop(retired);
     }

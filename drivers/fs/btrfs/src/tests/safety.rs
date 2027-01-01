@@ -1350,6 +1350,16 @@ kernel_test_in!(
     smoke_btrfs_root_rw_write_allocates_chunk
 );
 
+/// These synchronous fixtures run thousands of mutations within a single
+/// test, without the executor's between-task drain. Return frees deferred
+/// under spinlocks between batches, while no filesystem locks are held.
+fn drain_metadata_frees(step: u32) {
+    if step % 64 == 0 {
+        while narf_memory::heap::drain_deferred_irq_frees() != 0 {}
+        narf_memory::slab::drain_over_watermark();
+    }
+}
+
 /// Metadata-heavy writes under `root-rw` until the 32 MiB metadata group
 /// would run out: the batch must keep back what its own commit needs, so the
 /// operation that would eat into it fails *before* staging, a METADATA chunk
@@ -1371,6 +1381,7 @@ fn smoke_btrfs_root_rw_metadata_reserve() -> TestResult {
     let result = (|| {
         let body: Vec<u8> = alloc::vec![0x6d; 3000];
         for i in 0..9000u32 {
+            drain_metadata_frees(i);
             let name = alloc::format!("m{i}");
             let f = match poll_once(vol.root().create(&name)) {
                 Some(Ok(f)) => f,
@@ -1439,6 +1450,7 @@ fn smoke_btrfs_root_rw_metadata_enospc_never_aborts() -> TestResult {
         let body: Vec<u8> = alloc::vec![0x65; 1500];
         let mut made = 0u32;
         loop {
+            drain_metadata_frees(made);
             let file = match poll_once(vol.root().create(&name(made))) {
                 Some(Ok(file)) => file,
                 Some(Err(FsError::NoSpace)) => break,
@@ -1469,6 +1481,7 @@ fn smoke_btrfs_root_rw_metadata_enospc_never_aborts() -> TestResult {
         }
         // A full filesystem can still delete...
         for i in 0..made / 4 {
+            drain_metadata_frees(i);
             if !matches!(poll_once(vol.root().unlink(&name(i))), Some(Ok(()))) {
                 return Err("unlink on a full filesystem failed");
             }
@@ -1550,6 +1563,7 @@ fn smoke_btrfs_root_rw_metadata_grows_ahead_of_need() -> TestResult {
             .early_metadata_chunks
             == 0
         {
+            drain_metadata_frees(made);
             let file = match poll_once(vol.root().create(&name(made))) {
                 Some(Ok(file)) => file,
                 _ => return Err("create failed although the device has room"),
