@@ -6,17 +6,31 @@
 # that is not GS201 hardware is "n", including the DT-board
 # pair `embedded` keeps (genet is the BCM2711 MAC, sdhci is
 # Pi-style SD storage; panther has neither — its storage is
-# UFS and its Wi-Fi is a Broadcom PCIe part, neither of which
-# has a selection surface yet).
+# UFS, which has no selection surface, and its Wi-Fi is the
+# Broadcom PCIe part selected by `brcm = "y"` below).
 #
-# M1 is framebuffer-console bring-up: no selectable driver is
-# GS201 hardware yet, so every key is "n" and the image is the
-# always-on core (the `minimal` shape) plus the platform /
-# serial / accel suppressions `minimal` does not express
-# (ThinkPad/System76/Samsung leaves, bcm2835 Pi leaves, Intel
-# NPU). As GS201 drivers land (UFS, DWC3 USB, brcmfmac, Panthor
-# GPU, ...), flip their keys to "y" here in the same change and
-# re-measure the packed image against the partition.
+# M1 was framebuffer-console bring-up with every key "n".
+# The GS201 drivers have since landed, and most have no
+# selection surface to flip: they live in always-linked
+# facades and register DT matches unconditionally (GS201
+# clocks/ACPM, pinctrl, regulators/PD, SysMMU, watchdog,
+# DWC3, DECON/DSIM/panel, Panthor, UFS, PCIe host, thermal,
+# touch/keys, MAX77759, NFC/GNSS/haptics/BT models, Exynos
+# HSI2C/SPI/UART) — they are in the image already, and "n"
+# keys below do not remove them. The one selectable key
+# that is GS201 hardware is wireless `brcm`: the BCM4389
+# Wi-Fi is a Broadcom PCIe part, and `brcm = "y"` emitted
+# `brcmfmac-module-only`, unclaiming every Broadcom PCIe
+# id. It is "y" now. Every other key remains "n" because
+# the hardware is not on panther: no NVMe/AHCI/SD storage
+# (UFS), no wired net, no AMD/Intel GPU (Panthor/Mali), no
+# HDA/ACP sound (AoC), no btusb/btintel (BCM4389 BT is
+# UART), no USB host class drivers needed for the DWC3
+# gadget, no ThinkPad/System76/Samsung-laptop or bcm2835
+# Pi leaves, no Intel NPU, no thunderbolt, no virtio.
+# Filesystems stay "n" for the selectable set (minix/
+# iso9660/fat/exfat): the rootfs is ext4, which is not a
+# selectable key.
 #
 # Honest limit, same as `minimal`/`embedded`: several families
 # (wireless, gpu, fs, sound, bluetooth, thunderbolt, usb,
@@ -83,7 +97,7 @@ bcm2835_aux_uart = "n"
 ath9k = "n"
 ath10k = "n"
 ath11k = "n"
-brcm = "n"
+brcm = "y"
 iwlwifi = "n"
 mt76 = "n"
 rtl = "n"
