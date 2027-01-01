@@ -3565,7 +3565,14 @@ legs plus a clean source/host TCPC role, trusted gauge, SOC at/above
 the 20% desk floor, temperature guard, healthy battery, no buck
 charging and no valid external VBUS input; the plan is the documented
 mode write only (no boost current field is established), and stopping
-boost is never gated.
+boost is never gated. `probe_readonly` orders whole-part probe
+identity-first, then gauge/charger/Type-C, projecting a
+power-supply status/capacity snapshot (`project_supply`; absent
+battery is `Unknown` with no capacity); `service_irq_readonly`
+dispatches TOP `INTSRC` (charger status + raw `CHG_INT`/`TOPSYS_INT`,
+unknown bits reported, MaxQ named only) and writes nothing — IRQ
+clear semantics, DT binding (overlay not in-tree), battery-model
+load and silicon validation remain named remainders.
 
 ## 4. Invariants & safety properties
 
