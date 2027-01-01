@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: NARF contributors
 
 use super::*;
-use alloc::vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -171,5 +170,4 @@ fn parse_node_admits_panther_shape() {
     // sibling drivers. Assert the claimed strings instead.
     assert_eq!(DT_COMPATIBLE[0], "samsung,exynos5-hsi2c");
     assert_eq!(DT_COMPATIBLE[1], "google,gs101-hsi2c");
-    let _ = vec![0u8; 0];
 }
