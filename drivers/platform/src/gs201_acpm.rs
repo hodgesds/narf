@@ -205,6 +205,20 @@ impl AcpmCensus {
         self.channels.iter().any(|use_| use_.channel == channel)
     }
 
+    /// The channel the tree states for the consumer at
+    /// `path` (exact full path, e.g. `/acpm_tmu`), when it
+    /// states one. Consumers bind through this instead of
+    /// hardcoding a channel number: mainline GS101 DVFS is
+    /// channel 0 while the stock GS201 tree states DVFS on
+    /// 1 and TMU on 9, so the number is tree data, not a
+    /// constant. A path the tree does not name is `None`.
+    pub fn channel_for_path(&self, path: &str) -> Option<u32> {
+        self.channels
+            .iter()
+            .find(|use_| use_.path == path)
+            .map(|use_| use_.channel)
+    }
+
     /// Structural checks a routing table must pass. An
     /// empty census (no ACPM in the tree) is valid: the
     /// seam then refuses every send as unknown-channel.
@@ -898,6 +912,19 @@ pub fn bound() -> Option<AcpmCensus> {
     BOUND.lock().clone()
 }
 
+/// The production seam consumers sit behind: the bound
+/// census, no transport, encoding unproven. Every send
+/// refuses [`AcpmError::EncodingUnproven`] before any
+/// transport is consulted, so wiring a consumer through
+/// this today cannot move a rail or a clock. Installing
+/// [`MailboxTransport`] and constructing a seam with
+/// `encoding_proven` is the evidenced silicon step, owned
+/// by whoever validates the encoding. `None` until an
+/// ACPM node has probed.
+pub fn bound_seam() -> Option<AcpmSeam<NoTransport>> {
+    bound().map(|census| AcpmSeam::new(census, None, false))
+}
+
 /// Register the DT matches. Probe records the census and
 /// logs it; it claims no MMIO and sends nothing — the
 /// transport installation is a later, evidenced step.
@@ -920,13 +947,38 @@ fn dt_probe(blob: &'static [u8], _path: &str) -> Result<(), narf_bus::ProbeError
     let census = census_dt(blob);
     match census.validate() {
         Ok(()) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  gs201-acpm: census bound ({} mfd buses, {} channels, \
-                 transport unproven, sends refused)",
-                census.mfd_buses.len(),
-                census.channels.len(),
-            );
+            // State whether the tree even shapes a mailbox
+            // plan, without claiming the windows: the plan
+            // is described for the install step, and sends
+            // keep refusing at the seam either way.
+            match census.mailbox_plan() {
+                Ok(plan) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  gs201-acpm: census bound ({} mfd buses, {} channels, \
+                         mailbox plan mailbox {:#x}+{:#x} sram {:#x}+{:#x} \
+                         initdata {:#x} described not claimed, \
+                         transport unproven, sends refused)",
+                        census.mfd_buses.len(),
+                        census.channels.len(),
+                        plan.mailbox.0,
+                        plan.mailbox.1,
+                        plan.sram.0,
+                        plan.sram.1,
+                        plan.initdata_base,
+                    );
+                }
+                Err(_) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  gs201-acpm: census bound ({} mfd buses, {} channels, \
+                         no usable mailbox plan in tree, \
+                         transport unproven, sends refused)",
+                        census.mfd_buses.len(),
+                        census.channels.len(),
+                    );
+                }
+            }
             *BOUND.lock() = Some(census);
             Ok(())
         }
