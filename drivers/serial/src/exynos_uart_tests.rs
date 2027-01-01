@@ -3,6 +3,7 @@
 
 use super::*;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_kernel_test::{kernel_test_in, TestResult};
 
 #[derive(Debug)]
 struct FakeRegs {
@@ -37,51 +38,68 @@ impl ExynosUartRegs for FakeRegs {
     }
 }
 
-#[test]
-fn divisor_exact_and_fractional() {
+fn smoke_exynos_uart_divisor() -> TestResult {
     // 48 MHz / 115200: D = 26.041.., UBRDIV 25, frac 1
     // (d16 = 417 rounded, 417/16 = 26 rem 1).
-    let d = divisor_for(48_000_000, 115_200).expect("divisor");
-    assert_eq!(d.ubrdiv, 25);
-    assert_eq!(d.ufracval, 1);
-    assert_eq!(d.achieved, 48_000_000 / 417);
+    let Some(d) = divisor_for(48_000_000, 115_200) else {
+        return TestResult::Fail("115200 divisor refused");
+    };
+    if d.ubrdiv != 25 || d.ufracval != 1 || d.achieved != 48_000_000 / 417 {
+        return TestResult::Fail("115200 divisor mismatch");
+    }
     // BT rate: 100 MHz / 3 Mbaud needs the fraction:
     // d16 = 33, UBRDIV 1, frac 1, achieved ~3.03 Mbaud.
-    let d = divisor_for(100_000_000, 3_000_000).expect("bt divisor");
-    assert_eq!(d.ubrdiv, 1);
-    assert_eq!(d.ufracval, 1);
-    assert_eq!(d.achieved, 100_000_000 / 33);
+    let Some(d) = divisor_for(100_000_000, 3_000_000) else {
+        return TestResult::Fail("bt divisor refused");
+    };
+    if d.ubrdiv != 1 || d.ufracval != 1 || d.achieved != 100_000_000 / 33 {
+        return TestResult::Fail("bt divisor mismatch");
+    }
     // Unrepresentable rates refuse.
-    assert_eq!(divisor_for(1_000_000, 3_000_000), None);
-    assert_eq!(divisor_for(0, 115_200), None);
-    assert_eq!(divisor_for(48_000_000, 0), None);
+    if divisor_for(1_000_000, 3_000_000).is_some()
+        || divisor_for(0, 115_200).is_some()
+        || divisor_for(48_000_000, 0).is_some()
+    {
+        return TestResult::Fail("unrepresentable divisor accepted");
+    }
+    TestResult::Pass
 }
+kernel_test_in!("drivers-serial", smoke_exynos_uart_divisor);
 
-#[test]
-fn configure_programs_8n1_fifo_and_divisor() {
+fn smoke_exynos_uart_configure() -> TestResult {
     let port = ExynosUart::new(FakeRegs::new(UTRSTAT_TXFE, 0), 48_000_000);
-    let achieved = port.configure(115_200).expect("configure");
-    assert_eq!(achieved, 48_000_000 / 417);
+    if port.configure(115_200) != Some(48_000_000 / 417) {
+        return TestResult::Fail("configure achieved mismatch");
+    }
     let log = port.regs.write_log();
-    assert!(log.contains(&(REG_ULCON, ULCON_CS8)), "{log:?}");
-    assert!(log.contains(&(REG_UFCON, UFCON_FIFOMODE | UFCON_RESETRX | UFCON_RESETTX)));
-    assert!(log.contains(&(REG_UBRDIV, 25)));
-    assert!(log.contains(&(REG_UFRACVAL, 1)));
+    if !log.contains(&(REG_ULCON, ULCON_CS8))
+        || !log.contains(&(REG_UFCON, UFCON_FIFOMODE | UFCON_RESETRX | UFCON_RESETTX))
+        || !log.contains(&(REG_UBRDIV, 25))
+        || !log.contains(&(REG_UFRACVAL, 1))
+    {
+        return TestResult::Fail("configure register sequence mismatch");
+    }
     // Unrepresentable baud programs nothing.
     let port = ExynosUart::new(FakeRegs::new(UTRSTAT_TXFE, 0), 1_000_000);
-    assert_eq!(port.configure(3_000_000), None);
-    assert!(port.regs.write_log().is_empty());
+    if port.configure(3_000_000).is_some() || !port.regs.write_log().is_empty() {
+        return TestResult::Fail("unrepresentable configure programmed registers");
+    }
+    TestResult::Pass
 }
+kernel_test_in!("drivers-serial", smoke_exynos_uart_configure);
 
-#[test]
-fn polled_tx_rx() {
+fn smoke_exynos_uart_polled_tx_rx() -> TestResult {
     let port = ExynosUart::new(FakeRegs::new(UTRSTAT_TXFE | UTRSTAT_RXDR, 0x41), 48_000_000);
-    assert!(port.tx_empty());
-    assert!(port.write_byte(0x42));
-    assert!(port.regs.write_log().contains(&(REG_UTXH, 0x42)));
-    assert_eq!(port.read_byte(), Some(0x41));
-
+    if !port.tx_empty() || !port.write_byte(0x42) {
+        return TestResult::Fail("polled tx failed");
+    }
+    if !port.regs.write_log().contains(&(REG_UTXH, 0x42)) || port.read_byte() != Some(0x41) {
+        return TestResult::Fail("polled tx/rx mismatch");
+    }
     let port = ExynosUart::new(FakeRegs::new(0, 0), 48_000_000);
-    assert!(!port.tx_empty());
-    assert_eq!(port.read_byte(), None);
+    if port.tx_empty() || port.read_byte().is_some() {
+        return TestResult::Fail("idle port reported ready");
+    }
+    TestResult::Pass
 }
+kernel_test_in!("drivers-serial", smoke_exynos_uart_polled_tx_rx);
