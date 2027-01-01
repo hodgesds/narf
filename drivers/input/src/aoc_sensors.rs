@@ -31,7 +31,7 @@
 //! non-HID devices (`hid_sensor_pub` covers HID only).
 //!
 //! Policy leans from the design, applied: accel (auto-rotate)
-//! + light (brightness) gate the desktop, the rest ride if
+//! and light (brightness) gate the desktop, the rest ride if
 //! the protocol gives them; streams are off by default with
 //! per-client subscription and rate caps; CHRE always-on
 //! context and hotword stay off; absent factory calibration
