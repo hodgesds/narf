@@ -3559,7 +3559,13 @@ plan additionally requires a trusted gauge, SOC below the 80% desk
 limit, battery temperature inside the guard band, valid input and a
 healthy battery detail. Stopping the charger is never gated. No
 battery model is loaded and no shunt value is guessed; both are named
-remainders until silicon/board data lands.
+remainders until silicon/board data lands. OTG VBUS boost is likewise
+denied by default behind `BoostGate` (#5682 remainder): same evidence
+legs plus a clean source/host TCPC role, trusted gauge, SOC at/above
+the 20% desk floor, temperature guard, healthy battery, no buck
+charging and no valid external VBUS input; the plan is the documented
+mode write only (no boost current field is established), and stopping
+boost is never gated.
 
 ## 4. Invariants & safety properties
 
