@@ -252,6 +252,19 @@ impl ProgArena {
         self.arena.kva()
     }
 
+    /// Kernel VA of byte 0 carrying this arena's MTE allocation tag.
+    ///
+    /// This is the address kernel code must dereference from inside a BPF
+    /// domain scope, where tag checking is synchronous. The plain
+    /// [`Self::kva`] reads as the untagged-kernel tag and faults against the
+    /// arena's tagged granules; it remains the right value for address
+    /// arithmetic and comparisons.
+    #[inline]
+    #[must_use]
+    pub fn tagged_kva(&self) -> u64 {
+        self.arena.tagged(self.arena.kva())
+    }
+
     /// Populate every page up to and including `page`, and return the frame
     /// backing `page` itself.
     ///
@@ -918,10 +931,12 @@ mod smokes {
             // Only a program's rights reach the arenas.
             let _scope = narf_memory::bpf_scope::enter();
             // SAFETY: both pages are populated and mapped RW for the arenas' lives.
+            // Tagged addresses: inside the scope, an untagged kernel pointer
+            // faults against each arena's MTE granules.
             unsafe {
                 (
-                    (first.kva() as *const u64).read_volatile(),
-                    (second.kva() as *const u64).read_volatile(),
+                    (first.tagged_kva() as *const u64).read_volatile(),
+                    (second.tagged_kva() as *const u64).read_volatile(),
                 )
             }
         };
@@ -1453,8 +1468,10 @@ mod smokes {
         let stored = {
             // Only a program's rights reach the arena.
             let _scope = narf_memory::bpf_scope::enter();
-            // SAFETY: populated and mapped RW for the arena's life.
-            unsafe { (arena.kva() as *const u64).read_volatile() }
+            // SAFETY: populated and mapped RW for the arena's life. Tagged
+            // address: inside the scope, an untagged kernel pointer faults
+            // against the arena's MTE granules.
+            unsafe { (arena.tagged_kva() as *const u64).read_volatile() }
         };
         if stored != 0x5A {
             return TestResult::Fail("a round-tripped handle did not reach the arena");
