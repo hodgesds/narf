@@ -210,3 +210,79 @@ kernel_test_in!(
     "drivers/fs/btrfs/commit",
     smoke_btrfs_abandoned_data_write_returns_its_extent
 );
+
+/// The inflight hold is registered before the batch lock drops: pause a
+/// writer after its carve with the lock still held, and the carved extent
+/// is already withheld, while a commit cannot flush the batch underneath
+/// it. Registering the hold after dropping the guard would leave a window
+/// where a commit flushes the batch with the extent neither staged nor
+/// withheld, and a later allocator hands the same range out again.
+fn carve_hold_visible_under_batch_lock() -> Result<(), &'static str> {
+    use core::sync::atomic::Ordering;
+    use narf_filesystem::FsInstance;
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount_writable(device.clone()).map_err(|_| "fixture did not mount")?;
+    let root = vol.root();
+    let data = pattern(6, 96 * 1024);
+    let file = match poll_once(root.create("carved")) {
+        Some(Ok(file)) => file,
+        _ => return Err("create failed"),
+    };
+    crate::volume::CARVE_HELD.store(false, Ordering::Release);
+    crate::volume::CARVE_HOLD.store(true, Ordering::Release);
+    let mut writing = alloc::boxed::Box::pin(file.write(0, &data));
+    let held =
+        poll_n(writing.as_mut(), 64).is_none() && crate::volume::CARVE_HELD.load(Ordering::Acquire);
+    // Sample before releasing: the extent must already be withheld, and a
+    // commit must not be able to flush the batch in this window.
+    let withheld = vol.inflight_data();
+    let mut flushing = alloc::boxed::Box::pin(crate::write::flush_batch(&vol));
+    let flush_blocked = poll_n(flushing.as_mut(), 64).is_none();
+    crate::volume::CARVE_HOLD.store(false, Ordering::Release);
+    if !held {
+        return Err("the writer was not held after its carve");
+    }
+    if withheld.is_empty() {
+        return Err("the carved extent was not withheld while the batch lock was held");
+    }
+    if !flush_blocked {
+        return Err("a commit flushed the batch under a carved, unstaged extent");
+    }
+    match poll_n(writing.as_mut(), 1 << 22) {
+        Some(Ok(n)) if n == data.len() => {}
+        Some(_) => return Err("the released write failed"),
+        None => return Err("the released write never finished"),
+    }
+    drop(writing);
+    match poll_n(flushing.as_mut(), 1 << 22) {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return Err("the queued commit failed"),
+        None => return Err("the queued commit never finished"),
+    }
+    drop(flushing);
+    if !vol.inflight_data().is_empty() {
+        return Err("a staged write's extent stayed withheld");
+    }
+    if !reads_back(&vol, "carved", &data) {
+        return Err("the write does not read back");
+    }
+    if !matches!(poll_once(vol.sync_to_disk()), Some(Ok(()))) {
+        return Err("the final sync failed");
+    }
+    let after = mount_writable(crash_image(&device)).map_err(|_| "remount failed")?;
+    if !reads_back(&after, "carved", &data) {
+        return Err("the write was lost across a remount");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_carve_hold_registered_under_batch_lock() -> TestResult {
+    match carve_hold_visible_under_batch_lock() {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/commit",
+    smoke_btrfs_carve_hold_registered_under_batch_lock
+);
