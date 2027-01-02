@@ -88,6 +88,10 @@ pub mod mesh;
 pub mod mesh_provisioning;
 pub mod mgmt;
 pub mod nitrous_bcm4389;
+/// BCM4389 nitrous serdev binding (Pixel 7 panther,
+/// #5694): claims the DT device behind the UART for the
+/// bring-up model, powered off until wiring lands.
+pub mod nitrous_serdev;
 pub mod opcode;
 /// Per-controller power-management state: park causes (mgmt
 /// power-off, system suspend, USB autosuspend) + idle timeout.

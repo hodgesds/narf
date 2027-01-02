@@ -87,9 +87,13 @@ pub const BCM_DRIVER: SerdevDriver = SerdevDriver {
     probe: probe_bcm,
 };
 
-/// Register both drivers. Returns how many devices they bound.
+/// Register the drivers. Returns how many devices they bound.
+/// Nitrous first: its port belongs to the sequencing model
+/// (#5694), never to plain H4 discovery.
 pub fn register() -> usize {
-    serdev::register_driver(H4_DRIVER) + serdev::register_driver(BCM_DRIVER)
+    crate::nitrous_serdev::register()
+        + serdev::register_driver(H4_DRIVER)
+        + serdev::register_driver(BCM_DRIVER)
 }
 
 fn of_baud(dev: &SerdevDevice) -> Option<u32> {
