@@ -793,6 +793,22 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
             CTX_IDLE => IDLE_IDENTITY,
             _ => task as usize,
         };
+        // `nr_switches` counts the dispatch itself, not a change of
+        // `last_switched`: the executor between polls is no task, so a task
+        // picked again -- or a new task at a recycled address, which
+        // `last_switched` still names for `sched_switch` -- is a switch.
+        // Returning from a softirq to the task it interrupted is not.
+        let previous = match old & CTX_MASK {
+            CTX_IDLE => IDLE_IDENTITY,
+            CTX_SOFTIRQ if task_of(old).is_null() => identity,
+            _ => task_of(old) as usize,
+        };
+        if identity != 0 && identity != previous {
+            cell.nr_switches.store(
+                cell.nr_switches.load(Ordering::Relaxed).wrapping_add(1),
+                Ordering::Relaxed,
+            );
+        }
         let last = cell.last_switched.load(Ordering::Relaxed);
         if identity != 0 && identity != last {
             from = match last {
@@ -802,10 +818,6 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
                 _ => Some(Last::Task(last)),
             };
             cell.last_switched.store(identity, Ordering::Relaxed);
-            cell.nr_switches.store(
-                cell.nr_switches.load(Ordering::Relaxed).wrapping_add(1),
-                Ordering::Relaxed,
-            );
         }
     }
     cell.seq.store(seq.wrapping_add(2), Ordering::Release);

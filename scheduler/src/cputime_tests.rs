@@ -325,7 +325,7 @@ kernel_test_in!("scheduler/cputime", smoke_cputime_columns_track_elapsed);
 fn smoke_cputime_context_switches_count_task_changes() -> TestResult {
     let a = TaskCputime::new();
     let b = TaskCputime::new();
-    let mut switches = (0, 0);
+    let mut switches = (0, 0, 0, 0);
     on_this_cpu(|| {
         let cpu = narf_lib::percpu::current_cpu();
         dispatched(&b, false, || {
@@ -341,9 +341,25 @@ fn smoke_cputime_context_switches_count_task_changes() -> TestResult {
             let idle = cputime::idle_enter();
             cputime::idle_exit(idle);
             switches.1 = cputime::cpu_context_switches(cpu) - start;
+            // A softirq over b, and back to b, is not a switch.
+            let start = cputime::cpu_context_switches(cpu);
+            drop(narf_lib::kstat::softirq_enter(
+                narf_lib::kstat::vector::TIMER,
+            ));
+            switches.3 = cputime::cpu_context_switches(cpu) - start;
         });
+        // The executor runs between polls and is no task: dispatching the
+        // same task again is a switch each time, even though it was the
+        // last task this CPU had.
+        let executor = cputime::context_restore(cputime::FRESH_CONTEXT);
+        let start = cputime::cpu_context_switches(cpu);
+        for _ in 0..2 {
+            cputime::dispatch_exit(cputime::dispatch_enter(&a, false));
+        }
+        switches.2 = cputime::cpu_context_switches(cpu) - start;
+        cputime::context_restore(executor);
     });
-    if switches != (2, 4) {
+    if switches != (2, 4, 2, 0) {
         return TestResult::Fail("ctxt does not count each change of running task");
     }
     if cputime::nr_context_switches() < switches.1 {
