@@ -1338,6 +1338,42 @@ fn move_all_of(how: Move, pages: &[(u32, u32)]) {
     let mut held: Option<Held> = None;
     for &(pfn, stamp) in pages {
         let phys = phys_of(pfn);
+        // A page that is still in a batch on its way to a list has no list to move
+        // on yet, but what the move says of it is not lost: it is written into its
+        // word, which still says [`PENDING`], and the batch that adds it puts it on
+        // the list that word then names. Without this a page given up with
+        // `MADV_FREE` before it reached a list stayed an ordinary anonymous page,
+        // which a pass without swap never looks at.
+        loop {
+            let word = cow::frame_memcg_word(phys);
+            if word & KIND_BITS == 0 || word & LRU != 0 {
+                break;
+            }
+            if word & PENDING == 0 {
+                break;
+            }
+            let Some((_, links)) = links_of(phys) else {
+                break;
+            };
+            if links.stamp.load(Ordering::Relaxed) != stamp {
+                break;
+            }
+            let Some(after) = how.change(word) else {
+                break;
+            };
+            if cow::replace_frame_word(phys, word, after) {
+                let pages = u64::from(links.pages.load(Ordering::Relaxed));
+                let (id, node) = (
+                    split_frame_word(word).map_or(0, |(id, _)| id),
+                    node_for_phys(phys.raw()),
+                );
+                for event in how.events(word).into_iter().flatten() {
+                    count_event(event, pages);
+                    crate::memcg::count_event(id, node, event, pages);
+                }
+                break;
+            }
+        }
         let word = cow::frame_memcg_word(phys);
         if word & LRU == 0 || word & KIND_BITS == 0 {
             continue;

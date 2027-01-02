@@ -196,6 +196,36 @@ fn smoke_lru_keeps_the_order_of_use() -> TestResult {
 }
 kernel_test_in!("memory/lru", smoke_lru_keeps_the_order_of_use);
 
+/// A page that is given up while it still waits in a batch on its way to a list
+/// comes on the list of the pages of files, as one that was given up on its list
+/// does. The move is made at once here, as a full batch of another CPU makes it
+/// before the batch that adds the page is emptied.
+fn smoke_lru_given_up_before_its_list() -> TestResult {
+    result((|| {
+        drain_all();
+        let page = alloc_user_frame().map_err(|_| TestResult::Skip("no memory"))?;
+        let phys = page.start_address();
+        let outcome = (|| {
+            let (pfn, links) = links_of(phys).ok_or(TestResult::Fail("a new page has no links"))?;
+            let stamp = links.stamp.load(Ordering::Relaxed);
+            move_all_of(Move::LazyFree, &[(pfn, stamp)]);
+            let word = cow::frame_memcg_word(phys);
+            check(
+                word & LAZYFREE != 0,
+                "a page given up before its list is not given up",
+            )?;
+            drain_all();
+            check(
+                Lru::of_word(cow::frame_memcg_word(phys)) == Some(Lru::InactiveFile),
+                "a page given up before its list is not among the pages of files",
+            )
+        })();
+        free_frame(page);
+        outcome
+    })())
+}
+kernel_test_in!("memory/lru", smoke_lru_given_up_before_its_list);
+
 /// A page of each kind is on the list for its kind, and on none once it is freed, also when
 /// it waited in a batch or was off its list.
 fn smoke_lru_freed_page_leaves_its_list() -> TestResult {
