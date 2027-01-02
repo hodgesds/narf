@@ -108,10 +108,7 @@ impl<V> RegionIndex<V> {
         }
 
         let new_slots = additional.saturating_sub(self.free_len);
-        // TcbVec reserve is infallible; ReserveError remains for
-        // the test failure injection above.
-        self.slots.reserve(new_slots);
-        Ok(())
+        self.slots.try_reserve(new_slots).map_err(|_| ReserveError)
     }
 
     #[cfg(any(test, feature = "kernel-test"))]
@@ -750,6 +747,21 @@ mod tests {
             }
         }
         assert_invariants(&avl);
+    }
+
+    #[test]
+    fn arena_reservation_failure_preserves_the_index() {
+        let mut map = RegionIndex::new();
+        map.try_reserve_nodes(1).unwrap();
+        map.insert_reserved(10, 1);
+
+        // Exercise the actual TcbVec failure path without exhausting memory.
+        assert_eq!(map.try_reserve_nodes(usize::MAX), Err(ReserveError));
+        assert_eq!(map.get(10), Some(&1));
+        map.try_reserve_nodes(1).unwrap();
+        map.insert_reserved(20, 2);
+        assert_eq!(map.len(), 2);
+        assert_invariants(&map);
     }
 
     #[test]

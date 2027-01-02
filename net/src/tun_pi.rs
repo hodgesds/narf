@@ -412,9 +412,14 @@ mod kernel_smoke {
             }
             let _ = seen();
             tun_detach(id);
-            // One for the carrier and one of `netdev_state_change`, here and below.
-            if carrier() != Some(false) || seen() != [(0, RTM_NEWLINK); 2] {
+            if carrier() != Some(false) {
                 return Err("a persistent device without a file kept its carrier");
+            }
+            // Linkwatch may defer the loss. Flush this device as RTM_GETLINK does.
+            iface::linkwatch_sync_dev(NAME);
+            // One for the carrier and one of `netdev_state_change`, here and below.
+            if seen() != [(0, RTM_NEWLINK); 2] {
+                return Err("the carrier loss and detach were not both reported");
             }
             let (again, _) = tun_set_iff(NAME, flags, &admin()).map_err(|_| "no attach")?;
             if carrier() != Some(true) || seen() != [(0, RTM_NEWLINK); 2] {

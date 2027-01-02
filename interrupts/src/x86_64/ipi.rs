@@ -6,7 +6,7 @@
 //!
 //! Mirrors the aarch64 SGI design: each sender publishes one request
 //! in its source-owned lane, marks itself in every target CPU's pending
-//! set, sends x2APIC IPIs to newly non-empty targets, and waits for
+//! set, sends IPIs to newly non-empty targets, and waits for
 //! every selected CPU to acknowledge.
 //!
 //! Shootdowns synchronously wait for completion because callers may reclaim or
@@ -55,6 +55,15 @@ static REQUESTS: [RequestLane; MAX_CPUS] = [const { RequestLane::new() }; MAX_CP
 /// kicks); [`PendingCpus::take`] in the handler claims the complete batch.
 static PENDING_SENDERS: [PendingCpus; MAX_CPUS] = [const { PendingCpus::new() }; MAX_CPUS];
 
+/// Per-target throttle shared by coalesced senders. Only the slow path
+/// accesses this hint. Clock skew may cause an extra kick, never an ACK.
+static LAST_RETRY: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+// A preempted vCPU can have its flush accepted by KVM without ever
+// running our handler. Keep that evidence separate from guest ACKs.
+#[cfg(feature = "kernel-test")]
+static PV_FLUSHES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
 /// Per-source acknowledgement count. A target adds one only after it has
 /// applied that source's request, and claims each publication exactly once,
 /// so the source does not reuse its lane until the count reaches its target
@@ -68,7 +77,7 @@ static COMPLETED_ACKS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX
 static OUTGOING: [IrqSafeSpinLock<()>; MAX_CPUS] = [const { IrqSafeSpinLock::new(()) }; MAX_CPUS];
 
 /// Cache-line-isolated observability for one target CPU. These fields are not
-/// part of completion: [`COMPLETED_TARGETS`] remains the correctness protocol.
+/// part of completion: [`COMPLETED_ACKS`] remains the correctness protocol.
 #[repr(C, align(64))]
 struct IpiStats {
     invpcid_path_taken: AtomicU64,
@@ -78,11 +87,10 @@ struct IpiStats {
     /// range or full flush) and PCID-tagged (one address space).
     kernel_requests: AtomicU64,
     tagged_requests: AtomicU64,
-    /// Target CPUs those requests named, and IPIs actually sent for them
-    /// (fewer when a target already had a request pending).
+    /// Target CPUs those requests named, total notifications, and retries.
     request_targets: AtomicU64,
     ipis_sent: AtomicU64,
-    _pad: [u8; 8],
+    retry_ipis: AtomicU64,
 }
 
 impl IpiStats {
@@ -95,7 +103,7 @@ impl IpiStats {
             tagged_requests: AtomicU64::new(0),
             request_targets: AtomicU64::new(0),
             ipis_sent: AtomicU64::new(0),
-            _pad: [0; 8],
+            retry_ipis: AtomicU64::new(0),
         }
     }
 }
@@ -109,8 +117,10 @@ pub struct ShootdownCpuStats {
     pub tagged_requests: u64,
     /// Peer CPUs those requests targeted.
     pub request_targets: u64,
-    /// TLB-shootdown IPIs sent.
+    /// TLB-shootdown IPIs sent, including retries.
     pub ipis_sent: u64,
+    /// Repeat notifications for requests still pending on the target.
+    pub retry_ipis: u64,
     /// Requests this CPU applied for other sources.
     pub received: u64,
 }
@@ -123,6 +133,7 @@ pub fn cpu_stats(cpu: u32) -> ShootdownCpuStats {
         tagged_requests: s.tagged_requests.load(Ordering::Relaxed),
         request_targets: s.request_targets.load(Ordering::Relaxed),
         ipis_sent: s.ipis_sent.load(Ordering::Relaxed),
+        retry_ipis: s.retry_ipis.load(Ordering::Relaxed),
         received: s.ack_count.load(Ordering::Relaxed),
     }
 }
@@ -197,6 +208,15 @@ pub fn ever_received(cpu: u32) -> u64 {
     IPI_STATS[(cpu as usize).min(MAX_CPUS - 1)]
         .ever_received
         .load(Ordering::Relaxed)
+}
+
+/// For routing tests only. A successful KVM handoff covers the target
+/// just as a guest handler would, but must never increment COMPLETED_ACKS.
+pub(crate) fn routed_for_test(cpu: usize) -> u64 {
+    let received = ever_received(cpu as u32);
+    #[cfg(feature = "kernel-test")]
+    let received = received.wrapping_add(PV_FLUSHES[cpu].load(Ordering::Relaxed));
+    received
 }
 
 /// Apply one request already claimed from this CPU's pending-source batch.
@@ -435,6 +455,93 @@ pub unsafe fn shoot_range(va: u64, pages: u64, tag: u16) {
     }
 }
 
+/// A lost kick can strand all sources coalesced behind it. Inspect only
+/// the original targets and only our bit. A racing take() makes the extra
+/// vector harmless. Posting again could instead acknowledge one peer twice
+/// and let the source reuse its lane before a different peer has flushed.
+///
+/// Uses the NARF source lanes and PendingCpus protocol in interrupts/src/x86_64/ipi.rs
+/// and lib/src/cpumask.rs (https://github.com/hodgesds/narf, 9b0f07d93d).
+#[cold]
+fn retry_unclaimed(
+    source: usize,
+    targets: &CpuMask,
+    pending: &[PendingCpus],
+    last_retry: &[AtomicU64],
+    now: u64,
+    stats: &IpiStats,
+    send: impl FnOnce(&CpuMask),
+) {
+    let mut kick = CpuMask::EMPTY;
+    let gap = narf_time::ns_to_cycles(FIRST_RETRY_NS).max(1);
+    for target in targets.iter() {
+        if !pending[target].peek().contains(source) {
+            continue;
+        }
+        // A single vector drains all sources. Give the peer time to take
+        // it and let a concurrent winner send on our behalf.
+        let stamp = &last_retry[target];
+        let prev = stamp.load(Ordering::Relaxed);
+        // Another sender may have sampled a slightly later time before
+        // we reached this target. Coalesce in either order.
+        if (prev == 0 || now.abs_diff(prev) >= gap)
+            && stamp
+                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            kick.set(target);
+        }
+    }
+    if !kick.is_empty() {
+        send(&kick);
+        let count = kick.count() as u64;
+        stats.ipis_sent.fetch_add(count, Ordering::Relaxed);
+        stats.retry_ipis.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+// A timer interrupt cannot run here. Sample this CPU's TSC only after
+// the short wait, then every 32 polls. After 25 us without progress,
+// back off fourfold up to 6.4 ms. Only actual ACKs can end the wait.
+const CLOCK_POLLS: u32 = 32;
+const FIRST_RETRY_NS: u64 = 25_000;
+
+#[inline]
+fn wait_for_acks(
+    acks: &AtomicU32,
+    want: u32,
+    mut cycles: impl FnMut() -> u64,
+    mut service: impl FnMut(),
+    mut retry: impl FnMut(u64),
+) {
+    let mut polls = 0u32;
+    let mut last = 0;
+    let mut interval = 0;
+    let mut cap = 0;
+    let mut progress = 0;
+    while acks.load(Ordering::Acquire) < want {
+        service();
+        core::hint::spin_loop();
+        polls += 1;
+        if polls < CLOCK_POLLS {
+            continue;
+        }
+        polls = 0;
+        let now = cycles();
+        let completed = acks.load(Ordering::Acquire);
+        if interval == 0 || completed != progress {
+            progress = completed;
+            last = now;
+            interval = narf_time::ns_to_cycles(FIRST_RETRY_NS).max(1);
+            cap = interval * 256;
+        } else if now.wrapping_sub(last) >= interval {
+            retry(now);
+            last = now;
+            interval = (interval * 4).min(cap);
+        }
+    }
+}
+
 /// Publish one source-owned request to selected online peers and wait until
 /// every target has applied that exact request.
 ///
@@ -467,6 +574,8 @@ unsafe fn shoot_request_mask(va: u64, pages: u64, tag: u16, target_mask: &CpuMas
     let scan = targets;
     for target in scan.iter() {
         if narf_memory::kvm_pv::try_flush_preempted(target) {
+            #[cfg(feature = "kernel-test")]
+            PV_FLUSHES[target].fetch_add(1, Ordering::Relaxed);
             targets.clear(target);
         }
     }
@@ -517,15 +626,32 @@ unsafe fn shoot_request_mask(va: u64, pages: u64, tag: u16, target_mask: &CpuMas
     // interrupts and two simultaneous senders may otherwise wait on each other.
     // The target may equally be waiting, masked, for this CPU to run a barrier
     // or a cross-CPU call, so those are served too.
-    while COMPLETED_ACKS[source].load(Ordering::Acquire) < want {
-        // SAFETY: CPL=0; consumes only this CPU's pending-source bitmap.
-        unsafe { poll_pending_shootdown() };
-        narf_lib::smp::service_pending_barriers();
-        core::hint::spin_loop();
-    }
+    wait_for_acks(
+        &COMPLETED_ACKS[source],
+        want,
+        narf_time::raw_cycles,
+        || {
+            // SAFETY: CPL=0; consumes only this CPU's pending-source bitmap.
+            unsafe { poll_pending_shootdown() };
+            narf_lib::smp::service_pending_barriers();
+        },
+        |now| {
+            retry_unclaimed(
+                source,
+                &targets,
+                &PENDING_SENDERS,
+                &LAST_RETRY,
+                now,
+                stats,
+                |kick| {
+                    apic::send_fixed_ipi(kick, crate::VECTOR_TLB_SHOOTDOWN);
+                },
+            );
+        },
+    );
 }
 
-/// Targeted range shootdown. Publishes the request and sends an x2APIC
+/// Targeted range shootdown. Publishes the request and sends a
 /// fixed IPI only to online peer CPUs selected by `target_mask`; the ACK
 /// wait covers exactly the same set. This is the sink for
 /// `memory::tlb_shootdown`'s active-address-space filter.
@@ -600,4 +726,132 @@ pub fn install() {
             on_shootdown_irq();
         }
     });
+}
+
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn smoke_shootdown_retry_backoff() -> TestResult {
+        use core::cell::Cell;
+        let acks = AtomicU32::new(0);
+        let polls = Cell::new(0u32);
+        let samples = Cell::new(0u32);
+        let tick = narf_time::ns_to_cycles(FIRST_RETRY_NS).max(1);
+        let mut attempts = [0u32; 6];
+        let mut count = 0;
+        wait_for_acks(
+            &acks,
+            2,
+            || {
+                samples.set(samples.get() + 1);
+                u64::from(samples.get()) * tick
+            },
+            || {
+                polls.set(polls.get() + 1);
+                // An ACK at the first deadline must defer the retry.
+                if polls.get() == 2 * CLOCK_POLLS {
+                    acks.store(1, Ordering::Release);
+                }
+                if polls.get() == 600 * CLOCK_POLLS {
+                    acks.store(2, Ordering::Release);
+                }
+            },
+            |_| {
+                if let Some(at) = attempts.get_mut(count) {
+                    *at = samples.get();
+                }
+                count += 1;
+            },
+        );
+        if samples.get() != 600 || count != 6 || attempts != [3, 7, 23, 87, 343, 599] {
+            return TestResult::Fail("shootdown retry ignored progress, backoff or interval cap");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("interrupts/ipi", smoke_shootdown_retry_backoff);
+
+    fn smoke_shootdown_retry() -> TestResult {
+        let pending = [const { PendingCpus::new() }; 4];
+        let last_retry = [const { AtomicU64::new(0) }; 4];
+        let stats = IpiStats::new();
+        let acks = AtomicU32::new(0);
+        let targets = CpuMask::EMPTY.with(1).with(2);
+        // Source 0 is coalesced behind another sender at CPU 1. Lose
+        // that sender's initial kick. CPU 2 polls and claims our request
+        // immediately, but is still flushing when we retry. CPU 3 is
+        // outside the original set even if it appears to have work.
+        if !pending[1].post(3) || pending[1].post(0) {
+            return TestResult::Fail("failed to coalesce the initial notifications");
+        }
+        pending[2].post(0);
+        let claimed = pending[2].take();
+        pending[2].post(3);
+        pending[3].post(0);
+        let polls = core::cell::Cell::new(0);
+        let tick = narf_time::wall::ns_to_cycles(FIRST_RETRY_NS).max(1);
+        let mut sends = 0;
+        let mut invalid = false;
+        wait_for_acks(
+            &acks,
+            2,
+            // First sample just before counter wrap, then 25 us per sample.
+            || u64::MAX.wrapping_add(u64::from(polls.get() / CLOCK_POLLS - 1) * tick),
+            || {
+                polls.set(polls.get() + 1);
+                if polls.get() == 7 * CLOCK_POLLS && claimed.contains(0) {
+                    acks.fetch_add(1, Ordering::Release);
+                }
+                // Keep a regression in the retry path from wedging the runner.
+                if polls.get() == 8 * CLOCK_POLLS {
+                    acks.store(2, Ordering::Release);
+                }
+            },
+            |now| {
+                retry_unclaimed(0, &targets, &pending, &last_retry, now, &stats, |kick| {
+                    sends += 1;
+                    invalid |= *kick != CpuMask::EMPTY.with(1);
+                    invalid |= polls.get() != (if sends == 1 { 2 } else { 6 }) * CLOCK_POLLS;
+                    if sends == 2 {
+                        // Drop retry one. On retry two let a poller beat
+                        // the IPI. The late vector must find no more work.
+                        let batch = pending[1].take();
+                        invalid |= batch != CpuMask::EMPTY.with(0).with(3);
+                        if batch.contains(0) {
+                            acks.fetch_add(1, Ordering::Release);
+                        }
+                        invalid |= !pending[1].take().is_empty();
+                    }
+                });
+                // Source 3 shares the notification for CPU 1.
+                retry_unclaimed(
+                    3,
+                    &CpuMask::EMPTY.with(1),
+                    &pending,
+                    &last_retry,
+                    now,
+                    &stats,
+                    |_| invalid = true,
+                );
+            },
+        );
+        if invalid
+            || sends != 2
+            || polls.get() != 7 * CLOCK_POLLS
+            || acks.load(Ordering::Acquire) != 2
+        {
+            return TestResult::Fail(
+                "retry lost work, duplicated a request or bypassed a late ACK",
+            );
+        }
+        if stats.retry_ipis.load(Ordering::Relaxed) != 2
+            || stats.ipis_sent.load(Ordering::Relaxed) != 2
+            || pending[2].take() != CpuMask::EMPTY.with(3)
+            || pending[3].take() != CpuMask::EMPTY.with(0)
+        {
+            return TestResult::Fail("retry counted or modified unrelated work");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("interrupts/ipi", smoke_shootdown_retry);
 }

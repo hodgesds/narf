@@ -273,14 +273,14 @@ pub unsafe fn ipi::shoot_range_mask(
 pub unsafe fn ipi::shoot_tag_only_mask(tag: u16, target_cpus: u64);
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn ipi::shoot_full_mask(target_cpus: u64);
-/// Per-CPU shootdown accounting: untagged (kernel) and tagged requests this
-/// CPU published, the peers they named, IPIs actually sent (a target already
-/// pending is not re-sent), and requests applied for other CPUs. An untagged
+/// Per-CPU shootdown accounting covers untagged (kernel) and tagged requests
+/// published, peers targeted, IPIs sent including retries, the subset sent
+/// as retries, and requests applied for other CPUs. An untagged
 /// request's handler runs INVLPG plus an all-PCID non-global flush (memory §3).
 #[cfg(target_arch = "x86_64")]
 pub struct ipi::ShootdownCpuStats { pub kernel_requests: u64, pub tagged_requests: u64,
                                     pub request_targets: u64, pub ipis_sent: u64,
-                                    pub received: u64 }
+                                    pub retry_ipis: u64, pub received: u64 }
 #[cfg(target_arch = "x86_64")]
 pub fn ipi::cpu_stats(cpu: u32) -> ipi::ShootdownCpuStats;
 
@@ -458,8 +458,9 @@ pub fn group_cpus::irq_calc_affinity_vectors(minvec: u32, maxvec: u32, affd: &Ir
 pub fn group_cpus::cpu_to_node(cpu: usize) -> u32;
 /// Threaded handlers (setup_irq_thread / irq_thread_check_affinity): the
 /// task starts pinned to the vector's effective CPU and re-pins itself on
-/// each poll after the vector moved; hotplug re-pins it directly. Uses only
-/// narf_scheduler::{spawn_with_spec, set_task_affinity}.
+/// each poll after the vector moved; hotplug re-pins it directly.
+/// narf_scheduler::set_task_affinity_if_current checks the vector's
+/// generation under the task affinity lock before committing the pin.
 pub fn irq_thread::spawn_irq_thread<F: Future<Output = ()> + Send + 'static>(vector: u8, f: F) -> TaskId;
 pub fn irq_thread::irq_threads(vector: u8) -> Vec<TaskId>;
 pub fn irq_thread::follow_vectors(vectors: &[u8]);
@@ -620,16 +621,22 @@ system.
 the vector index into the low `log2(n)` bits of Message Data, so the base's
 low bits must be zero.
 
-The x86 shootdown mask is a logical-CPU bitmap. Implementations intersect it
-with the online set and remove the sender, publish pending state only for the
-remaining CPUs, send fixed-destination x2APIC IPIs only to those CPUs, and
-wait only for the corresponding per-request completion bits. While it waits,
+The x86 shootdown mask is a logical-CPU bitmap. The sender selects online
+peers, excluding any covered by KVM's deferred TLB flush, and publishes once
+to each remaining CPU. It waits for one acknowledgment per target. While it waits,
 the sender serves the shootdowns, `membarrier` rendezvous and single-CPU
 calls that other CPUs ask of it, since a target may be waiting for the sender
-with interrupts masked. Concurrent senders own disjoint source lanes; a
-target-side pending-source bitmap coalesces only the IPI while preserving
-every request, and each source serializes reuse of its lane until all
-requested targets complete. The cumulative ACK, ever-received, and
+with interrupts masked. Concurrent senders own disjoint source lanes. A
+target-side pending-source bitmap coalesces the initial notification.
+After a short wait the sender samples the local TSC every 32 polls. It
+retries after 25 µs without progress, increasing the interval fourfold up
+to 6.4 ms. A new acknowledgment restarts the short interval. Only original
+targets that still have the source bit set can receive a retry. Concurrent
+senders share a per-target timestamp to suppress closely spaced kicks.
+A retry sends the vector alone. It never sets the bit again or changes the acknowledgment
+count. The target claims each bit once, applies the invalidation, then
+acknowledges it. The sender can reuse its lane and release affected frames
+only after every target acknowledges. The cumulative ACK, ever-received, and
 INVPCID-path counters live in one cache-line-isolated record per CPU. The
 receiver updates only its local record, and readers aggregate across CPUs
 only when a total is requested. The unmasked `shoot_range`, `shoot_tag_only`,
@@ -875,12 +882,14 @@ live generic-timer PPI — GTDT-described on ACPI boots via
   IPIs themselves (the scheduler tick's reschedule and idle-balance
   kicks, the stall watchdog's NMI probe). A handler that sends between a
   task-level sender's two writes redirects that sender's IPI to its own
-  destination. Every xAPIC sender in `x86_64/apic.rs` therefore goes
-  through one routine that masks interrupts, waits for Delivery Status to
-  clear, writes ICR_HI then ICR_LO, and restores the caller's interrupt
-  state (Linux: `default_send_IPI_single` →
-  `__default_send_IPI_dest_field` under `local_irq_save`). NMIs are not
-  masked by this; NMI-context code must not send through the xAPIC ICR.
+  destination. Every two-register sender in `x86_64/apic.rs` therefore
+  masks interrupts, waits for Delivery Status to clear, writes ICR_HI then
+  ICR_LO, and restores the caller's interrupt state (Linux
+  `default_send_IPI_single` under `local_irq_save`). Ordinary sends serve
+  incoming work during a long wait. NMI probes and panic stops abandon the
+  send if the ICR stays busy. An NMI handler may issue a self-IPI using only
+  ICR_LO, with bounded waits before and after the write to preserve an
+  interrupted sender's destination and let the self-IPI complete.
 
 ## 5. Architecture notes
 

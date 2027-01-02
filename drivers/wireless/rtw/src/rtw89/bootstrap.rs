@@ -176,6 +176,19 @@ impl Drop for Attempt<'_> {
         }
     }
 }
+// Construct the large lifecycle directly in its final allocation. Both the
+// cold probe and the reset path would otherwise keep it beside Startup.
+#[inline(always)]
+fn new_lifecycle(startup: startup::Startup) -> Arc<Lifecycle<startup::Startup>> {
+    let mut lifecycle = Arc::<Lifecycle<startup::Startup>>::new_uninit();
+    Arc::get_mut(&mut lifecycle)
+        .expect("a new Arc is unique")
+        .write(Lifecycle::new(startup));
+    // SAFETY: the unique allocation was fully written just above and no
+    // reference or clone of it has been published.
+    unsafe { lifecycle.assume_init() }
+}
+
 impl Bootstrap {
     fn set_stage(&self, stage: Stage) {
         self.stage.store(stage as u8, Ordering::Release);
@@ -357,6 +370,17 @@ impl Bootstrap {
         self.generation.fetch_add(1, Ordering::AcqRel);
         Some(kept)
     }
+    // Keep Startup off the supervisor's registration and teardown paths.
+    #[inline(never)]
+    fn claim_lifecycle(
+        &self,
+        fence: pci_reset::Fence,
+    ) -> Result<Arc<Lifecycle<startup::Startup>>, Error> {
+        let startup = startup::Startup::claim_reset(self.device, self.authority, fence)
+            .map_err(Error::Startup)?;
+        Ok(new_lifecycle(startup))
+    }
+
     #[inline(never)]
     fn generation<'a>(
         &'a self,
@@ -385,10 +409,8 @@ impl Bootstrap {
                     if self.removed.load(Ordering::Acquire) {
                         return Err(Error::Cancelled);
                     }
-                    let startup = startup::Startup::claim_reset(self.device, self.authority, fence)
-                        .map_err(Error::Startup)?;
                     // Retain the exact startup before its first cold/firmware attempt.
-                    let lifecycle = Arc::new(Lifecycle::new(startup));
+                    let lifecycle = self.claim_lifecycle(fence)?;
                     *self.lifecycle.lock() = Some(lifecycle.clone());
                     drop(reset);
                     lifecycle
@@ -992,16 +1014,7 @@ pub(super) unsafe fn attach_cold(
         Ok(startup) => startup,
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
-    // Built in the Arc's allocation: a by-value `Arc::new` keeps the
-    // ~12 KiB `Lifecycle<Startup>` next to the claimed `Startup` in this
-    // frame, which is budgeted (`build/frame-budget.txt`).
-    let mut lifecycle = Arc::<Lifecycle<startup::Startup>>::new_uninit();
-    Arc::get_mut(&mut lifecycle)
-        .expect("a new Arc is unique")
-        .write(Lifecycle::new(startup));
-    // SAFETY: the unique allocation was fully written just above and no
-    // reference or clone of it has been published.
-    let lifecycle = unsafe { lifecycle.assume_init() };
+    let lifecycle = new_lifecycle(startup);
     let owner = Arc::new(Bootstrap {
         device,
         authority,

@@ -678,27 +678,22 @@ mod wx_smp;
 #[cfg(feature = "kernel-test")]
 mod bt_l2cap_socket_e2e;
 
-/// Called from the arch-specific boot stub once the CPU is in a state
-/// capable of executing Rust: stack set up, appropriate privilege level,
-/// long mode (on x86_64), and a `RawBootInfo` packed from the bootloader's
-/// handoff registers.
-///
-/// # Safety
-/// - `raw` must describe a real bootloader handoff (the arch stub
-///   constructed it from the machine registers, so this holds by
-///   construction).
-/// - MMU / TLB / interrupt controller are in the bootloader-documented
-///   state.
 // ── NUMA topology hooks for narf-memory's frame allocator ──────────
 //
 // `narf-memory` declares these as `extern "Rust"` so it doesn't take
 // a circular dependency on `narf-acpi`. We bridge here, since
 // `narf-frame` is the only crate that links both.
+/// Boot rebalance holds buddy locks. It needs only the SRAT and cannot
+/// enter the runtime hotplug registry, whose writers take those locks.
+#[unsafe(no_mangle)]
+pub fn narf_srat_memory_node(addr: u64) -> u32 {
+    narf_acpi::memory_node(addr).unwrap_or(0)
+}
 #[unsafe(no_mangle)]
 pub fn narf_phys_to_node(addr: u64) -> u32 {
     narf_memory::hotplug_node_for_phys(addr)
         .map(|node| node as u32)
-        .unwrap_or_else(|| narf_acpi::memory_node(addr).unwrap_or(0))
+        .unwrap_or_else(|| narf_srat_memory_node(addr))
 }
 #[unsafe(no_mangle)]
 pub fn narf_cpu_to_node(cpu: u32) -> u32 {
@@ -1321,6 +1316,17 @@ fn log_cpu_flaws() {
     }
 }
 
+/// Called from the arch-specific boot stub once the CPU is in a state
+/// capable of executing Rust: stack set up, appropriate privilege level,
+/// long mode (on x86_64), and a `RawBootInfo` packed from the bootloader's
+/// handoff registers.
+///
+/// # Safety
+/// - `raw` must describe a real bootloader handoff (the arch stub
+///   constructed it from the machine registers, so this holds by
+///   construction).
+/// - MMU / TLB / interrupt controller are in the bootloader-documented
+///   state.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     // Status-panel diag: first non-firmware phase. set_phase is a

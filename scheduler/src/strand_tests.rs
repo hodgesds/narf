@@ -2433,6 +2433,49 @@ kernel_test_in!(
     smoke_scheduler_masked_wake_for_stalled_cpu_kicks_an_idle_cpu
 );
 
+/// A provider can wake under a lock with interrupts masked. A busy
+/// affinity shard must leave a durable wake on the original CPU.
+#[cfg(feature = "kernel-test")]
+fn smoke_scheduler_masked_wake_busy_affinity() -> TestResult {
+    reset_probes();
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    // Stage the exact sleeping slot. Polling a round here would depend
+    // on which other tasks the executor chose during fixture setup.
+    let Some(slot) = take_probe_here(0, 1, None) else {
+        stuck.release();
+        return TestResult::Fail("missing local probe");
+    };
+    let id = slot.id;
+    slot.awake.cpu.store(stuck.0 as u32, Ordering::Release);
+    slot.awake.flag.store(false, Ordering::SeqCst);
+    let waker = crate::make_waker(slot.awake.clone());
+    if crate::park_slot(stuck.0, slot, TaskEnqueueReason::Requeued).is_some() {
+        stuck.release();
+        return TestResult::Fail("probe woke before the contention test");
+    }
+    let_cool();
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(STALL_WAIT_NS));
+    crate::enable_work_stealing();
+    {
+        let _busy = crate::TASK_AFFINITY[crate::task_affinity_shard(id)].lock();
+        waker.wake_by_ref();
+    }
+    crate::disable_work_stealing();
+    let queued = staged_parked_wakes(stuck.0);
+    stuck.release();
+    if queued != 1 {
+        return TestResult::Fail("busy affinity shard lost the staged wake");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_masked_wake_busy_affinity
+);
+
 /// The CPU of the test below that wakes, the one that goes idle, and the IPIs
 /// that one got.
 static IDLING_WAKER: AtomicUsize = AtomicUsize::new(NO_CPU);

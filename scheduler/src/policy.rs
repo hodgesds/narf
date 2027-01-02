@@ -1853,6 +1853,33 @@ pub(crate) fn with_scheduler<R>(cpu: CpuId, f: impl FnOnce(Option<&dyn Scheduler
         .map(|entry| entry.instance.policy.as_ref()))
 }
 
+/// Take the policy and READY locks in dispatch order. A batch size estimate
+/// reserves no space against an urgent wake or donation. Keep ownership of
+/// the task in the caller's FnOnce until insertion can commit, and release
+/// both locks before growing the ring.
+///
+/// Follows NARF's with_scheduler and unlocked ring growth in
+/// scheduler/src/{policy,lib}.rs (https://github.com/hodgesds/narf, 9b0f07d93d).
+pub(super) fn with_ready_space<R>(
+    cpu: usize,
+    insert: impl FnOnce(Option<&dyn Scheduler>, &mut ArenaDeque<crate::TaskSlot>) -> R,
+) -> R {
+    loop {
+        {
+            let published = CPU_SCHEDULERS[cpu].lock();
+            let mut guard = crate::READY[cpu].lock();
+            let ready = guard.as_mut().expect("scheduler: enqueue before init");
+            if ready.len() < ready.capacity() {
+                let policy = published
+                    .as_ref()
+                    .map(|entry| entry.instance.policy.as_ref());
+                return insert(policy, ready);
+            }
+        }
+        crate::ensure_ready_capacity(cpu, 1);
+    }
+}
+
 /// Direct task-to-task transfer is deliberately limited to the built-in
 /// policies whose ordering the core can validate without invoking a callback.
 /// External policies must observe every dispatch and therefore always return

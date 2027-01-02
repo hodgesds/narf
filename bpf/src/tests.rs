@@ -6512,19 +6512,12 @@ kernel_test_in!("bpf", smoke_bpf_ringbuf_reserve_null_when_oversize);
 use crate::map::MapFile;
 use narf_filesystem::{FileOps, FsError, POLL_IN};
 
-/// The u64 living at the start of a physical page, read straight through the
-/// identity map — how a userspace consumer would read a mapped position cell.
-fn mapped_u64(phys: u64) -> u64 {
-    // SAFETY: `phys` is a frame address `mmap_frames` returned; offset 0 is the
-    // naturally aligned position cell, live for the map's lifetime.
-    unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(phys).kernel_ptr::<u64>()) }
-}
-
-/// One byte of a mapped data page.
-fn mapped_byte(phys: u64, off: usize) -> u8 {
-    // SAFETY: `phys + off` is inside a data frame `mmap_frames` returned.
+fn mapped_u64(page: u64) -> u64 {
+    let _storage = crate::storage::enter_storage();
+    // SAFETY: the test passes a live, aligned control cell in the ring window.
     unsafe {
-        core::ptr::read_volatile(narf_memory::PhysAddr::new(phys + off as u64).kernel_ptr::<u8>())
+        (&*(page as *const core::sync::atomic::AtomicU64))
+            .load(core::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -6557,9 +6550,25 @@ fn smoke_bpf_ringbuf_mmap_frames_are_live_backing() -> TestResult {
                 return Err("a frame was mapped twice");
             }
         }
-        let consumer_page = frames[0];
-        let producer_page = frames[1];
-        let data_page0 = frames[2];
+        // Check the actual leaf mappings against the exported frames.
+        // Access the keyed window with its original pointer tag.
+        let (consumer_page, data_page0) = rb.test_mmap_window();
+        let producer_page = consumer_page + page as u64;
+        let root = narf_memory::bpf_text::kernel_root_for_mapping().ok_or("no kernel root")?;
+        for (i, &frame) in frames.iter().enumerate() {
+            let address = if i < 2 {
+                consumer_page + (i * page) as u64
+            } else {
+                data_page0 + ((i - 2) * page) as u64
+            };
+            let va = narf_memory::bpf_map_store::canonical(address as *const u8);
+            // SAFETY: the ring keeps every page of the window mapped.
+            let mapped =
+                unsafe { narf_memory::paging::translate(root, narf_memory::VirtAddr::new(va)) };
+            if mapped != Some(narf_memory::PhysAddr::new(frame)) {
+                return Err("the exported frame does not back the ring window");
+            }
+        }
 
         // A fresh ring: both positions read zero through the mapping.
         if mapped_u64(consumer_page) != 0 || mapped_u64(producer_page) != 0 {
@@ -6578,19 +6587,22 @@ fn smoke_bpf_ringbuf_mmap_frames_are_live_backing() -> TestResult {
         // The payload lands right after the 8-byte header in data page 0.
         let expected = b"hello";
         for (i, &b) in expected.iter().enumerate() {
-            if mapped_byte(data_page0, 8 + i) != b {
+            let _storage = crate::storage::enter_storage();
+            // SAFETY: the published payload starts at byte 8 of data page 0.
+            if unsafe { (data_page0 as *const u8).add(8 + i).read_volatile() } != b {
                 return Err("the mapped data page did not hold the record the producer wrote");
             }
         }
         // A userspace consumer advances consumer_pos by writing the mapped cell.
         // The kernel side then agrees the ring is drained.
-        // SAFETY: consumer page offset 0 is the shared consumer position cell.
-        unsafe {
-            core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(consumer_page).kernel_mut_ptr::<u64>(),
-                16,
-            )
-        };
+        {
+            let _storage = crate::storage::enter_storage();
+            // SAFETY: page 0 starts with the shared atomic consumer position.
+            unsafe {
+                (&*(consumer_page as *const core::sync::atomic::AtomicU64))
+                    .store(16, core::sync::atomic::Ordering::Release)
+            };
+        }
         if rb.available_data() != 0 || rb.consumer_pos() != 16 {
             return Err("advancing the mapped consumer position did not drain the ring");
         }

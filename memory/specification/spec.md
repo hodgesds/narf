@@ -623,8 +623,13 @@ pub fn kernel_ram_range_mapped(start: PhysAddr, len: u64) -> bool;
 pub fn online_node_mask() -> u64;
 pub fn online_node_count() -> usize;
 pub fn hotplug_node_for_phys(addr: PhysAddr) -> Option<usize>;
-/// Boot RAM uses immutable node provenance in the existing PFN descriptor
-/// after boot NUMA rebalance. Unknown PFNs, hotplug RAM, and callers before
+/// Redistribute boot RAM once after parsing SRAT, before SMP and hotplug.
+/// While holding buddy zone locks this uses only the firmware topology
+/// (`narf_srat_memory_node`). Hotplug takes its registry lock before the zones.
+pub fn rebalance_to_topology();
+/// Boot RAM uses immutable node provenance in the existing PFN descriptor.
+/// After rebalance this is the SRAT node. Without SRAT it is node zero once
+/// the frame caches are live. Unknown PFNs, hotplug RAM, and callers before
 /// descriptor publication retain the authoritative topology lookup.
 pub fn node_for_phys(addr: u64) -> usize;
 /// Post-commit observer invoked with no allocator/hotplug lock held.
@@ -3382,6 +3387,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   allocator; `WcPages` enforces this and leaks rather than frees a page it
   cannot restore. All rewrites of the shared kernel windows, here and in
   `text_poke`, serialise on `pageattr::CPA_LOCK`.
+  Growing the RAM memory-type registry can key fresh arena frames, so
+  `RAM_TYPES` precedes `KEYED_LOCK`. A direct-map split reads its physical
+  ceiling from the boot-time snapshot without taking the boot ranges lock.
   Only kernel drivers set the request (through `MmapBacking::memory_type`);
   no syscall lets userspace choose one.
 - **Write-back is bit-identical.** `MemoryType::WriteBack` contributes no
@@ -3404,16 +3412,19 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   slab promotion, and for a hot-plugged range before it is donated). The word
   records where the frame is while free — head of a free block (node,
   migratetype, order, list position) or resident in a per-CPU cache (next
-  frame) — and is 0 otherwise. A word is written only by the holder of the
-  frame's free state: the listing zone under its lock, or the holding cache
-  under its lock. Zones mirror their free lists into the words from slab
+  frame). A live block has an allocation head and tail words. The head records
+  order and allocating node, or unknown provenance for pre-index allocations.
+  This lets page-table accounting identify a hot-added frame without locking
+  the registry that can be growing during a direct-map split. Only the listing
+  zone or holding cache writes a free frame's word under its lock.
+  Zones mirror their free lists into the words from slab
   promotion on, so finding and unlinking a block's buddy is one load and one
   swap-remove: a free costs O(orders) however many blocks are listed, and an
   exact-range removal costs O(blocks in the range × orders). A frame with no
   word (no section covers it) keeps the list-scanning path and is never
-  cached. A free of a frame whose word is non-zero is a double free: it is
-  refused, counted (`double_frees_refused`), and leaves lists and free-page
-  totals untouched.
+  cached. A free must claim a live head atomically. A second free is refused,
+  counted (`double_frees_refused`), and leaves lists and free-page totals
+  untouched.
   Order-0 allocation/free is fronted by a cache-line-aligned
   per-CPU/per-node cache whose frames are linked through those words, so the
   cache has no fixed capacity. Its sizing is derived per node, never constant:
@@ -3636,8 +3647,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   to inject failures at each publication boundary.
   The same descriptor stores a boot-RAM NUMA node in existing padding, with
   zero reserved for unknown provenance. Initialization resolves only known RAM
-  after boot rebalance and before release-publishing the permanent descriptor
-  array; common lookup is one bounds check and an atomic word load. Node words
+  after boot rebalance or frame-cache publication on a single-node machine
+  without SRAT. It release-publishes the permanent descriptor array. Common
+  lookup is one bounds check and an atomic word load. Node words
   survive frame reuse and COW test resets. No runtime writer changes boot node
   membership. PFN holes remain unknown, so hotplug never inherits a cached
   node-zero guess; unknown and early queries keep the authoritative fallback.

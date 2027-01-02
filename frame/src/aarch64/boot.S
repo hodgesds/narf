@@ -621,9 +621,12 @@ _start:
     add  x1, x1, x21
     ldr  x2, =__boot_end
     add  x2, x2, x21
+    /* Both RAM tables start at the base of the L1 slot containing the
+     * running copy. Add the delta before rounding down: the slot's L2
+     * index already includes the copy's offset within that GiB. */
     ldr  x3, =__kernel_start
+    add  x3, x3, x21
     and  x3, x3, #0xFFFFFFFFC0000000 /* RAM GiB base */
-    add  x3, x3, x21            /* identity map follows the copy */
     bl   build_ram_l2
     adrp x3, l1_lo
     add  x3, x3, #:lo12:l1_lo
@@ -645,8 +648,8 @@ _start:
     mov  x1, #0
     mov  x2, #0
     ldr  x3, =__kernel_start
-    and  x3, x3, #0xFFFFFFFFC0000000 /* RAM GiB base */
     add  x3, x3, x21
+    and  x3, x3, #0xFFFFFFFFC0000000 /* same GiB in the linear map */
     bl   build_ram_l2
     adrp x3, l1_hi
     add  x3, x3, #:lo12:l1_hi

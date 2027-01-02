@@ -3944,6 +3944,91 @@ kernel_test_in!(
     smoke_prepare_cpu_queues_preallocates_and_grows_unlocked
 );
 
+fn smoke_wake_last_slot_is_exclusive() -> TestResult {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static RAN: AtomicUsize = AtomicUsize::new(0);
+    RAN.store(0, Ordering::Relaxed);
+    crate::__reset_queues_for_test();
+    let cpu = narf_lib::percpu::current_cpu();
+    // Use real, pinned slots and one free entry in each ring. Keep the
+    // previous empty rings to restore the harness's preallocation floors.
+    for _ in 0..2 {
+        crate::spawn_with_spec(
+            async {
+                RAN.fetch_add(1, Ordering::Relaxed);
+            },
+            crate::TaskSpec {
+                affinity: crate::Affinity::pinned(crate::CpuId(cpu as u32)),
+                ..crate::TaskSpec::kernel_any()
+            },
+        );
+    }
+    let ready = crate::ArenaDeque::with_capacity(1);
+    let mut slots = crate::READY[cpu].lock().replace(ready).unwrap();
+    let inbox = crate::ArenaDeque::with_capacity(1);
+    let old = core::mem::replace(&mut *crate::WAKE_INBOX[cpu].lock(), inbox);
+    let reason = crate::policy::TaskEnqueueReason::Admitted;
+    // A second producer attempts the lock after the capacity check but
+    // before the first commit. It must see contention, then grow on retry.
+    let mut first = crate::lock_wake_inbox_with_room(cpu, 1);
+    let exclusive = crate::WAKE_INBOX[cpu].try_lock().is_none();
+    first.push_back((slots.pop_front().unwrap(), reason));
+    crate::WAKE_INBOX_LEN[cpu].store(first.len(), Ordering::Release);
+    drop(first);
+    let empty = crate::wake_list_push(cpu, slots.pop_front().unwrap(), reason);
+    let mut staged = core::mem::replace(&mut *crate::WAKE_INBOX[cpu].lock(), old);
+    let published = crate::WAKE_INBOX_LEN[cpu].swap(0, Ordering::AcqRel);
+
+    // Model the last free READY slot being taken after a batch size
+    // check. The second commit must recheck under the policy and queue locks.
+    crate::ensure_ready_capacity(cpu, 1);
+    while let Some((slot, reason)) = staged.pop_front() {
+        crate::enqueue_ready(cpu, slot, reason);
+    }
+    crate::run_until_empty();
+    let grown = crate::READY[cpu].lock().replace(slots);
+    drop(grown);
+    if !exclusive || empty || published != 2 || RAN.load(Ordering::Relaxed) != 2 {
+        return TestResult::Fail("competing producers lost or duplicated a task");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/wake", smoke_wake_last_slot_is_exclusive);
+
+fn smoke_bridge_masked_spin_services_peers() -> TestResult {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::task::Poll;
+    static SERVED: AtomicUsize = AtomicUsize::new(usize::MAX);
+    fn service() {
+        SERVED.store(narf_lib::percpu::current_cpu(), Ordering::Release);
+    }
+    // IRQs off with no spin lock held takes the pump path through
+    // run_kernel_work. Bound the number of polls if service regresses.
+    let served = narf_lib::sync::without_interrupts(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        SERVED.store(usize::MAX, Ordering::Relaxed);
+        let previous = narf_lib::sync::__test_swap_lock_spin_hook(Some(service));
+        let mut polls = 0;
+        let served = crate::block_on_spin(core::future::poll_fn(|_| {
+            polls += 1;
+            if SERVED.load(Ordering::Acquire) == cpu {
+                Poll::Ready(true)
+            } else if polls == 4 {
+                Poll::Ready(false)
+            } else {
+                Poll::Pending
+            }
+        }));
+        let _ = narf_lib::sync::__test_swap_lock_spin_hook(previous);
+        served && !narf_arch::interrupts_enabled()
+    });
+    if !served {
+        return TestResult::Fail("masked block_on_spin did not answer peer requests");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/bridge", smoke_bridge_masked_spin_services_peers);
+
 // ── deep scheduler coverage ────────────────────────────────────────
 //
 // New tests go deep on:

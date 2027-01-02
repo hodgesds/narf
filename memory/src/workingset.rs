@@ -351,19 +351,33 @@ mod tests {
     /// A page of a file that comes back soon is active at once, and restored if it was
     /// before; one that comes back late is only counted, and one whose file was cut is not.
     fn smoke_workingset_page_back_soon_is_active() -> TestResult {
+        use crate::frame::{
+            alloc_frame_on_strict_for_ctx, count_uncharged, free_pages, AllocContext,
+        };
+        use crate::vmstat::PageKind;
+
         const PAGE: u64 = 7;
         init();
         if TABLE.load(Ordering::Acquire).is_null() {
             return TestResult::Skip("no memory for the table");
         }
-        let (Ok(frame), Ok(used)) = (crate::alloc_cache_frame(), crate::alloc_cache_frame()) else {
-            return TestResult::Skip("no memory");
+        // A single eviction can advance the file clock by a whole bucket.
+        // Keep that many pages active on the same node as the refault.
+        let order = step_order(true) as u8;
+        let pages = 1usize << order;
+        let ctx = AllocContext::KernelAboveMin;
+        let Ok(used) = crate::alloc_cache_pages(order, ctx) else {
+            return TestResult::Skip("no memory for an active folio");
         };
-        // Another page is in use all the time.
-        crate::active::mark_accessed(used.start_address(), 1);
-        crate::active::mark_accessed(used.start_address(), 1);
+        let node = node_for_phys(used.start_address().raw());
+        let Ok(frame) = alloc_frame_on_strict_for_ctx(node, node, ctx) else {
+            free_pages(used, order);
+            return TestResult::Skip("no memory on the folio's node");
+        };
+        count_uncharged(frame, 0, PageKind::File);
+        crate::active::mark_accessed(used.start_address(), pages);
+        crate::active::mark_accessed(used.start_address(), pages);
         let phys = frame.start_address();
-        let node = node_for_phys(phys.raw());
         let file = File::new(u64::from(u32::MAX), 1, 2);
         let rest = |word: u32| Some(word & !(ACTIVE | WORKINGSET));
         let set = |change: fn(u32) -> Option<u32>| {
@@ -382,6 +396,9 @@ mod tests {
             if since() != [0; 3] {
                 return Err("a page that was never taken comes back");
             }
+            // Cross a bucket boundary on this eviction, whatever the previous tests did.
+            let offset = lru::now(0, node) as usize & (pages - 1);
+            lru::age(0, node, pages - 1 - offset);
             file.evicted(PAGE, phys, 1);
             file.refault(PAGE, phys, 1);
             if since() != [1, 1, 0] || !crate::active::is_active(phys) {
@@ -414,7 +431,7 @@ mod tests {
             Ok(())
         })();
         free_frame(frame);
-        free_frame(used);
+        free_pages(used, order);
         result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
     }
     kernel_test_in!(

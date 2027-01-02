@@ -1253,9 +1253,9 @@ is the same call for each of its ranges (`do_madvise`), whatever the advice: it
 returns the bytes of the ranges before the first one that fails, or its error if that
 is the first (`vector_madvise`). A private mapping that is locked and
 becomes writable gets pages of its own at once (`mprotect_fixup`), not with
-`MLOCK_ONFAULT`. `mprotect` is `EACCES`, and changes nothing, for a range with
-a mapping that may not have the access (`RegionPerms::may`, Linux's
-`VM_MAYWRITE` and `VM_MAYEXEC`): the vvar page is only ever readable, a SysV
+`MLOCK_ONFAULT`. `mprotect` stops with `EACCES` at the first mapping that may
+not have the access (`RegionPerms::may`, Linux's `VM_MAYWRITE` and `VM_MAYEXEC`).
+Changes to earlier mappings remain in effect. The vvar page is only ever readable, a SysV
 segment attached with `SHM_RDONLY` cannot be made writable, and `mmap` gives a
 file mapping the limits that `do_mmap` and `f_op->mmap` do (no write through a
 shared mapping of a descriptor not open for writing or of a write-sealed memfd,

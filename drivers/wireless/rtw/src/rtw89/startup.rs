@@ -56,7 +56,9 @@ pub enum Error {
 pub struct Startup {
     phase: Phase,
     cold: Option<Cold<Owned>>,
-    native: Option<Native>,
+    // The command transport is only present between discovery and firmware
+    // handoff. Keep it out of the by-value cold probe and reset frames.
+    native: Option<alloc::boxed::Box<Native>>,
     // Retain the original transport and selected plan without moving their
     // combined state through the startup control future's polling frame.
     firmware: Option<alloc::boxed::Box<Firmware<Native>>>,
@@ -910,7 +912,7 @@ impl Startup {
         native.set_lifecycle(self.lifecycle);
         let identity = native.identity().ok_or(Error::Terminal)?;
         self.identity = Some(identity);
-        self.native = Some(native);
+        self.native = Some(alloc::boxed::Box::new(native));
         self.phase = Phase::Discovered;
         Ok(identity)
     }
@@ -996,7 +998,7 @@ impl Startup {
         unsafe { native.configure() }.map_err(Error::Command)?;
         native.enable_download().map_err(Error::Command)?;
         let native = self.native.take().ok_or(Error::Terminal)?;
-        self.firmware = Some(retain_firmware(native, plan)?);
+        self.firmware = Some(retain_firmware(*native, plan)?);
         self.phase = Phase::Firmware;
         self.firmware
             .as_mut()

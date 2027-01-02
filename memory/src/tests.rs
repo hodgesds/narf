@@ -9,6 +9,16 @@
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+// The host unit-test binary links the kernel smoke descriptors but never
+// runs their image probes. Only the kernel's linker script has these symbols.
+#[cfg(all(test, not(target_os = "none")))]
+mod host_image {
+    #[no_mangle]
+    static __kernel_phys_bounds: [u64; 2] = [0; 2];
+    #[no_mangle]
+    static __text_start: u8 = 0;
+}
+
 /// A syscall that published mapping A must not materialize or roll back an
 /// identical-looking mapping B installed by a racing `MAP_FIXED` peer.
 fn smoke_mapping_receipts_reject_replaced_vma() -> TestResult {
@@ -15434,7 +15444,8 @@ fn smoke_memory_mlock_survives_mprotect() -> TestResult {
             return TestResult::Skip("frame drained");
         }
     };
-    let v = VirtAddr::new(0x0000_0080_4000_0000);
+    // The inherited high-MMIO map starts at 513 GiB.
+    let v = VirtAddr::new(0x0000_0080_1000_0000);
     if a.map_region(Region {
         base: v,
         len: 0x1000,

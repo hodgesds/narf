@@ -58,7 +58,8 @@ fn metadata_node_has_its_own_format() -> TestResult {
             return TestResult::Fail("a metadata node has no such request");
         }
     }
-    let (first, second) = (video.lock().index, meta.lock().index);
+    let first = video.lock().index;
+    let second = meta.lock().index;
     unregister_video(first);
     if get_device(second).is_some() || !meta.lock().disconnected {
         return TestResult::Fail("the metadata node should go with its camera");

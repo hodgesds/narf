@@ -650,19 +650,19 @@ pub fn double_frees_refused() -> u64 {
     DOUBLE_FREES_REFUSED.load(Ordering::Relaxed)
 }
 
-/// Bytes in a [`ReportBuf`]. A failed allocation reports from the end of the
+/// Bytes in a full [`ReportBuf`]. A failed allocation reports from the end of the
 /// kernel's deepest call path (`build/frame-worst-path.txt`), so this counts
 /// in full towards it.
 const REPORT_BYTES: usize = 1472;
 
 /// Fixed-size text sink: the failure report below runs when memory is
 /// exhausted, so it must not allocate.
-struct ReportBuf {
-    bytes: [u8; REPORT_BYTES],
+struct ReportBuf<const N: usize> {
+    bytes: [u8; N],
     len: usize,
 }
 
-impl fmt::Write for ReportBuf {
+impl<const N: usize> fmt::Write for ReportBuf<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let room = self.bytes.len() - self.len;
         let take = s.len().min(room);
@@ -923,8 +923,15 @@ fn note_refused_free(frame: u64, order: u8, refusal: buddy::FreeRefusal) {
     if REPORTS.fetch_add(1, Ordering::Relaxed) >= REPORT_LIMIT {
         return;
     }
+    // The longest refusal line is 132 bytes including the newline.
+    // Only the optional audit sites need the full report buffer.
+    const REFUSAL_BYTES: usize = if cfg!(feature = "frame-alloc-audit") {
+        REPORT_BYTES
+    } else {
+        160
+    };
     let mut buf = ReportBuf {
-        bytes: [0; REPORT_BYTES],
+        bytes: [0; REFUSAL_BYTES],
         len: 0,
     };
     let held = match refusal {
@@ -1516,6 +1523,9 @@ static HOTPLUG_RANGES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<HotplugRange>
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
 static BOOT_MEMORY_RANGES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<(u64, u64)>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
+/// Immutable after boot. A direct-map split consults this while holding
+/// `CPA_LOCK`, which growth under `BOOT_MEMORY_RANGES` may itself need.
+static BOOT_MEMORY_END: AtomicU64 = AtomicU64::new(0);
 
 /// Boot usable-RAM ranges `(start, len)` as donated to the
 /// allocator — the e820 usable entries a kexec loader stamps
@@ -1739,6 +1749,12 @@ pub unsafe fn init_from_map(usable: &[UsableRegion], exclude: &[(u64, u64)]) {
             let end = region.start.raw().checked_add(region.len)?;
             (start < end).then_some((start, end - start))
         }));
+        let end = ranges
+            .iter()
+            .map(|&(start, len)| start + len)
+            .max()
+            .unwrap_or(0);
+        BOOT_MEMORY_END.store(end, Ordering::Release);
     }
     // The default allocation zone (see `default_zone`): Normal exists
     // only where a donated range extends above 4 GiB.
@@ -2181,7 +2197,7 @@ fn is_excluded(addr: u64, exclude: &[(u64, u64)]) -> bool {
 }
 
 /// Redistribute frames currently in zones[0] across per-NUMA-node
-/// zones according to `narf_phys_to_node`. Call this once after ACPI
+/// zones according to the firmware's SRAT. Call this once after ACPI
 /// SRAT has been parsed (`narf_acpi::parse_srat`). Idempotent —
 /// repeated calls are no-ops.
 ///
@@ -2204,14 +2220,16 @@ pub fn rebalance_to_topology() {
     // `BuddyZone::drain_into`). Always lock the lower node first.
     // Rebalance is a boot-time, pre-SMP transition; publishing
     // `numa_aware` after every move makes the completed topology visible
-    // atomically to later hot paths.
+    // atomically to later hot paths. Only boot RAM is in these lists.
+    // Use the SRAT directly because hotplug takes its registry lock
+    // before either zone, including when growing the registry.
     for z in 0..buddy::NUM_ZONES {
         for (target, target_zones) in ZONES.iter().enumerate().skip(1) {
             let mut src = ZONES[0][z].lock();
             let mut dst = target_zones[z].lock_nested(1);
             src.drain_into(&mut dst, |frame_no| {
                 let phys = frame_no << PAGE_SHIFT;
-                phys_to_node(phys) == target
+                firmware_node(phys) == target
             });
         }
     }
@@ -3649,7 +3667,7 @@ fn alloc_order0_on(node: usize, zone: buddy::Zone) -> Option<PhysFrame> {
     // An allocation interrupts a streak of frees (Linux `rmqueue_pcplist`).
     local.free_count >>= 1;
     if let Some(frame) = cache_list_pop(&mut local.frames) {
-        FRAME_INDEX.mark_allocated(frame, 0);
+        FRAME_INDEX.mark_allocated(frame, 0, node);
         local.count -= 1;
         FRAME_CACHE_FREE[node][zone.index()].fetch_sub(1, Ordering::Relaxed);
         account_allocated_frames(node, 1);
@@ -3980,7 +3998,7 @@ fn alloc_cached_pair(node: usize, zone: buddy::Zone) -> Option<PhysFrame> {
     }
     let local = &mut cache.nodes[node][zone.index()];
     let frame = cache_list_pop(&mut local.pairs)?;
-    FRAME_INDEX.mark_allocated(frame, 1);
+    FRAME_INDEX.mark_allocated(frame, 1, node);
     local.pair_count -= 1;
     local.count -= 2;
     local.free_count >>= 1;
@@ -4877,7 +4895,10 @@ fn alloc_block_from(
     let _claim = match claim {
         Ok(claim) => claim,
         Err(error) => {
-            if !ctx.may_use_reserve()
+            // A failed Normal claim can still be served by Dma32. Try
+            // that zone before entering direct slab reclaim as well.
+            if last
+                && !ctx.may_use_reserve()
                 && flags.may_reclaim()
                 && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
             {
@@ -5560,7 +5581,7 @@ pub fn reserve_frame_range(base: PhysAddr, count: u64) -> bool {
         // Handed out like allocations, one order-0 frame each: compaction
         // frees them that way (`free_movable_range`).
         for offset in 0..count {
-            FRAME_INDEX.mark_allocated(first_frame + offset, 0);
+            FRAME_INDEX.mark_allocated(first_frame + offset, 0, node);
         }
         // Exact-range reservation claims free pages just like allocation.
         // Compaction may publish them as live migration destinations; leaving
@@ -6334,7 +6355,16 @@ fn move_pagetable_registry_into_marks() {
 
 /// `phys` is a page table now (1), or is one no more (-1): `NR_PAGETABLE` of its node.
 fn count_page_table(phys: u64, tables: i64) {
-    crate::vmstat::mod_node(phys_to_node(phys), NodeItem::PageTables, tables);
+    // A direct-map split can run while the hotplug registry grows.
+    // Newly donated RAM has no boot descriptor, but its page-table
+    // allocation records the node before the frame is handed out.
+    let node = cow::cached_node_for_phys(phys)
+        .or_else(|| {
+            let word = FRAME_INDEX.slot(phys >> PAGE_SHIFT)?;
+            buddy::allocation_node(word.load(Ordering::Acquire))
+        })
+        .unwrap_or_else(|| phys_to_node(phys));
+    crate::vmstat::mod_node(node, NodeItem::PageTables, tables);
 }
 
 /// [`count_page_table`] for a frame in the hash registry. While the flat table is not
@@ -7532,11 +7562,14 @@ pub mod cow {
         // Resolve before publication, while boot topology is authoritative;
         // no user address space exists yet. A byte address within a frame has
         // the same node as its page-aligned start.
-        // Rebalance publishes numa_aware only after boot node membership is
-        // fixed. An earlier initialization leaves nodes unknown, preserving
-        // authoritative lookup if topology is installed later. Hotplug RAM
-        // cannot overlap these boot ranges and keeps its existing fallback.
-        let boot_ranges = if super::ALLOC.numa_aware.load(Ordering::Acquire) {
+        // Machines without an SRAT never run rebalance. Once the frame
+        // caches go live, every boot frame there belongs to node 0. Record
+        // that too, so e.g. registering a page table during a direct-map
+        // split under CPA_LOCK need not take the hotplug lock. A caller
+        // before either publication still leaves provenance unknown.
+        let caches_live = super::FRAME_CACHE_ENABLED.load(Ordering::Acquire);
+        let rebalanced = super::ALLOC.numa_aware.load(Ordering::Acquire);
+        let boot_ranges = if rebalanced || caches_live {
             super::BOOT_MEMORY_RANGES.lock().clone()
         } else {
             narf_lib::tcb_arena::TcbVec::new()
@@ -7545,15 +7578,15 @@ pub mod cow {
             let first = (start.saturating_add(super::PAGE_SIZE - 1) >> super::PAGE_SHIFT) as usize;
             let end = ((start.saturating_add(len) >> super::PAGE_SHIFT) as usize).min(frames);
             for index in first..end {
-                // SAFETY: frame provides the topology hook; this is a known
-                // boot-RAM frame and the table is not yet published.
-                let node = unsafe { super::narf_phys_to_node((index as u64) << super::PAGE_SHIFT) };
-                if node < super::MAX_NUMA_NODES as u32 {
-                    // SAFETY: valloc owns `frames` initialized entries.
-                    unsafe { &*base.add(index) }
-                        .node_plus_one
-                        .store(node + 1, Ordering::Relaxed);
-                }
+                let node = if rebalanced {
+                    super::firmware_node((index as u64) << super::PAGE_SHIFT)
+                } else {
+                    0
+                };
+                // SAFETY: valloc owns `frames` initialized entries.
+                unsafe { &*base.add(index) }
+                    .node_plus_one
+                    .store(node as u32 + 1, Ordering::Relaxed);
             }
         }
         for shard in &REFCOUNTS {
@@ -8187,13 +8220,7 @@ pub mod cow {
             // SAFETY: the linked frame bridge is the uncached topology oracle.
             let expected = unsafe { super::super::narf_phys_to_node(phys) } as usize;
             let result = match cached {
-                None if super::FLAT
-                    .load(core::sync::atomic::Ordering::Acquire)
-                    .is_null()
-                    || !super::super::ALLOC
-                        .numa_aware
-                        .load(core::sync::atomic::Ordering::Acquire) =>
-                {
+                None if !super::flat_table_is_live() => {
                     TestResult::Skip("boot node metadata is unavailable")
                 }
                 None => TestResult::Fail("allocated boot frame lacks NUMA provenance"),
@@ -8356,10 +8383,6 @@ pub(crate) fn managed_pages() -> u64 {
     ALLOC.total_frames.load(Ordering::Relaxed) as u64
 }
 
-/// One-past-the-end of the highest boot-donated RAM byte, or 0 before
-/// `init_from_map`. Sizes the flat COW refcount table: every frame the
-/// buddy can hand out lies below this bound (memory hotplug can later
-/// donate above it; those frames use the sharded-hash COW path).
 /// The managed RAM ranges `(start, len)` the buddy allocator was seeded
 /// with, plus hot-plugged ones (a snapshot).
 pub(crate) fn managed_ram_ranges() -> Vec<(u64, u64)> {
@@ -8374,13 +8397,11 @@ pub(crate) fn managed_ram_ranges() -> Vec<(u64, u64)> {
     ranges
 }
 
+/// One past the highest boot-donated RAM byte, or 0 before `init_from_map`.
+/// This sizes the flat COW refcount table. Hotplug can later donate above
+/// this bound and those frames use the sharded-hash COW path.
 pub(crate) fn managed_phys_end() -> u64 {
-    BOOT_MEMORY_RANGES
-        .lock()
-        .iter()
-        .map(|&(start, len)| start.saturating_add(len))
-        .max()
-        .unwrap_or(0)
+    BOOT_MEMORY_END.load(Ordering::Acquire)
 }
 
 /// Buddy-backed implementation of `stats`.
@@ -8885,6 +8906,17 @@ fn smoke_early_ceiling_released_after_mmu_handoff() -> narf_kernel_test::TestRes
 
     if buddy::early_ceiling_frame() != u64::MAX {
         return TestResult::Fail("early phys ceiling still in force after MMU handoff");
+    }
+    // TCB arena growth can split a direct-map leaf under this lock.
+    // Its split counter must be able to consult the ceiling there.
+    let ranges = BOOT_MEMORY_RANGES.lock();
+    let expected = ranges
+        .iter()
+        .map(|&(start, len)| start + len)
+        .max()
+        .unwrap_or(0);
+    if phys_alloc_ceiling() != expected {
+        return TestResult::Fail("the physical ceiling differs from the boot RAM map");
     }
     TestResult::Pass
 }
@@ -10661,7 +10693,7 @@ mod scale_tests {
         scale_frame_cache_sizing_follows_the_zone_and_cpu_count
     );
 
-    /// A frame's state word follows it: empty while allocated, a cache link
+    /// A frame's state word follows it: order and node while allocated, a cache link
     /// while a per-CPU cache holds it, never a cache link once the cache has
     /// been drained — and every zone's words agree with its free lists.
     fn scale_free_state_words_follow_the_frame() -> TestResult {
@@ -10701,8 +10733,8 @@ mod scale_tests {
         });
         drain(node);
         let drained = word.load(Ordering::Relaxed);
-        if allocated != buddy::alloc_head_state(0) {
-            return TestResult::Fail("an allocated frame's state word does not say order-0 head");
+        if allocated != buddy::alloc_head_state(0, node) {
+            return TestResult::Fail("order-0 allocation lost its order or NUMA node");
         }
         if bypassed {
             return TestResult::Skip("a drain bypassed the frame cache during the test");
@@ -10994,6 +11026,8 @@ pub struct FrameStats {
 
 #[cfg(target_os = "none")]
 extern "Rust" {
+    /// SRAT only, without consulting the hotplug registry.
+    fn narf_srat_memory_node(addr: u64) -> u32;
     /// Look up the NUMA node a physical address belongs to. Returns
     /// `0` when topology is unknown or the address is outside any
     /// SRAT memory range.
@@ -11019,6 +11053,11 @@ extern "Rust" {
 // that transitively links narf-memory gets the same deterministic fallback.
 // These definitions are excluded from kernel targets, where silently
 // replacing firmware topology would be incorrect.
+#[cfg(not(target_os = "none"))]
+unsafe fn narf_srat_memory_node(_addr: u64) -> u32 {
+    0
+}
+
 #[cfg(not(target_os = "none"))]
 unsafe fn narf_phys_to_node(_addr: u64) -> u32 {
     0
@@ -11128,7 +11167,7 @@ fn phys_to_node(addr: u64) -> usize {
 /// The node that the firmware's tables have for `addr`.
 fn firmware_node(addr: u64) -> usize {
     // SAFETY: narf-frame provides the `#[no_mangle]` definition.
-    let n = unsafe { narf_phys_to_node(addr) } as usize;
+    let n = unsafe { narf_srat_memory_node(addr) } as usize;
     if n < MAX_NUMA_NODES {
         n
     } else {

@@ -241,8 +241,12 @@ pub(crate) fn cpu_mapping_snapshot(buffer: &DmaBuffer) -> Option<CpuMappingSnaps
     // RAM; the permanent direct map/page tables remain live during this walk.
     let root = unsafe { paging::read_cr3() };
     let translate = |offset| {
+        // Walk a page boundary for both huge and 4 KiB leaves. The latter
+        // return the frame base even for a query in the middle of a page.
+        let address: u64 = cpu + offset;
         // SAFETY: same live root and stable direct-map pages, read-only walk.
-        unsafe { paging::translate(root, VirtAddr::new(cpu + offset)) }.map(|p| p.raw())
+        unsafe { paging::translate(root, VirtAddr::new(address & !4095)) }
+            .map(|p| p.raw() + (address & 4095))
     };
     // SAFETY: same current root, only reading its mapping of the owned buffer.
     let leaf = unsafe { paging::leaf_flags_at(root, VirtAddr::new(cpu)) };

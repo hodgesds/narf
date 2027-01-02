@@ -18878,6 +18878,107 @@ fn smoke_unix_stream_shared_poll_barrier() -> TestResult {
 }
 kernel_test_in!("userspace/socket", smoke_unix_stream_shared_poll_barrier);
 
+/// Before GO, Linux perf's tools/perf/bench/sched-messaging.c (ecd997b0189a)
+/// has each worker send one READY byte. The parent starts reading only after
+/// all forks. Delay the woken writers until the parent itself has to wait.
+fn smoke_unix_stream_ready_backpressure() -> TestResult {
+    use narf_filesystem::{POLL_HUP, POLL_IN};
+    use narf_lib::readiness::WaitNode;
+
+    const WORKERS: usize = 400;
+    let (sender, receiver) = SocketFile::unix_stream_pair();
+    let interest = sender.send_wait_interest();
+    let Some(ring) = sender.unix_stream_wait_ring(interest) else {
+        return TestResult::Fail("missing stream send wait queue");
+    };
+    let send = || sender.stream_sendmsg(b"R", Vec::new(), None);
+    let read = || {
+        let mut byte = [0];
+        matches!(receiver.do_recv(&mut byte, 0), Ok((1, _))) && byte == *b"R"
+    };
+    // One skb per write. Admission tests the charge before adding the skb.
+    let budget = sender.options.lock().sndbuf as usize;
+    let charge = unix_skb_truesize(1);
+    let admitted = budget.div_ceil(charge);
+    let mut writers = Vec::new();
+    for id in 0..WORKERS {
+        match send() {
+            Ok(1) if id < admitted => continue,
+            Err(SockError::WouldBlock) if id >= admitted => {}
+            _ => return TestResult::Fail("unexpected READY send admission"),
+        }
+        let node = Box::pin(WaitNode::new());
+        let wakes = Arc::new(AtomicU32::new(0));
+        if node
+            .as_ref()
+            .prepare(
+                ring.clone(),
+                id as u64 + 1,
+                interest,
+                true,
+                counting_waker(&wakes),
+            )
+            .is_ready()
+        {
+            return TestResult::Fail("full READY socket reported writable");
+        }
+        writers.push((node, wakes));
+    }
+    // POLLOUT returns at a quarter of the send budget. Each subsequent
+    // read wakes one writer, leaving the rest dependent on the relay.
+    let low = budget / (4 * charge);
+    if writers.len() <= low + 2 {
+        return TestResult::Fail("READY barrier did not exercise writer relay");
+    }
+    for remaining in (0..admitted).rev() {
+        if !read() || writers[0].1.load(Ordering::Relaxed) != u32::from(remaining <= low) {
+            return TestResult::Fail("READY drain missed the writable threshold");
+        }
+    }
+    let queued = || writers.iter().filter(|(node, _)| node.is_queued()).count();
+    if queued() != writers.len() - (low + 1) {
+        return TestResult::Fail("READY drain did not wake one writer per writable read");
+    }
+    let parent = Box::pin(WaitNode::new());
+    let wakes = Arc::new(AtomicU32::new(0));
+    if !matches!(receiver.do_recv(&mut [0], 0), Err(SockError::WouldBlock))
+        || parent
+            .as_ref()
+            .prepare(
+                ring.clone(),
+                WORKERS as u64 + 1,
+                POLL_IN | POLL_HUP,
+                true,
+                counting_waker(&wakes),
+            )
+            .is_ready()
+    {
+        return TestResult::Fail("drained READY socket reported readable");
+    }
+    for (i, (node, count)) in writers.iter().enumerate() {
+        if node.is_queued() || count.load(Ordering::Relaxed) != 1 {
+            return TestResult::Fail("READY writer missed or duplicated a wake");
+        }
+        node.finish();
+        if send() != Ok(1) {
+            return TestResult::Fail("woken READY writer could not send");
+        }
+        let before = (i == 0).then(queued);
+        sender.unix_stream_relay(interest);
+        if before.is_some_and(|n| queued() + 1 != n) {
+            return TestResult::Fail("READY writer did not pass on available room");
+        }
+    }
+    if wakes.load(Ordering::Relaxed) != 1 || ring.readiness().has_waiters() {
+        return TestResult::Fail("READY barrier stranded a waiter");
+    }
+    if !writers.iter().all(|_| read()) || ring.has_data() {
+        return TestResult::Fail("READY barrier lost or duplicated a byte");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace/socket", smoke_unix_stream_ready_backpressure);
+
 /// A rising level and the write event are one operation, so they must not
 /// select two exclusive readers or notify a persistent observer twice.
 fn smoke_unix_stream_write_selects_one_exclusive_reader() -> TestResult {

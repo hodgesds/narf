@@ -1525,51 +1525,30 @@ fn tc_class_fq_pacing_replace_and_edt_datapath() -> TestResult {
     );
     // Datapath: the paced frame is held for its EDT; control passes.
     let dev = iface::lookup(&name).expect("registered");
-    let edt = narf_scheduler::narf_time::monotonic_ns() + 3_000_000;
+    // Allow both enqueues to finish before the EDT under emulation.
+    let edt = narf_scheduler::narf_time::monotonic_ns() + 250_000_000;
     let sent_paced = send_edt(&dev, 4, 0, edt);
     let held = q0.qdisc_stats();
     let sent_ctrl = send_edt(&dev, 8, 7, edt + 60_000_000);
-    let posted_early: Vec<u8> = nic
-        .posted
-        .lock()
-        .iter()
-        .filter(|(q, _)| *q == 0)
-        .map(|(_, tag)| *tag)
-        .collect();
-    // The watchdog fires at the EDT; run the softirq + output queue
-    // where the executor would.
-    let deadline = edt + 1_000_000_000;
-    while narf_scheduler::narf_time::monotonic_ns() < edt {
-        core::hint::spin_loop();
-    }
-    let _ = narf_scheduler::narf_time::hrtimer::hrtimer_run_softirq();
-    super::__net_tx_action_for_test();
-    let mut posted: Vec<u8> = nic
-        .posted
-        .lock()
-        .iter()
-        .filter(|(q, _)| *q == 0)
-        .map(|(_, tag)| *tag)
-        .collect();
-    // Bounded retry if the watchdog landed on another CPU's base.
-    // The soft watchdog expires at EDT + timer slack, after the
-    // one-shot softirq run above, and run_all_bases only raises the
-    // softirq: drive the softirq in the retry too, where the
-    // executor would, or the callback never runs while this test
-    // spins.
-    while posted.len() < 2 && narf_scheduler::narf_time::monotonic_ns() < deadline {
-        let _ = narf_scheduler::narf_time::hrtimer::hrtimer_run_all_bases();
-        let _ = narf_scheduler::narf_time::hrtimer::hrtimer_run_softirq();
-        super::__net_tx_action_for_test();
-        posted = nic
-            .posted
+    let posted_tags = || -> Vec<u8> {
+        nic.posted
             .lock()
             .iter()
             .filter(|(q, _)| *q == 0)
             .map(|(_, tag)| *tag)
-            .collect();
-        core::hint::spin_loop();
-    }
+            .collect()
+    };
+    let posted_early = posted_tags();
+    // Drive the watchdog on whichever CPU queued it, then its softirq and
+    // output queue. Check for premature release while waiting for the EDT.
+    let released = crate::rtnl::wait_for(2_000, || {
+        let _ = narf_scheduler::narf_time::hrtimer::hrtimer_run_all_bases();
+        let _ = narf_scheduler::narf_time::hrtimer::hrtimer_run_softirq();
+        super::__net_tx_action_for_test();
+        let count = nic.posted.lock().iter().filter(|(q, _)| *q == 0).count();
+        (count >= 2).then(narf_scheduler::narf_time::monotonic_ns)
+    });
+    let posted = posted_tags();
     iface::unregister(&name);
     kt_assert_eq!(r, 0);
     kt_assert!(kind == QdiscKind::Fq);
@@ -1596,6 +1575,10 @@ fn tc_class_fq_pacing_replace_and_edt_datapath() -> TestResult {
         "paced frame not held"
     );
     kt_assert_eq!(posted_early, alloc::vec![8], "control frame did not pass");
+    kt_assert!(
+        released.is_some_and(|when| when >= edt),
+        "watchdog released before EDT or timed out"
+    );
     kt_assert_eq!(posted, alloc::vec![8, 4], "watchdog did not release at EDT");
     TestResult::Pass
 }

@@ -4498,6 +4498,8 @@ fn smoke_tx_stuck_sender_is_counted_and_cleared() -> TestResult {
     if send(id, &pattern(1000)) != Ok(1000) {
         return TestResult::Fail("the first segment was not sent");
     }
+    // Exercise the queue probes without also timing out the unacknowledged segment.
+    hold_timer(id);
     nic.busy_unstopped.store(true, Ordering::SeqCst);
     let storms = REOFFER_STORMS.load(Ordering::Relaxed);
     if send(id, &pattern(30_000)) != Ok(30_000) {
@@ -4507,7 +4509,9 @@ fn smoke_tx_stuck_sender_is_counted_and_cleared() -> TestResult {
         let _ = __with_tcb_mut(id, |t| t.tx_wait_since_cycles = 1);
         tick_retransmit(&arc);
     }
-    if REOFFER_STORMS.load(Ordering::Relaxed) == storms {
+    if __with_tcb(id, |t| t.tx_refused_in_row) != Some(82)
+        || REOFFER_STORMS.load(Ordering::Relaxed) != storms + 1
+    {
         return TestResult::Fail("82 refusals in a row were not counted as a storm");
     }
     // The wait began more than a second ago: counted once, then the second
@@ -4916,6 +4920,8 @@ kernel_test_in!("net/tcp/robust", smoke_one_timer_probe_then_rto);
 /// for a lone segment; never later than the timeout; only with SACK and
 /// `tcp_early_retrans` 3 or 4.
 fn smoke_loss_probe_timeout_as_linux() -> TestResult {
+    use narf_scheduler::narf_time::{now_cycles, ns_to_cycles};
+
     let early_retrans = &narf_lib::sysctl::tcp::INITIAL.early_retrans;
     let local = [10, 83, 0, 1];
     let (id, _, mss) = sack_conn("tlppto", local, 40_212);
@@ -4930,11 +4936,21 @@ fn smoke_loss_probe_timeout_as_linux() -> TestResult {
         Some((XmitTimer::LossProbe, 1..=22)) => {}
         _ => return TestResult::Fail("the probe timeout is not 2 * SRTT + 2 ms"),
     }
+    let previous = early_retrans.get();
     early_retrans.set(0);
-    let _ = send(id, &pattern(mss));
-    let off = xmit_timer(id);
-    early_retrans.set(3);
-    if !matches!(off, Some((XmitTimer::Rto, 150..=210))) {
+    let sent = send(id, &pattern(mss));
+    early_retrans.set(previous);
+    // Replacing the probe restores the oldest segment's deadline. A slow
+    // guest may have used all but the one-jiffy minimum during the sends.
+    let restored = __with_tcb(id, |t| {
+        t.loss.timer == XmitTimer::Rto
+            && t.retx_queue.front().is_some_and(|head| {
+                let at = head.sent_at_cycles + ns_to_cycles(210_000_000);
+                let jiffy = ns_to_cycles(1_000_000);
+                (at - jiffy..=at.max(now_cycles()) + jiffy).contains(&t.retx_deadline_cycles)
+            })
+    });
+    if sent != Ok(mss) || restored != Some(true) {
         return TestResult::Fail("tcp_early_retrans = 0 left a loss probe armed");
     }
     TestResult::Pass

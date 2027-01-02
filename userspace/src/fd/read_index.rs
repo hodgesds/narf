@@ -69,7 +69,35 @@ impl SharedTable {
     pub(super) fn take_all(&self) -> Vec<super::ClosedFile> {
         let mut table = self.lock();
         self.view.disable();
-        table.take_all()
+        let detached = table.detach_files();
+        drop(table);
+        detached.into_closed_files()
+    }
+
+    /// As in Linux fs/file.c dup_fd, allocate the child arrays outside the
+    /// parent's IRQ-safe lock and recheck their extent after taking it again.
+    /// Only reference increments and slot copies run under the final guard.
+    pub(super) fn copy_for_fork(&self) -> FdTable {
+        let mut child = FdTable::new();
+        loop {
+            let parent = self.lock();
+            let slots = parent.slots.len();
+            let descriptions = parent.descriptions.len();
+            if slots <= child.slots.capacity() && descriptions <= child.descriptions.capacity() {
+                child.slots.extend_from_slice(&parent.slots);
+                child.descriptions.extend_from_slice(&parent.descriptions);
+                child.max_fds = parent.max_fds;
+                break;
+            }
+            drop(parent);
+            // Both arrays are still empty. Geometric growth bounds retries
+            // when other threads keep opening files in the parent.
+            child.slots.reserve(slots);
+            child.descriptions.reserve(descriptions);
+        }
+        // Reservations are unpublished parent-side transactions.
+        child.advance_next_fd();
+        child
     }
 
     pub(super) fn lock(&self) -> TableGuard<'_> {
@@ -690,6 +718,51 @@ mod tests {
     kernel_test_in!(
         "syscall_abi/fd_rcu",
         smoke_fd_rcu_last_lookup_leaves_the_socket_to_a_task
+    );
+
+    fn smoke_fd_fork_sparse_snapshot_and_last_close() -> TestResult {
+        let first = file();
+        let last = file();
+        let mut files = FdTable::new();
+        files.set(0, entry(first.clone()));
+        if files.reserve_fd() != Ok(1) {
+            return TestResult::Fail("failed to reserve the low slot");
+        }
+        files.set(1024, entry(last.clone()));
+        let parent = Arc::new(SharedTable::new(files, 0));
+        if lookup(&parent, 1024).is_none() || parent.view.state.load(Ordering::Acquire) != LIVE {
+            return TestResult::Fail("failed to publish the sparse parent view");
+        }
+        let mut child = parent.copy_for_fork();
+        if child.reserve_fd() != Ok(1) || child.max_fds != parent.lock().max_fds {
+            return TestResult::Fail("fork inherited a reservation or lost the sparse extent");
+        }
+        let _ = child.set_offset(1024, 47);
+        if parent.lock().offset(1024) != Some(47) {
+            return TestResult::Fail("fork lost the shared file description");
+        }
+        let owner = parent.lock().record_lock_owner(true);
+        if !parent.put_user() {
+            return TestResult::Fail("last user did not release the table");
+        }
+        let closed = parent.take_all();
+        if closed.len() != 2
+            || !TcbArc::ptr_eq(&closed[0].ops, &first)
+            || !TcbArc::ptr_eq(&closed[1].ops, &last)
+            || closed
+                .iter()
+                .any(|file| file.owner != owner || !file.record_locks)
+            || lookup(&parent, 1024).is_some()
+            || !parent.take_all().is_empty()
+            || child.offset(1024) != Some(47)
+        {
+            return TestResult::Fail("last close lost order, owner or the child's reference");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "syscall_abi/fd_rcu",
+        smoke_fd_fork_sparse_snapshot_and_last_close
     );
 
     fn smoke_fd_rcu_fork_share_and_unshare() -> TestResult {

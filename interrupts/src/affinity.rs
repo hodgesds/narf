@@ -257,6 +257,22 @@ pub fn thread_affinity_generation(vector: u8) -> u32 {
     THREAD_GEN[usize::from(vector)].load(Ordering::Acquire)
 }
 
+/// Commit a handler placement after dropping DESCS. A poll that read the
+/// old CPU before a hotplug move must not overwrite the new pin afterwards.
+pub(crate) fn apply_thread_affinity(
+    vector: u8,
+    task: narf_scheduler::TaskId,
+    cpu: usize,
+    generation: u32,
+) -> Result<bool, narf_scheduler::SetAffinityError> {
+    narf_scheduler::set_task_affinity_if_current(
+        task,
+        narf_scheduler::CpuSet::single(narf_scheduler::CpuId(cpu as u32)),
+        &THREAD_GEN[usize::from(vector)],
+        generation,
+    )
+}
+
 impl Matrix {
     /// Move `vector`'s accounting to `cpu` (`irq_matrix_free` on the old
     /// CPU, `irq_matrix_alloc{,_managed}` on the new one).

@@ -978,9 +978,14 @@ pub fn inline_reclaim_deferred() -> u64 {
 /// hanging. A clean caller reclaims at most
 /// [`DOMAIN_INLINE_RECLAIM_PAGES`] pages inline.
 fn inline_reclaim_domain(domain: DomainId) -> usize {
+    inline_reclaim_with_flag(domain, &state(domain).wants_reclaim)
+}
+
+#[inline]
+fn inline_reclaim_with_flag(domain: DomainId, wants_reclaim: &AtomicBool) -> usize {
     if crate::context::inline_reclaim_unsafe() {
         DOMAIN_INLINE_RECLAIM_DEFERRED.fetch_add(1, Ordering::Relaxed);
-        state(domain).wants_reclaim.store(true, Ordering::Relaxed);
+        wants_reclaim.store(true, Ordering::Relaxed);
         crate::reclaim::request_reclaim(current_cpu_node(), DOMAIN_INLINE_RECLAIM_PAGES);
         return 0;
     }
@@ -2852,17 +2857,17 @@ fn smoke_domain_inline_reclaim_bounded_and_gated() -> TestResult {
         return TestResult::Fail("inline domain reclaim bound is not one batch");
     }
     let domain = DomainId::DRIVER_4;
-    let was_wanted = state(domain).wants_reclaim.load(Ordering::Relaxed);
+    // A maintenance tick on another CPU can consume the live domain's
+    // request before this test reads it. Observe a private flag instead
+    // and leave concurrent requests on the real domain untouched.
+    let requested = AtomicBool::new(false);
     let before = inline_reclaim_deferred();
     let lock = IrqSafeSpinLock::new(());
     let freed = {
         let _guard = lock.lock();
-        inline_reclaim_domain(domain)
+        inline_reclaim_with_flag(domain, &requested)
     };
-    let wanted = state(domain).wants_reclaim.load(Ordering::Relaxed);
-    if !was_wanted {
-        state(domain).wants_reclaim.store(false, Ordering::Relaxed);
-    }
+    let wanted = requested.load(Ordering::Relaxed);
     if freed != 0 {
         return TestResult::Fail("inline domain reclaim ran under a spinlock");
     }

@@ -21,7 +21,10 @@ pub(in crate::ath9k) struct State {
     pub nf_ready: Option<(u64, bool)>,
     pub trace: Vec<(u64, u32)>,
 }
-pub(super) struct Raw<'a>(pub &'a Model);
+// A synchronous receipt readback runs entirely inside one invocation of
+// the current child, base and periodic grants. Only that invocation creates
+// this view. Each register still advances the model's I/O fault counter.
+pub(super) struct Raw<'a>(&'a Model);
 impl Model {
     fn periodic_limit(&self) -> i16 {
         let mut limit = i16::MAX;
@@ -38,7 +41,7 @@ impl Model {
     }
     pub(super) fn periodic_model_invoke<T>(
         &self,
-        operation: impl FnOnce() -> Result<T, Error>,
+        operation: impl FnOnce(&Raw<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let source = {
             let state = self.periodic.borrow();
@@ -72,7 +75,7 @@ impl Model {
                 if self.registers.borrow().get(&0x7044).copied() != Some(2) {
                     return Err(Error::State);
                 }
-                operation()
+                operation(&Raw(self))
             })
         };
         let operation = || {
@@ -122,8 +125,8 @@ impl Model {
         if !bound {
             return Ok(false);
         }
-        self.periodic_model_invoke(|| {
-            live.ok_or(Error::State)?.readback(&Raw(self))?;
+        self.periodic_model_invoke(|raw| {
+            live.ok_or(Error::State)?.readback(raw)?;
             Ok(true)
         })
     }
@@ -138,14 +141,14 @@ impl Model {
         if !bound {
             return operation();
         }
-        self.periodic_model_invoke(|| {
-            live.ok_or(Error::State)?.readback(&Raw(self))?;
+        self.periodic_model_invoke(|raw| {
+            live.ok_or(Error::State)?.readback(raw)?;
             operation()
         })
     }
     pub(super) fn install_periodic_model(&self, live: periodic::Live) -> Result<(), Error> {
         let previous = { self.periodic.borrow().live };
-        self.periodic_model_invoke(|| live.install_after(previous, &Raw(self)))?;
+        self.periodic_model_invoke(|raw| live.install_after(previous, raw))?;
         let mut state = self.periodic.borrow_mut();
         if state.failed || state.live != previous {
             return Err(Error::State);
@@ -154,51 +157,52 @@ impl Model {
         Ok(())
     }
     pub(super) fn periodic_model_read(&self, register: u64) -> Result<u32, Error> {
-        self.periodic_model_invoke(|| {
-            let (cal, nf, hold_cal, hold_nf, hold_load) = {
-                let state = self.periodic.borrow();
-                (
-                    state.cal_ready,
-                    state.nf_ready,
-                    state.hold_cal,
-                    state.hold_nf,
-                    state.hold_nf_load,
-                )
-            };
-            if register == 0x9920 && !hold_cal && cal.is_some_and(|time| self.now.get() >= time) {
-                let current = self.registers.borrow().get(&0x9920).copied().unwrap_or(0);
-                self.registers
-                    .borrow_mut()
-                    .insert(0x9920, current & !0x10000);
-                self.periodic.borrow_mut().cal_ready = None;
-            }
-            if register == 0x9860 && !hold_nf {
-                if let Some((_, loading)) = nf
-                    .filter(|(time, loading)| self.now.get() >= *time && (!*loading || !hold_load))
-                {
-                    let current = self.registers.borrow().get(&0x9860).copied().unwrap_or(0);
-                    self.registers.borrow_mut().insert(0x9860, current & !2);
-                    if !loading {
-                        for (reg, shift, raw) in [(0x9864, 20, -115i32), (0x99bc, 16, -117)] {
-                            let current = self.registers.borrow().get(&reg).copied().unwrap_or(0);
-                            self.registers.borrow_mut().insert(
-                                reg,
-                                (current & !(511 << shift)) | ((raw as u32 & 511) << shift),
-                            );
-                        }
+        self.periodic_model_invoke(|_| Ok(self.periodic_register(register)))
+    }
+    fn periodic_register(&self, register: u64) -> u32 {
+        let (cal, nf, hold_cal, hold_nf, hold_load) = {
+            let state = self.periodic.borrow();
+            (
+                state.cal_ready,
+                state.nf_ready,
+                state.hold_cal,
+                state.hold_nf,
+                state.hold_nf_load,
+            )
+        };
+        if register == 0x9920 && !hold_cal && cal.is_some_and(|time| self.now.get() >= time) {
+            let current = self.registers.borrow().get(&0x9920).copied().unwrap_or(0);
+            self.registers
+                .borrow_mut()
+                .insert(0x9920, current & !0x10000);
+            self.periodic.borrow_mut().cal_ready = None;
+        }
+        if register == 0x9860 && !hold_nf {
+            if let Some((_, loading)) =
+                nf.filter(|(time, loading)| self.now.get() >= *time && (!*loading || !hold_load))
+            {
+                let current = self.registers.borrow().get(&0x9860).copied().unwrap_or(0);
+                self.registers.borrow_mut().insert(0x9860, current & !2);
+                if !loading {
+                    for (reg, shift, raw) in [(0x9864, 20, -115i32), (0x99bc, 16, -117)] {
+                        let current = self.registers.borrow().get(&reg).copied().unwrap_or(0);
+                        self.registers.borrow_mut().insert(
+                            reg,
+                            (current & !(511 << shift)) | ((raw as u32 & 511) << shift),
+                        );
                     }
-                    self.periodic.borrow_mut().nf_ready = None;
                 }
+                self.periodic.borrow_mut().nf_ready = None;
             }
-            let value = self.registers.borrow().get(&register).copied().unwrap_or(0);
-            if (0x8088..=0x8098).contains(&register) {
-                self.registers.borrow_mut().insert(register, 0);
-            }
-            Ok(value)
-        })
+        }
+        let value = self.registers.borrow().get(&register).copied().unwrap_or(0);
+        if (0x8088..=0x8098).contains(&register) {
+            self.registers.borrow_mut().insert(register, 0);
+        }
+        value
     }
     pub(super) fn periodic_model_write(&self, register: u64, value: u32) -> Result<(), Error> {
-        self.periodic_model_invoke(|| {
+        self.periodic_model_invoke(|_| {
             self.periodic.borrow_mut().trace.push((register, value));
             if self.ignore.get() == Some(register) {
                 return Ok(());
@@ -225,7 +229,8 @@ impl Model {
 }
 impl Io for Raw<'_> {
     fn read(&self, register: u64) -> Result<u32, Error> {
-        self.0.periodic_model_read(register)
+        self.0.access()?;
+        Ok(self.0.periodic_register(register))
     }
     fn write(&self, register: u64, value: u32) -> Result<(), Error> {
         self.0.periodic_model_write(register, value)

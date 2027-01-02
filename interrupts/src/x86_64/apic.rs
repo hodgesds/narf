@@ -1336,8 +1336,14 @@ pub unsafe fn self_ipi_from_nmi(vector: u8) {
         // SAFETY: LAPIC MMIO reached via `lapic_reg`; the low-half write is
         // the architectural trigger of a self-shorthand IPI.
         unsafe {
-            wait_icr_idle(lo_reg);
+            if !wait_icr_idle(true, || core::ptr::read_volatile(lo_reg)) {
+                return;
+            }
             core::ptr::write_volatile(lo_reg, icr_low);
+            // We may have interrupted a sender *after* its idle check.
+            // Let our self-IPI leave the ICR before resuming it. Both waits
+            // must stay bounded and cannot run a masked-spin hook in an NMI.
+            let _ = wait_icr_idle(true, || core::ptr::read_volatile(lo_reg));
         }
     }
 }
@@ -1385,8 +1391,8 @@ pub unsafe fn wrmsr_icr(icr: u64) {
 /// One step of an xAPIC ICR send, in the order the steps must happen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IcrStep {
-    /// Wait for the previous IPI to leave the ICR (Delivery Status clear).
-    WaitIdle,
+    /// Check Delivery Status in ICR_LO.
+    ReadLow,
     /// Write ICR_HI: the destination.
     WriteHigh(u32),
     /// Write ICR_LO: the command. This is the write that sends.
@@ -1410,19 +1416,23 @@ pub(crate) enum IcrStep {
 /// the mask variants call `__default_send_IPI_dest_field` under
 /// `local_irq_save`) and waits for Delivery Status first.
 ///
-/// An NMI is not masked by this. Code that can run in NMI context must not
-/// send through the xAPIC ICR.
+/// An NMI can interrupt either write. Only the low-half self shorthand
+/// in [`self_ipi_from_nmi`] is allowed from that context.
 #[inline]
-pub(crate) fn icr_send_masked(icr_hi: u32, icr_lo: u32, mut step: impl FnMut(IcrStep)) {
+pub(crate) fn icr_send_masked(icr_hi: u32, icr_lo: u32, mut step: impl FnMut(IcrStep) -> u32) {
     narf_lib::sync::without_interrupts(|| {
-        step(IcrStep::WaitIdle);
+        // As in Linux arch/x86/kernel/apic/ipi.c (ecd997b0189a), reserve
+        // bounded waits for NMIs (watchdog probes and panic stops).
+        let nmi = icr_lo & 0x700 == 0x400;
+        if !wait_icr_idle(nmi, || step(IcrStep::ReadLow)) {
+            return;
+        }
         step(IcrStep::WriteHigh(icr_hi));
         step(IcrStep::WriteLow(icr_lo));
     });
 }
 
-/// Send one IPI through the memory-mapped xAPIC ICR. Every xAPIC sender in
-/// this file goes through here; see [`icr_send_masked`] for why.
+/// Send through both halves of the memory-mapped ICR. See [`icr_send_masked`].
 ///
 /// # Safety
 /// The LAPIC must be initialised and reachable through [`lapic_reg`], and
@@ -1436,11 +1446,12 @@ unsafe fn xapic_icr_send(icr_hi: u32, icr_lo: u32) {
         // the writes are the architectural ICR programming sequence.
         unsafe {
             match step {
-                IcrStep::WaitIdle => wait_icr_idle(lo_reg),
+                IcrStep::ReadLow => return core::ptr::read_volatile(lo_reg),
                 IcrStep::WriteHigh(value) => core::ptr::write_volatile(hi_reg, value),
                 IcrStep::WriteLow(value) => core::ptr::write_volatile(lo_reg, value),
             }
         }
+        0
     });
 }
 
@@ -1530,23 +1541,25 @@ fn lapic_reg(offset: u64) -> *mut u32 {
     (base + offset) as *mut u32
 }
 
-/// Spin until the xAPIC ICR reports the previous IPI delivered
-/// (ICR_LO bit 12, Delivery Status, reads 0), bounded so a wedged LAPIC
-/// degrades to a dropped IPI instead of hanging the sender forever.
-///
-/// # Safety
-/// `icr_lo` must be a mapped LAPIC ICR_LO pointer from [`lapic_reg`].
+/// ICR_LO bit 12 must clear before either half can be programmed. An
+/// ordinary sender may be the sole notifier for several pending requests.
+/// Service incoming work while waiting, always before writing ICR_HI.
 #[inline]
-unsafe fn wait_icr_idle(icr_lo: *mut u32) {
+fn wait_icr_idle(bounded: bool, mut read_low: impl FnMut() -> u32) -> bool {
     const DELIVERY_STATUS: u32 = 1 << 12;
-    for _ in 0..100_000 {
-        // SAFETY: caller guarantees `icr_lo` is the mapped ICR_LO register;
-        // reading it is side-effect free.
-        if unsafe { core::ptr::read_volatile(icr_lo) } & DELIVERY_STATUS == 0 {
-            return;
+    let mut spins = 0u32;
+    while read_low() & DELIVERY_STATUS != 0 {
+        spins = spins.wrapping_add(1);
+        if bounded {
+            if spins == 100_000 {
+                return false;
+            }
+        } else if spins & 0xff == 0 {
+            narf_lib::sync::service_masked_spin();
         }
         core::hint::spin_loop();
     }
+    true
 }
 
 /// Move LAPIC register access off the boot identity window and onto an

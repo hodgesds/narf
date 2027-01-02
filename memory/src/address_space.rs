@@ -2056,6 +2056,13 @@ impl RegionTable {
         self.by_base.iter().map(|(_, entry)| &entry.region)
     }
 
+    // Keep the AVL iterator's traversal stack out of AddressSpace::drop
+    // during deferred flushes and page-table retirement.
+    #[inline(never)]
+    fn for_each_retiring_region(&self, visit: impl FnMut(&Region)) {
+        self.iter().for_each(visit);
+    }
+
     fn for_each_mut(&mut self, mut visit: impl FnMut(&mut Region)) {
         self.invalidate_region_caches();
         self.by_base.for_each_mut(|entry| visit(&mut entry.region));
@@ -9137,8 +9144,7 @@ impl AddressSpace {
         self.free_empty_tables();
         // Passive holders keep this struct; what its mappings held must not
         // stay with it. A region that is still here keeps its owner until Drop.
-        let empty = self.regions.lock().iter().next().is_none();
-        if empty && self.huge_regions.lock().is_empty() {
+        if self.region_count() == 0 {
             self.release_owners();
         }
         pages
@@ -9150,7 +9156,7 @@ impl AddressSpace {
     #[cfg(target_arch = "x86_64")]
     #[inline(never)]
     fn free_empty_tables(&self) {
-        if self.regions.lock().iter().next().is_none() && self.huge_regions.lock().is_empty() {
+        if self.region_count() == 0 {
             // Linux free_pgtables: the empty tables the unmaps left (every
             // PDPT, and anything a partial path kept) go too. Quarantined
             // unmaps first, so no detached table is freed twice.
@@ -9223,7 +9229,9 @@ impl AddressSpace {
         }
 
         loop {
-            let next = self.regions.lock().iter().next().map(|region| region.base);
+            // Only the leftmost key is needed. An iterator would put the
+            // entire AVL traversal stack on the nested reclaim path.
+            let next = self.regions.lock().successor(0).map(|region| region.base);
             let Some(base) = next else {
                 break;
             };
@@ -11051,9 +11059,11 @@ impl AddressSpace {
     /// Number of mapped regions.
     #[inline]
     pub fn region_count(&self) -> usize {
-        // `huge_regions` first, as everywhere.
+        // Name both guards so the inner lock drops before the outer
+        // guard restores interrupts, including on fork and exit.
         let huge = self.huge_regions.lock();
-        self.regions.lock().len() + huge.len()
+        let regions = self.regions.lock();
+        regions.len() + huge.len()
     }
 
     /// Return whether `vaddr` belongs to a registered base-page or hardware
@@ -13740,11 +13750,9 @@ impl AddressSpace {
     /// The head and tail fragments preserve the original region's
     /// full perms field including those flags.
     ///
-    /// A refusal for want of a mapping or of the access a mapping may have
-    /// (`do_mprotect_pkey`'s checks) is judged over the whole range, in
-    /// address order, before anything changes: the first such error ends
-    /// the call with nothing changed. Later errors (limits, commit) end it
-    /// with those before them changed, as in Linux.
+    /// Process mappings in address order, as in `do_mprotect_pkey`. A hole,
+    /// denied permission or resource limit ends the walk. Changes to earlier
+    /// mappings still take effect.
     ///
     /// Returns:
     /// - `Ok(())` on a successful change or zero-length no-op.
@@ -13917,38 +13925,9 @@ impl AddressSpace {
             self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::ProtectionVma);
         }
 
-        // Judge the whole range first for the refusals that depend only
-        // on what is mapped and what it may become, in address order:
-        // a hole and a refusal are reported by whichever comes first,
-        // and neither leaves the mappings before it changed.
-        {
-            let mut at = lo;
-            while at < hi {
-                let huge_region = huge.iter().find(|region| {
-                    let rb = region.base.as_u64();
-                    rb <= at && at < rb.saturating_add(region.len)
-                });
-                let (old, end) = match huge_region {
-                    Some(region) => (
-                        region.perms,
-                        region.base.as_u64().saturating_add(region.len).min(hi),
-                    ),
-                    None => {
-                        let region = g.containing(at).ok_or(AddressSpaceError::Unmapped)?;
-                        (
-                            region.perms,
-                            region.base.as_u64().saturating_add(region.len).min(hi),
-                        )
-                    }
-                };
-                if !old.may(prot) || new_perms.needs_jit(old) {
-                    return Err(AddressSpaceError::AccessDenied);
-                }
-                at = end;
-            }
-        }
-
-        // "for_each_vma_range(vmi, vma, end)".
+        // Both mapping helpers check may() and needs_jit() before any
+        // change. Check each mapping only when reached, so a later
+        // refusal cannot hide an earlier error or undo a valid prefix.
         let mut charge = Committed::new();
         let mut done = lo;
         let mut result = Ok(());
@@ -18985,11 +18964,11 @@ impl Drop for AddressSpace {
             let mut regions = core::mem::replace(&mut *self.regions.lock(), placeholder);
             self.discard_swap_range(&mut regions, 0, u64::MAX);
 
-            for region in regions.iter() {
+            regions.for_each_retiring_region(|region| {
                 // SAFETY: the table is this function's alone, and the tables of the root are
                 // freed below.
                 unsafe { self.hand_on_use(region, 0, region.phys.len()) };
-            }
+            });
             if self.root.as_u64() != 0 {
                 // A fork child installs ordinary leaves lazily. Walk only the
                 // descriptors that actually exist and retire their rmap owners
@@ -19060,14 +19039,10 @@ impl Drop for AddressSpace {
             // that was never installed, so every resident page is looked up,
             // of a SHARED region too, as `unmap_region` does. Most processes
             // end in `exit_mmap` and leave no region for this.
-            for region in regions.iter() {
-                self.remove_region_rmaps(region);
-            }
-            for r in regions.iter() {
-                // Present and intentionally non-present rmap owners have been
-                // retired above. Release every authoritative backing owner.
-                self.release_region_frames(r);
-            }
+            regions.for_each_retiring_region(|region| self.remove_region_rmaps(region));
+            // Present and intentionally non-present rmap owners have been
+            // retired above. Release every authoritative backing owner.
+            regions.for_each_retiring_region(|region| self.release_region_frames(region));
         }
         // External VMA owners must outlive leaf invalidation and backing
         // release above, but belong to the address space rather than to any

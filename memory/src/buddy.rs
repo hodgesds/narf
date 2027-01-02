@@ -82,7 +82,7 @@
 // the pages that WOULD be migratable so the accounting is already in
 // place for that future work.
 
-#[cfg(any(test, feature = "kernel-test"))]
+#[cfg(feature = "kernel-test")]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -287,8 +287,9 @@ const fn valid_block(frame: u64, order: u8) -> bool {
 // NARF's counterpart of the buddy fields of Linux's `struct page`
 // (`PageBuddy` + `buddy_order` + the free-list linkage, and `pcp_list`):
 //
-//   0                    not a free-block head and not cached: the frame is
-//                        allocated, or it is an interior frame of a free block.
+//   0                    an interior frame of a free block, or never donated.
+//   allocated            live block head (order and allocating node), tail,
+//                        or a frame handed out before the index was live.
 //   block(node, mt, k, i) head of a free order-`k` block, entry `i` of
 //                        `free_lists[mt][k]` in node `node`'s zone.
 //   cached(next)         resident in a per-CPU frame cache; `next` is the next
@@ -308,8 +309,8 @@ const fn valid_block(frame: u64, order: u8) -> bool {
 // that is why the words are atomics, and why a block word carries its node: a
 // word some other owner wrote can never compare equal to the reader's own
 // `block(node, ..)` tag, so it reads as "not free here" and nothing is merged.
-// An allocated frame's word is 0 and nobody writes it, which is also what
-// makes a second free of the same frame detectable.
+// A free claims the head's allocation word atomically so that two frees
+// of the same frame cannot both succeed.
 //
 // Storage is sparse, like Linux's SPARSEMEM sections: a fixed root table
 // covering the whole 52-bit physical space, second-level tables allocated per
@@ -372,6 +373,23 @@ pub(crate) const STATE_LEGACY: u64 = STATE_ALLOC | (ALLOC_ORDER_UNKNOWN << ALLOC
 const STATE_ICACHE_SYNCED: u64 = 1 << STATE_PAYLOAD_SHIFT;
 const _: () = assert!(STATE_LEGACY < STATE_ICACHE_SYNCED);
 
+/// The allocating node plus one, above the instruction-cache bit. The
+/// zero field on legacy heads means that no node was recorded.
+const ALLOC_NODE_SHIFT: u32 = STATE_PAYLOAD_SHIFT + 1;
+const ALLOC_NODE_MASK: u64 = 0xff << ALLOC_NODE_SHIFT;
+const _: () = assert!(crate::frame::MAX_NUMA_NODES <= 0xff);
+
+/// Only an allocation head can name its node this way. The free lists
+/// and frame caches use these bits for links.
+pub(crate) fn allocation_node(state: u64) -> Option<usize> {
+    if state & (STATE_KIND_MASK | STATE_ALLOC | STATE_TAIL) != STATE_ALLOC {
+        return None;
+    }
+    let encoded = (state & ALLOC_NODE_MASK) >> ALLOC_NODE_SHIFT;
+    let node = (encoded as usize).checked_sub(1)?;
+    (node < crate::frame::MAX_NUMA_NODES).then_some(node)
+}
+
 /// Whether `state` is the word of a frame that is handed out.
 #[cfg(target_arch = "aarch64")]
 const fn is_handed_out(state: u64) -> bool {
@@ -382,11 +400,13 @@ const fn is_handed_out(state: u64) -> bool {
 /// buddy cannot hand out encodes as [`STATE_LEGACY`] (order unknown)
 /// instead of spilling into the payload bits.
 #[inline]
-pub(crate) const fn alloc_head_state(order: u8) -> u64 {
+pub(crate) const fn alloc_head_state(order: u8, node: usize) -> u64 {
     if order > MAX_ORDER {
         STATE_LEGACY
     } else {
-        STATE_ALLOC | ((order as u64) << ALLOC_ORDER_SHIFT)
+        STATE_ALLOC
+            | ((order as u64) << ALLOC_ORDER_SHIFT)
+            | (((node as u64) + 1) << ALLOC_NODE_SHIFT)
     }
 }
 
@@ -556,7 +576,7 @@ impl FrameStateIndex {
     /// Mark `[frame, frame + 2^order)` as a live block: head and tails. The
     /// caller owns the block (it was just taken off a free list or cache).
     #[inline]
-    pub(crate) fn mark_allocated(&self, frame: u64, order: u8) {
+    pub(crate) fn mark_allocated(&self, frame: u64, order: u8, node: usize) {
         // A shape the buddy cannot hand out marks nothing: writing
         // tail words for it would stamp unrelated frames.
         if !valid_block(frame, order) {
@@ -569,7 +589,7 @@ impl FrameStateIndex {
         if self.checks_contents() {
             poison::verify(frame, order, head.load(Ordering::Acquire));
         }
-        head.store(alloc_head_state(order), Ordering::Release);
+        head.store(alloc_head_state(order, node), Ordering::Release);
         for tail in frame + 1..frame + order_frames(order) {
             if let Some(word) = self.slot(tail) {
                 word.store(STATE_TAIL, Ordering::Relaxed);
@@ -672,7 +692,7 @@ impl FrameStateIndex {
         }
         for each in frame..frame + order_frames(order) {
             if let Some(word) = self.slot(each) {
-                word.store(alloc_head_state(0), Ordering::Release);
+                word.store(STATE_ALLOC | (state & ALLOC_NODE_MASK), Ordering::Release);
             }
         }
         true
@@ -1637,7 +1657,7 @@ impl BuddyZone {
     fn note_alloc(&self, frame: u64, order: u8) {
         crate::slab::site_audit::frame_alloc(frame, order);
         if let Some(index) = self.index {
-            index.mark_allocated(frame, order);
+            index.mark_allocated(frame, order, usize::from(self.index_node));
         }
         #[cfg(feature = "frame-alloc-audit")]
         if self.audit {
@@ -2656,6 +2676,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_live_heads_record_the_allocating_node() {
+        for node in 0..crate::frame::MAX_NUMA_NODES {
+            for order in 0..=MAX_ORDER {
+                let state = alloc_head_state(order, node) | STATE_ICACHE_SYNCED;
+                assert_eq!(allocation_node(state), Some(node));
+                assert_eq!(judge_free(state, order), Ok(()));
+            }
+        }
+        for state in [
+            0,
+            STATE_TAIL,
+            STATE_LEGACY,
+            cached_state(42),
+            (1 << ALLOC_NODE_SHIFT) | 1,
+        ] {
+            assert_eq!(allocation_node(state), None);
+        }
+    }
+
+    #[test]
     fn order_bytes_grows_geometrically() {
         assert_eq!(order_bytes(0), 4096);
         assert_eq!(order_bytes(1), 8192);
@@ -2913,10 +2953,6 @@ mod tests {
 }
 
 /// Kernel tests of the free-state index, on synthetic zones.
-///
-/// They live in the kernel-test harness rather than in the `#[cfg(test)]`
-/// module above because the crate's host test binary does not link (the crate
-/// references kernel linker symbols), so nothing in that module ever runs.
 #[cfg(feature = "kernel-test")]
 mod index_tests {
     use super::*;
@@ -3086,7 +3122,7 @@ mod index_tests {
         // Not handed out: there are no contents to know of.
         TEST_INDEX.set_icache_synced(FIRST, true);
         kt_assert!(!TEST_INDEX.icache_synced(FIRST));
-        TEST_INDEX.mark_allocated(FIRST, 1);
+        TEST_INDEX.mark_allocated(FIRST, 1, 0);
         kt_assert!(!TEST_INDEX.icache_synced(FIRST));
         TEST_INDEX.set_icache_synced(FIRST, true);
         TEST_INDEX.set_icache_synced(FIRST + 1, true);
@@ -3095,7 +3131,7 @@ mod index_tests {
         kt_assert!(TEST_INDEX.icache_synced(FIRST) && !TEST_INDEX.icache_synced(FIRST + 1));
         kt_assert_eq!(TEST_INDEX.claim_free(FIRST, 1), Ok(()));
         kt_assert!(!TEST_INDEX.icache_synced(FIRST));
-        TEST_INDEX.mark_allocated(FIRST, 0);
+        TEST_INDEX.mark_allocated(FIRST, 0, 0);
         kt_assert!(!TEST_INDEX.icache_synced(FIRST));
         kt_assert_eq!(TEST_INDEX.claim_free(FIRST, 0), Ok(()));
         TestResult::Pass
@@ -3114,8 +3150,8 @@ mod index_tests {
         let mut a = indexed_zone(0);
         let mut b = indexed_zone(1);
         // Both frames are live order-0 frames before they are freed.
-        TEST_INDEX.mark_allocated(FIRST, 0);
-        TEST_INDEX.mark_allocated(FIRST + 1, 0);
+        TEST_INDEX.mark_allocated(FIRST, 0, 0);
+        TEST_INDEX.mark_allocated(FIRST + 1, 0, 1);
         a.free_mt(FIRST, 0, MigrateType::Movable);
         b.free_mt(FIRST + 1, 0, MigrateType::Movable);
         kt_assert_eq!(a.free_block_count(0), 1);
@@ -3302,6 +3338,10 @@ mod index_tests {
         };
         kt_assert!(TEST_INDEX.split_allocated(block, 2));
         for frame in block..block + 4 {
+            let node = TEST_INDEX
+                .slot(frame)
+                .and_then(|word| allocation_node(word.load(Ordering::Acquire)));
+            kt_assert_eq!(node, Some(4));
             kt_assert!(zone.try_free_checked(frame, 0, mt).is_ok());
         }
         kt_assert_eq!(zone.free_frame_count(), 16);
@@ -3309,6 +3349,14 @@ mod index_tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/buddy", smoke_buddy_index_refuses_bad_frees);
+
+    #[test]
+    fn allocation_node_survives_a_split() {
+        assert!(matches!(
+            smoke_buddy_index_refuses_bad_frees(),
+            TestResult::Pass
+        ));
+    }
 
     /// Shape/zone-invalid frees are refused before any state word
     /// is claimed, so the live block survives them and frees
@@ -3380,7 +3428,7 @@ mod index_tests {
         };
         word.store(cached_state(NO_FRAME), Ordering::Relaxed);
         kt_assert!(!zone.try_free_mt(frame, 0, MigrateType::Unmovable));
-        word.store(alloc_head_state(0), Ordering::Relaxed);
+        word.store(alloc_head_state(0, 5), Ordering::Relaxed);
         kt_assert!(zone.try_free_mt(frame, 0, MigrateType::Unmovable));
         TestResult::Pass
     }

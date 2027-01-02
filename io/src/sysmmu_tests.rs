@@ -69,7 +69,12 @@ fn inventory_matches_dt_inner() -> Result<(), &'static str> {
     if UNITS.len() != 31 {
         return Err("29 v8 + 2 pcie units");
     }
-    if group_units(GroupId::Dpu).count() != 3 || group_units(GroupId::Isp).count() != 15 {
+    // The VOTF consumer names 15 units. PDP and G3AA also use the
+    // G3AA unit, bringing the ISP group's union to 16 (#5680 §2).
+    if group_units(GroupId::Dpu).count() != 3
+        || group_units(GroupId::Isp).count() != 16
+        || !group_units(GroupId::Isp).any(|u| u.base == 0x1A88_0000)
+    {
         return Err("dpu/isp group sizes");
     }
     let ch1 = pcie_unit(1).ok_or("pcie ch1")?;

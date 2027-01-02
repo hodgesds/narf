@@ -170,7 +170,8 @@ mod tests {
     use crate::vmstat::{events, VmEvent};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    const BASE: u64 = 0x0000_0080_5a00_0000;
+    // Keep materialized pages in x86 PML4[1]'s private first GiB.
+    const BASE: u64 = 0x0000_0080_1a00_0000;
 
     /// How often each of these happened: locked, no more to be reclaimed, unlocked, to be
     /// reclaimed again.

@@ -9,7 +9,8 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use crate::{AddressSpace, AddressSpaceError, Region, RegionPerms, VirtAddr};
 
 const PAGE: u64 = 0x1000;
-const BASE: u64 = 0x0000_0080_5100_0000;
+// Keep the faulted page below the x86 high-MMIO window at 513 GiB.
+const BASE: u64 = 0x0000_0080_1100_0000;
 const READ_WRITE: RegionPerms = RegionPerms(RegionPerms::READ.0 | RegionPerms::WRITE.0);
 
 /// The frames of a shared region are its object's. Growing the region adds

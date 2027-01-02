@@ -778,8 +778,9 @@ impl Drop for ResumedWindows<'_> {
 #[derive(Debug)]
 pub struct DomainTask<F> {
     domain: DomainId,
-    windows: CarriedWindows,
-    inner: Pin<narf_lib::tcb_arena::TcbBox<DropInDomain<F>>>,
+    // The wrapper may live on the caller's private heap. Keep everything
+    // used after switching domains in the same arena as the future.
+    inner: Pin<narf_lib::tcb_arena::TcbBox<(CarriedWindows, DropInDomain<F>)>>,
 }
 
 impl<F> DomainTask<F> {
@@ -790,10 +791,9 @@ impl<F> DomainTask<F> {
     /// awaits it through this too, a stackful task included: the scope is
     /// per poll, and the output comes back by value.
     pub fn new(f: F, domain: DomainId) -> Self {
-        let f = DropInDomain::new(f, domain);
+        let f = (CarriedWindows::new(), DropInDomain::new(f, domain));
         Self {
             domain,
-            windows: CarriedWindows::new(),
             // SAFETY: the arena box never moves its payload.
             inner: unsafe { Pin::new_unchecked(narf_lib::tcb_arena::TcbBox::new(f)) },
         }
@@ -809,13 +809,15 @@ impl<F: Future> Future for DomainTask<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        // SAFETY: `inner` is never moved out of the pinned
-        // `DomainTask`; projecting the pin to it is the
-        // standard structural pinning of the future field.
+        // SAFETY: the pinned inner box is never moved out of the wrapper.
         let this = unsafe { self.get_unchecked_mut() };
+        // Project while the caller's box containing DomainTask is readable.
+        // SAFETY: neither component moves or leaves the pinned arena box.
+        let (windows, future) = unsafe { this.inner.as_mut().get_unchecked_mut() };
         let _scope = declared_scope(this.domain);
-        let _windows = this.windows.resume();
-        this.inner.as_mut().poll(cx)
+        let _windows = windows.resume();
+        // SAFETY: the future is structurally pinned as described above.
+        unsafe { Pin::new_unchecked(future) }.poll(cx)
     }
 }
 
@@ -1329,8 +1331,14 @@ mod tests {
                 && slept.load(Ordering::Acquire) != 0
         };
         while !over() && narf_time::monotonic_ns() < end {
+            // Match the executor: a timer IRQ may have deferred a wake
+            // between polls, and this test drives the boot CPU itself.
+            let _ = narf_lib::deferred_wake::drain_and_wake();
             let _ = crate::poll_one_round();
             core::hint::spin_loop();
+        }
+        if !over() {
+            return TestResult::Fail("timed out waiting for both releases");
         }
         let in_domain = 1 << DomainId::DRIVER_3.raw();
         if kept.load(Ordering::Acquire) != in_domain || slept.load(Ordering::Acquire) != in_domain {
@@ -1466,7 +1474,10 @@ mod tests {
         }
 
         let mut cx = Context::from_waker(core::task::Waker::noop());
-        let mut task = core::pin::pin!(DomainTask::new(
+        // As in an async device callback, the outer future lives on
+        // the caller's private heap while awaiting a different domain.
+        let _caller = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+        let mut task = alloc::boxed::Box::pin(DomainTask::new(
             async {
                 let guard = LOCK.lock().await;
                 note(0, 1);
@@ -1484,7 +1495,7 @@ mod tests {
         let kept = narf_lib::sync::with_shared_alloc(|| loop {
             polls += 1;
             let done = task.as_mut().poll(&mut cx).is_ready();
-            if current_routing() != AllocRouting::new(DomainId::FRAME.raw(), 1) {
+            if current_routing() != AllocRouting::new(DomainId::DRIVER_3.raw(), 1) {
                 break false;
             }
             if done || polls > 8 {

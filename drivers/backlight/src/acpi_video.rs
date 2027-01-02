@@ -139,7 +139,7 @@ impl AcpiVideoDevice {
     /// Reference: Linux `acpi_video_init_brightness` — strips first two
     /// entries and sorts.
     fn from_path(path: &str, index: usize) -> Option<Arc<Self>> {
-        let bcl_path = format!("{}._BCL", path);
+        let bcl_path = narf_lib::sync::with_shared_alloc(|| format!("{}._BCL", path));
         let val = evaluate_method(&bcl_path, &[]).ok()?;
         let pkg = match val {
             Value::Package(p) => p,
@@ -180,7 +180,7 @@ impl BacklightDevice for AcpiVideoDevice {
             return cached as u32;
         }
         // Query live via _BQC.
-        let path = format!("{}._BQC", self.acpi_path);
+        let path = narf_lib::sync::with_shared_alloc(|| format!("{}._BQC", self.acpi_path));
         // `_BQC` must return an Integer: a void method fails closed
         // with `NoReturnValue` instead of reading (and caching) a
         // fabricated brightness 0.
@@ -196,7 +196,7 @@ impl BacklightDevice for AcpiVideoDevice {
 
     fn set_brightness(&self, level: u32) {
         let snapped = self.snap(level);
-        let path = format!("{}._BCM", self.acpi_path);
+        let path = narf_lib::sync::with_shared_alloc(|| format!("{}._BCM", self.acpi_path));
         let _ = evaluate_method(&path, &[Value::Integer(snapped as u64)]);
         self.last.store(snapped as i32, Ordering::Release);
     }

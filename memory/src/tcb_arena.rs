@@ -139,6 +139,9 @@ struct Arena {
     /// Page runs, by order, that could not be keyed for a caller
     /// that may hold a lock. [`refill_reserve`] frees them.
     unkeyed: [usize; ORDERS],
+    /// One maintenance caller is preparing a spare chunk. Demand
+    /// allocations never wait for it and may still take new pages.
+    refilling: bool,
 }
 
 /// Put the block or run at `at` on the list `head`.
@@ -172,7 +175,18 @@ impl Arena {
             free: [0; BUCKETS],
             runs: [0; ORDERS],
             unkeyed: [0; ORDERS],
+            refilling: false,
         }
+    }
+
+    /// Claim an empty reserve before dropping the lock to allocate.
+    /// Otherwise every idle CPU can start a global TLB flush for it.
+    fn claim_refill(&mut self, key_refused: bool) -> bool {
+        if self.refilling || self.free[CHUNK_BUCKET] != 0 || key_refused {
+            return false;
+        }
+        self.refilling = true;
+        true
     }
 
     /// Bump a block of `size` bytes off the current chunk.
@@ -628,21 +642,43 @@ pub(crate) fn refill_reserve() {
     if !narf_lib::tcb_arena::tcb_arena_installed() {
         return;
     }
-    for order in 0..=MAX_ORDER {
-        loop {
-            let unkeyed = pop(&mut ARENA.lock().unkeyed[order as usize]);
-            let Some(va) = unkeyed else { break };
+    // Detach the lists in a single visit, even if another CPU claimed
+    // the spare. Producers can queue more pages while we free this batch.
+    let (mut unkeyed, refill) = {
+        let mut arena = ARENA.lock();
+        let refill = arena.claim_refill(KEY_REFUSED.load(Ordering::Relaxed));
+        if !refill && arena.unkeyed.iter().all(|&head| head == 0) {
+            return;
+        }
+        (core::mem::take(&mut arena.unkeyed), refill)
+    };
+    for (order, head) in unkeyed.iter_mut().enumerate() {
+        while let Some(va) = pop(head) {
             let base = crate::PhysAddr::from_kernel_ptr(va as *const u8);
-            crate::frame::free_pages(crate::frame::PhysFrame::new(base), order);
+            crate::frame::free_pages(crate::frame::PhysFrame::new(base), order as u8);
         }
     }
-    if KEY_REFUSED.load(Ordering::Relaxed) || ARENA.lock().free[CHUNK_BUCKET] != 0 {
+    if !refill {
         return;
     }
-    if let Some(chunk) = fresh_chunk() {
+    let chunk = fresh_chunk();
+    let mut arena = ARENA.lock();
+    arena.refilling = false;
+    if let Some(chunk) = chunk {
         // SAFETY: a new chunk that nothing uses.
-        unsafe { push(&mut ARENA.lock().free[CHUNK_BUCKET], chunk) };
+        unsafe { push(&mut arena.free[CHUNK_BUCKET], chunk) };
     }
+}
+
+#[test]
+fn only_one_maintenance_caller_claims_an_empty_reserve() {
+    let mut arena = Arena::new();
+    assert!(!arena.claim_refill(true));
+    assert!(arena.claim_refill(false));
+    assert!(!arena.claim_refill(false));
+    // A failed allocation must allow another tick to try.
+    arena.refilling = false;
+    assert!(arena.claim_refill(false));
 }
 
 /// Dedicated run for a request past the chunk size, recycled

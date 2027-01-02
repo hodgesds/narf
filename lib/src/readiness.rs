@@ -37,12 +37,12 @@
 //! # Durability of the wake itself
 //!
 //! `set` fires satisfied waiters with [`Waker::wake_by_ref`], *under* the lock,
-//! and never drops a waiter. In NARF the park waker's `wake_by_ref` is
-//! the Linux `try_to_wake_up` op: an atomic runnable-bit store plus a
-//! lock-free reschedule IPI, touching no allocation. So the wake is durable
-//! and IRQ-safe even when `set` runs from a device-IRQ readiness source — it
-//! drops no `Arc` (a `WakeCell` dealloc, illegal in IRQ) and deadlocks against
-//! no lock; Linux likewise wakes under the wait-queue lock. A woken ordinary
+//! and never drops a waiter. The scheduler publishes the runnable bit and
+//! links a parked task under its CPU's inbox gate before notifying the CPU.
+//! The gate must stay independent of provider locks. With interrupts masked
+//! the scheduler only tries the affinity lock for optional placement. A
+//! busy shard leaves the wake with its owner. Linux likewise wakes under
+//! the wait-queue lock (`try_to_wake_up`). A woken ordinary
 //! waiter stays eligible until the task's re-arm or [`disarm`]; a woken
 //! exclusive waiter stays stored but is dequeued until re-arm, which is the
 //! drop-free equivalent of Linux's autoremove wake function. `Readiness` stays
@@ -651,12 +651,9 @@ impl Readiness {
         // Wake satisfied waiters BY REFERENCE, UNDER the lock. This is the
         // end-to-end durable, IRQ-safe wake:
         //
-        // * `wake_by_ref` is the Linux-TTWU op — an atomic runnable-bit store
-        //   plus a lock-free reschedule IPI (`resched_remote`). It touches no
-        //   allocation and takes no lock, so calling it under this spinlock
-        //   neither deadlocks nor drops an `Arc` — the latter being illegal
-        //   from an IRQ-context readiness source (a `Sleepable`/`WakeCell`
-        //   dealloc). Linux likewise wakes under the wait-queue lock.
+        // * The park waker can take the scheduler inbox gate. A drainer
+        //   must release that gate before running tasks or callbacks.
+        //   Wakers used here must not allocate or reenter this cell.
         // * Waiters are NOT dropped here. Removing would drop the waker's
         //   `Arc<WakeCell>`, the very IRQ-illegal dealloc we must avoid. An
         //   exclusive waiter is removed only from the u64 FIFO, leaving its

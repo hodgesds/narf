@@ -277,57 +277,36 @@ fn smoke_irq_handler_runs_unlocked() -> TestResult {
 kernel_test_in!("interrupts", smoke_irq_handler_runs_unlocked);
 
 #[cfg(target_arch = "x86_64")]
-fn smoke_tlb_shootdown_bridge_smp_fanout() -> TestResult {
-    // End-to-end: with SMP up, passing a (tag, va) request and explicit peer
-    // mask through the memory -> interrupts IPI bridge must advance every
-    // selected CPU's EVER_RECEIVED counter (the IPI handler bumps it on every
-    // shootdown delivery).
-    use crate::x86_64::ipi;
-    use narf_memory::tlb_shootdown;
-    if narf_lib::smp::cpu_count() <= 1 {
-        return TestResult::Skip("UP boot — no peer CPUs to shoot");
+fn check_shootdown_bridge(req: narf_memory::tlb_shootdown::ShootdownRequest) -> TestResult {
+    use crate::x86_64::ipi::routed_for_test;
+
+    let targets = narf_lib::smp::online_bitmap().without(narf_lib::percpu::current_cpu());
+    if targets.is_empty() {
+        return TestResult::Skip("no online peer CPUs");
     }
-    let self_cpu = narf_lib::percpu::current_cpu() as u32;
-    let total = narf_lib::smp::cpu_count();
-    let targets = narf_lib::smp::online_bitmap().without(self_cpu as usize);
-    let mut snap = alloc::vec![0u64; total as usize];
-    for cpu in 0..total {
-        if cpu == self_cpu {
-            continue;
+    // Bypass memory's residency filter. The bridge is synchronous: on
+    // return each selected peer must already have handled the request or
+    // had a flush accepted by KVM while it was descheduled. Waiting for
+    // a later IPI could mask a dropped request with an unrelated flush.
+    let before: alloc::vec::Vec<_> = targets.iter().map(routed_for_test).collect();
+    crate::ipi_fanout_bridge(req, &targets);
+    for (cpu, count) in targets.iter().zip(before) {
+        if routed_for_test(cpu) == count {
+            return TestResult::Fail("shootdown did not cover an online peer");
         }
-        snap[cpu as usize] = ipi::ever_received(cpu);
     }
+    TestResult::Pass
+}
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_tlb_shootdown_bridge_smp_fanout() -> TestResult {
+    use narf_memory::tlb_shootdown;
     let req = tlb_shootdown::ShootdownRequest {
         tag: Some(1),
         addr: Some(0xFFFF_FFFF_8000_0000),
         size: Some(4096),
     };
-    // Test the bridge with an explicit mask. The production memory path may
-    // intentionally defer parked CPUs until scheduler wake; that residency /
-    // idle policy is covered independently in memory/tlb_shootdown.
-    crate::ipi_fanout_bridge(req, &targets);
-    let mut spins = 0u32;
-    loop {
-        let mut all_advanced = true;
-        for cpu in 0..total {
-            if cpu == self_cpu {
-                continue;
-            }
-            if ipi::ever_received(cpu) <= snap[cpu as usize] {
-                all_advanced = false;
-                break;
-            }
-        }
-        if all_advanced {
-            break;
-        }
-        spins += 1;
-        if spins > 10_000_000 {
-            return TestResult::Fail("peer CPUs never received shootdown");
-        }
-        core::hint::spin_loop();
-    }
-    TestResult::Pass
+    check_shootdown_bridge(req)
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("interrupts/ipi", smoke_tlb_shootdown_bridge_smp_fanout);
@@ -336,16 +315,13 @@ kernel_test_in!("interrupts/ipi", smoke_tlb_shootdown_bridge_smp_fanout);
 fn smoke_tlb_shootdown_target_mask_excludes_unselected_peer() -> TestResult {
     use crate::x86_64::ipi;
 
-    if narf_lib::smp::cpu_count() < 3 {
-        return TestResult::Skip("need two peer CPUs to observe target exclusion");
-    }
-
-    let self_cpu = narf_lib::percpu::current_cpu() as u32;
-    let mut peers = (0..narf_lib::smp::cpu_count()).filter(|cpu| *cpu != self_cpu);
-    let target = peers.next().unwrap_or(0);
-    let excluded = peers.next().unwrap_or(target);
-    let target_before = ipi::ever_received(target);
-    let excluded_before = ipi::ever_received(excluded);
+    let online = narf_lib::smp::online_bitmap().without(narf_lib::percpu::current_cpu());
+    let mut peers = online.iter();
+    let (Some(target), Some(excluded)) = (peers.next(), peers.next()) else {
+        return TestResult::Skip("need two online peers to observe target exclusion");
+    };
+    let target_before = ipi::routed_for_test(target);
+    let excluded_before = ipi::routed_for_test(excluded);
 
     // SAFETY: x2APIC is active and the shootdown vector is installed.
     unsafe {
@@ -353,14 +329,14 @@ fn smoke_tlb_shootdown_target_mask_excludes_unselected_peer() -> TestResult {
             0xFFFF_FFFF_8000_4000,
             1,
             0,
-            &narf_lib::cpumask::CpuMask::single(target as usize),
+            &narf_lib::cpumask::CpuMask::single(target),
         );
     }
 
-    if ipi::ever_received(target) != target_before + 1 {
+    if ipi::routed_for_test(target) != target_before.wrapping_add(1) {
         return TestResult::Fail("selected peer did not service targeted shootdown");
     }
-    if ipi::ever_received(excluded) != excluded_before {
+    if ipi::routed_for_test(excluded) != excluded_before {
         return TestResult::Fail("unselected peer serviced targeted shootdown");
     }
     TestResult::Pass
@@ -389,7 +365,7 @@ fn smoke_tlb_shootdown_range_at_address_zero() -> TestResult {
         return TestResult::Skip("peer CPU is offline");
     }
     let mask = narf_lib::cpumask::CpuMask::single(target);
-    let received = || ipi::ever_received(target as u32);
+    let received = || ipi::routed_for_test(target);
 
     for tag in [5, 0] {
         let before = received();
@@ -2174,13 +2150,13 @@ fn smoke_xapic_icr_send_is_masked_and_ordered() -> TestResult {
     const HI: u32 = 0x0300_0000;
     const LO: u32 = 0x0000_40fd;
     let expected = [
-        IcrStep::WaitIdle,
+        IcrStep::ReadLow,
         IcrStep::WriteHigh(HI),
         IcrStep::WriteLow(LO),
     ];
 
     let run = || {
-        let mut steps = [IcrStep::WaitIdle; 4];
+        let mut steps = [IcrStep::ReadLow; 4];
         let mut count = 0usize;
         let mut saw_unmasked = false;
         icr_send_masked(HI, LO, |step| {
@@ -2189,6 +2165,7 @@ fn smoke_xapic_icr_send_is_masked_and_ordered() -> TestResult {
                 steps[count] = step;
             }
             count += 1;
+            0
         });
         (count == 3 && steps[..3] == expected, saw_unmasked)
     };
@@ -2220,6 +2197,47 @@ fn smoke_xapic_icr_send_is_masked_and_ordered() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("interrupts/ipi", smoke_xapic_icr_send_is_masked_and_ordered);
+
+#[cfg(target_arch = "x86_64")]
+fn smoke_xapic_busy_icr() -> TestResult {
+    use crate::x86_64::apic::{icr_send_masked, IcrStep};
+    const HI: u32 = 0x0300_0000;
+    const FIXED: u32 = 0x4000 | crate::VECTOR_TLB_SHOOTDOWN as u32;
+    const NMI: u32 = 0x4400;
+    // Stay busy past the old fall-through limit. Eventually clear even
+    // for the NMI case so a broken bound fails the test without hanging.
+    const BUSY_READS: u32 = 100_001;
+    for command in [FIXED, NMI] {
+        let mut reads = 0;
+        let mut writes = 0;
+        let mut invalid = false;
+        icr_send_masked(HI, command, |step| {
+            match step {
+                IcrStep::ReadLow => {
+                    reads += 1;
+                    return if reads <= BUSY_READS { 1 << 12 } else { 0 };
+                }
+                IcrStep::WriteHigh(value) => invalid |= writes != 0 || value != HI,
+                IcrStep::WriteLow(value) => invalid |= writes != 1 || value != command,
+            }
+            invalid |= reads <= BUSY_READS || narf_arch::interrupts_enabled();
+            writes += 1;
+            0
+        });
+        if invalid {
+            return TestResult::Fail("invalid write to busy or unprotected xAPIC ICR");
+        }
+        if command == FIXED && (reads != BUSY_READS + 1 || writes != 2) {
+            return TestResult::Fail("fixed IPI did not wait for idle and send exactly once");
+        }
+        if command == NMI && (reads != 100_000 || writes != 0) {
+            return TestResult::Fail("NMI send did not give up cleanly on a busy ICR");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("interrupts/ipi", smoke_xapic_busy_icr);
 
 // ── deep interrupts/hpet ─────────────────────────────────────────
 
@@ -2411,48 +2429,8 @@ kernel_test_in!("interrupts/ipi", smoke_ipi_shootdown_carries_tag_through);
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_ipi_shootdown_tag_only_request_routes() -> TestResult {
-    // The bridge used to no-op for `(Some(tag), None, _)`; it now calls the
-    // targeted tag-only primitive. Verify every explicitly selected peer's
-    // EVER_RECEIVED counter advances for a tag-only ShootdownRequest.
-    use crate::x86_64::ipi;
-    use narf_memory::tlb_shootdown;
-    if narf_lib::smp::cpu_count() <= 1 {
-        return TestResult::Skip("UP boot — no peer CPUs");
-    }
-    let self_cpu = narf_lib::percpu::current_cpu() as u32;
-    let total = narf_lib::smp::cpu_count();
-    let targets = narf_lib::smp::online_bitmap().without(self_cpu as usize);
-    let mut snap = alloc::vec![0u64; total as usize];
-    for cpu in 0..total {
-        if cpu == self_cpu {
-            continue;
-        }
-        snap[cpu as usize] = ipi::ever_received(cpu);
-    }
-    // Exercise the tag-only bridge with an explicit target set. Residency and
-    // scheduler-idle filtering are memory-policy concerns covered separately.
-    crate::ipi_fanout_bridge(tlb_shootdown::ShootdownRequest::for_tag(3), &targets);
-    let mut spins = 0u32;
-    loop {
-        let mut all = true;
-        for cpu in 0..total {
-            if cpu == self_cpu {
-                continue;
-            }
-            if ipi::ever_received(cpu) <= snap[cpu as usize] {
-                all = false;
-                break;
-            }
-        }
-        if all {
-            return TestResult::Pass;
-        }
-        spins += 1;
-        if spins > 10_000_000 {
-            return TestResult::Fail("tag-only request didn't broadcast IPI");
-        }
-        core::hint::spin_loop();
-    }
+    // The bridge used to ignore (Some(tag), None, None).
+    check_shootdown_bridge(narf_memory::tlb_shootdown::ShootdownRequest::for_tag(3))
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!(

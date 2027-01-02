@@ -94,7 +94,7 @@ impl IoctlContext for Memory {
 pub(crate) fn ioctl_into(file: &dyn FileOps, cmd: u32, buf: &mut [u8]) -> Result<u64, FsError> {
     let memory = Memory::new();
     memory.put(ARG, buf);
-    let result = wait_sync(file.ioctl_user(cmd, ARG, &memory));
+    let result = wait_sync(file.ioctl_user_scoped(cmd, ARG, &memory));
     buf.copy_from_slice(&memory.get(ARG, buf.len()));
     result
 }
@@ -180,7 +180,7 @@ const SYN_DROPPED: Record = (0, 3, 0);
 
 impl Client {
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64, FsError> {
-        wait_sync(self.file.ioctl_user(cmd, arg, &self.memory))
+        wait_sync(self.file.ioctl_user_scoped(cmd, arg, &self.memory))
     }
 
     fn poll(&self) -> u32 {

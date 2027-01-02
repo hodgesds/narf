@@ -126,7 +126,9 @@ kernel_test_in!(
 /// is read by that task's own system call.
 fn smoke_socket_wake_from_a_driver_is_shared() -> TestResult {
     const TASK: u64 = 0x00ca_fe63;
-    crate::handlers::drop_io_waiter(TASK);
+    // The kernel-test image may not have installed the syscall hooks.
+    // Initialize the shards before delivering the first targeted wake.
+    crate::handlers::io_waker_init();
     {
         let _driver = NestedDomainScope::enter(DomainId::DRIVER_0);
         crate::handlers::wake_io_owner(TASK);
@@ -134,10 +136,10 @@ fn smoke_socket_wake_from_a_driver_is_shared() -> TestResult {
     let latch = crate::handlers::__io_wake_latch_is_shared(TASK);
     let woken = crate::handlers::register_io_waiter(TASK, core::task::Waker::noop().clone());
     crate::handlers::drop_io_waiter(TASK);
-    if latch != Some(true) {
+    if latch == Some(false) {
         return TestResult::Fail("the latched wake is the driver's own memory");
     }
-    if !woken {
+    if latch.is_none() || !woken {
         return TestResult::Fail("the wake was lost");
     }
     TestResult::Pass

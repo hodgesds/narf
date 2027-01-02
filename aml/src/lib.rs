@@ -819,17 +819,8 @@ static BOOT_OPREGION_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::
 /// Idempotent — first non-zero value sticks. Boot calls this after
 /// `parse_namespace` succeeds.
 pub fn capture_boot_snapshot() {
-    // Pull every device path under the lock in ONE pass (rather
-    // than running find_all_devices_by_hid × 5 each of which
-    // re-locks). Compute all four diagnostic counts off the snapshot.
-    let device_paths: alloc::vec::Vec<alloc::string::String> = {
-        let g = NAMESPACE.lock();
-        g.nodes
-            .iter()
-            .filter(|n| n.kind == NodeKind::Device)
-            .map(|n| String::from(n.path.as_str()))
-            .collect()
-    };
+    // Compute all four diagnostic counts from the same device snapshot.
+    let device_paths = list_all_device_paths();
     let n = {
         let g = NAMESPACE.lock();
         g.nodes.len() as u32
@@ -1246,19 +1237,69 @@ pub fn for_each_node<F: FnMut(&AmlNode)>(mut f: F) {
 /// Same lock-released-during-callback contract as
 /// [`for_each_device`].
 pub fn for_each_node_of_kind<F: FnMut(&AmlNode)>(kind: NodeKind, mut f: F) {
-    let paths: Vec<_> = {
-        let ns = NAMESPACE.lock();
-        ns.nodes
-            .iter()
-            .filter(|node| node.kind == kind)
-            .map(|node| String::from(node.path.as_str()))
-            .collect()
-    };
-    for path in paths {
-        if let Some(node) = find_node(&path) {
+    for path in node_paths(kind).iter() {
+        if let Some(node) = find_node(path) {
             f(&node);
         }
     }
+}
+
+// ACPI power polling walks hundreds of devices on some desktops. Growing
+// either a Vec<String> or its strings under NAMESPACE consumes the bounded
+// atomic reserve. Pack the paths into caller-owned storage sized outside
+// the lock. No references to the mutable namespace escape a locked pass.
+#[derive(Default)]
+struct NodePaths {
+    text: String,
+    ends: Vec<usize>,
+}
+
+impl NodePaths {
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let path = &self.text[start..end];
+            start = end;
+            path
+        })
+    }
+}
+
+fn node_paths(kind: NodeKind) -> NodePaths {
+    let mut paths = NodePaths::default();
+    loop {
+        let mut count = 0;
+        let mut bytes = 0;
+        {
+            let ns = NAMESPACE.lock();
+            for node in ns.nodes.iter().filter(|node| node.kind == kind) {
+                let path = node.path.as_str();
+                count += 1;
+                bytes += path.len();
+                if count <= paths.ends.capacity() && bytes <= paths.text.capacity() {
+                    paths.text.push_str(path);
+                    paths.ends.push(bytes);
+                }
+            }
+        }
+        if paths.ends.len() == count {
+            return paths;
+        }
+        // Table loads can change both sizes between passes. Discard any
+        // partial copy and take the entire snapshot under one acquisition.
+        paths.text.clear();
+        paths.ends.clear();
+        paths.text.reserve(bytes);
+        paths.ends.reserve(count);
+    }
+}
+
+/// Return every Device path in namespace order for driver binding.
+pub fn list_all_device_paths() -> Vec<String> {
+    node_paths(NodeKind::Device)
+        .iter()
+        .map(String::from)
+        .collect()
 }
 
 /// Read a device's `_HID` property as a string. Returns the
@@ -1269,19 +1310,6 @@ pub fn for_each_node_of_kind<F: FnMut(&AmlNode)>(kind: NodeKind, mut f: F) {
 /// bits[15:0] + 4 hex digits in bits[31:16]). Returns `None` when
 /// the device has no `_HID`, or when the value isn't a recognised
 /// shape.
-/// Return the path of every Device node in the namespace. Used by
-/// driver bind paths that need to walk all devices to check `_HID`
-/// and `_CID` combinations (rather than searching by a single `_HID`).
-/// Single `NAMESPACE.lock` pass.
-pub fn list_all_device_paths() -> alloc::vec::Vec<alloc::string::String> {
-    let g = NAMESPACE.lock();
-    g.nodes
-        .iter()
-        .filter(|n| n.kind == NodeKind::Device)
-        .map(|n| String::from(n.path.as_str()))
-        .collect()
-}
-
 pub fn device_hid(device_path: &str) -> Option<alloc::string::String> {
     use alloc::string::String;
     let mut hid_path = String::from(device_path);
@@ -1401,10 +1429,10 @@ pub fn eisa_id_from_u32(v: u32) -> alloc::string::String {
 
 /// Find the first Device node whose `_HID` property matches `hid`.
 pub fn find_device_by_hid(hid: &str) -> Option<AmlNode> {
-    list_all_device_paths()
-        .into_iter()
+    node_paths(NodeKind::Device)
+        .iter()
         .find(|path| device_hid(path).as_deref() == Some(hid))
-        .and_then(|path| find_node(&path))
+        .and_then(find_node)
 }
 
 /// Copy the selected device's unconditional scalar/reference load-time
@@ -1430,24 +1458,11 @@ pub fn device_status(path: &str) -> Result<u64, AmlError> {
 /// same controller class (e.g. AMD FCH I2C, where Zen2 typically
 /// exposes 2-4 controllers).
 pub fn find_all_devices_by_hid(hid: &str) -> Vec<AmlNode> {
-    let mut out = Vec::new();
-    let mut paths: Vec<String> = Vec::new();
-    {
-        let g = NAMESPACE.lock();
-        for device in g.nodes.iter().filter(|n| n.kind == NodeKind::Device) {
-            paths.push(String::from(device.path.as_str()));
-        }
-    }
-    for path in paths {
-        if let Some(s) = device_hid(&path) {
-            if s == hid {
-                if let Some(node) = find_node(&path) {
-                    out.push(node);
-                }
-            }
-        }
-    }
-    out
+    node_paths(NodeKind::Device)
+        .iter()
+        .filter(|path| device_hid(path).as_deref() == Some(hid))
+        .filter_map(find_node)
+        .collect()
 }
 
 /// Walk the DSDT + every SSDT and build the namespace. Idempotent —

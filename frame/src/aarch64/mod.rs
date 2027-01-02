@@ -82,3 +82,27 @@ pub unsafe fn init_traps() {
     let _ = narf_memory::aarch64::cnp::start_cpu();
     narf_memory::aarch64::context::init();
 }
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_memory::{kaslr, kernel_ram_range_mapped, PhysAddr};
+
+    /// Reaching Rust exercises the identity map of the running boot stub.
+    /// Check its TTBR1 counterpart too. The physical relocation is already
+    /// included in the image bounds, so each linear address must translate
+    /// back to the same physical page without a second displacement.
+    fn smoke_boot_image_linear_map() -> TestResult {
+        const BLOCK: u64 = 1 << 21;
+        let (start, end) = kaslr::image_phys_bounds();
+        let mut page = start;
+        while page < end {
+            if !kernel_ram_range_mapped(PhysAddr::new(page), 1) {
+                return TestResult::Fail("boot image page mapped to the wrong physical address");
+            }
+            page = (page & !(BLOCK - 1)) + BLOCK;
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("frame/aarch64", smoke_boot_image_linear_map);
+}

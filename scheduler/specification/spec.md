@@ -296,6 +296,10 @@ pub fn task_affinity(task: TaskId) -> Option<CpuSet>;
 pub fn task_affinity_is_bound(task: TaskId) -> bool;
 pub fn set_task_affinity(task: TaskId, requested: CpuSet)
     -> Result<(), SetAffinityError>;
+/// Check a placement source's generation under the task affinity lock.
+/// A stale snapshot returns Ok(false) without replacing a newer placement.
+pub fn set_task_affinity_if_current(task: TaskId, requested: CpuSet,
+    generation: &AtomicU32, expected: u32) -> Result<bool, SetAffinityError>;
 /// Distinct live user address spaces, including currently-polled tasks.
 pub fn all_address_spaces() -> Vec<Arc<AddressSpace>>;
 // A task's AS while some CPU is polling it (popped off its ready queue):
@@ -2685,6 +2689,15 @@ contract.
   parked-set lock, so exactly one of them gets the slot. A pull never takes a
   running continuation or one under a direct-handoff claim, and takes every
   victim-side lock except the leaf inbox gate without blocking.
+- A producer checks the final slot and inserts under the same queue lock.
+  A batch size estimate reserves no slots. If the ring is full, the
+  producer drops the queue and policy locks before growing it, then checks
+  again. Accounting and queue events happen once on insertion. A donation
+  leaves a parked task in place until READY has room. An atomic waker
+  leaves migration to the executor when moving the task might allocate.
+- A spinning bridge with interrupts masked services pending shootdowns,
+  barriers and cross-CPU calls even if it holds no spin lock. The panic
+  path skips these pumps after stopping other CPUs.
 - **Two threads of a core do not run user code of tasks with different core
   scheduling cookies** (§3.3.1), but for the time an interrupt takes to arrive.
   Every start of a task asks the core: both executor rounds under the core's

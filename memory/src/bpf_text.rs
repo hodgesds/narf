@@ -2337,6 +2337,9 @@ fn smoke_bpf_text_sealed_alias_write_faults() -> TestResult {
     // kernel write would use, and the address `Pack::alias_at` used to hand
     // out for `write`.
     let target = PhysAddr::new(st.phys).kernel_ptr::<u8>();
+    // The kernel-test harness runs on the boot CPU. Admit the alias's
+    // BPF key so that this tests the read-only PTE even with PKS active.
+    let scope = crate::bpf_scope::enter();
     // SAFETY: the alias is present and readable; only the write is expected to
     // fault.
     let before = unsafe { core::ptr::read_volatile(target) };
@@ -2365,7 +2368,7 @@ fn smoke_bpf_text_sealed_alias_write_faults() -> TestResult {
     let caught = probe::disarm();
     // SAFETY: still mapped read-only; reading is legal either way.
     let after = unsafe { core::ptr::read_volatile(target) };
-
+    drop(scope);
     drop_stub(a);
 
     match caught.vector {
@@ -2378,6 +2381,9 @@ fn smoke_bpf_text_sealed_alias_write_faults() -> TestResult {
     }
     if caught.error_code & 0b10 == 0 {
         return TestResult::Fail("faulted, but not on a write — wrong cause");
+    }
+    if caught.error_code & (1 << 5) != 0 {
+        return TestResult::Fail("the alias write faulted on its protection key");
     }
     if after != before {
         return TestResult::Fail("the store landed despite the fault");
@@ -2419,11 +2425,14 @@ fn smoke_bpf_text_second_alloc_in_sealed_pack_runs() -> TestResult {
     // diagnosed by executing them, which on x86_64 means running whatever
     // 0xCC-filled tail followed — a fatal `int3`, not a red test. Checking the
     // bytes first turns a broken poke into a named failure.
-    // SAFETY: both allocations are mapped and readable at their own VA for
-    // `len` bytes.
-    let bytes_ok = unsafe {
-        core::slice::from_raw_parts(first.va as *const u8, first.len) == RET42
-            && core::slice::from_raw_parts(second.va as *const u8, second.len) == RET42
+    let bytes_ok = {
+        // Data reads of the RX window require the program's BPF key.
+        let _scope = crate::bpf_scope::enter();
+        // SAFETY: both sealed images remain mapped for their declared lengths.
+        unsafe {
+            core::slice::from_raw_parts(first.va as *const u8, first.len) == RET42
+                && core::slice::from_raw_parts(second.va as *const u8, second.len) == RET42
+        }
     };
     let poked = crate::text_poke::poke_used();
 
