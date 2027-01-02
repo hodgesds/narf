@@ -114,15 +114,15 @@ pub mod gs201_acpm;
 /// node, Pixel 7 Wave A #5677): DT-bound, ignore-unused by
 /// default; binds nothing where the nodes are absent.
 pub mod gs201_clk;
+/// GS201 pinctrl DT binding (Pixel 7 #5678): binds the
+/// merged controller/bank/state parse as a read-only
+/// census; applies no pinmux state, arms no EINT.
+pub mod gs201_pinctrl;
 /// GS201 regulators + power domains (S2MPG12/13 on the ACPM
 /// bus, `samsung,exynos-pd` domains, Pixel 7 #5736 from design
 /// #5679): read-only census probe, locked bootloader-owned
 /// rails, ACPM seam fail-closed, refcounted domain model;
 /// binds nothing where the nodes are absent.
-/// GS201 pinctrl DT binding (Pixel 7 #5678): binds the
-/// merged controller/bank/state parse as a read-only
-/// census; applies no pinmux state, arms no EINT.
-pub mod gs201_pinctrl;
 pub mod gs201_power;
 /// Alder Lake GNA / Shared SRAM / eSPI — identified, bind refused
 /// until a real driver exists (#3828 census slice A).
