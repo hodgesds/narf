@@ -55,6 +55,8 @@ narf-firmware        = { path = "../../firmware" }
 narf-drivers-i2c     = { path = "../i2c" }
 # ST21NFC session model (st21nfc_i2c.rs binds its I2C client).
 narf-drivers-nfc     = { path = "../nfc" }
+# BCM4775 SPI client binding (bcm4775_spi.rs).
+narf-drivers-spi     = { path = "../spi" }
 # Used only by the TPM device model (tpm_fixture): the model's AK
 # derivation and Quote signing need real P-256 math, and a third
 # hand-copied ECC implementation in fixture code is exactly the

@@ -2657,6 +2657,7 @@ dependencies = [
  "narf-drivers-platform-system76-kbd",
  "narf-drivers-platform-thinkpad-hkey",
  "narf-drivers-platform-thinkpad-led",
+ "narf-drivers-spi",
  "narf-drivers-tpm",
  "narf-filesystem",
  "narf-firmware",

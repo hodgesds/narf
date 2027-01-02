@@ -147,8 +147,9 @@ pub enum Bcm4775Step {
     DriveMcuReq { level_high: bool },
 }
 
-/// SPI seam. The Exynos SPI driver does not exist in tree
-/// yet; silicon wiring supplies this trait then.
+/// SPI seam. The platform binding supplies a refusing
+/// transport until protocol evidence exists; silicon
+/// wiring supplies the real transfer then.
 pub trait Bcm4775Spi {
     fn transfer(&self, cs: u32, tx: &[u8], rx: &mut [u8]) -> Result<(), Bcm4775Error>;
 }
