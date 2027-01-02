@@ -917,6 +917,10 @@ pub mod drm_registry;
 pub mod drm_sysfs_bridge;
 pub mod drm_uapi;
 pub mod gs201_decon;
+/// GS201 DECON DT binding (Pixel 7 panther, #5684):
+/// binds the merged DECON0/DSIM0/panel model at boot,
+/// held unlit until the simpledrm handoff slice.
+pub mod gs201_decon_dt;
 #[cfg(feature = "intel")]
 pub(crate) mod intel_dp_aux;
 #[cfg(feature = "intel")]
@@ -1259,6 +1263,10 @@ pub fn register_initcalls() {
     // binds against the same host whichever customer converts first.
     // Allocates nothing until a module binds.
     drm_module_host::install();
+    // gs201-decon: claim the DECON node on DT boards
+    // (Pixel 7 panther); binds nothing where absent,
+    // lights nothing and registers no card.
+    gs201_decon_dt::register_dt_driver();
     #[cfg(all(feature = "amdgpu", not(feature = "amdgpu-module-only")))]
     narf_init::register(Stage::Subsys, "amdgpu-pci", || {
         amdgpu::register_pci_driver();

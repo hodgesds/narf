@@ -28,6 +28,8 @@ narf-drivers         = { path = ".." }
 narf-drivers-usbpd   = { path = "../usbpd" }
 narf-usbpd           = { path = "../../usbpd" }
 narf-firmware        = { path = "../../firmware" }
+# GS201 DECON DT binding (gs201_decon_dt.rs parses the tree).
+narf-firmware-fdt    = { path = "../../firmware/fdt" }
 narf-bus             = { path = "../../bus" }
 narf-acpi            = { path = "../../acpi" }
 narf-memory          = { path = "../../memory" }
