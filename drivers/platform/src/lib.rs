@@ -114,6 +114,10 @@ pub mod gs201_acpm;
 /// node, Pixel 7 Wave A #5677): DT-bound, ignore-unused by
 /// default; binds nothing where the nodes are absent.
 pub mod gs201_clk;
+/// GS201 pinctrl DT binding (Pixel 7 #5678): binds the
+/// merged controller/bank/state parse as a read-only
+/// census; applies no pinmux state, arms no EINT.
+pub mod gs201_pinctrl;
 /// GS201 regulators + power domains (S2MPG12/13 on the ACPM
 /// bus, `samsung,exynos-pd` domains, Pixel 7 #5736 from design
 /// #5679): read-only census probe, locked bootloader-owned
@@ -445,6 +449,13 @@ pub fn register_initcalls() {
     // transport yet, so consumers resolve and are refused
     // distinctly instead of deferring or gating blind.
     gs201_power::register_dt_driver();
+    // gs201-pinctrl: claim the GS201 pinctrl nodes on DT
+    // boards (Pixel 7); binds nothing where absent. Probe
+    // is a read-only census of controllers/banks/states:
+    // no MMIO claim, no pinmux state applied, no EINT
+    // armed, so bootloader pin configuration is untouched
+    // until a wiring slice applies an audited state set.
+    gs201_pinctrl::register_dt_driver();
     // max77759-i2c: bind the MAX77759 TOP client (Pixel 7
     // panther) read-only once its adapter registers its DT
     // children; binds nothing where absent.

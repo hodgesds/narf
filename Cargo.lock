@@ -2670,6 +2670,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-pinctrl",
  "narf-power",
  "narf-pwm",
  "narf-regulator",

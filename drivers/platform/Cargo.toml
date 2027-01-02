@@ -57,6 +57,8 @@ narf-drivers-i2c     = { path = "../i2c" }
 narf-drivers-nfc     = { path = "../nfc" }
 # BCM4775 SPI client binding (bcm4775_spi.rs).
 narf-drivers-spi     = { path = "../spi" }
+# GS201 pinctrl model (gs201_pinctrl.rs binds its DT parse).
+narf-pinctrl         = { path = "../../pinctrl" }
 # Used only by the TPM device model (tpm_fixture): the model's AK
 # derivation and Quote signing need real P-256 math, and a third
 # hand-copied ECC implementation in fixture code is exactly the
