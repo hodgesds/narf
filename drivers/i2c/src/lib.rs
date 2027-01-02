@@ -36,6 +36,7 @@ pub mod client;
 pub mod dw;
 pub(crate) mod dw_pm;
 pub mod dw_speed;
+pub mod exynos_hsi2c;
 pub mod gsb;
 pub mod i2c_dev;
 pub mod i801;
@@ -290,6 +291,19 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Device, "bcm2835-i2c", || {
+        if narf_bus::probe_all_dt() == 0 {
+            InitResult::NotPresent
+        } else {
+            InitResult::Ok
+        }
+    });
+    // Exynos HSI2C (GS201/panther): claim the compatibles at
+    // Subsys; the Device walk binds enabled DT nodes.
+    narf_init::register(Stage::Subsys, "exynos-hsi2c-dt", || {
+        exynos_hsi2c::register_dt_driver();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Device, "exynos-hsi2c", || {
         if narf_bus::probe_all_dt() == 0 {
             InitResult::NotPresent
         } else {
