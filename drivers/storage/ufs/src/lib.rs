@@ -29,7 +29,8 @@
 //! - [`queue`] — transfer-descriptor queue model (round 3):
 //!   submission only under attached translation + partition
 //!   policy, PRDT consistency, bounded slots with backpressure,
-//!   completion read-back validation with quarantine on tamper.
+//!   completion read-back validation with quarantine on tamper
+//!   or timeout (late completion refused; operator reset only).
 //!
 //! Silicon is unrun and no device interaction happens in this slice:
 //! the DT probe decodes and records the node, touches no MMIO, and

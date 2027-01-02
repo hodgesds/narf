@@ -676,4 +676,8 @@ either direction — and write-class DMA additionally requires the
 partition policy's authorization (never-write list, `userdata`
 read-only guard, single designated sacrificial rootfs, raw-LBA
 confinement). Inline crypto is carried as opaque CCI grants issued
-only after SysMMU attach; the driver holds no key material.
+only after SysMMU attach; the driver holds no key material. A
+transfer-queue slot whose read-back descriptor was tampered with, or
+whose transfer timed out, is quarantined — not completed late, not
+reused — until an explicit operator reset after controller reset /
+confirmed quiescence; timeout frees nothing.
