@@ -234,6 +234,15 @@ pub enum Error {
     /// Bus mastering was requested without a DMA authorisation
     /// for this channel (#5680).
     BusMasterNotAuthorised,
+    /// Bus mastering was requested on a torn-down endpoint plan.
+    /// Teardown is terminal for the plan; re-enumerate instead.
+    EndpointTornDown,
+    /// Teardown was asked to release BAR allocations without
+    /// confirmed DMA quiescence. Bus mastering is parked, but
+    /// parking alone does not prove DMA has stopped, so the
+    /// allocations are retained for a retry once quiescence is
+    /// confirmed.
+    DmaNotQuiesced,
 }
 
 impl Error {
@@ -276,7 +285,9 @@ impl Error {
                 FailureClass::UnsupportedShape
             }
             Error::LinkNotUp => FailureClass::LinkFailure,
-            Error::BusMasterNotAuthorised => FailureClass::PolicyRefused,
+            Error::BusMasterNotAuthorised | Error::EndpointTornDown | Error::DmaNotQuiesced => {
+                FailureClass::PolicyRefused
+            }
         }
     }
 }
@@ -1333,6 +1344,10 @@ impl BarWindow {
     pub fn release(&mut self, pci: u64, size: u64) -> Result<(), Error> {
         self.ledger.release(pci, size)
     }
+    /// Bytes currently allocated from the window.
+    pub fn used(&self) -> u64 {
+        self.ledger.used()
+    }
 }
 
 /// Link-training states. `LinkUp` is the only state in which
@@ -1635,6 +1650,7 @@ pub struct EndpointPlan {
     pub bars: Vec<BarAssignment>,
     pub caps: Vec<CapInfo>,
     bus_master: bool,
+    torn_down: bool,
 }
 
 impl EndpointPlan {
@@ -1656,6 +1672,9 @@ impl EndpointPlan {
         link: &LinkMachine,
         auth: Option<&DmaAuthorization>,
     ) -> Result<(), Error> {
+        if self.torn_down {
+            return Err(Error::EndpointTornDown);
+        }
         if !link.usable() {
             return Err(Error::LinkNotUp);
         }
@@ -1673,6 +1692,71 @@ impl EndpointPlan {
     pub fn park_bus_master(&mut self) {
         self.bus_master = false;
     }
+
+    /// Whether [`Self::teardown`] has completed for this plan.
+    pub const fn torn_down(&self) -> bool {
+        self.torn_down
+    }
+
+    /// Tear the endpoint plan down: park bus mastering first,
+    /// then release every BAR allocation back to `window`.
+    ///
+    /// Idempotent: a second call releases nothing and reports
+    /// `already_torn_down`. Terminal: a torn-down plan cannot
+    /// re-enable bus mastering ([`Error::EndpointTornDown`]);
+    /// re-enumerate for a new plan.
+    ///
+    /// `dma_quiesced` is the caller's confirmation that DMA has
+    /// actually stopped (driver quiesce / function reset /
+    /// link-down evidence). Parking bus mastering alone does
+    /// not prove that, so without it teardown parks mastering
+    /// and refuses with [`Error::DmaNotQuiesced`], retaining
+    /// every BAR allocation for a retry. If a BAR release
+    /// itself refuses (the allocation is not in `window` —
+    /// wrong window, or released behind the plan's back), the
+    /// unreleased BARs are retained and the error returned;
+    /// already-released BARs stay released, so a retry with
+    /// the right window finishes the job instead of
+    /// double-freeing. This model touches no config space:
+    /// clearing the real Command register / BARs is the config
+    /// seam's remainder, in the same order.
+    pub fn teardown(
+        &mut self,
+        window: &mut BarWindow,
+        dma_quiesced: bool,
+    ) -> Result<TeardownReport, Error> {
+        self.park_bus_master();
+        if self.torn_down {
+            return Ok(TeardownReport {
+                bars_released: 0,
+                already_torn_down: true,
+            });
+        }
+        if !dma_quiesced {
+            return Err(Error::DmaNotQuiesced);
+        }
+        let mut released = 0usize;
+        while let Some(bar) = self.bars.first().copied() {
+            window.release(bar.pci, bar.size)?;
+            self.bars.remove(0);
+            released += 1;
+        }
+        self.torn_down = true;
+        Ok(TeardownReport {
+            bars_released: released,
+            already_torn_down: false,
+        })
+    }
+}
+
+/// Outcome of [`EndpointPlan::teardown`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TeardownReport {
+    /// BAR allocations released by this call.
+    pub bars_released: usize,
+    /// The plan was already torn down; this call released
+    /// nothing (idempotent repeat).
+    pub already_torn_down: bool,
 }
 
 fn bar_size(mask: u64, flag_bits: u64) -> Option<u64> {
@@ -1827,6 +1911,7 @@ pub fn enumerate_endpoint(
         bars,
         caps,
         bus_master: false,
+        torn_down: false,
     })
 }
 

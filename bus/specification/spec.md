@@ -1683,7 +1683,11 @@ window with rollback on refusal, bounded standard-capability walk
 (loop/escape refused), INTx pin routed through the host map. Bus
 mastering starts off and `enable_bus_master` requires a live link
 plus a channel-matched `DmaAuthorization`, so enumeration alone never
-grants DMA.
+grants DMA. `EndpointPlan::teardown` parks bus mastering first and
+releases the BAR allocations idempotently, but only under the
+caller's confirmed DMA quiescence — parking alone does not prove DMA
+stopped, so an unquiesced teardown retains the allocations for
+retry; a torn-down plan is terminal and cannot re-enable mastering.
 
 ## 4. Invariants & safety properties
 

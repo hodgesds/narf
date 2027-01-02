@@ -18,8 +18,8 @@ extern crate alloc;
 use super::{
     assess_start, authorize_dma, config_read32, config_write32, enumerate_endpoint, interrupt_plan,
     parse_node, parse_sysmmu, BarWindow, Error, FailureClass, Host, InterruptPlan, Ledger,
-    LinkMachine, LinkObservation, LinkState, RestrictedPool, SeamVerdict, Seams, Supply,
-    SysMmuUnit, UnknownConfigSeam, UnprovidedSeams, WindowKind, PANTHER_CH1_ELBI,
+    LinkMachine, LinkObservation, LinkState, MemWindow, RestrictedPool, SeamVerdict, Seams, Supply,
+    SysMmuUnit, TeardownReport, UnknownConfigSeam, UnprovidedSeams, WindowKind, PANTHER_CH1_ELBI,
     PANTHER_CH1_INTX_SPI, PANTHER_CH1_RANGES_BASE, PANTHER_CH1_RANGES_SIZE,
     PANTHER_CH1_SYSMMU_BASE, PANTHER_CH1_SYSMMU_SPI,
 };
@@ -880,6 +880,8 @@ fn smoke_gs201_pcie_failure_classification() -> TestResult {
         || Error::BadBar.class() != FailureClass::ResourceExhausted
         || Error::BadCapabilityList.class() != FailureClass::UnsupportedShape
         || Error::BusMasterNotAuthorised.class() != FailureClass::PolicyRefused
+        || Error::EndpointTornDown.class() != FailureClass::PolicyRefused
+        || Error::DmaNotQuiesced.class() != FailureClass::PolicyRefused
     {
         return TestResult::Fail("failure classification mismatch (tail)");
     }
@@ -1073,3 +1075,100 @@ fn smoke_gs201_pcie_enumerate_refusals() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bus/gs201-pcie", smoke_gs201_pcie_enumerate_refusals);
+
+fn smoke_gs201_pcie_endpoint_teardown() -> TestResult {
+    let blob = panther_tree(Shape::default());
+    let host = match panther_host() {
+        Ok(h) => h,
+        Err(f) => return f,
+    };
+    let unit = match panther_unit(&blob) {
+        Ok(u) => u,
+        Err(f) => return f,
+    };
+    let link = match link_up(&host, &unit) {
+        Ok(m) => m,
+        Err(f) => return f,
+    };
+    let config = endpoint_config();
+    let masks = [0xffc0_0000, 0, 0xffff_000c, 0xffff_ffff, 0, 0];
+    let mut window = match BarWindow::new(host.outbound) {
+        Ok(w) => w,
+        Err(_) => return TestResult::Fail("bar window does not construct"),
+    };
+    let mut plan = match enumerate_endpoint(&host, &link, &config, masks, &mut window) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("endpoint enumeration refused"),
+    };
+    let pool = match RestrictedPool::new(0x9000_0000, 0x40_0000) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("restricted pool does not construct"),
+    };
+    let auth = match authorize_dma(&host, &unit, &ReadySeams, IommuMode::PerDomain, Some(&pool)) {
+        Ok(a) => a,
+        Err(_) => return TestResult::Fail("DMA authorisation refused"),
+    };
+    if plan.enable_bus_master(&host, &link, Some(&auth)).is_err() || !plan.bus_master() {
+        return TestResult::Fail("bus mastering refused with authorisation");
+    }
+    let allocated = window.used();
+    if allocated != 0x40_0000 + 0x1_0000 || plan.bars.len() != 2 {
+        return TestResult::Fail("teardown fixture allocations differ");
+    }
+    // Without confirmed quiescence: mastering parks, BARs are
+    // retained, plan is not torn down.
+    if plan.teardown(&mut window, false) != Err(Error::DmaNotQuiesced)
+        || plan.bus_master()
+        || plan.torn_down()
+        || plan.bars.len() != 2
+        || window.used() != allocated
+    {
+        return TestResult::Fail("unquiesced teardown released BARs");
+    }
+    // Wrong window: release refuses, BARs retained for retry.
+    let mut wrong = match BarWindow::new(MemWindow {
+        cpu: 0x7000_0000,
+        pci: 0x7000_0000,
+        size: 0x00ff_0000,
+        prefetchable: false,
+        mem64: false,
+    }) {
+        Ok(w) => w,
+        Err(_) => return TestResult::Fail("wrong bar window does not construct"),
+    };
+    if plan.teardown(&mut wrong, true) != Err(Error::BadAllocation)
+        || plan.torn_down()
+        || plan.bars.len() != 2
+        || window.used() != allocated
+    {
+        return TestResult::Fail("wrong-window teardown lost BARs");
+    }
+    // Quiesced teardown releases both BARs; repeat is idempotent;
+    // mastering cannot be re-enabled on the torn-down plan.
+    match plan.teardown(&mut window, true) {
+        Ok(report) if report.bars_released == 2 && !report.already_torn_down => {}
+        _ => return TestResult::Fail("quiesced teardown differs"),
+    }
+    if !plan.torn_down()
+        || plan.bus_master()
+        || !plan.bars.is_empty()
+        || window.used() != 0
+        || plan.teardown(&mut window, true)
+            != Ok(TeardownReport {
+                bars_released: 0,
+                already_torn_down: true,
+            })
+        || plan.enable_bus_master(&host, &link, Some(&auth)) != Err(Error::EndpointTornDown)
+        || plan.bus_master()
+    {
+        return TestResult::Fail("teardown not idempotent/terminal");
+    }
+    // Freed window space is reusable: a fresh enumeration lands
+    // at the window base again.
+    match enumerate_endpoint(&host, &link, &config, masks, &mut window) {
+        Ok(plan) if plan.bars[0].pci == PANTHER_CH1_RANGES_BASE => {}
+        _ => return TestResult::Fail("teardown did not free the BAR window"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/gs201-pcie", smoke_gs201_pcie_endpoint_teardown);
