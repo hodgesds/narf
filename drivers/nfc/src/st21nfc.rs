@@ -171,8 +171,9 @@ impl St21Config {
     }
 }
 
-/// I2C + IRQ seam. The Exynos HSI2C driver does not exist in
-/// tree yet; silicon wiring supplies this trait then.
+/// I2C + IRQ seam. The platform binding supplies the I2C
+/// half over the client registry; silicon wiring supplies
+/// the IRQ line state.
 pub trait St21I2c {
     fn write(&self, addr: u8, bytes: &[u8]) -> Result<(), NfcError>;
     fn read(&self, addr: u8, buf: &mut [u8]) -> Result<usize, NfcError>;
@@ -221,6 +222,17 @@ impl<T: St21I2c> St21Driver<T> {
 
     pub fn session(&self) -> St21Session {
         self.session
+    }
+
+    /// The transport seam, for wiring to report IRQ edges.
+    pub fn bus(&self) -> &T {
+        &self.bus
+    }
+
+    /// The admitted configuration's power-on plan, for the
+    /// wiring slice to apply through clock/GPIO seams.
+    pub fn config_power_on_plan(&self) -> Vec<St21PowerStep> {
+        self.config.power_on_plan()
     }
 
     fn send(&self, msg: &NciMessage) -> Result<(), NfcError> {
