@@ -8244,6 +8244,10 @@ pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
         // The snapshot's ROOT_ITEM is keyed by the transaction that made
         // it ("record when the snapshot was created in key.offset").
         Edit::Upsert(BtrfsKey::new(new_id, format::ROOT_ITEM_KEY, gen), root_item),
+        // Root-tree edits are insert-only at commit (a duplicate key is
+        // InvalidData, guarding double creation), so replacing the source
+        // item is delete-then-insert, as in `destroy_subvolume`.
+        Edit::Delete(source_key),
         Edit::Upsert(source_key, source_root_item),
         Edit::Upsert(
             BtrfsKey::new(new_id, format::ROOT_BACKREF_KEY, vol.fs_tree_id()),
