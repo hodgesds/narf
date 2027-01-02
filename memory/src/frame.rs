@@ -984,9 +984,8 @@ fn note_refused_free(frame: u64, order: u8, refusal: buddy::FreeRefusal) {
             );
         }
     }
-    let len = buf.len;
-    drop(buf);
-    slot.len = len;
+    // Last use of `buf` ends its borrow of the slot bytes.
+    slot.len = buf.len;
     // Try the console while still holding the slot, so the common
     // case prints at once; `console_try_write` only try-locks the
     // log and console, never this slot, so a refused free inside
