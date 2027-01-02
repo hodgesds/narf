@@ -618,6 +618,11 @@ pub fn capture() {
 // reason. The recorded aarch64 table lands in a follow-up as soon as
 // the capture completes — the regeneration procedure is the header
 // comment at the top of this file.
+//
+// DELTA (2027-01-02, #5808): Device gains `max77759-i2c` (before
+// `intel-scu-ipc`, its registration position in the platform
+// crate); device 62 -> 63. Main run 53245721080 census-mismatch
+// at device[22] is exactly this insertion.
 
 #[cfg(target_arch = "x86_64")]
 const BASELINE_X86_64: [&[&str]; 8] = [
@@ -914,6 +919,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "amd-pmf",
         #[cfg(not(feature = "thinkpad-led-module-only"))]
         "thinkpad-led",
+        "max77759-i2c",
         "intel-scu-ipc",
         "watchdog/itco",
         "backlight/acpi-video",
@@ -954,7 +960,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ina226",
         "ina219",
         "sht3x",
-    ], // device: 59
+    ], // device: 63
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
