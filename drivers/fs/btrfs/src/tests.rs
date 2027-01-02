@@ -2179,6 +2179,26 @@ fn read_all(file: &TcbArc<dyn narf_filesystem::FileOps>, size: usize) -> Option<
     }
 }
 
+fn root_item_body(vol: &BtrfsVolume<narf_block::ram::RamBlockDevice>, id: u64) -> Option<Vec<u8>> {
+    // Snapshot ROOT_ITEMs are keyed at the snapshot generation, not offset
+    // 0 (Linux create_pending_snapshot), so seek to the first ROOT_ITEM for
+    // the id rather than looking up an exact offset.
+    let root_tree = vol.root_tree_root().0;
+    poll_once(async {
+        let cursor =
+            btree::Cursor::seek(vol, root_tree, &BtrfsKey::new(id, format::ROOT_ITEM_KEY, 0))
+                .await?;
+        match cursor.current()? {
+            Some((key, body)) if key.objectid == id && key.item_type == format::ROOT_ITEM_KEY => {
+                Ok::<Option<Vec<u8>>, FsError>(Some(body.to_vec()))
+            }
+            _ => Ok(None),
+        }
+    })
+    .and_then(Result::ok)
+    .flatten()
+}
+
 fn qgroup_item(
     vol: &BtrfsVolume<narf_block::ram::RamBlockDevice>,
     item_type: u8,
@@ -3272,7 +3292,10 @@ fn smoke_btrfs_simple_quota_lifecycle() -> TestResult {
         return TestResult::Fail("simple-to-full quota transition failed");
     }
     let full_status = qgroup_item(&disabled, format::QGROUP_STATUS_KEY, 0).unwrap_or_default();
-    if format::le64(&full_status, 16).ok() != Some(1) {
+    // Simple mode is cleared (bit 3), but this filesystem has a snapshot
+    // with shared blocks, so the full recount defers to a rescan:
+    // ON | RESCAN | INCONSISTENT, never plausible-but-wrong numbers.
+    if format::le64(&full_status, 16).ok() != Some(1 | (1 << 1) | (1 << 2)) {
         return TestResult::Fail("full re-enable retained simple mode status");
     }
     let old_simple_file = match poll_once(disabled.root().lookup_async("simple-new.dat")) {
@@ -9591,21 +9614,12 @@ fn smoke_btrfs_snapshot_create_and_isolate() -> TestResult {
             return TestResult::Fail("snapshot shared-data write leaked into source");
         }
 
-        let root_tree = source.root_tree_root().0;
-        let source_item = match poll_once(btree::find_item(
-            &*source,
-            root_tree,
-            &BtrfsKey::new(source.fs_tree_id(), format::ROOT_ITEM_KEY, 0),
-        )) {
-            Some(Ok(Some(body))) if body.len() >= 263 => body,
+        let source_item = match root_item_body(&source, source.fs_tree_id()) {
+            Some(body) if body.len() >= 263 => body,
             _ => return TestResult::Fail("source root item UUID missing"),
         };
-        let snapshot_item = match poll_once(btree::find_item(
-            &*source,
-            root_tree,
-            &BtrfsKey::new(snapshot_id, format::ROOT_ITEM_KEY, 0),
-        )) {
-            Some(Ok(Some(body))) if body.len() >= 279 => body,
+        let snapshot_item = match root_item_body(&source, snapshot_id) {
+            Some(body) if body.len() >= 279 => body,
             _ => return TestResult::Fail("snapshot root item ancestry missing"),
         };
         if snapshot_item[263..279] != source_item[247..263] {
@@ -9937,13 +9951,8 @@ fn smoke_btrfs_subvolume_destroy_ioctl() -> TestResult {
         _ => return TestResult::Fail("delete-test snapshot did not mount"),
     };
     let snap_id = snap.fs_tree_id();
-    let root_tree_before = vol.root_tree_root().0;
-    let snap_item = match poll_once(btree::find_item(
-        &*vol,
-        root_tree_before,
-        &BtrfsKey::new(snap_id, format::ROOT_ITEM_KEY, 0),
-    )) {
-        Some(Ok(Some(body))) if body.len() >= 263 => body,
+    let snap_item = match root_item_body(&vol, snap_id) {
+        Some(body) if body.len() >= 263 => body,
         _ => return TestResult::Fail("delete-test snapshot root item missing"),
     };
     let snap_uuid = snap_item[247..263].to_vec();
@@ -9982,15 +9991,7 @@ fn smoke_btrfs_subvolume_destroy_ioctl() -> TestResult {
         return TestResult::Fail("snapshot destroy did not reclaim space");
     }
     let root_tree = remounted.root_tree_root().0;
-    if poll_once(btree::find_item(
-        &*remounted,
-        root_tree,
-        &BtrfsKey::new(snap_id, format::ROOT_ITEM_KEY, 0),
-    ))
-    .and_then(Result::ok)
-    .flatten()
-    .is_some()
-    {
+    if root_item_body(&remounted, snap_id).is_some() {
         return TestResult::Fail("destroyed snapshot root item survived");
     }
     if let Some((uuid_root, _)) = poll_once(crate::roots::find_root(

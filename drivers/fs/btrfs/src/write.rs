@@ -8071,11 +8071,9 @@ pub(crate) const SNAPSHOTS_LINUX_SHAPED: bool = false;
 
 /// Create a point-in-time subvolume snapshot below the parent inode.
 ///
-/// When the destination lies outside the source, creation is O(1) in the source
-/// tree size: the new root item names the same top tree block and adds one
-/// delayed `TREE_BLOCK_REF`. The first mutation of either root materialises a
-/// private metadata tree and direct data backrefs. A destination inside the
-/// source uses the atomic point-in-time fallback described below.
+/// Creation is O(1) in the source tree size: the snapshot's root is a copy
+/// of the source's root block taking one reference on each of its children
+/// (Linux `btrfs_copy_root`), and everything below stays shared.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
@@ -8152,7 +8150,10 @@ pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
     let time_sec = le64(&pinode, INODE_MTIME)? as i64;
     let time_nsec = format::le32(&pinode, INODE_MTIME + 8)?;
 
-    let location = BtrfsKey::new(new_id, format::ROOT_ITEM_KEY, 0);
+    // A snapshot's directory entry names its root item with offset -1
+    // ("the live root"), as Linux `create_snapshot`'s link does; a plain
+    // subvolume's names offset 0.
+    let location = BtrfsKey::new(new_id, format::ROOT_ITEM_KEY, u64::MAX);
     let di = dir_item_body_at(location, gen, format::FT_DIR, name_bytes);
     let parent_edits = alloc::vec![
         Edit::Upsert(BtrfsKey::new(parent_ino, format::INODE_ITEM_KEY, 0), pinode),
@@ -8188,16 +8189,19 @@ pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
     let parent_out = parent_cow.apply(&mut alloc, &parent_edits).await?;
     let parent_commit = fs_commit_from(parent_out, gen, vol.csum_type())?;
 
-    let source_key = BtrfsKey::new(source_id, format::ROOT_ITEM_KEY, 0);
-    let source_cursor = btree::Cursor::seek(vol, root_tree, &source_key).await?;
-    let source_item = match source_cursor.current()? {
+    let source_seek = BtrfsKey::new(source_id, format::ROOT_ITEM_KEY, 0);
+    let source_cursor = btree::Cursor::seek(vol, root_tree, &source_seek).await?;
+    let (source_key, source_item) = match source_cursor.current()? {
         Some((key, body))
             if key.objectid == source_id && key.item_type == format::ROOT_ITEM_KEY =>
         {
-            body.to_vec()
+            (key, body.to_vec())
         }
         _ => return Err(FsError::NotFound),
     };
+    if source_item.len() <= crate::rw_gate::ROOT_ITEM_LAST_SNAPSHOT + 8 {
+        return Err(FsError::InvalidData);
+    }
     let raw_super = vol.read_raw_superblock().await?;
     let fsid = raw_super.get(32..48).ok_or(FsError::InvalidData)?;
     let uuid = subvol_uuid(fsid, gen, new_id)?;
@@ -8217,9 +8221,34 @@ pub(crate) async fn create_snapshot_with_qgroup<B: BlockDevice + 'static>(
     if let Some(parent_uuid) = source_item.get(247..263) {
         root_item[263..279].copy_from_slice(parent_uuid);
     }
+    // Linux `create_pending_snapshot` stamps `last_snapshot` with the
+    // transaction on the SOURCE root item and copies that item for the
+    // snapshot, so both carry it. It is load-bearing, not bookkeeping:
+    // `btrfs_block_can_be_shared` decides a block may be shared with a
+    // snapshot by `header_generation <= last_snapshot`, so a zero here
+    // makes a Linux kernel COWing either tree treat shared blocks as
+    // unshared, skip `update_ref_for_cow`'s child references, and later
+    // free blocks the other tree still uses. NARF's own full-qgroup
+    // deferral keys off the same field. `ctransid` is likewise the
+    // source's, copied; `otransid` (set by `subvol_root_item`) is this
+    // transaction, and `stransid`/`rtransid` stay zero.
+    let last_snapshot = crate::rw_gate::ROOT_ITEM_LAST_SNAPSHOT;
+    root_item[last_snapshot..last_snapshot + 8].copy_from_slice(&gen.to_le_bytes());
+    if let Some(ctransid) = source_item.get(295..303) {
+        root_item[295..303].copy_from_slice(ctransid);
+    }
+    let mut source_root_item = source_item.clone();
+    source_root_item[last_snapshot..last_snapshot + 8].copy_from_slice(&gen.to_le_bytes());
     let ref_body = root_ref(parent_ino, new_index, name_bytes);
     let root_edits = alloc::vec![
-        Edit::Upsert(BtrfsKey::new(new_id, format::ROOT_ITEM_KEY, 0), root_item),
+        // The snapshot's ROOT_ITEM is keyed by the transaction that made
+        // it ("record when the snapshot was created in key.offset").
+        Edit::Upsert(BtrfsKey::new(new_id, format::ROOT_ITEM_KEY, gen), root_item),
+        // Root-tree edits are insert-only at commit (a duplicate key is
+        // InvalidData, guarding double creation), so replacing the source
+        // item is delete-then-insert, as in `destroy_subvolume`.
+        Edit::Delete(source_key),
+        Edit::Upsert(source_key, source_root_item),
         Edit::Upsert(
             BtrfsKey::new(new_id, format::ROOT_BACKREF_KEY, vol.fs_tree_id()),
             ref_body.clone(),
