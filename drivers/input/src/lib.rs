@@ -21,6 +21,10 @@ pub mod alps_resolution;
 pub mod amd_sfh;
 pub mod aoc_sensors;
 pub mod cirrus_cs40l26a;
+/// CS40L26A I2C client binding (Pixel 7 panther, #5694):
+/// binds the DT-instantiated client to the haptics model,
+/// unarmed until register/GPIO wiring lands.
+pub mod cirrus_cs40l26a_i2c;
 pub mod focaltech_ft3658;
 pub mod goodix;
 pub mod goodix_berlin;
@@ -155,6 +159,10 @@ pub fn register_initcalls() {
     // Berlin IRQ routing exists in-tree yet), so probed devices are
     // held in the module registry for it.
     goodix_berlin::register_initcalls();
+    // cs40l26a-i2c: bind the CS40L26A haptics client
+    // (Pixel 7 panther) once its adapter registers its DT
+    // children; binds nothing where absent, sends nothing.
+    cirrus_cs40l26a_i2c::register();
 
     // RMI4-over-SMBus transport probe (issue #765) — runs once
     // the platform SMBus controller is up (Stage::Subsys).
