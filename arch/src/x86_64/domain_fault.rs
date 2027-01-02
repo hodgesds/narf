@@ -147,7 +147,12 @@ pub fn classify(error_code: u64, addr: u64, domain: u8) -> Option<DomainFaultKin
     let slot = (addr >> 39) & 0x1FF;
     if (PRIVATE_PML4_BASE..PRIVATE_PML4_BASE + 16).contains(&slot) {
         let owner = (slot - PRIVATE_PML4_BASE) as u8;
-        return (owner != domain).then_some(DomainFaultKind::PrivateSlot);
+        // Slot 256 is FRAME's, and it is also the base of the
+        // ordinary kernel half: a not-present fault there is a
+        // kernel bug on the panic surface, not a domain fence
+        // refusing a module. Only a foreign non-FRAME domain's
+        // private slot is a containment candidate.
+        return (owner != 0 && owner != domain).then_some(DomainFaultKind::PrivateSlot);
     }
     if CONFINED_SLOTS.contains(&slot) {
         // A foreign domain is refused the BPF windows under PCID;
