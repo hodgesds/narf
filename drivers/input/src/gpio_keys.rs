@@ -367,6 +367,11 @@ impl GpioKeysConsumer {
         self.states.len()
     }
 
+    /// Whether no buttons were admitted.
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
+    }
+
     /// Whether any button has a transition waiting out its
     /// debounce interval; the wiring pump sleeps a tick and
     /// polls again instead of parking on the EINT wake.
