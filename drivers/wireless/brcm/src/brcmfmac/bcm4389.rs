@@ -126,7 +126,20 @@ pub fn parse_chosen_mac(bytes: &[u8]) -> Option<[u8; 6]> {
         }
         *octet = hex(text[i * 3])? << 4 | hex(text[i * 3 + 1])?;
     }
-    (mac[0] & 3 == 0 && mac != [0; 6]).then_some(mac)
+    valid_station_mac(mac).then_some(mac)
+}
+
+/// Whether `mac` may be this station's address: unicast (I/G bit
+/// clear), globally administered (U/L bit clear), and not the
+/// all-zero address — the same rule [`parse_chosen_mac`] applies
+/// to the bootloader string. [`guarded_start`] re-checks it on
+/// the gathered facts, so a caller that bypasses the parser (or
+/// gathers the MAC from anywhere else) cannot smuggle a
+/// multicast, locally administered, broadcast, or zero address
+/// past the guard.
+pub const fn valid_station_mac(mac: [u8; 6]) -> bool {
+    mac[0] & 3 == 0
+        && !(mac[0] == 0 && mac[1] == 0 && mac[2] == 0 && mac[3] == 0 && mac[4] == 0 && mac[5] == 0)
 }
 
 /// `chip.c::brcmf_chip_sysmem_ramsize` bank counts. The BCM4389
@@ -192,6 +205,11 @@ pub enum Refusal {
     MissingNvram,
     MissingClm,
     MissingMac,
+    /// A MAC was supplied but is not a valid station address
+    /// (multicast, locally administered, broadcast, or zero).
+    /// Distinct from [`Refusal::MissingMac`]: the fix is a
+    /// correct bootloader MAC, not a missing one.
+    InvalidMac,
     NoSysMmuDomain,
     PcieHostNotReady,
     BackplaneNotReady,
@@ -238,6 +256,12 @@ pub fn guarded_start(facts: &StartFacts) -> Result<StartPlan, Refusal> {
         return Err(Refusal::MissingClm);
     }
     let mac = facts.mac.ok_or(Refusal::MissingMac)?;
+    // Re-validate here, not only in `parse_chosen_mac`: the facts
+    // are gathered by the caller, and a MAC that never went
+    // through the parser must not reach the plan.
+    if !valid_station_mac(mac) {
+        return Err(Refusal::InvalidMac);
+    }
     if facts.dma != DmaDomain::SysMmu {
         return Err(Refusal::NoSysMmuDomain);
     }

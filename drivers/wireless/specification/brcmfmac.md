@@ -751,8 +751,11 @@ incomplete bring-up attempt (hang guard; explicit operator retry
 only), chip id, PCI vendor/device/class with an implemented vendor
 row, extracted firmware/NVRAM/CLM present, station MAC from the
 bootloader's `/chosen/config/wlan_mac1` (ASCII colon form, unicast +
-globally administered only; no random substitute), a Samsung SysMMU
-domain for the function (identity DMA and the interim restricted
+globally administered only; no random substitute — and the guard
+re-validates the gathered MAC itself, `Refusal::InvalidMac`, so a
+caller bypassing `parse_chosen_mac` cannot smuggle a multicast,
+locally administered, broadcast, or zero address into the plan), a
+Samsung SysMMU domain for the function (identity DMA and the interim restricted
 `wifi-dma-pool` are both refused under the mandatory-IOMMU posture;
 #5680 owns the policy), PCIe host ready, and the backplane sequence
 ready. The device unloads around sleep by default; WoWL/D3 retention
