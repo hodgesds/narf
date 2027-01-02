@@ -8851,6 +8851,30 @@ pub fn hogp_route_drained(index: usize, handle: u16) -> Option<usize> {
     .flatten()
 }
 
+/// Test-only [`hogp_route_drained`] that captures boot-mouse
+/// events instead of pushing them to the global rings, whose
+/// pointer consumer (the FB cursor pump) races the test's pops.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn hogp_route_drained_captured(
+    index: usize,
+    handle: u16,
+    events: &mut Vec<narf_input::InputEvent>,
+) -> Option<usize> {
+    with_client_core(index, |core| {
+        let conn = core.connection_mut(handle)?;
+        let notifs = conn.client.as_mut()?.take_notifications();
+        let hogp = conn.hogp.as_mut()?;
+        Some(
+            notifs
+                .iter()
+                .map(|(h, v)| hogp.route_captured(*h, v, events))
+                .sum(),
+        )
+    })
+    .ok()
+    .flatten()
+}
+
 /// Drain staged report-protocol input Reports: (report ID, raw value).
 pub fn hogp_take_undecoded(index: usize, handle: u16) -> Option<Vec<(u8, Vec<u8>)>> {
     with_client_core(index, |core| {
@@ -17208,7 +17232,7 @@ mod tests {
     /// its Report Reference has been read (unresolved payloads do
     /// not stage).
     fn smoke_pump_hogp_client_boot_mouse_and_undecoded() -> TestResult {
-        use narf_input::{init_global_ring, pop_button, pop_pointer, PointerButtons};
+        use narf_input::{init_global_ring, ButtonEvent, InputEvent, PointerButtons, PointerEvent};
         reset_all();
         init_global_ring(64);
         let fake = Arc::new(ScriptedTransport::new());
@@ -17340,12 +17364,24 @@ mod tests {
             &BFrame::new(CID_ATT, alloc::vec![0x1B, 0x1D, 0x00, 0x01, 0x05, 0xFD]),
         ));
         let _ = pump_once(0);
-        let n = hogp_route_drained(0, handle);
-        let btn = pop_button();
-        let ptr = pop_pointer();
+        // Capture at the sink: the global pointer ring's live
+        // consumer (FB cursor pump) can drain the routed event
+        // before a pop here would see it.
+        let mut events = alloc::vec::Vec::new();
+        let n = hogp_route_drained_captured(0, handle, &mut events);
         if n != Some(2)
-            || btn.map(|b| (b.code, b.pressed)) != Some((narf_input::btn::BTN_LEFT, true))
-            || ptr.map(|p| (p.dx, p.dy, p.buttons)) != Some((5, -3, PointerButtons::LEFT))
+            || events
+                != alloc::vec![
+                    InputEvent::Pointer(PointerEvent {
+                        dx: 5,
+                        dy: -3,
+                        buttons: PointerButtons::LEFT,
+                    }),
+                    InputEvent::Button(ButtonEvent {
+                        code: narf_input::btn::BTN_LEFT,
+                        pressed: true,
+                    }),
+                ]
         {
             reset_all();
             return TestResult::Fail("boot mouse routing mismatch");
