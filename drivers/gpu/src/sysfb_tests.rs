@@ -161,12 +161,20 @@ fn smoke_simpledrm_panther_1080x2400_mode() -> TestResult {
         fb(0x9000_0000, 1080, 70_000, 4352, 32),
         // Pixel-misaligned base: the CPU copy would misalign.
         fb(0x9000_0002, 1080, 2400, 4352, 32),
-        // Clock product past the u32 kHz field: no truncated mode.
-        fb(0x9000_0000, 65_535, 65_535, 262_140, 32),
     ] {
         if decide(Some(&bad), false, false, 0) != Decision::Unusable {
             return TestResult::Fail("malformed panel geometry published");
         }
+    }
+    // The largest geometry the u16 mode fields hold is not
+    // malformed: its DRM_MODE_INIT(60) clock is
+    // 65535 * 65535 * 60 / 1000 = 257,690,173 kHz, well inside
+    // the u32 kHz field, so it publishes rather than truncating.
+    let largest = fb(0x9000_0000, 65_535, 65_535, 262_140, 32);
+    if decide(Some(&largest), false, false, 0) != Decision::Publish
+        || fixed_timing(&largest).clock != 257_690_173
+    {
+        return TestResult::Fail("largest panel geometry not publishable");
     }
     TestResult::Pass
 }
