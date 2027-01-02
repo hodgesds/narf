@@ -1035,6 +1035,12 @@ impl Udc {
         addr: u8,
         trb_phys: u64,
     ) -> Result<(), Dwc3Error> {
+        // No DMA while the bus is suspended: the host has
+        // quiesced the link, and a transfer started here would
+        // race resume signalling.
+        if matches!(self.enumeration, EnumerationState::Suspended(_)) {
+            return Err(Dwc3Error::BadEndpoint);
+        }
         // Restricted-pool exception: the TRB ring itself is a
         // DMA buffer; outside the pool it never reaches hardware.
         if !self.dma_range_allowed(trb_phys, 16) {
@@ -1193,6 +1199,25 @@ impl Udc {
                 function.set_alt_setting(0);
             }
         }
+        Ok(())
+    }
+
+    /// Host bus suspend: only from configured (see
+    /// `dwc3_exynos::enumerate`); address/configuration are
+    /// retained and transfers refuse until resume. State only —
+    /// no link/PHY register is programmed here, that sequencing
+    /// is silicon-owed.
+    pub fn suspend(&mut self) -> Result<(), Dwc3Error> {
+        self.enumeration = enumerate(self.enumeration, EnumerationEvent::Suspend)
+            .map_err(|_| Dwc3Error::BadEndpoint)?;
+        Ok(())
+    }
+
+    /// Host resume: restores the configured state suspend
+    /// retained. Resume from any other state refuses.
+    pub fn resume(&mut self) -> Result<(), Dwc3Error> {
+        self.enumeration = enumerate(self.enumeration, EnumerationEvent::Resume)
+            .map_err(|_| Dwc3Error::BadEndpoint)?;
         Ok(())
     }
 
@@ -2228,6 +2253,34 @@ mod tests {
         udc.stop(&io);
         assert_eq!(udc.enumeration, EnumerationState::Detached);
         assert_eq!(udc.ncm_function.as_ref().expect("ncm").queued(), (0, 0));
+    }
+
+    #[test]
+    fn udc_suspend_resume_gates_transfers() {
+        let io = Model::new();
+        let mut udc = Udc::new(DeviceSpeed::Super);
+        // Suspend/resume refuse outside configured/suspended.
+        assert!(udc.suspend().is_err());
+        assert!(udc.resume().is_err());
+        udc.enumeration = EnumerationState::Configured(7);
+        udc.suspend().expect("suspend from configured");
+        assert_eq!(udc.enumeration, EnumerationState::Suspended(7));
+        // No transfer starts while suspended, even on an
+        // otherwise-enabled endpoint path.
+        assert_eq!(
+            udc.start_transfer(&io, 0x81, 0x1000),
+            Err(Dwc3Error::BadEndpoint)
+        );
+        // Address/configuration changes refuse while suspended.
+        assert!(udc.set_configuration(0).is_err());
+        assert_eq!(udc.enumeration, EnumerationState::Suspended(7));
+        udc.resume().expect("resume");
+        assert_eq!(udc.enumeration, EnumerationState::Configured(7));
+        // Disconnect path (stop) from suspended resets clean.
+        udc.suspend().expect("suspend again");
+        udc.stop(&io);
+        assert_eq!(udc.enumeration, EnumerationState::Detached);
+        assert!(udc.resume().is_err());
     }
 
     #[test]

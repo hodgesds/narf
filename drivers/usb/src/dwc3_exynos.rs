@@ -379,8 +379,9 @@ impl TypecRoleSource for DtRoleSource {
 
 /// Gadget enumeration/replug state (the model a silicon lane
 /// validates against a real host): attach → address →
-/// configured, with disconnect and role loss resetting to a
-/// clean detached state from anywhere.
+/// configured, suspend/resume around the configured state,
+/// with disconnect and role loss resetting to a clean
+/// detached state from anywhere (including suspended).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EnumerationState {
     /// No cable / role none / RUN_STOP clear.
@@ -391,6 +392,13 @@ pub enum EnumerationState {
     Addressed(u8),
     /// `SET_CONFIGURATION(1)` done: functions live.
     Configured(u8),
+    /// Host bus suspend from configured: address and
+    /// configuration are retained, functions are quiesced, and
+    /// resume restores `Configured` with the same address. A
+    /// disconnect from here resets to `Detached` like anywhere
+    /// else — a suspended gadget that loses the cable does not
+    /// resume into a stale configuration.
+    Suspended(u8),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -403,6 +411,12 @@ pub enum EnumerationEvent {
     SetConfiguration(u8),
     /// Cable removed or role lost.
     Disconnect,
+    /// Host bus suspend (only from configured in this model:
+    /// suspend before configuration is a host protocol error
+    /// here, EP0 stalls, state unchanged).
+    Suspend,
+    /// Host resume signalling.
+    Resume,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -435,6 +449,8 @@ pub fn enumerate(
         (Addressed(addr), SetConfiguration(1)) => Ok(Configured(addr)),
         (Configured(addr), SetConfiguration(0)) => Ok(Addressed(addr)),
         (Configured(addr), SetConfiguration(1)) => Ok(Configured(addr)),
+        (Configured(addr), Suspend) => Ok(Suspended(addr)),
+        (Suspended(addr), Resume) => Ok(Configured(addr)),
         (_, SetConfiguration(cfg)) if cfg > 1 => Err(EnumerationError::BadConfiguration),
         _ => Err(EnumerationError::InvalidForState),
     }
@@ -497,5 +513,52 @@ mod tests {
         assert_eq!(s, EnumerationState::Detached);
         s = enumerate(s, EnumerationEvent::Attach).expect("re-attach");
         assert_eq!(s, EnumerationState::Attached);
+    }
+
+    #[test]
+    fn enumeration_suspend_resume() {
+        use EnumerationEvent::*;
+        use EnumerationState::*;
+        // Suspend only from configured; resume only from suspended.
+        for state in [Detached, Attached, Addressed(7)] {
+            assert_eq!(
+                enumerate(state, Suspend),
+                Err(EnumerationError::InvalidForState)
+            );
+            assert_eq!(
+                enumerate(state, Resume),
+                Err(EnumerationError::InvalidForState)
+            );
+        }
+        assert_eq!(
+            enumerate(Configured(7), Resume),
+            Err(EnumerationError::InvalidForState)
+        );
+        // Suspend retains the address; resume restores configured.
+        let s = enumerate(Configured(7), Suspend).expect("suspend");
+        assert_eq!(s, Suspended(7));
+        // No host protocol moves while suspended, and a second
+        // suspend is not a no-op.
+        for event in [
+            Attach,
+            SetAddress(9),
+            SetConfiguration(0),
+            SetConfiguration(1),
+            Suspend,
+        ] {
+            assert_eq!(
+                enumerate(s, event),
+                Err(EnumerationError::InvalidForState),
+                "{event:?}"
+            );
+        }
+        assert_eq!(enumerate(s, Resume), Ok(Configured(7)));
+        // Disconnect while suspended resets clean, never resumes
+        // into the stale configuration.
+        assert_eq!(enumerate(s, Disconnect), Ok(Detached));
+        assert_eq!(
+            enumerate(Detached, Resume),
+            Err(EnumerationError::InvalidForState)
+        );
     }
 }
