@@ -70,6 +70,7 @@ extern crate alloc;
 mod alsa;
 pub mod aoc_machine;
 pub mod aoc_panther;
+pub mod cs35l41_spi;
 pub mod devfs_bridge;
 pub mod display_audio;
 pub mod domain;

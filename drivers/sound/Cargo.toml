@@ -25,6 +25,8 @@ narf-scheduler    = { path = "../../scheduler" }
 narf-time         = { path = "../../time" }
 narf-drivers      = { path = "../../drivers" }
 narf-drivers-leds = { path = "../leds" }
+narf-drivers-spi  = { path = "../spi" }
+narf-console      = { path = "../../console" }
 narf-filesystem   = { path = "../../filesystem" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 
