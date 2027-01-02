@@ -90,6 +90,9 @@ pub mod usb_rmi_dispatch;
 pub mod usb_rmi_pump_recovery;
 pub mod wbdi;
 
+#[cfg(test)]
+mod host_test_shims;
+
 /// Stage::Device initcalls for this driver crate.
 ///
 /// Cross-arch: i2c-hid (PNP0C50 over an AMD-FCH or other I2C
