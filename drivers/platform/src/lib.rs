@@ -176,6 +176,10 @@ pub mod power_service;
 pub mod proc_thermal;
 /// QEMU's pvpanic device: the kernel's last word to the hypervisor.
 pub mod pvpanic;
+/// ST21NFC NFCC I2C binding (Pixel 7 panther, #5694):
+/// binds the DT-instantiated client to the NCI session
+/// model, unpowered until clock/GPIO wiring lands.
+pub mod st21nfc_i2c;
 /// Regulator framework (#1053): the top-level `narf-regulator`
 /// crate, sibling to `narf-clk`, re-exported here where the
 /// framework core first landed.
@@ -441,6 +445,10 @@ pub fn register_initcalls() {
     // panther) read-only once its adapter registers its DT
     // children; binds nothing where absent.
     max77759_i2c::register();
+    // st21nfc-i2c: bind the ST21NFC client (Pixel 7
+    // panther) once its adapter registers its DT children;
+    // binds nothing where absent, sends nothing at bind.
+    st21nfc_i2c::register();
     // bcm2835-aux-clk: claim the AUX gate-clock node on
     // DT boards (Pi 4); binds nothing where absent. The
     // node sits ahead of its consumers (mini-UART,

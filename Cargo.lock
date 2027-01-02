@@ -2651,6 +2651,7 @@ dependencies = [
  "narf-drivers",
  "narf-drivers-extcon",
  "narf-drivers-i2c",
+ "narf-drivers-nfc",
  "narf-drivers-platform-acpi-input",
  "narf-drivers-platform-samsung-hotkey",
  "narf-drivers-platform-system76-kbd",
