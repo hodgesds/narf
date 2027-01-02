@@ -3,9 +3,13 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Fixture tests for the `gpio-keys` DT binding: the
-//! panther-shaped volume keys bind admitted and unarmed,
-//! an unresolved pinmux state refuses, and a tree
-//! without the node does not bind.
+//! panther-shaped volume keys bind admitted and stay
+//! unarmed fail-closed (the fixture tree lists no
+//! per-pin GIC interrupts, so wiring refuses before any
+//! register access), an unresolved pinmux state
+//! refuses, and a tree without the node does not bind.
+//! The armed sequencing is host-tested over fixture
+//! register files in `gpio_keys_wire`.
 
 use alloc::vec::Vec;
 
@@ -89,7 +93,9 @@ fn isolated(f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
 }
 
 /// Both volume keys bind admitted against their banks,
-/// both pinmux states resolve, and power stays PMIC.
+/// both pinmux states resolve, power stays PMIC, and
+/// wiring refuses fail-closed (no per-pin interrupts in
+/// the fixture) leaving the device bound and unarmed.
 fn smoke_gpio_keys_dt_bind() -> TestResult {
     isolated(|| {
         dt_probe(blob(&[42, 43]), "/gpio_keys").map_err(|_| "probe binds")?;
@@ -113,6 +119,10 @@ fn smoke_gpio_keys_dt_bind() -> TestResult {
             bound_power_key_source() == Some(PowerKeySource::NotGpio),
             "power is PMIC, not invented",
         )?;
+        check(!is_armed(), "fixture wiring refuses, unarmed")?;
+        check(arm_refusal().is_some(), "refusal recorded")?;
+        check(!wakeup_armed(), "wake-from-suspend not claimed")?;
+        check(evdev_device_id().is_none(), "no evdev device unarmed")?;
         Ok(())
     })
 }

@@ -38,9 +38,15 @@ pub mod goodix_gt9xx_config;
 pub mod goodix_gt9xx_irq;
 pub mod gpio_keys;
 /// `gpio-keys` DT binding (Pixel 7 panther, #5685):
-/// binds the merged consumer admission at boot, held
-/// unarmed until EINT/pinmux/evdev wiring lands.
+/// binds the consumer admission at boot and arms the
+/// pinmux/EINT/evdev wiring, or stays bound unarmed
+/// with the refusal recorded.
 pub mod gpio_keys_dt;
+/// `gpio-keys` pinmux/EINT/evdev wiring plan and
+/// register sequencing (Pixel 7 panther, #5685):
+/// fail-closed, fixture-tested over the pinctrl Mmio
+/// seam.
+pub mod gpio_keys_wire;
 pub mod hid_desc_validate;
 pub mod hid_elan;
 pub mod hid_generic;
@@ -180,8 +186,9 @@ pub fn register_initcalls() {
     focaltech_ft3658_spi::register();
 
     // gpio-keys: register the gpio-keys DtMatch (Pixel 7
-    // panther volume keys); binds nothing where absent,
-    // applies no pinmux state and arms no EINT.
+    // panther volume keys); binds nothing where absent.
+    // Probe applies the pinmux states, arms the EINTs and
+    // registers evdev, or stays bound unarmed fail-closed.
     gpio_keys_dt::register_dt_driver();
 
     // RMI4-over-SMBus transport probe (issue #765) — runs once

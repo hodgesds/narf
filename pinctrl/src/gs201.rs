@@ -1032,6 +1032,11 @@ pub fn audit_controller_states(controllers: &[DtController]) -> Result<(), PinAu
 pub struct DtBank {
     /// Bank node name.
     pub name: String,
+    /// Full DT path of the bank node, for resolving its
+    /// per-pin interrupts through the interrupt-parent chain
+    /// (`of_irq`); empty in hand-built fixtures that never
+    /// route an IRQ.
+    pub path: String,
     /// DT phandle (gpio-keys / interrupt-parent references).
     pub phandle: Option<u32>,
     /// `#gpio-cells` (2 on GS201).
@@ -1050,6 +1055,9 @@ pub struct DtBank {
 pub struct DtController {
     /// Node name (`pinctrl@180d0000`).
     pub node: String,
+    /// Full DT path of the controller node; empty in
+    /// hand-built fixtures.
+    pub path: String,
     /// `reg` base.
     pub base: u64,
     /// `reg` size.
@@ -1125,6 +1133,7 @@ pub fn parse_controllers(blob: &[u8]) -> Vec<DtController> {
     // First pass: record controller nodes and their children.
     struct Raw {
         node: String,
+        path: String,
         props: PropList,
         children: NamedPropLists,
     }
@@ -1139,6 +1148,7 @@ pub fn parse_controllers(blob: &[u8]) -> Vec<DtController> {
                 let _ = cells;
                 controllers.push(Raw {
                     node: String::from(path.last_segment()),
+                    path: alloc::format!("/{}", path.last_segment()),
                     props,
                     children: Vec::new(),
                 });
@@ -1177,6 +1187,7 @@ pub fn parse_controllers(blob: &[u8]) -> Vec<DtController> {
             if prop_present(props, "gpio-controller") {
                 banks.push(DtBank {
                     name: name.clone(),
+                    path: alloc::format!("{}/{}", raw.path, name),
                     phandle: prop_u32(props, "phandle"),
                     gpio_cells: prop_u32(props, "#gpio-cells"),
                     interrupt_cells: prop_u32(props, "#interrupt-cells"),
@@ -1202,6 +1213,7 @@ pub fn parse_controllers(blob: &[u8]) -> Vec<DtController> {
         }
         out.push(DtController {
             node: raw.node,
+            path: raw.path,
             base,
             size,
             phandle: prop_u32(&raw.props, "phandle"),
