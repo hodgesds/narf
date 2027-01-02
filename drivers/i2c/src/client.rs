@@ -60,6 +60,9 @@ pub struct I2cClient {
     acpi_handle: Option<String>,
     /// The interrupt the companion's `_CRS` names.
     acpi_irq: Option<AcpiIrq>,
+    /// The Devicetree node path the client was enumerated from
+    /// (`client->dev.of_node`), for a DT child client.
+    of_path: Option<String>,
     /// The client as a wakeup device, once it was one.
     wakeup: IrqSafeSpinLock<Option<WakeupDevice>>,
     /// The client's hold on its parent device: `del_adapter` waits until the
@@ -129,6 +132,12 @@ impl I2cClient {
     /// The interrupt the ACPI companion's `_CRS` names.
     pub fn acpi_irq(&self) -> Option<&AcpiIrq> {
         self.acpi_irq.as_ref()
+    }
+
+    /// The Devicetree node path the client was enumerated from
+    /// (`client->dev.of_node`), for a DT child client.
+    pub fn of_path(&self) -> Option<&str> {
+        self.of_path.as_deref()
     }
 
     /// `device_init_wakeup(&client->dev, enable)`, which the probe of a driver
@@ -208,7 +217,28 @@ pub fn new_acpi_client_device(
     info: AcpiBoardInfo,
 ) -> Result<Arc<I2cClient>, I2cError> {
     let AcpiBoardInfo { name, handle, irq } = info;
-    instantiate_with(bus, addr, Cow::Owned(name), false, Some(handle), irq)
+    instantiate_with(bus, addr, Cow::Owned(name), false, Some(handle), irq, None)
+}
+
+/// `of_i2c_register_devices`' `i2c_new_client_device`: a client
+/// enumerated from a Devicetree child node, named by its
+/// modalias and carrying the node path. Errors as
+/// [`new_client_device`].
+pub fn new_of_client_device(
+    bus: &Arc<dyn I2cBus>,
+    addr: u8,
+    kind: String,
+    of_path: String,
+) -> Result<Arc<I2cClient>, I2cError> {
+    instantiate_with(
+        bus,
+        addr,
+        Cow::Owned(kind),
+        false,
+        None,
+        None,
+        Some(of_path),
+    )
 }
 
 /// The client enumerated from the ACPI device `handle`, on any adapter
@@ -246,7 +276,7 @@ fn instantiate(
     kind: Cow<'static, str>,
     userspace: bool,
 ) -> Result<Arc<I2cClient>, I2cError> {
-    instantiate_with(bus, addr, kind, userspace, None, None)
+    instantiate_with(bus, addr, kind, userspace, None, None, None)
 }
 
 fn instantiate_with(
@@ -256,6 +286,7 @@ fn instantiate_with(
     userspace: bool,
     acpi_handle: Option<String>,
     acpi_irq: Option<AcpiIrq>,
+    of_path: Option<String>,
 ) -> Result<Arc<I2cClient>, I2cError> {
     if !addr_valid(addr) {
         return Err(I2cError::InvalidArgs);
@@ -271,6 +302,7 @@ fn instantiate_with(
             userspace,
             acpi_handle: acpi_handle.clone(),
             acpi_irq: acpi_irq.clone(),
+            of_path: of_path.clone(),
             parent,
             wakeup: IrqSafeSpinLock::new(None),
         })
