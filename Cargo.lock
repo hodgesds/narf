@@ -1798,6 +1798,7 @@ dependencies = [
  "narf-edid",
  "narf-filesystem",
  "narf-firmware",
+ "narf-firmware-fdt",
  "narf-graphics",
  "narf-graphics-driver",
  "narf-init",
