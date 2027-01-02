@@ -26,6 +26,10 @@ pub mod cirrus_cs40l26a;
 /// unarmed until register/GPIO wiring lands.
 pub mod cirrus_cs40l26a_i2c;
 pub mod focaltech_ft3658;
+/// FT3658 SPI client binding (Pixel 7 panther, #5685):
+/// SpiDriver probe over the DT-instantiated client,
+/// unpowered until GPIO/supply wiring lands.
+pub mod focaltech_ft3658_spi;
 pub mod goodix;
 pub mod goodix_berlin;
 pub mod goodix_berlin_dt;
@@ -166,6 +170,10 @@ pub fn register_initcalls() {
     // (Pixel 7 panther) once its adapter registers its DT
     // children; binds nothing where absent, sends nothing.
     cirrus_cs40l26a_i2c::register();
+
+    // ft3658-spi: register the FT3658 touch SpiDriver
+    // (Pixel 7 panther); binds nothing where absent.
+    focaltech_ft3658_spi::register();
 
     // RMI4-over-SMBus transport probe (issue #765) — runs once
     // the platform SMBus controller is up (Stage::Subsys).
