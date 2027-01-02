@@ -62,6 +62,11 @@ pub(crate) struct Args {
     /// the kernel (repacking a stock or synthetic kernel).
     #[arg(long)]
     pub(crate) kernel_image: Option<PathBuf>,
+    /// Verify and inspect an existing boot image instead of
+    /// building or packing: header v4 shape, AVB footer, LZ4
+    /// kernel, sizes/headroom. No key, no device.
+    #[arg(long)]
+    pub(crate) verify: Option<PathBuf>,
     /// Output boot image path.
     #[arg(long, default_value = "target/panther/boot.img")]
     pub(crate) output: PathBuf,
@@ -305,6 +310,10 @@ pub(crate) fn verify_boot_image(image: &[u8]) -> Result<()> {
         vbmeta_offset == original_size && vbmeta_offset + vbmeta_size <= footer,
         "vbmeta does not sit between the original image and the footer"
     );
+    ensure!(
+        vbmeta_size >= VBmetaLayout::AUX_OFFSET + 200,
+        "vbmeta too small: {vbmeta_size} bytes"
+    );
     let vbmeta = &image[vbmeta_offset..vbmeta_offset + vbmeta_size];
     ensure!(&vbmeta[0..4] == b"AVB0", "missing AVB0 magic");
     ensure!(
@@ -312,6 +321,10 @@ pub(crate) fn verify_boot_image(image: &[u8]) -> Result<()> {
         "algorithm is not SHA256_RSA4096"
     );
     let aux_offset = VBmetaLayout::HEADER_SIZE + get_u64_be(vbmeta, 12) as usize;
+    ensure!(
+        aux_offset <= vbmeta.len() && aux_offset >= VBmetaLayout::AUX_OFFSET,
+        "vbmeta aux block offset out of range"
+    );
     let hash = {
         let mut h = sha2::Sha256::new();
         h.update(&vbmeta[..VBmetaLayout::HEADER_SIZE]);
@@ -323,8 +336,17 @@ pub(crate) fn verify_boot_image(image: &[u8]) -> Result<()> {
         "vbmeta auth hash mismatch"
     );
     let descriptors_size = get_u64_be(vbmeta, 104) as usize;
+    ensure!(
+        descriptors_size >= 200 && aux_offset + descriptors_size <= vbmeta.len(),
+        "vbmeta descriptors out of range"
+    );
     let pubkey_offset = aux_offset + get_u64_be(vbmeta, 64) as usize;
-    let pubkey = &vbmeta[pubkey_offset..pubkey_offset + get_u64_be(vbmeta, 72) as usize];
+    let pubkey_size = get_u64_be(vbmeta, 72) as usize;
+    ensure!(
+        pubkey_offset + pubkey_size <= vbmeta.len(),
+        "vbmeta public key out of range"
+    );
+    let pubkey = &vbmeta[pubkey_offset..pubkey_offset + pubkey_size];
     let signature = &vbmeta[VBmetaLayout::SIGNATURE_OFFSET..VBmetaLayout::SIGNATURE_OFFSET + 512];
     ensure!(
         rsa_verify_sha256(pubkey, &hash.into(), signature),
@@ -352,6 +374,83 @@ pub(crate) fn verify_boot_image(image: &[u8]) -> Result<()> {
     };
     ensure!(digest == computed.as_slice(), "boot hash digest mismatch");
     Ok(())
+}
+
+/// Parsed shape of an existing boot image, from
+/// [`inspect_boot_image`]: what `--verify` reports before
+/// anyone runs `fastboot boot` on it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BootImageInfo {
+    pub(crate) header_version: u32,
+    pub(crate) kernel_size: usize,
+    pub(crate) ramdisk_size: usize,
+    pub(crate) cmdline: String,
+    /// Decompressed arm64 Image size.
+    pub(crate) image_size: usize,
+    /// Whole file size (the partition it was padded to).
+    pub(crate) boot_size: usize,
+    /// Bytes between the end of the vbmeta and the footer:
+    /// the headroom a bigger kernel could still use.
+    pub(crate) headroom: usize,
+}
+
+/// Inspect and verify an existing boot image without
+/// building or signing anything: header v4 shape, AVB
+/// footer/vbmeta/hash/signature (via
+/// [`verify_boot_image`]), LZ4-legacy kernel decompressing
+/// to an arm64 Image. Malformed or truncated images
+/// refuse with a named error, never a panic — the input
+/// may be a file built earlier or by another tool.
+pub(crate) fn inspect_boot_image(image: &[u8]) -> Result<BootImageInfo> {
+    ensure!(
+        image.len() >= BOOT_PAGE_SIZE + 64,
+        "boot image too small: {} bytes",
+        image.len()
+    );
+    ensure!(&image[0..8] == BOOT_MAGIC, "missing ANDROID! boot magic");
+    let get_u32_le = |off: usize| u32::from_le_bytes(image[off..off + 4].try_into().unwrap());
+    let kernel_size = get_u32_le(8) as usize;
+    let ramdisk_size = get_u32_le(12) as usize;
+    let header_size = get_u32_le(20) as usize;
+    let header_version = get_u32_le(40);
+    ensure!(
+        header_version == 4,
+        "boot header version {header_version}, expected 4 (stock panther)"
+    );
+    ensure!(
+        header_size == BOOT_HEADER_V4_SIZE,
+        "boot header size {header_size}, expected {BOOT_HEADER_V4_SIZE}"
+    );
+    let kernel_end = BOOT_PAGE_SIZE
+        .checked_add(kernel_size)
+        .filter(|end| *end <= image.len() - 64)
+        .context("kernel_size runs past the end of the boot image")?;
+    let cmdline_bytes = &image[44..44 + 1536];
+    let cmdline_len = cmdline_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(cmdline_bytes.len());
+    let cmdline = String::from_utf8_lossy(&cmdline_bytes[..cmdline_len]).into_owned();
+    verify_boot_image(image)?;
+    let kernel = lz4_legacy_decompress(&image[BOOT_PAGE_SIZE..kernel_end])
+        .context("kernel is not LZ4-legacy framing")?;
+    ensure!(
+        kernel.len() > 64 && &kernel[56..60] == b"ARM\x64",
+        "decompressed kernel is not an arm64 Image (no ARM\\x64 magic at offset 56)"
+    );
+    let footer = image.len() - 64;
+    let vbmeta_offset = get_u64_be(image, footer + 20) as usize;
+    let vbmeta_size = get_u64_be(image, footer + 28) as usize;
+    let headroom = footer.saturating_sub(vbmeta_offset + vbmeta_size);
+    Ok(BootImageInfo {
+        header_version,
+        kernel_size,
+        ramdisk_size,
+        cmdline,
+        image_size: kernel.len(),
+        boot_size: image.len(),
+        headroom,
+    })
 }
 
 fn get_u32_be(b: &[u8], off: usize) -> u32 {
@@ -1244,5 +1343,28 @@ mod tests {
         assert!(rsa_verify_sha256(&pubkey, &hash.into(), &sig));
         let other = sha2::Sha256::digest(b"cheetah");
         assert!(!rsa_verify_sha256(&pubkey, &other.into(), &sig));
+    }
+
+    #[test]
+    fn inspect_round_trip_and_refusals() {
+        let image = synthetic_image();
+        let boot = pack(&image);
+        let info = inspect_boot_image(&boot).unwrap();
+        assert_eq!(info.header_version, 4);
+        assert_eq!(info.ramdisk_size, 0);
+        assert_eq!(info.cmdline, "");
+        assert_eq!(info.image_size, image.len());
+        assert_eq!(info.boot_size, PANTHER_BOOT_PARTITION_SIZE as usize);
+        assert!(info.kernel_size > 0 && info.headroom > 0);
+        // Corrupt magic, truncated, and tampered images
+        // refuse with an error, never a panic.
+        let mut bad = boot.clone();
+        bad[0] = b'X';
+        assert!(inspect_boot_image(&bad).is_err());
+        assert!(inspect_boot_image(&boot[..8192]).is_err());
+        assert!(inspect_boot_image(&[]).is_err());
+        let mut tampered = boot;
+        tampered[5000] ^= 1;
+        assert!(inspect_boot_image(&tampered).is_err());
     }
 }

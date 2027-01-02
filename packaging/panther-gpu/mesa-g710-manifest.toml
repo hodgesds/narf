@@ -44,6 +44,16 @@ gallium_drivers = ["panfrost", "kmsro"]
 vulkan_driver = "panfrost (PanVK; optional, not a D3 exit gate -- experimental on G710, conformant only on G610)"
 gles_target = "3.1"
 
+[mesa.patch_prep]
+# One VALHALL_MODEL entry in src/panfrost/model/pan_model.c.
+# Parameters are [unknown] until evidenced (GPU_ID arch read for
+# prod_id 0xaa02 vs 0xac02; upstream/omamobile/Arm for the rest);
+# mesa-patch/prepare-mesa-g710-patch.py refuses to emit a patch
+# while any is missing. Own-patch lean; Daniel call (README).
+dir = "packaging/panther-gpu/mesa-patch"
+params = "g710-model.toml"
+generator = "prepare-mesa-g710-patch.py"
+
 [firmware]
 # Redistributable linux-firmware blob; installed into the rootfs by
 # the rootfs lane, never committed to this repo.

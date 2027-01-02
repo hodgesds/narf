@@ -3,7 +3,7 @@
 Reproducible aarch64 rootfs for NARF on the Pixel 7 (panther/GS201),
 programme tracker #5676, userspace plan §4. This directory is host-side
 packaging tooling and configuration for a stock Debian userland: no NARF
-userspace code (Daniel's no-userspace-fleet rule), no firmware blobs, no
+userspace code, no firmware blobs, no
 device interaction. Silicon validation is a later, separately disclosed
 step once the DWC3 gadget (#5682) and simpledrm (#5683) lanes land.
 
@@ -26,7 +26,7 @@ step once the DWC3 gadget (#5682) and simpledrm (#5683) lanes land.
   machine-id are generated on first boot, never baked in.
 - **On-screen keyboard:** squeekboard is packaged but not autostarted —
   cage shows exactly one client, so the OSK arrives with the
-  multi-window compositor step (see Daniel calls).
+  multi-window compositor step.
 
 ## Build
 
@@ -35,6 +35,19 @@ Host prerequisites: `mmdebstrap` ≥ 1.3, `debian-archive-keyring`,
 `qemu-user-static` + binfmt for package postinsts.
 
 ```sh
+# 0. dry-run: validate manifest + print the full build plan.
+#    Builds nothing, needs no mmdebstrap; missing host tools are
+#    reported with the exact install command (never silent).
+./build-rootfs.sh --dry-run
+
+# 0b. opt-in self-heal: install missing host prerequisites via
+#     apt (root or passwordless sudo), then re-check. Without
+#     --install-host-tools a real build refuses, naming each
+#     missing tool; the dry run never installs.
+./build-rootfs.sh --out ~/panther-rootfs-out \
+                  --authorized-keys ~/.ssh/id_ed25519.pub \
+                  --install-host-tools
+
 # 1. (D2+) extract firmware from your own vendor image, outside the repo
 ./extract-firmware.sh --vendor-dir ~/panther-vendor-dump \
                       --staging ~/panther-firmware-staging
@@ -122,6 +135,19 @@ against a fake vendor dump (hash recording, git-worktree refusal,
 ambiguity refusal). No network, root, or device required. A full image
 build is host/operator-run, not CI: it needs network access to
 snapshot.debian.org and qemu-user binfmt.
+
+## Base distro: Debian (current) vs Arch ARM — Daniel call
+
+Full call doc is on #5688 (design lives on the issue). Summary:
+Debian trixie is what this builder implements — snapshot-pinned,
+bit-reproducible, `main`-only, Mesa 25.0.7 (unpatched for G710
+either way). Arch ARM is the #5693 lean for D3 — Mesa 26.3,
+Hyprland in extra, omamobile precedent on this SoC — but rolling
+with no snapshot pin, so reproducibility needs a dated mirror/
+archive discipline that does not exist yet. Lean: stay Debian
+for D1/D2, decide Arch-vs-Debian for the D3 graphical rootfs
+when the Mesa patch call (#5693) is made; the two calls are
+coupled (patched Mesa packaging differs per distro).
 
 ## Daniel calls (with leans)
 

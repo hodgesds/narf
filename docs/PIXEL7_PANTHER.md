@@ -119,7 +119,11 @@ fastboot flashing unlock
 #    (Volume-Down + Power), then confirm:
 fastboot getvar unlocked        # expect: yes
 
-# 5. Temporary boot — writes NOTHING to any partition:
+# 5. Verify the exact image you are about to boot (host only,
+#    no key): header/AVB/LZ4/sizes/headroom.
+cargo narf build android-boot-image --verify target/panther/boot.img
+
+# 6. Temporary boot — writes NOTHING to any partition:
 fastboot boot target/panther/boot.img
 ```
 
