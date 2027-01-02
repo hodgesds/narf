@@ -2185,7 +2185,7 @@ fn root_item_body(vol: &BtrfsVolume<narf_block::ram::RamBlockDevice>, id: u64) -
     // the id rather than looking up an exact offset.
     let root_tree = vol.root_tree_root().0;
     poll_once(async {
-        let mut cursor =
+        let cursor =
             btree::Cursor::seek(vol, root_tree, &BtrfsKey::new(id, format::ROOT_ITEM_KEY, 0))
                 .await?;
         match cursor.current()? {
