@@ -362,7 +362,7 @@ impl HogpClient {
             return self.route_boot_keyboard(value);
         }
         if Some(handle) == self.handles.boot_mouse_input {
-            return self.route_boot_mouse(value);
+            return self.route_boot_mouse(value, &mut push_global);
         }
         // Only resolved input Reports stage: an unresolved entry
         // has no ID to label the payload with, and output/feature
@@ -379,6 +379,27 @@ impl HogpClient {
             self.undecoded.push((id, value.to_vec()));
         }
         0
+    }
+
+    /// Route like [`Self::route`], but capture boot-mouse events
+    /// into `events` instead of the global input rings. The
+    /// pointer ring has a live consumer (the FB cursor pump), so
+    /// a test that routes a mouse report and then pops the ring
+    /// races that consumer for its own event; capturing at the
+    /// sink asserts the decoded routing without the race.
+    pub fn route_captured(
+        &mut self,
+        handle: u16,
+        value: &[u8],
+        events: &mut Vec<InputEvent>,
+    ) -> usize {
+        if Some(handle) == self.handles.boot_mouse_input {
+            return self.route_boot_mouse(value, &mut |ev| {
+                events.push(ev);
+                true
+            });
+        }
+        self.route(handle, value)
     }
 
     /// Drain staged report-protocol input Reports.
@@ -452,7 +473,11 @@ impl HogpClient {
     /// Boot mouse diff, mirroring the USB boot mouse driver: a
     /// PointerEvent (with the current button state) on any change,
     /// plus one ButtonEvent per changed button bit.
-    fn route_boot_mouse(&mut self, value: &[u8]) -> usize {
+    fn route_boot_mouse(
+        &mut self,
+        value: &[u8],
+        sink: &mut impl FnMut(InputEvent) -> bool,
+    ) -> usize {
         if value.len() < 3 {
             return 0;
         }
@@ -473,7 +498,7 @@ impl HogpClient {
         }
         let moved = report.dx != 0 || report.dy != 0;
         if (cur != prev || moved)
-            && push_global(InputEvent::Pointer(PointerEvent {
+            && sink(InputEvent::Pointer(PointerEvent {
                 dx: report.dx as i32,
                 dy: report.dy as i32,
                 buttons: btns,
@@ -484,7 +509,7 @@ impl HogpClient {
         for (mask, code, _) in BUTTONS {
             let was = prev & mask != 0;
             let now = cur & mask != 0;
-            if was != now && push_global(InputEvent::Button(ButtonEvent { code, pressed: now })) {
+            if was != now && sink(InputEvent::Button(ButtonEvent { code, pressed: now })) {
                 pushed += 1;
             }
         }
