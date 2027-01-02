@@ -11,8 +11,8 @@
 //! node references, all read generically from the merged tree.
 //! This module is the input-side consumer of that parse:
 //! admission (fail-closed), polarity, debounce, and evdev
-//! rendering. The wiring slice owns EINT routing and pinmux
-//! application; nothing here touches hardware.
+//! rendering. [`crate::gpio_keys_wire`] owns EINT routing
+//! and pinmux application; nothing here touches hardware.
 //!
 //! Panther facts (stock DTBO, M0 audit): volume-down and
 //! volume-up are `gpio-keys` buttons (`linux,code` 114/115,
@@ -362,6 +362,18 @@ impl GpioKeysConsumer {
         self.suspended
     }
 
+    /// Buttons admitted, in DT order.
+    pub fn len(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Whether any button has a transition waiting out its
+    /// debounce interval; the wiring pump sleeps a tick and
+    /// polls again instead of parking on the EINT wake.
+    pub fn any_pending(&self) -> bool {
+        self.states.iter().any(|s| s.pending)
+    }
+
     /// Feed a raw level for button `index`; out-of-range
     /// indices are dropped (a misrouted EINT must not panic
     /// the input path), and edges while suspended are
@@ -439,6 +451,7 @@ mod tests {
         // resolution logic is what is under test.
         vec![DtController {
             node: String::from("pinctrl@180d0000"),
+            path: String::from("/pinctrl@180d0000"),
             base: 0x180d_0000,
             size: 0x1000,
             phandle: Some(1),
@@ -447,6 +460,7 @@ mod tests {
             banks: vec![
                 DtBank {
                     name: String::from("gpa10"),
+                    path: String::from("/pinctrl@180d0000/gpa10"),
                     phandle: Some(0x10),
                     gpio_cells: Some(2),
                     interrupt_cells: Some(3),
@@ -455,6 +469,7 @@ mod tests {
                 },
                 DtBank {
                     name: String::from("gpa8"),
+                    path: String::from("/pinctrl@180d0000/gpa8"),
                     phandle: Some(0x11),
                     gpio_cells: Some(2),
                     interrupt_cells: Some(3),
