@@ -82,6 +82,10 @@ pub mod bcm2835_pwm;
 /// DT admission, GPIO handshake, opaque-SSP fail-closed
 /// gate, NMEA GGA/RMC fix decode.
 pub mod bcm4775_gnss;
+/// BCM4775 SPI client binding (Pixel 7 panther, #5694):
+/// SpiDriver probe over the DT-instantiated client,
+/// pending GPIO polarity from board evidence.
+pub mod bcm4775_spi;
 #[cfg(target_arch = "x86_64")]
 mod button_pm;
 #[cfg(target_arch = "x86_64")]
@@ -449,6 +453,9 @@ pub fn register_initcalls() {
     // panther) once its adapter registers its DT children;
     // binds nothing where absent, sends nothing at bind.
     st21nfc_i2c::register();
+    // bcm4775-spi: register the BCM4775 GNSS SpiDriver
+    // (Pixel 7 panther); binds nothing where absent.
+    bcm4775_spi::register();
     // bcm2835-aux-clk: claim the AUX gate-clock node on
     // DT boards (Pi 4); binds nothing where absent. The
     // node sits ahead of its consumers (mini-UART,
