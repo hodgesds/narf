@@ -138,6 +138,10 @@ pub mod ipmi;
 pub mod itco_wdt;
 #[cfg(target_arch = "x86_64")]
 pub mod lid;
+/// MAX77759 gauge/charger/Type-C I2C binding (Pixel 7
+/// panther, #5686): read-only probe over the I2C client
+/// registry; binds nothing where the client is absent.
+pub mod max77759_i2c;
 #[cfg(target_arch = "x86_64")]
 pub mod mce;
 /// Intel MEI / HECI — host interface to the CSME. Uses PCI
@@ -433,6 +437,10 @@ pub fn register_initcalls() {
     // transport yet, so consumers resolve and are refused
     // distinctly instead of deferring or gating blind.
     gs201_power::register_dt_driver();
+    // max77759-i2c: bind the MAX77759 TOP client (Pixel 7
+    // panther) read-only once its adapter registers its DT
+    // children; binds nothing where absent.
+    max77759_i2c::register();
     // bcm2835-aux-clk: claim the AUX gate-clock node on
     // DT boards (Pi 4); binds nothing where absent. The
     // node sits ahead of its consumers (mini-UART,
