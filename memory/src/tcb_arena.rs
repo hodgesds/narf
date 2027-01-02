@@ -928,7 +928,15 @@ fn smoke_tcb_arena_keying_state() -> TestResult {
             return TestResult::Fail("aarch64 arena pointer not tag 14");
         }
         let canon = narf_arch::aarch64::mte::with_tag(ptr, 0xF);
-        if !(TCB_BASE..TCB_END).contains(&canon) {
+        // Arena storage has two legitimate homes: the TCB window,
+        // and the adopted early pool, whose remainder the provider
+        // carves as chunk space at install (tagged the same way).
+        // Which one serves this buffer depends on how much of the
+        // pool earlier allocations consumed, which varies by
+        // config; either is arena-owned and tag-14.
+        let (pool_base, pool_bytes, _) = narf_lib::tcb_arena::early_pool_range();
+        let in_pool = (pool_base..pool_base + pool_bytes).contains(&canon);
+        if !in_pool && !(TCB_BASE..TCB_END).contains(&canon) {
             return TestResult::Fail("aarch64 arena pointer outside TCB window");
         }
     }
