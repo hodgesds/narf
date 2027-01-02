@@ -263,7 +263,13 @@ fn smoke_abi_atime_follows_the_mount() -> TestResult {
         let file = || with_open(FILE, 0, read);
         let dir = || with_open(SUB, 0, getdents);
         // relatime: a second read keeps the time, until the file changes.
-        if !moves(FILE, file)? {
+        // `backdate` leaves ctime at now (utimensat sets it), and
+        // relatime updates while atime <= ctime, so the first read
+        // must land in a later tick than the backdate for the
+        // second read to be the relatime-kept case at all.
+        backdate(FILE)?;
+        narf_time::busy_wait_cycles(narf_time::ns_to_cycles(3 * narf_time::TICK_NSEC));
+        if file() != Some(8) || atime(FILE)? == OLD {
             return Err("relatime kept an old access time");
         }
         let first = atime(FILE)?;
