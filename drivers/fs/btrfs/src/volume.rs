@@ -193,6 +193,17 @@ pub(crate) static DATA_WRITE_HOLD: core::sync::atomic::AtomicBool =
 pub(crate) static DATA_WRITE_HELD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// Test-only: while set, a data write waits after carving its extent and
+/// registering the inflight hold, with the batch lock still held
+/// ([`CARVE_HELD`] once one has), as a writer preempted in that window
+/// would. The hold must already withhold the extent from every allocator.
+#[cfg(feature = "kernel-test")]
+pub(crate) static CARVE_HOLD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "kernel-test")]
+pub(crate) static CARVE_HELD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Cached metadata nodes, keyed by logical address.
 ///
 /// `epoch` is what makes filling the cache safe against a concurrent write.

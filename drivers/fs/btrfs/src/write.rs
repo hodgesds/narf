@@ -1274,10 +1274,39 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
             // fresh one: a fresh allocator reads the on-disk free-space tree,
             // which the batch has not updated yet, so it would hand out space
             // the batch has already given to an earlier operation.
+            // Room for the hold before the carve, so registering it inside
+            // the batch lock below cannot fail or wait on allocation.
+            holds.reserve(1);
             let carved = {
                 let mut guard = batch_begin(vol).await?;
                 let batch = guard.as_mut().ok_or(FsError::InvalidData)?;
-                batch.alloc.alloc_data(vol, disk_len)
+                match batch.alloc.alloc_data(vol, disk_len) {
+                    Ok(at) => {
+                        // Register the inflight hold while the batch lock is
+                        // still held. Dropping the guard first would open a
+                        // window where a commit flushes this batch with the
+                        // extent neither staged nor withheld, and a later
+                        // allocator hands the same range out again — data
+                        // written over a tree block, corruption, read-only.
+                        holds.push(vol.hold_inflight_data(at, disk_len));
+                        // Test-only: pause with the carve made and the batch
+                        // lock still held, as a preempted writer would; the
+                        // hold must already be visible to every allocator.
+                        #[cfg(feature = "kernel-test")]
+                        if crate::volume::CARVE_HOLD.load(core::sync::atomic::Ordering::Acquire)
+                            && !crate::volume::CARVE_HELD
+                                .swap(true, core::sync::atomic::Ordering::AcqRel)
+                        {
+                            while crate::volume::CARVE_HOLD
+                                .load(core::sync::atomic::Ordering::Acquire)
+                            {
+                                narf_time::sleep_ms(1).await;
+                            }
+                        }
+                        Ok(at)
+                    }
+                    Err(error) => Err(error),
+                }
             };
             let e_data = match carved {
                 Ok(at) => at,
@@ -1290,7 +1319,6 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
                 }
                 Err(error) => return Err(error),
             };
-            holds.push(vol.hold_inflight_data(e_data, disk_len));
             // Test-only: the first data write while the hold is set waits
             // here, as one on a slow device would; later ones pass.
             #[cfg(feature = "kernel-test")]
