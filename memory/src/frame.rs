@@ -672,24 +672,6 @@ impl<const N: usize> fmt::Write for ReportBuf<N> {
     }
 }
 
-/// The same sink over a borrowed buffer, for reports formatted
-/// straight into the pending console slot instead of a stack buffer
-/// on the frame gate's worst path.
-struct ReportSlice<'a> {
-    bytes: &'a mut [u8],
-    len: usize,
-}
-
-impl fmt::Write for ReportSlice<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let room = self.bytes.len() - self.len;
-        let take = s.len().min(room);
-        self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
-        self.len += take;
-        Ok(())
-    }
-}
-
 /// Write the allocator's free state for every online node: free and cached
 /// page totals, free blocks per order and migratetype as the zone lists hold
 /// them, and refused double frees. Takes each zone lock with `try_lock` only,
@@ -941,26 +923,20 @@ fn note_refused_free(frame: u64, order: u8, refusal: buddy::FreeRefusal) {
     if REPORTS.fetch_add(1, Ordering::Relaxed) >= REPORT_LIMIT {
         return;
     }
-    // Format straight into the pending console slot: a stack report
-    // buffer here counted in full on the frame gate's worst path,
-    // whose tail runs through this report. If the slot is taken or
-    // locked, the report is counted and dropped, as a second pending
-    // report already is.
-    let Some(mut slot) = PENDING_CONSOLE_REPORT.try_lock() else {
-        CONSOLE_REPORTS_DROPPED.fetch_add(1, Ordering::Relaxed);
-        return;
+    // The longest refusal line is 132 bytes including the newline.
+    // Only the optional audit sites need the full report buffer.
+    const REFUSAL_BYTES: usize = if cfg!(feature = "frame-alloc-audit") {
+        REPORT_BYTES
+    } else {
+        160
     };
-    if slot.occupied {
-        CONSOLE_REPORTS_DROPPED.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
+    let mut buf = ReportBuf {
+        bytes: [0; REFUSAL_BYTES],
+        len: 0,
+    };
     let held = match refusal {
         buddy::FreeRefusal::OrderMismatch(held) => held,
         _ => order,
-    };
-    let mut buf = ReportSlice {
-        bytes: &mut slot.bytes,
-        len: 0,
     };
     let _ = fmt::Write::write_fmt(
         &mut buf,
@@ -984,18 +960,7 @@ fn note_refused_free(frame: u64, order: u8, refusal: buddy::FreeRefusal) {
             );
         }
     }
-    // Last use of `buf` ends its borrow of the slot bytes.
-    slot.len = buf.len;
-    // Try the console while still holding the slot, so the common
-    // case prints at once; `console_try_write` only try-locks the
-    // log and console, never this slot, so a refused free inside
-    // console output drops its report above instead of deadlocking.
-    // A busy console leaves the report pending for the drain.
-    if console_try_write(&slot.bytes[..slot.len]) {
-        slot.len = 0;
-    } else {
-        slot.occupied = true;
-    }
+    console_write(&buf.bytes[..buf.len]);
 }
 
 /// Whether the instruction caches are known to hold what the frame at `phys`
