@@ -5765,6 +5765,14 @@ impl FakeFpTransport {
     fn script_control_in(&self, key: FpCtrlKey, bytes: alloc::vec::Vec<u8>) {
         self.in_script.lock().push((key, bytes));
     }
+
+    /// Record one step. The modelled device is driven from the input
+    /// domain and read back by the test under its own rights, so the
+    /// log and the buffers in it are shared memory, never the
+    /// driving domain's slab.
+    fn record(&self, step: FakeFpStep) {
+        narf_lib::sync::with_shared_alloc(|| self.steps.lock().push(step));
+    }
 }
 
 impl crate::fingerprint::FpTransport for FakeFpTransport {
@@ -5781,10 +5789,8 @@ impl crate::fingerprint::FpTransport for FakeFpTransport {
         // Record the attempt even when it fails: the bind smoke
         // pins exactly one configure attempt (slot 4, no
         // SET_CONFIGURATION after) for the EndpointConfig defeat.
-        self.steps.lock().push(FakeFpStep::ConfigureEndpoints {
-            slot: slot_id,
-            eps: endpoints.to_vec(),
-        });
+        let eps = narf_lib::sync::with_shared_alloc(|| endpoints.to_vec());
+        self.record(FakeFpStep::ConfigureEndpoints { slot: slot_id, eps });
         if self
             .fail_configure
             .load(core::sync::atomic::Ordering::Acquire)
@@ -5807,7 +5813,7 @@ impl crate::fingerprint::FpTransport for FakeFpTransport {
         let script = self.bulk_in_script.lock().clone();
         let n = script.len().min(buf.len());
         buf[..n].copy_from_slice(&script[..n]);
-        self.steps.lock().push(FakeFpStep::BulkIn {
+        self.record(FakeFpStep::BulkIn {
             slot: slot_id,
             dci,
             len: n,
@@ -5825,17 +5831,17 @@ impl crate::fingerprint::FpTransport for FakeFpTransport {
         if self.fail_bulk.load(core::sync::atomic::Ordering::Acquire) {
             return alloc::boxed::Box::pin(async move { Err(FpError::EndpointConfig) });
         }
-        let data_vec = data.to_vec();
-        self.steps.lock().push(FakeFpStep::BulkOut {
-            slot: slot_id,
-            dci,
-            data: data_vec.clone(),
-        });
+        let data_vec = narf_lib::sync::with_shared_alloc(|| data.to_vec());
         let short = *self.bulk_out_short.lock();
         let n = match short {
             Some(short) => short.min(data_vec.len()),
             None => data_vec.len(),
         };
+        self.record(FakeFpStep::BulkOut {
+            slot: slot_id,
+            dci,
+            data: data_vec,
+        });
         alloc::boxed::Box::pin(async move { Ok(n) })
     }
 
@@ -5847,7 +5853,7 @@ impl crate::fingerprint::FpTransport for FakeFpTransport {
     ) -> Result<(), crate::fingerprint::FpError> {
         self.intr_armed
             .store(true, core::sync::atomic::Ordering::Release);
-        self.steps.lock().push(FakeFpStep::ArmInterrupt {
+        self.record(FakeFpStep::ArmInterrupt {
             slot: slot_id,
             dci,
             len,
@@ -5893,7 +5899,7 @@ impl crate::fingerprint::FpTransport for FakeFpTransport {
             .find(|(k, _)| *k == key)
             .map(|(_, v)| v.clone());
         let bytes = scripted.unwrap_or_else(|| self.in_bytes.clone());
-        self.steps.lock().push(FakeFpStep::ControlIn {
+        self.record(FakeFpStep::ControlIn {
             bm: bm_request_type,
             req: b_request,
             val: w_value,
@@ -5923,12 +5929,18 @@ impl crate::fingerprint::FpTransport for FakeFpTransport {
         {
             return alloc::boxed::Box::pin(async move { Err(FpError::SetConfiguration) });
         }
-        let data = data.to_vec();
+        let data = narf_lib::sync::with_shared_alloc(|| data.to_vec());
         let n = data.len();
         let mut g = self.last_out.lock();
-        *g = Some((bm_request_type, b_request, w_value, w_index, data.clone()));
+        *g = Some((
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            narf_lib::sync::with_shared_alloc(|| data.clone()),
+        ));
         drop(g);
-        self.steps.lock().push(FakeFpStep::ControlOut {
+        self.record(FakeFpStep::ControlOut {
             bm: bm_request_type,
             req: b_request,
             val: w_value,
