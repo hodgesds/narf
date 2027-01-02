@@ -774,36 +774,21 @@ impl<'a> Controller<'a> {
         Ok(self.mmio.read32(EINT_PEND_BASE + off) & mask)
     }
 
+    /// Validate a DT pinmux state against this controller
+    /// without writing anything: every pin must resolve to a
+    /// bank of this controller, no pin may repeat, the state
+    /// must carry no malformed DT property, and every field
+    /// value must fit its register encoding.
+    pub fn validate_state(&self, state: &PinState) -> Result<(), Error> {
+        validate_state(self.desc, state)
+    }
+
     /// Apply a DT pinmux state (see [`PinState`]) to this
     /// controller. All pins are validated before any register is
     /// written, so a bad state never half-applies. Pins belonging
     /// to other controllers are refused — apply per controller.
     pub fn apply_state(&mut self, state: &PinState) -> Result<(), Error> {
-        // Validate first.
-        for p in &state.pins {
-            let b = self.bank(&p.bank).map_err(|_| Error::UnresolvedPin)?;
-            b.check_pin(p.pin).map_err(|_| Error::UnresolvedPin)?;
-            if (state.con_pdn.is_some() || state.pud_pdn.is_some()) && b.alive {
-                return Err(Error::Unsupported);
-            }
-        }
-        if let Some(f) = state.function {
-            if f > 0xf {
-                return Err(Error::InvalidValue);
-            }
-        }
-        if let Some(pud) = state.pud {
-            if !matches!(pud, PUD_NONE | PUD_DOWN | PUD_UP) {
-                return Err(Error::InvalidValue);
-            }
-        }
-        if state.drv.is_some_and(|d| d > 0xf)
-            || state.con_pdn.is_some_and(|c| c > 0x3)
-            || state.pud_pdn.is_some_and(|p| p > 0xf)
-            || state.value.is_some_and(|v| v > 1)
-        {
-            return Err(Error::InvalidValue);
-        }
+        validate_state(self.desc, state)?;
         for p in &state.pins {
             let b = self.bank(&p.bank)?;
             if let Some(v) = state.value {
@@ -845,6 +830,43 @@ impl<'a> Controller<'a> {
         }
         Ok(())
     }
+}
+
+/// Validate a DT pinmux state against one controller
+/// description without writing anything (see
+/// [`Controller::validate_state`]). This is the preflight a
+/// co-applied set runs for every state before the first
+/// register write of the set.
+pub fn validate_state(desc: &ControllerDesc, state: &PinState) -> Result<(), Error> {
+    if state.pins.is_empty() || !state.malformed.is_empty() {
+        return Err(Error::UnresolvedPin);
+    }
+    for (i, p) in state.pins.iter().enumerate() {
+        if state.pins[..i].contains(p) {
+            return Err(Error::UnresolvedPin);
+        }
+        let b = desc
+            .banks
+            .iter()
+            .find(|b| b.name == p.bank)
+            .ok_or(Error::UnresolvedPin)?;
+        b.check_pin(p.pin).map_err(|_| Error::UnresolvedPin)?;
+        if (state.con_pdn.is_some() || state.pud_pdn.is_some()) && b.alive {
+            return Err(Error::Unsupported);
+        }
+    }
+    if state.function.is_some_and(|f| f > 0xf)
+        || state
+            .pud
+            .is_some_and(|pud| !matches!(pud, PUD_NONE | PUD_DOWN | PUD_UP))
+        || state.drv.is_some_and(|d| d > 0xf)
+        || state.con_pdn.is_some_and(|c| c > 0x3)
+        || state.pud_pdn.is_some_and(|p| p > 0xf)
+        || state.value.is_some_and(|v| v > 1)
+    {
+        return Err(Error::InvalidValue);
+    }
+    Ok(())
 }
 
 /// One pin reference from a DT `samsung,pins` string (`gpa8-5`).
@@ -892,6 +914,14 @@ pub struct PinState {
     pub con_pdn: Option<u32>,
     /// `samsung,pin-pud-pdn` (power-down PUD, non-alive only).
     pub pud_pdn: Option<u32>,
+    /// DT properties that did not parse as their documented
+    /// shape (an unparseable `samsung,pins` entry, a
+    /// `samsung,pin-*` value that is not exactly one cell),
+    /// recorded instead of dropped. A state carrying any of
+    /// these is refused by audit and application: applying
+    /// the parseable remainder would silently half-apply the
+    /// state the tree asked for.
+    pub malformed: Vec<String>,
 }
 
 /// One pinmux configuration field two states can disagree on.
@@ -948,10 +978,37 @@ pub enum PinAuditError {
     },
     /// Two states disagree on one pin (see [`PinStateConflict`]).
     Conflict(PinStateConflict),
+    /// A state is malformed as written: no pins, a repeated
+    /// pin, or a DT property that did not parse (see
+    /// [`PinState::malformed`]).
+    MalformedState {
+        /// State carrying the defect.
+        state: String,
+        /// What is malformed, as recorded at parse time.
+        detail: String,
+    },
 }
 
 fn audit_states(states: &[&PinState]) -> Result<(), PinAuditError> {
     for state in states {
+        if state.pins.is_empty() || !state.malformed.is_empty() {
+            return Err(PinAuditError::MalformedState {
+                state: state.name.clone(),
+                detail: state
+                    .malformed
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| String::from("no pins")),
+            });
+        }
+        for (i, p) in state.pins.iter().enumerate() {
+            if state.pins[..i].contains(p) {
+                return Err(PinAuditError::MalformedState {
+                    state: state.name.clone(),
+                    detail: alloc::format!("repeated pin {}-{}", p.bank, p.pin),
+                });
+            }
+        }
         for p in &state.pins {
             let known =
                 bank_by_name(&p.bank).is_some_and(|(_, bank)| bank.check_pin(p.pin).is_ok());
@@ -1025,6 +1082,328 @@ pub fn audit_controller_states(controllers: &[DtController]) -> Result<(), PinAu
             .flat_map(|c| c.states.iter())
             .collect::<Vec<_>>(),
     )
+}
+
+/// Why resolving or applying a co-applied pinmux-state set
+/// refused. Every variant is a refusal before the first
+/// register write of the set: a set applies whole or not at
+/// all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateApplyError {
+    /// The set names no states.
+    EmptySet,
+    /// No bound pinctrl census to resolve against (platform
+    /// binding entry points only).
+    NotBound,
+    /// The consumer has no state list under this name.
+    UnknownStateName {
+        /// Name the caller asked for.
+        name: String,
+    },
+    /// The consumer lists this name more than once, so which
+    /// list it selects is ambiguous.
+    AmbiguousStateName {
+        /// Duplicated name.
+        name: String,
+    },
+    /// The name selects `pinctrl-<index>`, which the consumer
+    /// node does not carry.
+    MissingStateList {
+        /// Index into the consumer's `pinctrl-names`.
+        index: usize,
+    },
+    /// The consumer node's `pinctrl-*` properties did not
+    /// parse as documented (see [`PinctrlConsumer::malformed`]).
+    MalformedConsumer {
+        /// Consumer node path.
+        node: String,
+        /// What is malformed, as recorded at parse time.
+        detail: String,
+    },
+    /// A state phandle no parsed controller carries (phandle
+    /// 0 is never a state).
+    UnresolvedPhandle(u32),
+    /// A state phandle two states claim; resolution would be
+    /// a coin flip.
+    AmbiguousPhandle(u32),
+    /// The same phandle listed twice in one set.
+    DuplicatePhandle(u32),
+    /// The state lives under a controller the static table
+    /// does not know, so its register geometry is unknown.
+    UnknownController {
+        /// Controller `reg` base from the DT.
+        base: u64,
+    },
+    /// A state failed validation against its own controller.
+    InvalidState {
+        /// State node name.
+        state: String,
+        /// Validation failure.
+        error: Error,
+    },
+    /// The co-applied-set audit refused (unresolved pin,
+    /// malformed state, or a pin claimed with differing
+    /// configuration).
+    Audit(PinAuditError),
+    /// No MMIO window was supplied for a controller the set
+    /// touches.
+    MissingWindow {
+        /// Controller base needing a window.
+        base: u64,
+    },
+    /// Two MMIO windows claim the same controller base.
+    DuplicateWindow {
+        /// Duplicated base.
+        base: u64,
+    },
+}
+
+/// One DT consumer of pinmux states: a node carrying
+/// `pinctrl-names` and/or `pinctrl-0`, `pinctrl-1`, ...
+/// phandle lists, the generic DT consumer convention. The
+/// name at index `i` selects the `pinctrl-i` list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinctrlConsumer {
+    /// Node path (`/gpio_keys`, `/serial@10d50000`, ...).
+    pub node: String,
+    /// `compatible` strings, for the caller to pick its node.
+    pub compatible: Vec<String>,
+    /// `pinctrl-names`, in order.
+    pub names: Vec<String>,
+    /// `pinctrl-<index>` phandle lists by index; an index the
+    /// node does not carry is an empty list here and refused
+    /// at selection when a name selects it.
+    pub lists: Vec<Vec<u32>>,
+    /// `pinctrl-*` properties that did not parse as
+    /// documented, recorded instead of dropped; selection
+    /// from such a consumer is refused.
+    pub malformed: Vec<String>,
+}
+
+impl PinctrlConsumer {
+    /// Select the phandle list for a state name (`default`,
+    /// `sleep`, ...), fail-closed: an unknown or duplicated
+    /// name, a name whose list the node does not carry, and
+    /// a malformed consumer all refuse.
+    pub fn select(&self, name: &str) -> Result<&[u32], StateApplyError> {
+        if let Some(detail) = self.malformed.first() {
+            return Err(StateApplyError::MalformedConsumer {
+                node: self.node.clone(),
+                detail: detail.clone(),
+            });
+        }
+        let mut found = None;
+        for (i, n) in self.names.iter().enumerate() {
+            if n == name {
+                if found.is_some() {
+                    return Err(StateApplyError::AmbiguousStateName {
+                        name: String::from(name),
+                    });
+                }
+                found = Some(i);
+            }
+        }
+        let index = found.ok_or_else(|| StateApplyError::UnknownStateName {
+            name: String::from(name),
+        })?;
+        match self.lists.get(index) {
+            Some(list) if !list.is_empty() => Ok(list),
+            _ => Err(StateApplyError::MissingStateList { index }),
+        }
+    }
+}
+
+/// Parse every pinmux-state consumer in a DT blob: each node
+/// carrying `pinctrl-names` or a `pinctrl-<index>` list, in
+/// tree order. Callers pick their consumer by path or
+/// compatible; nothing is applied here.
+pub fn parse_pinctrl_consumers(blob: &[u8]) -> Vec<PinctrlConsumer> {
+    let mut out = Vec::new();
+    fdt::walk_nodes(blob, |path, props| {
+        let props = collect_props(props);
+        let mut malformed = Vec::new();
+        let mut indexed: Vec<(usize, Vec<u32>)> = Vec::new();
+        for (name, value) in &props {
+            let Some(suffix) = name.strip_prefix("pinctrl-") else {
+                continue;
+            };
+            if suffix == "names" {
+                continue;
+            }
+            // A pinctrl-<index> list is a phandle array. An
+            // index no name could select (names are bounded
+            // by the tree, and an unnamed default list is
+            // index 0) is malformed, not a huge allocation.
+            let index = suffix.parse::<usize>().ok().filter(|&i| i <= 64);
+            match index {
+                Some(i) if value.len() % 4 == 0 && !value.is_empty() => {
+                    if indexed.iter().any(|(j, _)| *j == i) {
+                        malformed.push(alloc::format!("duplicate {name}"));
+                    } else {
+                        indexed.push((
+                            i,
+                            value
+                                .chunks_exact(4)
+                                .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect(),
+                        ));
+                    }
+                }
+                _ => malformed.push(alloc::format!("{name} is not a phandle list")),
+            }
+        }
+        let names = prop_string_list(&props, "pinctrl-names");
+        if names.is_empty() && indexed.is_empty() && malformed.is_empty() {
+            return;
+        }
+        let mut node = String::new();
+        for i in 0..path.depth() as usize {
+            node.push('/');
+            node.push_str(path.segment(i).unwrap_or(""));
+        }
+        if node.is_empty() {
+            node.push('/');
+        }
+        let len = indexed.iter().map(|(i, _)| i + 1).max().unwrap_or(0);
+        let mut lists = alloc::vec![Vec::new(); len];
+        for (i, list) in indexed {
+            lists[i] = list;
+        }
+        out.push(PinctrlConsumer {
+            node,
+            compatible: prop_string_list(&props, "compatible"),
+            names,
+            lists,
+            malformed,
+        });
+    });
+    out
+}
+
+/// A pinmux state resolved to the controller that owns it.
+#[derive(Copy, Clone, Debug)]
+pub struct ResolvedState<'c> {
+    /// Controller whose node carries the state.
+    pub controller: &'c DtController,
+    /// The state itself.
+    pub state: &'c PinState,
+}
+
+/// Resolve a co-applied set of state phandles against parsed
+/// controllers and validate it whole, without writing
+/// anything: every phandle must resolve to exactly one
+/// state, the set must pass the conflict audit, every state
+/// must validate against its own controller (pins belong to
+/// that controller, values fit their encodings), and every
+/// owning controller must be known to the static table.
+pub fn resolve_state_set<'c>(
+    controllers: &'c [DtController],
+    phandles: &[u32],
+) -> Result<Vec<ResolvedState<'c>>, StateApplyError> {
+    if phandles.is_empty() {
+        return Err(StateApplyError::EmptySet);
+    }
+    let mut resolved = Vec::new();
+    for (i, &phandle) in phandles.iter().enumerate() {
+        if phandles[..i].contains(&phandle) {
+            return Err(StateApplyError::DuplicatePhandle(phandle));
+        }
+        let mut found: Option<ResolvedState<'c>> = None;
+        if phandle != 0 {
+            for controller in controllers {
+                for state in &controller.states {
+                    if state.phandle == Some(phandle) {
+                        if found.is_some() {
+                            return Err(StateApplyError::AmbiguousPhandle(phandle));
+                        }
+                        found = Some(ResolvedState { controller, state });
+                    }
+                }
+            }
+        }
+        resolved.push(found.ok_or(StateApplyError::UnresolvedPhandle(phandle))?);
+    }
+    audit_states(&resolved.iter().map(|r| r.state).collect::<Vec<_>>())
+        .map_err(StateApplyError::Audit)?;
+    for r in &resolved {
+        let desc = r
+            .controller
+            .desc
+            .filter(|d| d.base == r.controller.base)
+            .ok_or(StateApplyError::UnknownController {
+                base: r.controller.base,
+            })?;
+        validate_state(desc, r.state).map_err(|error| StateApplyError::InvalidState {
+            state: r.state.name.clone(),
+            error,
+        })?;
+    }
+    Ok(resolved)
+}
+
+/// One controller's MMIO window for state application:
+/// `(controller base, window)`. Board glue supplies mapped
+/// windows; fixtures supply register arrays. No window is
+/// claimed or mapped here.
+pub type MmioWindow<'a> = (u64, &'a mut dyn Mmio);
+
+/// Apply a co-applied set of pinmux states, by phandle,
+/// across whichever controllers own them. The whole set is
+/// resolved and validated (see [`resolve_state_set`]) and
+/// every needed window checked present and unduplicated
+/// before the first register write, so a refused set leaves
+/// every pin exactly as it was. States apply in list order;
+/// the audit has already refused any pin two states claim
+/// with differing configuration, so order cannot pick a
+/// winner. Returns how many states applied.
+pub fn apply_state_set(
+    controllers: &[DtController],
+    phandles: &[u32],
+    windows: &mut [MmioWindow<'_>],
+) -> Result<usize, StateApplyError> {
+    let resolved = resolve_state_set(controllers, phandles)?;
+    for (i, (base, _)) in windows.iter().enumerate() {
+        if windows[..i].iter().any(|(b, _)| b == base) {
+            return Err(StateApplyError::DuplicateWindow { base: *base });
+        }
+    }
+    for r in &resolved {
+        if !windows.iter().any(|(b, _)| *b == r.controller.base) {
+            return Err(StateApplyError::MissingWindow {
+                base: r.controller.base,
+            });
+        }
+    }
+    for r in &resolved {
+        // Resolution proved the descriptor and the window.
+        let desc = r.controller.desc.expect("resolved controller desc");
+        let window = windows
+            .iter_mut()
+            .find(|(b, _)| *b == r.controller.base)
+            .map(|(_, w)| w)
+            .expect("checked window present");
+        Controller::new(desc, &mut **window)
+            .apply_state(r.state)
+            .map_err(|error| StateApplyError::InvalidState {
+                state: r.state.name.clone(),
+                error,
+            })?;
+    }
+    Ok(resolved.len())
+}
+
+/// Apply a consumer's named state list (`default`, `sleep`,
+/// ...) whole: selection, resolution, audit and validation
+/// all refuse before any register write (see
+/// [`PinctrlConsumer::select`] and [`apply_state_set`]).
+pub fn apply_consumer_state(
+    controllers: &[DtController],
+    consumer: &PinctrlConsumer,
+    name: &str,
+    windows: &mut [MmioWindow<'_>],
+) -> Result<usize, StateApplyError> {
+    let phandles = consumer.select(name)?;
+    apply_state_set(controllers, phandles, windows)
 }
 
 /// A pin bank as found in the DT, enriched from the static table.
@@ -1110,6 +1489,48 @@ fn prop_string_list(props: &[(String, Vec<u8>)], name: &str) -> Vec<String> {
     out
 }
 
+/// Parse a `samsung,pins` string list, recording every entry
+/// that is not a `<bank>-<pin>` reference in `malformed`
+/// instead of dropping it.
+fn prop_pin_list(props: &[(String, Vec<u8>)], malformed: &mut Vec<String>) -> Vec<PinRef> {
+    let mut pins = Vec::new();
+    for (n, v) in props {
+        if n != "samsung,pins" {
+            continue;
+        }
+        for part in v.split(|&b| b == 0) {
+            if part.is_empty() {
+                continue;
+            }
+            match core::str::from_utf8(part).ok().and_then(parse_pin_ref) {
+                Some(pin) => pins.push(pin),
+                None => malformed.push(alloc::format!(
+                    "samsung,pins entry {:?}",
+                    String::from_utf8_lossy(part)
+                )),
+            }
+        }
+    }
+    pins
+}
+
+/// Read a property documented as exactly one cell. Any other
+/// shape is recorded in `malformed` and read as absent; the
+/// state is then refused whole rather than applied with a
+/// guessed value.
+fn prop_single_cell(
+    props: &[(String, Vec<u8>)],
+    name: &str,
+    malformed: &mut Vec<String>,
+) -> Option<u32> {
+    let (_, v) = props.iter().find(|(n, _)| n == name)?;
+    if v.len() != 4 {
+        malformed.push(alloc::format!("{name} is {} bytes, not one cell", v.len()));
+        return None;
+    }
+    Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+}
+
 fn collect_props(props: fdt::PropIter<'_>) -> PropList {
     props
         .map(|(n, v)| (String::from(n), Vec::from(v)))
@@ -1184,19 +1605,25 @@ pub fn parse_controllers(blob: &[u8]) -> Vec<DtController> {
                     desc: desc.and_then(|d| d.banks.iter().find(|b| b.name == name)),
                 });
             } else if prop_present(props, "samsung,pins") {
+                let mut malformed = Vec::new();
+                let pins = prop_pin_list(props, &mut malformed);
+                let function = prop_single_cell(props, "samsung,pin-function", &mut malformed);
+                let pud = prop_single_cell(props, "samsung,pin-pud", &mut malformed);
+                let drv = prop_single_cell(props, "samsung,pin-drv", &mut malformed);
+                let value = prop_single_cell(props, "samsung,pin-val", &mut malformed);
+                let con_pdn = prop_single_cell(props, "samsung,pin-con-pdn", &mut malformed);
+                let pud_pdn = prop_single_cell(props, "samsung,pin-pud-pdn", &mut malformed);
                 states.push(PinState {
                     name: name.clone(),
                     phandle: prop_u32(props, "phandle"),
-                    pins: prop_string_list(props, "samsung,pins")
-                        .iter()
-                        .filter_map(|s| parse_pin_ref(s))
-                        .collect(),
-                    function: prop_u32(props, "samsung,pin-function"),
-                    pud: prop_u32(props, "samsung,pin-pud"),
-                    drv: prop_u32(props, "samsung,pin-drv"),
-                    value: prop_u32(props, "samsung,pin-val"),
-                    con_pdn: prop_u32(props, "samsung,pin-con-pdn"),
-                    pud_pdn: prop_u32(props, "samsung,pin-pud-pdn"),
+                    pins,
+                    function,
+                    pud,
+                    drv,
+                    value,
+                    con_pdn,
+                    pud_pdn,
+                    malformed,
                 });
             }
         }
@@ -1267,6 +1694,9 @@ impl GpioKeys {
     /// Resolve the `pinctrl-0` state phandles against parsed
     /// controllers, in reference order. Unresolved phandles are
     /// skipped; compare lengths to detect a partial resolve.
+    /// Census information only — application goes through
+    /// [`resolve_state_set`] / [`apply_state_set`], which
+    /// refuse a partial resolve instead of skipping it.
     pub fn resolve_states<'c>(&self, controllers: &'c [DtController]) -> Vec<&'c PinState> {
         let mut out = Vec::new();
         for ph in &self.pinctrl_0 {

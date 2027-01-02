@@ -14,11 +14,12 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::gs201::{
-    audit_controller_states, audit_pin_states, bank_by_name, controller_by_base, parse_controllers,
-    parse_gpio_keys, parse_pin_ref, set_wakeup_mask, wakeup_eint_count, wakeup_eint_index,
-    wakeup_mask_location, Controller, EintKind, Error, Mmio, PinAuditError, PinConflictField,
-    PinRef, PinState, Trigger, CONTROLLERS, FUNC_EINT, FUNC_INPUT, FUNC_OUTPUT, PUD_DOWN, PUD_NONE,
-    PUD_UP,
+    apply_consumer_state, apply_state_set, audit_controller_states, audit_pin_states, bank_by_name,
+    controller_by_base, parse_controllers, parse_gpio_keys, parse_pin_ref, parse_pinctrl_consumers,
+    resolve_state_set, set_wakeup_mask, wakeup_eint_count, wakeup_eint_index, wakeup_mask_location,
+    Controller, DtController, EintKind, Error, Mmio, PinAuditError, PinConflictField, PinRef,
+    PinState, StateApplyError, Trigger, CONTROLLERS, FUNC_EINT, FUNC_INPUT, FUNC_OUTPUT, PUD_DOWN,
+    PUD_NONE, PUD_UP,
 };
 
 // ── fixture MMIO ──────────────────────────────────────────────────
@@ -256,13 +257,26 @@ fn fixture_dt() -> Vec<u8> {
             },
         ],
     };
+    // A generic consumer with two named lists: default spans
+    // the alive and far-alive controllers, sleep is the
+    // peric0 UART state.
+    let consumer = Node {
+        name: "consumer@0",
+        props: alloc::vec![
+            ("compatible", strings(&["test,pinctrl-consumer"])),
+            ("pinctrl-names", strings(&["default", "sleep"])),
+            ("pinctrl-0", cells(&[42, 43])),
+            ("pinctrl-1", cells(&[122])),
+        ],
+        children: Vec::new(),
+    };
     build_fdt(&Node {
         name: "",
         props: alloc::vec![
             ("#address-cells", cells(&[2])),
             ("#size-cells", cells(&[1])),
         ],
-        children: alloc::vec![alive, far, peric0, keys],
+        children: alloc::vec![alive, far, peric0, keys, consumer],
     })
 }
 
@@ -599,6 +613,7 @@ fn audit_state(name: &str, bank: &str, pin: u8) -> PinState {
         value: None,
         con_pdn: None,
         pud_pdn: None,
+        malformed: Vec::new(),
     }
 }
 
@@ -681,6 +696,300 @@ fn smoke_gs201_pinmux_conflict_audit() -> TestResult {
 }
 kernel_test_in!("pinctrl/gs201", smoke_gs201_pinmux_conflict_audit);
 
+fn smoke_gs201_consumer_state_apply() -> TestResult {
+    let blob = fixture_dt();
+    let ctrls = parse_controllers(&blob);
+    let consumers = parse_pinctrl_consumers(&blob);
+    if consumers.len() != 2
+        || consumers[0].node != "/gpio_keys"
+        || consumers[1].node != "/consumer@0"
+        || consumers[1].names != [String::from("default"), String::from("sleep")]
+        || consumers[1].select("default") != Ok(&[42, 43][..])
+        || consumers[1].select("sleep") != Ok(&[122][..])
+        || consumers[1].select("turbo")
+            != Err(StateApplyError::UnknownStateName {
+                name: String::from("turbo"),
+            })
+    {
+        return TestResult::Fail("consumer parse/select");
+    }
+    // Default spans alive + far-alive; both windows written.
+    let mut alive_fx = Fixture::new();
+    let mut far_fx = Fixture::new();
+    let mut peric_fx = Fixture::new();
+    let applied = apply_consumer_state(
+        &ctrls,
+        &consumers[1],
+        "default",
+        &mut [
+            (0x180d_0000, &mut alive_fx as &mut dyn Mmio),
+            (0x180e_0000, &mut far_fx as &mut dyn Mmio),
+            (0x1084_0000, &mut peric_fx as &mut dyn Mmio),
+        ],
+    );
+    if applied != Ok(2)
+        || alive_fx.read32(0xe0) != 15 << 4
+        || alive_fx.read32(0xe8) != PUD_UP << 4
+        || far_fx.read32(0x40) != 15 << 20
+        || peric_fx.regs.iter().any(|&r| r != 0)
+    {
+        return TestResult::Fail("default set applied across controllers");
+    }
+    // Sleep is the peric0 UART state alone.
+    let applied = apply_consumer_state(
+        &ctrls,
+        &consumers[1],
+        "sleep",
+        &mut [(0x1084_0000, &mut peric_fx as &mut dyn Mmio)],
+    );
+    if applied != Ok(1) || peric_fx.read32(0x20) != 2 | (2 << 4) {
+        return TestResult::Fail("sleep set applied");
+    }
+    // The gpio-keys default list applies its three states.
+    let mut alive_fx = Fixture::new();
+    let mut far_fx = Fixture::new();
+    let applied = apply_consumer_state(
+        &ctrls,
+        &consumers[0],
+        "default",
+        &mut [
+            (0x180d_0000, &mut alive_fx as &mut dyn Mmio),
+            (0x180e_0000, &mut far_fx as &mut dyn Mmio),
+        ],
+    );
+    if applied != Ok(3) || alive_fx.read32(0xe0) != 15 | (15 << 4) {
+        return TestResult::Fail("gpio-keys default applied");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("pinctrl/gs201", smoke_gs201_consumer_state_apply);
+
+/// Apply a set against fresh fixtures for all three fixture
+/// controllers; returns the error and whether every register
+/// stayed untouched.
+fn refused(ctrls: &[DtController], phandles: &[u32]) -> (Option<StateApplyError>, bool) {
+    let mut alive_fx = Fixture::new();
+    let mut far_fx = Fixture::new();
+    let mut peric_fx = Fixture::new();
+    let err = apply_state_set(
+        ctrls,
+        phandles,
+        &mut [
+            (0x180d_0000, &mut alive_fx as &mut dyn Mmio),
+            (0x180e_0000, &mut far_fx as &mut dyn Mmio),
+            (0x1084_0000, &mut peric_fx as &mut dyn Mmio),
+        ],
+    )
+    .err();
+    let untouched = [&alive_fx, &far_fx, &peric_fx]
+        .iter()
+        .all(|fx| fx.regs.iter().all(|&r| r == 0));
+    (err, untouched)
+}
+
+fn smoke_gs201_state_set_refuses_whole() -> TestResult {
+    let blob = fixture_dt();
+    let ctrls = parse_controllers(&blob);
+    // Resolution refusals: nothing written, including for the
+    // resolvable first state of a partly bad set.
+    for (phandles, want) in [
+        (&[][..], StateApplyError::EmptySet),
+        (&[999][..], StateApplyError::UnresolvedPhandle(999)),
+        (&[0][..], StateApplyError::UnresolvedPhandle(0)),
+        (&[42, 999][..], StateApplyError::UnresolvedPhandle(999)),
+        (&[42, 42][..], StateApplyError::DuplicatePhandle(42)),
+    ] {
+        let (err, untouched) = refused(&ctrls, phandles);
+        if err != Some(want) || !untouched {
+            return TestResult::Fail("resolution refusal writes nothing");
+        }
+    }
+    // Ambiguous phandle: two states claim 42.
+    let mut dup = ctrls.clone();
+    dup[1].states[0].phandle = Some(42);
+    let (err, untouched) = refused(&dup, &[42]);
+    if err != Some(StateApplyError::AmbiguousPhandle(42)) || !untouched {
+        return TestResult::Fail("ambiguous phandle refused");
+    }
+    // Conflicting co-applied set: same pin, differing pull.
+    let mut conflict = ctrls.clone();
+    conflict[1].states[0].pins = alloc::vec![PinRef {
+        bank: String::from("gpa10"),
+        pin: 1,
+    }];
+    conflict[1].states[0].pud = Some(PUD_DOWN);
+    let (err, untouched) = refused(&conflict, &[42, 43]);
+    if !matches!(
+        err,
+        Some(StateApplyError::Audit(PinAuditError::Conflict(_)))
+    ) || !untouched
+    {
+        return TestResult::Fail("conflicting set refused");
+    }
+    // Invalid field values, unknown pins, malformed states and
+    // power-down config on an alive bank each refuse whole.
+    let mut bad_fn = ctrls.clone();
+    bad_fn[0].states[0].function = Some(16);
+    let mut bad_pin = ctrls.clone();
+    bad_pin[0].states[0].pins[0].pin = 2;
+    let mut malformed = ctrls.clone();
+    malformed[0].states[0]
+        .malformed
+        .push(String::from("samsung,pins entry \"bogus\""));
+    let mut alive_pdn = ctrls.clone();
+    alive_pdn[0].states[0].con_pdn = Some(1);
+    for (case, want) in [
+        (bad_fn, Error::InvalidValue),
+        (bad_pin, Error::UnresolvedPin),
+        (malformed, Error::UnresolvedPin),
+        (alive_pdn, Error::Unsupported),
+    ] {
+        let (err, untouched) = refused(&case, &[42, 43]);
+        let ok = matches!(
+            err,
+            Some(StateApplyError::InvalidState { error, .. }) if error == want
+        ) || matches!(err, Some(StateApplyError::Audit(_)));
+        if !ok || !untouched {
+            return TestResult::Fail("invalid state refused whole");
+        }
+    }
+    // Unknown controller geometry refuses.
+    let mut unknown = ctrls.clone();
+    unknown[0].desc = None;
+    let (err, untouched) = refused(&unknown, &[42]);
+    if err != Some(StateApplyError::UnknownController { base: 0x180d_0000 }) || !untouched {
+        return TestResult::Fail("unknown controller refused");
+    }
+    // Missing and duplicated windows refuse before any write.
+    let mut alive_fx = Fixture::new();
+    let err = apply_state_set(
+        &ctrls,
+        &[42, 43],
+        &mut [(0x180d_0000, &mut alive_fx as &mut dyn Mmio)],
+    );
+    if err != Err(StateApplyError::MissingWindow { base: 0x180e_0000 })
+        || alive_fx.regs.iter().any(|&r| r != 0)
+    {
+        return TestResult::Fail("missing window refused whole");
+    }
+    let mut far_fx = Fixture::new();
+    let err = apply_state_set(
+        &ctrls,
+        &[42],
+        &mut [
+            (0x180d_0000, &mut alive_fx as &mut dyn Mmio),
+            (0x180d_0000, &mut far_fx as &mut dyn Mmio),
+        ],
+    );
+    if err != Err(StateApplyError::DuplicateWindow { base: 0x180d_0000 })
+        || alive_fx.regs.iter().any(|&r| r != 0)
+    {
+        return TestResult::Fail("duplicate window refused whole");
+    }
+    // Resolution alone validates without windows.
+    if resolve_state_set(&ctrls, &[42, 43]).map(|r| r.len()) != Ok(2) {
+        return TestResult::Fail("resolve validates");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("pinctrl/gs201", smoke_gs201_state_set_refuses_whole);
+
+fn smoke_gs201_malformed_dt_refused() -> TestResult {
+    // A state with an unparseable pin entry and a two-cell
+    // pin-pud records both defects and refuses audit/apply
+    // instead of applying the parseable remainder.
+    let blob = build_fdt(&Node {
+        name: "",
+        props: alloc::vec![
+            ("#address-cells", cells(&[2])),
+            ("#size-cells", cells(&[1])),
+        ],
+        children: alloc::vec![Node {
+            name: "pinctrl@180D0000",
+            props: alloc::vec![
+                ("compatible", strings(&["google,gs201-pinctrl"])),
+                ("reg", cells(&[0, 0x180d_0000, 0x1000])),
+            ],
+            children: alloc::vec![
+                bank_node("gpa10", 102, 2, 42),
+                Node {
+                    name: "bad-state",
+                    props: alloc::vec![
+                        ("samsung,pins", strings(&["gpa10-1", "bogus"])),
+                        ("samsung,pin-function", cells(&[15])),
+                        ("samsung,pin-pud", cells(&[3, 3])),
+                        ("phandle", cells(&[42])),
+                    ],
+                    children: Vec::new(),
+                },
+            ],
+        }],
+    });
+    let ctrls = parse_controllers(&blob);
+    if ctrls.len() != 1 || ctrls[0].states[0].malformed.len() != 2 {
+        return TestResult::Fail("malformed state recorded");
+    }
+    if !matches!(
+        audit_pin_states(&ctrls[0].states),
+        Err(PinAuditError::MalformedState { .. })
+    ) {
+        return TestResult::Fail("malformed state audit refused");
+    }
+    let (err, untouched) = refused(&ctrls, &[42]);
+    if !matches!(err, Some(StateApplyError::Audit(_))) || !untouched {
+        return TestResult::Fail("malformed state apply refused");
+    }
+    // Consumer defects: a name with no list, a duplicated
+    // name, and a non-phandle-list property.
+    let blob = build_fdt(&Node {
+        name: "",
+        props: Vec::new(),
+        children: alloc::vec![
+            Node {
+                name: "a@0",
+                props: alloc::vec![
+                    ("pinctrl-names", strings(&["default", "sleep"])),
+                    ("pinctrl-0", cells(&[42])),
+                ],
+                children: Vec::new(),
+            },
+            Node {
+                name: "b@0",
+                props: alloc::vec![
+                    ("pinctrl-names", strings(&["default", "default"])),
+                    ("pinctrl-0", cells(&[42])),
+                    ("pinctrl-1", cells(&[43])),
+                ],
+                children: Vec::new(),
+            },
+            Node {
+                name: "c@0",
+                props: alloc::vec![
+                    ("pinctrl-names", strings(&["default"])),
+                    ("pinctrl-0", alloc::vec![0, 0, 42]),
+                ],
+                children: Vec::new(),
+            },
+        ],
+    });
+    let consumers = parse_pinctrl_consumers(&blob);
+    if consumers.len() != 3
+        || consumers[0].select("sleep") != Err(StateApplyError::MissingStateList { index: 1 })
+        || consumers[1].select("default")
+            != Err(StateApplyError::AmbiguousStateName {
+                name: String::from("default"),
+            })
+        || !matches!(
+            consumers[2].select("default"),
+            Err(StateApplyError::MalformedConsumer { .. })
+        )
+    {
+        return TestResult::Fail("consumer defects refused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("pinctrl/gs201", smoke_gs201_malformed_dt_refused);
+
 #[cfg(test)]
 mod host {
     use super::*;
@@ -699,6 +1008,9 @@ mod host {
             ("apply", smoke_gs201_apply_dt_state),
             ("keys", smoke_gs201_gpio_keys_consumer),
             ("audit", smoke_gs201_pinmux_conflict_audit),
+            ("consumer-apply", smoke_gs201_consumer_state_apply),
+            ("refuses-whole", smoke_gs201_state_set_refuses_whole),
+            ("malformed", smoke_gs201_malformed_dt_refused),
         ] {
             assert_eq!(run(), TestResult::Pass, "{name}");
         }

@@ -18,18 +18,28 @@
 //! Bound is not driven. Probe claims no MMIO, applies no
 //! pinmux state, arms no EINT and touches no wakeup mask:
 //! the bootloader's pin configuration stays exactly as
-//! handed over until a wiring slice applies a state it
-//! has audited as a co-applied set. The whole-tree state
-//! audit is recorded as census information only, never a
-//! bind gate: mutually exclusive states (sleep vs
-//! default) legitimately conflict in one set, and the
-//! model audits co-applied sets separately.
+//! handed over until a consumer applies a named state
+//! through [`apply_bound_consumer_state`], which resolves,
+//! audits and validates the whole co-applied set against
+//! the bound census before the first register write and
+//! refuses — writing nothing — on an unknown name, an
+//! unresolved or ambiguous phandle, a conflicting or
+//! malformed state, an unknown pin/function, or a missing
+//! MMIO window. The caller supplies the windows; this
+//! binding still claims and maps none, so no consumer is
+//! wired to real pins yet. The whole-tree state audit is
+//! recorded as census information only, never a bind
+//! gate: mutually exclusive states (sleep vs default)
+//! legitimately conflict in one set, and the model audits
+//! co-applied sets separately.
 //!
-//! Named remainder: pinmux-state application, GPIO/EINT
-//! consumer wiring, wakeup-mask programming, silicon
-//! validation (bank stride, EINT windows, FLTCON packing,
-//! wakeup-mask polarity). Silicon UNRUN: no device
-//! interaction in this lane.
+//! Named remainder: claiming/mapping the controller MMIO
+//! windows and wiring consumers (gpio-keys, UART, UFS) to
+//! apply their states at probe, GPIO/EINT consumer
+//! wiring, wakeup-mask programming, silicon validation
+//! (bank stride, EINT windows, FLTCON packing, wakeup-mask
+//! polarity). Silicon UNRUN: no device interaction in
+//! this lane.
 
 extern crate alloc;
 
@@ -38,7 +48,10 @@ use core::fmt::Write as _;
 
 use narf_bus::ProbeError;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_pinctrl::gs201::{audit_controller_states, parse_controllers, DtController, COMPATIBLE};
+use narf_pinctrl::gs201::{
+    apply_consumer_state, apply_state_set, audit_controller_states, parse_controllers,
+    DtController, MmioWindow, PinctrlConsumer, StateApplyError, COMPATIBLE,
+};
 
 /// The bound census: every parsed controller plus whether
 /// the whole-tree pinmux-state audit passed (census
@@ -69,10 +82,38 @@ pub fn states_audit_ok() -> Option<bool> {
     BOUND.lock().as_ref().map(|b| b.states_audit_ok)
 }
 
+/// Apply a co-applied set of pinmux states, by phandle,
+/// against the bound census through caller-supplied MMIO
+/// windows. Refuses with [`StateApplyError::NotBound`]
+/// before any census exists; otherwise the model's
+/// whole-set contract holds (resolve, audit and validate
+/// everything before the first write). The census lock is
+/// not held across register writes.
+pub fn apply_bound_state_set(
+    phandles: &[u32],
+    windows: &mut [MmioWindow<'_>],
+) -> Result<usize, StateApplyError> {
+    let controllers = bound_controllers().ok_or(StateApplyError::NotBound)?;
+    apply_state_set(&controllers, phandles, windows)
+}
+
+/// Apply a consumer's named state list (`default`,
+/// `sleep`, ...) against the bound census; see
+/// [`apply_bound_state_set`].
+pub fn apply_bound_consumer_state(
+    consumer: &PinctrlConsumer,
+    name: &str,
+    windows: &mut [MmioWindow<'_>],
+) -> Result<usize, StateApplyError> {
+    let controllers = bound_controllers().ok_or(StateApplyError::NotBound)?;
+    apply_consumer_state(&controllers, consumer, name, windows)
+}
+
 /// Structural admission of a parsed census, fail-closed:
 /// a controller with no window, a duplicated base, or a
-/// bank phandle two banks claim would make every later
-/// resolution ambiguous, so the census does not bind.
+/// bank/state phandle two nodes claim would make every
+/// later resolution ambiguous, so the census does not
+/// bind.
 fn admit(controllers: &[DtController]) -> Result<(), ProbeError> {
     if controllers.is_empty() {
         return Err(ProbeError::NotForThisDriver);
@@ -90,13 +131,16 @@ fn admit(controllers: &[DtController]) -> Result<(), ProbeError> {
     }
     let mut phandles: Vec<u32> = Vec::new();
     for ctrl in controllers {
-        for bank in &ctrl.banks {
-            if let Some(phandle) = bank.phandle {
-                if phandles.contains(&phandle) {
-                    return Err(ProbeError::BadDevice);
-                }
-                phandles.push(phandle);
+        for phandle in ctrl
+            .banks
+            .iter()
+            .filter_map(|b| b.phandle)
+            .chain(ctrl.states.iter().filter_map(|s| s.phandle))
+        {
+            if phandle == 0 || phandles.contains(&phandle) {
+                return Err(ProbeError::BadDevice);
             }
+            phandles.push(phandle);
         }
     }
     Ok(())
