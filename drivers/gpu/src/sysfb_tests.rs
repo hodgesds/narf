@@ -358,7 +358,17 @@ mod live {
     }
 
     fn ioctl<T>(file: &TcbArc<dyn FileOps>, cmd: u32, arg: &mut T) -> Result<u64, FsError> {
+        // Dispatch as the syscall layer does: the handler runs in the
+        // file's declared domain, where the objects it retained live.
+        // Calling it under the test's own rights faults on the first
+        // graphics-domain allocation the handler touches.
+        let _scope = narf_filesystem::ioctl_domain::enter_instance(file.ioctl_domain());
         file.ioctl(cmd, arg as *mut T as usize)
+    }
+
+    fn ioctl_none(file: &TcbArc<dyn FileOps>, cmd: u32) -> Result<u64, FsError> {
+        let _scope = narf_filesystem::ioctl_domain::enter_instance(file.ioctl_domain());
+        file.ioctl(cmd, 0)
     }
 
     /// A dumb buffer the size of `surface`, its checked pixels set to
@@ -731,12 +741,12 @@ mod live {
                 crtc_id: CRTC_ID,
                 ..Default::default()
             };
-            if second.ioctl(set_master, 0) != Err(FsError::Busy)
+            if ioctl_none(&second, set_master) != Err(FsError::Busy)
                 || ioctl(&second, DRM_IOCTL_MODE_SETCRTC, &mut crtc)
                     != Err(FsError::PermissionDenied)
-                || second.ioctl(drop_master, 0) != Err(FsError::InvalidData)
-                || first.ioctl(drop_master, 0) != Ok(0)
-                || second.ioctl(set_master, 0) != Ok(0)
+                || ioctl_none(&second, drop_master) != Err(FsError::InvalidData)
+                || ioctl_none(&first, drop_master) != Ok(0)
+                || ioctl_none(&second, set_master) != Ok(0)
                 || ioctl(&first, DRM_IOCTL_MODE_SETCRTC, &mut crtc)
                     != Err(FsError::PermissionDenied)
             {

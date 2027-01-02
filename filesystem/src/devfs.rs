@@ -830,7 +830,13 @@ impl FileOps for DevFb0Proxy {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let fb0_node = FB0_NODE.lock().clone();
         match fb0_node {
-            Some(n) => n.mmap_frames(offset, len),
+            // The frame list is built in the graphics domain and read
+            // and freed by the caller under its own rights, so it
+            // crosses as shared memory, as the DRM bridge's does.
+            Some(n) => crate::ioctl_domain::shared_vec(
+                narf_lib::id::DomainId::DRIVER_2,
+                n.mmap_frames(offset, len)?,
+            ),
             None => Err(FsError::Unsupported),
         }
     }
@@ -838,7 +844,13 @@ impl FileOps for DevFb0Proxy {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         let fb0_node = FB0_NODE.lock().clone();
         match fb0_node {
-            Some(node) => node.mmap_backing(offset, len),
+            // As `mmap_frames`: the backing's frame list and lifetime
+            // owner are retained by the caller, so both are re-homed
+            // in shared memory before they leave the graphics domain.
+            Some(node) => crate::ioctl_domain::shared_mmap_backing(
+                narf_lib::id::DomainId::DRIVER_2,
+                node.mmap_backing(offset, len)?,
+            ),
             None => Err(FsError::Unsupported),
         }
     }
