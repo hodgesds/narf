@@ -431,7 +431,7 @@ mod tests {
     use super::*;
     use alloc::string::String;
     use alloc::vec;
-    use narf_pinctrl::gs201::DtBank;
+    use narf_pinctrl::gs201::{DtBank, GpioKey};
 
     fn controllers() -> Vec<DtController> {
         // Banks per the GS201 model: volume-down gpa10-1,
