@@ -2875,6 +2875,47 @@ fn smoke_aml_eisa_id_decode() -> TestResult {
 }
 kernel_test_in!("aml", smoke_aml_eisa_id_decode);
 
+#[cfg(feature = "kernel-test")]
+fn smoke_aml_large_device_path_snapshot() -> TestResult {
+    // SAFETY: the kernel test runner serializes namespace fixtures.
+    let _scope = unsafe { crate::__test_namespace_scope() };
+    // Cross both the 128 and 256 entry growth boundaries of the old
+    // Vec<String>. Only the endpoints match, as on a sparse HID scan.
+    let mut body = alloc::vec::Vec::new();
+    for i in 0..271 {
+        let name = alloc::format!("Z{i:03}");
+        let endpoint = i == 0 || i == 270;
+        body.extend_from_slice(&[0x5b, 0x82, if endpoint { 19 } else { 5 }]);
+        body.extend_from_slice(name.as_bytes());
+        if endpoint {
+            body.extend_from_slice(b"\x08_HID\x0dPNP0C0A\0");
+        }
+    }
+    if crate::__parse_body_for_test(&body, "\\").is_err() {
+        return TestResult::Fail("large Device fixture parse");
+    }
+    let snapshot = crate::node_paths(crate::NodeKind::Device);
+    if crate::__parse_body_for_test(b"\x5b\x82\x05Z271", "\\").is_err() {
+        return TestResult::Fail("late Device fixture parse");
+    }
+    if snapshot.iter().count() != 271 || crate::list_all_device_paths().len() != 272 {
+        return TestResult::Fail("device path snapshot changed across a namespace update");
+    }
+    for _ in 0..3 {
+        let matches = crate::find_all_devices_by_hid("PNP0C0A");
+        if matches.len() != 2
+            || matches[0].path.as_str() != "\\Z000"
+            || matches[1].path.as_str() != "\\Z270"
+            || !crate::find_all_devices_by_hid("MSHW0146").is_empty()
+        {
+            return TestResult::Fail("large HID walk lost, reordered or duplicated a device");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("aml/device-paths", smoke_aml_large_device_path_snapshot);
+
 fn smoke_aml_irq_routing_register_and_query() -> TestResult {
     // Register two synthetic PRT entries against a fake bridge,
     // verify they round-trip through the global registry.
