@@ -550,6 +550,12 @@ pub fn last_picked_backend() -> Option<&'static str> {
 /// picker.
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    // cs35l41-spi: register the CS35L41 speaker-amp
+    // SpiDriver (Pixel 7 panther); binds nothing where
+    // absent, clocks nothing at probe. No initcall name:
+    // the SPI driver registry is the composition record,
+    // as with the FT3658 touch binding.
+    narf_drivers_sound::cs35l41_spi::register();
     // Register the Intel-HDA PCI match so the bus probe walker
     // binds AMD Phoenix / Radeon HD Audio Controllers.
     #[cfg(not(feature = "hda-no-builtin"))]
