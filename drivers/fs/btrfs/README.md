@@ -153,7 +153,12 @@ real laptop's btrfs root looks like.
   are atomic with accounting updates in either mode.
 - Legacy `BTRFS_IOC_SNAP_CREATE` and `BTRFS_IOC_SNAP_CREATE_V2`, including
   writable/read-only snapshots selected by source directory fd. Snapshot
-  ancestry is recorded through `parent_uuid`; source data, metadata, UUID/root
+  ancestry is recorded through `parent_uuid`, and `last_snapshot` is stamped
+  with the snapshot transaction on both the source and snapshot root items
+  (the snapshot's ROOT_ITEM key offset is that transaction, its directory
+  entry's location offset -1), as Linux `create_pending_snapshot` does — a
+  Linux kernel decides whether a block may be shared with a snapshot from
+  that field. Source data, metadata, UUID/root
   refs and the destination entry commit atomically. As in Linux
   (`btrfs_copy_root`), the snapshot gets a copy of the source's root block and
   takes one reference on each of its children (each data extent, when the root
