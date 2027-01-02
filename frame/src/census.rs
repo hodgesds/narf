@@ -623,6 +623,13 @@ pub fn capture() {
 // `intel-scu-ipc`, its registration position in the platform
 // crate); device 62 -> 63. Main run 53245721080 census-mismatch
 // at device[22] is exactly this insertion.
+//
+// DELTA (2027-01-02, #5811/#5812): Device gains `st21nfc-i2c`
+// (after `max77759-i2c`, its registration position in the
+// platform crate) and `cs40l26a-i2c` (after
+// `goodix-berlin-i2c`, its registration position in the input
+// crate); device 63 -> 65. Both registrations merged without a
+// baseline update, the same drift #5817 recorded for #5808.
 
 #[cfg(target_arch = "x86_64")]
 const BASELINE_X86_64: [&[&str]; 8] = [
@@ -920,6 +927,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         #[cfg(not(feature = "thinkpad-led-module-only"))]
         "thinkpad-led",
         "max77759-i2c",
+        "st21nfc-i2c",
         "intel-scu-ipc",
         "watchdog/itco",
         "backlight/acpi-video",
@@ -943,6 +951,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "i2c-hid-bind",
         "hid-multitouch",
         "goodix-berlin-i2c",
+        "cs40l26a-i2c",
         "smbus-rmi-probe",
         "goodix-gt9xx",
         "i8042-kbd",
@@ -960,7 +969,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "ina226",
         "ina219",
         "sht3x",
-    ], // device: 63
+    ], // device: 65
     &[
         "bpf-leds/worker",
         "nvme-aer-supervisor",
