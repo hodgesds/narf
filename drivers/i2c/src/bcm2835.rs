@@ -403,6 +403,12 @@ impl<R: BcmRegs> I2cBus for BcmI2c<R> {
     fn name(&self) -> &str {
         &self.name
     }
+
+    /// Named after its Devicetree node; its available children
+    /// become clients at registration (`of_i2c_register_devices`).
+    fn of_node(&self) -> Option<alloc::string::String> {
+        Some(self.name.clone())
+    }
 }
 
 /// Register the DT match. The Stage::Device `probe_all_dt` walk

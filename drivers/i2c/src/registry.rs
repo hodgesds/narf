@@ -206,6 +206,8 @@ fn publish(adapter: &Arc<I2cAdapter>) {
         crate::i2c_dev::attach_adapter(adapter);
         // i2c_register_adapter → i2c_acpi_register_devices.
         crate::acpi::register_devices(adapter);
+        // i2c_register_adapter → of_i2c_register_devices.
+        crate::of::register_devices(adapter);
     });
 }
 

@@ -42,6 +42,7 @@ pub mod i2c_dev;
 pub mod i801;
 pub mod lpss;
 pub mod mux;
+pub mod of;
 pub mod piix4;
 pub mod registry;
 pub mod smbus;
@@ -187,6 +188,14 @@ pub trait I2cBus: Send + Sync + core::fmt::Debug {
     /// ACPI device whose `I2cSerialBus` names it
     /// ([`acpi::register_devices`]).
     fn acpi_companion(&self) -> Option<alloc::string::String> {
+        None
+    }
+
+    /// The controller's Devicetree node path (`adap->dev.of_node`),
+    /// whose available children are the devices on this bus.
+    /// Registering an adapter that has one creates a client for
+    /// every available child node ([`of::register_devices`]).
+    fn of_node(&self) -> Option<alloc::string::String> {
         None
     }
 
